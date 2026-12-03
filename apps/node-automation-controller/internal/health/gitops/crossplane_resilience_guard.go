@@ -40,6 +40,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -158,7 +160,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	}
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
 	var massRep, provRep, summaryRep probefw.SweepReport
@@ -237,7 +239,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 			if provName != "" {
 				revToProvider[rev.GetName()] = provName
 			}
-			desired, _ := kube.NestedString(rev.Object, "spec", "desiredState")
+			desired, _ := k8smeta.NestedString(rev.Object, "spec", "desiredState")
 			if desired != "" && !strings.EqualFold(desired, "Active") {
 				continue
 			}
@@ -312,10 +314,10 @@ func (c *crossplaneResilienceGuardCheck) safeListEach(
 }
 
 func crossplaneInspectPackageConditions(obj *unstructured.Unstructured) (reason, detail string, since time.Time, bad bool) {
-	installedCond, hasInstalled := kube.FindConditionAt(obj.Object, "Installed", "status", "conditions")
-	healthyCond, hasHealthy := kube.FindConditionAt(obj.Object, "Healthy", "status", "conditions")
+	installedCond, hasInstalled := k8smeta.FindConditionAt(obj.Object, "Installed", "status", "conditions")
+	healthyCond, hasHealthy := k8smeta.FindConditionAt(obj.Object, "Healthy", "status", "conditions")
 
-	var unhealthyCond kube.Condition
+	var unhealthyCond k8smeta.Condition
 	switch {
 	case hasHealthy && healthyCond.Status == "False":
 		unhealthyCond = healthyCond

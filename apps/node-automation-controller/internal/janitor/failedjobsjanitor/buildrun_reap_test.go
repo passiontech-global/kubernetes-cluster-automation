@@ -10,7 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 func TestRunRefGVR(t *testing.T) {
@@ -19,9 +19,9 @@ func TestRunRefGVR(t *testing.T) {
 		want schema.GroupVersionResource
 		ok   bool
 	}{
-		{"PipelineRun", kube.GVRTektonPipelineRun, true},
-		{"TaskRun", kube.GVRTektonTaskRun, true},
-		{"BuildRun", kube.GVRShipwrightBuildRun, true},
+		{"PipelineRun", k8smeta.GVRTektonPipelineRun, true},
+		{"TaskRun", k8smeta.GVRTektonTaskRun, true},
+		{"BuildRun", k8smeta.GVRShipwrightBuildRun, true},
 		{"Job", schema.GroupVersionResource{}, false},
 		{"Workflow", schema.GroupVersionResource{}, false},
 	}

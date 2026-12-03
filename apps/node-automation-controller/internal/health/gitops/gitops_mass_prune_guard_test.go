@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -90,7 +91,7 @@ func makeArgoApp(ns, name string, prune bool, resCount int, annos map[string]str
 
 func setFluxInventoryCount(t *testing.T, p *probefw.Deps, ns, name string, count int) {
 	t.Helper()
-	u, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
+	u, err := p.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
 	}
@@ -99,14 +100,14 @@ func setFluxInventoryCount(t *testing.T, p *probefw.Deps, ns, name string, count
 		entries = append(entries, map[string]any{"id": fmt.Sprintf("ns_obj_%d", i)})
 	}
 	_ = unstructured.SetNestedSlice(u.Object, entries, "status", "inventory", "entries")
-	if _, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update kustomization status: %v", err)
 	}
 }
 
 func setArgoResourceCount(t *testing.T, p *probefw.Deps, ns, name string, count int) {
 	t.Helper()
-	u, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
+	u, err := p.Dyn.Resource(k8smeta.GVRArgoCDApplication).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get application: %v", err)
 	}
@@ -115,7 +116,7 @@ func setArgoResourceCount(t *testing.T, p *probefw.Deps, ns, name string, count 
 		resources = append(resources, map[string]any{"name": fmt.Sprintf("res-%d", i)})
 	}
 	_ = unstructured.SetNestedSlice(u.Object, resources, "status", "resources")
-	if _, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(k8smeta.GVRArgoCDApplication).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update application status: %v", err)
 	}
 }
@@ -153,7 +154,7 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	setFluxInventoryCount(t, p, "flux-system", "small9", 0)
 	setFluxInventoryCount(t, p, "flux-system", "noprune", 0)
 	setArgoResourceCount(t, p, "argocd", "web", 5)
-	if _, err := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Create(
+	if _, err := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("flux-system").Create(
 		t.Context(), makeFluxKust("flux-system", "newcomer", true, 15, nil), metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create newcomer: %v", err)
 	}
@@ -174,8 +175,8 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	}
 
 	// Default detect-only must NOT patch spec.suspend.
-	gotKust, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "apps", metav1.GetOptions{})
-	if suspended, _ := kube.NestedBool(gotKust.Object, "spec", "suspend"); suspended {
+	gotKust, _ := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "apps", metav1.GetOptions{})
+	if suspended, _ := k8smeta.NestedBool(gotKust.Object, "spec", "suspend"); suspended {
 		t.Fatal("detect-only mode must not suspend Kustomization")
 	}
 
@@ -273,7 +274,7 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 
 	// Maintenance hold (in-flight autopilot Plan) blocks suspend on sweep 2.
 	plan := testutil.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
 	plan.Object["status"] = map[string]any{"state": "Running"}
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(kust, argo, plan)
@@ -292,26 +293,26 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 	if resMaint.Pass {
 		t.Fatal("expected alert during maintenance")
 	}
-	got1, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
-	if susp, _ := kube.NestedBool(got1.Object, "spec", "suspend"); susp {
+	got1, _ := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
+	if susp, _ := k8smeta.NestedBool(got1.Object, "spec", "suspend"); susp {
 		t.Fatal("HealAllowed must block suspend during active maintenance")
 	}
 
 	// Lift maintenance -> sweep 3 suspends Flux Kustomization (and leaves ArgoCD untouched).
-	_ = dyn.Resource(kube.AutopilotPlanGVR).Delete(t.Context(), "upgrade-1", metav1.DeleteOptions{})
+	_ = dyn.Resource(k8smeta.AutopilotPlanGVR).Delete(t.Context(), "upgrade-1", metav1.DeleteOptions{})
 	probetest.FreezeNow(p, now.Add(10*time.Minute))
 	probetest.Drive(t, t.Context(), p, ch)
 
-	got2, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
-	if susp, _ := kube.NestedBool(got2.Object, "spec", "suspend"); !susp {
+	got2, _ := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
+	if susp, _ := k8smeta.NestedBool(got2.Object, "spec", "suspend"); !susp {
 		t.Fatal("expected Flux Kustomization spec.suspend=true")
 	}
 	if got2.GetAnnotations()[kube.AnnoMassPruneSuspendedBy] != CheckNameGitOpsMassPruneGuard {
 		t.Fatalf("missing AnnoMassPruneSuspendedBy, annos=%v", got2.GetAnnotations())
 	}
 
-	gotArgo, _ := dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Get(t.Context(), "guarded-argo", metav1.GetOptions{})
-	if susp, _ := kube.NestedBool(gotArgo.Object, "spec", "suspend"); susp {
+	gotArgo, _ := dyn.Resource(k8smeta.GVRArgoCDApplication).Namespace("argocd").Get(t.Context(), "guarded-argo", metav1.GetOptions{})
+	if susp, _ := k8smeta.NestedBool(gotArgo.Object, "spec", "suspend"); susp {
 		t.Fatal("ArgoCD Application must NEVER be suspended")
 	}
 
@@ -319,8 +320,8 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 	setFluxInventoryCount(t, p, "flux-system", "guarded", 20)
 	probetest.FreezeNow(p, now.Add(15*time.Minute))
 	probetest.Drive(t, t.Context(), p, ch)
-	got3, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
-	if susp, _ := kube.NestedBool(got3.Object, "spec", "suspend"); !susp {
+	got3, _ := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
+	if susp, _ := k8smeta.NestedBool(got3.Object, "spec", "suspend"); !susp {
 		t.Fatal("guard must NEVER auto-unsuspend Kustomization")
 	}
 }
@@ -411,7 +412,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			kube.AnnoMassPruneGuard: "suspend",
 		})
 		plan := testutil.Unstructured(
-			kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-404", nil)
+			k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-404", nil)
 		plan.Object["status"] = map[string]any{"state": "Running"}
 
 		dyn404 := probetest.OpDyn(kustPatch404, plan)
@@ -436,7 +437,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		}
 
 		// Lift maintenance and simulate object vanishing between list and patch (404 NotFound).
-		_ = dyn404.Resource(kube.AutopilotPlanGVR).Delete(t.Context(), "upgrade-404", metav1.DeleteOptions{})
+		_ = dyn404.Resource(k8smeta.AutopilotPlanGVR).Delete(t.Context(), "upgrade-404", metav1.DeleteOptions{})
 		dyn404.PrependReactor("patch", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewNotFound(
 				schema.GroupResource{Group: "kustomize.toolkit.fluxcd.io", Resource: "kustomizations"},
@@ -465,7 +466,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		})
 		dynNoMatch := probetest.OpDyn(kustNoMatch)
 		dynNoMatch.PrependReactor("patch", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
-			return true, nil, &meta.NoResourceMatchError{PartialResource: kube.GVRFluxKustomization}
+			return true, nil, &meta.NoResourceMatchError{PartialResource: k8smeta.GVRFluxKustomization}
 		})
 		p4 := probetest.NewDeps(fake.NewSimpleClientset(), dynNoMatch)
 		probetest.FreezeNow(p4, now)

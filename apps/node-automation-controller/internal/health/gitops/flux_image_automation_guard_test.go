@@ -11,6 +11,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -96,12 +97,12 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 
 	kinds := testutil.DynListKinds()
 	// Exercise v1beta2 fallback when image.toolkit.fluxcd.io/v1 CRDs are absent.
-	delete(kinds, kube.GVRFluxImageRepositoryV1)
-	delete(kinds, kube.GVRFluxImagePolicyV1)
-	delete(kinds, kube.GVRFluxImageUpdateAutomationV1)
-	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
-	kinds[kube.GVRFluxImagePolicyV1Beta2] = "ImagePolicyList"
-	kinds[kube.GVRFluxImageUpdateAutomationV1Beta2] = "ImageUpdateAutomationList"
+	delete(kinds, k8smeta.GVRFluxImageRepositoryV1)
+	delete(kinds, k8smeta.GVRFluxImagePolicyV1)
+	delete(kinds, k8smeta.GVRFluxImageUpdateAutomationV1)
+	kinds[k8smeta.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
+	kinds[k8smeta.GVRFluxImagePolicyV1Beta2] = "ImagePolicyList"
+	kinds[k8smeta.GVRFluxImageUpdateAutomationV1Beta2] = "ImageUpdateAutomationList"
 	dyn := testutil.NewFakeDyn(kinds, repo429, repoWedged, policyBad, auto)
 	cs := fake.NewSimpleClientset()
 
@@ -113,7 +114,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 	for i := 1; i <= 4; i++ {
 		if i > 1 {
 			_ = unstructured.SetNestedField(auto.Object, base.Add(-time.Duration(40-i*5)*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
-			_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
+			_, _ = dyn.Resource(k8smeta.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
 		}
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
@@ -123,7 +124,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 
 	// Sweep 5: 5th run inside 1h triggers commit-revert loop + suspend!
 	_ = unstructured.SetNestedField(auto.Object, base.Add(-5*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
-	_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(k8smeta.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
 
 	// Also mark transient-repo recovered (Ready=True) -> should be nudged!
 	_ = unstructured.SetNestedSlice(repoWedged.Object, []any{
@@ -133,14 +134,14 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 			"lastTransitionTime": base.Format(time.RFC3339),
 		},
 	}, "status", "conditions")
-	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repoWedged, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repoWedged, metav1.UpdateOptions{})
 
 	res5 := probetest.Drive(t, t.Context(), p, chk)
 	if res5.Pass {
 		t.Fatalf("expected FAIL on commit-revert loop")
 	}
 
-	gotAuto, err := dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Get(t.Context(), "app-auto", metav1.GetOptions{})
+	gotAuto, err := dyn.Resource(k8smeta.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Get(t.Context(), "app-auto", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get auto: %v", err)
 	}
@@ -151,7 +152,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 		t.Fatalf("missing suspended-by annotation: %v", gotAuto.GetAnnotations())
 	}
 
-	gotRepo, err := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "transient-repo", metav1.GetOptions{})
+	gotRepo, err := dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "transient-repo", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get repo: %v", err)
 	}
@@ -184,8 +185,8 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	}}
 	kinds := testutil.DynListKinds()
 	// Exercise v1beta2 fallback when image.toolkit.fluxcd.io/v1 CRD is absent.
-	delete(kinds, kube.GVRFluxImageRepositoryV1)
-	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
+	delete(kinds, k8smeta.GVRFluxImageRepositoryV1)
+	kinds[k8smeta.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
 	dyn := testutil.NewFakeDyn(kinds, repo)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
@@ -206,7 +207,7 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 			"lastTransitionTime": base.Format(time.RFC3339),
 		},
 	}, "status", "conditions")
-	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repo, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repo, metav1.UpdateOptions{})
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
@@ -221,7 +222,7 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	if chk.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("executed nudge must delete wedgedRepos entry")
 	}
-	got, _ := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "flaky-repo", metav1.GetOptions{})
+	got, _ := dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "flaky-repo", metav1.GetOptions{})
 	if got.GetAnnotations()[kube.AnnoFluxRequestedAt] == "" {
 		t.Fatal("expected ImageRepository nudge annotation after dry-run cleared")
 	}

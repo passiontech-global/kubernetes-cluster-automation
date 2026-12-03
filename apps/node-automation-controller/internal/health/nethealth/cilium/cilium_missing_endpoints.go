@@ -19,6 +19,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -88,11 +90,11 @@ func init() {
 //   - OwnerReference Pod UID mismatch: pod.UID is populated and the CEP
 //     carries a Kind=Pod ownerReference with a different non-empty UID.
 func ciliumCEPUnprogrammed(cep *unstructured.Unstructured, pod *corev1.Pod) bool {
-	id, ok := kube.NestedInt64(cep.Object, "status", "identity", "id")
+	id, ok := k8smeta.NestedInt64(cep.Object, "status", "identity", "id")
 	if !ok || id == 0 || id == 2 {
 		return true
 	}
-	addrs, _ := kube.NestedSlice(cep.Object, "status", "networking", "addressing")
+	addrs, _ := k8smeta.NestedSlice(cep.Object, "status", "networking", "addressing")
 	if len(addrs) == 0 {
 		return true
 	}
@@ -107,8 +109,8 @@ func ciliumCEPUnprogrammed(cep *unstructured.Unstructured, pod *corev1.Pod) bool
 		if !ok {
 			continue
 		}
-		v4, _ := kube.NestedString(m, "ipv4")
-		v6, _ := kube.NestedString(m, "ipv6")
+		v4, _ := k8smeta.NestedString(m, "ipv4")
+		v6, _ := k8smeta.NestedString(m, "ipv6")
 		if v4 != "" || v6 != "" {
 			hasAddr = true
 		}
@@ -123,7 +125,7 @@ func ciliumCEPUnprogrammed(cep *unstructured.Unstructured, pod *corev1.Pod) bool
 		return false
 	}
 	if pod.Status.HostIP != "" {
-		if cepNode, _ := kube.NestedString(cep.Object, "status", "networking", "node"); cepNode != "" && cepNode != pod.Status.HostIP {
+		if cepNode, _ := k8smeta.NestedString(cep.Object, "status", "networking", "node"); cepNode != "" && cepNode != pod.Status.HostIP {
 			return true
 		}
 	}
@@ -156,7 +158,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 	// Paged like every cluster-wide list — the CEP census rides the
 	// per-sweep unstructured snapshot (one memoized LIST per sweep,
 	// raw error kept for the NoMatch/NotFound interpretation below).
-	ceps, err := p.AllUnstructured(ctx, kube.GVRCiliumEndpoint)
+	ceps, err := p.AllUnstructured(ctx, k8smeta.GVRCiliumEndpoint)
 	switch {
 	case kube.IsCRDAbsent(err):
 		// No Cilium on this cluster — still reconcile the ledgers:
@@ -205,7 +207,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		if pod.DeletionTimestamp != nil || pod.Spec.HostNetwork ||
 			pod.Spec.NodeName == "" ||
 			pod.Status.Phase != corev1.PodRunning ||
-			!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, ciliumCEPPodMinAge) {
+			!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, ciliumCEPPodMinAge) {
 			continue
 		}
 		key := pod.Namespace + "/" + pod.Name
@@ -242,7 +244,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// check's earlier delete or the DaemonSet's own
 		// reschedule) — its informer resync covers the node's
 		// missing CEPs; bouncing it again just churns.
-		if age, ok := kube.AgeSince(agent.CreationTimestamp.Time, now); !ok || age < ciliumAgentFreshMinAge {
+		if age, ok := k8sevents.AgeSince(agent.CreationTimestamp.Time, now); !ok || age < ciliumAgentFreshMinAge {
 			agentHealed[node] = true
 			continue
 		}

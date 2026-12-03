@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -107,7 +108,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		}
 
 		var cnps []unstructured.Unstructured
-		cnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, kube.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy", policySourceBlocked)
+		cnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, k8smeta.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy", policySourceBlocked)
 		cnpsByNS = map[string][]admissionIngressNP{}
 		for i := range cnps {
 			u := &cnps[i]
@@ -118,7 +119,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		}
 
 		var ccnps []unstructured.Unstructured
-		ccnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, kube.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy", policySourceBlocked)
+		ccnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, k8smeta.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy", policySourceBlocked)
 		genericCCNPs, nsScopedCCNPEPs = precompileClusterwideCiliumPolicies(ccnps)
 		if len(nsScopedCCNPEPs) > 0 {
 			nsCCNPCache = map[string][]admissionIngressNP{}

@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -102,7 +103,7 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 		t.Fatalf("FilterModules: %v", err)
 	}
 	dynKinds := maps.Clone(testutil.DynListKinds())
-	dynKinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	dynKinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 	deps := shared.Deps{
 		Mgr:    mgr,
 		CS:     cs,

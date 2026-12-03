@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -107,7 +108,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 	totalES, failingES := 0, 0
 	for i := range list.Items {
 		totalES++
-		if c, _ := kube.ConditionOf(list.Items[i].Object, "Ready"); c.Status == "False" {
+		if c, _ := k8smeta.ConditionOf(list.Items[i].Object, "Ready"); c.Status == "False" {
 			failingES++
 		}
 	}
@@ -152,7 +153,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 	for i := range list.Items {
 		es := &list.Items[i]
 		key := es.GetNamespace() + "/" + es.GetName()
-		c, _ := kube.ConditionOf(es.Object, "Ready")
+		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
 		if c.Status != "False" {
 			continue
 		}
@@ -290,7 +291,7 @@ func (n *externalSecretNudge) auditEmptySecretKeys(ctx context.Context,
 	log := logf.FromContext(ctx)
 	for i := range list.Items {
 		es := &list.Items[i]
-		c, _ := kube.ConditionOf(es.Object, "Ready")
+		c, _ := k8smeta.ConditionOf(es.Object, "Ready")
 		if c.Status != "True" {
 			continue // only a "successfully synced" ES can lie about content
 		}
@@ -360,7 +361,7 @@ func (n *externalSecretNudge) flagEmptyKey(log logr.Logger,
 // spec.target.name when set, else the ES's own name (the ESO
 // default).
 func esTargetSecretName(es *unstructured.Unstructured) string {
-	if target, ok := kube.NestedString(
+	if target, ok := k8smeta.NestedString(
 		es.Object, "spec", "target", "name"); ok && target != "" {
 		return target
 	}
@@ -381,23 +382,23 @@ func esTargetSecretName(es *unstructured.Unstructured) string {
 // with any template.data keys, so the union of both is expected.
 func esDeclaredKeys(es *unstructured.Unstructured) map[string]bool {
 	keys := map[string]bool{}
-	tmpl, hasTmplData := kube.NestedMap(es.Object,
+	tmpl, hasTmplData := k8smeta.NestedMap(es.Object,
 		"spec", "target", "template", "data")
 	for k := range tmpl {
 		keys[k] = true
 	}
-	tmplFrom, _ := kube.NestedSlice(es.Object,
+	tmplFrom, _ := k8smeta.NestedSlice(es.Object,
 		"spec", "target", "template", "templateFrom")
-	mergePolicy, _ := kube.NestedString(es.Object,
+	mergePolicy, _ := k8smeta.NestedString(es.Object,
 		"spec", "target", "template", "mergePolicy")
 	if (!hasTmplData && len(tmplFrom) == 0) || mergePolicy == "Merge" {
-		entries, _ := kube.NestedSlice(es.Object, "spec", "data")
+		entries, _ := k8smeta.NestedSlice(es.Object, "spec", "data")
 		for _, e := range entries {
 			m, ok := e.(map[string]any)
 			if !ok {
 				continue
 			}
-			if k, ok := kube.NestedString(m, "secretKey"); ok && k != "" {
+			if k, ok := k8smeta.NestedString(m, "secretKey"); ok && k != "" {
 				keys[k] = true
 			}
 		}

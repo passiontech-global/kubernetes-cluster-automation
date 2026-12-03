@@ -52,6 +52,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -293,8 +295,8 @@ func (c *ciliumEgressGWGuardCheck) emitWarning(
 	}
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 		probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, "ev/"+polLabel+"/"+reason),
-		ciliumEgressGWEventCooldown, now, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("cilium-egress-gw-"+pol.GetName(), pol.GetName()+"/"+reason, now),
+		ciliumEgressGWEventCooldown, now, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("cilium-egress-gw-"+pol.GetName(), pol.GetName()+"/"+reason, now),
 			Namespace: evNs,
 			Reason:    ciliumEgressGWEventReason,
 			Note: fmt.Sprintf("CiliumEgressGatewayPolicy %s degraded: %s",
@@ -380,10 +382,10 @@ func ciliumEgressGWPolicyLabel(u *unstructured.Unstructured) string {
 
 func ciliumEgressGWExtractEntries(pol *unstructured.Unstructured) []ciliumEgressGWEntry {
 	var out []ciliumEgressGWEntry
-	if gwMap, ok := kube.NestedMap(pol.Object, "spec", "egressGateway"); ok && len(gwMap) > 0 {
+	if gwMap, ok := k8smeta.NestedMap(pol.Object, "spec", "egressGateway"); ok && len(gwMap) > 0 {
 		out = append(out, ciliumEgressGWParseEntry(gwMap))
 	}
-	if gwList, ok := kube.NestedSlice(pol.Object, "spec", "egressGateways"); ok {
+	if gwList, ok := k8smeta.NestedSlice(pol.Object, "spec", "egressGateways"); ok {
 		for _, item := range gwList {
 			if m, ok := item.(map[string]any); ok && len(m) > 0 {
 				out = append(out, ciliumEgressGWParseEntry(m))
@@ -394,7 +396,7 @@ func ciliumEgressGWExtractEntries(pol *unstructured.Unstructured) []ciliumEgress
 }
 
 func ciliumEgressGWParseEntry(m map[string]any) ciliumEgressGWEntry {
-	egressIP, _ := kube.NestedString(m, "egressIP")
+	egressIP, _ := k8smeta.NestedString(m, "egressIP")
 	egressIP = strings.TrimSpace(egressIP)
 
 	rawSel, ok := m["nodeSelector"].(map[string]any)
@@ -470,10 +472,10 @@ func ciliumEgressGWNodeHasIP(
 	}
 	if cn != nil {
 		for _, path := range [][]string{{"spec", "addresses"}, {"status", "addresses"}} {
-			if addrs, ok := kube.NestedSlice(cn.Object, path...); ok {
+			if addrs, ok := k8smeta.NestedSlice(cn.Object, path...); ok {
 				for _, item := range addrs {
 					if m, ok := item.(map[string]any); ok {
-						if ip, _ := kube.NestedString(m, "ip"); strings.TrimSpace(ip) == egressIP {
+						if ip, _ := k8smeta.NestedString(m, "ip"); strings.TrimSpace(ip) == egressIP {
 							return true
 						}
 					}

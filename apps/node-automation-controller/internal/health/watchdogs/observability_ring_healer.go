@@ -35,6 +35,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -204,8 +205,8 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			}
 			p.ringHeals.Stamp(healKey, now)
 			obsRingPeersForgottenTotal.WithLabelValues(ep.component).Inc()
-			_ = kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("obs-ring-forget."+ep.component+"."+peer.ID, seenKey, now),
+			_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("obs-ring-forget."+ep.component+"."+peer.ID, seenKey, now),
 				Namespace: ep.namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -463,8 +464,8 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 		}
 		if evicted {
 			obsVMAgentQueueEvictionsTotal.WithLabelValues(pod.Namespace, vmAgentWorkloadName(pod)).Inc()
-			_ = kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("vmagent-queue-evict."+pod.Name, key, now),
+			_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("vmagent-queue-evict."+pod.Name, key, now),
 				Namespace: pod.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

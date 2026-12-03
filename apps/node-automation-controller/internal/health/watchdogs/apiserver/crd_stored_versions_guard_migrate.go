@@ -20,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -203,7 +205,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			Action: "prune-crd-stored-versions",
 			Now:    now,
 		}, func(pctx context.Context) error {
-			_, err := c.Dyn.Resource(kube.GVRCustomResourceDefinition).Patch(
+			_, err := c.Dyn.Resource(k8smeta.GVRCustomResourceDefinition).Patch(
 				pctx, cand.name, types.MergePatchType, statusPayload, metav1.PatchOptions{}, "status",
 			)
 			return err
@@ -238,7 +240,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			continue
 		}
 
-		c.InvalidateUnstructuredGVR(ctx, kube.GVRCustomResourceDefinition)
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRCustomResourceDefinition)
 		c.migrateCooldown.Stamp(cand.name, now)
 		heal.RecordTargetHealthy(CheckNameCRDStoredVersionsGuard, cand.name)
 		migratedCRDs++
@@ -249,14 +251,14 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 
 func (c *crdStoredVerCheck) crdStoredVerEmitEvent(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	crd metav1.Object,
 	finding crdStoredVerFinding,
 ) {
 	cooldownKey := "crd.storedversions." + finding.name
 	note := fmt.Sprintf("CRD %s has status.storedVersions=%v (%s); migrate CRs and prune unserved/stale storedVersions before Kubernetes upgrade",
 		finding.name, finding.stored, strings.Join(finding.reasons, ", "))
-	em.Emit(ctx, cooldownKey, kube.WarningEvent{
+	em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apiextensions.k8s.io/v1",

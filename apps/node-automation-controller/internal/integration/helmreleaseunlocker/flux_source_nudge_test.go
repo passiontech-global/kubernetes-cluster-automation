@@ -15,6 +15,7 @@ import (
 	fake "k8s.io/client-go/dynamic/fake"
 	kfake "k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -52,7 +53,7 @@ func nudgeRepo(ns, name string, annos map[string]string) *unstructured.Unstructu
 
 func nudgeSourceAnno(t *testing.T, dyn *fake.FakeDynamicClient, ns, name, anno string) string {
 	t.Helper()
-	u, err := dyn.Resource(kube.GVRFluxGitRepository).Namespace(ns).
+	u, err := dyn.Resource(k8smeta.GVRFluxGitRepository).Namespace(ns).
 		Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get source %s/%s: %v", ns, name, err)
@@ -72,7 +73,7 @@ func TestFluxSourceNudgeStampsSource(t *testing.T) {
 		dyn: dyn,
 		now: func() time.Time { return base }}
 
-	ks, err := dyn.Resource(kube.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
+	ks, err := dyn.Resource(k8smeta.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestFluxSourceNudgeSkippedWhileMaintenanceActive(t *testing.T) {
 	// maintenance signal AllowedUpgradeOnly still defers on — the
 	// cordoned node below scopes to w1 and must NOT hold the nudge.
 	plan := testutil.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
 	plan.Object["status"] = map[string]any{"state": "Running"}
 	dyn := testutil.NewDynamicClient(k, nudgeRepo("flux-system", "repo", nil), plan)
 	fresh := metav1.NewTime(base.Add(-time.Minute))
@@ -114,7 +115,7 @@ func TestFluxSourceNudgeSkippedWhileMaintenanceActive(t *testing.T) {
 		dyn: dyn,
 		now: func() time.Time { return base }}
 
-	ks, err := dyn.Resource(kube.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
+	ks, err := dyn.Resource(k8smeta.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,7 @@ func TestFluxSourceNudgeCooldownFromAnno(t *testing.T) {
 		dyn: dyn,
 		now: func() time.Time { return base }}
 
-	ks, err := dyn.Resource(kube.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
+	ks, err := dyn.Resource(k8smeta.GVRFluxKustomization).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

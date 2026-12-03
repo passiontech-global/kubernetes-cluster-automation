@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -135,14 +136,14 @@ var postgresCRKinds = []struct {
 	// exact list is exactly that prior coverage: the
 	// restore/replica/TLS/repo-host conditions stay out (False there
 	// is a normal in-flight state, not WAL evidence).
-	{"PerconaPGCluster", kube.GVRPerconaPGCluster, []string{
+	{"PerconaPGCluster", k8smeta.GVRPerconaPGCluster, []string{
 		"ReadyForBackup",                   // False: repo host not ready / no replica-create backup
 		"PGBackRestManualBackupSuccessful", // False: latest on-demand backup failed
 	}, false},
 	// CloudNativePG — ConditionContinuousArchiving /
 	// ConditionBackup (= "LastBackupSucceeded") in the operator's
 	// API (api/v1 cluster_types.go).
-	{"CNPGCluster", kube.GVRCNPGCluster, []string{
+	{"CNPGCluster", k8smeta.GVRCNPGCluster, []string{
 		"ContinuousArchiving", // False: WAL archiving failing
 		"LastBackupSucceeded", // False: last backup failed
 	}, false},
@@ -151,7 +152,7 @@ var postgresCRKinds = []struct {
 	// versioned types that drift), so unknown archiv/backup/wal-ish
 	// types keep the bare substring net here: the check is
 	// detection-only and a missed stall is the expensive failure.
-	{"EverestDatabaseCluster", kube.GVREverestDatabaseCluster, nil, true},
+	{"EverestDatabaseCluster", k8smeta.GVREverestDatabaseCluster, nil, true},
 }
 
 var (
@@ -223,7 +224,7 @@ func init() {
 // not a documented closed enum (Everest — see postgresCRKinds), so
 // an undocumented type spelling still surfaces there. A matched
 // condition flags when its status is False past pgArchiveCondMinAge.
-func pgWALConditionUnhealthy(c kube.Condition, conds []string,
+func pgWALConditionUnhealthy(c k8smeta.Condition, conds []string,
 	bareFallback bool, now time.Time) bool {
 	if !walCondTypeMatch(c.Type, conds, bareFallback) {
 		return false

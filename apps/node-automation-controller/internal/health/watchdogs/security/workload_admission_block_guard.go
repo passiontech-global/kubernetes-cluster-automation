@@ -23,6 +23,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -246,7 +247,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 			failedCreateByObj = make(map[string]failedCreateInfo)
 			for i := range evs {
 				ev := &evs[i]
-				evTime := kube.EventTime(ev)
+				evTime := k8sevents.EventTime(ev)
 				d := now.Sub(evTime)
 				if d < 0 || d > admissionBlockEventMaxAge {
 					continue
@@ -258,7 +259,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 				key := ev.InvolvedObject.Kind + "/" + ns + "/" + ev.InvolvedObject.Name
 				start := eventStartTime(ev)
 				info, exists := failedCreateByObj[key]
-				if !exists || evTime.After(kube.EventTime(&info.latest)) {
+				if !exists || evTime.After(k8sevents.EventTime(&info.latest)) {
 					info.latest = *ev
 				}
 				if !start.IsZero() && (info.earliest.IsZero() || start.Before(info.earliest)) {
@@ -313,7 +314,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 		cooldownKey := "admblock." + cand.kind + "." + cand.ns + "." + cand.name + "." + reason
 		note := fmt.Sprintf("%s %s/%s blocked from pod creation (%s): %s",
 			cand.kind, cand.ns, cand.name, reason, msg)
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, admissionBlockEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, admissionBlockEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: cand.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "apps/v1",

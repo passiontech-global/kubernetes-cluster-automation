@@ -13,7 +13,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -92,8 +92,8 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		}}
 
 		kinds := testutil.DynListKinds()
-		kinds[kube.GVRCAPIMachineHealthCheck] = "MachineHealthCheckList"
-		kinds[kube.GVRKubeadmControlPlane] = "KubeadmControlPlaneList"
+		kinds[k8smeta.GVRCAPIMachineHealthCheck] = "MachineHealthCheckList"
+		kinds[k8smeta.GVRKubeadmControlPlane] = "KubeadmControlPlaneList"
 		dyn := testutil.NewFakeDyn(kinds, mhcBlocked, mhcFresh, kcpUnready, kcpRollout, kcpHealthy)
 		cs := fake.NewSimpleClientset()
 
@@ -158,7 +158,7 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		var denyKCP bool
 		dyn.PrependReactor("list", "kubeadmcontrolplanes", func(ktesting.Action) (bool, runtime.Object, error) {
 			if denyKCP {
-				return true, nil, apierrors.NewForbidden(kube.GVRKubeadmControlPlane.GroupResource(), "", errors.New("forbidden"))
+				return true, nil, apierrors.NewForbidden(k8smeta.GVRKubeadmControlPlane.GroupResource(), "", errors.New("forbidden"))
 			}
 			return false, nil, nil
 		})
@@ -175,7 +175,7 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		}
 
 		// Sweep 2: MHC recovers while KCP returns 403 -> resolved MHC tuple must clear.
-		if err := dyn.Tracker().Delete(kube.GVRCAPIMachineHealthCheck, "capi", "workers-mhc"); err != nil {
+		if err := dyn.Tracker().Delete(k8smeta.GVRCAPIMachineHealthCheck, "capi", "workers-mhc"); err != nil {
 			t.Fatalf("delete mhc: %v", err)
 		}
 		denyKCP = true

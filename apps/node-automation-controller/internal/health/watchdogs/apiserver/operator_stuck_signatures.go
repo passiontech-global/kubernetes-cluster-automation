@@ -13,7 +13,7 @@ package apiserver
 import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // hasStatusSignals reports whether the CR already carries reconciled
@@ -21,10 +21,10 @@ import (
 // status.phase). Used to distinguish "observedGeneration: 0 because
 // the CRD/controller does not populate it" from "never reconciled".
 func hasStatusSignals(o *unstructured.Unstructured) bool {
-	if phase, found := kube.NestedString(o.Object, "status", "phase"); found && phase != "" {
+	if phase, found := k8smeta.NestedString(o.Object, "status", "phase"); found && phase != "" {
 		return true
 	}
-	conds, found := kube.NestedSlice(o.Object, "status", "conditions")
+	conds, found := k8smeta.NestedSlice(o.Object, "status", "conditions")
 	return found && len(conds) > 0
 }
 
@@ -37,9 +37,9 @@ func hasStatusSignals(o *unstructured.Unstructured) bool {
 // status.phase, the CRD does not implement/populate
 // status.observedGeneration — do not fabricate 0 < gen.
 func staleObservedGeneration(o *unstructured.Unstructured) bool {
-	og, found := kube.NestedNumber(o.Object, "status", "observedGeneration")
+	og, found := k8smeta.NestedNumber(o.Object, "status", "observedGeneration")
 	if !found {
-		if st, ok := kube.NestedMap(o.Object, "status"); ok && len(st) > 0 {
+		if st, ok := k8smeta.NestedMap(o.Object, "status"); ok && len(st) > 0 {
 			return false
 		}
 		return 0 < o.GetGeneration()
@@ -58,7 +58,7 @@ func staleObservedGeneration(o *unstructured.Unstructured) bool {
 // if conditions exist but none carry a populated (>0) observedGeneration
 // field, returns false.
 func condObservedGenStale(o *unstructured.Unstructured) bool {
-	raw, found := kube.NestedSlice(o.Object, "status", "conditions")
+	raw, found := k8smeta.NestedSlice(o.Object, "status", "conditions")
 	if !found || len(raw) == 0 {
 		return false
 	}
@@ -69,7 +69,7 @@ func condObservedGenStale(o *unstructured.Unstructured) bool {
 		if !ok {
 			continue
 		}
-		if og, ok := kube.NestedNumber(m, "observedGeneration"); ok && og > 0 {
+		if og, ok := k8smeta.NestedNumber(m, "observedGeneration"); ok && og > 0 {
 			if !hasOG || og > maxOG {
 				maxOG = og
 			}
@@ -86,7 +86,7 @@ func condObservedGenStale(o *unstructured.Unstructured) bool {
 // parking brake honored: a spec.suspend=true object is deliberately
 // not reconciled — suspended work is parked, not stuck.
 func fluxUnsuspendedStaleGen(o *unstructured.Unstructured) bool {
-	if suspended, _ := kube.NestedBool(o.Object, "spec", "suspend"); suspended {
+	if suspended, _ := k8smeta.NestedBool(o.Object, "spec", "suspend"); suspended {
 		return false
 	}
 	return staleObservedGeneration(o)
@@ -100,7 +100,7 @@ func fluxUnsuspendedStaleGen(o *unstructured.Unstructured) bool {
 // OCI pull health lives on the generated HelmChart objects, which
 // ARE watched by the helmcharts entry).
 func helmRepoStaleGen(o *unstructured.Unstructured) bool {
-	if t, _ := kube.NestedString(o.Object, "spec", "type"); t == "oci" {
+	if t, _ := k8smeta.NestedString(o.Object, "spec", "type"); t == "oci" {
 		return false
 	}
 	return fluxUnsuspendedStaleGen(o)
@@ -112,7 +112,7 @@ func helmRepoStaleGen(o *unstructured.Unstructured) bool {
 // stamps status.conditions on its first reconcile pass, so an absent
 // or empty list means it never picked the object up (operator-watchdog-targets).
 func noStatusConditions(o *unstructured.Unstructured) bool {
-	conds, found := kube.NestedSlice(o.Object, "status", "conditions")
+	conds, found := k8smeta.NestedSlice(o.Object, "status", "conditions")
 	return !found || len(conds) == 0
 }
 
@@ -120,7 +120,7 @@ func noStatusConditions(o *unstructured.Unstructured) bool {
 // types that report a status.phase (ArgoCD): an absent/empty phase
 // means the operator never touched the object (operator-watchdog-targets).
 func emptyStatusPhase(o *unstructured.Unstructured) bool {
-	phase, found := kube.NestedString(o.Object, "status", "phase")
+	phase, found := k8smeta.NestedString(o.Object, "status", "phase")
 	return !found || phase == ""
 }
 
@@ -160,12 +160,12 @@ func farRemediationStuck(o *unstructured.Unstructured) bool {
 	if o.GetAnnotations()["remediation.medik8s.io/nhc-timed-out"] == "" {
 		return false
 	}
-	cond, ok := kube.ConditionOf(o.Object, "Succeeded")
+	cond, ok := k8smeta.ConditionOf(o.Object, "Succeeded")
 	if ok && cond.Status == "True" {
 		return false
 	}
 	if ok && cond.Status == "False" {
-		if proc, procOK := kube.ConditionOf(o.Object, "Processing"); procOK && proc.Status == "False" {
+		if proc, procOK := k8smeta.ConditionOf(o.Object, "Processing"); procOK && proc.Status == "False" {
 			return false
 		}
 	}
@@ -177,10 +177,10 @@ func farRemediationStuck(o *unstructured.Unstructured) bool {
 // parks reconciliation deliberately — paused clusters are parked,
 // not stuck (operator-workqueue-watchdog).
 func perconaUnpausedStaleGen(o *unstructured.Unstructured) bool {
-	if paused, _ := kube.NestedBool(o.Object, "spec", "pause"); paused {
+	if paused, _ := k8smeta.NestedBool(o.Object, "spec", "pause"); paused {
 		return false
 	}
-	if mode, _ := kube.NestedString(o.Object, "spec", "mode"); mode == "paused" {
+	if mode, _ := k8smeta.NestedString(o.Object, "spec", "mode"); mode == "paused" {
 		return false
 	}
 	return staleObservedGeneration(o)

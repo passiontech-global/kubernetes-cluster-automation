@@ -23,6 +23,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -189,7 +190,7 @@ func TestPatchLinkerdTemplateRolloutGoneFromCensus(t *testing.T) {
 	pod := patchPod("apps", "api-x1", "ReplicaSet", "api-rs")
 	cs := fake.NewSimpleClientset(rs)
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRArgoRollout] = "RolloutList"
+	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(kinds))
 	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
@@ -435,7 +436,7 @@ func TestMergeTemplateAnnos(t *testing.T) {
 		case *batchv1.CronJob:
 			return w.Spec.JobTemplate.Spec.Template.Annotations
 		case *unstructured.Unstructured:
-			m, _ := kube.NestedStringMap(w.Object, "spec", "template", "metadata", "annotations")
+			m, _ := k8smeta.NestedStringMap(w.Object, "spec", "template", "metadata", "annotations")
 			return m
 		default:
 			return nil

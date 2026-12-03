@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -257,9 +258,9 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "event")
-	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "deployment-rollout-wedge-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -379,8 +380,8 @@ func (p *deploymentRolloutWedgeCheck) emitAntiAffinityWedgeEvent(
 ) {
 	key := d.Namespace + "/" + d.Name
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "antiaffinity/"+key)
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventHealed, ck, rolloutWedgeEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("deploy-antiaffinity."+d.Name, key, now),
+	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventHealed, ck, rolloutWedgeEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("deploy-antiaffinity."+d.Name, key, now),
 		Namespace: d.Namespace,
 		Reason:    "DeploymentAntiAffinityWedge",
 		Note: fmt.Sprintf(

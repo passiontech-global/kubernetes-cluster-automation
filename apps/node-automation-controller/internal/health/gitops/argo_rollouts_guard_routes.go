@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -29,7 +30,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	rolloutByKey map[string]*unstructured.Unstructured,
 	claimedCanarySvcs map[string]bool,
 ) ([]argoRollOrphanRouteCandidate, bool) {
-	routes, err := c.SafeAllUnstructured(ctx, kube.GVRHTTPRoute)
+	routes, err := c.SafeAllUnstructured(ctx, k8smeta.GVRHTTPRoute)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, false
@@ -78,7 +79,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 			continue
 		}
 
-		rawRules, found := kube.NestedSlice(rt.Object, "spec", "rules")
+		rawRules, found := k8smeta.NestedSlice(rt.Object, "spec", "rules")
 		if !found || len(rawRules) == 0 {
 			continue
 		}
@@ -108,7 +109,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 		rep.Emit(argoRollUnhealthyGauge, "HTTPRoute/"+ns+"/"+name+"/"+argoRollReasonOrphanCanaryWT,
 			[]string{ns, "HTTPRoute", name, argoRollReasonOrphanCanaryWT},
 			fmt.Sprintf("HTTPRoute %s/%s routes weight>0 to orphaned 0-endpoint canary Service(s) [%s]", ns, name, strings.Join(orphanCanaries, ",")))
-		c.emitWarning(ctx, log, now, argoRollEventOrphanRoute, kube.GVRHTTPRoute.GroupVersion().String(), "HTTPRoute", ns, name, rt.GetUID(),
+		c.emitWarning(ctx, log, now, argoRollEventOrphanRoute, k8smeta.GVRHTTPRoute.GroupVersion().String(), "HTTPRoute", ns, name, rt.GetUID(),
 			fmt.Sprintf("HTTPRoute %s/%s retains non-zero canary weight on orphaned 0-endpoint Service(s): %s", ns, name, strings.Join(orphanCanaries, ", ")))
 		candidates = append(candidates, argoRollOrphanRouteCandidate{
 			route:      rt,
@@ -347,7 +348,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 			FluxKind:      "httproute",
 			FluxKey:       ns + "/" + name,
 		}, func(pctx context.Context) error {
-			_, err := c.Dyn.Resource(kube.GVRHTTPRoute).Namespace(ns).Patch(
+			_, err := c.Dyn.Resource(k8smeta.GVRHTTPRoute).Namespace(ns).Patch(
 				pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{},
 			)
 			return err
@@ -361,7 +362,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 		}
 		if executed {
 			c.Heals.Stamp(healKey, now)
-			c.InvalidateUnstructuredGVR(ctx, kube.GVRHTTPRoute)
+			c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRHTTPRoute)
 			log.Info("ACTION: reset orphaned canary HTTPRoute weights to 100/0",
 				"httproute", ns+"/"+name, "canaryServices", cand.canarySvcs)
 		}

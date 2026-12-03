@@ -38,6 +38,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -122,7 +123,7 @@ func NewCloudCNINATGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudCNIEventCooldown, cloudCNIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudCNINATGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudCNIEventCooldown, cloudCNIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudCNINATGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []cloudCNIFinding
@@ -450,9 +451,9 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 	return findings
 }
 
-func (c *cloudCNINATGuardCheck) emitWarning(ctx context.Context, em *kube.EventEmitter, f cloudCNIFinding) bool {
+func (c *cloudCNINATGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f cloudCNIFinding) bool {
 	cdKey := "cloudcninat." + f.component + "." + f.target + "." + f.reason
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: cmp.Or(f.ns, metav1.NamespaceSystem),
 		Regarding: f.regarding,
 		Reason:    cloudCNIEventReason,

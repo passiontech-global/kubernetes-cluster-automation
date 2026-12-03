@@ -26,6 +26,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -133,7 +134,7 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 			cooldownKey := "podresize." + pod.Namespace + "." + pod.Name + "." + reason
 			note := fmt.Sprintf("Pod %s stuck in resize (%s/%s): %s",
 				podKey, cond.Type, cond.Reason, cond.Message)
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, podResizeEventCooldown, now, kube.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, podResizeEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: pod.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

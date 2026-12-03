@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -92,7 +93,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	if len(pendingByKey) > 0 {
 		for i := range preemptedEvents {
 			ev := &preemptedEvents[i]
-			d := now.Sub(kube.EventTime(ev))
+			d := now.Sub(k8sevents.EventTime(ev))
 			if d < 0 || d > schedulerPreemptionLoopWindow {
 				continue
 			}
@@ -213,7 +214,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 		regarding := preemptionRegardingRef(t, jobByKey, depByKey, stsByKey)
 		cdKey := "preemptionloop." + t.ns + "." + t.kind + "." + t.workload
 		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.preemptionEventCooldown, cdKey,
-			schedulerPreemptionEventCooldown, now, kube.WarningEvent{
+			schedulerPreemptionEventCooldown, now, k8sevents.WarningEvent{
 				Namespace:         t.ns,
 				Regarding:         regarding,
 				Reason:            schedulerPreemptionEventReason,

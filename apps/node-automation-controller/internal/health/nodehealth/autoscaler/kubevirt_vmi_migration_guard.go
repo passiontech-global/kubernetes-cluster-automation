@@ -44,6 +44,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -229,7 +231,7 @@ func (c *kubevirtGuardCheck) evaluateMigration(
 	mig *unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) (kubevirtFinding, bool) {
-	phase, _ := kube.NestedString(mig.Object, "status", "phase")
+	phase, _ := k8smeta.NestedString(mig.Object, "status", "phase")
 	if !kubevirtActiveMigrationPhases[phase] {
 		return kubevirtFinding{}, false
 	}
@@ -251,7 +253,7 @@ func (c *kubevirtGuardCheck) evaluateMigration(
 		return kubevirtFinding{}, false
 	}
 
-	vmiName, _ := kube.NestedString(mig.Object, "spec", "vmiName")
+	vmiName, _ := k8smeta.NestedString(mig.Object, "spec", "vmiName")
 	return kubevirtFinding{
 		apiVersion: kubevirtGVRVMIMigration.GroupVersion().String(),
 		kind:       "VirtualMachineInstanceMigration",
@@ -266,7 +268,7 @@ func (c *kubevirtGuardCheck) evaluateMigration(
 }
 
 func kubevirtMigrationSince(mig *unstructured.Unstructured) time.Time {
-	pts, found := kube.NestedSlice(mig.Object, "status", "phaseTransitionTimestamps")
+	pts, found := k8smeta.NestedSlice(mig.Object, "status", "phaseTransitionTimestamps")
 	var latest time.Time
 	if found {
 		for _, raw := range pts {
@@ -321,11 +323,11 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 	vmiNodes := map[string]bool{}
 	for i := range vmis {
 		vmi := &vmis[i]
-		phase, _ := kube.NestedString(vmi.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(vmi.Object, "status", "phase")
 		if strings.EqualFold(phase, "Succeeded") || strings.EqualFold(phase, "Failed") {
 			continue
 		}
-		nodeName, _ := kube.NestedString(vmi.Object, "status", "nodeName")
+		nodeName, _ := k8smeta.NestedString(vmi.Object, "status", "nodeName")
 		if nodeName == "" {
 			continue
 		}
@@ -395,7 +397,7 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 }
 
 func kubevirtVMINotLiveMigratable(vmi *unstructured.Unstructured) bool {
-	for _, c := range kube.Conditions(vmi.Object, "status", "conditions") {
+	for _, c := range k8smeta.Conditions(vmi.Object, "status", "conditions") {
 		if c.Type == "LiveMigratable" && strings.EqualFold(c.Status, "False") {
 			return true
 		}
@@ -440,7 +442,7 @@ func kubevirtDedupAndSort(findings []kubevirtFinding) []kubevirtFinding {
 
 func (c *kubevirtGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f kubevirtFinding) {
 	cdKey := "kubevirt." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kubevirtEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kubevirtEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,

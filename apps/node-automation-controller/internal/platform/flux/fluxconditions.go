@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -60,10 +61,10 @@ func FluxArtifactFailMessage(message string) bool {
 func FluxArtifactStale(o *unstructured.Unstructured, now time.Time,
 	minAge time.Duration) bool {
 
-	if suspended, _ := kube.NestedBool(o.Object, "spec", "suspend"); suspended {
+	if suspended, _ := k8smeta.NestedBool(o.Object, "spec", "suspend"); suspended {
 		return false
 	}
-	c, ok := kube.ConditionOf(o.Object, "Ready")
+	c, ok := k8smeta.ConditionOf(o.Object, "Ready")
 	if !ok || c.Status != "False" {
 		return false
 	}
@@ -82,13 +83,13 @@ func FluxArtifactStale(o *unstructured.Unstructured, now time.Time,
 // artifact nudge actually lands on (helmrelease-unlocker's healer
 // and health/gitops' source-freshness probe share it).
 var FluxSourceGVRs = map[string]schema.GroupVersionResource{
-	"HelmChart":      kube.GVRFluxHelmChart,
-	"GitRepository":  kube.GVRFluxGitRepository,
-	"HelmRepository": kube.GVRFluxHelmRepository,
-	"OCIRepository":  kube.GVRFluxOCIRepository,
+	"HelmChart":      k8smeta.GVRFluxHelmChart,
+	"GitRepository":  k8smeta.GVRFluxGitRepository,
+	"HelmRepository": k8smeta.GVRFluxHelmRepository,
+	"OCIRepository":  k8smeta.GVRFluxOCIRepository,
 	// Bucket is a first-class v1 source kind — a Kustomization or HR
 	// sourcing artifacts from an S3/GCS bucket needs the same nudge.
-	"Bucket": kube.GVRFluxBucket,
+	"Bucket": k8smeta.GVRFluxBucket,
 }
 
 // FluxSourceGVR resolves a sourceRef kind to its GVR.
@@ -104,19 +105,19 @@ func FluxSourceGVR(kind string) (schema.GroupVersionResource, bool) {
 // convention). ok=false when the object carries no resolvable
 // sourceRef.
 func FluxConsumerSourceRef(o *unstructured.Unstructured) (kind, ns, name string, ok bool) {
-	kind, _ = kube.NestedString(o.Object, "spec", "sourceRef", "kind")
-	name, _ = kube.NestedString(o.Object, "spec", "sourceRef", "name")
-	ns, _ = kube.NestedString(o.Object, "spec", "sourceRef", "namespace")
+	kind, _ = k8smeta.NestedString(o.Object, "spec", "sourceRef", "kind")
+	name, _ = k8smeta.NestedString(o.Object, "spec", "sourceRef", "name")
+	ns, _ = k8smeta.NestedString(o.Object, "spec", "sourceRef", "namespace")
 	if kind == "" || name == "" {
-		kind, _ = kube.NestedString(o.Object, "spec", "chartRef", "kind")
-		name, _ = kube.NestedString(o.Object, "spec", "chartRef", "name")
-		ns, _ = kube.NestedString(o.Object, "spec", "chartRef", "namespace")
+		kind, _ = k8smeta.NestedString(o.Object, "spec", "chartRef", "kind")
+		name, _ = k8smeta.NestedString(o.Object, "spec", "chartRef", "name")
+		ns, _ = k8smeta.NestedString(o.Object, "spec", "chartRef", "namespace")
 		if kind == "" || name == "" {
-			kind, _ = kube.NestedString(
+			kind, _ = k8smeta.NestedString(
 				o.Object, "spec", "chart", "spec", "sourceRef", "kind")
-			name, _ = kube.NestedString(
+			name, _ = k8smeta.NestedString(
 				o.Object, "spec", "chart", "spec", "sourceRef", "name")
-			ns, _ = kube.NestedString(
+			ns, _ = k8smeta.NestedString(
 				o.Object, "spec", "chart", "spec", "sourceRef", "namespace")
 		}
 	}

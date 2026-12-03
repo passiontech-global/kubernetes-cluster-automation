@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -244,13 +245,13 @@ func ingressTargetsNginx(
 
 func emitIngressNginxEvent(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	eventNS string,
 	regarding corev1.ObjectReference,
 	cooldownKey string,
 	note string,
 ) {
-	em.Emit(ctx, cooldownKey, kube.WarningEvent{
+	em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: regarding,
 		Reason:    ingressNginxEventReason,

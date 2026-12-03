@@ -40,6 +40,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -187,7 +189,7 @@ func (c *volsyncDRRPOGuardCheck) auditVolSyncObjects(
 		if obj.GetDeletionTimestamp() != nil {
 			continue
 		}
-		if paused, ok := kube.NestedBool(obj.Object, "spec", "paused"); ok && paused {
+		if paused, ok := k8smeta.NestedBool(obj.Object, "spec", "paused"); ok && paused {
 			continue
 		}
 		ns, name := obj.GetNamespace(), obj.GetName()
@@ -197,9 +199,9 @@ func (c *volsyncDRRPOGuardCheck) auditVolSyncObjects(
 		}
 
 		// 1. RPO breach check.
-		schedule, _ := kube.NestedString(obj.Object, "spec", "trigger", "schedule")
-		manual, _ := kube.NestedString(obj.Object, "spec", "trigger", "manual")
-		lastSync, hasLastSync := kube.NestedTime(obj.Object, "status", "lastSyncTime")
+		schedule, _ := k8smeta.NestedString(obj.Object, "spec", "trigger", "schedule")
+		manual, _ := k8smeta.NestedString(obj.Object, "spec", "trigger", "manual")
+		lastSync, hasLastSync := k8smeta.NestedTime(obj.Object, "status", "lastSyncTime")
 		threshold := volsyncRPOThreshold(schedule)
 
 		rpoBreached := false
@@ -286,8 +288,8 @@ func (c *volsyncDRRPOGuardCheck) auditMoverJobs(
 			[]string{j.Namespace, "Job", j.Name, volsyncReasonMoverStuck}, detail)
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 			probefw.SelfHealKey(CheckNameVolSyncDRRPOGuard, "ev/"+gk),
-			volsyncEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("volsync-mover-"+j.Name, gk, now),
+			volsyncEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("volsync-mover-"+j.Name, gk, now),
 				Namespace: j.Namespace,
 				Reason:    volsyncEventMoverStuck,
 				Note:      detail,
@@ -316,8 +318,8 @@ func (c *volsyncDRRPOGuardCheck) emitVolSyncWarning(
 		apiVer = volsyncReplicationSourceGVR.Group + "/" + volsyncReplicationSourceGVR.Version
 	}
 	ck := probefw.SelfHealKey(CheckNameVolSyncDRRPOGuard, "ev/"+reason+"/"+kind+"/"+ns+"/"+name)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, volsyncEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("volsync-"+name, ck, now),
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, volsyncEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("volsync-"+name, ck, now),
 		Namespace: ns,
 		Reason:    reason,
 		Note:      note,
@@ -460,10 +462,10 @@ func volsyncDetectSustainedSyncFailure(
 ) (bool, string) {
 	ns, name := obj.GetNamespace(), obj.GetName()
 	lk := kind + "/" + ns + "/" + name
-	latestRes, _ := kube.NestedString(obj.Object, "status", "latestMoverStatus", "result")
+	latestRes, _ := k8smeta.NestedString(obj.Object, "status", "latestMoverStatus", "result")
 	moverFailed := volsyncIsFailedMoverResult(latestRes)
 
-	conds := kube.Conditions(obj.Object, "status", "conditions")
+	conds := k8smeta.Conditions(obj.Object, "status", "conditions")
 	for _, cond := range conds {
 		if cond.Type != "Synchronizing" {
 			continue

@@ -16,6 +16,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -37,7 +38,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 	// full 5m window (>=2 sweep cycles) and the pod must outlive
 	// startup churn before it can be called gray-failed.
 	if pod.Status.Phase != corev1.PodRunning ||
-		!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, linkerdOutlierPodMinAge) {
+		!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, linkerdOutlierPodMinAge) {
 		return
 	}
 	if !probefw.Persisted(&p.seen,

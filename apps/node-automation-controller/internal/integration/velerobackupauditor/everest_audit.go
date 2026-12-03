@@ -17,7 +17,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // ---------------------------------------------------------------------------
@@ -45,8 +45,8 @@ var everestDBBackupAudit = dbBackupAudit{
 		ns, name := dc.GetNamespace(), dc.GetName()
 		// Only clusters that opted into backups AND are not paused —
 		// a paused cluster's stale backups are deliberate, not rot.
-		enabled, _ := kube.NestedBool(dc.Object, "spec", "backup", "enabled")
-		paused, _ := kube.NestedBool(dc.Object, "spec", "paused")
+		enabled, _ := k8smeta.NestedBool(dc.Object, "spec", "backup", "enabled")
+		paused, _ := k8smeta.NestedBool(dc.Object, "spec", "paused")
 		return ns, name, !enabled || paused
 	},
 	reasons:      everestBackupReasons,
@@ -89,14 +89,14 @@ func everestBackupReasons(backups []*unstructured.Unstructured,
 	var reasons []string
 
 	// failed — the LATEST backup ended Failed.
-	if state, _ := kube.NestedString(
+	if state, _ := k8smeta.NestedString(
 		sorted[0].Object, "status", "state"); state == "Failed" {
 		reasons = append(reasons, "failed")
 	}
 
 	// stuck — ANY backup wedged in Running/Starting past 6h.
 	for _, b := range sorted {
-		state, _ := kube.NestedString(b.Object, "status", "state")
+		state, _ := k8smeta.NestedString(b.Object, "status", "state")
 		if state != "Running" && state != "Starting" {
 			continue
 		}
@@ -110,11 +110,11 @@ func everestBackupReasons(backups []*unstructured.Unstructured,
 	// measured from status.completionTime when present (the moment
 	// the restorable point actually landed), else creationTimestamp.
 	for _, b := range sorted {
-		state, _ := kube.NestedString(b.Object, "status", "state")
+		state, _ := k8smeta.NestedString(b.Object, "status", "state")
 		if state != "Succeeded" {
 			continue
 		}
-		done := kube.NestedStatusTimeOrCreated(b, "completionTime")
+		done := k8smeta.NestedStatusTimeOrCreated(b, "completionTime")
 		if now.Sub(done) > everestBackupStaleMaxAge {
 			reasons = append(reasons, "stale")
 		}
@@ -128,7 +128,7 @@ func everestBackupReasons(backups []*unstructured.Unstructured,
 // of the selfheal-alert-coverage stale check (caller-side: it needs the cluster's age).
 func everestHasSucceeded(backups []*unstructured.Unstructured) bool {
 	for _, b := range backups {
-		if state, _ := kube.NestedString(
+		if state, _ := k8smeta.NestedString(
 			b.Object, "status", "state"); state == "Succeeded" {
 			return true
 		}

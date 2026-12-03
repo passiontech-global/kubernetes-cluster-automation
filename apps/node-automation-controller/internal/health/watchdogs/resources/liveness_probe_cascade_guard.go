@@ -33,7 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -141,7 +141,7 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		evTime := livenessCascadeEventTime(ev)
-		if evTime.IsZero() || evTime.Sub(now) > livenessCascadeMaxSkewTolerance || kube.AgeAtLeast(evTime, now, livenessCascadeWindow) {
+		if evTime.IsZero() || evTime.Sub(now) > livenessCascadeMaxSkewTolerance || k8sevents.AgeAtLeast(evTime, now, livenessCascadeWindow) {
 			continue
 		}
 		podKey := ev.InvolvedObject.Namespace + "/" + ev.InvolvedObject.Name
@@ -325,7 +325,7 @@ func (c *livenessCascadeGuardCheck) observeRestart(
 
 	kept := st.hits[:0]
 	for _, h := range st.hits {
-		if kube.AgeAtLeast(h.at, now, livenessCascadeWindow) {
+		if k8sevents.AgeAtLeast(h.at, now, livenessCascadeWindow) {
 			continue
 		}
 		kept = append(kept, h)
@@ -339,7 +339,7 @@ func (c *livenessCascadeGuardCheck) observeRestart(
 	}
 	// Fresh pod (<5m) already carrying restarts inside the window.
 	return cs.RestartCount > 0 && !pod.CreationTimestamp.IsZero() &&
-		!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, livenessCascadeWindow)
+		!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, livenessCascadeWindow)
 }
 
 func livenessCascadeRecentTermination(cs corev1.ContainerStatus, now time.Time) bool {
@@ -348,7 +348,7 @@ func livenessCascadeRecentTermination(cs corev1.ContainerStatus, now time.Time) 
 		return false
 	}
 	fin := term.FinishedAt.Time
-	return fin.Sub(now) <= livenessCascadeMaxSkewTolerance && !kube.AgeAtLeast(fin, now, livenessCascadeWindow)
+	return fin.Sub(now) <= livenessCascadeMaxSkewTolerance && !k8sevents.AgeAtLeast(fin, now, livenessCascadeWindow)
 }
 
 func livenessCascadeEventTime(ev *corev1.Event) time.Time {

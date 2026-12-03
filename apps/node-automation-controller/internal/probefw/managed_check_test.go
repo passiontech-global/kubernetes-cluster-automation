@@ -15,7 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 func TestManagedCheckGaugeAndAbortPreservesLedgers(t *testing.T) {
@@ -100,7 +100,7 @@ func TestManagedCheckFirstSeenAndHeavyCadenceAndEvents(t *testing.T) {
 		Run: func(ctx context.Context, sc *SweepContext) Result {
 			runs++
 			if trigger && sc.Persisted("sig1") {
-				sc.Events.Emit(ctx, "ev.sig1", kube.WarningEvent{
+				sc.Events.Emit(ctx, "ev.sig1", k8sevents.WarningEvent{
 					Namespace: "default",
 					Regarding: corev1.ObjectReference{
 						Kind: "Pod", Namespace: "default", Name: "p1",

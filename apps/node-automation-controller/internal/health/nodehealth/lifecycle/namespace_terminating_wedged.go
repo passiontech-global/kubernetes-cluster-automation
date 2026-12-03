@@ -27,6 +27,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -293,7 +294,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			// prefers the metadata client and paginates to completion;
 			// nil-client / 406 / unregistered-scheme fall back to the
 			// typed or dynamic client, never on a real API failure.
-			items, lerr := kube.ListPartialOrFallback(ctx,
+			items, lerr := k8smeta.ListPartialOrFallback(ctx,
 				p.Meta, p.CS, p.Dyn, gvr, nsName,
 				metav1.ListOptions{
 					Limit:           kube.DefaultListPageSize,
@@ -494,7 +495,7 @@ func (p *namespaceTerminatingWedgedCheck) ownerGone(ctx context.Context,
 			// incarnation — the referenced one IS gone (the
 			// OwnerGone UID-match contract, applied to the dynamic
 			// read the typed whitelist cannot reach).
-			o, err := p.Unstructured(ctx, kube.GVRArgoRollout, ns, dref.Name)
+			o, err := p.Unstructured(ctx, k8smeta.GVRArgoRollout, ns, dref.Name)
 			switch {
 			case err != nil:
 				return false

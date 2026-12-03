@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -167,7 +168,7 @@ func nhcCR(name string, pauseRequests []string) *unstructured.Unstructured {
 		fields["spec"] = map[string]any{"pauseRequests": reqs}
 	}
 	return testutil.Unstructured(
-		kube.GVRNodeHealthCheck.GroupVersion().WithKind("NodeHealthCheck"),
+		k8smeta.GVRNodeHealthCheck.GroupVersion().WithKind("NodeHealthCheck"),
 		"", name, fields)
 }
 
@@ -245,14 +246,14 @@ func TestStormGateNHCPauseReleaseClearsStamp(t *testing.T) {
 	}
 
 	// Release the pause — the next sweep clears the stamp.
-	if _, err := dyn.Resource(kube.GVRNodeHealthCheck).
+	if _, err := dyn.Resource(k8smeta.GVRNodeHealthCheck).
 		Update(ctx, nhcCR("nhc", nil), metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	obj, err := dyn.Resource(kube.GVRNodeHealthCheck).
+	obj, err := dyn.Resource(k8smeta.GVRNodeHealthCheck).
 		Get(ctx, "nhc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -262,7 +263,7 @@ func TestStormGateNHCPauseReleaseClearsStamp(t *testing.T) {
 	}
 
 	// A NEW pause starts fresh — no immediate warning.
-	if _, err := dyn.Resource(kube.GVRNodeHealthCheck).
+	if _, err := dyn.Resource(k8smeta.GVRNodeHealthCheck).
 		Update(ctx, nhcCR("nhc", []string{"again"}), metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -284,20 +285,20 @@ func TestStormGateNHCCRDAbsentIsClear(t *testing.T) {
 		testutil.Node("n1", corev1.ConditionTrue, nil),
 		deschedulerDeploy(1, nil))
 	dyn := testutil.NewFakeDyn(map[schema.GroupVersionResource]string{
-		kube.GVRNodeHealthCheck: "NodeHealthCheckList",
+		k8smeta.GVRNodeHealthCheck: "NodeHealthCheckList",
 		// The reconcile continues into the maintenance mutex after
 		// the probe — the fake needs every GVR that later List
 		// touches registered or it panics before any reactor runs.
-		kube.AutopilotPlanGVR:          "PlanList",
-		kube.GVRSelfNodeRemediation:    "SelfNodeRemediationList",
-		kube.GVRFenceAgentsRemediation: "FenceAgentsRemediationList",
-		kube.GVRNodeMaintenance:        "NodeMaintenanceList",
+		k8smeta.AutopilotPlanGVR:          "PlanList",
+		k8smeta.GVRSelfNodeRemediation:    "SelfNodeRemediationList",
+		k8smeta.GVRFenceAgentsRemediation: "FenceAgentsRemediationList",
+		k8smeta.GVRNodeMaintenance:        "NodeMaintenanceList",
 	})
 	dyn.PrependReactor("list", "nodehealthchecks",
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, &meta.NoKindMatchError{
 				GroupKind: schema.GroupKind{
-					Group: kube.GVRNodeHealthCheck.Group, Kind: "NodeHealthCheck"},
+					Group: k8smeta.GVRNodeHealthCheck.Group, Kind: "NodeHealthCheck"},
 			}
 		})
 	rec := events.NewFakeRecorder(16)
@@ -402,7 +403,7 @@ func TestStormGateNHCPauseFreshStampsFirstSeen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	obj, err := dyn.Resource(kube.GVRNodeHealthCheck).
+	obj, err := dyn.Resource(k8smeta.GVRNodeHealthCheck).
 		Get(ctx, "nhc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)

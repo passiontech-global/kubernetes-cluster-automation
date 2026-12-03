@@ -18,7 +18,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -32,8 +33,8 @@ func (p *gatewayRouteHealthCheck) emitGatewayWarning(
 	ns, name := obj.GetNamespace(), obj.GetName()
 	kind := obj.GetKind()
 	ck := probefw.SelfHealKey(CheckNameGatewayRouteHealth, "ev/"+reason+"/"+kind+"/"+ns+"/"+name)
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown, ck, gwConflictEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("gw."+reason+"."+name, kind+"/"+ns+"/"+name, now),
+	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown, ck, gwConflictEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("gw."+reason+"."+name, kind+"/"+ns+"/"+name, now),
 		Namespace: ns,
 		Reason:    reason,
 		Note:      note,
@@ -49,7 +50,7 @@ func (p *gatewayRouteHealthCheck) emitGatewayWarning(
 }
 
 func gatewayAllCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRef {
-	listeners, found := kube.NestedSlice(gw.Object, "spec", "listeners")
+	listeners, found := k8smeta.NestedSlice(gw.Object, "spec", "listeners")
 	if !found {
 		return nil
 	}
@@ -60,22 +61,22 @@ func gatewayAllCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRef {
 		if !ok {
 			continue
 		}
-		refs, _ := kube.NestedSlice(lm, "tls", "certificateRefs")
+		refs, _ := k8smeta.NestedSlice(lm, "tls", "certificateRefs")
 		for _, r := range refs {
 			rm, ok := r.(map[string]any)
 			if !ok {
 				continue
 			}
-			group, _ := kube.NestedString(rm, "group")
-			kind, _ := kube.NestedString(rm, "kind")
+			group, _ := k8smeta.NestedString(rm, "group")
+			kind, _ := k8smeta.NestedString(rm, "kind")
 			if (group != "" && group != "core") || (kind != "" && kind != "Secret") {
 				continue
 			}
-			name, _ := kube.NestedString(rm, "name")
+			name, _ := k8smeta.NestedString(rm, "name")
 			if name == "" {
 				continue
 			}
-			ns, _ := kube.NestedString(rm, "namespace")
+			ns, _ := k8smeta.NestedString(rm, "namespace")
 			if ns == "" {
 				ns = gwNS
 			}
@@ -253,7 +254,7 @@ type routeParentTuple struct {
 }
 
 func httpRouteParentTuples(route *unstructured.Unstructured) []routeParentTuple {
-	refs, found := kube.NestedSlice(route.Object, "spec", "parentRefs")
+	refs, found := k8smeta.NestedSlice(route.Object, "spec", "parentRefs")
 	if !found {
 		return nil
 	}
@@ -263,28 +264,28 @@ func httpRouteParentTuples(route *unstructured.Unstructured) []routeParentTuple 
 		if !ok {
 			continue
 		}
-		group, _ := kube.NestedString(rm, "group")
-		kind, _ := kube.NestedString(rm, "kind")
+		group, _ := k8smeta.NestedString(rm, "group")
+		kind, _ := k8smeta.NestedString(rm, "kind")
 		if (group != "" && group != "gateway.networking.k8s.io") ||
 			(kind != "" && kind != "Gateway") {
 			continue
 		}
-		name, _ := kube.NestedString(rm, "name")
+		name, _ := k8smeta.NestedString(rm, "name")
 		if name == "" {
 			continue
 		}
-		ns, _ := kube.NestedString(rm, "namespace")
+		ns, _ := k8smeta.NestedString(rm, "namespace")
 		if ns == "" {
 			ns = route.GetNamespace()
 		}
-		sec, _ := kube.NestedString(rm, "sectionName")
+		sec, _ := k8smeta.NestedString(rm, "sectionName")
 		out = append(out, routeParentTuple{gw: ns + "/" + name, section: sec})
 	}
 	return out
 }
 
 func httpRouteHostnames(route *unstructured.Unstructured) []string {
-	raw, found := kube.NestedSlice(route.Object, "spec", "hostnames")
+	raw, found := k8smeta.NestedSlice(route.Object, "spec", "hostnames")
 	if !found || len(raw) == 0 {
 		return []string{"*"}
 	}
@@ -301,7 +302,7 @@ func httpRouteHostnames(route *unstructured.Unstructured) []string {
 }
 
 func httpRoutePaths(route *unstructured.Unstructured) []string {
-	rules, found := kube.NestedSlice(route.Object, "spec", "rules")
+	rules, found := k8smeta.NestedSlice(route.Object, "spec", "rules")
 	if !found || len(rules) == 0 {
 		return []string{"PathPrefix:/"}
 	}
@@ -318,7 +319,7 @@ func httpRoutePaths(route *unstructured.Unstructured) []string {
 		if !ok {
 			continue
 		}
-		matches, mfound := kube.NestedSlice(rm, "matches")
+		matches, mfound := k8smeta.NestedSlice(rm, "matches")
 		if !mfound || len(matches) == 0 {
 			add("PathPrefix:/")
 			continue
@@ -328,8 +329,8 @@ func httpRoutePaths(route *unstructured.Unstructured) []string {
 			if !ok {
 				continue
 			}
-			pt, _ := kube.NestedString(mm, "path", "type")
-			pv, _ := kube.NestedString(mm, "path", "value")
+			pt, _ := k8smeta.NestedString(mm, "path", "type")
+			pv, _ := k8smeta.NestedString(mm, "path", "value")
 			if pt == "" {
 				pt = "PathPrefix"
 			}

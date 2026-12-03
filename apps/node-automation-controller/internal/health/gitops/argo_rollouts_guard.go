@@ -30,6 +30,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -134,7 +136,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (map[string]*unstructured.Unstructured, map[string]bool, bool, bool) {
-	rollouts, err := c.SafeAllUnstructured(ctx, kube.GVRArgoRollout)
+	rollouts, err := c.SafeAllUnstructured(ctx, k8smeta.GVRArgoRollout)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil, false, false
@@ -155,7 +157,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 		r := &rollouts[i]
 		ns, name := r.GetNamespace(), r.GetName()
 		byKey[ns+"/"+name] = r
-		if cs, _ := kube.NestedString(r.Object, "spec", "strategy", "canary", "canaryService"); cs != "" {
+		if cs, _ := k8smeta.NestedString(r.Object, "spec", "strategy", "canary", "canaryService"); cs != "" {
 			claimedCanarySvcs[ns+"/"+cs] = true
 		}
 
@@ -163,9 +165,9 @@ func (c *argoRollGuardCheck) scanRollouts(
 			continue
 		}
 
-		phase, _ := kube.NestedString(r.Object, "status", "phase")
-		aborted, _ := kube.NestedBool(r.Object, "status", "abort")
-		paused, _ := kube.NestedBool(r.Object, "spec", "paused")
+		phase, _ := k8smeta.NestedString(r.Object, "status", "phase")
+		aborted, _ := k8smeta.NestedBool(r.Object, "status", "abort")
+		paused, _ := k8smeta.NestedBool(r.Object, "spec", "paused")
 
 		switch {
 		case strings.EqualFold(phase, "Degraded") || aborted || strings.EqualFold(phase, "Aborting"):
@@ -179,7 +181,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 				rep.Emit(argoRollUnhealthyGauge, "Rollout/"+ns+"/"+name+"/"+reason,
 					[]string{ns, "Rollout", name, reason},
 					fmt.Sprintf("Rollout %s/%s %s >=%s", ns, name, reason, argoRollDegradedMinAge))
-				c.emitWarning(ctx, log, now, argoRollEventRollout, kube.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
+				c.emitWarning(ctx, log, now, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
 					fmt.Sprintf("Argo Rollout %s/%s stuck in %s >=%s", ns, name, reason, argoRollDegradedMinAge))
 			}
 
@@ -190,7 +192,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 				rep.Emit(argoRollUnhealthyGauge, "Rollout/"+ns+"/"+name+"/"+argoRollReasonPausedStale,
 					[]string{ns, "Rollout", name, argoRollReasonPausedStale},
 					fmt.Sprintf("Rollout %s/%s Paused >=%s", ns, name, argoRollPausedMinAge))
-				c.emitWarning(ctx, log, now, argoRollEventRollout, kube.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
+				c.emitWarning(ctx, log, now, argoRollEventRollout, k8smeta.GVRArgoRollout.GroupVersion().String(), "Rollout", ns, name, r.GetUID(),
 					fmt.Sprintf("Argo Rollout %s/%s paused >=%s", ns, name, argoRollPausedMinAge))
 			}
 		}
@@ -200,7 +202,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 }
 
 func argoRollConditionSince(r *unstructured.Unstructured, typesWanted ...string) time.Time {
-	conds := kube.Conditions(r.Object, "status", "conditions")
+	conds := k8smeta.Conditions(r.Object, "status", "conditions")
 	for _, want := range typesWanted {
 		for _, c := range conds {
 			if c.Type == want && !c.LastTransitionTime.IsZero() {
@@ -212,7 +214,7 @@ func argoRollConditionSince(r *unstructured.Unstructured, typesWanted ...string)
 }
 
 func argoRollPausedSince(r *unstructured.Unstructured) time.Time {
-	raw, found := kube.NestedSlice(r.Object, "status", "pauseConditions")
+	raw, found := k8smeta.NestedSlice(r.Object, "status", "pauseConditions")
 	if found {
 		for _, item := range raw {
 			m, ok := item.(map[string]any)
@@ -238,7 +240,7 @@ func (c *argoRollGuardCheck) emitWarning(
 	note string,
 ) {
 	cdKey := "argoroll." + kind + "." + ns + "." + name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, argoRollEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, argoRollEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

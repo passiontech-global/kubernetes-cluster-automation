@@ -27,6 +27,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -112,15 +114,15 @@ func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
 	// List all 3 CRD families BEFORE emitting any gauges so a later list
 	// error cannot leave orphaned series in Prometheus without reconciling
 	// its GaugeLedger. Each family tolerates NotFound/NoMatch (CRD absent).
-	promotions, promErr := p.AllUnstructured(ctx, kube.GVRKargoPromotion)
+	promotions, promErr := p.AllUnstructured(ctx, k8smeta.GVRKargoPromotion)
 	if promErr != nil && !kube.IsCRDAbsent(promErr) {
 		return probefw.Result{Infra: fmt.Errorf("list kargo promotions: %w", promErr)}
 	}
-	warehouses, whErr := p.AllUnstructured(ctx, kube.GVRKargoWarehouse)
+	warehouses, whErr := p.AllUnstructured(ctx, k8smeta.GVRKargoWarehouse)
 	if whErr != nil && !kube.IsCRDAbsent(whErr) {
 		return probefw.Result{Infra: fmt.Errorf("list kargo warehouses: %w", whErr)}
 	}
-	analysisRuns, arErr := p.AllUnstructured(ctx, kube.GVRArgoAnalysisRun)
+	analysisRuns, arErr := p.AllUnstructured(ctx, k8smeta.GVRArgoAnalysisRun)
 	if arErr != nil && !kube.IsCRDAbsent(arErr) {
 		return probefw.Result{Infra: fmt.Errorf("list argo analysisruns: %w", arErr)}
 	}
@@ -131,14 +133,14 @@ func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
 	if promErr == nil {
 		for i := range promotions {
 			pr := &promotions[i]
-			phase, _ := kube.NestedString(pr.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(pr.Object, "status", "phase")
 			if !kargoPhaseStuck(phase) {
 				continue
 			}
-			if !kube.AgeAtLeast(pr.GetCreationTimestamp().Time, now, kargoPromotionStuckMinAge) {
+			if !k8sevents.AgeAtLeast(pr.GetCreationTimestamp().Time, now, kargoPromotionStuckMinAge) {
 				continue
 			}
-			stage, _ := kube.NestedString(pr.Object, "spec", "stage")
+			stage, _ := k8smeta.NestedString(pr.Object, "spec", "stage")
 			ns, name := pr.GetNamespace(), pr.GetName()
 			key := ns + "/" + name
 			promRep.Emit(kargoPromotionStuckGauge, key,
@@ -153,7 +155,7 @@ func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
 	if whErr == nil {
 		for i := range warehouses {
 			wh := &warehouses[i]
-			c, ok := kube.ConditionOf(wh.Object, "Ready")
+			c, ok := k8smeta.ConditionOf(wh.Object, "Ready")
 			if !ok || c.Status != "False" {
 				continue
 			}
@@ -178,11 +180,11 @@ func (p *kargoPromotionHealthCheck) Run(ctx context.Context) probefw.Result {
 	if arErr == nil {
 		for i := range analysisRuns {
 			ar := &analysisRuns[i]
-			phase, _ := kube.NestedString(ar.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(ar.Object, "status", "phase")
 			if !strings.EqualFold(phase, "Running") {
 				continue
 			}
-			if !kube.AgeAtLeast(ar.GetCreationTimestamp().Time, now, argoAnalysisRunStuckMinAge) {
+			if !k8sevents.AgeAtLeast(ar.GetCreationTimestamp().Time, now, argoAnalysisRunStuckMinAge) {
 				continue
 			}
 			ns, name := ar.GetNamespace(), ar.GetName()
@@ -254,7 +256,7 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		Action: "kargo-warehouse-refresh",
 		Now:    now,
 	}, func(pctx context.Context) error {
-		_, err := p.Dyn.Resource(kube.GVRKargoWarehouse).
+		_, err := p.Dyn.Resource(k8smeta.GVRKargoWarehouse).
 			Namespace(wh.GetNamespace()).Patch(pctx, wh.GetName(),
 			types.MergePatchType, patch, metav1.PatchOptions{})
 		return err

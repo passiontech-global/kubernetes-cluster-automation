@@ -20,6 +20,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -240,7 +241,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 			continue
 		}
 		condTrue[n.Name] = true
-		if age, ok := kube.AgeSince(c.LastTransitionTime.Time, now); ok &&
+		if age, ok := k8sevents.AgeSince(c.LastTransitionTime.Time, now); ok &&
 			age >= axis.condMinAge {
 			sustained[n.Name] = age
 		}

@@ -1,9 +1,10 @@
-package kube
+package k8smeta
 
 import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -318,5 +319,35 @@ func TestFindCondition(t *testing.T) {
 	}
 	if _, ok := FindCondition(conds, "Missing"); ok {
 		t.Fatal("expected Missing condition to return false")
+	}
+}
+
+func TestNestedTimeAndNestedStatusTimeOrCreated(t *testing.T) {
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	u := &unstructured.Unstructured{
+		Object: map[string]any{
+			"status": map[string]any{
+				"badTime":  "not-rfc3339",
+				"goodTime": "2026-02-03T04:05:06Z",
+			},
+		},
+	}
+	u.SetCreationTimestamp(metav1.NewTime(created))
+
+	if _, ok := NestedTime(u.Object, "status", "missing"); ok {
+		t.Fatal("expected missing time to return false")
+	}
+	if _, ok := NestedTime(u.Object, "status", "badTime"); ok {
+		t.Fatal("expected invalid time to return false")
+	}
+	if got, ok := NestedTime(u.Object, "status", "goodTime"); !ok || got.Month() != time.February {
+		t.Fatalf("NestedTime = (%v,%v)", got, ok)
+	}
+
+	if got := NestedStatusTimeOrCreated(u, "badTime", "goodTime"); got.Month() != time.February {
+		t.Fatalf("NestedStatusTimeOrCreated = %v, want Feb", got)
+	}
+	if got := NestedStatusTimeOrCreated(u, "badTime", "missing"); !got.Equal(created) {
+		t.Fatalf("NestedStatusTimeOrCreated fallback = %v, want %v", got, created)
 	}
 }

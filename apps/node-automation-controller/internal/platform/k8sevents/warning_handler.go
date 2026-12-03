@@ -8,7 +8,7 @@
 // rest.Config before the clientsets are built; the guard's dedicated
 // dynamic client reuses the shared client when it already carries the
 // filter.
-package kube
+package k8sevents
 
 import (
 	"context"

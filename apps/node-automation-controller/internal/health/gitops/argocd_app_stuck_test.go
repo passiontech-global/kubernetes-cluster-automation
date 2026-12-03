@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -145,7 +146,7 @@ func TestArgoCDAppStuckSkipsDownscaledRollout(t *testing.T) {
 		"spec": map[string]any{"replicas": int64(0)},
 	}
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRArgoRollout] = "RolloutList"
+	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds, app,
 		&unstructured.Unstructured{Object: rollout})
 	cs := fake.NewSimpleClientset()
@@ -485,7 +486,7 @@ func TestArgoCDRefreshDefersUnderMaintenance(t *testing.T) {
 	// maintenance signal AllowedUpgradeOnly still defers on — a
 	// node-scoped cordon no longer gates annotation-only nudges.
 	plan := testutil.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
 	plan.Object["status"] = map[string]any{"state": "Running"}
 	dyn := probetest.OpDyn(app, plan)
 	cordoned := testutil.Node("w1", corev1.ConditionTrue, nil)
@@ -767,7 +768,7 @@ func TestArgoCDAppStuckRolloutOverlayDownscaled(t *testing.T) {
 	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 
 	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
-	ros, err := chk.AllUnstructured(sctx, kube.GVRArgoRollout)
+	ros, err := chk.AllUnstructured(sctx, k8smeta.GVRArgoRollout)
 	if err != nil || len(ros) != 1 {
 		t.Fatalf("AllUnstructured rollouts = %d, err=%v", len(ros), err)
 	}

@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -105,7 +106,7 @@ type headlessPublishFinding struct {
 func (c *serviceEndpointsHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, svcEndpointsEventCooldown, svcEndpointsMaxEventsSweep, cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, svcEndpointsEventCooldown, svcEndpointsMaxEventsSweep, cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard), now)
 
 	var epRep, stsRep, summaryRep probefw.SweepReport
 
@@ -308,7 +309,7 @@ func countSTSNotReadyPods(sts *appsv1.StatefulSet, owned []*corev1.Pod, podsKnow
 
 func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	epFindings []endpointsOverCapFinding,
 	stsFindings []headlessPublishFinding,
 ) {
@@ -320,7 +321,7 @@ func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 		note := fmt.Sprintf(
 			"Endpoints %s/%s has %d total addresses (threshold=%d, %s=%q) — EndpointSlice migration/sharding needed",
 			f.ns, f.name, f.totalAddrs, endpointsMaxAddresses, endpointsOverCapacityAnno, f.overCapVal)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -346,7 +347,7 @@ func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 		note := fmt.Sprintf(
 			"[%s] StatefulSet %s/%s references headless Service %s with publishNotReadyAddresses=false (notReady=%d/%d pods)",
 			sevLabel, f.ns, f.stsName, f.svcName, f.notReady, f.total)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "apps/v1",

@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -99,7 +100,7 @@ func pendingPodDeadNodePVCReason(
 }
 
 func hasActiveCustomRunChild(ctx context.Context, dyn dynamic.Interface, ns string, r *unstructured.Unstructured) bool {
-	refs, found := kube.NestedSlice(r.Object, "status", "childReferences")
+	refs, found := k8smeta.NestedSlice(r.Object, "status", "childReferences")
 	if !found {
 		return false
 	}

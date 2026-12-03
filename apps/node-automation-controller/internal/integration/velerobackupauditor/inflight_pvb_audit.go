@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -49,7 +50,7 @@ func (a *veleroBackupAuditor) auditInFlightTransfers(ctx context.Context,
 	// --- Backups: mark-only gauge over the in-flight subset the
 	// sweep's single streaming Backup read already collected ---
 	for _, b := range stuckBackups {
-		phase, _ := kube.NestedString(b.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 		if phase != "InProgress" && phase != "Deleting" {
 			continue
 		}
@@ -108,7 +109,7 @@ func (a *veleroBackupAuditor) auditWedgedTransferKind(ctx context.Context,
 	err := a.veleroListEach(ctx, gvr, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			obj := &page[i]
-			phase, _ := kube.NestedString(obj.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(obj.Object, "status", "phase")
 			if phase != "InProgress" && phase != "Deleting" {
 				continue
 			}
@@ -196,13 +197,13 @@ func (a *veleroBackupAuditor) auditDataMovement(ctx context.Context) error {
 	now := a.now.Now()
 
 	for _, gvr := range []schema.GroupVersionResource{
-		kube.GVRVeleroDataUpload, kube.GVRVeleroDataDownload,
+		k8smeta.GVRVeleroDataUpload, k8smeta.GVRVeleroDataDownload,
 	} {
 		kind := gvr.Resource
 		err := a.veleroListEach(ctx, gvr, func(page []unstructured.Unstructured) error {
 			for i := range page {
 				u := &page[i]
-				phase, _ := kube.NestedString(u.Object, "status", "phase")
+				phase, _ := k8smeta.NestedString(u.Object, "status", "phase")
 				if !dataMovementStuckPhases[phase] {
 					continue
 				}
@@ -237,9 +238,9 @@ func (a *veleroBackupAuditor) auditDataMovement(ctx context.Context) error {
 // spec.node (the snapshot's node) first, status.node as the
 // older-velero fallback so pre-upgrade PVBs still resolve.
 func pvbNode(pvb *unstructured.Unstructured) string {
-	node, ok := kube.NestedString(pvb.Object, "spec", "node")
+	node, ok := k8smeta.NestedString(pvb.Object, "spec", "node")
 	if !ok || node == "" {
-		node, _ = kube.NestedString(pvb.Object, "status", "node")
+		node, _ = k8smeta.NestedString(pvb.Object, "status", "node")
 	}
 	return node
 }
@@ -248,7 +249,7 @@ func pvbNode(pvb *unstructured.Unstructured) string {
 // object: status.startTimestamp (or status.startedAt) when parseable,
 // else creationTimestamp — the same convention flagBadBackup uses.
 func inFlightSince(u *unstructured.Unstructured) time.Time {
-	return kube.NestedStatusTimeOrCreated(u, "startTimestamp", "startedAt")
+	return k8smeta.NestedStatusTimeOrCreated(u, "startTimestamp", "startedAt")
 }
 
 // cleanWedgedTransfer decides whether the transfer object's

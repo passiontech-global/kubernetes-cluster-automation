@@ -36,6 +36,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -135,13 +137,13 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	cnps, cnpBlocked, cnpErr := c.netpolLockoutListCiliumPolicies(ctx, log,
-		kube.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy")
+		k8smeta.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy")
 	if cnpErr != nil {
 		return netpolLockoutCarryOnErr(&c.emitted, cnpErr)
 	}
 
 	ccnps, ccnpBlocked, ccnpErr := c.netpolLockoutListCiliumPolicies(ctx, log,
-		kube.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy")
+		k8smeta.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy")
 	if ccnpErr != nil {
 		return netpolLockoutCarryOnErr(&c.emitted, ccnpErr)
 	}
@@ -412,7 +414,7 @@ func (c *netpolLockoutCheck) netpolLockoutEmitWarning(
 	note := fmt.Sprintf("Pods [%s]%s in namespace %s are selected by egress policies [%s] with %s%s",
 		strings.Join(shown, ","), extra, ns, strings.Join(policies, ","), reason, corrNote)
 
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, netpolLockoutEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, netpolLockoutEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

@@ -23,6 +23,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -329,7 +330,7 @@ func webhookBackendServices(snap *Snapshot) map[string][]int32 {
 	for i := range snap.CRDs {
 		if key, _, _, ok := CRDConversionServiceKey(&snap.CRDs[i]); ok {
 			port := int32(probeDefaultPort)
-			if p, found := kube.NestedInt64(snap.CRDs[i].Object,
+			if p, found := k8smeta.NestedInt64(snap.CRDs[i].Object,
 				"spec", "conversion", "webhook", "clientConfig",
 				"service", "port"); found {
 				port = int32(p)

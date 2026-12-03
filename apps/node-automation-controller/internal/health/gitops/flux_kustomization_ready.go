@@ -13,7 +13,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // fluxKustWorkloadsReady is the HealthCheckFailed corroboration:
@@ -26,7 +26,7 @@ import (
 func (p *fluxKustomizationHealthCheck) fluxKustWorkloadsReady(ctx context.Context,
 	kust *unstructured.Unstructured) bool {
 
-	entries, found := kube.NestedSlice(kust.Object, "status", "inventory", "entries")
+	entries, found := k8smeta.NestedSlice(kust.Object, "status", "inventory", "entries")
 	if !found {
 		return false
 	}
@@ -98,15 +98,15 @@ func (p *fluxKustomizationHealthCheck) fluxDeploymentReady(ctx context.Context,
 func (p *fluxKustomizationHealthCheck) fluxRolloutReady(ctx context.Context,
 	ns, name string) bool {
 
-	r, err := p.Unstructured(ctx, kube.GVRArgoRollout, ns, name)
+	r, err := p.Unstructured(ctx, k8smeta.GVRArgoRollout, ns, name)
 	if err != nil || r == nil {
 		return false
 	}
 	desired := int64(1)
-	if d, found := kube.NestedInt64(r.Object, "spec", "replicas"); found {
+	if d, found := k8smeta.NestedInt64(r.Object, "spec", "replicas"); found {
 		desired = d
 	}
-	ready, _ := kube.NestedInt64(r.Object, "status", "readyReplicas")
+	ready, _ := k8smeta.NestedInt64(r.Object, "status", "readyReplicas")
 	return ready >= desired
 }
 

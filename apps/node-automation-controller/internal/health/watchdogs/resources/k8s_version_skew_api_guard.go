@@ -30,7 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -137,8 +137,8 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	checkName := cmp.Or(c.Name, CheckNameK8sVersionSkewAPIGuard)
-	skewEM := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
-	helmEM := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
+	skewEM := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
+	helmEM := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, k8sSkewEventCooldown, k8sSkewMaxEventsSweep, checkName, now)
 
 	var skewRep, helmRep, summaryRep probefw.SweepReport
 
@@ -161,7 +161,7 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 			skewRep.Flag(k8sVersionSkewGauge, k, []string{f.node, f.reason})
 			summaryRep.Find(f.node + " (" + f.reason + ": " + f.detail + ")")
 			if !skewEM.Capped() {
-				skewEM.Emit(ctx, "skew:"+k, kube.WarningEvent{
+				skewEM.Emit(ctx, "skew:"+k, k8sevents.WarningEvent{
 					Namespace: k8sSkewEventNamespace,
 					Regarding: corev1.ObjectReference{
 						APIVersion: "v1",
@@ -192,7 +192,7 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 				if !helmEM.Capped() {
 					note := fmt.Sprintf("Helm release %s/%s manifest contains Kubernetes API %s removed in %s (target %d.%d)",
 						f.namespace, f.release, f.gvk, f.removedIn, target.major, target.minor)
-					helmEM.Emit(ctx, "helm:"+k, kube.WarningEvent{
+					helmEM.Emit(ctx, "helm:"+k, k8sevents.WarningEvent{
 						Namespace: f.namespace,
 						Regarding: corev1.ObjectReference{
 							APIVersion: "v1",

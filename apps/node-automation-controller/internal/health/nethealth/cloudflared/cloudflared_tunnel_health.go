@@ -20,6 +20,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -233,7 +234,7 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 		p.podsSeen[key] = string(pod.UID)
 		seenKeep[key] = true
 		sig := key + "/" + string(pod.UID)
-		if age, ok := kube.AgeSince(pod.CreationTimestamp.Time, now); !ok || age < cfTunnelPodMinAge {
+		if age, ok := k8sevents.AgeSince(pod.CreationTimestamp.Time, now); !ok || age < cfTunnelPodMinAge {
 			continue // young pod — the wedge evaluation waits it out
 		}
 		toProbe = append(toProbe, cfCandidate{pod: pod, key: key, sig: sig})

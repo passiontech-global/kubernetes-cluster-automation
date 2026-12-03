@@ -21,7 +21,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -454,7 +454,7 @@ func TestAuditStuckPVCReferencedKept(t *testing.T) {
 // status ("True"/"False"/"" for none), completedAgo backs
 // status.completionTime (0 omits it).
 func fjjBuildRun(ns, name, succeeded string, completedAgo time.Duration) *unstructured.Unstructured {
-	return fjjRun(kube.GVRShipwrightBuildRun, "BuildRun", ns, name, succeeded, completedAgo)
+	return fjjRun(k8smeta.GVRShipwrightBuildRun, "BuildRun", ns, name, succeeded, completedAgo)
 }
 
 // fjjRun builds one run object (PipelineRun/TaskRun/BuildRun) in the
@@ -498,7 +498,7 @@ func fjjRunExists(t *testing.T, dyn *dynamicfake.FakeDynamicClient,
 
 func fjjBuildRunExists(t *testing.T, dyn *dynamicfake.FakeDynamicClient, ns, name string) bool {
 	t.Helper()
-	return fjjRunExists(t, dyn, kube.GVRShipwrightBuildRun, ns, name)
+	return fjjRunExists(t, dyn, k8smeta.GVRShipwrightBuildRun, ns, name)
 }
 
 // Completed BuildRuns older than 24h are reaped; fresh completions,
@@ -516,7 +516,7 @@ func TestFailedJobsJanitorBuildRunTTL(t *testing.T) {
 		// testhelp GVK table covers PipelineRun only) — the
 		// table sweep lists every kind, and a non-terminal
 		// taskrun doubles as a keep-witness.
-		fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0),
+		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0),
 	)
 	j := &failedJobsJanitor{
 		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
@@ -545,11 +545,11 @@ func TestFailedJobsJanitorBuildRunTTL(t *testing.T) {
 // running/fresh/unresolved ones stay.
 func TestFailedJobsJanitorTektonRunTTL(t *testing.T) {
 	dyn := fjjDynFake(
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old-ok", "True", 30*time.Hour), // delete
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-fresh", "True", 2*time.Hour),   // keep — inside TTL
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-running", "", 0),               // keep — not terminal
-		fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-old-fail", "False", 48*time.Hour),      // delete
-		fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-running", "", 0),                       // keep — not terminal
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old-ok", "True", 30*time.Hour), // delete
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-fresh", "True", 2*time.Hour),   // keep — inside TTL
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-running", "", 0),               // keep — not terminal
+		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-old-fail", "False", 48*time.Hour),      // delete
+		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-running", "", 0),                       // keep — not terminal
 	)
 	j := &failedJobsJanitor{
 		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
@@ -558,19 +558,19 @@ func TestFailedJobsJanitorTektonRunTTL(t *testing.T) {
 	if err := j.sweepCompletedRuns(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if fjjRunExists(t, dyn, kube.GVRTektonPipelineRun, "cicd", "pr-old-ok") {
+	if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd", "pr-old-ok") {
 		t.Fatal("completed PipelineRun older than TTL must be deleted")
 	}
-	if fjjRunExists(t, dyn, kube.GVRTektonTaskRun, "cicd", "tr-old-fail") {
+	if fjjRunExists(t, dyn, k8smeta.GVRTektonTaskRun, "cicd", "tr-old-fail") {
 		t.Fatal("failed TaskRun older than TTL must be deleted")
 	}
 	for _, c := range []struct {
 		gvr  schema.GroupVersionResource
 		name string
 	}{
-		{kube.GVRTektonPipelineRun, "pr-fresh"},
-		{kube.GVRTektonPipelineRun, "pr-running"},
-		{kube.GVRTektonTaskRun, "tr-running"},
+		{k8smeta.GVRTektonPipelineRun, "pr-fresh"},
+		{k8smeta.GVRTektonPipelineRun, "pr-running"},
+		{k8smeta.GVRTektonTaskRun, "tr-running"},
 	} {
 		if !fjjRunExists(t, dyn, c.gvr, "cicd", c.name) {
 			t.Fatalf("%s %s must survive", c.gvr.Resource, c.name)
@@ -582,7 +582,7 @@ func TestFailedJobsJanitorTektonRunTTL(t *testing.T) {
 // the condition's lastTransitionTime is the finish stamp (older
 // controllers resolved runs without stamping completionTime).
 func TestFailedJobsJanitorRunTerminalFallbackTimestamp(t *testing.T) {
-	obj := fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-no-ct", "True", 0)
+	obj := fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-no-ct", "True", 0)
 	if err := unstructured.SetNestedSlice(obj.Object, []any{map[string]any{
 		"type":               "Succeeded",
 		"status":             "False",
@@ -598,7 +598,7 @@ func TestFailedJobsJanitorRunTerminalFallbackTimestamp(t *testing.T) {
 	if err := j.sweepCompletedRuns(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if fjjRunExists(t, dyn, kube.GVRTektonTaskRun, "cicd", "tr-no-ct") {
+	if fjjRunExists(t, dyn, k8smeta.GVRTektonTaskRun, "cicd", "tr-no-ct") {
 		t.Fatal("terminal TaskRun aged by lastTransitionTime must be deleted")
 	}
 }
@@ -622,7 +622,7 @@ func TestFailedJobsJanitorBuildRunCRDAbsent(t *testing.T) {
 				schema.GroupResource{Group: "shipwright.io", Resource: "buildruns"}, "x")
 		})
 	j.dyn = dyn
-	if err := j.sweepCompletedRunKind(ctx, kube.GVRShipwrightBuildRun, "buildrun"); err != nil {
+	if err := j.sweepCompletedRunKind(ctx, k8smeta.GVRShipwrightBuildRun, "buildrun"); err != nil {
 		t.Fatalf("absent Shipwright CRD must be a quiet no-op: %v", err)
 	}
 	// Absent Tekton (both GVRs 404) must not break the table sweep —
@@ -631,7 +631,7 @@ func TestFailedJobsJanitorBuildRunCRDAbsent(t *testing.T) {
 	// table covers PipelineRun only); the list reactor still 404s.
 	dyn2 := fjjDynFake(
 		fjjBuildRun("cicd", "old-ok", "True", 25*time.Hour),
-		fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
+		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
 	for _, res := range []string{"pipelineruns", "taskruns"} {
 		dyn2.PrependReactor("list", res,
 			func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -705,10 +705,10 @@ func fjjPVCExists(t *testing.T, cs *fake.Clientset, ns, name string) bool {
 func TestOrphanWorkspacePVCReaper(t *testing.T) {
 	dyn := fjjDynFake(
 		// pr-live is non-terminal (no condition) — its PVC stays.
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-live", "", 0),
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-live", "", 0),
 		// pr-done is terminal but still inside the run TTL — the
 		// workspace is already dead weight and goes now.
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-done", "True", 30*time.Minute),
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-done", "True", 30*time.Minute),
 	)
 	// Already terminating → skipped, not re-deleted.
 	terminating := fjjWorkspacePVC("cicd", "pvc-terminating", 8*time.Hour,
@@ -863,10 +863,10 @@ func TestOrphanWorkspacePVCNilDyn(t *testing.T) {
 // just-reaped PipelineRun reads "owner gone" inside one pass.
 func TestOrphanWorkspacePVCReapedAfterRunTTL(t *testing.T) {
 	dyn := fjjDynFake(
-		fjjRun(kube.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old", "True", 30*time.Hour),
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old", "True", 30*time.Hour),
 		// Registers tekton.dev/v1 TaskRun in the fake — the table
 		// sweep lists every kind.
-		fjjRun(kube.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
+		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
 	cs := fake.NewSimpleClientset(
 		fjjWorkspacePVC("cicd", "pvc-workspace", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-old")}, nil),
@@ -878,7 +878,7 @@ func TestOrphanWorkspacePVCReapedAfterRunTTL(t *testing.T) {
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if fjjRunExists(t, dyn, kube.GVRTektonPipelineRun, "cicd", "pr-old") {
+	if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd", "pr-old") {
 		t.Fatal("past-TTL PipelineRun must be reaped")
 	}
 	if fjjPVCExists(t, cs, "cicd", "pvc-workspace") {
@@ -1044,7 +1044,7 @@ func TestOrphanWorkspacePVCEphemeralClaimKept(t *testing.T) {
 func TestCompletedRunKindCappedAtFiveHundred(t *testing.T) {
 	var runs []runtime.Object
 	for i := 0; i <= failedJobsDeleteCap; i++ { // cap+1 candidates
-		runs = append(runs, fjjRun(kube.GVRTektonPipelineRun, "PipelineRun",
+		runs = append(runs, fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun",
 			"cicd", fmt.Sprintf("pr-old-%04d", i), "True", 30*time.Hour))
 	}
 	dyn := fjjDynFake(runs...)
@@ -1057,7 +1057,7 @@ func TestCompletedRunKindCappedAtFiveHundred(t *testing.T) {
 	}
 	remaining := 0
 	for i := 0; i <= failedJobsDeleteCap; i++ {
-		if fjjRunExists(t, dyn, kube.GVRTektonPipelineRun, "cicd",
+		if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd",
 			fmt.Sprintf("pr-old-%04d", i)) {
 			remaining++
 		}

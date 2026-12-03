@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -43,7 +44,7 @@ func (p *linkerdProtocolDetectionStallCheck) resolveLinkerdTemplate(ctx context.
 			return nil, false
 		}
 		if dref.Kind == "Rollout" {
-			ros, err := p.AllUnstructured(ctx, kube.GVRArgoRollout)
+			ros, err := p.AllUnstructured(ctx, k8smeta.GVRArgoRollout)
 			if err != nil {
 				log.Info("WARN: linkerd heal — rollout census failed",
 					"rollout", ns+"/"+dref.Name, "error", err)
@@ -61,7 +62,7 @@ func (p *linkerdProtocolDetectionStallCheck) resolveLinkerdTemplate(ctx context.
 					"rollout", ns+"/"+dref.Name)
 				return nil, false
 			}
-			annos, _ := kube.NestedStringMap(ro.Object,
+			annos, _ := k8smeta.NestedStringMap(ro.Object,
 				"spec", "template", "metadata", "annotations")
 			return &linkerdTemplateTarget{ro, "rollout", ns, ro.GetName(),
 				kube.EffectiveTemplateAnnos(ctx, ro, annos), false}, true

@@ -10,7 +10,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -21,18 +21,18 @@ func TestSprawlBudgetExhaustedDoesNotClaimGCd(t *testing.T) {
 	dyn := sprawlDyn()
 	for i := range sprawlMaxOrphanDeletes {
 		name := fmtName("vr-orphan", i)
-		r := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+		r := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 			"apps", name, 3*time.Hour, sprawlOwner("ReplicaSet", "gone-rs"))
-		if _, err := dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Create(t.Context(), r, metav1.CreateOptions{}); err != nil {
+		if _, err := dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").Create(t.Context(), r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	_ = objs
-	ar := testutil.Unstructured(kube.GVRArgoAnalysisRun.GroupVersion().WithKind("AnalysisRun"), "apps", "ar-done", map[string]any{
+	ar := testutil.Unstructured(k8smeta.GVRArgoAnalysisRun.GroupVersion().WithKind("AnalysisRun"), "apps", "ar-done", map[string]any{
 		"status": map[string]any{"phase": "Successful"},
 	})
 	ar.SetCreationTimestamp(metav1.NewTime(time.Now().Add(-3 * time.Hour)))
-	if _, err := dyn.Resource(kube.GVRArgoAnalysisRun).Namespace("apps").Create(t.Context(), ar, metav1.CreateOptions{}); err != nil {
+	if _, err := dyn.Resource(k8smeta.GVRArgoAnalysisRun).Namespace("apps").Create(t.Context(), ar, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 

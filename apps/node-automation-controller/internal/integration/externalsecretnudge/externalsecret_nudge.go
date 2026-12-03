@@ -45,6 +45,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -101,9 +102,9 @@ var (
 // defaults spec.secretStoreRef.kind to the namespaced SecretStore,
 // which is the common shape on these clusters.
 var (
-	clusterSecretStoreGVRs = kube.ClusterSecretStoreGVRs
-	secretStoreGVRs        = kube.SecretStoreGVRs
-	externalSecretGVRs     = kube.ExternalSecretGVRs
+	clusterSecretStoreGVRs = k8smeta.ClusterSecretStoreGVRs
+	secretStoreGVRs        = k8smeta.SecretStoreGVRs
+	externalSecretGVRs     = k8smeta.ExternalSecretGVRs
 )
 
 // esEmptyKey identifies one emitted ExternalSecretEmptyKey series —
@@ -312,7 +313,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 	for i := range stores.Items {
 		s := &stores.Items[i]
 		recordStore("ClusterSecretStore", "", s.GetName(), s)
-		c, ok := kube.ConditionOf(s.Object, "Ready")
+		c, ok := k8smeta.ConditionOf(s.Object, "Ready")
 		if !ok {
 			continue
 		}
@@ -322,7 +323,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 		for i := range namespacedStores.Items {
 			s := &namespacedStores.Items[i]
 			recordStore("SecretStore", s.GetNamespace(), s.GetName(), s)
-			c, ok := kube.ConditionOf(s.Object, "Ready")
+			c, ok := k8smeta.ConditionOf(s.Object, "Ready")
 			if !ok {
 				continue
 			}

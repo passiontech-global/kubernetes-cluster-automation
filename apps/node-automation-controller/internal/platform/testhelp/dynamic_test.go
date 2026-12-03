@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 func testDynObj(apiVersion, kind, ns, name string) *unstructured.Unstructured {
@@ -41,7 +41,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "velero Restore v1",
 			apiVersion: "velero.io/v1",
 			kind:       "Restore",
-			gvr:        kube.GVVeleroRestore,
+			gvr:        k8smeta.GVVeleroRestore,
 			ns:         "apps",
 			objName:    "restore-1",
 		},
@@ -49,7 +49,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway TLSRoute v1",
 			apiVersion: "gateway.networking.k8s.io/v1",
 			kind:       "TLSRoute",
-			gvr:        kube.GVRTLSRouteV1,
+			gvr:        k8smeta.GVRTLSRouteV1,
 			ns:         "apps",
 			objName:    "tls-v1",
 		},
@@ -57,7 +57,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway TLSRoute v1alpha3",
 			apiVersion: "gateway.networking.k8s.io/v1alpha3",
 			kind:       "TLSRoute",
-			gvr:        kube.GVRTLSRouteV1Alpha3,
+			gvr:        k8smeta.GVRTLSRouteV1Alpha3,
 			ns:         "apps",
 			objName:    "tls-v1alpha3",
 		},
@@ -65,7 +65,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway TLSRoute v1alpha2",
 			apiVersion: "gateway.networking.k8s.io/v1alpha2",
 			kind:       "TLSRoute",
-			gvr:        kube.GVRTLSRouteV1Alpha2,
+			gvr:        k8smeta.GVRTLSRouteV1Alpha2,
 			ns:         "apps",
 			objName:    "tls-v1alpha2",
 		},
@@ -73,7 +73,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway ReferenceGrant v1",
 			apiVersion: "gateway.networking.k8s.io/v1",
 			kind:       "ReferenceGrant",
-			gvr:        kube.GVRReferenceGrantV1,
+			gvr:        k8smeta.GVRReferenceGrantV1,
 			ns:         "apps",
 			objName:    "rg-v1",
 		},
@@ -81,7 +81,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway ReferenceGrant v1beta1",
 			apiVersion: "gateway.networking.k8s.io/v1beta1",
 			kind:       "ReferenceGrant",
-			gvr:        kube.GVRReferenceGrantV1Beta1,
+			gvr:        k8smeta.GVRReferenceGrantV1Beta1,
 			ns:         "apps",
 			objName:    "rg-v1beta1",
 		},
@@ -89,7 +89,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "gateway ReferenceGrant v1alpha2",
 			apiVersion: "gateway.networking.k8s.io/v1alpha2",
 			kind:       "ReferenceGrant",
-			gvr:        kube.GVRReferenceGrantV1Alpha2,
+			gvr:        k8smeta.GVRReferenceGrantV1Alpha2,
 			ns:         "apps",
 			objName:    "rg-v1alpha2",
 		},
@@ -97,7 +97,7 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "snapshot VolumeSnapshot v1",
 			apiVersion: "snapshot.storage.k8s.io/v1",
 			kind:       "VolumeSnapshot",
-			gvr:        kube.GVRVolumeSnapshot,
+			gvr:        k8smeta.GVRVolumeSnapshot,
 			ns:         "apps",
 			objName:    "snap-1",
 		},
@@ -105,14 +105,14 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			name:       "snapshot VolumeSnapshotContent v1",
 			apiVersion: "snapshot.storage.k8s.io/v1",
 			kind:       "VolumeSnapshotContent",
-			gvr:        kube.GVRVolumeSnapshotContent,
+			gvr:        k8smeta.GVRVolumeSnapshotContent,
 			objName:    "snapcontent-1",
 		},
 		{
 			name:       "DRA ResourceClaim v1 unstructured",
 			apiVersion: "resource.k8s.io/v1",
 			kind:       "ResourceClaim",
-			gvr:        kube.GVRResourceClaim,
+			gvr:        k8smeta.GVRResourceClaim,
 			ns:         "apps",
 			objName:    "claim-unstructured",
 		},
@@ -155,12 +155,12 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "claim-typed"},
 		}
 		dyn := NewDynamicClient(claim)
-		list, err := dyn.Resource(kube.GVRResourceClaim).Namespace("apps").List(ctx, metav1.ListOptions{})
+		list, err := dyn.Resource(k8smeta.GVRResourceClaim).Namespace("apps").List(ctx, metav1.ListOptions{})
 		if err != nil {
-			t.Fatalf("List(%v) with typed seed: %v", kube.GVRResourceClaim, err)
+			t.Fatalf("List(%v) with typed seed: %v", k8smeta.GVRResourceClaim, err)
 		}
 		if len(list.Items) != 1 || list.Items[0].GetName() != "claim-typed" {
-			t.Fatalf("List(%v) = %v, want [claim-typed]", kube.GVRResourceClaim, list.Items)
+			t.Fatalf("List(%v) = %v, want [claim-typed]", k8smeta.GVRResourceClaim, list.Items)
 		}
 	})
 }
@@ -168,16 +168,16 @@ func TestNewDynamicClientWave5GVRs(t *testing.T) {
 func TestDynListKindsWave5(t *testing.T) {
 	kinds := DynListKinds()
 	want := map[schema.GroupVersionResource]string{
-		kube.GVVeleroRestore:           "RestoreList",
-		kube.GVRTLSRouteV1:             "TLSRouteList",
-		kube.GVRTLSRouteV1Alpha3:       "TLSRouteList",
-		kube.GVRTLSRouteV1Alpha2:       "TLSRouteList",
-		kube.GVRReferenceGrantV1:       "ReferenceGrantList",
-		kube.GVRReferenceGrantV1Beta1:  "ReferenceGrantList",
-		kube.GVRReferenceGrantV1Alpha2: "ReferenceGrantList",
-		kube.GVRVolumeSnapshot:         "VolumeSnapshotList",
-		kube.GVRVolumeSnapshotContent:  "VolumeSnapshotContentList",
-		kube.GVRResourceClaim:          "ResourceClaimList",
+		k8smeta.GVVeleroRestore:           "RestoreList",
+		k8smeta.GVRTLSRouteV1:             "TLSRouteList",
+		k8smeta.GVRTLSRouteV1Alpha3:       "TLSRouteList",
+		k8smeta.GVRTLSRouteV1Alpha2:       "TLSRouteList",
+		k8smeta.GVRReferenceGrantV1:       "ReferenceGrantList",
+		k8smeta.GVRReferenceGrantV1Beta1:  "ReferenceGrantList",
+		k8smeta.GVRReferenceGrantV1Alpha2: "ReferenceGrantList",
+		k8smeta.GVRVolumeSnapshot:         "VolumeSnapshotList",
+		k8smeta.GVRVolumeSnapshotContent:  "VolumeSnapshotContentList",
+		k8smeta.GVRResourceClaim:          "ResourceClaimList",
 	}
 	for gvr, wantKind := range want {
 		if got := kinds[gvr]; got != wantKind {
@@ -195,13 +195,13 @@ func TestDynListKindsWave5(t *testing.T) {
 	}
 }
 
-// TestCRDSpecsCompleteness parses internal/platform/kube/gvr.go via AST and
+// TestCRDSpecsCompleteness parses internal/platform/k8smeta/gvr.go via AST and
 // verifies every declared GroupVersionResource in gvr.go is present in
-// kube.CRDSpecs, every CRDSpec is well-formed and unique, and testhelp's
+// k8smeta.CRDSpecs, every CRDSpec is well-formed and unique, and testhelp's
 // DynListKinds/DynScheme/NewDynamicClientWithCRDs cover the full catalog.
 func TestCRDSpecsCompleteness(t *testing.T) {
 	fset := token.NewFileSet()
-	gvrPath := filepath.Join("..", "kube", "gvr.go")
+	gvrPath := filepath.Join("..", "k8smeta", "gvr.go")
 	f, err := parser.ParseFile(fset, gvrPath, nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", gvrPath, err)
@@ -239,8 +239,8 @@ func TestCRDSpecsCompleteness(t *testing.T) {
 		t.Fatalf("found 0 GroupVersionResource declarations in %s", gvrPath)
 	}
 
-	byGVR := make(map[schema.GroupVersionResource]kube.CRDSpec, len(kube.CRDSpecs))
-	for i, spec := range kube.CRDSpecs {
+	byGVR := make(map[schema.GroupVersionResource]k8smeta.CRDSpec, len(k8smeta.CRDSpecs))
+	for i, spec := range k8smeta.CRDSpecs {
 		if spec.GVR.Group == "" || spec.GVR.Version == "" || spec.GVR.Resource == "" {
 			t.Fatalf("CRDSpecs[%d] has incomplete GVR: %+v", i, spec)
 		}
@@ -258,7 +258,7 @@ func TestCRDSpecsCompleteness(t *testing.T) {
 
 	for varName, gvr := range declaredGVRs {
 		if _, ok := byGVR[gvr]; !ok {
-			t.Errorf("%s (%v) in internal/platform/kube/gvr.go is missing from kube.CRDSpecs", varName, gvr)
+			t.Errorf("%s (%v) in internal/platform/k8smeta/gvr.go is missing from k8smeta.CRDSpecs", varName, gvr)
 		}
 	}
 
@@ -269,7 +269,7 @@ func TestCRDSpecsCompleteness(t *testing.T) {
 	scheme := DynScheme()
 	dynWithCRDs := NewDynamicClientWithCRDs()
 	ctx := t.Context()
-	for _, spec := range kube.CRDSpecs {
+	for _, spec := range k8smeta.CRDSpecs {
 		if spec.GVR != CRDGVR {
 			if got := kinds[spec.GVR]; got != spec.ListKind {
 				t.Errorf("DynListKinds[%v] = %q, want %q", spec.GVR, got, spec.ListKind)

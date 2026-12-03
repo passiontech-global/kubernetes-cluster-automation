@@ -28,6 +28,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
@@ -318,7 +319,7 @@ func TestSnapshotAllSecretMetaAndAllCRDs(t *testing.T) {
 
 		// Disable informer and invalidate CRD GVR -> dynamic fallback lists once per sweep.
 		kube.SetCRDInformerEnabled(false)
-		d.InvalidateUnstructuredGVR(ctx, kube.GVRCustomResourceDefinition)
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRCustomResourceDefinition)
 		crds2, err := d.AllCRDs(ctx)
 		if err != nil || len(crds2) != 0 {
 			t.Fatalf("AllCRDs dynamic fallback = (%v, %v)", crds2, err)

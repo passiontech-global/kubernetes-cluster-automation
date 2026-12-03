@@ -20,6 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -46,7 +47,7 @@ func TestFailedJobsJanitorDryRunAndSelfHealDisabled(t *testing.T) {
 				Labels:            map[string]string{"tekton.dev/pipelineRun": "gone-pr"},
 			},
 		}
-		donePR := testutil.Unstructured(kube.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "old-pr", map[string]any{
+		donePR := testutil.Unstructured(k8smeta.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "old-pr", map[string]any{
 			"status": map[string]any{
 				"completionTime": now.Add(-48 * time.Hour).UTC().Format(time.RFC3339),
 				"conditions":     []any{map[string]any{"type": "Succeeded", "status": "True"}},
@@ -101,7 +102,7 @@ func TestFailedJobsJanitorDryRunAndSelfHealDisabled(t *testing.T) {
 				Annotations:       map[string]string{kube.AnnoSelfHeal: "disabled"},
 			},
 		}
-		donePR := testutil.Unstructured(kube.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "pr-disabled", map[string]any{
+		donePR := testutil.Unstructured(k8smeta.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "pr-disabled", map[string]any{
 			"status": map[string]any{
 				"completionTime": now.Add(-48 * time.Hour).UTC().Format(time.RFC3339),
 				"conditions":     []any{map[string]any{"type": "Succeeded", "status": "True"}},
@@ -130,7 +131,7 @@ func TestFailedJobsJanitorDryRunAndSelfHealDisabled(t *testing.T) {
 		if _, err := cs.CoreV1().PersistentVolumeClaims("ci").Get(ctx, "pvc-disabled", metav1.GetOptions{}); err != nil {
 			t.Fatalf("pvc-disabled deleted despite self-heal=disabled: %v", err)
 		}
-		if _, err := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-disabled", metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-disabled", metav1.GetOptions{}); err != nil {
 			t.Fatalf("pr-disabled deleted despite self-heal=disabled: %v", err)
 		}
 	})
@@ -183,8 +184,8 @@ func (r *fakeCachedNodeReader) List(_ context.Context, list client.ObjectList, _
 func TestOrphanedRunHealUsesCachedNodesAndMemoizesLivePodList(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	cur := now
-	tr1 := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-1", now.Add(-40*time.Minute))
-	tr2 := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-2", now.Add(-40*time.Minute))
+	tr1 := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-1", now.Add(-40*time.Minute))
+	tr2 := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-2", now.Add(-40*time.Minute))
 	cs := fake.NewSimpleClientset()
 	var directNodeLists, podLists atomic.Int32
 	cs.PrependReactor("list", "nodes", func(a ktesting.Action) (bool, runtime.Object, error) {

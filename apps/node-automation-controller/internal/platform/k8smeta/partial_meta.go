@@ -34,7 +34,7 @@
 // remains the catch-all for CRDs and any built-in the typed switch
 // does not cover — the typed GVR table + List switch live in
 // partial_meta_typed.go.
-package kube
+package k8smeta
 
 import (
 	"context"
@@ -48,6 +48,8 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 // crdListPageSize is the page bound the dynamic fallback applies to
@@ -163,7 +165,7 @@ func listPartialViaMeta(ctx context.Context, meta metadata.Interface,
 	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
 
 	if opts.Limit <= 0 {
-		opts.Limit = DefaultListPageSize
+		opts.Limit = kube.DefaultListPageSize
 	}
 	getter := meta.Resource(gvr)
 	var ri metadata.ResourceInterface = getter
@@ -173,7 +175,7 @@ func listPartialViaMeta(ctx context.Context, meta metadata.Interface,
 	var out []metav1.PartialObjectMetadata
 	retried := false
 	for {
-		list, err := ri.List(ctx, pageOpts(opts))
+		list, err := ri.List(ctx, kube.PageOpts(opts))
 		if err != nil {
 			if !retried && apierrors.IsResourceExpired(err) {
 				retried = true
@@ -220,8 +222,8 @@ func listPartialViaDynamic(ctx context.Context, dyn dynamic.Interface,
 	// (pagination still reaches every item, just in smaller pages).
 	if gvr.Group != "" && (opts.Limit <= 0 || opts.Limit > crdListPageSize) {
 		opts.Limit = crdListPageSize
-	} else if opts.Limit <= 0 || opts.Limit > DefaultListPageSize {
-		opts.Limit = DefaultListPageSize
+	} else if opts.Limit <= 0 || opts.Limit > kube.DefaultListPageSize {
+		opts.Limit = kube.DefaultListPageSize
 	}
 	getter := dyn.Resource(gvr)
 	var ri dynamic.ResourceInterface = getter
@@ -230,7 +232,7 @@ func listPartialViaDynamic(ctx context.Context, dyn dynamic.Interface,
 	}
 	retried := false
 	for {
-		list, lerr := ri.List(ctx, pageOpts(opts))
+		list, lerr := ri.List(ctx, kube.PageOpts(opts))
 		if lerr != nil {
 			if !retried && apierrors.IsResourceExpired(lerr) {
 				retried = true

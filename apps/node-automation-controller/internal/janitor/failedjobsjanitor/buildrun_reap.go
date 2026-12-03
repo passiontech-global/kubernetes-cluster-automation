@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -63,9 +64,9 @@ var runTTLKinds = []struct {
 	gvr  schema.GroupVersionResource
 	kind string
 }{
-	{kube.GVRShipwrightBuildRun, "buildrun"},
-	{kube.GVRTektonPipelineRun, "pipelinerun"},
-	{kube.GVRTektonTaskRun, "taskrun"},
+	{k8smeta.GVRShipwrightBuildRun, "buildrun"},
+	{k8smeta.GVRTektonPipelineRun, "pipelinerun"},
+	{k8smeta.GVRTektonTaskRun, "taskrun"},
 }
 
 // runTarget is one vetted terminal-past-TTL run object — everything the
@@ -183,7 +184,7 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 // reports Unknown or carries no such condition and stays.
 func runTerminal(obj *unstructured.Unstructured) bool {
 	for _, condType := range []string{"Succeeded", "Failed", "Completed"} {
-		c, found := kube.ConditionOf(obj.Object, condType)
+		c, found := k8smeta.ConditionOf(obj.Object, condType)
 		if found && (c.Status == "True" || c.Status == "False") {
 			return true
 		}
@@ -197,11 +198,11 @@ func runTerminal(obj *unstructured.Unstructured) bool {
 // stamping completionTime (older Shipwright/Tekton builds), which the
 // BuildRun-only sweep used to keep forever.
 func runFinishedAt(obj *unstructured.Unstructured) (time.Time, bool) {
-	if t, found := kube.NestedTime(obj.Object, "status", "completionTime"); found {
+	if t, found := k8smeta.NestedTime(obj.Object, "status", "completionTime"); found {
 		return t, true
 	}
 	for _, condType := range []string{"Succeeded", "Failed", "Completed"} {
-		c, found := kube.ConditionOf(obj.Object, condType)
+		c, found := k8smeta.ConditionOf(obj.Object, condType)
 		if found && (c.Status == "True" || c.Status == "False") &&
 			!c.LastTransitionTime.IsZero() {
 			return c.LastTransitionTime, true

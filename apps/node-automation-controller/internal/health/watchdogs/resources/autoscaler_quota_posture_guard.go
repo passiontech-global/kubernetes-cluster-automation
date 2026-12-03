@@ -30,6 +30,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -153,14 +155,14 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		if vpa.GetDeletionTimestamp() != nil {
 			continue
 		}
-		mode, _ := kube.NestedString(vpa.Object, "spec", "updatePolicy", "updateMode")
+		mode, _ := k8smeta.NestedString(vpa.Object, "spec", "updatePolicy", "updateMode")
 		switch mode {
 		case "", "Auto", "Recreate", "InPlaceOrRecreate":
 		default:
 			continue
 		}
-		targetKind, _ := kube.NestedString(vpa.Object, "spec", "targetRef", "kind")
-		targetName, _ := kube.NestedString(vpa.Object, "spec", "targetRef", "name")
+		targetKind, _ := k8smeta.NestedString(vpa.Object, "spec", "targetRef", "kind")
+		targetName, _ := k8smeta.NestedString(vpa.Object, "spec", "targetRef", "name")
 		if targetKind == "" || targetName == "" {
 			continue
 		}
@@ -223,7 +225,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		resources autoscalerPostureResourceMask
 	}{}
 	kedaBlocked := false
-	sos, err := c.AllUnstructured(ctx, kube.GVRKedaScaledObject)
+	sos, err := c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			// KEDA not installed on cluster.
@@ -242,11 +244,11 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 			if so.GetDeletionTimestamp() != nil {
 				continue
 			}
-			targetKind, _ := kube.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
+			targetKind, _ := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
 			if targetKind == "" {
 				targetKind = "Deployment"
 			}
-			targetName, _ := kube.NestedString(so.Object, "spec", "scaleTargetRef", "name")
+			targetName, _ := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "name")
 			if targetName == "" {
 				continue
 			}
@@ -328,7 +330,7 @@ func autoscalerPostureCarryByKind(rep, summaryRep *probefw.SweepReport, ledger *
 }
 
 func autoscalerPostureVPAControlledResources(vpa *unstructured.Unstructured) autoscalerPostureResourceMask {
-	policies, found := kube.NestedSlice(vpa.Object, "spec", "resourcePolicy", "containerPolicies")
+	policies, found := k8smeta.NestedSlice(vpa.Object, "spec", "resourcePolicy", "containerPolicies")
 	if !found || len(policies) == 0 {
 		return autoscalerPostureResourceMask{cpu: true, memory: true}
 	}
@@ -338,11 +340,11 @@ func autoscalerPostureVPAControlledResources(vpa *unstructured.Unstructured) aut
 		if !ok {
 			continue
 		}
-		mode, _ := kube.NestedString(pm, "mode")
+		mode, _ := k8smeta.NestedString(pm, "mode")
 		if mode == "Off" {
 			continue
 		}
-		resList, hasRes := kube.NestedStringSlice(pm, "controlledResources")
+		resList, hasRes := k8smeta.NestedStringSlice(pm, "controlledResources")
 		if !hasRes || len(resList) == 0 {
 			return autoscalerPostureResourceMask{cpu: true, memory: true}
 		}
@@ -388,13 +390,13 @@ func autoscalerPostureHPAMetricResources(hpa *autoscalingv2.HorizontalPodAutosca
 
 func autoscalerPostureKEDAResources(so *unstructured.Unstructured) autoscalerPostureResourceMask {
 	var mask autoscalerPostureResourceMask
-	triggers, _ := kube.NestedSlice(so.Object, "spec", "triggers")
+	triggers, _ := k8smeta.NestedSlice(so.Object, "spec", "triggers")
 	for _, rawTrig := range triggers {
 		tm, ok := rawTrig.(map[string]any)
 		if !ok {
 			continue
 		}
-		t, _ := kube.NestedString(tm, "type")
+		t, _ := k8smeta.NestedString(tm, "type")
 		switch strings.ToLower(t) {
 		case "cpu", "cpu-utilization":
 			mask.cpu = true
@@ -568,7 +570,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureEmitEvent(
 	cooldownKey string,
 	note string,
 ) {
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, autoscalerPostureEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, autoscalerPostureEventCooldown, now, k8sevents.WarningEvent{
 		Namespace:         eventNS,
 		Regarding:         regarding,
 		Reason:            reason,

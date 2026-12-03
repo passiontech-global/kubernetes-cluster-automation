@@ -35,6 +35,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -409,7 +410,7 @@ func (c *serviceTrafficPolicyGuardCheck) auditMissingPreStop(
 
 	prestopBlocked := false
 	if c.Dyn != nil {
-		routes, err := c.AllUnstructured(ctx, kube.GVRHTTPRoute)
+		routes, err := c.AllUnstructured(ctx, k8smeta.GVRHTTPRoute)
 		switch {
 		case kube.IsCRDAbsent(err):
 			// Gateway API CRD absent — skip cleanly.
@@ -502,7 +503,7 @@ func collectHTTPRouteServiceRefs(route *unstructured.Unstructured, out map[strin
 	if route.GetDeletionTimestamp() != nil {
 		return
 	}
-	rules, ok := kube.NestedSlice(route.Object, "spec", "rules")
+	rules, ok := k8smeta.NestedSlice(route.Object, "spec", "rules")
 	if !ok {
 		return
 	}
@@ -511,7 +512,7 @@ func collectHTTPRouteServiceRefs(route *unstructured.Unstructured, out map[strin
 		if !ok {
 			continue
 		}
-		refs, ok := kube.NestedSlice(rm, "backendRefs")
+		refs, ok := k8smeta.NestedSlice(rm, "backendRefs")
 		if !ok {
 			continue
 		}
@@ -520,16 +521,16 @@ func collectHTTPRouteServiceRefs(route *unstructured.Unstructured, out map[strin
 			if !ok {
 				continue
 			}
-			group, _ := kube.NestedString(bm, "group")
-			kind, _ := kube.NestedString(bm, "kind")
+			group, _ := k8smeta.NestedString(bm, "group")
+			kind, _ := k8smeta.NestedString(bm, "kind")
 			if (group != "" && group != "core") || (kind != "" && kind != "Service") {
 				continue
 			}
-			name, _ := kube.NestedString(bm, "name")
+			name, _ := k8smeta.NestedString(bm, "name")
 			if name == "" {
 				continue
 			}
-			ns, _ := kube.NestedString(bm, "namespace")
+			ns, _ := k8smeta.NestedString(bm, "namespace")
 			if ns == "" {
 				ns = route.GetNamespace()
 			}

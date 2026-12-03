@@ -23,6 +23,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -420,7 +421,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 				ns = ev.Namespace
 			}
 			pk := ns + "/" + ev.InvolvedObject.Name
-			t := kube.EventTime(ev)
+			t := k8sevents.EventTime(ev)
 			if prev, ok := latestFailedPullByPod[pk]; !ok || t.After(prev) {
 				latestFailedPullByPod[pk] = t
 			}
@@ -611,8 +612,8 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 			}
 		}
 		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.rateLimitEvents,
-			"ratelimit/"+wk, rateLimitEventCooldown, now, kube.WarningEvent{
-				Name:              kube.TruncatedEventName("image-ratelimit."+workload, wk, now),
+			"ratelimit/"+wk, rateLimitEventCooldown, now, k8sevents.WarningEvent{
+				Name:              k8sevents.TruncatedEventName("image-ratelimit."+workload, wk, now),
 				Namespace:         pod.Namespace,
 				Regarding:         regarding,
 				Reason:            "ImageRegistryRateLimited",

@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -245,13 +246,13 @@ func solverLinkedChallengeName(c solverCandidate) string {
 }
 
 func challengeFinishedPast(ch *unstructured.Unstructured, now time.Time, minAge time.Duration) bool {
-	state, _ := kube.NestedString(ch.Object, "status", "state")
+	state, _ := k8smeta.NestedString(ch.Object, "status", "state")
 	switch state {
 	case "valid", "invalid", "expired", "errored":
 	default:
 		return false
 	}
-	since := kube.NestedStatusTimeOrCreated(ch, "lastTransitionTime")
+	since := k8smeta.NestedStatusTimeOrCreated(ch, "lastTransitionTime")
 	if since.IsZero() {
 		return false
 	}

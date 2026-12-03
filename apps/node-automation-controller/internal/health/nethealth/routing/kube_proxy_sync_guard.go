@@ -37,6 +37,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -148,7 +149,7 @@ func NewKubeProxySyncGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, kubeProxyEventCooldown, kubeProxyMaxEvents, cmp.Or(c.Name, CheckNameKubeProxySyncGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, kubeProxyEventCooldown, kubeProxyMaxEvents, cmp.Or(c.Name, CheckNameKubeProxySyncGuard), now)
 
 	var syncRep, nftRep, summaryRep probefw.SweepReport
 
@@ -399,7 +400,7 @@ func kubeProxyTargetKey(pod *corev1.Pod, nodeName string) string {
 
 func (c *kubeProxySyncGuardCheck) auditNFTComments(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	nftRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
@@ -441,7 +442,7 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 			cdKey := "kubeproxy.nftcomment." + svc.Namespace + "." + svc.Name
 			note := fmt.Sprintf("Service %s/%s generates nftables comment %q (%d chars > %d) risking kube-proxy truncation failure (kubernetes#139515)",
 				svc.Namespace, svc.Name, r.comment, len(r.comment), kubeProxyNFTCommentMaxLen)
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: svc.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -477,7 +478,7 @@ func kubeProxyServiceExceedsNFTComment(svc *corev1.Service) (string, bool) {
 
 func (c *kubeProxySyncGuardCheck) emitSyncWarningEvent(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	nodeName string,
 	reason string,
 	val float64,
@@ -501,7 +502,7 @@ func (c *kubeProxySyncGuardCheck) emitSyncWarningEvent(
 		}
 	}
 	note := fmt.Sprintf("kube-proxy sync degraded on node %s (%s, value=%.2f)", nodeName, reason, val)
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: regarding,
 		Reason:    kubeProxyEventSyncDegraded,

@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -37,7 +38,7 @@ import (
 
 func cssObj(name, ready string) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
+		k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
 		"", name, map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -49,7 +50,7 @@ func cssObj(name, ready string) *unstructured.Unstructured {
 
 func esObj(ns, name, ready string, failingFor time.Duration) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
+		k8smeta.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
 		ns, name, map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -404,12 +405,12 @@ func TestExternalSecretNudgeNudgedCooldown(t *testing.T) {
 // malformed shapes (real objects in the wild are inconsistent).
 func TestReadyConditionHelpersEdgeCases(t *testing.T) {
 	bare := testutil.Unstructured(
-		kube.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
+		k8smeta.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
 		"", "bare", nil)
-	if c, ok := kube.ConditionOf(bare.Object, "Ready"); ok || c.Status != "" || c.Message != "" {
+	if c, ok := k8smeta.ConditionOf(bare.Object, "Ready"); ok || c.Status != "" || c.Message != "" {
 		t.Fatalf("ConditionOf on condition-less object = %v,%q,%q", ok, c.Status, c.Message)
 	}
-	if got := kube.Conditions(bare.Object, "status", "conditions"); len(got) != 0 {
+	if got := k8smeta.Conditions(bare.Object, "status", "conditions"); len(got) != 0 {
 		t.Fatalf("Conditions on condition-less object = %v", got)
 	}
 
@@ -419,10 +420,10 @@ func TestReadyConditionHelpersEdgeCases(t *testing.T) {
 			"conditions": []any{"garbage", int64(42), nil},
 		},
 	}}
-	if _, ok := kube.ConditionOf(junk.Object, "Ready"); ok {
+	if _, ok := k8smeta.ConditionOf(junk.Object, "Ready"); ok {
 		t.Fatal("ConditionOf saw a non-map entry")
 	}
-	if got := kube.Conditions(junk.Object, "status", "conditions"); len(got) != 0 {
+	if got := k8smeta.Conditions(junk.Object, "status", "conditions"); len(got) != 0 {
 		t.Fatalf("Conditions kept non-map entries: %v", got)
 	}
 
@@ -435,7 +436,7 @@ func TestReadyConditionHelpersEdgeCases(t *testing.T) {
 			}},
 		},
 	}}
-	if _, ok := kube.ConditionOf(nonReady.Object, "Ready"); ok {
+	if _, ok := k8smeta.ConditionOf(nonReady.Object, "Ready"); ok {
 		t.Fatal("ConditionOf returned a non-Ready condition")
 	}
 
@@ -448,7 +449,7 @@ func TestReadyConditionHelpersEdgeCases(t *testing.T) {
 			}},
 		},
 	}}
-	c, ok := kube.ConditionOf(badTS.Object, "Ready")
+	c, ok := k8smeta.ConditionOf(badTS.Object, "Ready")
 	if !ok || c.Status != "False" {
 		t.Fatalf("ConditionOf = %v,%q, want found/False", ok, c.Status)
 	}
@@ -1336,7 +1337,7 @@ func TestListFirstBenignFallback(t *testing.T) {
 func TestExternalSecretNudgeMissingConditionNoDownClock(t *testing.T) {
 	// Builder twin of cssObj with no status.conditions at all.
 	unconditioned := testutil.Unstructured(
-		kube.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
+		k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
 		"", "css-young", nil)
 	dyn := newDynFake(unconditioned, esObj("apps", "es-stuck", "False", time.Hour))
 	n := newNudge(dyn)

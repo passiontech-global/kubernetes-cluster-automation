@@ -1,7 +1,7 @@
 // warning_handler_test.go — coverage for NewWarningHandler: it returns
 // the guard's own filter type — the shape main type-asserts onto the
 // shared rest.Config.
-package kube
+package k8sevents
 
 import (
 	"context"

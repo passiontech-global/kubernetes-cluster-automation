@@ -18,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -72,7 +73,7 @@ const (
 
 // scyllaClusterGVR is the ScyllaCluster CR the scylla-cluster-health auditor reads —
 // the same GVR the operator-workqueue-watchdog scylla-operator watchdog scans.
-var scyllaClusterGVR = kube.GVRScyllaCluster
+var scyllaClusterGVR = k8smeta.GVRScyllaCluster
 
 var (
 	// scylla-cluster-health — the ScyllaDB unhealthy signal: 1 while the
@@ -138,7 +139,7 @@ var scyllaTombstonePatterns = []*regexp.Regexp{
 // status.conditions entry's status and lastTransitionTime — ""
 // and the zero time when absent or malformed.
 func unstructuredCondStatus(obj *unstructured.Unstructured, typ string) (string, time.Time) {
-	c, ok := kube.ConditionOf(obj.Object, typ)
+	c, ok := k8smeta.ConditionOf(obj.Object, typ)
 	if !ok {
 		return "", time.Time{}
 	}

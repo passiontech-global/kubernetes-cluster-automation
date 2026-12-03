@@ -26,7 +26,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -105,7 +105,7 @@ type etcdIssueFinding struct {
 func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, etcdEventCooldown, etcdMaxEventsSweep, cmp.Or(c.Name, CheckNameEtcdClusterHealthGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, etcdEventCooldown, etcdMaxEventsSweep, cmp.Or(c.Name, CheckNameEtcdClusterHealthGuard), now)
 
 	var rep probefw.SweepReport
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
@@ -255,7 +255,7 @@ func extractEtcdIdentity(s promq.Sample) (cluster, member string) {
 	return cluster, member
 }
 
-func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []etcdIssueFinding) {
+func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []etcdIssueFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -263,7 +263,7 @@ func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, em *kube.E
 		cooldownKey := "etcd." + f.cluster + "." + f.member + "." + f.reason
 		note := fmt.Sprintf("etcd cluster %q member %q %s: %s",
 			f.cluster, f.member, f.reason, f.detail)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: etcdEventNamespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

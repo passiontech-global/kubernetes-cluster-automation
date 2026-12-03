@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -163,8 +164,8 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 		slices.Sort(reasonList)
 		note := fmt.Sprintf("Namespace %q enforces Pod Security %q, but %d running pod(s) violate it (%s; e.g. %s) — new pods will be rejected on rollout",
 			nsName, lvl, sum.count, strings.Join(reasonList, ", "), strings.Join(sum.samples, ", "))
-		if err := kube.EmitWarningEvent(ctx, g.CS, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("psa-label-drift."+nsName, cdKey, now),
+		if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("psa-label-drift."+nsName, cdKey, now),
 			Namespace: nsName,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

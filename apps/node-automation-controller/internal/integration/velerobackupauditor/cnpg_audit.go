@@ -17,7 +17,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // ---------------------------------------------------------------------------
@@ -51,14 +51,14 @@ var cnpgDBBackupAudit = dbBackupAudit{
 	ownerPath: []string{"spec", "clusterName"},
 	identity: func(sb *unstructured.Unstructured) (string, string, bool) {
 		ns := sb.GetNamespace()
-		cluster, _ := kube.NestedString(sb.Object, "spec", "clusterName")
+		cluster, _ := k8smeta.NestedString(sb.Object, "spec", "clusterName")
 		if cluster == "" {
 			return ns, "", true // schedule not bound to a cluster — nothing to judge
 		}
 		// A suspended schedule's stale backups are deliberate, not
 		// rot — same posture as a paused Velero Schedule / paused
 		// Everest DatabaseCluster.
-		suspend, _ := kube.NestedBool(sb.Object, "spec", "suspend")
+		suspend, _ := k8smeta.NestedBool(sb.Object, "spec", "suspend")
 		return ns, cluster, suspend
 	},
 	reasons:      cnpgBackupReasons,
@@ -106,14 +106,14 @@ func cnpgBackupReasons(backups []*unstructured.Unstructured,
 	var reasons []string
 
 	// failed — the LATEST backup ended failed.
-	if phase, _ := kube.NestedString(
+	if phase, _ := k8smeta.NestedString(
 		sorted[0].Object, "status", "phase"); phase == "failed" {
 		reasons = append(reasons, "failed")
 	}
 
 	// stuck — ANY backup wedged in running past 6h.
 	for _, b := range sorted {
-		phase, _ := kube.NestedString(b.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 		if phase != "running" {
 			continue
 		}
@@ -131,7 +131,7 @@ func cnpgBackupReasons(backups []*unstructured.Unstructured,
 	// metadata (selfheal-alert-coverage empty_metadata — a "green shell, red heart"
 	// backup that cannot PITR/restore).
 	for _, b := range sorted {
-		phase, _ := kube.NestedString(b.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 		if phase != "completed" {
 			continue
 		}
@@ -151,7 +151,7 @@ func cnpgBackupReasons(backups []*unstructured.Unstructured,
 // of the selfheal-alert-coverage stale check (caller-side: it needs the schedule's age).
 func cnpgHasCompleted(backups []*unstructured.Unstructured) bool {
 	for _, b := range backups {
-		if phase, _ := kube.NestedString(
+		if phase, _ := k8smeta.NestedString(
 			b.Object, "status", "phase"); phase == "completed" {
 			return true
 		}
@@ -172,15 +172,15 @@ func cnpgHasCompleted(backups []*unstructured.Unstructured) bool {
 //     volumeSnapshot backups restore from the snapshot itself and
 //     legitimately carry neither field.
 func cnpgBackupEmptyMetadata(b *unstructured.Unstructured) bool {
-	if e, _ := kube.NestedString(b.Object, "status", "error"); e != "" {
+	if e, _ := k8smeta.NestedString(b.Object, "status", "error"); e != "" {
 		return true
 	}
-	method, _ := kube.NestedString(b.Object, "status", "method")
+	method, _ := k8smeta.NestedString(b.Object, "status", "method")
 	if method == "volumeSnapshot" {
 		return false
 	}
-	backupID, _ := kube.NestedString(b.Object, "status", "backupId")
-	beginWal, _ := kube.NestedString(b.Object, "status", "beginWal")
+	backupID, _ := k8smeta.NestedString(b.Object, "status", "backupId")
+	beginWal, _ := k8smeta.NestedString(b.Object, "status", "beginWal")
 	return backupID == "" && beginWal == ""
 }
 
@@ -193,7 +193,7 @@ func cnpgBackupStart(b *unstructured.Unstructured) time.Time {
 // cnpgBackupDone is the completed-age clock: status.stoppedAt, then
 // status.startedAt, then creationTimestamp.
 func cnpgBackupDone(b *unstructured.Unstructured) time.Time {
-	if t, ok := kube.NestedString(b.Object, "status", "stoppedAt"); ok {
+	if t, ok := k8smeta.NestedString(b.Object, "status", "stoppedAt"); ok {
 		if tt, err := time.Parse(time.RFC3339, t); err == nil {
 			return tt
 		}
@@ -202,7 +202,7 @@ func cnpgBackupDone(b *unstructured.Unstructured) time.Time {
 }
 
 func cnpgBackupTime(b *unstructured.Unstructured, field string) time.Time {
-	if t, ok := kube.NestedString(b.Object, "status", field); ok {
+	if t, ok := k8smeta.NestedString(b.Object, "status", field); ok {
 		if tt, err := time.Parse(time.RFC3339, t); err == nil {
 			return tt
 		}

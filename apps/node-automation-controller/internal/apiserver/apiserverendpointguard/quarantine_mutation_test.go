@@ -13,7 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 func TestNum64(t *testing.T) {
@@ -125,14 +125,14 @@ func TestRemoveEndpointIP(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{"10.0.0.2"}) {
 		t.Fatalf("endpointIPs after removal = %v, want [10.0.0.2]", got)
 	}
-	subs, _ := kube.NestedSlice(ep.Object, "subsets")
+	subs, _ := k8smeta.NestedSlice(ep.Object, "subsets")
 	if len(subs) != 2 {
 		t.Fatalf("emptied subset must be dropped and garbage kept, subsets = %v", subs)
 	}
 	// Absent subsets: no-op.
 	empty := qmEndpoints()
 	removeEndpointIP(empty, "10.0.0.1")
-	if _, found := kube.NestedSlice(empty.Object, "subsets"); found {
+	if _, found := k8smeta.NestedSlice(empty.Object, "subsets"); found {
 		t.Fatal("removeEndpointIP on subset-less object must not write subsets")
 	}
 }
@@ -149,24 +149,24 @@ func TestAddEndpointIP(t *testing.T) {
 			"ports": []any{port(6443, "https")}},
 	)
 	addEndpointIP(ep, "10.0.0.1")
-	subs, _ := kube.NestedSlice(ep.Object, "subsets")
+	subs, _ := k8smeta.NestedSlice(ep.Object, "subsets")
 	second := subs[1].(map[string]any)
-	addrs, _ := kube.NestedSlice(second, "addresses")
+	addrs, _ := k8smeta.NestedSlice(second, "addresses")
 	if len(addrs) != 2 || addrs[1].(map[string]any)["ip"] != "10.0.0.1" {
 		t.Fatalf("IP must land in the https/6443 subset, subsets = %v", subs)
 	}
 	// Re-adding is a no-op (reconciler already restored it).
 	addEndpointIP(ep, "10.0.0.1")
-	subs, _ = kube.NestedSlice(ep.Object, "subsets")
+	subs, _ = k8smeta.NestedSlice(ep.Object, "subsets")
 	second = subs[1].(map[string]any)
-	addrs, _ = kube.NestedSlice(second, "addresses")
+	addrs, _ = k8smeta.NestedSlice(second, "addresses")
 	if len(addrs) != 2 {
 		t.Fatalf("duplicate add must be skipped, addresses = %v", addrs)
 	}
 	// Object without subsets seeds a fresh well-formed subset.
 	fresh := qmEndpoints()
 	addEndpointIP(fresh, "10.0.0.7")
-	subs, _ = kube.NestedSlice(fresh.Object, "subsets")
+	subs, _ = k8smeta.NestedSlice(fresh.Object, "subsets")
 	if len(subs) != 1 {
 		t.Fatalf("fresh subset not seeded: %v", subs)
 	}
@@ -176,7 +176,7 @@ func TestAddEndpointIP(t *testing.T) {
 	// Garbage-shaped subset entry: append a fresh subset, keep the blob.
 	messy := qmEndpoints("garbage")
 	addEndpointIP(messy, "10.0.0.8")
-	subs, _ = kube.NestedSlice(messy.Object, "subsets")
+	subs, _ = k8smeta.NestedSlice(messy.Object, "subsets")
 	if len(subs) != 2 {
 		t.Fatalf("garbage subset must be kept alongside the fresh one: %v", subs)
 	}

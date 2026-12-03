@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -46,7 +47,7 @@ const (
 // with a "…in progress" message — the deadlock signature. A missing or
 // non-False Ready never counts.
 func hrStuckInProgress(hr *unstructured.Unstructured) bool {
-	c, _ := kube.ConditionOf(hr.Object, "Ready")
+	c, _ := k8smeta.ConditionOf(hr.Object, "Ready")
 	return c.Status == "False" && strings.Contains(c.Message, "in progress")
 }
 

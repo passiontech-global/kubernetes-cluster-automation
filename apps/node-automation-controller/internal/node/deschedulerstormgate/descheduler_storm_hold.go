@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -125,7 +126,7 @@ func (r *deschedulerStormGate) checkNHCPauseStale(ctx context.Context,
 			"no dynamic client — NodeHealthCheck pause-staleness probe unverifiable")
 	}
 	list, err := kube.ListAllUnstructured(ctx,
-		r.dyn.Resource(kube.GVRNodeHealthCheck),
+		r.dyn.Resource(k8smeta.GVRNodeHealthCheck),
 		metav1.ListOptions{Limit: kube.DefaultListPageSize})
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -138,7 +139,7 @@ func (r *deschedulerStormGate) checkNHCPauseStale(ctx context.Context,
 		obj := &list.Items[i]
 		key := obj.GetName()
 		live[key] = true
-		pauseRequests, _ := kube.NestedStringSlice(
+		pauseRequests, _ := k8smeta.NestedStringSlice(
 			obj.Object, "spec", "pauseRequests")
 		if len(pauseRequests) == 0 {
 			// Pause released — the episode ended: drop the stamp and
@@ -187,7 +188,7 @@ func (r *deschedulerStormGate) nhcAnnoPatch(
 			Action: "stamp-nhc-pause-first-seen",
 			Now:    r.now.Now(),
 		}, func(ctx context.Context) error {
-			_, perr := r.dyn.Resource(kube.GVRNodeHealthCheck).Patch(ctx,
+			_, perr := r.dyn.Resource(k8smeta.GVRNodeHealthCheck).Patch(ctx,
 				obj.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
 			return perr
 		})

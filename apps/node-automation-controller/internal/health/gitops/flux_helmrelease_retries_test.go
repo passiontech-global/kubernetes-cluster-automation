@@ -16,6 +16,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -41,7 +42,7 @@ func shHR(ns, name, status, reason, message string, since time.Time) *unstructur
 	return hr
 }
 
-var hrRetryGVR = kube.GVRHelmReleaseV2
+var hrRetryGVR = k8smeta.GVRHelmReleaseV2
 
 // A HelmRelease parked Ready=False/UpgradeFailed for 20m gets patched
 // with the reconcile annotations and the check FAILs.

@@ -19,7 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 func (w *pdbDeadlockWatchdog) detectOverlappingPDBs(ctx context.Context,
@@ -156,8 +156,8 @@ func (w *pdbDeadlockWatchdog) detectOverlappingPDBs(ctx context.Context,
 		note := fmt.Sprintf(
 			"Overlapping PodDisruptionBudgets [%s] in namespace %s match %d non-terminal pod(s) (sample: %s) — Kubernetes Eviction API returns HTTP 500 during drain",
 			strings.Join(g.pdbNames, ", "), g.ns, g.podCount, strings.Join(g.samplePods, ", "))
-		if err := kube.EmitWarningEvent(ctx, w.cs, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("overlapping-pdb."+g.ns+"."+g.firstPDB.Name, evKey, now),
+		if err := k8sevents.EmitWarningEvent(ctx, w.cs, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("overlapping-pdb."+g.ns+"."+g.firstPDB.Name, evKey, now),
 			Namespace: g.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "policy/v1",

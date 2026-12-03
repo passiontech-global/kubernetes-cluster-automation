@@ -19,6 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -163,7 +165,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	massRep *probefw.SweepReport,
 	provRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) (allFailed bool, failedProviders map[string]bool) {
 	if c.managedCadence.StaggerKey == "" {
 		c.managedCadence.StaggerKey = CheckNameCrossplaneResilienceGuard
@@ -211,7 +213,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 				for j := range page {
 					// Copy element so pointer remains valid across pages.
 					item := page[j]
-					delPolicy, _ := kube.NestedString(item.Object, "spec", "deletionPolicy")
+					delPolicy, _ := k8smeta.NestedString(item.Object, "spec", "deletionPolicy")
 					if item.GetDeletionTimestamp() != nil && !strings.EqualFold(delPolicy, "Orphan") {
 						grp.deletingCount++
 						if grp.firstDeleting == nil {
@@ -221,7 +223,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 					if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, &item, crossplanePausedAnno)), "true") {
 						grp.unpausedCRs = append(grp.unpausedCRs, &item)
 					}
-					if cond, ok := kube.FindConditionAt(item.Object, "Synced", "status", "conditions"); ok &&
+					if cond, ok := k8smeta.FindConditionAt(item.Object, "Synced", "status", "conditions"); ok &&
 						cond.Status == "False" &&
 						(crossplaneIsAuthErrorText(cond.Reason) || crossplaneIsAuthErrorText(cond.Message)) {
 						authObs = append(authObs, gvrAuthObs{

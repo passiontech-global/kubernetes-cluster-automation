@@ -52,6 +52,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -71,7 +72,7 @@ const (
 
 // apiServiceGVR is the apiregistration.k8s.io/v1 APIService resource —
 // cluster-scoped, no typed client in client-go.
-var apiServiceGVR = kube.GVRAPIService
+var apiServiceGVR = k8smeta.GVRAPIService
 
 // apiServiceGuard is the facade behind the single "apiservice-guard"
 // periodic: it owns the shared clients, the clock seam and the
@@ -183,8 +184,8 @@ func (g *apiServiceGuard) run(ctx context.Context) error {
 // namespace/name — ok=false when the APIService is not Service-backed
 // (e.g. the local "v1." core registration).
 func apiServiceBackend(u *unstructured.Unstructured) (namespace, name string, ok bool) {
-	ns, _ := kube.NestedString(u.Object, "spec", "service", "namespace")
-	n, _ := kube.NestedString(u.Object, "spec", "service", "name")
+	ns, _ := k8smeta.NestedString(u.Object, "spec", "service", "namespace")
+	n, _ := k8smeta.NestedString(u.Object, "spec", "service", "name")
 	if ns == "" || n == "" {
 		return "", "", false
 	}
@@ -197,7 +198,7 @@ func apiServiceBackend(u *unstructured.Unstructured) (namespace, name string, ok
 // provable failure age is never flagged). Shared by the availability
 // watchdog (10m window) and the unblock healer (15m window).
 func apiServiceUnavailableSince(u *unstructured.Unstructured) (time.Time, bool) {
-	c, ok := kube.ConditionOf(u.Object, apiServiceAvailableCond)
+	c, ok := k8smeta.ConditionOf(u.Object, apiServiceAvailableCond)
 	if !ok || c.Status != apiServiceConditionFalse || c.LastTransitionTime.IsZero() {
 		return time.Time{}, false
 	}

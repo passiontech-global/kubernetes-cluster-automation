@@ -12,7 +12,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // stuckChallengeForOrder reports whether any Challenge in the
@@ -40,12 +40,12 @@ func stuckChallengeForOrder(order *unstructured.Unstructured,
 // status.lastTransitionTime when present (real objects do not carry
 // it — fixtures may), else creationTimestamp.
 func challengeWedged(ch *unstructured.Unstructured, now time.Time) bool {
-	presented, _ := kube.NestedBool(ch.Object, "status", "presented")
-	processing, _ := kube.NestedBool(ch.Object, "status", "processing")
+	presented, _ := k8smeta.NestedBool(ch.Object, "status", "presented")
+	processing, _ := k8smeta.NestedBool(ch.Object, "status", "processing")
 	if !presented || !processing {
 		return false
 	}
-	since := kube.NestedStatusTimeOrCreated(ch, "lastTransitionTime")
+	since := k8smeta.NestedStatusTimeOrCreated(ch, "lastTransitionTime")
 	return now.Sub(since) > orderPendingMinAge
 }
 

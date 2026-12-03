@@ -29,6 +29,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -124,7 +126,7 @@ type serviceLBFinding struct {
 func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, svcLBEventCooldown, svcLBMaxEventsPerSweep, cmp.Or(c.Name, CheckNameServiceLBLifecycleGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, svcLBEventCooldown, svcLBMaxEventsPerSweep, cmp.Or(c.Name, CheckNameServiceLBLifecycleGuard), now)
 
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
@@ -165,7 +167,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 		if svc.DeletionTimestamp != nil {
-			if !terminatingNS[svc.Namespace] && kube.AgeAtLeast(svc.DeletionTimestamp.Time, now, svcLBTerminatingMinAge) {
+			if !terminatingNS[svc.Namespace] && k8sevents.AgeAtLeast(svc.DeletionTimestamp.Time, now, svcLBTerminatingMinAge) {
 				findings = append(findings, serviceLBFinding{
 					apiVersion: "v1",
 					kind:       "Service",
@@ -181,7 +183,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 		if len(svc.Status.LoadBalancer.Ingress) == 0 {
 			persisted := false
 			if !svc.CreationTimestamp.IsZero() {
-				persisted = kube.AgeAtLeast(svc.CreationTimestamp.Time, now, svcLBPendingMinAge)
+				persisted = k8sevents.AgeAtLeast(svc.CreationTimestamp.Time, now, svcLBPendingMinAge)
 			} else {
 				fsKey := "svc/" + svc.Namespace + "/" + svc.Name + "/" + string(svc.UID)
 				liveFirstSeen[fsKey] = true
@@ -209,7 +211,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 			if ing.DeletionTimestamp == nil || terminatingNS[ing.Namespace] {
 				continue
 			}
-			if kube.AgeAtLeast(ing.DeletionTimestamp.Time, now, svcLBTerminatingMinAge) {
+			if k8sevents.AgeAtLeast(ing.DeletionTimestamp.Time, now, svcLBTerminatingMinAge) {
 				findings = append(findings, serviceLBFinding{
 					apiVersion: "networking.k8s.io/v1",
 					kind:       "Ingress",
@@ -261,13 +263,13 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	return summaryRep.Verdict("service/ingress lb lifecycle stuck: ", ", ")
 }
 
-func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []serviceLBFinding) {
+func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []serviceLBFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
 		}
 		cooldownKey := "svclb." + f.ns + "." + f.kind + "." + f.name + "." + f.reason
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,
@@ -321,8 +323,8 @@ func (c *serviceLBLifecycleGuardCheck) auditVIPConflicts(
 		summaryRep.Find(fmt.Sprintf("vip_conflict/%s (%s)", ip, strings.Join(names, ",")))
 		lead := list[0]
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "vip-conflict/"+ip,
-			svcLBEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("lb-vip-conflict."+lead.Name, ip, now),
+			svcLBEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("lb-vip-conflict."+lead.Name, ip, now),
 				Namespace: lead.Namespace,
 				Reason:    svcLBVIPConflictReason,
 				Note: fmt.Sprintf("LoadBalancer static spec.loadBalancerIP %s claimed by multiple Services: %s",
@@ -490,8 +492,8 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 			poolFailRep.Flag(serviceLBIPPoolExhaustedGauge, key, []string{pool.kind, pool.ns, pool.name})
 			summaryRep.Find(fmt.Sprintf("%s/%s (ippool=%.0f%% %d/%d)", pool.kind, pool.name, pct, used, capacity))
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "lb-ippool-crit/"+key,
-				svcLBEventCooldown, now, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("lb-pool-crit."+pool.name, key, now),
+				svcLBEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("lb-pool-crit."+pool.name, key, now),
 					Namespace: evNS,
 					Reason:    svcLBPoolCritReason,
 					Note: fmt.Sprintf("%s %s at %.1f%% capacity (%d/%d IPs allocated >=90%%)",
@@ -510,8 +512,8 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 			log.Info("WARN: LB IPPool occupancy >=80%", "kind", pool.kind, "pool", pool.name,
 				"used", used, "capacity", capacity, "pct", fmt.Sprintf("%.1f%%", pct))
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "lb-ippool-warn/"+key,
-				svcLBEventCooldown, now, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("lb-pool-warn."+pool.name, key, now),
+				svcLBEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("lb-pool-warn."+pool.name, key, now),
 					Namespace: evNS,
 					Reason:    svcLBPoolWarnReason,
 					Note: fmt.Sprintf("%s %s at %.1f%% capacity (%d/%d IPs allocated >=80%%)",
@@ -530,10 +532,10 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 }
 
 func parseCiliumLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
-	if disabled, _ := kube.NestedBool(obj.Object, "spec", "disabled"); disabled {
+	if disabled, _ := k8smeta.NestedBool(obj.Object, "spec", "disabled"); disabled {
 		return parsedLBPool{}, false
 	}
-	blocks, ok := kube.NestedSlice(obj.Object, "spec", "blocks")
+	blocks, ok := k8smeta.NestedSlice(obj.Object, "spec", "blocks")
 	if !ok || len(blocks) == 0 {
 		return parsedLBPool{}, false
 	}
@@ -543,14 +545,14 @@ func parseCiliumLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
 		if !ok {
 			continue
 		}
-		if cidr, _ := kube.NestedString(bm, "cidr"); cidr != "" {
+		if cidr, _ := k8smeta.NestedString(bm, "cidr"); cidr != "" {
 			if p, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err == nil {
 				spans = append(spans, lbAddrSpan{prefix: p, hasPrefix: true})
 			}
 			continue
 		}
-		startS, _ := kube.NestedString(bm, "start")
-		stopS, _ := kube.NestedString(bm, "stop")
+		startS, _ := k8smeta.NestedString(bm, "start")
+		stopS, _ := k8smeta.NestedString(bm, "stop")
 		if startS != "" && stopS != "" {
 			if a, errA := netip.ParseAddr(strings.TrimSpace(startS)); errA == nil {
 				if b, errB := netip.ParseAddr(strings.TrimSpace(stopS)); errB == nil {
@@ -572,7 +574,7 @@ func parseCiliumLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
 }
 
 func parseMetalLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
-	addrs, ok := kube.NestedStringSlice(obj.Object, "spec", "addresses")
+	addrs, ok := k8smeta.NestedStringSlice(obj.Object, "spec", "addresses")
 	if !ok || len(addrs) == 0 {
 		return parsedLBPool{}, false
 	}

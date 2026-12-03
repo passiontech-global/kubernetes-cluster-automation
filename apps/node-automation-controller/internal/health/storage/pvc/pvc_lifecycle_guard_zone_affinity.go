@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -154,7 +155,7 @@ func (c *pvcLifecycleGuardCheck) scanPVZoneAffinityStranding(
 			pod.Namespace, pod.Name, cand.pvName, zoneLabel, reason))
 
 		cdKey := "pvzone." + pod.Namespace + "." + pod.Name + "." + cand.pvName + "." + reason
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcExtEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcExtEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

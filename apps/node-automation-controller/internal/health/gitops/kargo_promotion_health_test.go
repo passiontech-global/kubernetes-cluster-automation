@@ -19,6 +19,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -109,7 +110,7 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 	if res.Pass {
 		t.Fatal("a >30m unready warehouse must FAIL the check")
 	}
-	got, err := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
+	got, err := dyn.Resource(k8smeta.GVRKargoWarehouse).Namespace("kargo").
 		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get warehouse: %v", err)
@@ -120,7 +121,7 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 		t.Fatalf("refresh nudge must stamp both annotations, got %v", annos)
 	}
 	// The fresh-failed warehouse stays unpatched — inside the window.
-	got, err = dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
+	got, err = dyn.Resource(k8smeta.GVRKargoWarehouse).Namespace("kargo").
 		Get(t.Context(), "wh-fresh", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get warehouse: %v", err)
@@ -133,7 +134,7 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 	// suppress a re-patch — the annotation value must not move.
 	probetest.FreezeNow(p, base.Add(10*time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	got2, _ := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
+	got2, _ := dyn.Resource(k8smeta.GVRKargoWarehouse).Namespace("kargo").
 		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if got2.GetAnnotations()[kube.AnnoKargoRefresh] !=
 		annos[kube.AnnoKargoRefresh] {
@@ -158,7 +159,7 @@ func TestKargoWarehouseRefreshRespectsPersistedStamp(t *testing.T) {
 	if res.Pass {
 		t.Fatal("unhealthy warehouse must still FAIL")
 	}
-	got, _ := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
+	got, _ := dyn.Resource(k8smeta.GVRKargoWarehouse).Namespace("kargo").
 		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if got.GetAnnotations()[kube.AnnoKargoRefresh] != "" {
 		t.Fatal("a warm persisted cooldown must suppress the nudge")

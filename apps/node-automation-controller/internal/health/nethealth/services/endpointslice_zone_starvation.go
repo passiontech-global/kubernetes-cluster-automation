@@ -35,6 +35,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -316,7 +317,7 @@ func (p *endpointSliceZoneStarvationCheck) emitStarvedEvent(
 	ctx context.Context, log logr.Logger, ns, svc, zone string) {
 
 	now := p.Now()
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		// The zone rides the name: one sweep can starve several
 		// zones of the same Service, and every emission shares
 		// this sweep's `now` — without the zone in the name the

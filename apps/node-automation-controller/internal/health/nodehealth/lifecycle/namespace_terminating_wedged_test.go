@@ -28,7 +28,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -239,7 +239,7 @@ func TestMaybeStripFinalizersDeadRolloutOwner(t *testing.T) {
 	cs := fake.NewSimpleClientset(rs)
 	kinds := testutil.DynListKinds()
 	kinds[gvr] = "FooList"
-	kinds[kube.GVRArgoRollout] = "RolloutList"
+	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds, obj) // Rollout absent → dead owner
 	p := probetest.NewDeps(cs, dyn)
 
@@ -294,7 +294,7 @@ func TestMaybeStripFinalizersLiveRolloutOwnerSkipped(t *testing.T) {
 	cs := fake.NewSimpleClientset(rs)
 	kinds := testutil.DynListKinds()
 	kinds[gvr] = "FooList"
-	kinds[kube.GVRArgoRollout] = "RolloutList"
+	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds, obj, ro)
 	p := probetest.NewDeps(cs, dyn)
 

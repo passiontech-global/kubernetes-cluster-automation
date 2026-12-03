@@ -41,6 +41,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -228,8 +229,8 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 				nodeName, cnt, istioAmbientProbeDropMinAge))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 			probefw.SelfHealKey(CheckNameIstioAmbientEnvoyGuard, "ev/"+nodeName),
-			istioAmbientEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("istio-ambient-"+nodeName, key, now),
+			istioAmbientEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("istio-ambient-"+nodeName, key, now),
 				Namespace: cniPod.Namespace,
 				Reason:    istioAmbientEventProbeDrop,
 				Note: fmt.Sprintf("Node %s has %d Istio Ambient pods failing readiness/probes or restarting with istio-cni-node %s/%s",
@@ -371,8 +372,8 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 			}
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 				probefw.SelfHealKey(CheckNameIstioAmbientEnvoyGuard, "ev/"+key),
-				istioAmbientEventCooldown, now, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("xds-reject-"+target, key, now),
+				istioAmbientEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("xds-reject-"+target, key, now),
 					Namespace: ns,
 					Reason:    istioAmbientEventXDSReject,
 					Note: fmt.Sprintf("%s %s/%s sustained xDS update rejections (increase=%.2f)",

@@ -28,7 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -174,7 +174,7 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		default:
 			continue
 		}
-		t := kube.EventTime(e)
+		t := k8sevents.EventTime(e)
 		if t.IsZero() || now.Sub(t) > scaleFlapWindow {
 			continue
 		}

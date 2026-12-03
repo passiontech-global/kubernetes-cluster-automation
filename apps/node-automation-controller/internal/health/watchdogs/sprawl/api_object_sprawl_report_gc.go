@@ -19,6 +19,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -114,11 +116,11 @@ var sprawlReportKinds = []struct {
 	kind     string
 	resource string
 }{
-	{kube.GVRVulnerabilityReport, "vulnerabilityreport", "vulnerabilityreports"},
-	{kube.GVRConfigAuditReport, "configauditreport", "configauditreports"},
-	{kube.GVRExposedSecretReport, "exposedsecretreport", "exposedsecretreports"},
-	{kube.GVREphemeralReport, "ephemeralreport", "ephemeralreports"},
-	{kube.GVRPolicyReport, "policyreport", "policyreports"},
+	{k8smeta.GVRVulnerabilityReport, "vulnerabilityreport", "vulnerabilityreports"},
+	{k8smeta.GVRConfigAuditReport, "configauditreport", "configauditreports"},
+	{k8smeta.GVRExposedSecretReport, "exposedsecretreport", "exposedsecretreports"},
+	{k8smeta.GVREphemeralReport, "ephemeralreport", "ephemeralreports"},
+	{k8smeta.GVRPolicyReport, "policyreport", "policyreports"},
 }
 
 // sprawlCIKinds is the census half plus, since rollout-scale-flap, the
@@ -140,11 +142,11 @@ var sprawlCIKinds = []struct {
 	// past sprawlOrphanMinAge (rollout-scale-flap: argo AnalysisRun/Experiment).
 	gcCompleted bool
 }{
-	{kube.GVRTektonPipelineRun, "pipelinerun", "pipelineruns", false},
-	{kube.GVRTektonTaskRun, "taskrun", "taskruns", false},
-	{kube.GVRShipwrightBuildRun, "buildrun", "buildruns", false},
-	{kube.GVRArgoAnalysisRun, "analysisrun", "analysisruns", true},
-	{kube.GVRArgoExperiment, "experiment", "experiments", true},
+	{k8smeta.GVRTektonPipelineRun, "pipelinerun", "pipelineruns", false},
+	{k8smeta.GVRTektonTaskRun, "taskrun", "taskruns", false},
+	{k8smeta.GVRShipwrightBuildRun, "buildrun", "buildruns", false},
+	{k8smeta.GVRArgoAnalysisRun, "analysisrun", "analysisruns", true},
+	{k8smeta.GVRArgoExperiment, "experiment", "experiments", true},
 }
 
 // argoCompletedPhases are the terminal AnalysisRun/Experiment
@@ -223,7 +225,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		// pays a full-object LIST when the endpoint is unavailable.
 		// The raw apiserver error is memoized verbatim — the
 		// IsNotFound/NoMatch interpretation stays here.
-		items, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
+		items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
 			rk.gvr, metav1.NamespaceAll,
 			metav1.ListOptions{
 				Limit:           probefw.HealthListPageSize,
@@ -242,7 +244,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		for i := range items {
 			obj := &items[i]
 			perNS[obj.GetNamespace()]++
-			if !kube.AgeAtLeast(obj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
+			if !k8sevents.AgeAtLeast(obj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
 				continue
 			}
 			if !p.reportOwnerGone(ctx, obj) {
@@ -276,7 +278,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		if !rk.gcCompleted {
 			// Census-only kinds need nothing but ObjectMeta — same
 			// metadata-endpoint read as the report census above.
-			items, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS,
+			items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS,
 				p.Dyn, rk.gvr, metav1.NamespaceAll,
 				metav1.ListOptions{
 					Limit:           probefw.HealthListPageSize,
@@ -302,7 +304,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		// gcCompleted kinds read metadata via ListPartialOrFallback (RV="0"),
 		// fetching full status.phase via targeted Get ONLY for aged items
 		// past sprawlOrphanMinAge to avoid cluster-wide full-CR list bloat.
-		items, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS,
+		items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS,
 			p.Dyn, rk.gvr, metav1.NamespaceAll,
 			metav1.ListOptions{
 				Limit:           probefw.HealthListPageSize,
@@ -327,7 +329,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			// UID-preconditioned delete, same evidence surface. The
 			// phase test gates it — a Running/Pending analysis is a
 			// live canary gate.
-			if p.Dyn == nil || !kube.AgeAtLeast(metaObj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
+			if p.Dyn == nil || !k8sevents.AgeAtLeast(metaObj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
 				continue
 			}
 			fullObj, gerr := p.Dyn.Resource(rk.gvr).Namespace(metaObj.GetNamespace()).
@@ -335,7 +337,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			if gerr != nil {
 				continue
 			}
-			phase, _ := kube.NestedString(fullObj.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(fullObj.Object, "status", "phase")
 			if !argoCompletedPhases[phase] {
 				continue
 			}

@@ -23,7 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -149,7 +149,7 @@ func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 			[]string{"valkey", ns, target, dsWedgeReasonBgsaveMisconf},
 			fmt.Sprintf("Redis/Valkey %s/%s %s (%s=0)", ns, target, dsWedgeReasonBgsaveMisconf, cmp.Or(metricName, "bgsave/aof")))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
-			"dswedge.redis.misconf."+ns+"."+target, dsWedgeEventCooldown, now, kube.WarningEvent{
+			"dswedge.redis.misconf."+ns+"."+target, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -193,7 +193,7 @@ func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 			[]string{"clickhouse", ns, target, reason},
 			fmt.Sprintf("ClickHouse %s/%s %s (%.2g)", ns, target, reason, s.Value))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
-			"dswedge.clickhouse."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, kube.WarningEvent{
+			"dswedge.clickhouse."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -302,7 +302,7 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 		rep.Emit(dsWedgeGauge, key,
 			[]string{"valkey", ns, target, reason},
 			fmt.Sprintf("Valkey/Redis %s/%s %s (%.0f)", ns, target, reason, s.Value))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

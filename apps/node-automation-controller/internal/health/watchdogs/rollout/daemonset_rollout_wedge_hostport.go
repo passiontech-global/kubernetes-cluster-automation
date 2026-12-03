@@ -13,7 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -126,7 +126,7 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 				matched = true
 				evAgeAt := ev.FirstTimestamp.Time
 				if evAgeAt.IsZero() {
-					evAgeAt = kube.EventTime(ev)
+					evAgeAt = k8sevents.EventTime(ev)
 				}
 				if !pod.CreationTimestamp.IsZero() &&
 					now.Sub(pod.CreationTimestamp.Time) >= hostPortDeadlockMinAge &&
@@ -151,8 +151,8 @@ func (p *dsRolloutWedgeCheck) scanHostPortMaxSurgeDeadlocks(
 			[]string{ds.Namespace, ds.Name, dsReasonHostPortMaxSurge})
 		summaryRep.Find("daemonset " + key + " " + dsReasonHostPortMaxSurge)
 		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.hostPortEvents, key,
-			hostPortDeadlockEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("ds-hostport-deadlock."+ds.Name, key, now),
+			hostPortDeadlockEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("ds-hostport-deadlock."+ds.Name, key, now),
 				Namespace: ds.Namespace,
 				Reason:    "DaemonSetHostPortDeadlock",
 				Note: fmt.Sprintf(

@@ -97,6 +97,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -139,13 +140,13 @@ var stalledWorkloadRe = regexp.MustCompile(
 // workload-layer check in deadlockPlan decides whether it is really
 // the surge deadlock — this gate only decides who gets analyzed.
 func hrStalledRollout(hr *unstructured.Unstructured) bool {
-	if suspended, _ := kube.NestedBool(hr.Object, "spec", "suspend"); suspended {
+	if suspended, _ := k8smeta.NestedBool(hr.Object, "spec", "suspend"); suspended {
 		return false // parked, not broken — same rule as the artifact healer
 	}
 	if status, _, _ := hrCondition(hr, "Stalled"); status == "True" {
 		return true
 	}
-	c, _ := kube.ConditionOf(hr.Object, "Ready")
+	c, _ := k8smeta.ConditionOf(hr.Object, "Ready")
 	if c.Status != "False" {
 		return false
 	}
@@ -161,7 +162,7 @@ func hrStalledRollout(hr *unstructured.Unstructured) bool {
 // hrCondition returns a named condition's status/reason/message —
 // ("","","") when the condition is absent.
 func hrCondition(o *unstructured.Unstructured, condType string) (status, reason, message string) {
-	c, _ := kube.ConditionOf(o.Object, condType)
+	c, _ := k8smeta.ConditionOf(o.Object, condType)
 	return c.Status, c.Reason, c.Message
 }
 
@@ -192,7 +193,7 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 		// lastAttemptedRevision, each at least
 		// stallAttemptCooldown apart. A revision change re-arms —
 		// the new revision has not had its window yet.
-		revision, _ := kube.NestedString(
+		revision, _ := k8smeta.NestedString(
 			hr.Object, "status", "lastAttemptedRevision")
 		att := u.stall.attempts[key]
 		if att == nil || att.revision != revision {

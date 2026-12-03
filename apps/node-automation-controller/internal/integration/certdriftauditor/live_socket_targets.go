@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -114,7 +115,7 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 		}
 	} else if a.dyn != nil {
 		listErr := kube.ListEach(ctx, opts,
-			kube.DynamicPage(a.dyn.Resource(kube.GVRCustomResourceDefinition)),
+			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRCustomResourceDefinition)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					collectCRDConversionService(&page[i], refs)
@@ -128,7 +129,7 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 	if a.dyn != nil {
 		// APIService objects are tiny — reading them here is cheap.
 		listErr := kube.ListEach(ctx, opts,
-			kube.DynamicPage(a.dyn.Resource(kube.GVRAPIService)),
+			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					collectAPIServiceRef(&page[i], refs)
@@ -187,25 +188,25 @@ func addWebhookServiceRef(refs map[string]int32, svc *admissionv1.ServiceReferen
 }
 
 func collectCRDConversionService(u *unstructured.Unstructured, refs map[string]int32) {
-	strategy, _ := kube.NestedString(u.Object, "spec", "conversion", "strategy")
+	strategy, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "strategy")
 	if strategy != "Webhook" {
 		return
 	}
-	ns, _ := kube.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "namespace")
-	name, _ := kube.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "name")
+	ns, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "namespace")
+	name, _ := k8smeta.NestedString(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "name")
 	port, _ := nestedInt32(u.Object, "spec", "conversion", "webhook", "clientConfig", "service", "port")
 	putRef(refs, ns, name, port)
 }
 
 func collectAPIServiceRef(u *unstructured.Unstructured, refs map[string]int32) {
-	ns, _ := kube.NestedString(u.Object, "spec", "service", "namespace")
-	name, _ := kube.NestedString(u.Object, "spec", "service", "name")
+	ns, _ := k8smeta.NestedString(u.Object, "spec", "service", "namespace")
+	name, _ := k8smeta.NestedString(u.Object, "spec", "service", "name")
 	port, _ := nestedInt32(u.Object, "spec", "service", "port")
 	putRef(refs, ns, name, port)
 }
 
 func nestedInt32(obj map[string]any, fields ...string) (int32, bool) {
-	v, ok := kube.NestedInt64(obj, fields...)
+	v, ok := k8smeta.NestedInt64(obj, fields...)
 	if !ok {
 		return 0, false
 	}

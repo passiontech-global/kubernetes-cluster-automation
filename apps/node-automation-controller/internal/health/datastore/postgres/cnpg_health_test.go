@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -71,7 +72,7 @@ func fencedPod(ns, cluster, inst, nodeName string) *corev1.Pod {
 func fencedAnnotation(t *testing.T, p *probefw.Deps,
 	ns, name string) string {
 	t.Helper()
-	u, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).
+	u, err := p.Dyn.Resource(k8smeta.GVRCNPGCluster).Namespace(ns).
 		Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -516,7 +517,7 @@ func TestCNPGUnfenceWindowResetsOnFailover(t *testing.T) {
 	base := time.Now()
 
 	setTarget := func(target string) {
-		live, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace("db").
+		live, err := p.Dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").
 			Get(t.Context(), "pg-reset-fo", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
@@ -524,7 +525,7 @@ func TestCNPGUnfenceWindowResetsOnFailover(t *testing.T) {
 		next := live.DeepCopy()
 		_ = unstructured.SetNestedField(next.Object, target,
 			"status", "targetPrimary")
-		if _, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace("db").
+		if _, err := p.Dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").
 			Update(t.Context(), next, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}

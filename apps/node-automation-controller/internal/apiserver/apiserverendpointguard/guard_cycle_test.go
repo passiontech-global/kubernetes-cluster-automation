@@ -22,7 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -449,7 +449,7 @@ func TestEndpointGuardEndpointModeTTLRefresh(t *testing.T) {
 // else delegates to the default logger.
 func TestEndpointGuardWarningFilter(t *testing.T) {
 	var forwarded []string
-	filter := kube.EndpointGuardWarnings{Delegate: recordingWarnings{&forwarded}}
+	filter := k8sevents.EndpointGuardWarnings{Delegate: recordingWarnings{&forwarded}}
 	filter.HandleWarningHeader(299, "",
 		"v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice")
 	if len(forwarded) != 0 {

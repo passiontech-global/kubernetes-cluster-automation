@@ -34,6 +34,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -93,7 +94,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	}
 	// VolumeAttachments read metadata-only: name, DeletionTimestamp
 	// and finalizers are the audit's entire field set.
-	vas, err := kube.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
+	vas, err := k8smeta.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
 		storagev1.SchemeGroupVersion.WithResource("volumeattachments"),
 		metav1.NamespaceAll,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize})
@@ -217,7 +218,7 @@ func (c *pvcCensus) listPVCs(ctx context.Context,
 	j *failedJobsJanitor) ([]metav1.PartialObjectMetadata, error) {
 	if !c.pvcsSet {
 		c.pvcsSet = true
-		c.pvcs, c.pvcsErr = kube.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
+		c.pvcs, c.pvcsErr = k8smeta.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
 			corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"),
 			metav1.NamespaceAll,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize})

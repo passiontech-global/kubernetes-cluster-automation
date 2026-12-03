@@ -16,7 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -184,7 +184,7 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 	// Pooler path: when the CR deploys pgbouncer, an empty pooler
 	// Endpoints leaves clients with no route to whatever primary
 	// Patroni believes exists.
-	if _, ok := kube.NestedMap(cr.Object,
+	if _, ok := k8smeta.NestedMap(cr.Object,
 		"spec", "proxy", "pgBouncer"); !ok {
 		return false, false
 	}
@@ -220,10 +220,10 @@ func corev1EndpointsVacant(ep *corev1.Endpoints) bool {
 // perconaClusterPaused reports spec.pause==true or spec.mode=="paused"
 // — a deliberately parked cluster is not a quorum failure.
 func perconaClusterPaused(o *unstructured.Unstructured) bool {
-	if paused, _ := kube.NestedBool(o.Object, "spec", "pause"); paused {
+	if paused, _ := k8smeta.NestedBool(o.Object, "spec", "pause"); paused {
 		return true
 	}
-	if mode, _ := kube.NestedString(o.Object, "spec", "mode"); mode == "paused" {
+	if mode, _ := k8smeta.NestedString(o.Object, "spec", "mode"); mode == "paused" {
 		return true
 	}
 	return false
@@ -235,10 +235,10 @@ func perconaClusterPaused(o *unstructured.Unstructured) bool {
 // postgres component). Absent fields read as "unknown", not zero —
 // an operator that never wrote a count must not false-positive.
 func perconaReadyBelowOne(o *unstructured.Unstructured) bool {
-	if ready, found := kube.NestedInt64(o.Object, "status", "ready"); found {
+	if ready, found := k8smeta.NestedInt64(o.Object, "status", "ready"); found {
 		return ready < 1
 	}
-	if ready, found := kube.NestedInt64(o.Object, "status", "postgres", "ready"); found {
+	if ready, found := k8smeta.NestedInt64(o.Object, "status", "postgres", "ready"); found {
 		return ready < 1
 	}
 	return false

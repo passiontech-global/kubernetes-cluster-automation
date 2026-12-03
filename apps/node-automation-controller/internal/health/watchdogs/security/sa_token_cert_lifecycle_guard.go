@@ -38,6 +38,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -109,7 +111,7 @@ func NewSATokenCertLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, saTokenCertEventCooldown, saTokenCertMaxEventsSweep, cmp.Or(c.Name, CheckNameSATokenCertLifecycleGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, saTokenCertEventCooldown, saTokenCertMaxEventsSweep, cmp.Or(c.Name, CheckNameSATokenCertLifecycleGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []saTokenCertFinding
@@ -265,7 +267,7 @@ type saTokenCertPCRStatus struct {
 
 func saTokenCertEvalPCR(obj *unstructured.Unstructured) saTokenCertPCRStatus {
 	var st saTokenCertPCRStatus
-	kube.ForEachCondition(obj.Object, func(c kube.Condition) bool {
+	k8smeta.ForEachCondition(obj.Object, func(c k8smeta.Condition) bool {
 		switch {
 		case c.Type == "Issued" && c.Status == "True":
 			st.issued = true
@@ -346,11 +348,11 @@ func saTokenCertParseSAUser(user string) (ns, sa string, ok bool) {
 
 func (c *saTokenCertGuardCheck) emitWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	f saTokenCertFinding,
 ) bool {
 	cdKey := "satokencert." + f.ns + "." + f.name + "." + f.reason
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: f.regarding,
 		Reason:    f.eventTitle,

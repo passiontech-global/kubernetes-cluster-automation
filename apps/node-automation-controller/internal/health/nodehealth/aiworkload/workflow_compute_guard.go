@@ -38,6 +38,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -132,16 +134,16 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var rep probefw.SweepReport
-	wfs, _, wfBlocked := c.ListOptionalCRD(ctx, log, kube.GVRArgoWorkflow, probefw.OptionalCRDOpts{
+	wfs, _, wfBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoWorkflow, probefw.OptionalCRDOpts{
 		Kind: "Workflow", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("Workflow"),
 	})
-	rays, _, rayBlocked := c.ListOptionalCRD(ctx, log, kube.GVRRayService, probefw.OptionalCRDOpts{
+	rays, _, rayBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRRayService, probefw.OptionalCRDOpts{
 		Kind: "RayService", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("RayService"),
 	})
-	sparks, _, sparkBlocked := c.ListOptionalCRD(ctx, log, kube.GVRSparkApplication, probefw.OptionalCRDOpts{
+	sparks, _, sparkBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRSparkApplication, probefw.OptionalCRDOpts{
 		Kind: "SparkApplication", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("SparkApplication"),
 	})
-	flinks, _, flinkBlocked := c.ListOptionalCRD(ctx, log, kube.GVRFlinkDeployment, probefw.OptionalCRDOpts{
+	flinks, _, flinkBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRFlinkDeployment, probefw.OptionalCRDOpts{
 		Kind: "FlinkDeployment", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("FlinkDeployment"),
 	})
 
@@ -231,12 +233,12 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 	var delCands []wfCompWorkflowDelCand
 
 	bloatByNS := map[string]int{}
-	apiVer := kube.GVRArgoWorkflow.GroupVersion().String()
+	apiVer := k8smeta.GVRArgoWorkflow.GroupVersion().String()
 
 	for i := range wfs {
 		wf := &wfs[i]
 		ns, name := wf.GetNamespace(), wf.GetName()
-		phase, _ := kube.NestedString(wf.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(wf.Object, "status", "phase")
 		terminal := phase == "Succeeded" || phase == "Failed" || phase == "Error"
 		hasTTL := wfCompHasTTLStrategy(wf)
 		hasArchiveFin := slices.Contains(wf.GetFinalizers(), wfCompArgoArchiveFinalizer)
@@ -324,7 +326,7 @@ func (c *wfCompGuardCheck) evaluateRayServices(
 	liveFirstSeen map[string]bool,
 ) []wfCompFinding {
 	var out []wfCompFinding
-	apiVer := kube.GVRRayService.GroupVersion().String()
+	apiVer := k8smeta.GVRRayService.GroupVersion().String()
 
 	for i := range rays {
 		rs := &rays[i]
@@ -332,12 +334,12 @@ func (c *wfCompGuardCheck) evaluateRayServices(
 			continue
 		}
 		ns, name := rs.GetNamespace(), rs.GetName()
-		svcStatus, _ := kube.NestedString(rs.Object, "status", "serviceStatus")
-		pendingCluster, _ := kube.NestedString(rs.Object, "status", "pendingServiceStatus", "rayClusterName")
+		svcStatus, _ := k8smeta.NestedString(rs.Object, "status", "serviceStatus")
+		pendingCluster, _ := k8smeta.NestedString(rs.Object, "status", "pendingServiceStatus", "rayClusterName")
 
 		var transitionSince time.Time
 		inTransition := pendingCluster != "" || (svcStatus != "" && svcStatus != "Running")
-		for _, cond := range kube.Conditions(rs.Object, "status", "conditions") {
+		for _, cond := range k8smeta.Conditions(rs.Object, "status", "conditions") {
 			if cond.Type == "UpgradeInProgress" && strings.EqualFold(cond.Status, "True") {
 				inTransition = true
 				transitionSince = cond.LastTransitionTime
@@ -428,7 +430,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 			TargetModule:  CheckNameWorkflowComputeGuard,
 			TargetKey:     targetKey,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(kube.GVRArgoWorkflow).Namespace(ns).
+			return c.Dyn.Resource(k8smeta.GVRArgoWorkflow).Namespace(ns).
 				Delete(dctx, name, kube.UIDDeleteOptions(wf.GetUID(), ""))
 		})
 		if err != nil {
@@ -455,7 +457,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 
 func (c *wfCompGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f wfCompFinding) {
 	cdKey := "wfcomp." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, wfCompEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, wfCompEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -471,12 +473,12 @@ func (c *wfCompGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now
 }
 
 func wfCompHasTTLStrategy(wf *unstructured.Unstructured) bool {
-	m, ok := kube.NestedMap(wf.Object, "spec", "ttlStrategy")
+	m, ok := k8smeta.NestedMap(wf.Object, "spec", "ttlStrategy")
 	return ok && len(m) > 0
 }
 
 func wfCompTerminalTime(wf *unstructured.Unstructured) time.Time {
-	if s, ok := kube.NestedString(wf.Object, "status", "finishedAt"); ok && s != "" {
+	if s, ok := k8smeta.NestedString(wf.Object, "status", "finishedAt"); ok && s != "" {
 		if t, err := time.Parse(time.RFC3339, s); err == nil {
 			return t
 		}

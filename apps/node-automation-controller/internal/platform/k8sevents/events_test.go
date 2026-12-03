@@ -1,4 +1,4 @@
-package kube
+package k8sevents
 
 import (
 	"fmt"
@@ -297,5 +297,33 @@ func TestAgeSinceAndAgeAtLeast(t *testing.T) {
 	}
 	if AgeAtLeast(t5m, now, 6*time.Minute) {
 		t.Fatal("AgeAtLeast(5m, 6m) = true, want false")
+	}
+}
+
+func TestEmitWarningEvent(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	now := time.Unix(1700000000, 0).UTC()
+	err := EmitWarningEvent(t.Context(), cs, WarningEvent{
+		Namespace:         "default",
+		Name:              "warn-1",
+		Reason:            "ZoneStarvation",
+		Note:              "zone-a has no endpoints",
+		ReportingInstance: "ctrl-0",
+		Now:               now,
+		Regarding: corev1.ObjectReference{
+			Kind:      "Service",
+			Namespace: "default",
+			Name:      "web",
+		},
+	})
+	if err != nil {
+		t.Fatalf("EmitWarningEvent: %v", err)
+	}
+	ev, err := cs.EventsV1().Events("default").Get(t.Context(), "warn-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get event: %v", err)
+	}
+	if ev.Reason != "ZoneStarvation" || ev.Type != corev1.EventTypeWarning || ev.ReportingController != "node-automation-controller" {
+		t.Fatalf("unexpected event: %+v", ev)
 	}
 }

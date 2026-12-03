@@ -30,7 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -155,7 +155,7 @@ func (s *apfSAStats) isStorm() bool {
 func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, apfQuarantineEventCooldown, apfQuarantineMaxEventsSweep, cmp.Or(c.Name, CheckNameAPFQuarantineBreaker), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, apfQuarantineEventCooldown, apfQuarantineMaxEventsSweep, cmp.Or(c.Name, CheckNameAPFQuarantineBreaker), now)
 
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -204,7 +204,7 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 		if !em.Capped() {
 			note := fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
 				st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
-			em.Emit(ctx, "storm:"+k, kube.WarningEvent{
+			em.Emit(ctx, "storm:"+k, k8sevents.WarningEvent{
 				Namespace: apfQuarantineEventNamespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

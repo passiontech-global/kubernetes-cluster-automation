@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -30,15 +31,15 @@ func certIssuerKey(cert *unstructured.Unstructured) (kind, ns, name, key string,
 	if cert == nil {
 		return "", "", "", "", false
 	}
-	group, _ := kube.NestedString(cert.Object, "spec", "issuerRef", "group")
+	group, _ := k8smeta.NestedString(cert.Object, "spec", "issuerRef", "group")
 	if group != "" && group != "cert-manager.io" {
 		return "", "", "", "", false
 	}
-	name, _ = kube.NestedString(cert.Object, "spec", "issuerRef", "name")
+	name, _ = k8smeta.NestedString(cert.Object, "spec", "issuerRef", "name")
 	if name == "" {
 		return "", "", "", "", false
 	}
-	kind, _ = kube.NestedString(cert.Object, "spec", "issuerRef", "kind")
+	kind, _ = k8smeta.NestedString(cert.Object, "spec", "issuerRef", "kind")
 	if kind == "" {
 		kind = "Issuer"
 	}
@@ -80,9 +81,9 @@ func (r *certManagerReaper) issuerPaused(ctx context.Context, cert *unstructured
 	var obj *unstructured.Unstructured
 	var err error
 	if kind == "ClusterIssuer" {
-		obj, err = r.dyn.Resource(kube.GVRClusterIssuer).Get(ctx, name, metav1.GetOptions{})
+		obj, err = r.dyn.Resource(k8smeta.GVRClusterIssuer).Get(ctx, name, metav1.GetOptions{})
 	} else {
-		obj, err = r.dyn.Resource(kube.GVRIssuer).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		obj, err = r.dyn.Resource(k8smeta.GVRIssuer).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	}
 
 	var verdict issuerBrakeVerdict
@@ -93,7 +94,7 @@ func (r *certManagerReaper) issuerPaused(ctx context.Context, cert *unstructured
 				paused: true,
 				reason: ik + " carries ACME rate-limit signal",
 			}
-		} else if cond, hasCond := kube.ConditionOf(obj.Object, "Ready"); !hasCond || cond.Status != "True" {
+		} else if cond, hasCond := k8smeta.ConditionOf(obj.Object, "Ready"); !hasCond || cond.Status != "True" {
 			verdict = issuerBrakeVerdict{
 				paused: true,
 				reason: fmt.Sprintf("%s Ready=%q (%s)", ik, cond.Status, cond.Reason),
@@ -134,12 +135,12 @@ func objectHasACMERateLimit(u *unstructured.Unstructured) bool {
 		return false
 	}
 	for _, field := range []string{"reason", "state", "error", "message"} {
-		if v, ok := kube.NestedString(u.Object, "status", field); ok && hasACMERateLimitSignal(v) {
+		if v, ok := k8smeta.NestedString(u.Object, "status", field); ok && hasACMERateLimitSignal(v) {
 			return true
 		}
 	}
 	found := false
-	kube.ForEachCondition(u.Object, func(c kube.Condition) bool {
+	k8smeta.ForEachCondition(u.Object, func(c k8smeta.Condition) bool {
 		if hasACMERateLimitSignal(c.Reason) || hasACMERateLimitSignal(c.Message) {
 			found = true
 			return false

@@ -72,6 +72,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/leaderelect"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -212,7 +213,7 @@ func run(sigCtx context.Context, args []string) error {
 	// lets Setup reuse THIS dynamic client instead of cloning cfg into
 	// a second one — which would duplicate the http.Transport and its
 	// TLS connection pool just to silence one warning header.
-	cfg.WarningHandler = kube.NewWarningHandler()
+	cfg.WarningHandler = k8sevents.NewWarningHandler()
 
 	// leaseStolen is the LeaseLossWatchdog's flag, shared with the
 	// releaseGuardedLock: once the watchdog proves a foreign holder it

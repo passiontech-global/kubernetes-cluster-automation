@@ -45,6 +45,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -351,10 +353,10 @@ func (c *vaultSyncGuardCheck) evaluateVaultCR(
 	u := cr.obj
 	ns, name := u.GetNamespace(), u.GetName()
 	var reason string
-	var cond kube.Condition
+	var cond k8smeta.Condition
 	matched := false
 
-	for _, cnd := range kube.Conditions(u.Object, "status", "conditions") {
+	for _, cnd := range k8smeta.Conditions(u.Object, "status", "conditions") {
 		if !strings.EqualFold(cnd.Status, "False") {
 			continue
 		}
@@ -465,7 +467,7 @@ func vaultSyncDedupAndSort(findings []vaultSyncFinding) []vaultSyncFinding {
 
 func (c *vaultSyncGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f vaultSyncFinding) {
 	cdKey := "vaultsync." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, vaultSyncEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, vaultSyncEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,

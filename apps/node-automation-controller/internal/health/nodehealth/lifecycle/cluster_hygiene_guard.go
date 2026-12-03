@@ -32,6 +32,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -92,7 +93,7 @@ type clusterHygieneFinding struct {
 func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, clusterHygieneEventCooldown, clusterHygieneMaxEventsSweep, cmp.Or(c.Name, CheckNameClusterHygieneGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, clusterHygieneEventCooldown, clusterHygieneMaxEventsSweep, cmp.Or(c.Name, CheckNameClusterHygieneGuard), now)
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -115,7 +116,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 		cordonAt, ok := hygieneCordonTime(n)
 		aged := false
 		if ok {
-			aged = kube.AgeAtLeast(cordonAt, now, clusterHygieneMinAge)
+			aged = k8sevents.AgeAtLeast(cordonAt, now, clusterHygieneMinAge)
 		} else {
 			fsKey := "cordon/" + n.Name
 			liveFirstSeen[fsKey] = true
@@ -152,7 +153,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 
 		aged := false
 		if !pod.CreationTimestamp.IsZero() {
-			aged = kube.AgeAtLeast(pod.CreationTimestamp.Time, now, clusterHygieneMinAge)
+			aged = k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, clusterHygieneMinAge)
 		} else {
 			fsKey := "pod/" + pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
 			liveFirstSeen[fsKey] = true
@@ -248,13 +249,13 @@ func hygieneHasMaintenanceMarker(ctx context.Context, n *corev1.Node) bool {
 	return false
 }
 
-func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []clusterHygieneFinding) {
+func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []clusterHygieneFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
 		}
 		cooldownKey := "hygiene." + f.reason + "." + f.target
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.namespace,
 			Regarding: f.regarding,
 			Reason:    clusterHygieneEventReason,

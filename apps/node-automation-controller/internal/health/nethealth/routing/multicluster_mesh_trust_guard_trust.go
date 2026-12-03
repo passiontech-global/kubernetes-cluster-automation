@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -104,7 +106,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	liveTrustFS map[string]bool,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) bool {
 	if c.Dyn == nil {
 		return false
@@ -136,7 +138,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 		if b.GetDeletionTimestamp() != nil {
 			continue
 		}
-		cond, found := kube.FindConditionAt(b.Object, "Synced", "status", "conditions")
+		cond, found := k8smeta.FindConditionAt(b.Object, "Synced", "status", "conditions")
 		if !found || cond.Status != "False" {
 			continue
 		}
@@ -152,7 +154,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 			cdKey := "mctrust.bundle." + b.GetName()
 			note := fmt.Sprintf("trust-manager Bundle %s Synced=False for >=%s (reason=%s: %s)",
 				b.GetName(), mcTrustSustainMinAge, cond.Reason, cond.Message)
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: "default",
 				Regarding: corev1.ObjectReference{
 					APIVersion: mcTrustGVRTrustBundle.GroupVersion().String(),
@@ -175,7 +177,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 	liveTrustFS map[string]bool,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) (crdPresent, scanFailed bool) {
 	if c.Dyn == nil {
 		return false, false
@@ -222,7 +224,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 		if !em.Capped() {
 			cdKey := "mctrust.spiffeid." + sp.GetName()
 			note := fmt.Sprintf("SPIRE ClusterSPIFFEID %s unhealthy for >=%s (%s)", sp.GetName(), mcTrustSustainMinAge, detail)
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: "default",
 				Regarding: corev1.ObjectReference{
 					APIVersion: mcTrustGVRClusterSPIFFEID.GroupVersion().String(),
@@ -240,12 +242,12 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 
 func mcTrustClusterSPIFFEIDUnhealthy(sp *unstructured.Unstructured) (bool, time.Time, string) {
 	for _, condType := range []string{"Ready", "Synced", "Valid"} {
-		cond, found := kube.FindConditionAt(sp.Object, condType, "status", "conditions")
+		cond, found := k8smeta.FindConditionAt(sp.Object, condType, "status", "conditions")
 		if found && cond.Status == "False" {
 			return true, cond.LastTransitionTime, fmt.Sprintf("%s=False:%s", condType, cmp.Or(cond.Reason, cond.Message))
 		}
 	}
-	if failures, ok := kube.NestedNumber(sp.Object, "status", "stats", "entryFailures"); ok && failures > 0 {
+	if failures, ok := k8smeta.NestedNumber(sp.Object, "status", "stats", "entryFailures"); ok && failures > 0 {
 		return true, time.Time{}, fmt.Sprintf("entryFailures=%d", failures)
 	}
 	return false, time.Time{}, ""
@@ -263,7 +265,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateSPIREProm(
 	upErr error,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) {
 	type spireQuery struct {
 		samples []promq.Sample
@@ -335,7 +337,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateSPIREProm(
 
 			if !em.Capped() {
 				cdKey := "mctrust.spire." + name + "." + q.reason
-				em.Emit(ctx, cdKey, kube.WarningEvent{
+				em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 					Namespace: "default",
 					Regarding: corev1.ObjectReference{
 						APIVersion: "v1",

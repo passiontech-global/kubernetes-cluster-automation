@@ -34,6 +34,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -318,8 +319,8 @@ func (s *Sweeper) recordRisks(ctx context.Context, g *guardstate.Guard, now time
 	}
 	note := fmt.Sprintf("Fail-closed admission webhook %q backed by %s/%s has rolling-update posture risk(s): %s",
 		webhook, ns, workload, strings.Join(reasons, ", "))
-	if err := kube.EmitWarningEvent(ctx, g.CS, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("webhook-posture."+name, cdKey, now),
+	if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("webhook-posture."+name, cdKey, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apps/v1",

@@ -30,7 +30,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -316,7 +316,7 @@ func (c *kmsCanaryCheck) kmsCanaryEmitWarning(
 	note string,
 ) {
 	cooldownKey := "kms-canary." + c.canaryNS
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, kmsCanaryEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, kmsCanaryEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: c.canaryNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

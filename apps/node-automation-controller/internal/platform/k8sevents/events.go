@@ -3,7 +3,7 @@
 // descheduler-storm-gate both count recent reason=Preempted events
 // to spot a PriorityClass cascade — the Monzo/Zalando domino
 // eviction shape).
-package kube
+package k8sevents
 
 import (
 	"context"
@@ -16,6 +16,8 @@ import (
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 // AgeSince returns (now.Sub(t), true) when t is non-zero, or (0, false)
@@ -127,12 +129,12 @@ func CountRecentEvents(ctx context.Context, cs kubernetes.Interface,
 	reason string, window time.Duration, now time.Time) (int, error) {
 
 	var count int
-	err := ListEach(ctx,
+	err := kube.ListEach(ctx,
 		metav1.ListOptions{
 			FieldSelector: "reason=" + reason,
-			Limit:         DefaultListPageSize,
+			Limit:         kube.DefaultListPageSize,
 		},
-		Events(cs, metav1.NamespaceAll),
+		kube.Events(cs, metav1.NamespaceAll),
 		func(items []corev1.Event) error {
 			for i := range items {
 				e := &items[i]

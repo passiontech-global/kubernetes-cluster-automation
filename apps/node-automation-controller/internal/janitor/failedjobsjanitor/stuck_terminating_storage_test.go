@@ -20,7 +20,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -136,27 +136,27 @@ func TestStuckTerminatingVolumeSnapshotSelectiveUnstick(t *testing.T) {
 	oldDel := metav1.NewTime(now.Add(-3 * time.Hour))
 
 	// VS whose bound VSC is gone -> removes ONLY volumesnapshot-bound-protection, keeps as-source-protection!
-	vsUnstick := testutil.Unstructured(kube.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-orphan", nil)
+	vsUnstick := testutil.Unstructured(k8smeta.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-orphan", nil)
 	vsUnstick.SetDeletionTimestamp(&oldDel)
 	vsUnstick.SetFinalizers([]string{vsBoundProtectionFinalizer, "snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection"})
 	vsUnstick.Object["metadata"].(map[string]any)["resourceVersion"] = "21"
 	_ = unstructured.SetNestedField(vsUnstick.Object, "vsc-gone", "status", "boundVolumeSnapshotContentName")
 
 	// VSC whose bound VS is gone -> removes ONLY volumesnapshotcontent-bound-protection, keeps delete-finalizer!
-	vscUnstick := testutil.Unstructured(kube.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-orphan", nil)
+	vscUnstick := testutil.Unstructured(k8smeta.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-orphan", nil)
 	vscUnstick.SetDeletionTimestamp(&oldDel)
 	vscUnstick.SetFinalizers([]string{vscBoundProtectionFinalizer, "csi-snapshotter-delete"})
 	vscUnstick.Object["metadata"].(map[string]any)["resourceVersion"] = "22"
 	_ = unstructured.SetNestedMap(vscUnstick.Object, map[string]any{"namespace": "apps", "name": "vs-gone"}, "spec", "volumeSnapshotRef")
 
 	// Live VS/VSC pair -> counterpart exists, must keep bound-protection!
-	vsLive := testutil.Unstructured(kube.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-live", nil)
+	vsLive := testutil.Unstructured(k8smeta.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-live", nil)
 	vsLive.SetDeletionTimestamp(&oldDel)
 	vsLive.SetFinalizers([]string{vsBoundProtectionFinalizer})
 	vsLive.Object["metadata"].(map[string]any)["resourceVersion"] = "23"
 	_ = unstructured.SetNestedField(vsLive.Object, "vsc-live", "status", "boundVolumeSnapshotContentName")
 
-	vscLive := testutil.Unstructured(kube.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-live", nil)
+	vscLive := testutil.Unstructured(k8smeta.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-live", nil)
 
 	cs := fake.NewSimpleClientset()
 	dyn := testutil.NewDynamicClient(vsUnstick, vscUnstick, vsLive, vscLive)
@@ -169,15 +169,15 @@ func TestStuckTerminatingVolumeSnapshotSelectiveUnstick(t *testing.T) {
 		t.Fatalf("auditStuckTerminating: %v", err)
 	}
 
-	gotVS, _ := dyn.Resource(kube.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-orphan", metav1.GetOptions{})
+	gotVS, _ := dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-orphan", metav1.GetOptions{})
 	if len(gotVS.GetFinalizers()) != 1 || gotVS.GetFinalizers()[0] != "snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection" {
 		t.Fatalf("expected only as-source-protection remaining on snap-orphan, got %v", gotVS.GetFinalizers())
 	}
-	gotVSC, _ := dyn.Resource(kube.GVRVolumeSnapshotContent).Get(ctx, "vsc-orphan", metav1.GetOptions{})
+	gotVSC, _ := dyn.Resource(k8smeta.GVRVolumeSnapshotContent).Get(ctx, "vsc-orphan", metav1.GetOptions{})
 	if len(gotVSC.GetFinalizers()) != 1 || gotVSC.GetFinalizers()[0] != "csi-snapshotter-delete" {
 		t.Fatalf("expected only csi-snapshotter-delete remaining on vsc-orphan, got %v", gotVSC.GetFinalizers())
 	}
-	gotLiveVS, _ := dyn.Resource(kube.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-live", metav1.GetOptions{})
+	gotLiveVS, _ := dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-live", metav1.GetOptions{})
 	if len(gotLiveVS.GetFinalizers()) != 1 || gotLiveVS.GetFinalizers()[0] != vsBoundProtectionFinalizer {
 		t.Fatalf("snap-live with existing VSC must keep bound-protection, got %v", gotLiveVS.GetFinalizers())
 	}
@@ -202,13 +202,13 @@ func TestStuckTerminatingEmptyCounterpartRefsFailClosed(t *testing.T) {
 	}
 
 	// VS with empty boundVolumeSnapshotContentName/source -> fail closed.
-	vsEmptyRef := testutil.Unstructured(kube.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-empty-ref", nil)
+	vsEmptyRef := testutil.Unstructured(k8smeta.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-empty-ref", nil)
 	vsEmptyRef.SetDeletionTimestamp(&oldDel)
 	vsEmptyRef.SetFinalizers([]string{vsBoundProtectionFinalizer})
 	vsEmptyRef.Object["metadata"].(map[string]any)["resourceVersion"] = "31"
 
 	// VSC with empty volumeSnapshotRef -> fail closed.
-	vscEmptyRef := testutil.Unstructured(kube.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-empty-ref", nil)
+	vscEmptyRef := testutil.Unstructured(k8smeta.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-empty-ref", nil)
 	vscEmptyRef.SetDeletionTimestamp(&oldDel)
 	vscEmptyRef.SetFinalizers([]string{vscBoundProtectionFinalizer})
 	vscEmptyRef.Object["metadata"].(map[string]any)["resourceVersion"] = "32"
@@ -228,11 +228,11 @@ func TestStuckTerminatingEmptyCounterpartRefsFailClosed(t *testing.T) {
 	if len(gotPV.Finalizers) != 1 || gotPV.Finalizers[0] != pvProtectionFinalizer {
 		t.Fatalf("pv-partial-ref must keep pv-protection, got %v", gotPV.Finalizers)
 	}
-	gotVS, _ := dyn.Resource(kube.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-empty-ref", metav1.GetOptions{})
+	gotVS, _ := dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace("apps").Get(ctx, "snap-empty-ref", metav1.GetOptions{})
 	if len(gotVS.GetFinalizers()) != 1 || gotVS.GetFinalizers()[0] != vsBoundProtectionFinalizer {
 		t.Fatalf("snap-empty-ref must keep bound-protection, got %v", gotVS.GetFinalizers())
 	}
-	gotVSC, _ := dyn.Resource(kube.GVRVolumeSnapshotContent).Get(ctx, "vsc-empty-ref", metav1.GetOptions{})
+	gotVSC, _ := dyn.Resource(k8smeta.GVRVolumeSnapshotContent).Get(ctx, "vsc-empty-ref", metav1.GetOptions{})
 	if len(gotVSC.GetFinalizers()) != 1 || gotVSC.GetFinalizers()[0] != vscBoundProtectionFinalizer {
 		t.Fatalf("vsc-empty-ref must keep bound-protection, got %v", gotVSC.GetFinalizers())
 	}
@@ -301,13 +301,13 @@ func TestStuckTerminatingForbiddenCounterpartGetFailsClosed(t *testing.T) {
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	oldDel := metav1.NewTime(now.Add(-3 * time.Hour))
 
-	vs := testutil.Unstructured(kube.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-forbidden", nil)
+	vs := testutil.Unstructured(k8smeta.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"), "apps", "snap-forbidden", nil)
 	vs.SetDeletionTimestamp(&oldDel)
 	vs.SetFinalizers([]string{vsBoundProtectionFinalizer})
 	vs.Object["metadata"].(map[string]any)["resourceVersion"] = "50"
 	_ = unstructured.SetNestedField(vs.Object, "vsc-forbidden-lookup", "status", "boundVolumeSnapshotContentName")
 
-	vsc := testutil.Unstructured(kube.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-forbidden", nil)
+	vsc := testutil.Unstructured(k8smeta.GVRVolumeSnapshotContent.GroupVersion().WithKind("VolumeSnapshotContent"), "", "vsc-forbidden", nil)
 	vsc.SetDeletionTimestamp(&oldDel)
 	vsc.SetFinalizers([]string{vscBoundProtectionFinalizer})
 	vsc.Object["metadata"].(map[string]any)["resourceVersion"] = "51"
@@ -324,7 +324,7 @@ func TestStuckTerminatingForbiddenCounterpartGetFailsClosed(t *testing.T) {
 				return false, nil, nil
 			}
 			return true, nil, apierrors.NewForbidden(
-				schema.GroupResource{Group: kube.GVRVolumeSnapshot.Group, Resource: resource}, "",
+				schema.GroupResource{Group: k8smeta.GVRVolumeSnapshot.Group, Resource: resource}, "",
 				errors.New("forbidden"))
 		}
 	}
@@ -350,8 +350,8 @@ func TestStuckTerminatingForbiddenCounterpartGetFailsClosed(t *testing.T) {
 		keep   string
 		gaugeK string
 	}{
-		{vs, kube.GVRVolumeSnapshot, "apps", "snap-forbidden", vsBoundProtectionFinalizer, "VolumeSnapshot"},
-		{vsc, kube.GVRVolumeSnapshotContent, "", "vsc-forbidden", vscBoundProtectionFinalizer, "VolumeSnapshotContent"},
+		{vs, k8smeta.GVRVolumeSnapshot, "apps", "snap-forbidden", vsBoundProtectionFinalizer, "VolumeSnapshot"},
+		{vsc, k8smeta.GVRVolumeSnapshotContent, "", "vsc-forbidden", vscBoundProtectionFinalizer, "VolumeSnapshotContent"},
 	} {
 		got, err := dyn.Resource(tc.gvr).Namespace(tc.ns).Get(ctx, tc.name, metav1.GetOptions{})
 		if err != nil {
@@ -376,7 +376,7 @@ func TestStuckTerminatingPVListForbiddenStillUnsticksVolumeSnapshot(t *testing.T
 	metrics.StuckTerminatingResources.Reset()
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	oldDel := metav1.NewTime(now.Add(-3 * time.Hour))
-	vs := testutil.Unstructured(kube.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"),
+	vs := testutil.Unstructured(k8smeta.GVRVolumeSnapshot.GroupVersion().WithKind("VolumeSnapshot"),
 		"apps", "snap-after-pv-403", nil)
 	vs.SetDeletionTimestamp(&oldDel)
 	vs.SetFinalizers([]string{vsBoundProtectionFinalizer})
@@ -401,7 +401,7 @@ func TestStuckTerminatingPVListForbiddenStillUnsticksVolumeSnapshot(t *testing.T
 	if err := j.auditStuckTerminating(ctx, nil); err != nil {
 		t.Fatalf("forbidden PV list must not abort the snapshot half: %v", err)
 	}
-	got, err := dyn.Resource(kube.GVRVolumeSnapshot).Namespace("apps").
+	got, err := dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace("apps").
 		Get(ctx, "snap-after-pv-403", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get stuck VolumeSnapshot: %v", err)

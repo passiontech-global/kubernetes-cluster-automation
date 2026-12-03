@@ -23,6 +23,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -44,10 +45,10 @@ var orphanScrapeKinds = []struct {
 	kind     string
 	resource string
 }{
-	{kube.GVRVMServiceScrape, "vmservicescrape", "vmservicescrapes"},
-	{kube.GVRVMPodScrape, "vmpodscrape", "vmpodscrapes"},
-	{kube.GVRServiceMonitor, "servicemonitor", "servicemonitors"},
-	{kube.GVRPodMonitor, "podmonitor", "podmonitors"},
+	{k8smeta.GVRVMServiceScrape, "vmservicescrape", "vmservicescrapes"},
+	{k8smeta.GVRVMPodScrape, "vmpodscrape", "vmpodscrapes"},
+	{k8smeta.GVRServiceMonitor, "servicemonitor", "servicemonitors"},
+	{k8smeta.GVRPodMonitor, "podmonitor", "podmonitors"},
 }
 
 var (
@@ -106,7 +107,7 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 ) error {
 	var targets []orphanScrapeTarget
 	for _, sk := range orphanScrapeKinds {
-		items, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
+		items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
 			sk.gvr, metav1.NamespaceAll,
 			metav1.ListOptions{
 				Limit:           probefw.HealthListPageSize,

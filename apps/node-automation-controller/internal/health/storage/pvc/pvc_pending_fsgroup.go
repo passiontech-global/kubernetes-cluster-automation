@@ -13,6 +13,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -300,7 +301,7 @@ func hasRecentMountError(evs []*corev1.Event, now time.Time) bool {
 		if ev.Reason != "FailedAttachVolume" && ev.Reason != "FailedMount" {
 			continue
 		}
-		d := now.Sub(kube.EventTime(ev))
+		d := now.Sub(k8sevents.EventTime(ev))
 		if d >= 0 && d <= podFSGroupMountErrMaxAge {
 			return true
 		}

@@ -36,6 +36,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -395,7 +396,7 @@ func (c *extDNSGuardCheck) emitWarning(
 ) {
 	cdKey := "extdns." + f.ns + "." + f.workload + "." + f.reason
 	note := fmt.Sprintf("ExternalDNS %s/%s unhealthy (%s): %s", f.ns, f.workload, f.reason, f.detail)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, extDNSEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, extDNSEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

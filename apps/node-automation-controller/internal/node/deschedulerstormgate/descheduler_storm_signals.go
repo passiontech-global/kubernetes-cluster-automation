@@ -16,6 +16,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -131,8 +132,8 @@ func (r *deschedulerStormGate) clusterStormSignals(ctx context.Context,
 	// preemption-cascade-signal storm signal (d): a PriorityClass preemption cascade
 	// — a domino wave of reason=Preempted events — gates the
 	// descheduler so its own evictions do not amplify the storm.
-	preemptedCount, err := kube.CountRecentEvents(ctx, r.cs,
-		kube.PreemptedEventReason, stormPreemptionWindow, now)
+	preemptedCount, err := k8sevents.CountRecentEvents(ctx, r.cs,
+		k8sevents.PreemptedEventReason, stormPreemptionWindow, now)
 	if err != nil {
 		return fmt.Errorf("list preempted events: %w", err)
 	}

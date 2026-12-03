@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -566,7 +567,7 @@ func TestGatewayRouteHealthResolvedClearsGauge(t *testing.T) {
 	}
 	// The controller re-accepts the route — next sweep must heal.
 	setRouteParents(route, routeCond("Accepted", "True"))
-	if _, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("apps").
+	if _, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("apps").
 		UpdateStatus(t.Context(), route, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +679,7 @@ func gwOpDyn(t *testing.T, objs ...runtime.Object) *dynamicfake.FakeDynamicClien
 	}
 	dyn := probetest.OpDyn(nonGW...)
 	for _, gw := range gws {
-		if err := dyn.Tracker().Create(kube.GVRGateway, gw, gw.GetNamespace()); err != nil {
+		if err := dyn.Tracker().Create(k8smeta.GVRGateway, gw, gw.GetNamespace()); err != nil {
 			t.Fatalf("seed gateway %s/%s: %v", gw.GetNamespace(), gw.GetName(), err)
 		}
 	}
@@ -841,7 +842,7 @@ func TestGatewayAuditMissingClassAndConditions(t *testing.T) {
 			gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)),
 			gwCondAt("Programmed", "True", "", now),
 		}, "status", "conditions")
-		if _, err := dyn.Resource(kube.GVRGateway).Namespace("apps").UpdateStatus(t.Context(), gw, metav1.UpdateOptions{}); err != nil {
+		if _, err := dyn.Resource(k8smeta.GVRGateway).Namespace("apps").UpdateStatus(t.Context(), gw, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		probetest.FreezeNow(p, now.Add(time.Minute))

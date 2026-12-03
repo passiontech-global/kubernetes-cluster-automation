@@ -24,7 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -357,7 +357,7 @@ func TestVeleroAuditorRestoreAudit(t *testing.T) {
 		}
 
 		// Clear maintenance hold -> next sweep evicts.
-		if err := dyn.Resource(kube.AutopilotPlanGVR).Delete(ctx, "upgrade", metav1.DeleteOptions{}); err != nil {
+		if err := dyn.Resource(k8smeta.AutopilotPlanGVR).Delete(ctx, "upgrade", metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		curNow = base.Add(2 * time.Minute)

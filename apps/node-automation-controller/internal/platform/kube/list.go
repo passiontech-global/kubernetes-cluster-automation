@@ -45,7 +45,7 @@ const DefaultListPageSize = 500
 // below do the adapting.
 type PageFunc[T any] func(ctx context.Context, opts metav1.ListOptions) (items []T, next string, err error)
 
-// pageOpts sanitizes ListOptions for one paginated fetch — the
+// PageOpts sanitizes ListOptions for one paginated fetch — the
 // apiserver rejects the combinations callers legitimately build: a
 // Continue token already encodes the resourceVersion (RV + Continue
 // → 400 "specifying resource version is not allowed when using
@@ -54,7 +54,7 @@ type PageFunc[T any] func(ctx context.Context, opts metav1.ListOptions) (items [
 // ResourceVersion="0" (watch-cache read) rejects Limit — the cache
 // serves the whole list in one page, so pagination is meaningless
 // there anyway.
-func pageOpts(opts metav1.ListOptions) metav1.ListOptions {
+func PageOpts(opts metav1.ListOptions) metav1.ListOptions {
 	if opts.Continue != "" {
 		opts.ResourceVersion = ""
 		opts.ResourceVersionMatch = ""
@@ -75,7 +75,7 @@ func pageOpts(opts metav1.ListOptions) metav1.ListOptions {
 func ListEach[T any](ctx context.Context, opts metav1.ListOptions,
 	page PageFunc[T], visit func(items []T) error) error {
 	for {
-		items, next, err := page(ctx, pageOpts(opts))
+		items, next, err := page(ctx, PageOpts(opts))
 		if err != nil {
 			return err
 		}
@@ -136,11 +136,11 @@ func DynamicPage(ri dynamic.ResourceInterface) PageFunc[unstructured.Unstructure
 	}
 }
 
-// typedPage adapts a typed clientset List method into a PageFunc.
+// TypedPage adapts a typed clientset List method into a PageFunc.
 // L is the concrete *XxxList type — it implements
 // metav1.ListInterface through the embedded ListMeta, so GetContinue
 // supplies the next-page token and items extracts the Items slice.
-func typedPage[T any, L metav1.ListInterface](
+func TypedPage[T any, L metav1.ListInterface](
 	list func(ctx context.Context, opts metav1.ListOptions) (L, error),
 	items func(L) []T) PageFunc[T] {
 	return func(ctx context.Context, opts metav1.ListOptions) ([]T, string, error) {
@@ -165,7 +165,7 @@ func typedPage[T any, L metav1.ListInterface](
 
 // Pods lists Pods in namespace.
 func Pods(cs kubernetes.Interface, namespace string) PageFunc[corev1.Pod] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.PodList, error) {
 			return cs.CoreV1().Pods(namespace).List(ctx, o)
 		},
@@ -174,7 +174,7 @@ func Pods(cs kubernetes.Interface, namespace string) PageFunc[corev1.Pod] {
 
 // Jobs lists batch Jobs in namespace.
 func Jobs(cs kubernetes.Interface, namespace string) PageFunc[batchv1.Job] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*batchv1.JobList, error) {
 			return cs.BatchV1().Jobs(namespace).List(ctx, o)
 		},
@@ -183,7 +183,7 @@ func Jobs(cs kubernetes.Interface, namespace string) PageFunc[batchv1.Job] {
 
 // CronJobs lists batch CronJobs in namespace.
 func CronJobs(cs kubernetes.Interface, namespace string) PageFunc[batchv1.CronJob] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*batchv1.CronJobList, error) {
 			return cs.BatchV1().CronJobs(namespace).List(ctx, o)
 		},
@@ -192,7 +192,7 @@ func CronJobs(cs kubernetes.Interface, namespace string) PageFunc[batchv1.CronJo
 
 // ConfigMaps lists ConfigMaps in namespace.
 func ConfigMaps(cs kubernetes.Interface, namespace string) PageFunc[corev1.ConfigMap] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.ConfigMapList, error) {
 			return cs.CoreV1().ConfigMaps(namespace).List(ctx, o)
 		},
@@ -201,7 +201,7 @@ func ConfigMaps(cs kubernetes.Interface, namespace string) PageFunc[corev1.Confi
 
 // Secrets lists Secrets in namespace.
 func Secrets(cs kubernetes.Interface, namespace string) PageFunc[corev1.Secret] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.SecretList, error) {
 			return cs.CoreV1().Secrets(namespace).List(ctx, o)
 		},
@@ -210,7 +210,7 @@ func Secrets(cs kubernetes.Interface, namespace string) PageFunc[corev1.Secret] 
 
 // Services lists Services in namespace.
 func Services(cs kubernetes.Interface, namespace string) PageFunc[corev1.Service] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.ServiceList, error) {
 			return cs.CoreV1().Services(namespace).List(ctx, o)
 		},
@@ -220,7 +220,7 @@ func Services(cs kubernetes.Interface, namespace string) PageFunc[corev1.Service
 // ServiceAccounts lists core ServiceAccounts in namespace
 // (imagepull-secret-auditor).
 func ServiceAccounts(cs kubernetes.Interface, namespace string) PageFunc[corev1.ServiceAccount] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.ServiceAccountList, error) {
 			return cs.CoreV1().ServiceAccounts(namespace).List(ctx, o)
 		},
@@ -230,7 +230,7 @@ func ServiceAccounts(cs kubernetes.Interface, namespace string) PageFunc[corev1.
 // ResourceQuotas lists ResourceQuotas in namespace
 // (resource-quota-check).
 func ResourceQuotas(cs kubernetes.Interface, namespace string) PageFunc[corev1.ResourceQuota] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.ResourceQuotaList, error) {
 			return cs.CoreV1().ResourceQuotas(namespace).List(ctx, o)
 		},
@@ -241,7 +241,7 @@ func ResourceQuotas(cs kubernetes.Interface, namespace string) PageFunc[corev1.R
 //
 //nolint:staticcheck // SA1019: the deprecated kind is still served and still written by endpoints-DCS consumers (Patroni); the metadata-fallback path needs it.
 func Endpoints(cs kubernetes.Interface, namespace string) PageFunc[corev1.Endpoints] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.EndpointsList, error) {
 			return cs.CoreV1().Endpoints(namespace).List(ctx, o)
 		},
@@ -250,7 +250,7 @@ func Endpoints(cs kubernetes.Interface, namespace string) PageFunc[corev1.Endpoi
 
 // EndpointSlices lists discovery EndpointSlices in namespace.
 func EndpointSlices(cs kubernetes.Interface, namespace string) PageFunc[discoveryv1.EndpointSlice] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*discoveryv1.EndpointSliceList, error) {
 			return cs.DiscoveryV1().EndpointSlices(namespace).List(ctx, o)
 		},
@@ -259,7 +259,7 @@ func EndpointSlices(cs kubernetes.Interface, namespace string) PageFunc[discover
 
 // Namespaces lists cluster-scoped Namespaces.
 func Namespaces(cs kubernetes.Interface) PageFunc[corev1.Namespace] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.NamespaceList, error) {
 			return cs.CoreV1().Namespaces().List(ctx, o)
 		},
@@ -270,7 +270,7 @@ func Namespaces(cs kubernetes.Interface) PageFunc[corev1.Namespace] {
 // ListNodes in node.go (kept private: node reads must funnel
 // through ListNodes, the single place node listing happens).
 func nodes(cs kubernetes.Interface) PageFunc[corev1.Node] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.NodeList, error) {
 			return cs.CoreV1().Nodes().List(ctx, o)
 		},
@@ -279,7 +279,7 @@ func nodes(cs kubernetes.Interface) PageFunc[corev1.Node] {
 
 // Events lists Events in namespace.
 func Events(cs kubernetes.Interface, namespace string) PageFunc[corev1.Event] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.EventList, error) {
 			return cs.CoreV1().Events(namespace).List(ctx, o)
 		},
@@ -288,7 +288,7 @@ func Events(cs kubernetes.Interface, namespace string) PageFunc[corev1.Event] {
 
 // LimitRanges lists core LimitRanges in namespace.
 func LimitRanges(cs kubernetes.Interface, namespace string) PageFunc[corev1.LimitRange] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.LimitRangeList, error) {
 			return cs.CoreV1().LimitRanges(namespace).List(ctx, o)
 		},
@@ -297,7 +297,7 @@ func LimitRanges(cs kubernetes.Interface, namespace string) PageFunc[corev1.Limi
 
 // PersistentVolumeClaims lists PersistentVolumeClaims in namespace.
 func PersistentVolumeClaims(cs kubernetes.Interface, namespace string) PageFunc[corev1.PersistentVolumeClaim] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.PersistentVolumeClaimList, error) {
 			return cs.CoreV1().PersistentVolumeClaims(namespace).List(ctx, o)
 		},
@@ -306,7 +306,7 @@ func PersistentVolumeClaims(cs kubernetes.Interface, namespace string) PageFunc[
 
 // PersistentVolumes lists cluster-scoped PersistentVolumes.
 func PersistentVolumes(cs kubernetes.Interface) PageFunc[corev1.PersistentVolume] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*corev1.PersistentVolumeList, error) {
 			return cs.CoreV1().PersistentVolumes().List(ctx, o)
 		},
@@ -315,7 +315,7 @@ func PersistentVolumes(cs kubernetes.Interface) PageFunc[corev1.PersistentVolume
 
 // StatefulSets lists Apps StatefulSets in namespace.
 func StatefulSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.StatefulSet] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*appsv1.StatefulSetList, error) {
 			return cs.AppsV1().StatefulSets(namespace).List(ctx, o)
 		},
@@ -324,7 +324,7 @@ func StatefulSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.Sta
 
 // Deployments lists Apps Deployments in namespace.
 func Deployments(cs kubernetes.Interface, namespace string) PageFunc[appsv1.Deployment] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*appsv1.DeploymentList, error) {
 			return cs.AppsV1().Deployments(namespace).List(ctx, o)
 		},
@@ -333,7 +333,7 @@ func Deployments(cs kubernetes.Interface, namespace string) PageFunc[appsv1.Depl
 
 // ReplicaSets lists Apps ReplicaSets in namespace.
 func ReplicaSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.ReplicaSet] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*appsv1.ReplicaSetList, error) {
 			return cs.AppsV1().ReplicaSets(namespace).List(ctx, o)
 		},
@@ -342,7 +342,7 @@ func ReplicaSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.Repl
 
 // DaemonSets lists Apps DaemonSets in namespace.
 func DaemonSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.DaemonSet] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*appsv1.DaemonSetList, error) {
 			return cs.AppsV1().DaemonSets(namespace).List(ctx, o)
 		},
@@ -351,7 +351,7 @@ func DaemonSets(cs kubernetes.Interface, namespace string) PageFunc[appsv1.Daemo
 
 // PodDisruptionBudgets lists Policy PodDisruptionBudgets in namespace.
 func PodDisruptionBudgets(cs kubernetes.Interface, namespace string) PageFunc[policyv1.PodDisruptionBudget] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*policyv1.PodDisruptionBudgetList, error) {
 			return cs.PolicyV1().PodDisruptionBudgets(namespace).List(ctx, o)
 		},
@@ -360,7 +360,7 @@ func PodDisruptionBudgets(cs kubernetes.Interface, namespace string) PageFunc[po
 
 // VolumeAttachments lists cluster-scoped VolumeAttachments.
 func VolumeAttachments(cs kubernetes.Interface) PageFunc[storagev1.VolumeAttachment] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*storagev1.VolumeAttachmentList, error) {
 			return cs.StorageV1().VolumeAttachments().List(ctx, o)
 		},
@@ -370,7 +370,7 @@ func VolumeAttachments(cs kubernetes.Interface) PageFunc[storagev1.VolumeAttachm
 // Leases lists coordination.k8s.io Leases in namespace — the
 // leader-election objects ~40 health checks used to GET one-by-one.
 func Leases(cs kubernetes.Interface, namespace string) PageFunc[coordinationv1.Lease] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*coordinationv1.LeaseList, error) {
 			return cs.CoordinationV1().Leases(namespace).List(ctx, o)
 		},
@@ -380,7 +380,7 @@ func Leases(cs kubernetes.Interface, namespace string) PageFunc[coordinationv1.L
 // CertificateSigningRequests lists cluster-scoped
 // CertificateSigningRequests (csr-watcher).
 func CertificateSigningRequests(cs kubernetes.Interface) PageFunc[certificatesv1.CertificateSigningRequest] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*certificatesv1.CertificateSigningRequestList, error) {
 			return cs.CertificatesV1().CertificateSigningRequests().List(ctx, o)
 		},
@@ -393,7 +393,7 @@ func CertificateSigningRequests(cs kubernetes.Interface) PageFunc[certificatesv1
 // MutatingWebhookConfigurations (webhookguard snapshot, CA-drift
 // audit).
 func MutatingWebhookConfigurations(cs kubernetes.Interface) PageFunc[admissionv1.MutatingWebhookConfiguration] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*admissionv1.MutatingWebhookConfigurationList, error) {
 			return cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, o)
 		},
@@ -406,7 +406,7 @@ func MutatingWebhookConfigurations(cs kubernetes.Interface) PageFunc[admissionv1
 // ValidatingWebhookConfigurations (webhookguard snapshot, CA-drift
 // audit).
 func ValidatingWebhookConfigurations(cs kubernetes.Interface) PageFunc[admissionv1.ValidatingWebhookConfiguration] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*admissionv1.ValidatingWebhookConfigurationList, error) {
 			return cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, o)
 		},
@@ -417,7 +417,7 @@ func ValidatingWebhookConfigurations(cs kubernetes.Interface) PageFunc[admission
 
 // NetworkPolicies lists Networking NetworkPolicies in namespace.
 func NetworkPolicies(cs kubernetes.Interface, namespace string) PageFunc[networkingv1.NetworkPolicy] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*networkingv1.NetworkPolicyList, error) {
 			return cs.NetworkingV1().NetworkPolicies(namespace).List(ctx, o)
 		},
@@ -426,7 +426,7 @@ func NetworkPolicies(cs kubernetes.Interface, namespace string) PageFunc[network
 
 // Ingresses lists Networking Ingresses in namespace.
 func Ingresses(cs kubernetes.Interface, namespace string) PageFunc[networkingv1.Ingress] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*networkingv1.IngressList, error) {
 			return cs.NetworkingV1().Ingresses(namespace).List(ctx, o)
 		},
@@ -435,7 +435,7 @@ func Ingresses(cs kubernetes.Interface, namespace string) PageFunc[networkingv1.
 
 // IngressClasses lists cluster-scoped Networking IngressClasses.
 func IngressClasses(cs kubernetes.Interface) PageFunc[networkingv1.IngressClass] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*networkingv1.IngressClassList, error) {
 			return cs.NetworkingV1().IngressClasses().List(ctx, o)
 		},
@@ -444,7 +444,7 @@ func IngressClasses(cs kubernetes.Interface) PageFunc[networkingv1.IngressClass]
 
 // ClusterRoleBindings lists cluster-scoped RBAC ClusterRoleBindings.
 func ClusterRoleBindings(cs kubernetes.Interface) PageFunc[rbacv1.ClusterRoleBinding] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*rbacv1.ClusterRoleBindingList, error) {
 			return cs.RbacV1().ClusterRoleBindings().List(ctx, o)
 		},
@@ -453,7 +453,7 @@ func ClusterRoleBindings(cs kubernetes.Interface) PageFunc[rbacv1.ClusterRoleBin
 
 // RoleBindings lists RBAC RoleBindings in namespace.
 func RoleBindings(cs kubernetes.Interface, namespace string) PageFunc[rbacv1.RoleBinding] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*rbacv1.RoleBindingList, error) {
 			return cs.RbacV1().RoleBindings(namespace).List(ctx, o)
 		},
@@ -462,7 +462,7 @@ func RoleBindings(cs kubernetes.Interface, namespace string) PageFunc[rbacv1.Rol
 
 // ControllerRevisions lists Apps ControllerRevisions in namespace.
 func ControllerRevisions(cs kubernetes.Interface, namespace string) PageFunc[appsv1.ControllerRevision] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*appsv1.ControllerRevisionList, error) {
 			return cs.AppsV1().ControllerRevisions(namespace).List(ctx, o)
 		},
@@ -471,7 +471,7 @@ func ControllerRevisions(cs kubernetes.Interface, namespace string) PageFunc[app
 
 // StorageClasses lists cluster-scoped StorageClasses.
 func StorageClasses(cs kubernetes.Interface) PageFunc[storagev1.StorageClass] {
-	return typedPage(
+	return TypedPage(
 		func(ctx context.Context, o metav1.ListOptions) (*storagev1.StorageClassList, error) {
 			return cs.StorageV1().StorageClasses().List(ctx, o)
 		},

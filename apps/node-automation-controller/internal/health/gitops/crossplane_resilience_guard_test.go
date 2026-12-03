@@ -30,6 +30,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -43,7 +44,7 @@ var crossplaneTestBucketGVR = schema.GroupVersionResource{
 
 func crossplaneNewDyn(extraKinds map[schema.GroupVersionResource]string, objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	kinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 	kinds[crossplaneGVRProvider] = "ProviderList"
 	kinds[crossplaneGVRProviderRevision] = "ProviderRevisionList"
 	kinds[crossplaneTestBucketGVR] = "BucketList"

@@ -37,6 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -114,7 +115,7 @@ func NewNativeSidecarHealthGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, nativeSidecarEventCooldown, nativeSidecarMaxEvents, cmp.Or(c.Name, CheckNameNativeSidecarHealthGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, nativeSidecarEventCooldown, nativeSidecarMaxEvents, cmp.Or(c.Name, CheckNameNativeSidecarHealthGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -181,7 +182,7 @@ func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result 
 		cdKey := "nativesidecar." + f.pod.Namespace + "." + f.pod.Name + "." + f.sidecar + "." + f.reason
 		note := fmt.Sprintf("Pod %s/%s (workload %s) native sidecar %q unhealthy (%s): %s",
 			f.pod.Namespace, f.pod.Name, f.workload, f.sidecar, f.reason, f.detail)
-		em.Emit(ctx, cdKey, kube.WarningEvent{
+		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

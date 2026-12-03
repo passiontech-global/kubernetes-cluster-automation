@@ -14,13 +14,13 @@ import (
 	kfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func esWithMsgAt(ns, name, ready, msg string, now time.Time, failingFor time.Duration) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
+		k8smeta.GVRExternalSecretV1.GroupVersion().WithKind("ExternalSecret"),
 		ns, name, map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -34,7 +34,7 @@ func esWithMsgAt(ns, name, ready, msg string, now time.Time, failingFor time.Dur
 
 func cssObjAt(name, ready string, now time.Time) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
+		k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"),
 		"", name, map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -106,13 +106,13 @@ func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 	}
 	for i := range msgs {
 		name := fmt.Sprintf("vault-es-%d", i)
-		if got := esAnnotation(t, dyn, kube.GVRExternalSecretV1, "apps", name, esForceSyncAnno); got != "" {
+		if got := esAnnotation(t, dyn, k8smeta.GVRExternalSecretV1, "apps", name, esForceSyncAnno); got != "" {
 			t.Fatalf("%s must NOT be nudged while store is rate-limited, got force-sync=%q", name, got)
 		}
 	}
 
 	// Unrelated healthy store ES must still be nudged.
-	if got := esAnnotation(t, dyn, kube.GVRExternalSecretV1, "apps", "other-stuck", esForceSyncAnno); got == "" {
+	if got := esAnnotation(t, dyn, k8smeta.GVRExternalSecretV1, "apps", "other-stuck", esForceSyncAnno); got == "" {
 		t.Fatal("other-stuck on non-rate-limited store should have been nudged")
 	}
 
@@ -134,7 +134,7 @@ func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 	// Recover vault ESs -> gauge prunes cleanly.
 	for i := range msgs {
 		name := fmt.Sprintf("vault-es-%d", i)
-		u, err := dyn.Resource(kube.GVRExternalSecretV1).Namespace("apps").Get(ctx, name, metav1.GetOptions{})
+		u, err := dyn.Resource(k8smeta.GVRExternalSecretV1).Namespace("apps").Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 			"type":   "Ready",
 			"status": "True",
 		}}, "status", "conditions")
-		if _, err := dyn.Resource(kube.GVRExternalSecretV1).Namespace("apps").Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+		if _, err := dyn.Resource(k8smeta.GVRExternalSecretV1).Namespace("apps").Update(ctx, u, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -165,7 +165,7 @@ func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 
 	// Namespaced SecretStore reporting 429 on its own Ready=False condition.
 	ss := testutil.Unstructured(
-		kube.GVRSecretStoreV1.GroupVersion().WithKind("SecretStore"),
+		k8smeta.GVRSecretStoreV1.GroupVersion().WithKind("SecretStore"),
 		"apps", "aws-sm", map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":    "Ready",
@@ -220,9 +220,9 @@ func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 	}
 
 	// Fix refreshInterval -> short_refresh_interval series prunes cleanly.
-	u, _ := dyn.Resource(kube.GVRExternalSecretV1).Namespace("apps").Get(ctx, "too-fast", metav1.GetOptions{})
+	u, _ := dyn.Resource(k8smeta.GVRExternalSecretV1).Namespace("apps").Get(ctx, "too-fast", metav1.GetOptions{})
 	_ = unstructured.SetNestedField(u.Object, "2m", "spec", "refreshInterval")
-	_, _ = dyn.Resource(kube.GVRExternalSecretV1).Namespace("apps").Update(ctx, u, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(k8smeta.GVRExternalSecretV1).Namespace("apps").Update(ctx, u, metav1.UpdateOptions{})
 	now = now.Add(10 * time.Minute)
 	if err := n.run(ctx); err != nil {
 		t.Fatalf("run 2: %v", err)

@@ -42,6 +42,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -135,7 +136,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameMultiClusterMeshTrustGuard)
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, mcTrustEventCooldown, mcTrustMaxEvents, cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, mcTrustEventCooldown, mcTrustMaxEvents, cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard), now)
 
 	var meshRep, trustRep, summaryRep probefw.SweepReport
 	liveRemoteFS := map[string]bool{}
@@ -279,7 +280,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	now time.Time,
 	meshRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) bool {
 	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
 		Limit:           probefw.HealthListPageSize,
@@ -336,7 +337,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 			cdKey := "mctrust.secret." + s.Namespace + "." + s.Name
 			note := fmt.Sprintf("Cilium ClusterMesh TLS Secret %s/%s expires at %s (<%dd)",
 				s.Namespace, s.Name, soonest.UTC().Format(time.RFC3339), int(mcTrustCertExpiryWindow/(24*time.Hour)))
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: s.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -426,7 +427,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 	liveRemoteFS map[string]bool,
 	meshRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) bool {
 	if !promConfigured || promErr != nil {
 		if !hasClusterMesh || !promConfigured {
@@ -494,7 +495,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 		if !em.Capped() {
 			cdKey := "mctrust.remote." + clusterName
 			note := fmt.Sprintf("Cilium ClusterMesh remote cluster %s disconnected for >=%s", clusterName, mcTrustSustainMinAge)
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: "kube-system",
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

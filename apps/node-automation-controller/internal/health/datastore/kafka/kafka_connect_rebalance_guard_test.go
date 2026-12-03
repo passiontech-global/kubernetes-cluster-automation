@@ -19,7 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -133,7 +133,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		if !res.Pass {
 			t.Fatalf("expected Pass=true for permanent config/auth failures, got %+v", res)
 		}
-		gotObj, err := dyn.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "bad-auth", metav1.GetOptions{})
+		gotObj, err := dyn.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "bad-auth", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "orders-sink", kafkaConnReasonTaskFailed)); got != 1 {
 			t.Fatalf("expected %s=1, got %v", kafkaConnReasonTaskFailed, got)
 		}
-		gotDis, _ := dynDis.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
+		gotDis, _ := dynDis.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if gotDis.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
 			t.Fatal("expected no restart annotation patch when opted out via false")
 		}
@@ -177,7 +177,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		pDry := probetest.NewDeps(fake.NewSimpleClientset(), dynDry)
 		probetest.FreezeNow(pDry, now)
 		_ = probetest.Drive(t, t.Context(), pDry, NewKafkaConnectRebalanceGuardCheck(pDry).(*kafkaConnGuardCheck))
-		gotDry, _ := dynDry.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
+		gotDry, _ := dynDry.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if gotDry.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
 			t.Fatal("expected no restart annotation patch under dry-run")
 		}
@@ -194,7 +194,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		if res := probetest.Drive(t, t.Context(), pLive, chkLive); res.Pass {
 			t.Fatal("expected FAIL on transient task FAILED >=5m")
 		}
-		gotLive, err := dynLive.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
+		gotLive, err := dynLive.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 		var denyReb bool
 		dyn.PrependReactor("list", "kafkarebalances", func(ktesting.Action) (bool, runtime.Object, error) {
 			if denyReb {
-				return true, nil, apierrors.NewForbidden(kube.GVRStrimziKafkaRebalance.GroupResource(), "", errors.New("forbidden"))
+				return true, nil, apierrors.NewForbidden(k8smeta.GVRStrimziKafkaRebalance.GroupResource(), "", errors.New("forbidden"))
 			}
 			return false, nil, nil
 		})
@@ -294,7 +294,7 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 
 		// Sweep 2: KafkaConnector recovers while KafkaRebalance 403s -> connector gauge must clear.
 		connOK := kafkaConnMakeConnector("kafka", "iso-conn", "RUNNING", "", now)
-		if err := dyn.Tracker().Update(kube.GVRStrimziKafkaConnector, connOK, "kafka"); err != nil {
+		if err := dyn.Tracker().Update(k8smeta.GVRStrimziKafkaConnector, connOK, "kafka"); err != nil {
 			t.Fatalf("update connector: %v", err)
 		}
 		denyReb = true

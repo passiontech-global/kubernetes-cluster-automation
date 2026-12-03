@@ -66,6 +66,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -125,7 +126,7 @@ const (
 
 // certificateGVR resolves a Certificate's spec.secretName — the only
 // cert-manager type this module reads.
-var certificateGVR = kube.GVRCertificate
+var certificateGVR = k8smeta.GVRCertificate
 
 // Check A reads the CRD spec.conversion webhook surface through
 // kube.GVRCustomResourceDefinition — the typed clientset has no

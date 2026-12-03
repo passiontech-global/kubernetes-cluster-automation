@@ -34,6 +34,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -115,7 +117,7 @@ func (c *workloadGracefulShutdownAuditorCheck) Run(ctx context.Context) probefw.
 
 func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now time.Time) probefw.Result {
 	log := logf.FromContext(ctx)
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, gracefulShutdownEventCooldown, gracefulShutdownMaxEvents, cmp.Or(c.Name, CheckNameWorkloadGracefulShutdownAuditor), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, gracefulShutdownEventCooldown, gracefulShutdownMaxEvents, cmp.Or(c.Name, CheckNameWorkloadGracefulShutdownAuditor), now)
 
 	var rep probefw.SweepReport
 
@@ -166,7 +168,7 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 	}
 
 	if c.Dyn != nil {
-		for _, gvr := range []schema.GroupVersionResource{kube.GVRHTTPRoute, kube.GVRGRPCRoute} {
+		for _, gvr := range []schema.GroupVersionResource{k8smeta.GVRHTTPRoute, k8smeta.GVRGRPCRoute} {
 			routes, rErr := c.AllUnstructured(ctx, gvr)
 			switch {
 			case rErr == nil:
@@ -339,7 +341,7 @@ func gracefulShutdownCollectRouteServices(route *unstructured.Unstructured, out 
 	if route.GetDeletionTimestamp() != nil {
 		return
 	}
-	rules, ok := kube.NestedSlice(route.Object, "spec", "rules")
+	rules, ok := k8smeta.NestedSlice(route.Object, "spec", "rules")
 	if !ok {
 		return
 	}
@@ -348,7 +350,7 @@ func gracefulShutdownCollectRouteServices(route *unstructured.Unstructured, out 
 		if !ok {
 			continue
 		}
-		refs, ok := kube.NestedSlice(rm, "backendRefs")
+		refs, ok := k8smeta.NestedSlice(rm, "backendRefs")
 		if !ok {
 			continue
 		}
@@ -357,16 +359,16 @@ func gracefulShutdownCollectRouteServices(route *unstructured.Unstructured, out 
 			if !ok {
 				continue
 			}
-			group, _ := kube.NestedString(bm, "group")
-			kind, _ := kube.NestedString(bm, "kind")
+			group, _ := k8smeta.NestedString(bm, "group")
+			kind, _ := k8smeta.NestedString(bm, "kind")
 			if (group != "" && group != "core") || (kind != "" && kind != "Service") {
 				continue
 			}
-			name, _ := kube.NestedString(bm, "name")
+			name, _ := k8smeta.NestedString(bm, "name")
 			if name == "" {
 				continue
 			}
-			ns, _ := kube.NestedString(bm, "namespace")
+			ns, _ := k8smeta.NestedString(bm, "namespace")
 			if ns == "" {
 				ns = route.GetNamespace()
 			}

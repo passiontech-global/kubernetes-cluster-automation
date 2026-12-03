@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -104,7 +105,7 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					b := &page[i]
-					owner, _ := kube.NestedString(b.Object, cfg.ownerPath...)
+					owner, _ := k8smeta.NestedString(b.Object, cfg.ownerPath...)
 					if owner == "" {
 						continue
 					}

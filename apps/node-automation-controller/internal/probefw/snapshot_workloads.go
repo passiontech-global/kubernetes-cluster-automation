@@ -15,6 +15,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -98,7 +99,7 @@ func (d *Deps) AllReplicaSets(ctx context.Context) ([]metav1.PartialObjectMetada
 	return s.replicaSets.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
-		return kube.ListPartialOrFallback(lctx, d.Meta, d.CS, d.Dyn,
+		return k8smeta.ListPartialOrFallback(lctx, d.Meta, d.CS, d.Dyn,
 			appsv1.SchemeGroupVersion.WithResource("replicasets"),
 			metav1.NamespaceAll,
 			snapshotListOpts())

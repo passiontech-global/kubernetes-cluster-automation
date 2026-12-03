@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -99,7 +100,7 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 		if cn, ok := certNameForCR(cr); !ok || cn != name {
 			continue
 		}
-		st, _ := kube.ConditionOf(cr.Object, "Ready")
+		st, _ := k8smeta.ConditionOf(cr.Object, "Ready")
 		if st.Status == "True" {
 			continue // issued — not stuck
 		}
@@ -148,7 +149,7 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 		if !owned {
 			continue
 		}
-		if st, _ := kube.NestedString(o.Object, "status", "state"); st == "pending" {
+		if st, _ := k8smeta.NestedString(o.Object, "status", "state"); st == "pending" {
 			liveOrder = o
 			break
 		}

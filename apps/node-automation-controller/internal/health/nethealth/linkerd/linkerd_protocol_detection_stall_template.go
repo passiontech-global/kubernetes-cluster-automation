@@ -24,6 +24,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -319,7 +320,7 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 		case "rollout":
 			// rollout-scale-flap — unstructured argoproj.io/v1alpha1 Rollout: the
 			// same merge-patch body through the dynamic client.
-			_, err := p.Dyn.Resource(kube.GVRArgoRollout).Namespace(ns).
+			_, err := p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace(ns).
 				Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		}
@@ -396,7 +397,7 @@ func mergeTemplateAnnos(obj metav1.Object, anno map[string]string) {
 		set(&w.Spec.JobTemplate.Spec.Template.ObjectMeta)
 	case *unstructured.Unstructured:
 		var existing map[string]string
-		if raw, _ := kube.NestedStringMap(w.Object,
+		if raw, _ := k8smeta.NestedStringMap(w.Object,
 			"spec", "template", "metadata", "annotations"); raw != nil {
 			existing = make(map[string]string, len(raw)+len(anno))
 			for k, v := range raw {

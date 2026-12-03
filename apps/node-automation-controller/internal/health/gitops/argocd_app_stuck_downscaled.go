@@ -12,6 +12,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -29,7 +30,7 @@ var rolloutZeroReplicas = int32(0)
 // then stands and the first-seen window decides as before.
 func (p *argoCDAppStuckCheck) argocdAppOnlyDownscaled(ctx context.Context,
 	app *unstructured.Unstructured) bool {
-	res, found := kube.NestedSlice(app.Object, "status", "resources")
+	res, found := k8smeta.NestedSlice(app.Object, "status", "resources")
 	if !found {
 		return false
 	}
@@ -39,14 +40,14 @@ func (p *argoCDAppStuckCheck) argocdAppOnlyDownscaled(ctx context.Context,
 		if !ok {
 			return false
 		}
-		hs, _ := kube.NestedString(m, "health", "status")
+		hs, _ := k8smeta.NestedString(m, "health", "status")
 		if hs == "" || hs == "Healthy" {
 			continue
 		}
 		unhealthy++
-		kind, _ := kube.NestedString(m, "kind")
-		name, _ := kube.NestedString(m, "name")
-		rns, _ := kube.NestedString(m, "namespace")
+		kind, _ := k8smeta.NestedString(m, "kind")
+		name, _ := k8smeta.NestedString(m, "name")
+		rns, _ := k8smeta.NestedString(m, "namespace")
 		if rns == "" {
 			rns = app.GetNamespace() // app-namespace resource
 		}
@@ -86,7 +87,7 @@ func (p *argoCDAppStuckCheck) argocdWorkloadDownscaled(ctx context.Context,
 		// paged cluster LIST memoized per GVR, filtered client-side
 		// to ns/name (the raw NotFound/NoMatch census error means no
 		// Rollout CRD or failed read: fail closed, not downscaled).
-		ros, err := p.AllUnstructured(ctx, kube.GVRArgoRollout)
+		ros, err := p.AllUnstructured(ctx, k8smeta.GVRArgoRollout)
 		if err != nil {
 			v = false
 			break
@@ -102,7 +103,7 @@ func (p *argoCDAppStuckCheck) argocdWorkloadDownscaled(ctx context.Context,
 			v = false
 			break
 		}
-		replicas, found := kube.NestedInt64(r.Object, "spec", "replicas")
+		replicas, found := k8smeta.NestedInt64(r.Object, "spec", "replicas")
 		v = found && replicas == 0 &&
 			kube.IsIntentionallyDownscaled(kube.EffectiveAnnos(ctx, r), &rolloutZeroReplicas)
 	}

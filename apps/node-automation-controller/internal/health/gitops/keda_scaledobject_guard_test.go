@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -32,7 +33,7 @@ func kedaObj(ns, name, target string, minReplicas int64,
 	ready, active string) *unstructured.Unstructured {
 
 	obj := testutil.Unstructured(
-		kube.GVRKedaScaledObject.GroupVersion().WithKind("ScaledObject"), ns, name,
+		k8smeta.GVRKedaScaledObject.GroupVersion().WithKind("ScaledObject"), ns, name,
 		map[string]any{"spec": map[string]any{
 			"scaleTargetRef":  map[string]any{"name": target},
 			"minReplicaCount": minReplicas,
@@ -141,7 +142,7 @@ func TestKedaGuardRescuesZeroRollout(t *testing.T) {
 	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("unhealthy scaledobject past window must fail: %+v", res)
 	}
-	got, err := dyn.Resource(kube.GVRArgoRollout).Namespace("apps").
+	got, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").
 		Get(t.Context(), "ro-worker", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get rollout: %v", err)
@@ -358,7 +359,7 @@ func TestKedaRescueRolloutNoReplicasField(t *testing.T) {
 	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
-	got, err := dyn.Resource(kube.GVRArgoRollout).Namespace("apps").
+	got, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").
 		Get(t.Context(), "ro-worker", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -690,7 +691,7 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 			}
 			return int64(*got.Spec.Replicas)
 		case "Rollout":
-			got, err := p.Dyn.Resource(kube.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
+			got, err := p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -723,14 +724,14 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "Rollout":
-			got, err := p.Dyn.Resource(kube.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
+			got, err := p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if err := unstructured.SetNestedField(got.Object, int64(0), "spec", "replicas"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := p.Dyn.Resource(kube.GVRArgoRollout).Namespace("apps").Update(t.Context(), got, metav1.UpdateOptions{}); err != nil {
+			if _, err := p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Update(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		default:
@@ -835,9 +836,9 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 						s.Spec.Replicas = ptr.To[int32](1)
 						_, _ = cs.AppsV1().StatefulSets("apps").Update(t.Context(), s, metav1.UpdateOptions{})
 					case "Rollout":
-						r, _ := p.Dyn.Resource(kube.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
+						r, _ := p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "web", metav1.GetOptions{})
 						_ = unstructured.SetNestedField(r.Object, int64(1), "spec", "replicas")
-						_, _ = p.Dyn.Resource(kube.GVRArgoRollout).Namespace("apps").Update(t.Context(), r, metav1.UpdateOptions{})
+						_, _ = p.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Update(t.Context(), r, metav1.UpdateOptions{})
 					}
 				}
 				base := time.Now()

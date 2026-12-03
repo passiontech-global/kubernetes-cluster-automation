@@ -35,6 +35,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -206,7 +207,7 @@ func TestLiveSocketDriftFourClassesStreakEventAndRollout(t *testing.T) {
 		},
 	}
 
-	apiSvc := testutil.Unstructured(kube.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.custom.io", nil)
+	apiSvc := testutil.Unstructured(k8smeta.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.custom.io", nil)
 	_ = unstructured.SetNestedMap(apiSvc.Object, map[string]any{"namespace": "apps", "name": "api-svc"}, "spec", "service")
 
 	cs := fake.NewSimpleClientset(objs...)

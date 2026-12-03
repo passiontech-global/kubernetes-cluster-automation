@@ -41,6 +41,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -284,8 +285,8 @@ func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, log logr.Logge
 	evNs := cmp.Or(f.owner.ns, "default")
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 		probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, "ev/"+f.owner.ns+"/"+f.owner.name+"/"+f.reason),
-		schedPreemptEventCooldown, now, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("sched-preempt-"+f.owner.name, f.owner.ns+"/"+f.owner.name+"/"+f.reason, now),
+		schedPreemptEventCooldown, now, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("sched-preempt-"+f.owner.name, f.owner.ns+"/"+f.owner.name+"/"+f.reason, now),
 			Namespace: evNs, Reason: schedPreemptEventReason,
 			Note: fmt.Sprintf("Scheduler preemption storm on %s %s/%s (%s): %s",
 				f.owner.kind, f.owner.ns, f.owner.name, f.reason, f.detail),

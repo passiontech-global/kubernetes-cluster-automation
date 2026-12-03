@@ -22,7 +22,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -56,7 +56,7 @@ func condsToAny(conds []map[string]any) []any {
 // Connected condition transitioned to the given status `age` ago.
 func liqoConnection(ns, name, status string, age time.Duration) *unstructured.Unstructured {
 	obj := testutil.Unstructured(
-		kube.GVRLiqoConnection.GroupVersion().WithKind("Connection"), ns, name,
+		k8smeta.GVRLiqoConnection.GroupVersion().WithKind("Connection"), ns, name,
 		map[string]any{
 			"metadata": map[string]any{
 				"namespace": ns, "name": name,
@@ -193,7 +193,7 @@ func TestLiqoCRNoPeerMatchMultiGatewaySkipsBounce(t *testing.T) {
 	// Connection CR carries remote-cluster-id label peer-x — matches
 	// neither gateway pod (peer-a / peer-b names and labels).
 	conn := testutil.Unstructured(
-		kube.GVRLiqoConnection.GroupVersion().WithKind("Connection"),
+		k8smeta.GVRLiqoConnection.GroupVersion().WithKind("Connection"),
 		"liqo-tenant", "conn-peer-x",
 		map[string]any{
 			"metadata": map[string]any{
@@ -340,7 +340,7 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 		"lastTransitionTime": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}
 	buildCR := func(addr string) *unstructured.Unstructured {
 		return testutil.Unstructured(
-			kube.GVRLiqoGatewayClient.GroupVersion().WithKind("GatewayClient"),
+			k8smeta.GVRLiqoGatewayClient.GroupVersion().WithKind("GatewayClient"),
 			"liqo-tenant", "gwclient-peer-b",
 			map[string]any{
 				"metadata": map[string]any{
@@ -375,7 +375,7 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 	// endpoint through the API — the fake tracker mirrors that) —
 	// bounce + counter, Connected or not.
 	moved := buildCR("10.9.0.9")
-	if _, err := dyn.Resource(kube.GVRLiqoGatewayClient).
+	if _, err := dyn.Resource(k8smeta.GVRLiqoGatewayClient).
 		Namespace("liqo-tenant").Update(t.Context(), moved, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update gatewayclient: %v", err)
 	}
@@ -490,7 +490,7 @@ func TestLiqoReasonForbidden(t *testing.T) {
 // detector diffs against.
 func TestLiqoEndpointOf(t *testing.T) {
 	nested := testutil.Unstructured(
-		kube.GVRLiqoGatewayServer.GroupVersion().WithKind("GatewayServer"),
+		k8smeta.GVRLiqoGatewayServer.GroupVersion().WithKind("GatewayServer"),
 		"liqo", "gws", map[string]any{
 			"spec": map[string]any{
 				"endpoint": map[string]any{"addr": "203.0.113.7", "port": int64(51820)}}})
@@ -498,7 +498,7 @@ func TestLiqoEndpointOf(t *testing.T) {
 		t.Fatalf("nested spec.endpoint.addr = %q", got)
 	}
 	bare := testutil.Unstructured(
-		kube.GVRLiqoGatewayClient.GroupVersion().WithKind("GatewayClient"),
+		k8smeta.GVRLiqoGatewayClient.GroupVersion().WithKind("GatewayClient"),
 		"liqo", "gwc", map[string]any{
 			"status": map[string]any{"remoteEndpoint": "gw.example.net"}})
 	if got := liqoEndpointOf(bare); got != "gw.example.net" {

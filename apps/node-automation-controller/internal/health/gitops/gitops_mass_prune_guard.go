@@ -33,6 +33,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -104,27 +106,27 @@ type gitopsPruneSource struct {
 
 var gitopsPruneSources = []gitopsPruneSource{
 	{
-		gvr:  kube.GVRFluxKustomization,
+		gvr:  k8smeta.GVRFluxKustomization,
 		kind: "Kustomization",
 		pruneEnabled: func(u *unstructured.Unstructured) bool {
-			prune, ok := kube.NestedBool(u.Object, "spec", "prune")
+			prune, ok := k8smeta.NestedBool(u.Object, "spec", "prune")
 			return ok && prune
 		},
 		inventoryLen: func(u *unstructured.Unstructured) int {
-			entries, _ := kube.NestedSlice(u.Object, "status", "inventory", "entries")
+			entries, _ := k8smeta.NestedSlice(u.Object, "status", "inventory", "entries")
 			return len(entries)
 		},
 		canSuspend: true,
 	},
 	{
-		gvr:  kube.GVRArgoCDApplication,
+		gvr:  k8smeta.GVRArgoCDApplication,
 		kind: "Application",
 		pruneEnabled: func(u *unstructured.Unstructured) bool {
-			prune, ok := kube.NestedBool(u.Object, "spec", "syncPolicy", "automated", "prune")
+			prune, ok := k8smeta.NestedBool(u.Object, "spec", "syncPolicy", "automated", "prune")
 			return ok && prune
 		},
 		inventoryLen: func(u *unstructured.Unstructured) int {
-			resources, _ := kube.NestedSlice(u.Object, "status", "resources")
+			resources, _ := k8smeta.NestedSlice(u.Object, "status", "resources")
 			return len(resources)
 		},
 		canSuspend: false,
@@ -272,8 +274,8 @@ func (c *gitopsMassPruneGuardCheck) emitAnomalyEvent(
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("mass-prune."+kind+"."+ns+"."+name, kind+"/"+ns+"/"+name, now),
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("mass-prune."+kind+"."+ns+"."+name, kind+"/"+ns+"/"+name, now),
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: u.GetAPIVersion(),
@@ -296,7 +298,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	now time.Time,
 	u *unstructured.Unstructured,
 ) (vanished bool) {
-	if suspended, _ := kube.NestedBool(u.Object, "spec", "suspend"); suspended {
+	if suspended, _ := k8smeta.NestedBool(u.Object, "spec", "suspend"); suspended {
 		return false
 	}
 	ns, name := u.GetNamespace(), u.GetName()
@@ -331,7 +333,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		Now:           now,
 		BudgetGranted: true,
 	}, func(pctx context.Context) error {
-		_, err := c.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Patch(
+		_, err := c.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace(ns).Patch(
 			pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return err
 	})
@@ -358,7 +360,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	}
 	c.suspendHealed.Stamp(ck, now)
 	kube.RecordAnnoPatch(ctx, u, patch)
-	c.InvalidateUnstructuredGVR(ctx, kube.GVRFluxKustomization)
+	c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRFluxKustomization)
 	gitopsMassPruneSuspendsTotal.WithLabelValues("Kustomization").Inc()
 	log.Info("ACTION: suspended Flux Kustomization via mass-prune circuit breaker",
 		"object", ns+"/"+name)
@@ -367,7 +369,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 
 func hasActiveRenderOrSourceError(u *unstructured.Unstructured) bool {
 	active := false
-	kube.ForEachCondition(u.Object, func(cond kube.Condition) bool {
+	k8smeta.ForEachCondition(u.Object, func(cond k8smeta.Condition) bool {
 		lt := strings.ToLower(cond.Type)
 		lr := strings.ToLower(cond.Reason)
 		if isRenderOrSourceErrToken(lt) && cond.Status != "False" {
@@ -416,7 +418,7 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 
 	childCounts := map[string]int{}
 	appsKnown := false
-	apps, appsErr := c.AllUnstructured(ctx, kube.GVRArgoCDApplication)
+	apps, appsErr := c.AllUnstructured(ctx, k8smeta.GVRArgoCDApplication)
 	switch {
 	case appsErr == nil:
 		appsKnown = true
@@ -459,7 +461,7 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		ns, name := as.GetNamespace(), as.GetName()
 		nsName := ns + "/" + name
 
-		if cond, ok := kube.ConditionOf(as.Object, "ErrorOccurred"); ok && strings.EqualFold(cond.Status, "True") {
+		if cond, ok := k8smeta.ConditionOf(as.Object, "ErrorOccurred"); ok && strings.EqualFold(cond.Status, "True") {
 			uk := nsName + "/error_occurred"
 			appSetRep.Flag(argoAppSetUnhealthyGauge, uk, []string{ns, name, "error_occurred"})
 			rep.Find("ApplicationSet/" + nsName + "(error_occurred)")
@@ -468,7 +470,7 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		}
 
 		if appSetPruneEnabled(as) {
-			preserve, hasPreserve := kube.NestedBool(as.Object, "spec", "syncPolicy", "preserveResourcesOnDeletion")
+			preserve, hasPreserve := k8smeta.NestedBool(as.Object, "spec", "syncPolicy", "preserveResourcesOnDeletion")
 			if !hasPreserve || !preserve {
 				uk := nsName + "/missing_preserve_resources_on_deletion"
 				appSetRep.Flag(argoAppSetUnhealthyGauge, uk, []string{ns, name, "missing_preserve_resources_on_deletion"})
@@ -516,15 +518,15 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 }
 
 func appSetPruneEnabled(as *unstructured.Unstructured) bool {
-	if prune, ok := kube.NestedBool(as.Object, "spec", "template", "spec", "syncPolicy", "automated", "prune"); ok && prune {
+	if prune, ok := k8smeta.NestedBool(as.Object, "spec", "template", "spec", "syncPolicy", "automated", "prune"); ok && prune {
 		return true
 	}
-	appSync, _ := kube.NestedString(as.Object, "spec", "syncPolicy", "applicationsSync")
+	appSync, _ := k8smeta.NestedString(as.Object, "spec", "syncPolicy", "applicationsSync")
 	return appSync == "create-delete" || appSync == "sync"
 }
 
 func hasAppSetErrorOccurred(as *unstructured.Unstructured) bool {
-	cond, ok := kube.ConditionOf(as.Object, "ErrorOccurred")
+	cond, ok := k8smeta.ConditionOf(as.Object, "ErrorOccurred")
 	return ok && strings.EqualFold(cond.Status, "True")
 }
 
@@ -541,8 +543,8 @@ func (c *gitopsMassPruneGuardCheck) emitAppSetEvent(
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("appset."+reason+"."+ns+"."+name, ns+"/"+name, now),
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("appset."+reason+"."+ns+"."+name, ns+"/"+name, now),
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: as.GetAPIVersion(),

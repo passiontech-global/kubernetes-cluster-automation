@@ -17,7 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	natestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -38,13 +38,13 @@ func TestHealOrphanedRuns(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 
 	t.Run("cancels active PipelineRun, TaskRun, and BuildRun with 0 active backing pods >=20m", func(t *testing.T) {
-		pr := activeRun(kube.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-missing-pod", now.Add(-25*time.Minute))
-		tr := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-terminal-pod", now.Add(-30*time.Minute))
-		br := activeRun(kube.GVRShipwrightBuildRun, "BuildRun", "ci", "br-dead-node", now.Add(-40*time.Minute))
+		pr := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-missing-pod", now.Add(-25*time.Minute))
+		tr := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-terminal-pod", now.Add(-30*time.Minute))
+		br := activeRun(k8smeta.GVRShipwrightBuildRun, "BuildRun", "ci", "br-dead-node", now.Add(-40*time.Minute))
 
 		// Young run (<20m) and run with active pod on healthy node must stay untouched.
-		prYoung := activeRun(kube.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-young", now.Add(-10*time.Minute))
-		trHealthy := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-healthy", now.Add(-35*time.Minute))
+		prYoung := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-young", now.Add(-10*time.Minute))
+		trHealthy := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-healthy", now.Add(-35*time.Minute))
 
 		trTermPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -94,7 +94,7 @@ func TestHealOrphanedRuns(t *testing.T) {
 		if err := j.healOrphanedRuns(ctx); err != nil {
 			t.Fatalf("first healOrphanedRuns: %v", err)
 		}
-		if gotPR, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-missing-pod", metav1.GetOptions{}); func() string { s, _ := kube.NestedString(gotPR.Object, "spec", "status"); return s }() != "" {
+		if gotPR, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-missing-pod", metav1.GetOptions{}); func() string { s, _ := k8smeta.NestedString(gotPR.Object, "spec", "status"); return s }() != "" {
 			t.Fatal("pr-missing-pod must not be cancelled on initial orphan sighting")
 		}
 
@@ -104,25 +104,25 @@ func TestHealOrphanedRuns(t *testing.T) {
 			t.Fatalf("second healOrphanedRuns: %v", err)
 		}
 
-		gotPR, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-missing-pod", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotPR.Object, "spec", "status"); s != "Cancelled" {
+		gotPR, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-missing-pod", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotPR.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("pr-missing-pod spec.status = %q, want Cancelled", s)
 		}
-		gotTR, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-terminal-pod", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotTR.Object, "spec", "status"); s != "Cancelled" {
+		gotTR, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-terminal-pod", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotTR.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("tr-terminal-pod spec.status = %q, want Cancelled", s)
 		}
-		gotBR, _ := dyn.Resource(kube.GVRShipwrightBuildRun).Namespace("ci").Get(ctx, "br-dead-node", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotBR.Object, "spec", "state"); s != "Cancelled" {
+		gotBR, _ := dyn.Resource(k8smeta.GVRShipwrightBuildRun).Namespace("ci").Get(ctx, "br-dead-node", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotBR.Object, "spec", "state"); s != "Cancelled" {
 			t.Fatalf("br-dead-node spec.state = %q, want Cancelled", s)
 		}
 
-		gotYoung, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-young", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotYoung.Object, "spec", "status"); s != "" {
+		gotYoung, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-young", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotYoung.Object, "spec", "status"); s != "" {
 			t.Fatalf("pr-young must NOT be cancelled, got %q", s)
 		}
-		gotHealthy, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-healthy", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotHealthy.Object, "spec", "status"); s != "" {
+		gotHealthy, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-healthy", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotHealthy.Object, "spec", "status"); s != "" {
 			t.Fatalf("tr-healthy must NOT be cancelled, got %q", s)
 		}
 
@@ -134,7 +134,7 @@ func TestHealOrphanedRuns(t *testing.T) {
 	})
 
 	t.Run("cancels TaskRun with Pending pod bound to PVC on out_of_service node >=20m and respects dry-run", func(t *testing.T) {
-		tr := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-pvc-oos", now.Add(-30*time.Minute))
+		tr := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-pvc-oos", now.Add(-30*time.Minute))
 		pendingPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "ci", Name: "tr-pvc-oos-pod", UID: types.UID("p-oos"),
@@ -193,8 +193,8 @@ func TestHealOrphanedRuns(t *testing.T) {
 		if err := j.healOrphanedRuns(heal.WithModule(ctx, "failed-jobs-janitor")); err != nil {
 			t.Fatalf("dry-run healOrphanedRuns: %v", err)
 		}
-		gotDry, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-pvc-oos", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotDry.Object, "spec", "status"); s != "" {
+		gotDry, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-pvc-oos", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotDry.Object, "spec", "status"); s != "" {
 			t.Fatalf("dry-run must not cancel run, got %q", s)
 		}
 
@@ -203,17 +203,17 @@ func TestHealOrphanedRuns(t *testing.T) {
 		if err := j.healOrphanedRuns(ctx); err != nil {
 			t.Fatalf("healOrphanedRuns: %v", err)
 		}
-		got, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-pvc-oos", metav1.GetOptions{})
-		if s, _ := kube.NestedString(got.Object, "spec", "status"); s != "Cancelled" {
+		got, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-pvc-oos", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(got.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("tr-pvc-oos spec.status = %q, want Cancelled", s)
 		}
 	})
 
 	t.Run("skips PipelineRun between sequential tasks, recent FinishedAt, or active CustomRun", func(t *testing.T) {
 		cur := now
-		prSeq := activeRun(kube.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-seq", now.Add(-30*time.Minute))
-		prRecentTerm := activeRun(kube.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-recent-term", now.Add(-30*time.Minute))
-		prCustomRun := natestutil.Unstructured(kube.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "pr-customrun", map[string]any{
+		prSeq := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-seq", now.Add(-30*time.Minute))
+		prRecentTerm := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-recent-term", now.Add(-30*time.Minute))
+		prCustomRun := natestutil.Unstructured(k8smeta.GVRTektonPipelineRun.GroupVersion().WithKind("PipelineRun"), "ci", "pr-customrun", map[string]any{
 			"spec": map[string]any{},
 			"status": map[string]any{
 				"startTime":  now.Add(-45 * time.Minute).UTC().Format(time.RFC3339),
@@ -279,8 +279,8 @@ func TestHealOrphanedRuns(t *testing.T) {
 			t.Fatalf("sweep 3: %v", err)
 		}
 		for _, name := range []string{"pr-seq", "pr-recent-term", "pr-customrun"} {
-			got, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, name, metav1.GetOptions{})
-			if s, _ := kube.NestedString(got.Object, "spec", "status"); s != "" {
+			got, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, name, metav1.GetOptions{})
+			if s, _ := k8smeta.NestedString(got.Object, "spec", "status"); s != "" {
 				t.Fatalf("%s must NOT be cancelled at +25m, got %q", name, s)
 			}
 		}
@@ -290,20 +290,20 @@ func TestHealOrphanedRuns(t *testing.T) {
 		if err := j.healOrphanedRuns(ctx); err != nil {
 			t.Fatalf("sweep 4: %v", err)
 		}
-		gotCRRun, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-customrun", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotCRRun.Object, "spec", "status"); s != "" {
+		gotCRRun, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-customrun", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotCRRun.Object, "spec", "status"); s != "" {
 			t.Fatalf("pr-customrun with active CustomRun must NOT be cancelled, got %q", s)
 		}
-		gotSeq, _ := dyn.Resource(kube.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-seq", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotSeq.Object, "spec", "status"); s != "Cancelled" {
+		gotSeq, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-seq", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotSeq.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("pr-seq after uninterrupted 20m orphan window = %q, want Cancelled", s)
 		}
 	})
 
 	t.Run("ensureStorage fails closed on PVC list error and requires ALL NodeAffinity pinned nodes dead", func(t *testing.T) {
 		cur := now
-		trOneDead := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-one-dead", now.Add(-40*time.Minute))
-		trAllDead := activeRun(kube.GVRTektonTaskRun, "TaskRun", "ci", "tr-all-dead", now.Add(-40*time.Minute))
+		trOneDead := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-one-dead", now.Add(-40*time.Minute))
+		trAllDead := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-all-dead", now.Add(-40*time.Minute))
 		mkPending := func(trName, pvcName string) *corev1.Pod {
 			return &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -390,12 +390,12 @@ func TestHealOrphanedRuns(t *testing.T) {
 		if err := j.healOrphanedRuns(ctx); err != nil {
 			t.Fatalf("recovery sweep 2: %v", err)
 		}
-		gotOne, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-one-dead", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotOne.Object, "spec", "status"); s != "" {
+		gotOne, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-one-dead", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotOne.Object, "spec", "status"); s != "" {
 			t.Fatalf("tr-one-dead with live-node affinity must NOT be cancelled, got %q", s)
 		}
-		gotAll, _ := dyn.Resource(kube.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-all-dead", metav1.GetOptions{})
-		if s, _ := kube.NestedString(gotAll.Object, "spec", "status"); s != "Cancelled" {
+		gotAll, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-all-dead", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotAll.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("tr-all-dead with all pinned nodes dead = %q, want Cancelled", s)
 		}
 	})

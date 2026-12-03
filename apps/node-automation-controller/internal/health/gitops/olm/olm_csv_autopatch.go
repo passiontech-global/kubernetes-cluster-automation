@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -169,7 +170,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		// rides the SAME merge patch (metadata.annotations folds into
 		// the existing map) so one write lands the heal and its
 		// persisted cooldown together.
-		deployments, _ := kube.NestedSlice(
+		deployments, _ := k8smeta.NestedSlice(
 			work.Object, "spec", "install", "spec", "deployments")
 		// metadata.resourceVersion pins the write — the listed
 		// snapshot's deployments array goes back wholesale, so an
@@ -250,7 +251,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 // the object was mutated. A manager with NO livenessProbe gets no
 // invented probe — there is no safe handler to clone.
 func ensureArgocdOperatorProbes(obj map[string]any) bool {
-	deployments, found := kube.NestedSlice(
+	deployments, found := k8smeta.NestedSlice(
 		obj, "spec", "install", "spec", "deployments")
 	if !found {
 		return false
@@ -261,7 +262,7 @@ func ensureArgocdOperatorProbes(obj map[string]any) bool {
 		if !ok {
 			continue
 		}
-		containers, found := kube.NestedSlice(
+		containers, found := k8smeta.NestedSlice(
 			dep, "spec", "template", "spec", "containers")
 		if !found {
 			continue
@@ -354,7 +355,7 @@ func unstructuredNumber(v any) (float64, bool) {
 // exit instead of crashing into re-election, so the flag must not
 // survive a CSV upgrade. Returns true when args were mutated.
 func stripManagerLeaderElect(obj map[string]any) bool {
-	deployments, found := kube.NestedSlice(
+	deployments, found := k8smeta.NestedSlice(
 		obj, "spec", "install", "spec", "deployments")
 	if !found {
 		return false
@@ -365,7 +366,7 @@ func stripManagerLeaderElect(obj map[string]any) bool {
 		if !ok {
 			continue
 		}
-		containers, found := kube.NestedSlice(
+		containers, found := k8smeta.NestedSlice(
 			dep, "spec", "template", "spec", "containers")
 		if !found {
 			continue

@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -416,11 +417,11 @@ func netpolLockoutCiliumToPortsAllows(rule map[string]any, target int, named ...
 			}
 			portStr, _ := pm["port"].(string)
 			if portStr == "" {
-				if n, ok := kube.NestedNumber(pm, "port"); ok {
+				if n, ok := k8smeta.NestedNumber(pm, "port"); ok {
 					portStr = strconv.FormatInt(n, 10)
 				}
 			}
-			endPort, hasEnd := kube.NestedNumber(pm, "endPort")
+			endPort, hasEnd := k8smeta.NestedNumber(pm, "endPort")
 			if portInt, err := strconv.Atoi(portStr); err == nil {
 				end := portInt
 				if hasEnd && int(endPort) >= portInt {

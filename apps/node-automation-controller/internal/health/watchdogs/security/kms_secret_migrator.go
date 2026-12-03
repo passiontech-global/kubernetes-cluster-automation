@@ -34,6 +34,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -104,7 +105,7 @@ type kmsMigPendingSecret struct {
 func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, kmsMigEventCooldown, kmsMigMaxEventsPerSweep, cmp.Or(c.Name, CheckNameKMSSecretMigrator), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, kmsMigEventCooldown, kmsMigMaxEventsPerSweep, cmp.Or(c.Name, CheckNameKMSSecretMigrator), now)
 	if c.cadence.Interval <= 0 && c.cadence.Cycles == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
 	}
@@ -117,7 +118,7 @@ func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
 	})
 }
 
-func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, em *kube.EventEmitter) probefw.Result {
+func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, em *k8sevents.EventEmitter) probefw.Result {
 	var progressRep, pendingRep, summaryRep probefw.SweepReport
 
 	nsTargets := map[string]string{}
@@ -257,7 +258,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 
 func (c *kmsSecretMigratorCheck) emitPendingEvents(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	pending []kmsMigPendingSecret,
 ) {
 	emittedNS := map[string]bool{}
@@ -271,7 +272,7 @@ func (c *kmsSecretMigratorCheck) emitPendingEvents(
 		}
 		emittedNS[sec.Namespace] = true
 		cdKey := "kmsmig." + sec.Namespace + "." + pending[i].targetKey
-		em.Emit(ctx, cdKey, kube.WarningEvent{
+		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace: sec.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

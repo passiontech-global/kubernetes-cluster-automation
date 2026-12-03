@@ -44,6 +44,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -265,7 +267,7 @@ func (c *aiInfGuardCheck) evaluateLWSConditions(
 	var out []aiInfFinding
 	for i := range lwsItems {
 		lws := &lwsItems[i]
-		if repCount, found := kube.NestedInt64(lws.Object, "spec", "replicas"); found && repCount == 0 {
+		if repCount, found := k8smeta.NestedInt64(lws.Object, "spec", "replicas"); found && repCount == 0 {
 			continue
 		}
 		ns, name := lws.GetNamespace(), lws.GetName()
@@ -528,13 +530,13 @@ func (c *aiInfGuardCheck) evaluateISVCs(
 	return out
 }
 
-func aiInfFindCond(u *unstructured.Unstructured, condType string) (kube.Condition, bool) {
-	for _, cond := range kube.Conditions(u.Object, "status", "conditions") {
+func aiInfFindCond(u *unstructured.Unstructured, condType string) (k8smeta.Condition, bool) {
+	for _, cond := range k8smeta.Conditions(u.Object, "status", "conditions") {
 		if cond.Type == condType {
 			return cond, true
 		}
 	}
-	return kube.Condition{}, false
+	return k8smeta.Condition{}, false
 }
 
 func aiInfDedupAndSort(findings []aiInfFinding) []aiInfFinding {
@@ -565,7 +567,7 @@ func aiInfDedupAndSort(findings []aiInfFinding) []aiInfFinding {
 
 func (c *aiInfGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f aiInfFinding) {
 	cdKey := "aiinf." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, aiInfEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, aiInfEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,

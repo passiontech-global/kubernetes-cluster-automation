@@ -42,6 +42,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -254,9 +256,9 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 		msg = fmt.Sprintf("apiserver write storm: top write offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-write-storm-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -464,11 +466,11 @@ func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
 
 	out := make([]*fluxWriteStormObject, 0)
 	var gvrs []schema.GroupVersionResource
-	gvrs = append(gvrs, kube.GVRFluxKustomization)
-	if _, hrGVR, err := p.AllUnstructuredFirst(ctx, kube.HelmReleaseGVRs); err == nil {
+	gvrs = append(gvrs, k8smeta.GVRFluxKustomization)
+	if _, hrGVR, err := p.AllUnstructuredFirst(ctx, k8smeta.HelmReleaseGVRs); err == nil {
 		gvrs = append(gvrs, hrGVR)
 	} else if !kube.IsCRDAbsent(err) {
-		gvrs = append(gvrs, kube.GVRHelmReleaseV2)
+		gvrs = append(gvrs, k8smeta.GVRHelmReleaseV2)
 	}
 	allOK := true
 	for _, gvr := range gvrs {
@@ -499,7 +501,7 @@ func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
 			if stamp != "" {
 				continue // already suspended by a previous storm
 			}
-			if suspended, _ := kube.NestedBool(o.Object, "spec", "suspend"); suspended {
+			if suspended, _ := k8smeta.NestedBool(o.Object, "spec", "suspend"); suspended {
 				continue
 			}
 			// Truthiness, not presence: an explicit "false" opts the
@@ -514,7 +516,7 @@ func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
 			// Only suspend objects still Ready — a Ready=False
 			// object is not writing; suspending it buys nothing
 			// and deepens the outage it is already reporting.
-			cond, ok := kube.ConditionOf(o.Object, "Ready")
+			cond, ok := k8smeta.ConditionOf(o.Object, "Ready")
 			if !ok || cond.Status != "True" {
 				continue
 			}

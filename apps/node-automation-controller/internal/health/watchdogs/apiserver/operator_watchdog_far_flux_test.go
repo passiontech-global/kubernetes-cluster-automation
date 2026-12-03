@@ -15,7 +15,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -227,7 +227,7 @@ func TestFluxOperatorWatchdogTargetAndPlaceholderLease(t *testing.T) {
 	if testutil.PodExistsStrict(t, cs, "flux-system", foPod.Name) {
 		t.Fatal("wedged flux-operator pod was not deleted via Running-pod fallback")
 	}
-	if tgt.resources[0].gvr != kube.GVRFluxInstance {
+	if tgt.resources[0].gvr != k8smeta.GVRFluxInstance {
 		t.Fatalf("first resource GVR = %v, want FluxInstance", tgt.resources[0].gvr)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -263,7 +264,7 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 		// dynamic client — same fail-closed rule as the verdict.
 		errs = append(errs, errors.New("no dynamic client — autopilot/medik8s checks unverifiable"))
 	} else {
-		for _, gvr := range kube.Medik8sRemediationGVRs {
+		for _, gvr := range k8smeta.Medik8sRemediationGVRs {
 			items, err := listLiveMedik8s(ctx, dyn, gvr, now)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("list %s.%s: %w", gvr.Resource, gvr.Group, err))
@@ -302,7 +303,7 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 			for i := range plans {
 				all = true // cluster upgrade — every node holds
 				if whyAutopilot == "" {
-					state, _ := kube.NestedString(plans[i].Object, "status", "state")
+					state, _ := k8smeta.NestedString(plans[i].Object, "status", "state")
 					whyAutopilot = fmt.Sprintf("autopilot plan %s state=%s",
 						plans[i].GetName(), state)
 				}

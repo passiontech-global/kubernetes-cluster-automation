@@ -37,6 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -62,10 +63,10 @@ const (
 )
 
 var (
-	certificateGVR        = kube.GVRCertificate
-	certificateRequestGVR = kube.GVRCertificateRequest
-	orderGVR              = kube.GVRACMEOrder
-	challengeGVR          = kube.GVRACMEChallenge
+	certificateGVR        = k8smeta.GVRCertificate
+	certificateRequestGVR = k8smeta.GVRCertificateRequest
+	orderGVR              = k8smeta.GVRACMEOrder
+	challengeGVR          = k8smeta.GVRACMEChallenge
 )
 
 // certReset is the per-certificate reset budget tracked in memory.

@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -570,7 +571,7 @@ func TestEvictPodQuorumReservation(t *testing.T) {
 // signal (c), the ClusterWide half of the Scope.
 func clusterWidePlan() *unstructured.Unstructured {
 	u := testhelp.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"),
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"),
 		"", "upgrading", nil)
 	u.Object["status"] = map[string]any{"state": "Upgrading"}
 	return u

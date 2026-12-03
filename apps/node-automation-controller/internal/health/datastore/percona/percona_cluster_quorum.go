@@ -16,6 +16,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -105,15 +106,15 @@ func init() {
 // perconaClusterGVRs are the three Percona operator CRDs the quorum
 // check sweeps cluster-wide; a cluster without a given operator
 // simply has no objects (CRD absent → the List misses quietly).
-var perconaClusterGVRs = kube.PerconaClusterGVRs
+var perconaClusterGVRs = k8smeta.PerconaClusterGVRs
 
 // perconaGVRKind maps each swept GVR to the CR kind the degraded
 // gauge's kind label reports — wsrep metrics only ever exist for
 // PXC, so Prometheus-sourced findings hardcode PerconaXtraDBCluster.
 var perconaGVRKind = map[schema.GroupVersionResource]string{
-	kube.GVRPerconaXtraDBCluster: "PerconaXtraDBCluster",
-	kube.GVRPerconaPGCluster:     "PerconaPGCluster",
-	kube.GVRPerconaServerMongoDB: "PerconaServerMongoDB",
+	k8smeta.GVRPerconaXtraDBCluster: "PerconaXtraDBCluster",
+	k8smeta.GVRPerconaPGCluster:     "PerconaPGCluster",
+	k8smeta.GVRPerconaServerMongoDB: "PerconaServerMongoDB",
 }
 
 // checkPerconaClusterQuorum flags Percona database clusters that
@@ -150,27 +151,27 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			}
 			rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 			failedGVRs[gvr] = true
-			if gvr == kube.GVRPerconaXtraDBCluster {
+			if gvr == k8smeta.GVRPerconaXtraDBCluster {
 				hasPXC = true
 			}
 			continue
 		}
-		if gvr == kube.GVRPerconaXtraDBCluster && len(list) > 0 {
+		if gvr == k8smeta.GVRPerconaXtraDBCluster && len(list) > 0 {
 			hasPXC = true
 		}
 		for i := range list {
 			o := &list[i]
 			key := gvr.Resource + "/" + o.GetNamespace() + "/" + o.GetName()
 			live[key] = true
-			if gvr == kube.GVRPerconaPGCluster {
+			if gvr == k8smeta.GVRPerconaPGCluster {
 				pgClusters = append(pgClusters, o)
 			}
 			if perconaClusterPaused(o) {
 				p.clearPerconaInit(key)
 				continue
 			}
-			state, _ := kube.NestedString(o.Object, "status", "state")
-			statusField, _ := kube.NestedString(o.Object, "status", "status")
+			state, _ := k8smeta.NestedString(o.Object, "status", "state")
+			statusField, _ := k8smeta.NestedString(o.Object, "status", "status")
 			switch {
 			case strings.EqualFold(state, "error") ||
 				strings.EqualFold(statusField, "error"):
@@ -344,7 +345,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 		// patroni/* windows key off the PGC census — same failure.
-		return failedGVRs[kube.GVRPerconaPGCluster] &&
+		return failedGVRs[k8smeta.GVRPerconaPGCluster] &&
 			strings.HasPrefix(k, "patroni/")
 	})
 
@@ -375,12 +376,12 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 // that never wrote a size must not false-positive the degraded
 // branch.
 func perconaReadySize(o *unstructured.Unstructured) (ready, size int64, found bool) {
-	if r, ok := kube.NestedInt64(o.Object, "status", "ready"); ok {
-		s, sok := kube.NestedInt64(o.Object, "status", "size")
+	if r, ok := k8smeta.NestedInt64(o.Object, "status", "ready"); ok {
+		s, sok := k8smeta.NestedInt64(o.Object, "status", "size")
 		return r, s, sok
 	}
-	if r, ok := kube.NestedInt64(o.Object, "status", "postgres", "ready"); ok {
-		s, sok := kube.NestedInt64(o.Object, "status", "postgres", "size")
+	if r, ok := k8smeta.NestedInt64(o.Object, "status", "postgres", "ready"); ok {
+		s, sok := k8smeta.NestedInt64(o.Object, "status", "postgres", "size")
 		return r, s, sok
 	}
 	return 0, 0, false

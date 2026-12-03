@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -55,7 +56,7 @@ func (p *gatewayRouteHealthCheck) scanGateway(ctx context.Context,
 		}
 	}
 
-	className, _ := kube.NestedString(gw.Object, "spec", "gatewayClassName")
+	className, _ := k8smeta.NestedString(gw.Object, "spec", "gatewayClassName")
 	classInvalid := false
 	if gcKnown {
 		if _, exists := gcControllers[className]; className == "" || !exists {
@@ -75,14 +76,14 @@ func (p *gatewayRouteHealthCheck) scanGateway(ctx context.Context,
 		classInvalid = true
 	}
 
-	topConds := kube.Conditions(gw.Object, "status", "conditions")
+	topConds := k8smeta.Conditions(gw.Object, "status", "conditions")
 	acceptedTrue := false
 	for _, c := range topConds {
 		if c.Type == "Accepted" && c.Status == "True" {
 			acceptedTrue = true
 		}
 	}
-	allConds := make([]kube.Condition, 0, len(topConds)+4)
+	allConds := make([]k8smeta.Condition, 0, len(topConds)+4)
 	allConds = append(allConds, topConds...)
 	allConds = append(allConds, gatewayListenerConditions(gw)...)
 

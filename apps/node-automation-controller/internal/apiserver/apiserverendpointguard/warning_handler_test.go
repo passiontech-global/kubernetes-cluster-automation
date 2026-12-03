@@ -8,7 +8,7 @@ import (
 
 	"k8s.io/client-go/rest"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 func TestEndpointsWarningClient(t *testing.T) {
@@ -17,7 +17,7 @@ func TestEndpointsWarningClient(t *testing.T) {
 	// A shared client over a filtered config is reused as-is — no
 	// second transport for zero behavioral gain.
 	filtered := rest.CopyConfig(cfg)
-	filtered.WarningHandler = kube.NewWarningHandler()
+	filtered.WarningHandler = k8sevents.NewWarningHandler()
 	stub, err := endpointsWarningClient(filtered, nil)
 	if err != nil {
 		t.Fatal(err)

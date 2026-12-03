@@ -19,7 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -34,7 +34,7 @@ func stormGateDynFake(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 // all (a brand-new Plan before the controller writes one).
 func autopilotPlan(name, state string) *unstructured.Unstructured {
 	u := testutil.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", name, nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", name, nil)
 	if state != "" {
 		u.Object["status"] = map[string]any{"state": state}
 	}

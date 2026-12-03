@@ -21,6 +21,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -476,14 +477,14 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 
 	// Next sweep: Certificate catches up (observedGeneration == 5) -> both
 	// predicates healthy -> ClearPersistedFirstSeen clears both entries.
-	updated, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
+	updated, err := dyn.Resource(k8smeta.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = unstructured.SetNestedSlice(updated.Object, []any{
 		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(5)},
 	}, "status", "conditions")
-	if _, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(k8smeta.GVRCertificate).Namespace("apps").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -498,7 +499,7 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 	if len(patchBodies) == 0 {
 		t.Fatal("expected ClearPersistedFirstSeen patch once all predicates on Certificate resolved")
 	}
-	after, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
+	after, err := dyn.Resource(k8smeta.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

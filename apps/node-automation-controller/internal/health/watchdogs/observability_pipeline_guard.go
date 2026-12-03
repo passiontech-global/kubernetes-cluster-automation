@@ -28,7 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -427,7 +427,7 @@ func (p *observabilityPipelineCheck) emitDegradedEvent(
 
 	now := p.Now()
 	ns, regarding := p.obsTargetRef(ctx, backend)
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		// The component rides the name (underscores are not
 		// DNS-1123 — map them to dashes): one sweep can degrade
 		// several components and every emission shares this

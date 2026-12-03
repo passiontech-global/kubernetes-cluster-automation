@@ -8,7 +8,7 @@
 // return every caller was discarding anyway, and accepting the raw
 // map[string]any so nested maps (a condition entry, a status block)
 // work as well as u.Object.
-package kube
+package k8smeta
 
 import (
 	"time"

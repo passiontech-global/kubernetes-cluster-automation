@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -73,13 +74,13 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 				})
 			}
 
-			pending, _ := kube.NestedInt64(cq.Object, "status", "pendingWorkloads")
-			admitted, _ := kube.NestedInt64(cq.Object, "status", "admittedWorkloads")
+			pending, _ := k8smeta.NestedInt64(cq.Object, "status", "pendingWorkloads")
+			admitted, _ := k8smeta.NestedInt64(cq.Object, "status", "admittedWorkloads")
 			if pending > 0 && admitted == 0 {
 				fsKey := "kueue-cohort/" + name
 				liveFirstSeen[fsKey] = true
 				if probefw.Persisted(&c.firstSeen, fsKey, now, kueueCohortStarveMinAge, log) {
-					cohort, _ := kube.NestedString(cq.Object, "spec", "cohort")
+					cohort, _ := k8smeta.NestedString(cq.Object, "spec", "cohort")
 					out = append(out, upgradeGangFinding{
 						apiVersion: cqAPIVer,
 						kind:       "ClusterQueue",
@@ -113,7 +114,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 			if lq.GetDeletionTimestamp() != nil {
 				continue
 			}
-			refCQ, _ := kube.NestedString(lq.Object, "spec", "clusterQueue")
+			refCQ, _ := k8smeta.NestedString(lq.Object, "spec", "clusterQueue")
 			if refCQ != "" && !liveCQs[refCQ] {
 				out = append(out, upgradeGangFinding{
 					apiVersion: lqAPIVer,
@@ -141,7 +142,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 
 func isKueueClusterQueueInactive(cq *unstructured.Unstructured) bool {
 	inactive := false
-	kube.ForEachCondition(cq.Object, func(cond kube.Condition) bool {
+	k8smeta.ForEachCondition(cq.Object, func(cond k8smeta.Condition) bool {
 		if cond.Type == "Active" && strings.EqualFold(cond.Status, "False") {
 			inactive = true
 			return false

@@ -33,6 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -109,7 +110,7 @@ func NewCloudWorkloadIdentityGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudWIEventCooldown, cloudWIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudWorkloadIdentityGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudWIEventCooldown, cloudWIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudWorkloadIdentityGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []cloudWIFinding
@@ -392,11 +393,11 @@ func (c *cloudWorkloadIdentityGuardCheck) scanSTSThrottling(
 
 func (c *cloudWorkloadIdentityGuardCheck) emitWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	f cloudWIFinding,
 ) bool {
 	cdKey := "cloudwi." + f.component + "." + f.node + "." + f.reason
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: cmp.Or(f.ns, metav1.NamespaceSystem),
 		Regarding: f.regarding,
 		Reason:    cloudWIEventReason,

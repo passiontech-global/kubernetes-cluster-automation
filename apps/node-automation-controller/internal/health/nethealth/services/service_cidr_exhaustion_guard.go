@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -429,7 +430,7 @@ func (c *svcCIDRCheck) svcCIDREmitWarning(
 	note := fmt.Sprintf("Service %s pool %s is at %.1f%% capacity (%d/%d allocated, severity=%s); top namespaces: %s",
 		poolType, poolLabel, pct, used, capacity, severity, topNS)
 
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcCIDREventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcCIDREventCooldown, now, k8sevents.WarningEvent{
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

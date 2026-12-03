@@ -30,6 +30,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -96,7 +97,7 @@ type csiStaleVolumeFinding struct {
 func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, csiStaleVolumeEventCooldown, csiStaleVolumeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCSIStaleVolumeInUseGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, csiStaleVolumeEventCooldown, csiStaleVolumeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCSIStaleVolumeInUseGuard), now)
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -416,7 +417,7 @@ func formatCSIStaleFinding(f csiStaleVolumeFinding) string {
 
 func (c *csiStaleVolumeInUseGuardCheck) emitCSIStaleEvents(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	findings []csiStaleVolumeFinding,
 ) {
 	for _, f := range findings {
@@ -427,7 +428,7 @@ func (c *csiStaleVolumeInUseGuardCheck) emitCSIStaleEvents(
 		note := fmt.Sprintf(
 			"Ready node %s still lists volume %s (driver=%s) with zero live Pods mounting it >=%s (va=%s, l1_stale_mount=%v, l1_teardown_wedged=%v)",
 			f.node.Name, f.volume, f.driver, csiStaleVolumeMinAge, f.vaState, f.l1CSIStaleMount, f.l1TeardownWedge)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: "default",
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

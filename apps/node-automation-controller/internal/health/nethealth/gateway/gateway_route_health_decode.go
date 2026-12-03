@@ -10,7 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // ---------------------------------------------------------------------------
@@ -126,7 +126,7 @@ func (g routeGrant) permitsRef(fromGroup, fromKind, fromNS, toGroup, toKind, toN
 // from/to tuples permits reads.
 func decodeRouteGrant(u *unstructured.Unstructured) routeGrant {
 	g := routeGrant{ns: u.GetNamespace()}
-	if froms, ok := kube.NestedSlice(u.Object, "spec", "from"); ok {
+	if froms, ok := k8smeta.NestedSlice(u.Object, "spec", "from"); ok {
 		for _, f := range froms {
 			fm, ok := f.(map[string]any)
 			if !ok {
@@ -138,7 +138,7 @@ func decodeRouteGrant(u *unstructured.Unstructured) routeGrant {
 				namespace: mustNestedString(fm, "namespace")})
 		}
 	}
-	if tos, ok := kube.NestedSlice(u.Object, "spec", "to"); ok {
+	if tos, ok := k8smeta.NestedSlice(u.Object, "spec", "to"); ok {
 		for _, t := range tos {
 			tm, ok := t.(map[string]any)
 			if !ok {
@@ -155,7 +155,7 @@ func decodeRouteGrant(u *unstructured.Unstructured) routeGrant {
 
 // mustNestedString reads a string field, tolerating absence.
 func mustNestedString(m map[string]any, field string) string {
-	v, _ := kube.NestedString(m, field)
+	v, _ := k8smeta.NestedString(m, field)
 	return v
 }
 
@@ -164,8 +164,8 @@ func mustNestedString(m map[string]any, field string) string {
 // Non-Service backends (implementation-specific kinds, cross-group
 // refs) are outside this check's verdict.
 func routeServiceBackendRef(bm map[string]any) bool {
-	group, _ := kube.NestedString(bm, "group")
-	kind, _ := kube.NestedString(bm, "kind")
+	group, _ := k8smeta.NestedString(bm, "group")
+	kind, _ := k8smeta.NestedString(bm, "kind")
 	return (group == "" || group == "core") &&
 		(kind == "" || kind == "Service")
 }
@@ -173,7 +173,7 @@ func routeServiceBackendRef(bm map[string]any) bool {
 // routeBackendRefs decodes every Service backendRef off a route's
 // spec.rules — ref namespace defaults to the route's own.
 func routeBackendRefs(route *unstructured.Unstructured) []routeBackendRef {
-	rules, found := kube.NestedSlice(route.Object, "spec", "rules")
+	rules, found := k8smeta.NestedSlice(route.Object, "spec", "rules")
 	if !found {
 		return nil
 	}
@@ -183,22 +183,22 @@ func routeBackendRefs(route *unstructured.Unstructured) []routeBackendRef {
 		if !ok {
 			continue
 		}
-		refs, _ := kube.NestedSlice(rm, "backendRefs")
+		refs, _ := k8smeta.NestedSlice(rm, "backendRefs")
 		for _, b := range refs {
 			bm, ok := b.(map[string]any)
 			if !ok || !routeServiceBackendRef(bm) {
 				continue
 			}
-			name, _ := kube.NestedString(bm, "name")
+			name, _ := k8smeta.NestedString(bm, "name")
 			if name == "" {
 				continue
 			}
-			ns, _ := kube.NestedString(bm, "namespace")
+			ns, _ := k8smeta.NestedString(bm, "namespace")
 			crossNS := ns != "" && ns != route.GetNamespace()
 			if ns == "" {
 				ns = route.GetNamespace()
 			}
-			port, hasPort := kube.NestedNumber(bm, "port")
+			port, hasPort := k8smeta.NestedNumber(bm, "port")
 			out = append(out, routeBackendRef{
 				ns: ns, name: name, port: port, hasPort: hasPort, crossNS: crossNS})
 		}
@@ -215,7 +215,7 @@ func routeBackendRefs(route *unstructured.Unstructured) []routeBackendRef {
 // ReferenceGrant problem apart from a plain unresolved ref.
 func routeParentConditionReasons(route *unstructured.Unstructured) map[string]bool {
 	reasons := map[string]bool{}
-	parents, found := kube.NestedSlice(route.Object, "status", "parents")
+	parents, found := k8smeta.NestedSlice(route.Object, "status", "parents")
 	if !found {
 		return reasons
 	}
@@ -224,7 +224,7 @@ func routeParentConditionReasons(route *unstructured.Unstructured) map[string]bo
 		if !ok {
 			continue
 		}
-		for _, c := range kube.Conditions(pm, "conditions") {
+		for _, c := range k8smeta.Conditions(pm, "conditions") {
 			switch {
 			case c.Type == "Accepted" && c.Status == "False":
 				reasons[routeReasonAcceptedFalse] = true
@@ -242,7 +242,7 @@ func routeParentConditionReasons(route *unstructured.Unstructured) map[string]bo
 // entry targeting a Gateway (defaulting empty group/kind to Gateway API
 // Gateway and empty namespace to the route's own namespace).
 func routeParentGatewayRefs(route *unstructured.Unstructured) []string {
-	refs, found := kube.NestedSlice(route.Object, "spec", "parentRefs")
+	refs, found := k8smeta.NestedSlice(route.Object, "spec", "parentRefs")
 	if !found {
 		return nil
 	}
@@ -252,17 +252,17 @@ func routeParentGatewayRefs(route *unstructured.Unstructured) []string {
 		if !ok {
 			continue
 		}
-		group, _ := kube.NestedString(rm, "group")
-		kind, _ := kube.NestedString(rm, "kind")
+		group, _ := k8smeta.NestedString(rm, "group")
+		kind, _ := k8smeta.NestedString(rm, "kind")
 		if (group != "" && group != "gateway.networking.k8s.io") ||
 			(kind != "" && kind != "Gateway") {
 			continue
 		}
-		name, _ := kube.NestedString(rm, "name")
+		name, _ := k8smeta.NestedString(rm, "name")
 		if name == "" {
 			continue
 		}
-		ns, _ := kube.NestedString(rm, "namespace")
+		ns, _ := k8smeta.NestedString(rm, "namespace")
 		if ns == "" {
 			ns = route.GetNamespace()
 		}
@@ -281,7 +281,7 @@ type gatewayCertRef struct {
 // gatewayCrossNSCertSecretRefs extracts every cross-namespace core
 // Secret reference from spec.listeners[*].tls.certificateRefs.
 func gatewayCrossNSCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRef {
-	listeners, found := kube.NestedSlice(gw.Object, "spec", "listeners")
+	listeners, found := k8smeta.NestedSlice(gw.Object, "spec", "listeners")
 	if !found {
 		return nil
 	}
@@ -292,19 +292,19 @@ func gatewayCrossNSCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRe
 		if !ok {
 			continue
 		}
-		refs, _ := kube.NestedSlice(lm, "tls", "certificateRefs")
+		refs, _ := k8smeta.NestedSlice(lm, "tls", "certificateRefs")
 		for _, r := range refs {
 			rm, ok := r.(map[string]any)
 			if !ok {
 				continue
 			}
-			group, _ := kube.NestedString(rm, "group")
-			kind, _ := kube.NestedString(rm, "kind")
+			group, _ := k8smeta.NestedString(rm, "group")
+			kind, _ := k8smeta.NestedString(rm, "kind")
 			if (group != "" && group != "core") || (kind != "" && kind != "Secret") {
 				continue
 			}
-			name, _ := kube.NestedString(rm, "name")
-			ns, _ := kube.NestedString(rm, "namespace")
+			name, _ := k8smeta.NestedString(rm, "name")
+			ns, _ := k8smeta.NestedString(rm, "namespace")
 			if name == "" || ns == "" || ns == gwNS {
 				continue
 			}
@@ -316,18 +316,18 @@ func gatewayCrossNSCertSecretRefs(gw *unstructured.Unstructured) []gatewayCertRe
 
 // gatewayListenerConditions returns every condition under
 // status.listeners[*].conditions on a Gateway.
-func gatewayListenerConditions(gw *unstructured.Unstructured) []kube.Condition {
-	listeners, found := kube.NestedSlice(gw.Object, "status", "listeners")
+func gatewayListenerConditions(gw *unstructured.Unstructured) []k8smeta.Condition {
+	listeners, found := k8smeta.NestedSlice(gw.Object, "status", "listeners")
 	if !found {
 		return nil
 	}
-	var out []kube.Condition
+	var out []k8smeta.Condition
 	for _, l := range listeners {
 		lm, ok := l.(map[string]any)
 		if !ok {
 			continue
 		}
-		out = append(out, kube.Conditions(lm, "conditions")...)
+		out = append(out, k8smeta.Conditions(lm, "conditions")...)
 	}
 	return out
 }

@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -365,7 +366,7 @@ func (p *linkerdSidecarOOMCheck) emitDeadlockEvent(
 	initName string, restarts int) {
 
 	now := p.Now()
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
@@ -404,7 +405,7 @@ func (p *linkerdSidecarOOMCheck) emitOOMEvent(
 	ctx context.Context, log logr.Logger, pod *corev1.Pod, restarts int) {
 
 	now := p.Now()
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{

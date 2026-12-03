@@ -34,6 +34,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -79,7 +81,7 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 	svmRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	items, activeGVR, err := kube.ListFirstGVR(ctx, kube.StorageVersionMigrationGVRs, c.SafeAllUnstructured)
+	items, activeGVR, err := kube.ListFirstGVR(ctx, k8smeta.StorageVersionMigrationGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		switch {
 		case kube.IsCRDAbsent(err):
@@ -165,14 +167,14 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 		return cmp.Compare(a.obj.GetName(), b.obj.GetName())
 	})
 
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, svmMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCRDStoredVersionsGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, svmMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCRDStoredVersionsGuard), now)
 	for _, f := range findings {
 		tupleKey := f.obj.GetName() + "/" + f.resource + "/" + f.reason
 		svmRep.Flag(svmStalledGauge, tupleKey, []string{f.obj.GetName(), f.resource, f.reason})
 		summaryRep.Find(fmt.Sprintf("svm:%s(resource=%s,reason=%s)", f.obj.GetName(), f.resource, f.reason))
 		if !em.Capped() {
 			cdKey := "svm." + f.obj.GetName() + "." + f.reason
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Regarding: corev1.ObjectReference{
 					APIVersion: activeGVR.GroupVersion().String(),
 					Kind:       "StorageVersionMigration",
@@ -191,8 +193,8 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 }
 
 func svmResourceLabel(u *unstructured.Unstructured) string {
-	group, _ := kube.NestedString(u.Object, "spec", "resource", "group")
-	res, _ := kube.NestedString(u.Object, "spec", "resource", "resource")
+	group, _ := k8smeta.NestedString(u.Object, "spec", "resource", "group")
+	res, _ := k8smeta.NestedString(u.Object, "spec", "resource", "resource")
 	if res == "" {
 		return "unknown"
 	}
@@ -203,7 +205,7 @@ func svmResourceLabel(u *unstructured.Unstructured) string {
 }
 
 func svmStatusConditions(u *unstructured.Unstructured) (succeeded, failed bool, failReason, failMsg string) {
-	rawConds, ok := kube.NestedSlice(u.Object, "status", "conditions")
+	rawConds, ok := k8smeta.NestedSlice(u.Object, "status", "conditions")
 	if !ok {
 		return false, false, "", ""
 	}
@@ -212,15 +214,15 @@ func svmStatusConditions(u *unstructured.Unstructured) (succeeded, failed bool, 
 		if !ok {
 			continue
 		}
-		t, _ := kube.NestedString(cm, "type")
-		st, _ := kube.NestedString(cm, "status")
+		t, _ := k8smeta.NestedString(cm, "type")
+		st, _ := k8smeta.NestedString(cm, "status")
 		if t == "Succeeded" && strings.EqualFold(st, "True") {
 			succeeded = true
 		}
 		if t == "Failed" && strings.EqualFold(st, "True") {
 			failed = true
-			failReason, _ = kube.NestedString(cm, "reason")
-			failMsg, _ = kube.NestedString(cm, "message")
+			failReason, _ = k8smeta.NestedString(cm, "reason")
+			failMsg, _ = k8smeta.NestedString(cm, "message")
 		}
 	}
 	return succeeded, failed, failReason, failMsg

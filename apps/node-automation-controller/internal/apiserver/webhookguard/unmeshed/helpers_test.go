@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -25,7 +25,7 @@ var ctx = context.Background()
 // unregistered.
 func wgDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	kinds := testutil.DynListKinds()
-	kinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	kinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 	return testutil.NewFakeDyn(kinds, objs...)
 }
 

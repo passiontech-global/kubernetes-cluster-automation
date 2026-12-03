@@ -50,6 +50,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -142,7 +143,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			services[svcs[i].Namespace+"/"+svcs[i].Name] = true
 		}
 	} else {
-		svcs, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
+		svcs, err := k8smeta.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
 			corev1.SchemeGroupVersion.WithResource("services"), metav1.NamespaceAll,
 			metav1.ListOptions{
 				Limit:           kube.DefaultListPageSize,

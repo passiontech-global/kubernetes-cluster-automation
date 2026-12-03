@@ -29,6 +29,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -91,7 +93,7 @@ type upgradeGangFinding struct {
 func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, upgradeGangEventCooldown, upgradeGangMaxEventsSweep, cmp.Or(c.Name, CheckNameK8sUpgradeGangGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, upgradeGangEventCooldown, upgradeGangMaxEventsSweep, cmp.Or(c.Name, CheckNameK8sUpgradeGangGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []upgradeGangFinding
@@ -380,7 +382,7 @@ func (c *k8sUpgradeGangGuardCheck) gangAgedAtLeast(since time.Time, u *unstructu
 		since = u.GetCreationTimestamp().Time
 	}
 	if !since.IsZero() {
-		return kube.AgeAtLeast(since, now, gangStuckMinAge)
+		return k8sevents.AgeAtLeast(since, now, gangStuckMinAge)
 	}
 	fsKey := prefix + "/" + u.GetNamespace() + "/" + u.GetName() + "/" + string(u.GetUID())
 	liveFirstSeen[fsKey] = true
@@ -388,12 +390,12 @@ func (c *k8sUpgradeGangGuardCheck) gangAgedAtLeast(since time.Time, u *unstructu
 }
 
 func isPodGroupStuck(u *unstructured.Unstructured) (bool, time.Time, string) {
-	phase, _ := kube.NestedString(u.Object, "status", "phase")
+	phase, _ := k8smeta.NestedString(u.Object, "status", "phase")
 	var stuck bool
 	var since time.Time
 	var detail string
 
-	kube.ForEachCondition(u.Object, func(cond kube.Condition) bool {
+	k8smeta.ForEachCondition(u.Object, func(cond k8smeta.Condition) bool {
 		switch {
 		case (cond.Type == "PreEnqueue" || cond.Type == "Inadmissible") && strings.EqualFold(cond.Status, "True"):
 			stuck = true
@@ -424,7 +426,7 @@ func isKueueWorkloadStuck(u *unstructured.Unstructured) (bool, time.Time, string
 	var since time.Time
 	var detail string
 
-	kube.ForEachCondition(u.Object, func(cond kube.Condition) bool {
+	k8smeta.ForEachCondition(u.Object, func(cond k8smeta.Condition) bool {
 		if cond.Type == "Finished" && strings.EqualFold(cond.Status, "True") {
 			finished = true
 			return false
@@ -449,14 +451,14 @@ func isKueueWorkloadStuck(u *unstructured.Unstructured) (bool, time.Time, string
 	return stuck, since, detail
 }
 
-func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []upgradeGangFinding) {
+func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []upgradeGangFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
 		}
 		cooldownKey := "upgradegang." + f.ns + "." + f.kind + "." + f.name + "." + f.reason
 		eventNS := cmp.Or(f.ns, "kube-system")
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: eventNS,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,

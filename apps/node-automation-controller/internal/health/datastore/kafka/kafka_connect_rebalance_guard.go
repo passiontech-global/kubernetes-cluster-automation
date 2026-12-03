@@ -41,7 +41,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -128,7 +128,7 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 	var connectors, rebalances []unstructured.Unstructured
 	var connBlocked, rebBlocked bool
 	if c.Dyn != nil {
-		connectors, _, connBlocked = c.ListOptionalCRD(ctx, log, kube.GVRStrimziKafkaConnector, probefw.OptionalCRDOpts{
+		connectors, _, connBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaConnector, probefw.OptionalCRDOpts{
 			Kind:   "KafkaConnector",
 			Rep:    &rep,
 			Ledger: &c.emitted,
@@ -136,7 +136,7 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 				return len(lv) >= 3 && (lv[2] == kafkaConnReasonConnectorFailed || lv[2] == kafkaConnReasonTaskFailed)
 			},
 		})
-		rebalances, _, rebBlocked = c.ListOptionalCRD(ctx, log, kube.GVRStrimziKafkaRebalance, probefw.OptionalCRDOpts{
+		rebalances, _, rebBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaRebalance, probefw.OptionalCRDOpts{
 			Kind:   "KafkaRebalance",
 			Rep:    &rep,
 			Ledger: &c.emitted,
@@ -248,7 +248,7 @@ func (c *kafkaConnGuardCheck) evaluateConnector(
 	}
 	ns, name := cr.GetNamespace(), cr.GetName()
 	targetKey := ns + "/" + name
-	apiVersion := cmp.Or(cr.GetAPIVersion(), kube.GVRStrimziKafkaConnector.GroupVersion().String())
+	apiVersion := cmp.Or(cr.GetAPIVersion(), k8smeta.GVRStrimziKafkaConnector.GroupVersion().String())
 
 	condSince := kafkaConnReadyFalseSince(cr)
 	connState, connTrace, tasks := kafkaConnStatusFields(cr)
@@ -318,9 +318,9 @@ func (c *kafkaConnGuardCheck) evaluateRebalance(
 ) []kafkaConnFinding {
 	ns, name := rb.GetNamespace(), rb.GetName()
 	targetKey := ns + "/" + name
-	apiVersion := cmp.Or(rb.GetAPIVersion(), kube.GVRStrimziKafkaRebalance.GroupVersion().String())
+	apiVersion := cmp.Or(rb.GetAPIVersion(), k8smeta.GVRStrimziKafkaRebalance.GroupVersion().String())
 
-	for _, cond := range kube.Conditions(rb.Object, "status", "conditions") {
+	for _, cond := range k8smeta.Conditions(rb.Object, "status", "conditions") {
 		stateMatched := false
 		if strings.EqualFold(cond.Status, "True") && (cond.Type == "PendingProposal" || cond.Type == "Rebalancing") {
 			stateMatched = true
@@ -396,7 +396,7 @@ func (c *kafkaConnGuardCheck) evaluateProm(
 			continue
 		}
 		f := kafkaConnFinding{
-			apiVersion: kube.GVRStrimziKafkaConnector.GroupVersion().String(),
+			apiVersion: k8smeta.GVRStrimziKafkaConnector.GroupVersion().String(),
 			kind:       "KafkaConnector",
 			ns:         ns,
 			name:       connName,

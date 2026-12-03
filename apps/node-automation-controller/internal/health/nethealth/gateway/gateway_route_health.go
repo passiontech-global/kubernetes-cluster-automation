@@ -22,6 +22,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -130,7 +131,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	gcInconclusive := false
 	gcControllers := map[string]string{}
 	gcAcceptedFalse := map[string]bool{}
-	gcs, gcErr := p.AllUnstructured(ctx, kube.GVRGatewayClass)
+	gcs, gcErr := p.AllUnstructured(ctx, k8smeta.GVRGatewayClass)
 	switch {
 	case kube.IsCRDAbsent(gcErr):
 	case apierrors.IsForbidden(gcErr):
@@ -145,9 +146,9 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		for i := range gcs {
 			gc := &gcs[i]
 			gcName := gc.GetName()
-			ctrlName, _ := kube.NestedString(gc.Object, "spec", "controllerName")
+			ctrlName, _ := k8smeta.NestedString(gc.Object, "spec", "controllerName")
 			gcControllers[gcName] = ctrlName
-			for _, c := range kube.Conditions(gc.Object, "status", "conditions") {
+			for _, c := range k8smeta.Conditions(gc.Object, "status", "conditions") {
 				if c.Type == "Accepted" && c.Status == "False" {
 					gcAcceptedFalse[gcName] = true
 					k := "GatewayClass//" + gcName + "/" + routeReasonAcceptedFalse
@@ -164,8 +165,8 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		gvr  schema.GroupVersionResource
 		kind string
 	}{
-		{kube.GVRHTTPRoute, "HTTPRoute"},
-		{kube.GVRGRPCRoute, "GRPCRoute"},
+		{k8smeta.GVRHTTPRoute, "HTTPRoute"},
+		{k8smeta.GVRGRPCRoute, "GRPCRoute"},
 	}
 	for _, rk := range routeKinds {
 		routes, err := p.AllUnstructured(ctx, rk.gvr)
@@ -200,7 +201,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	tlsRoutes, _, tlsErr := p.AllUnstructuredFirst(ctx, kube.TLSRouteGVRs)
+	tlsRoutes, _, tlsErr := p.AllUnstructuredFirst(ctx, k8smeta.TLSRouteGVRs)
 	switch {
 	case kube.IsCRDAbsent(tlsErr):
 	case apierrors.IsForbidden(tlsErr):
@@ -217,7 +218,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var bounceCandidates []gwBounceCandidate
-	gws, gwErr := p.AllUnstructured(ctx, kube.GVRGateway)
+	gws, gwErr := p.AllUnstructured(ctx, k8smeta.GVRGateway)
 	switch {
 	case kube.IsCRDAbsent(gwErr):
 	case apierrors.IsForbidden(gwErr):

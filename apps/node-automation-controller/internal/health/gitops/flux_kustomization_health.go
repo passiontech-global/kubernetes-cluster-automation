@@ -28,6 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -82,7 +83,7 @@ const (
 
 // fluxKustomizationGVR is the kustomize.toolkit.fluxcd.io/v1
 // Kustomization CRD the check scans.
-var fluxKustomizationGVR = kube.GVRFluxKustomization
+var fluxKustomizationGVR = k8smeta.GVRFluxKustomization
 
 // fluxKustNudgeReasons are the Ready=False reasons whose usual fix is
 // a fresh reconcile attempt — a stale source artifact or a source
@@ -151,11 +152,11 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 
 	for i := range kusts {
 		kust := &kusts[i]
-		if suspended, _ := kube.NestedBool(
+		if suspended, _ := k8smeta.NestedBool(
 			kust.Object, "spec", "suspend"); suspended {
 			continue
 		}
-		cond, ok := kube.ConditionOf(kust.Object, "Ready")
+		cond, ok := k8smeta.ConditionOf(kust.Object, "Ready")
 		if !ok || cond.Status != "False" {
 			continue
 		}

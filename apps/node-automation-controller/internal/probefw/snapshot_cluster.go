@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -399,7 +400,7 @@ func (d *Deps) AllSecretMeta(ctx context.Context) ([]metav1.PartialObjectMetadat
 	return s.secretMeta.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
-		return kube.ListPartialOrFallback(lctx, d.Meta, d.CS, nil,
+		return k8smeta.ListPartialOrFallback(lctx, d.Meta, d.CS, nil,
 			corev1.SchemeGroupVersion.WithResource("secrets"),
 			metav1.NamespaceAll,
 			snapshotListOpts())

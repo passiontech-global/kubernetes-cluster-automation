@@ -30,6 +30,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -65,7 +66,7 @@ func (j *failedJobsJanitor) listStuckStorageCandidates(ctx context.Context) (stu
 	if j.dyn == nil {
 		return out, nil
 	}
-	vss, err := kube.ListAllUnstructured(ctx, j.dyn.Resource(kube.GVRVolumeSnapshot).Namespace(metav1.NamespaceAll), opts)
+	vss, err := kube.ListAllUnstructured(ctx, j.dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(metav1.NamespaceAll), opts)
 	switch {
 	case err == nil && vss != nil:
 		out.vss = vss.Items
@@ -77,7 +78,7 @@ func (j *failedJobsJanitor) listStuckStorageCandidates(ctx context.Context) (stu
 	case err != nil && !kube.IsCRDAbsent(err):
 		return stuckStorageLists{}, fmt.Errorf("list volumesnapshots: %w", err)
 	}
-	vscs, err := kube.ListAllUnstructured(ctx, j.dyn.Resource(kube.GVRVolumeSnapshotContent), opts)
+	vscs, err := kube.ListAllUnstructured(ctx, j.dyn.Resource(k8smeta.GVRVolumeSnapshotContent), opts)
 	switch {
 	case err == nil && vscs != nil:
 		out.vscs = vscs.Items
@@ -266,14 +267,14 @@ func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstr
 		return false, finalizers
 	}
 	log := logf.FromContext(ctx)
-	vscName, _ := kube.NestedString(vs.Object, "status", "boundVolumeSnapshotContentName")
+	vscName, _ := k8smeta.NestedString(vs.Object, "status", "boundVolumeSnapshotContentName")
 	if vscName == "" {
-		vscName, _ = kube.NestedString(vs.Object, "spec", "source", "volumeSnapshotContentName")
+		vscName, _ = k8smeta.NestedString(vs.Object, "spec", "source", "volumeSnapshotContentName")
 	}
 	if vscName == "" {
 		return false, finalizers
 	}
-	_, err := j.dyn.Resource(kube.GVRVolumeSnapshotContent).Get(ctx, vscName, metav1.GetOptions{})
+	_, err := j.dyn.Resource(k8smeta.GVRVolumeSnapshotContent).Get(ctx, vscName, metav1.GetOptions{})
 	switch {
 	case err == nil:
 		return false, finalizers // counterpart still exists
@@ -306,7 +307,7 @@ func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstr
 		Action: "strip-volumesnapshot-bound-protection",
 		Now:    j.now.Now(),
 	}, func(ctx context.Context) error {
-		_, perr := j.dyn.Resource(kube.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).
+		_, perr := j.dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).
 			Patch(ctx, vs.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
 		return perr
 	})
@@ -340,12 +341,12 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 		return false, finalizers
 	}
 	log := logf.FromContext(ctx)
-	vsNS, _ := kube.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "namespace")
-	vsName, _ := kube.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "name")
+	vsNS, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "namespace")
+	vsName, _ := k8smeta.NestedString(vsc.Object, "spec", "volumeSnapshotRef", "name")
 	if vsNS == "" || vsName == "" {
 		return false, finalizers
 	}
-	_, err := j.dyn.Resource(kube.GVRVolumeSnapshot).Namespace(vsNS).Get(ctx, vsName, metav1.GetOptions{})
+	_, err := j.dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(vsNS).Get(ctx, vsName, metav1.GetOptions{})
 	switch {
 	case err == nil:
 		return false, finalizers // counterpart still exists
@@ -378,7 +379,7 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 		Action: "strip-volumesnapshotcontent-bound-protection",
 		Now:    j.now.Now(),
 	}, func(ctx context.Context) error {
-		_, perr := j.dyn.Resource(kube.GVRVolumeSnapshotContent).
+		_, perr := j.dyn.Resource(k8smeta.GVRVolumeSnapshotContent).
 			Patch(ctx, vsc.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
 		return perr
 	})

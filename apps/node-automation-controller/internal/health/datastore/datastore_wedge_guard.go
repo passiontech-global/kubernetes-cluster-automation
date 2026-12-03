@@ -37,6 +37,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -244,7 +245,7 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 			[]string{"elasticsearch", ep.ns, ep.svcName, "read_only_allow_delete"},
 			fmt.Sprintf("ES/OS %s has %d read_only_allow_delete indices with %.0f%% PVC free", epKey, len(blockedIndices), freeRatio*100))
 
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.es."+epKey, dsWedgeEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.es."+epKey, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: ep.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -506,7 +507,7 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 					rep.Emit(dsWedgeGauge, fsKey,
 						[]string{"kafka", ns, target, "under_replicated_partitions"},
 						fmt.Sprintf("Kafka %s/%s URP=%.0f >=%s", ns, target, s.Value, dsWedgeKafkaURPMinAge))
-					probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.kafka."+ns+"."+target, dsWedgeEventCooldown, now, kube.WarningEvent{
+					probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.kafka."+ns+"."+target, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
 						Namespace: ns,
 						Regarding: corev1.ObjectReference{
 							APIVersion: "v1",

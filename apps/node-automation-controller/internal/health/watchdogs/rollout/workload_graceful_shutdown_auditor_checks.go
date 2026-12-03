@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -146,7 +147,7 @@ func (c *workloadGracefulShutdownAuditorCheck) findFailedPreStopWorkloads(
 		if ev.InvolvedObject.Kind != "Pod" || ev.InvolvedObject.Name == "" {
 			continue
 		}
-		evTime := kube.EventTime(ev)
+		evTime := k8sevents.EventTime(ev)
 		if evTime.IsZero() {
 			continue
 		}
@@ -247,13 +248,13 @@ func gracefulShutdownResolveEventWorkload(
 
 func (c *workloadGracefulShutdownAuditorCheck) emitWarningEvent(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	f gracefulShutdownFinding,
 ) bool {
 	cdKey := "gracefulshutdown." + f.wl.ns + "." + f.wl.name + "." + f.reason
 	note := fmt.Sprintf("%s %s/%s graceful-shutdown hazard (%s): %s",
 		f.wl.kind, f.wl.ns, f.wl.name, f.reason, f.detail)
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.wl.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.wl.apiVersion,

@@ -36,6 +36,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -106,7 +108,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 		if cr == nil {
 			continue
 		}
-		curPrimary, _ := kube.NestedString(cr.Object, "status", "currentPrimary")
+		curPrimary, _ := k8smeta.NestedString(cr.Object, "status", "currentPrimary")
 		if cnpgPodIsPendingStandby(ctx, pod, curPrimary, now) {
 			hasPendingStandby = true
 			break
@@ -178,7 +180,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 			return backupsAvail
 		}
 		backupsLoaded = true
-		items, berr := p.AllUnstructured(ctx, kube.GVRCNPGBackup)
+		items, berr := p.AllUnstructured(ctx, k8smeta.GVRCNPGBackup)
 		if kube.IsCRDAbsent(berr) {
 			backupsAvail = false
 			return false
@@ -197,7 +199,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	for _, cr := range eligible {
 		ns, name := cr.GetNamespace(), cr.GetName()
-		curPrimary, _ := kube.NestedString(cr.Object, "status", "currentPrimary")
+		curPrimary, _ := k8smeta.NestedString(cr.Object, "status", "currentPrimary")
 
 		if !cnpgClusterHasFreshBackup(cr, nil, now) {
 			if !loadBackups() {
@@ -224,13 +226,13 @@ func cnpgClusterReseedEligible(cr *unstructured.Unstructured) bool {
 	if cr == nil || cr.GetDeletionTimestamp() != nil {
 		return false
 	}
-	instances, iok := kube.NestedNumber(cr.Object, "status", "instances")
-	ready, rok := kube.NestedNumber(cr.Object, "status", "readyInstances")
+	instances, iok := k8smeta.NestedNumber(cr.Object, "status", "instances")
+	ready, rok := k8smeta.NestedNumber(cr.Object, "status", "readyInstances")
 	if !iok || !rok || instances < 2 || ready < 1 {
 		return false
 	}
-	curPrimary, _ := kube.NestedString(cr.Object, "status", "currentPrimary")
-	tgtPrimary, _ := kube.NestedString(cr.Object, "status", "targetPrimary")
+	curPrimary, _ := k8smeta.NestedString(cr.Object, "status", "currentPrimary")
+	tgtPrimary, _ := k8smeta.NestedString(cr.Object, "status", "targetPrimary")
 	return curPrimary != "" && tgtPrimary != "" && curPrimary == tgtPrimary
 }
 
@@ -262,14 +264,14 @@ func cnpgPodIsPendingStandby(ctx context.Context, pod *corev1.Pod, curPrimary st
 	if pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName != "" {
 		return false
 	}
-	if !kube.AgeAtLeast(pod.CreationTimestamp.Time, now, cnpgStandbyReseedPendingMinAge) {
+	if !k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, cnpgStandbyReseedPendingMinAge) {
 		return false
 	}
 	return !cnpgPodIsPrimary(pod, curPrimary)
 }
 
 func cnpgClusterHasFreshBackup(cr *unstructured.Unstructured, backups []*unstructured.Unstructured, now time.Time) bool {
-	if c, ok := kube.ConditionOf(cr.Object, "ContinuousArchiving"); ok && c.Status == "True" {
+	if c, ok := k8smeta.ConditionOf(cr.Object, "ContinuousArchiving"); ok && c.Status == "True" {
 		return true
 	}
 	ns, name := cr.GetNamespace(), cr.GetName()
@@ -277,14 +279,14 @@ func cnpgClusterHasFreshBackup(cr *unstructured.Unstructured, backups []*unstruc
 		if b.GetNamespace() != ns {
 			continue
 		}
-		bCluster, _ := kube.NestedString(b.Object, "spec", "cluster", "name")
+		bCluster, _ := k8smeta.NestedString(b.Object, "spec", "cluster", "name")
 		if bCluster == "" {
-			bCluster, _ = kube.NestedString(b.Object, "spec", "clusterName")
+			bCluster, _ = k8smeta.NestedString(b.Object, "spec", "clusterName")
 		}
 		if bCluster != name {
 			continue
 		}
-		phase, _ := kube.NestedString(b.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 		if !strings.EqualFold(phase, "completed") {
 			continue
 		}
@@ -301,7 +303,7 @@ func cnpgClusterHasFreshBackup(cr *unstructured.Unstructured, backups []*unstruc
 
 func cnpgBackupCompletedAt(b *unstructured.Unstructured) time.Time {
 	for _, p := range [][]string{{"status", "stoppedAt"}, {"status", "startedAt"}} {
-		if t, ok := kube.NestedTime(b.Object, p...); ok && !t.IsZero() {
+		if t, ok := k8smeta.NestedTime(b.Object, p...); ok && !t.IsZero() {
 			return t
 		}
 	}

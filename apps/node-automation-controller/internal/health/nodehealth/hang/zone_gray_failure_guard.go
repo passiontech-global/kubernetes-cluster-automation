@@ -41,6 +41,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -543,7 +544,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayEmitEvent(
 	slices.Sort(names)
 	note := fmt.Sprintf("Zone %s exhibits sustained gray failure (%d/%d workers degraded: %s)",
 		b.zone, len(b.degradedWorkers), len(b.workers), strings.Join(names, ", "))
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, zoneGrayEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, zoneGrayEventCooldown, now, k8sevents.WarningEvent{
 		Namespace:         "default",
 		Regarding:         ref,
 		Reason:            zoneGrayEventReason,

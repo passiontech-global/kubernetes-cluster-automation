@@ -18,6 +18,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -71,7 +72,7 @@ func TestTimeoutClampMWCVWCAndCRDAudit(t *testing.T) {
 		}},
 	}
 	crd := testutil.Unstructured(
-		kube.GVRCustomResourceDefinition.GroupVersion().WithKind("CustomResourceDefinition"),
+		k8smeta.GVRCustomResourceDefinition.GroupVersion().WithKind("CustomResourceDefinition"),
 		"", "slowcrds.example.com", nil)
 	_ = unstructured.SetNestedField(crd.Object, "Webhook", "spec", "conversion", "strategy")
 	_ = unstructured.SetNestedField(crd.Object, int64(25), "spec", "conversion", "webhook", "timeoutSeconds")

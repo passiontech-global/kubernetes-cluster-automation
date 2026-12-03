@@ -16,7 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -25,7 +25,7 @@ import (
 // ContinuousArchiving=False condition transitioned `age` ago.
 func cnpgCluster(ns, name string, age time.Duration) *unstructured.Unstructured {
 	obj := testutil.Unstructured(
-		kube.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
+		k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
 		map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":   "ContinuousArchiving",
@@ -194,7 +194,7 @@ func cnpgClusterHealth(ns, name, phase string, phaseAge time.Duration,
 			Add(-phaseAge).UTC().Format(time.RFC3339)
 	}
 	return testutil.Unstructured(
-		kube.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
+		k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
 		map[string]any{"status": status})
 }
 
@@ -343,7 +343,7 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 		t.Fatal("stuck_phase series missing before the resolve")
 	}
 
-	u, err := dyn.Resource(kube.GVRCNPGCluster).Namespace("db").
+	u, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").
 		Get(t.Context(), "pg-heal", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +351,7 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 	_ = unstructured.SetNestedField(u.Object, "Healthy", "status", "phase")
 	_ = unstructured.SetNestedField(u.Object, int64(3),
 		"status", "readyInstances")
-	if _, err := dyn.Resource(kube.GVRCNPGCluster).Namespace("db").
+	if _, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").
 		Update(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -452,15 +452,15 @@ func TestPostgresWALWorkerPoolBound(t *testing.T) {
 
 func TestPgWALConditionUnhealthyExactMatch(t *testing.T) {
 	now := time.Now()
-	cond := func(typ string, age time.Duration) kube.Condition {
-		return kube.Condition{Type: typ, Status: "False",
+	cond := func(typ string, age time.Duration) k8smeta.Condition {
+		return k8smeta.Condition{Type: typ, Status: "False",
 			LastTransitionTime: now.Add(-age)}
 	}
 	cnpg := []string{"ContinuousArchiving", "LastBackupSucceeded"}
 	percona := []string{"ReadyForBackup", "PGBackRestManualBackupSuccessful"}
 	cases := []struct {
 		name     string
-		c        kube.Condition
+		c        k8smeta.Condition
 		conds    []string
 		fallback bool
 		want     bool
@@ -476,12 +476,12 @@ func TestPgWALConditionUnhealthyExactMatch(t *testing.T) {
 		// pinned so the exact list stays prior-coverage-preserving.
 		{"percona out-of-set real type", cond("PGBackRestRepoHostReady", time.Hour), percona, false, false},
 		{"young condition", cond("ContinuousArchiving", time.Minute), cnpg, false, false},
-		{"true condition", func() kube.Condition {
+		{"true condition", func() k8smeta.Condition {
 			c := cond("ContinuousArchiving", time.Hour)
 			c.Status = "True"
 			return c
 		}(), cnpg, false, false},
-		{"absent transition", kube.Condition{Type: "ContinuousArchiving",
+		{"absent transition", k8smeta.Condition{Type: "ContinuousArchiving",
 			Status: "False"}, cnpg, false, false},
 		// The bare substring net survives ONLY on the family that
 		// opted in (Everest — condition types not a documented closed
@@ -515,7 +515,7 @@ func TestPostgresWALScanCRConditionFamilies(t *testing.T) {
 			"lastTransitionTime": stale}}
 	known := cnpgCluster("db", "pg-known", time.Hour) // ContinuousArchiving=False
 	everest := testutil.Unstructured(
-		kube.GVREverestDatabaseCluster.GroupVersion().WithKind("DatabaseCluster"),
+		k8smeta.GVREverestDatabaseCluster.GroupVersion().WithKind("DatabaseCluster"),
 		"db", "ev1", map[string]any{"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type": "WalArchiveDraining", "status": "False",

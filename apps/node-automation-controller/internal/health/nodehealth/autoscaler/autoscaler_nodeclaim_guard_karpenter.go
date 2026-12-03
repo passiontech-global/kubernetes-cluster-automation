@@ -21,6 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -117,8 +119,8 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 		if np.GetDeletionTimestamp() != nil {
 			continue
 		}
-		limits, _ := kube.NestedMap(np.Object, "spec", "limits")
-		resources, _ := kube.NestedMap(np.Object, "status", "resources")
+		limits, _ := k8smeta.NestedMap(np.Object, "spec", "limits")
+		resources, _ := k8smeta.NestedMap(np.Object, "status", "resources")
 		if len(limits) == 0 || len(resources) == 0 {
 			continue
 		}
@@ -138,7 +140,7 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 				np.GetName(), resName, ratio*100))
 
 			cdKey := "nodepool.sat." + np.GetName() + "." + resName
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: "kube-system",
 				Regarding: corev1.ObjectReference{
 					APIVersion: nodeClaimGVRNodePool.GroupVersion().String(),
@@ -228,7 +230,7 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		if ev.Reason != "Disrupted" && ev.Reason != "Consolidated" {
 			continue
 		}
-		d := now.Sub(kube.EventTime(ev))
+		d := now.Sub(k8sevents.EventTime(ev))
 		if d < 0 || d > nodeClaimConsolidationWindow {
 			continue
 		}
@@ -350,7 +352,7 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		}
 		regarding := thrashRegardingRef(t, poolByName, depByKey)
 		cdKey := "nodeclaim.thrash." + t.ns + "." + t.kind + "." + t.workload
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         regarding,
 			Reason:            nodeClaimThrashEventReason,

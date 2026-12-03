@@ -36,6 +36,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -136,7 +138,7 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 	liveFirstSeen map[string]bool,
 	liveRepos map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageRepositoryGVRs, c.SafeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImageRepositoryGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return
@@ -198,7 +200,7 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImagePolicyGVRs, c.SafeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImagePolicyGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return
@@ -240,7 +242,7 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 	liveFirstSeen map[string]bool,
 	liveAutos map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageUpdateAutomationGVRs, c.SafeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImageUpdateAutomationGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return
@@ -294,7 +296,7 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 }
 
 func (c *fluxImgGuardCheck) recordAutomationRun(key string, obj *unstructured.Unstructured, now time.Time) int {
-	raw, _ := kube.NestedString(obj.Object, "status", "lastAutomationRunTime")
+	raw, _ := k8smeta.NestedString(obj.Object, "status", "lastAutomationRunTime")
 	if raw != "" {
 		if ts, err := time.Parse(time.RFC3339, raw); err == nil {
 			if prev, ok := c.lastSeenRun[key]; !ok || ts.After(prev) {
@@ -306,7 +308,7 @@ func (c *fluxImgGuardCheck) recordAutomationRun(key string, obj *unstructured.Un
 	hist := c.runHistory[key]
 	kept := hist[:0]
 	for _, t := range hist {
-		if kube.AgeAtLeast(t, now, fluxImgLoopWindow) {
+		if k8sevents.AgeAtLeast(t, now, fluxImgLoopWindow) {
 			continue
 		}
 		kept = append(kept, t)
@@ -442,17 +444,17 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 }
 
 func fluxImgIsSuspended(obj *unstructured.Unstructured) bool {
-	s, _ := kube.NestedBool(obj.Object, "spec", "suspend")
+	s, _ := k8smeta.NestedBool(obj.Object, "spec", "suspend")
 	return s
 }
 
-func fluxImgReadyCond(obj *unstructured.Unstructured) (kube.Condition, bool) {
-	for _, cond := range kube.Conditions(obj.Object, "status", "conditions") {
+func fluxImgReadyCond(obj *unstructured.Unstructured) (k8smeta.Condition, bool) {
+	for _, cond := range k8smeta.Conditions(obj.Object, "status", "conditions") {
 		if cond.Type == "Ready" {
 			return cond, true
 		}
 	}
-	return kube.Condition{}, false
+	return k8smeta.Condition{}, false
 }
 
 func fluxImgIsRateLimit429(msg string) bool {
@@ -471,7 +473,7 @@ func (c *fluxImgGuardCheck) emitWarning(
 	note string,
 ) {
 	cdKey := "fluximg." + kind + "." + ns + "." + name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, fluxImgEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, fluxImgEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

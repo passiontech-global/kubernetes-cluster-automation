@@ -36,6 +36,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -119,7 +121,7 @@ func NewAITrainingGangGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, aiGangEventCooldown, aiGangMaxEventsSweep, cmp.Or(c.Name, CheckNameAITrainingGangGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, aiGangEventCooldown, aiGangMaxEventsSweep, cmp.Or(c.Name, CheckNameAITrainingGangGuard), now)
 
 	if r := c.RequireDyn("ai training gang guard"); r != nil {
 		return *r
@@ -254,22 +256,22 @@ func aiGangIsInactive(kind string, obj *unstructured.Unstructured) bool {
 	if obj.GetDeletionTimestamp() != nil {
 		return true
 	}
-	if susp, ok := kube.NestedBool(obj.Object, "spec", "suspend"); ok && susp {
+	if susp, ok := k8smeta.NestedBool(obj.Object, "spec", "suspend"); ok && susp {
 		return true
 	}
 	if kind == "PyTorchJob" {
-		if susp, ok := kube.NestedBool(obj.Object, "spec", "runPolicy", "suspend"); ok && susp {
+		if susp, ok := k8smeta.NestedBool(obj.Object, "spec", "runPolicy", "suspend"); ok && susp {
 			return true
 		}
 	}
 	if kind == "RayCluster" {
-		if stateVal, ok := kube.NestedString(obj.Object, "status", "state"); ok &&
+		if stateVal, ok := k8smeta.NestedString(obj.Object, "status", "state"); ok &&
 			strings.EqualFold(strings.TrimSpace(stateVal), "suspended") {
 			return true
 		}
 	}
 	inactive := false
-	kube.ForEachCondition(obj.Object, func(c kube.Condition) bool {
+	k8smeta.ForEachCondition(obj.Object, func(c k8smeta.Condition) bool {
 		if c.Status != "True" {
 			return true
 		}
@@ -442,12 +444,12 @@ func aiGangPodFailedSince(pod *corev1.Pod) time.Time {
 
 func (c *aiGangGuardCheck) emitWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	f aiGangFinding,
 ) bool {
 	cr := f.cr
 	cdKey := "aigang." + cr.ns + "." + cr.kind + "." + cr.name + "." + f.reason
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: cr.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: cr.gvr.GroupVersion().String(),

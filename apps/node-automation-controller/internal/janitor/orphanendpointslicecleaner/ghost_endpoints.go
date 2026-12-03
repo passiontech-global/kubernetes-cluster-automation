@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -57,7 +58,7 @@ func sliceHasPodTargetRef(s *discoveryv1.EndpointSlice) bool {
 func (c *orphanEndpointSliceCleaner) listPodUIDs(ctx context.Context) (map[string]types.UID, error) {
 	podUIDByKey := map[string]types.UID{}
 	if c.census == nil && c.meta != nil {
-		pods, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
+		pods, err := k8smeta.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
 			corev1.SchemeGroupVersion.WithResource("pods"),
 			metav1.NamespaceAll,
 			metav1.ListOptions{

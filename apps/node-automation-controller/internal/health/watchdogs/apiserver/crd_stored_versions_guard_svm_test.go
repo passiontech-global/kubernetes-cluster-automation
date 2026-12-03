@@ -11,7 +11,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -118,18 +118,18 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 		chk := chkPCrdStoredVerCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		recreated, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-retry", metav1.GetOptions{})
+		recreated, err := dyn.Resource(k8smeta.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-retry", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("expected recreated svm-retry, err=%v", err)
 		}
 		if recreated.GetUID() == "u-r1" {
 			t.Fatalf("expected new SVM without old UID u-r1 after delete+recreate")
 		}
-		permObj, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-perm", metav1.GetOptions{})
+		permObj, err := dyn.Resource(k8smeta.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-perm", metav1.GetOptions{})
 		if err != nil || permObj.GetUID() != "u-p1" {
 			t.Fatalf("permanent failure SVM must not be retried, err=%v uid=%v", err, permObj.GetUID())
 		}
-		if _, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "missing", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := dyn.Resource(k8smeta.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "missing", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("sanity notfound err=%v", err)
 		}
 	})

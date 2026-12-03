@@ -91,6 +91,7 @@ import (
 	"k8s.io/client-go/metadata"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -117,7 +118,7 @@ const (
 // helmReleaseGVRs tried in order — v2 on current flux, v2beta2 on
 // installs that have not bumped the CRDs yet. The first listable GVR
 // wins and is reused for the requestedAt patches.
-var helmReleaseGVRs = kube.HelmReleaseGVRs
+var helmReleaseGVRs = k8smeta.HelmReleaseGVRs
 
 type helmReleaseUnlocker struct {
 	cs   kubernetes.Interface

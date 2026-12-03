@@ -37,6 +37,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -169,8 +170,8 @@ func runSpotTerminationCoordGuard(ctx context.Context, sc *probefw.SweepContext)
 		sc.Log.Info("ACTION: stamped cluster-maintenance-until for spot termination drain",
 			"node", n.Name, "signal", tgt.signal, "until", stamp)
 
-		sc.Events.Emit(ctx, probefw.SelfHealKey(CheckNameSpotTerminationCoordGuard, "ev/"+n.Name), kube.WarningEvent{
-			Name:      kube.TruncatedEventName("spot-coord-"+n.Name, n.Name, sc.Now),
+		sc.Events.Emit(ctx, probefw.SelfHealKey(CheckNameSpotTerminationCoordGuard, "ev/"+n.Name), k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("spot-coord-"+n.Name, n.Name, sc.Now),
 			Namespace: "default",
 			Reason:    spotTermEventCoordinated,
 			Note: fmt.Sprintf("Node %s has active spot termination signal (%s); stamped %s=%s for graceful drain",

@@ -15,7 +15,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -42,7 +42,7 @@ func TestArgoRolloutsTargetRow(t *testing.T) {
 	if tgt.leaseOptional {
 		t.Fatal("argo-rollouts leader-elects — must not be leaseOptional")
 	}
-	if len(tgt.resources) != 1 || tgt.resources[0].gvr != kube.GVRArgoRollout {
+	if len(tgt.resources) != 1 || tgt.resources[0].gvr != k8smeta.GVRArgoRollout {
 		t.Fatalf("resources = %+v, want exactly the Rollout GVR", tgt.resources)
 	}
 	if tgt.resources[0].stuck == nil {
@@ -232,7 +232,7 @@ func TestExternalSecretV1Beta1SkippedWhenV1Present(t *testing.T) {
 	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
 		logf.FromContext(t.Context()), esTarget, base, &rep)
 	for _, gvr := range dyn.listGvrs {
-		if gvr == kube.GVRExternalSecretV1Beta1 {
+		if gvr == k8smeta.GVRExternalSecretV1Beta1 {
 			t.Fatal("v1beta1 externalsecrets listed although v1 objects are present")
 		}
 	}

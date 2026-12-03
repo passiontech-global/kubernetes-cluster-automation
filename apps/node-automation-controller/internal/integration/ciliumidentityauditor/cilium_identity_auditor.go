@@ -77,6 +77,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -113,12 +114,12 @@ const (
 )
 
 var (
-	ciliumIdentityGVR = kube.GVRCiliumIdentity
-	ciliumEndpointGVR = kube.GVRCiliumEndpoint
+	ciliumIdentityGVR = k8smeta.GVRCiliumIdentity
+	ciliumEndpointGVR = k8smeta.GVRCiliumEndpoint
 	// ciliumEndpointSliceGVR is the v2alpha1 CiliumEndpointSlice —
 	// on CES-enabled clusters the agent stops writing CiliumEndpoints
 	// entirely and records identity usage here instead.
-	ciliumEndpointSliceGVR = kube.GVRCiliumEndpointSlice
+	ciliumEndpointSliceGVR = k8smeta.GVRCiliumEndpointSlice
 )
 
 type ciliumIdentityAuditor struct {
@@ -275,7 +276,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
 			Limit:         kube.DefaultListPageSize,
 		}
-		pods, err := kube.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
+		pods, err := k8smeta.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
 			corev1.SchemeGroupVersion.WithResource("pods"),
 			metav1.NamespaceAll, podOpts)
 		if err != nil {

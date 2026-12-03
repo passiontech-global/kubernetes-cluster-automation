@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -131,7 +132,7 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 	// per-check LIST did) instead of paying a second cluster-wide
 	// events LIST per sweep, then windows it on the last-observed
 	// event clock.
-	preemptedEvents, evErr := p.EventsWithReason(ctx, kube.PreemptedEventReason)
+	preemptedEvents, evErr := p.EventsWithReason(ctx, k8sevents.PreemptedEventReason)
 	if evErr != nil {
 		log.Info("WARN: preempted events list failed — preemption-storm signal inconclusive",
 			"error", evErr)
@@ -139,7 +140,7 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		preempted := 0
 		for i := range preemptedEvents {
-			if d := now.Sub(kube.EventTime(&preemptedEvents[i])); d >= 0 && d <= schedulerPreemptionWindow {
+			if d := now.Sub(k8sevents.EventTime(&preemptedEvents[i])); d >= 0 && d <= schedulerPreemptionWindow {
 				preempted++
 			}
 		}
@@ -196,7 +197,7 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 			// the gate) — a frozen scheduler must not be inferred
 			// from pods the scheduler is forbidden to touch.
 			len(pod.Spec.SchedulingGates) > 0 ||
-			!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, schedulerPendingMinAge) {
+			!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, schedulerPendingMinAge) {
 			continue
 		}
 		scheduled := false

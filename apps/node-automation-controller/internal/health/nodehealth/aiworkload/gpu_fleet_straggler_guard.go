@@ -42,6 +42,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -139,7 +140,7 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameGPUFleetStragglerGuard)
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, gpuStragglerEventCooldown, gpuStragglerMaxEvents, cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, gpuStragglerEventCooldown, gpuStragglerMaxEvents, cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard), now)
 
 	var stragglerRep, zombieRep, summaryRep probefw.SweepReport
 

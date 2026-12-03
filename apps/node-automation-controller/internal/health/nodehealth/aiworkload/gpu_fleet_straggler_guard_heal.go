@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -150,7 +151,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 	fbErr error,
 	zombieRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 ) {
 	if len(gpuPods) == 0 {
 		c.zombieFirstSeen.Prune(func(string) bool { return false })
@@ -262,7 +263,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 			cdKey := "gpuzombie." + pod.Namespace + "." + pod.Name
 			note := fmt.Sprintf("Pod %s/%s (workload=%s) on node %s held GPU with 0%% utilization and unchanged FB memory for >=%s",
 				pod.Namespace, pod.Name, workload, nodeName, gpuStragglerZombieMinAge)
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: pod.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -388,7 +389,7 @@ func gpuResolveBoundedWorkload(pod *corev1.Pod, rsOwners map[string]metav1.Owner
 
 func (c *gpuFleetStragglerGuardCheck) emitNodeStragglerWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	node *corev1.Node,
 	nodeName, reason, detail string,
 ) bool {
@@ -401,7 +402,7 @@ func (c *gpuFleetStragglerGuardCheck) emitNodeStragglerWarning(
 	if node != nil {
 		ref.UID = node.UID
 	}
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: "default",
 		Regarding: ref,
 		Reason:    gpuStragglerEventNode,

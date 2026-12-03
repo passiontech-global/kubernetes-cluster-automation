@@ -8,7 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 const defaultTerminationSkewTolerance = time.Minute
@@ -67,7 +67,7 @@ func RecentContainerTerminations(
 		finished := term.FinishedAt.Time
 		if !finished.IsZero() &&
 			finished.Sub(now) <= skew &&
-			!kube.AgeAtLeast(finished, now, opts.Window) {
+			!k8sevents.AgeAtLeast(finished, now, opts.Window) {
 			finishedAt = finished
 			recentTerm = true
 		}
@@ -78,7 +78,7 @@ func RecentContainerTerminations(
 		b = &ContainerTerminationBaseline{PrevRestartCount: cs.RestartCount}
 		if matches && cs.RestartCount > 0 {
 			podYoung := !pod.CreationTimestamp.IsZero() &&
-				!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, opts.Window)
+				!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, opts.Window)
 			switch {
 			case recentTerm && podYoung:
 				b.Hits = append(b.Hits, TerminationHit{At: finishedAt, Count: cs.RestartCount})
@@ -109,7 +109,7 @@ func RecentContainerTerminations(
 	kept := b.Hits[:0]
 	var total int32
 	for _, h := range b.Hits {
-		if kube.AgeAtLeast(h.At, now, opts.Window) {
+		if k8sevents.AgeAtLeast(h.At, now, opts.Window) {
 			continue
 		}
 		kept = append(kept, h)

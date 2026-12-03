@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -112,7 +113,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 	// the caller bails before the ledger Close so live series are
 	// never pruned on a flap.
 	for _, rk := range kineLargeObjectCRDGVRs {
-		if rk.gvr == kube.GVRCustomResourceDefinition {
+		if rk.gvr == k8smeta.GVRCustomResourceDefinition {
 			// CRDs are NOT re-listed as full objects here anymore:
 			// the manager's informer cache strips their OpenAPI
 			// schemas on the way in and records each object's full
@@ -168,10 +169,10 @@ var kineLargeObjectCRDGVRs = []struct {
 	gvr  schema.GroupVersionResource
 	kind string
 }{
-	{kube.GVRCustomResourceDefinition, "customresourcedefinition"},
-	{kube.GVROLMClusterServiceVersion, "clusterserviceversion"},
-	{kube.GVRArgoCDApplication, "application"},
-	{kube.GVRFluxHelmChart, "helmchart"},
+	{k8smeta.GVRCustomResourceDefinition, "customresourcedefinition"},
+	{k8smeta.GVROLMClusterServiceVersion, "clusterserviceversion"},
+	{k8smeta.GVRArgoCDApplication, "application"},
+	{k8smeta.GVRFluxHelmChart, "helmchart"},
 }
 
 // auditKineCRDSize measures the cluster's CRDs against the Kine
@@ -190,15 +191,15 @@ var kineLargeObjectCRDGVRs = []struct {
 func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 	hits *[]kineLargeHit) error {
 
-	poms, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
-		kube.GVRCustomResourceDefinition, metav1.NamespaceAll,
+	poms, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
+		k8smeta.GVRCustomResourceDefinition, metav1.NamespaceAll,
 		metav1.ListOptions{Limit: 25, ResourceVersion: "0"})
 	switch {
 	case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
 		return nil // CRD API absent or ungranted on this cluster — skip silently
 	case err != nil:
 		return fmt.Errorf("list %s: %w",
-			kube.GVRCustomResourceDefinition.Resource, err)
+			k8smeta.GVRCustomResourceDefinition.Resource, err)
 	}
 	crdSize := p.CRDSize
 	if crdSize == nil {
@@ -235,7 +236,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 func (p *apiObjectSprawlReportGCCheck) liveKineCRDSize(ctx context.Context,
 	name string) int64 {
 
-	obj, err := p.Dyn.Resource(kube.GVRCustomResourceDefinition).
+	obj, err := p.Dyn.Resource(k8smeta.GVRCustomResourceDefinition).
 		Get(ctx, name, metav1.GetOptions{})
 	switch {
 	case kube.IsCRDAbsent(err):

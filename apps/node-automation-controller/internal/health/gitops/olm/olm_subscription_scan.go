@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -67,12 +68,12 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 		for i := range csvs {
 			csv := &csvs[i]
 			scan.audited[csv] = olmCSVGVR
-			phase, _ := kube.NestedString(csv.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(csv.Object, "status", "phase")
 			if phase != "Succeeded" {
 				addLive(olmKindCSV, csv.GetNamespace(), csv.GetName(),
 					olmReasonCSVStuck, csv)
 			}
-			if t, ok := kube.NestedTime(
+			if t, ok := k8smeta.NestedTime(
 				csv.Object, "status", "certsRotateAt"); ok && now.After(t) {
 				addLive(olmKindCSV, csv.GetNamespace(), csv.GetName(),
 					olmReasonCertOverdue, csv)
@@ -88,7 +89,7 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 		for i := range subs {
 			sub := &subs[i]
 			scan.audited[sub] = olmSubGVR
-			for _, c := range kube.Conditions(sub.Object, "status", "conditions") {
+			for _, c := range k8smeta.Conditions(sub.Object, "status", "conditions") {
 				if c.Status != "True" {
 					continue
 				}

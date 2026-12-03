@@ -20,7 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 const danglingEventCooldown = time.Hour
@@ -70,8 +70,8 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 
 			cdKey := "binding/" + key
 			if !s.celAuditEventCooldown.CooledDown(cdKey, danglingEventCooldown, now) {
-				if err := kube.EmitWarningEvent(ctx, g.CS, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("dangling-cel-binding."+b.Name, cdKey, now),
+				if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("dangling-cel-binding."+b.Name, cdKey, now),
 					Namespace: "default",
 					Regarding: corev1.ObjectReference{
 						APIVersion: cmp.Or(b.APIVersion, "admissionregistration.k8s.io/v1"),
@@ -137,8 +137,8 @@ func (s *Sweeper) emitCELExprWarning(ctx context.Context, g *guardstate.Guard,
 	if s.celAuditEventCooldown.CooledDown(cdKey, danglingEventCooldown, now) {
 		return
 	}
-	if err := kube.EmitWarningEvent(ctx, g.CS, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("cel-expression-error."+p.Name, cdKey, now),
+	if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("cel-expression-error."+p.Name, cdKey, now),
 		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: cmp.Or(p.APIVersion, "admissionregistration.k8s.io/v1"),

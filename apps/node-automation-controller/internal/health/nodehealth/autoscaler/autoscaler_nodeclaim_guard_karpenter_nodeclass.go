@@ -20,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -643,7 +645,7 @@ func (c *nodeClaimGuardCheck) evalNodeClaimDrifted(
 	ncRep.Flag(nodeClaimNodeClassDriftGauge, tk, []string{"NodeClaim", name, nodeClaimReasonNodeClaimDrifted})
 	detail := fmt.Sprintf("NodeClaim/%s Drifted=True >%s", name, nodeClaimDriftedMinAge)
 	rep.Find(detail)
-	c.emitNodeClassWarning(ctx, log, now, kube.GVRKarpenterNodeClaim.GroupVersion().String(), "NodeClaim", name, nc.GetUID(), detail)
+	c.emitNodeClassWarning(ctx, log, now, k8smeta.GVRKarpenterNodeClaim.GroupVersion().String(), "NodeClaim", name, nc.GetUID(), detail)
 }
 
 func (c *nodeClaimGuardCheck) emitNodeClassWarning(
@@ -655,7 +657,7 @@ func (c *nodeClaimGuardCheck) emitNodeClassWarning(
 	note string,
 ) {
 	cdKey := "nodeclass." + kind + "." + name
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

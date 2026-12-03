@@ -10,7 +10,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -138,7 +138,7 @@ func TestStormGateMaintenanceEvidenceMemoized(t *testing.T) {
 	mutexLists := 0
 	dyn.PrependReactor("list", "*",
 		func(a ktesting.Action) (bool, runtime.Object, error) {
-			if a.GetResource().Resource != kube.GVRNodeHealthCheck.Resource {
+			if a.GetResource().Resource != k8smeta.GVRNodeHealthCheck.Resource {
 				mutexLists++
 			}
 			return false, nil, nil

@@ -14,7 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -228,7 +228,7 @@ func (p *imagePullSecretAuditorCheck) emitMissingPullSecretEvent(
 	reg string,
 ) {
 	cooldownKey := "missingpullsec." + kind + "." + ns + "." + name + "." + reg
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown, cooldownKey, imagePullMissingSecretEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown, cooldownKey, imagePullMissingSecretEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

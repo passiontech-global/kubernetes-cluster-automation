@@ -23,7 +23,7 @@ import (
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	ktesting "k8s.io/client-go/testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 )
 
@@ -402,8 +402,8 @@ func (r *blockListRes) List(ctx context.Context, opts metav1.ListOptions) (*unst
 // on each per-GVR memo so an in-flight slow LIST on gvrA does not
 // block AllUnstructured(gvrB) after InvalidateUnstructured.
 func TestResetUnstructsDoesNotBlockOtherGVRs(t *testing.T) {
-	gvrA := kube.AutopilotPlanGVR
-	gvrB := kube.GVRSelfNodeRemediation
+	gvrA := k8smeta.AutopilotPlanGVR
+	gvrB := k8smeta.GVRSelfNodeRemediation
 
 	aStarted := make(chan struct{})
 	aRelease := make(chan struct{})
@@ -462,8 +462,8 @@ func TestResetUnstructsDoesNotBlockOtherGVRs(t *testing.T) {
 }
 
 func TestInvalidateUnstructuredGVRKeepsOtherGVRsWarm(t *testing.T) {
-	gvrA := kube.AutopilotPlanGVR
-	gvrB := kube.GVRSelfNodeRemediation
+	gvrA := k8smeta.AutopilotPlanGVR
+	gvrB := k8smeta.GVRSelfNodeRemediation
 
 	dyn := testhelp.NewDynamicClient()
 	var listsA, listsB int

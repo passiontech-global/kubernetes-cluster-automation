@@ -34,10 +34,10 @@ func NetworkPolicyAffectsEgress(np *networkingv1.NetworkPolicy) bool {
 // (covering both singular .spec and plural .specs).
 func ExtractCiliumSpecs(u *unstructured.Unstructured) []map[string]any {
 	var out []map[string]any
-	if sp, ok := NestedMap(u.Object, "spec"); ok {
+	if sp, found, err := unstructured.NestedMap(u.Object, "spec"); found && err == nil {
 		out = append(out, sp)
 	}
-	if specs, ok := NestedSlice(u.Object, "specs"); ok {
+	if specs, found, err := unstructured.NestedSlice(u.Object, "specs"); found && err == nil {
 		for _, item := range specs {
 			if m, ok := item.(map[string]any); ok {
 				out = append(out, m)

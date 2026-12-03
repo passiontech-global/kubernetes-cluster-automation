@@ -13,7 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -132,14 +132,14 @@ func (c *ManagedCheck) runOnce(ctx context.Context, now time.Time) Result {
 	return c.spec.Run(ctx, sc)
 }
 
-func (c *ManagedCheck) newEmitter(log logr.Logger, now time.Time) *kube.EventEmitter {
+func (c *ManagedCheck) newEmitter(log logr.Logger, now time.Time) *k8sevents.EventEmitter {
 	if c.spec.EventCooldown <= 0 && c.spec.EventMaxSweep <= 0 {
 		return nil
 	}
 	if c.deps == nil {
 		return nil
 	}
-	return kube.NewEventEmitter(
+	return k8sevents.NewEventEmitter(
 		c.deps.CS,
 		log,
 		&c.eventCooldown,
@@ -157,7 +157,7 @@ type SweepContext struct {
 	Now    time.Time
 	Log    logr.Logger
 	Report SweepReport
-	Events *kube.EventEmitter
+	Events *k8sevents.EventEmitter
 
 	liveFirstSeen map[string]bool
 }

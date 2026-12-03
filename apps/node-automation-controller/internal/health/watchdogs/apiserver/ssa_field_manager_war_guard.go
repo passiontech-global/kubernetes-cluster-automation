@@ -32,7 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -118,7 +118,7 @@ func NewSSAFieldManagerWarGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, ssaWarEventCooldown, ssaWarMaxEventsSweep, cmp.Or(c.Name, CheckNameSSAFieldManagerWarGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, ssaWarEventCooldown, ssaWarMaxEventsSweep, cmp.Or(c.Name, CheckNameSSAFieldManagerWarGuard), now)
 
 	var rep probefw.SweepReport
 	deps, depErr := c.AllDeployments(ctx)

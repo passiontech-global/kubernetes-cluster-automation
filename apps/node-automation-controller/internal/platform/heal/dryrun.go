@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -344,9 +345,9 @@ func (p *Policy) emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 		}
 	}
 	namePrefix := fmt.Sprintf("dryrun.%s.%s", module, action)
-	evName := kube.TruncatedEventName(namePrefix, target+"|"+module+"|"+action, now)
+	evName := k8sevents.TruncatedEventName(namePrefix, target+"|"+module+"|"+action, now)
 	note := fmt.Sprintf("[%s] module %s suppressed %s on %s", reason, module, action, target)
-	if err := kube.EmitNormalEvent(ctx, cs, kube.WarningEvent{
+	if err := k8sevents.EmitNormalEvent(ctx, cs, k8sevents.WarningEvent{
 		Name:              evName,
 		Namespace:         ns,
 		Regarding:         regarding,

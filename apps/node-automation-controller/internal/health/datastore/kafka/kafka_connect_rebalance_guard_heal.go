@@ -20,13 +20,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func (c *kafkaConnGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f kafkaConnFinding) {
 	cdKey := "kafkaconn." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kafkaConnEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kafkaConnEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -113,7 +114,7 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			TargetModule:  CheckNameKafkaConnectRebalanceGuard,
 			TargetKey:     targetKey,
 		}, func(pctx context.Context) error {
-			_, perr := c.Dyn.Resource(kube.GVRStrimziKafkaConnector).Namespace(ns).
+			_, perr := c.Dyn.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace(ns).
 				Patch(pctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return perr
 		})
@@ -146,12 +147,12 @@ type kafkaConnTaskStatus struct {
 }
 
 func kafkaConnStatusFields(cr *unstructured.Unstructured) (connState, connTrace string, tasks []kafkaConnTaskStatus) {
-	connMap, ok := kube.NestedMap(cr.Object, "status", "connectorStatus", "connector")
+	connMap, ok := k8smeta.NestedMap(cr.Object, "status", "connectorStatus", "connector")
 	if ok {
 		connState, _ = connMap["state"].(string)
 		connTrace, _ = connMap["trace"].(string)
 	}
-	rawTasks, ok := kube.NestedSlice(cr.Object, "status", "connectorStatus", "tasks")
+	rawTasks, ok := k8smeta.NestedSlice(cr.Object, "status", "connectorStatus", "tasks")
 	if ok {
 		for _, item := range rawTasks {
 			tm, ok := item.(map[string]any)
@@ -179,7 +180,7 @@ func kafkaConnStatusFields(cr *unstructured.Unstructured) (connState, connTrace 
 }
 
 func kafkaConnReadyFalseSince(cr *unstructured.Unstructured) time.Time {
-	for _, cond := range kube.Conditions(cr.Object, "status", "conditions") {
+	for _, cond := range k8smeta.Conditions(cr.Object, "status", "conditions") {
 		if cond.Type == "Ready" && strings.EqualFold(cond.Status, "False") {
 			return cond.LastTransitionTime
 		}
@@ -188,10 +189,10 @@ func kafkaConnReadyFalseSince(cr *unstructured.Unstructured) time.Time {
 }
 
 func kafkaConnIsPaused(cr *unstructured.Unstructured) bool {
-	if paused, ok := kube.NestedBool(cr.Object, "spec", "pause"); ok && paused {
+	if paused, ok := k8smeta.NestedBool(cr.Object, "spec", "pause"); ok && paused {
 		return true
 	}
-	if st, ok := kube.NestedString(cr.Object, "spec", "state"); ok {
+	if st, ok := k8smeta.NestedString(cr.Object, "spec", "state"); ok {
 		return strings.EqualFold(st, "paused") || strings.EqualFold(st, "stopped")
 	}
 	return false

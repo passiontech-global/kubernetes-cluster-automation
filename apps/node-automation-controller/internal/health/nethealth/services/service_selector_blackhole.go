@@ -28,6 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -410,7 +411,7 @@ func findMissingNamedTargetPort(svcPorts []corev1.ServicePort, matchingPods []*c
 
 func (c *serviceSelectorBlackholeCheck) emitBlackholeEvent(ctx context.Context, svc *corev1.Service, reason, note string, now time.Time) {
 	key := svc.Namespace + "/" + svc.Name + "/" + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, serviceBlackholeEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, serviceBlackholeEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: svc.Namespace,
 		Name:      fmt.Sprintf("%s.selector-blackhole.%d", svc.Name, now.Unix()),
 		Reason:    "ServiceSelectorBlackhole",

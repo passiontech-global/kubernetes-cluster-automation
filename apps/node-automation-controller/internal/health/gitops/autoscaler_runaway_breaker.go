@@ -34,6 +34,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -120,7 +122,7 @@ type autoscalerRunawayFinding struct {
 func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerEventCooldown, autoscalerMaxEventsPerSweep, cmp.Or(c.Name, CheckNameAutoscalerRunawayBreaker), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerEventCooldown, autoscalerMaxEventsPerSweep, cmp.Or(c.Name, CheckNameAutoscalerRunawayBreaker), now)
 
 	var rep probefw.SweepReport
 
@@ -334,7 +336,7 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 	}
 
 	if c.Dyn != nil {
-		sos, soErr := c.AllUnstructured(ctx, kube.GVRKedaScaledObject)
+		sos, soErr := c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
 		switch {
 		case soErr == nil:
 			for i := range sos {
@@ -342,11 +344,11 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 				if so.GetDeletionTimestamp() != nil {
 					continue
 				}
-				name, ok := kube.NestedString(so.Object, "spec", "scaleTargetRef", "name")
+				name, ok := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "name")
 				if !ok || name == "" {
 					continue
 				}
-				kind, _ := kube.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
+				kind, _ := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
 				if kind == "" {
 					kind = "Deployment"
 				}

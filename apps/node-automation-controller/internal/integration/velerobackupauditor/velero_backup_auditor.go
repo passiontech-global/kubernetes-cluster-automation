@@ -60,6 +60,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -76,31 +77,31 @@ const (
 )
 
 var (
-	veleroScheduleGVR = kube.GVVeleroSchedule
-	veleroBackupGVR   = kube.GVVeleroBackup
-	veleroBSLGVR      = kube.GVVeleroBackupStorageLocation
+	veleroScheduleGVR = k8smeta.GVVeleroSchedule
+	veleroBackupGVR   = k8smeta.GVVeleroBackup
+	veleroBSLGVR      = k8smeta.GVVeleroBackupStorageLocation
 	// velero-inflight-audit — podvolumebackups.velero.io: per-volume snapshots
 	// taken by the node-agent DaemonSet; a wedged InProgress PVB
 	// blocks the next backup's volume phase.
-	veleroPVBGVR = kube.GVVeleroPodVolumeBackup
+	veleroPVBGVR = k8smeta.GVVeleroPodVolumeBackup
 	// velero-restore-wedge-audit — podvolumerestores.velero.io: the restore-side twin
 	// of the PVB wedge audit; a restore held InProgress past 6h with
 	// a dead node-agent thread is the same lost-thread signature.
-	veleroPVRGVR = kube.GVVeleroPodVolumeRestore
+	veleroPVRGVR = k8smeta.GVVeleroPodVolumeRestore
 	// backup-health — backuprepositories.velero.io: the restic/kopia repo
 	// each BSL's snapshots land in; its phase and maintenance clock
 	// say whether a restore can actually read them.
-	veleroRepoGVR = kube.GVVeleroBackupRepository
+	veleroRepoGVR = k8smeta.GVVeleroBackupRepository
 	// backup-posture-audit — Percona Everest operator CRDs: the DatabaseCluster
 	// declares spec.backup.enabled and the DatabaseClusterBackup
 	// carries spec.dbClusterName + status.state.
-	everestDBClusterGVR = kube.GVREverestDatabaseCluster
-	everestDBBackupGVR  = kube.GVREverestDatabaseClusterBackup
+	everestDBClusterGVR = k8smeta.GVREverestDatabaseCluster
+	everestDBBackupGVR  = k8smeta.GVREverestDatabaseClusterBackup
 	// cnpg-backup-audit — CloudNativePG CRDs: the ScheduledBackup declares
 	// spec.clusterName + spec.schedule and the Backup carries
 	// spec.clusterName + status.phase.
-	cnpgScheduledBackupGVR = kube.GVRCNPGScheduledBackup
-	cnpgBackupGVR          = kube.GVRCNPGBackup
+	cnpgScheduledBackupGVR = k8smeta.GVRCNPGScheduledBackup
+	cnpgBackupGVR          = k8smeta.GVRCNPGBackup
 )
 
 // veleroStuckPhases are terminal-failure and wedged-in-flight
@@ -499,7 +500,7 @@ func (a *veleroBackupAuditor) collectBackups(ctx context.Context) (
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				b := &page[i]
-				phase, _ := kube.NestedString(b.Object, "status", "phase")
+				phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 				if sched := b.GetLabels()[veleroScheduleLabel]; sched != "" {
 					key := b.GetNamespace() + "/" + sched
 					cur, ok := latest[key]

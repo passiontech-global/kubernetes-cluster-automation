@@ -38,6 +38,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -338,7 +339,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 		if e.DeletionTimestamp != nil {
 			continue
 		}
-		ts := kube.EventTime(e)
+		ts := k8sevents.EventTime(e)
 		if ts.IsZero() || now.Sub(ts) <= eventChurnGCMinAge {
 			// Preserve all recent Events (especially recent Warning Events).
 			continue
@@ -435,9 +436,9 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	if len(msg) > 1024 {
 		msg = msg[:1021] + "..."
 	}
-	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -475,7 +476,7 @@ func eventFirstTime(e *corev1.Event) time.Time {
 func (p *apiserverEventChurnGuardCheck) recentEventHits(e *corev1.Event, now time.Time,
 	nextHistory map[types.UID][]eventCountSample) int {
 
-	last := kube.EventTime(e)
+	last := k8sevents.EventTime(e)
 	if d := now.Sub(last); d < 0 || d > eventChurnRecentWindow {
 		return 0
 	}

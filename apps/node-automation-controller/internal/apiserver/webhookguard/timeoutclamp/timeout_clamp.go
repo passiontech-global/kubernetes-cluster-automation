@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -174,7 +175,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 func (s *Sweeper) auditCRDs(crds []unstructured.Unstructured, maxTimeout int32) {
 	for i := range crds {
 		crd := &crds[i]
-		strategy, _ := kube.NestedString(crd.Object, "spec", "conversion", "strategy")
+		strategy, _ := k8smeta.NestedString(crd.Object, "spec", "conversion", "strategy")
 		if strategy != "Webhook" {
 			continue
 		}
@@ -231,5 +232,5 @@ func touchesCoreResource(rules []admissionv1.RuleWithOperations) bool {
 }
 
 func readCRDConversionTimeout(obj map[string]any) (int64, bool) {
-	return kube.NestedNumber(obj, "spec", "conversion", "webhook", "timeoutSeconds")
+	return k8smeta.NestedNumber(obj, "spec", "conversion", "webhook", "timeoutSeconds")
 }

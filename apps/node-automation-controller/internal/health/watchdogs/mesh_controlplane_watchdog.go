@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -180,7 +181,7 @@ func linkerdPodWedged(pod *corev1.Pod, now time.Time) bool {
 	if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 		return false
 	}
-	if !kube.AgeAtLeast(pod.CreationTimestamp.Time, now, linkerdWedgedMinAge) {
+	if !k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, linkerdWedgedMinAge) {
 		return false
 	}
 	if len(pod.Status.ContainerStatuses) == 0 {

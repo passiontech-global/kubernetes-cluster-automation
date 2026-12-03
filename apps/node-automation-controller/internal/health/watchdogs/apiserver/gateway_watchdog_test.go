@@ -33,7 +33,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -95,7 +95,7 @@ func parentStatus(og int64) map[string]any {
 // "gateways" GVR the ownership filter queries.
 func putGateway(t *testing.T, dyn dynamic.Interface, o *unstructured.Unstructured) {
 	t.Helper()
-	if _, err := dyn.Resource(kube.GVRGateway).Namespace(o.GetNamespace()).
+	if _, err := dyn.Resource(k8smeta.GVRGateway).Namespace(o.GetNamespace()).
 		Create(t.Context(), o, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("seed gateway %s/%s: %v", o.GetNamespace(), o.GetName(), err)
 	}
@@ -264,12 +264,12 @@ func TestCondMaxObservedGeneration(t *testing.T) {
 	if got := condMaxObservedGeneration(nil); got != 0 {
 		t.Fatalf("nil conditions = %v, want 0", got)
 	}
-	if got := condMaxObservedGeneration([]kube.Condition{}); got != 0 {
+	if got := condMaxObservedGeneration([]k8smeta.Condition{}); got != 0 {
 		t.Fatalf("empty conditions = %v, want 0", got)
 	}
 	// Entries that never reported a generation read as 0 and are
 	// skipped by the max — the largest real observedGeneration wins.
-	got := condMaxObservedGeneration([]kube.Condition{
+	got := condMaxObservedGeneration([]k8smeta.Condition{
 		{Type: "Accepted", ObservedGeneration: 2},
 		{Type: "ResolvedRefs", ObservedGeneration: 7},
 		{Type: "Orphan"}, // no observedGeneration at all
@@ -528,7 +528,7 @@ func TestGatewayClassControllerCache(t *testing.T) {
 	// Delete the class object — inside the cache window the answer
 	// must come from the gwClassCtlr cache, not a fresh LIST (which
 	// would now return an empty set and ok=false).
-	if err := p.Dyn.Resource(kube.GVRGatewayClass).
+	if err := p.Dyn.Resource(k8smeta.GVRGatewayClass).
 		Delete(t.Context(), "cilium", metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete class: %v", err)
 	}
@@ -711,12 +711,12 @@ func TestCheckOperatorWorkqueuesGatewayIndexIsSweepLocal(t *testing.T) {
 	}
 
 	// Between sweeps: gw-shared switches to foreign GatewayClass "cloudflare-tunnel".
-	gw, err := dyn.Resource(kube.GVRGateway).Namespace("apps").Get(t.Context(), "gw-shared", metav1.GetOptions{})
+	gw, err := dyn.Resource(k8smeta.GVRGateway).Namespace("apps").Get(t.Context(), "gw-shared", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = unstructured.SetNestedField(gw.Object, "cloudflare-tunnel", "spec", "gatewayClassName")
-	if _, err := dyn.Resource(kube.GVRGateway).Namespace("apps").Update(t.Context(), gw, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(k8smeta.GVRGateway).Namespace("apps").Update(t.Context(), gw, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 

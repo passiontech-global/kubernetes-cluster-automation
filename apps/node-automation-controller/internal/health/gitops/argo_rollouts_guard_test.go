@@ -17,7 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -134,7 +134,7 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 	}
 
 	// Verify HTTPRoute weights were reset to 100/0.
-	updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "payments-route", metav1.GetOptions{})
+	updated, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "payments-route", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get httproute: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 			t.Fatalf("expected FAIL on orphaned canary route, got %+v", res)
 		}
 
-		updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "multi-stable-route", metav1.GetOptions{})
+		updated, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "multi-stable-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -296,7 +296,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS for non-Argo *-canary HTTPRoute without Rollout provenance, got %+v", res)
 		}
-		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "flagger-route", metav1.GetOptions{})
+		got, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "flagger-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -355,7 +355,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		if res.Pass {
 			t.Fatalf("expected FAIL for Argo-annotated orphaned canary HTTPRoute")
 		}
-		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "argo-anno-route", metav1.GetOptions{})
+		got, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "argo-anno-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -423,7 +423,7 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 				Reason: metav1.StatusReasonForbidden,
 			}}
 		})
-		p.InvalidateUnstructuredGVR(t.Context(), kube.GVRHTTPRoute)
+		p.InvalidateUnstructuredGVR(t.Context(), k8smeta.GVRHTTPRoute)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if m := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy", map[string]string{
 			"namespace": "shop", "kind": "HTTPRoute", "name": "carry-route", "reason": argoRollReasonOrphanCanaryWT,

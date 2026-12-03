@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -225,7 +226,7 @@ func isStatefulSetPod(pod *corev1.Pod) bool {
 
 func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	termFindings []podTerminatingFinding,
 	sigkillFindings []podSigkillFinding,
 ) {
@@ -238,7 +239,7 @@ func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 			"Pod %s/%s stuck Terminating %s past grace period on Ready node %s (PodTeardownWedged=%v, attachedVol=%v, storageFinalizer=%v, finalizers=%v)",
 			f.pod.Namespace, f.pod.Name, f.pastGrace.Truncate(time.Second), f.node.Name,
 			f.teardownWedged, f.attachedVol, f.storageFin, f.pod.Finalizers)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -260,7 +261,7 @@ func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 		note := fmt.Sprintf(
 			"Container %s in Pod %s/%s exited with non-OOM SIGKILL (exitCode=137, reason=%s, graceExhausted=%v, runDuration=%s)",
 			f.container, f.pod.Namespace, f.pod.Name, f.reason, f.graceExhausted, f.runDuration.Truncate(time.Second))
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -397,7 +398,7 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	pods []corev1.Pod,
 	jtRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
@@ -513,7 +514,7 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 		summaryRep.Find(fmt.Sprintf("%s:%s/%s(%s)", f.reason, f.ns, f.name, f.detail))
 		if !em.Capped() {
 			cdKey := "jobtrack." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-			em.Emit(ctx, cdKey, kube.WarningEvent{
+			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: f.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: f.apiVer,

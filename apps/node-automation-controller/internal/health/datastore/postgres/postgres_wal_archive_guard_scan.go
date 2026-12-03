@@ -19,6 +19,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -107,10 +109,10 @@ func (s *walGuardSweep) scanCRConditions(ctx context.Context) (
 			}
 			// cnpg-health — CNPG clusters get the dedicated cluster-health
 			// pass on top of the archive-condition scan.
-			if rk.gvr == kube.GVRCNPGCluster {
+			if rk.gvr == k8smeta.GVRCNPGCluster {
 				cnpgClusters = append(cnpgClusters, cr)
 			}
-			for _, c := range kube.Conditions(cr.Object, "status", "conditions") {
+			for _, c := range k8smeta.Conditions(cr.Object, "status", "conditions") {
 				if pgWALConditionUnhealthy(c, rk.pgWALConds,
 					rk.pgCondBareFallback, s.now) {
 					s.emit(cr.GetNamespace(), cr.GetName(), "archive_condition")
@@ -395,7 +397,7 @@ func (s *walGuardSweep) scanPromXIDWraparound(ctx context.Context) {
 			eventNS = "kube-system"
 		}
 		cdKey := "pgxid." + t.ns + "." + t.cluster + "." + t.db + "." + severity
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
 			Reason:            pgXIDEventReason,
@@ -443,7 +445,7 @@ func (s *walGuardSweep) scanPromIdleInTransaction(ctx context.Context) {
 			eventNS = "kube-system"
 		}
 		cdKey := "pgidletx." + t.ns + "." + t.cluster + "." + t.db
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
 			Reason:            pgIdleInTxEventReason,

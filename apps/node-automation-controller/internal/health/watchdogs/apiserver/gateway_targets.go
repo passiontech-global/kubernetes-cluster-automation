@@ -16,7 +16,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // condMaxObservedGeneration returns the largest observedGeneration
@@ -25,7 +25,7 @@ import (
 // there is no top-level status.observedGeneration on
 // Gateway/HTTPRoute/GRPCRoute — so 0 means the attached controller
 // has never reported a spec generation.
-func condMaxObservedGeneration(conds []kube.Condition) int64 {
+func condMaxObservedGeneration(conds []k8smeta.Condition) int64 {
 	var max int64
 	for _, c := range conds {
 		if c.ObservedGeneration > max {
@@ -42,7 +42,7 @@ func condMaxObservedGeneration(conds []kube.Condition) int64 {
 // conditions still report only older observedGenerations — the
 // controller attached once but never saw the last spec write.
 func gatewayStatusStuck(o *unstructured.Unstructured) bool {
-	parents, found := kube.NestedSlice(o.Object, "status", "parents")
+	parents, found := k8smeta.NestedSlice(o.Object, "status", "parents")
 	if !found || len(parents) == 0 {
 		return true
 	}
@@ -53,7 +53,7 @@ func gatewayStatusStuck(o *unstructured.Unstructured) bool {
 			continue
 		}
 		if og := condMaxObservedGeneration(
-			kube.Conditions(m, "conditions")); og > maxOG {
+			k8smeta.Conditions(m, "conditions")); og > maxOG {
 			maxOG = og
 		}
 	}
@@ -70,24 +70,24 @@ func gatewayStatusStuck(o *unstructured.Unstructured) bool {
 // (top-level status.conditions plus per-listener conditions) —
 // Gateway status has no top-level observedGeneration field.
 func gatewayObjectStuck(o *unstructured.Unstructured) bool {
-	spec, found := kube.NestedSlice(o.Object, "spec", "listeners")
+	spec, found := k8smeta.NestedSlice(o.Object, "spec", "listeners")
 	if !found || len(spec) == 0 {
 		return false
 	}
-	status, found := kube.NestedSlice(o.Object, "status", "listeners")
+	status, found := k8smeta.NestedSlice(o.Object, "status", "listeners")
 	if !found || len(status) == 0 {
 		return true
 	}
 	var maxOG int64
 	maxOG = condMaxObservedGeneration(
-		kube.Conditions(o.Object, "status", "conditions"))
+		k8smeta.Conditions(o.Object, "status", "conditions"))
 	for _, l := range status {
 		m, ok := l.(map[string]any)
 		if !ok {
 			continue
 		}
 		if og := condMaxObservedGeneration(
-			kube.Conditions(m, "conditions")); og > maxOG {
+			k8smeta.Conditions(m, "conditions")); og > maxOG {
 			maxOG = og
 		}
 	}
@@ -104,11 +104,11 @@ func gatewayObjectStuck(o *unstructured.Unstructured) bool {
 // Accepted status value (True/False) is irrelevant — a fresh
 // rejection still proves the controller read the object.
 func gatewayClassStuck(o *unstructured.Unstructured) bool {
-	conds := kube.Conditions(o.Object, "status", "conditions")
+	conds := k8smeta.Conditions(o.Object, "status", "conditions")
 	if len(conds) == 0 {
 		return true
 	}
-	c, ok := kube.FindCondition(conds, "Accepted")
+	c, ok := k8smeta.FindCondition(conds, "Accepted")
 	if !ok {
 		return true
 	}
@@ -125,13 +125,13 @@ func gatewayClassStuck(o *unstructured.Unstructured) bool {
 func (p *operatorWorkqueueCheck) gatewayClassCensus(ctx context.Context) (map[string]string, bool) {
 	cached, at := p.gwClassCtlr, p.gwClassAt
 	if cached == nil || p.Now().Sub(at) > time.Minute {
-		list, err := p.AllUnstructured(ctx, kube.GVRGatewayClass)
+		list, err := p.AllUnstructured(ctx, k8smeta.GVRGatewayClass)
 		if err != nil {
 			return nil, false
 		}
 		m := map[string]string{}
 		for i := range list {
-			ctlr, _ := kube.NestedString(list[i].Object, "spec", "controllerName")
+			ctlr, _ := k8smeta.NestedString(list[i].Object, "spec", "controllerName")
 			m[list[i].GetName()] = ctlr
 		}
 		p.gwClassCtlr, p.gwClassAt = m, p.Now()
@@ -161,7 +161,7 @@ func (p *operatorWorkqueueCheck) gatewayClassController(ctx context.Context, cla
 // watcher.
 func ciliumOwnsGatewayObject(ctx context.Context, p *operatorWorkqueueCheck,
 	o *unstructured.Unstructured) bool {
-	class, _ := kube.NestedString(o.Object, "spec", "gatewayClassName")
+	class, _ := k8smeta.NestedString(o.Object, "spec", "gatewayClassName")
 	if class == "" {
 		return true // malformed — cannot disprove ownership
 	}
@@ -189,7 +189,7 @@ func ciliumOwnsGatewayObject(ctx context.Context, p *operatorWorkqueueCheck,
 // gateway-API filters); a PROVEN foreign controller drops it.
 func ciliumOwnsGatewayClass(_ context.Context, _ *operatorWorkqueueCheck,
 	o *unstructured.Unstructured) bool {
-	ctlr, _ := kube.NestedString(o.Object, "spec", "controllerName")
+	ctlr, _ := k8smeta.NestedString(o.Object, "spec", "controllerName")
 	return ctlr == "" || ctlr == ciliumGatewayController
 }
 
@@ -214,7 +214,7 @@ func lookupGateway(ctx context.Context, p *operatorWorkqueueCheck,
 	}
 	if slot, _ := ctx.Value(gwByKeyCtxKey{}).(*map[string]*unstructured.Unstructured); slot != nil {
 		if *slot == nil {
-			gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
+			gws, err := p.AllUnstructured(ctx, k8smeta.GVRGateway)
 			if err != nil {
 				return nil, false
 			}
@@ -227,7 +227,7 @@ func lookupGateway(ctx context.Context, p *operatorWorkqueueCheck,
 		gw, ok := (*slot)[ns+"/"+name]
 		return gw, ok
 	}
-	gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
+	gws, err := p.AllUnstructured(ctx, k8smeta.GVRGateway)
 	if err != nil {
 		return nil, false
 	}
@@ -248,7 +248,7 @@ func lookupGateway(ctx context.Context, p *operatorWorkqueueCheck,
 // that controller's problem, not cilium-operator's.
 func ciliumOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 	o *unstructured.Unstructured) bool {
-	refs, found := kube.NestedSlice(o.Object, "spec", "parentRefs")
+	refs, found := k8smeta.NestedSlice(o.Object, "spec", "parentRefs")
 	if !found || len(refs) == 0 {
 		return true
 	}
@@ -260,17 +260,17 @@ func ciliumOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 		if !ok {
 			continue
 		}
-		if k, _ := kube.NestedString(m, "kind"); k != "" && k != "Gateway" {
+		if k, _ := k8smeta.NestedString(m, "kind"); k != "" && k != "Gateway" {
 			continue
 		}
-		if g, _ := kube.NestedString(m, "group"); g != "" && g != "gateway.networking.k8s.io" {
+		if g, _ := k8smeta.NestedString(m, "group"); g != "" && g != "gateway.networking.k8s.io" {
 			continue
 		}
-		name, _ := kube.NestedString(m, "name")
+		name, _ := k8smeta.NestedString(m, "name")
 		if name == "" {
 			continue
 		}
-		ns, _ := kube.NestedString(m, "namespace")
+		ns, _ := k8smeta.NestedString(m, "namespace")
 		if ns == "" {
 			ns = o.GetNamespace()
 		}
@@ -280,7 +280,7 @@ func ciliumOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 			continue
 		}
 		gatewayFound = true
-		class, _ := kube.NestedString(gw.Object, "spec", "gatewayClassName")
+		class, _ := k8smeta.NestedString(gw.Object, "spec", "gatewayClassName")
 		ctlr, ok := p.gatewayClassController(ctx, class)
 		if !ok {
 			continue
@@ -320,7 +320,7 @@ const cftGatewayClassName = "cloudflare-tunnel"
 // level up: name-match alone cannot see a deleted class).
 func cftOwnsGatewayObject(ctx context.Context, p *operatorWorkqueueCheck,
 	o *unstructured.Unstructured) bool {
-	class, _ := kube.NestedString(o.Object, "spec", "gatewayClassName")
+	class, _ := k8smeta.NestedString(o.Object, "spec", "gatewayClassName")
 	if class == "" {
 		return true
 	}
@@ -342,7 +342,7 @@ func cftOwnsGatewayObject(ctx context.Context, p *operatorWorkqueueCheck,
 // controller's problem.
 func cftOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 	o *unstructured.Unstructured) bool {
-	refs, found := kube.NestedSlice(o.Object, "spec", "parentRefs")
+	refs, found := k8smeta.NestedSlice(o.Object, "spec", "parentRefs")
 	if !found || len(refs) == 0 {
 		return true
 	}
@@ -354,17 +354,17 @@ func cftOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 		if !ok {
 			continue
 		}
-		if k, _ := kube.NestedString(m, "kind"); k != "" && k != "Gateway" {
+		if k, _ := k8smeta.NestedString(m, "kind"); k != "" && k != "Gateway" {
 			continue
 		}
-		if g, _ := kube.NestedString(m, "group"); g != "" && g != "gateway.networking.k8s.io" {
+		if g, _ := k8smeta.NestedString(m, "group"); g != "" && g != "gateway.networking.k8s.io" {
 			continue
 		}
-		name, _ := kube.NestedString(m, "name")
+		name, _ := k8smeta.NestedString(m, "name")
 		if name == "" {
 			continue
 		}
-		ns, _ := kube.NestedString(m, "namespace")
+		ns, _ := k8smeta.NestedString(m, "namespace")
 		if ns == "" {
 			ns = o.GetNamespace()
 		}
@@ -374,7 +374,7 @@ func cftOwnsRouteParent(ctx context.Context, p *operatorWorkqueueCheck,
 			continue
 		}
 		gatewayFound = true
-		class, _ := kube.NestedString(gw.Object, "spec", "gatewayClassName")
+		class, _ := k8smeta.NestedString(gw.Object, "spec", "gatewayClassName")
 		resolved = true
 		if class == cftGatewayClassName {
 			return true

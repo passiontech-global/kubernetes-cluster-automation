@@ -42,6 +42,7 @@ import (
 	"k8s.io/client-go/metadata"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -377,14 +378,14 @@ func listHelmSecretsPartial(ctx context.Context,
 	meta metadata.Interface, cs kubernetes.Interface,
 	dyn dynamic.Interface, opts metav1.ListOptions) ([]corev1.Secret, error) {
 
-	poms, err := kube.ListPartialOrFallback(ctx, meta, cs, dyn,
+	poms, err := k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn,
 		helmSecretsGVR, metav1.NamespaceAll, opts)
 	if err != nil && apierrors.IsBadRequest(err) {
 		// A field-selector-unsupported apiserver answers 400 —
 		// retry unfiltered rather than fail the sweep on what was
 		// only a wire-bytes optimization (mirrors the typed path).
 		opts.FieldSelector = ""
-		poms, err = kube.ListPartialOrFallback(ctx, meta, cs, dyn,
+		poms, err = k8smeta.ListPartialOrFallback(ctx, meta, cs, dyn,
 			helmSecretsGVR, metav1.NamespaceAll, opts)
 	}
 	if err != nil {

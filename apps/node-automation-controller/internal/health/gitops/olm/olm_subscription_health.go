@@ -19,6 +19,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -101,8 +102,8 @@ const (
 // OLM GVRs — dynamic-client reads, skipped gracefully when the CRDs
 // are not installed on a cluster.
 var (
-	olmCSVGVR = kube.GVROLMClusterServiceVersion
-	olmSubGVR = kube.GVROLMSubscription
+	olmCSVGVR = k8smeta.GVROLMClusterServiceVersion
+	olmSubGVR = k8smeta.GVROLMSubscription
 )
 
 var (

@@ -10,13 +10,13 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // endpointIdentityID extracts .status.identity.id — numeric in real
 // objects (int64) but float64 in hand-built fixtures.
 func endpointIdentityID(ep *unstructured.Unstructured) string {
-	if id, ok := kube.NestedNumber(
+	if id, ok := k8smeta.NestedNumber(
 		ep.Object, "status", "identity", "id"); ok {
 		return strconv.FormatInt(id, 10)
 	}
@@ -28,7 +28,7 @@ func endpointIdentityID(ep *unstructured.Unstructured) string {
 // replacement for the CEP's .status.identity.id. Non-numeric entries
 // are skipped like the CEP path does.
 func sliceIdentityIDs(ces *unstructured.Unstructured) []string {
-	endpoints, _ := kube.NestedSlice(
+	endpoints, _ := k8smeta.NestedSlice(
 		ces.Object, "spec", "endpoints")
 	out := make([]string, 0, len(endpoints))
 	for _, e := range endpoints {
@@ -36,7 +36,7 @@ func sliceIdentityIDs(ces *unstructured.Unstructured) []string {
 		if !ok {
 			continue
 		}
-		if id, ok := kube.NestedNumber(
+		if id, ok := k8smeta.NestedNumber(
 			m, "identity", "id"); ok {
 			out = append(out, strconv.FormatInt(id, 10))
 		}
@@ -60,7 +60,7 @@ func reservedIdentity(id *unstructured.Unstructured) bool {
 			return true
 		}
 	}
-	secLabels, _ := kube.NestedStringMap(
+	secLabels, _ := k8smeta.NestedStringMap(
 		id.Object, "spec", "security-labels")
 	for k := range secLabels {
 		if strings.HasPrefix(k, "reserved:") {

@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -200,7 +201,7 @@ func (g *Guard) TakeSnapshot(ctx context.Context) *Snapshot {
 		// for every consumer.
 		s.CRDErr = kube.ListEach(ctx,
 			metav1.ListOptions{Limit: crdPageSize},
-			kube.DynamicPage(g.Dyn.Resource(kube.GVRCustomResourceDefinition)),
+			kube.DynamicPage(g.Dyn.Resource(k8smeta.GVRCustomResourceDefinition)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					s.CRDs = append(s.CRDs,

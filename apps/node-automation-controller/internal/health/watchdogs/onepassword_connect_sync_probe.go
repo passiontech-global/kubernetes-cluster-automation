@@ -22,7 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -106,7 +106,7 @@ func runOnePasswordConnectSync(ctx context.Context, sc *probefw.SweepContext) pr
 // Pods declaring no connect-sync container are skipped (a different
 // connect variant).
 func connectSyncDegraded(pod *corev1.Pod, now time.Time) (why string, bad bool) {
-	if !kube.AgeAtLeast(pod.CreationTimestamp.Time, now, esConnectStartGrace) {
+	if !k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, esConnectStartGrace) {
 		return "", false
 	}
 	declared := false

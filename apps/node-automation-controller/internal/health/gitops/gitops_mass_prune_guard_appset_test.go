@@ -16,7 +16,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -54,7 +54,7 @@ func makeAppSet(ns, name string, errorCond, automatedPrune, preserve bool) *unst
 }
 
 func makeChildApp(ns, setName, name string) *unstructured.Unstructured {
-	u := testutil.Unstructured(kube.GVRArgoCDApplication.GroupVersion().WithKind("Application"), ns, name, nil)
+	u := testutil.Unstructured(k8smeta.GVRArgoCDApplication.GroupVersion().WithKind("Application"), ns, name, nil)
 	u.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: "argoproj.io/v1alpha1", Kind: "ApplicationSet", Name: setName,
 	}})
@@ -104,7 +104,7 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 
 	// Delete 4 of 6 child Applications (>40% drop from >=5 baseline) -> mass-prune alert fires.
 	for _, n := range []string{"a3", "a4", "a5", "a6"} {
-		_ = p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Delete(t.Context(), n, metav1.DeleteOptions{})
+		_ = p.Dyn.Resource(k8smeta.GVRArgoCDApplication).Namespace("argocd").Delete(t.Context(), n, metav1.DeleteOptions{})
 	}
 	probetest.FreezeNow(p, now.Add(5*time.Minute))
 	res2 := probetest.Drive(t, t.Context(), p, chk)

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -34,7 +35,7 @@ func (c *livenessCascadeGuardCheck) emitWarning(
 	}
 	note := fmt.Sprintf("Liveness probe cascade on %s %s/%s: %d/%d pods failed liveness and restarted in 5m (containers=%s)",
 		w.kind, w.ns, w.name, f.affectedPods, f.totalPods, cLabel)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, livenessCascadeEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, livenessCascadeEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,

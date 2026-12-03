@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -30,8 +31,8 @@ const deadNodeUnknownAge = 30 * time.Minute
 // medik8s remediation CRs — a fencer naming a node is the strongest
 // death certificate available in-cluster.
 var (
-	selfNodeRemediationGVR    = kube.GVRSelfNodeRemediation
-	fenceAgentsRemediationGVR = kube.GVRFenceAgentsRemediation
+	selfNodeRemediationGVR    = k8smeta.GVRSelfNodeRemediation
+	fenceAgentsRemediationGVR = k8smeta.GVRFenceAgentsRemediation
 )
 
 // probeErrDeadEvidence classifies a KubeletHealthz probe error against
@@ -357,7 +358,7 @@ func remediationCRSucceeded(cr *unstructured.Unstructured) bool {
 	exactKnown := false
 	exactSucceeded := false
 	suffixTrue := false
-	kube.ForEachCondition(cr.Object, func(c kube.Condition) bool {
+	k8smeta.ForEachCondition(cr.Object, func(c k8smeta.Condition) bool {
 		if c.Type == "Succeeded" {
 			exactKnown = true
 			exactSucceeded = c.Status == "True"

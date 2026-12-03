@@ -24,7 +24,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 const (
@@ -59,7 +60,7 @@ func parseStoreKey(key string) (kind, ns, name string) {
 }
 
 func storeConditionRateLimited(u *unstructured.Unstructured) (bool, string) {
-	conds, ok := kube.NestedSlice(u.Object, "status", "conditions")
+	conds, ok := k8smeta.NestedSlice(u.Object, "status", "conditions")
 	if !ok {
 		return false, ""
 	}
@@ -165,7 +166,7 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 		es := &list.Items[i]
 		ns, name := es.GetNamespace(), es.GetName()
 
-		if rawRI, ok := kube.NestedString(es.Object, "spec", "refreshInterval"); ok && rawRI != "" {
+		if rawRI, ok := k8smeta.NestedString(es.Object, "spec", "refreshInterval"); ok && rawRI != "" {
 			if dur, err := time.ParseDuration(strings.TrimSpace(rawRI)); err == nil &&
 				dur > 0 && dur < esoMinRefreshInterval {
 				key := ns + "/" + name
@@ -175,8 +176,8 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 				if n.cs != nil {
 					cdKey := "shortrefresh/" + key
 					if !n.shortRefreshEvents.CooledDown(cdKey, esoRateLimitCooldown, now) {
-						if err := kube.EmitWarningEvent(ctx, n.cs, kube.WarningEvent{
-							Name:      kube.TruncatedEventName("es-short-refresh."+name, cdKey, now),
+						if err := k8sevents.EmitWarningEvent(ctx, n.cs, k8sevents.WarningEvent{
+							Name:      k8sevents.TruncatedEventName("es-short-refresh."+name, cdKey, now),
 							Namespace: ns,
 							Regarding: corev1.ObjectReference{
 								APIVersion: cmp.Or(es.GetAPIVersion(), "external-secrets.io/v1"),
@@ -199,7 +200,7 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 			}
 		}
 
-		c, ok := kube.ConditionOf(es.Object, "Ready")
+		c, ok := k8smeta.ConditionOf(es.Object, "Ready")
 		if !ok || c.Status != "False" {
 			continue
 		}
@@ -259,8 +260,8 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 		}
 		note := fmt.Sprintf("%s %q is under provider 429 rate-limit pressure (%d ExternalSecret(s) reporting 429/throttling, storeStatus429=%v); suppressing force-sync nudges",
 			info.kind, storeLabel, es429Counts[sk], info.statusRateLimited)
-		if err := kube.EmitWarningEvent(ctx, n.cs, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("eso-store-ratelimit."+info.name, cdKey, now),
+		if err := k8sevents.EmitWarningEvent(ctx, n.cs, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("eso-store-ratelimit."+info.name, cdKey, now),
 			Namespace: evNS,
 			Regarding: corev1.ObjectReference{
 				APIVersion: cmp.Or(info.apiVersion, "external-secrets.io/v1"),

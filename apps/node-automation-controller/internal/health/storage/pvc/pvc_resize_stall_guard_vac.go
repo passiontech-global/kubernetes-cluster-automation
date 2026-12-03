@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -93,8 +94,8 @@ func (p *pvcResizeStallGuardCheck) checkModifyVolumeStatus(
 			"pvc", ns+"/"+name, "status", statusStr, "targetVAC", mvs.TargetVolumeAttributesClassName)
 
 		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown,
-			"vac-modify/"+gaugeKey, pvcModifyEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("vac-modify."+name, gaugeKey, now),
+			"vac-modify/"+gaugeKey, pvcModifyEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("vac-modify."+name, gaugeKey, now),
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

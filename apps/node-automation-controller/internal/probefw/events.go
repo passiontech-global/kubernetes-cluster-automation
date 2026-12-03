@@ -10,7 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -27,9 +27,9 @@ func EmitWarningDeduped(
 	cooldownKey string,
 	cooldown time.Duration,
 	now time.Time,
-	we kube.WarningEvent,
+	we k8sevents.WarningEvent,
 ) bool {
-	return (&kube.EventEmitter{
+	return (&k8sevents.EventEmitter{
 		CS:       cs,
 		Log:      log,
 		Cooldown: cd,

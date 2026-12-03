@@ -22,6 +22,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -274,7 +275,7 @@ func (s *natsSweep) logScan(ctx context.Context) {
 	scanKeys := make([]string, 0, len(s.census.memberByName))
 	for key, pod := range s.census.memberByName {
 		if pod.Status.Phase != corev1.PodRunning ||
-			!kube.AgeAtLeast(pod.CreationTimestamp.Time, s.now, natsLogScanMinPodAge) {
+			!k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, s.now, natsLogScanMinPodAge) {
 			continue
 		}
 		scanKeys = append(scanKeys, key)

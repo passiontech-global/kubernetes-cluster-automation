@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -72,24 +73,24 @@ func (n *externalSecretNudge) esStoreReady(es *unstructured.Unstructured) bool {
 // a store. Refs without a name are genuinely absent; generator refs
 // (sourceRef.generatorRef) are not stores and never reach fn.
 func esStoreRefs(es *unstructured.Unstructured, fn func(name, kind string)) {
-	if name, ok := kube.NestedString(
+	if name, ok := k8smeta.NestedString(
 		es.Object, "spec", "secretStoreRef", "name"); ok && name != "" {
-		kind, _ := kube.NestedString(
+		kind, _ := k8smeta.NestedString(
 			es.Object, "spec", "secretStoreRef", "kind")
 		fn(name, kind)
 	}
 	// dataFrom[].sourceRef.storeRef and data[].sourceRef.storeRef are
 	// the same per-entry override shape under two parent lists.
 	for _, field := range []string{"dataFrom", "data"} {
-		entries, _ := kube.NestedSlice(es.Object, "spec", field)
+		entries, _ := k8smeta.NestedSlice(es.Object, "spec", field)
 		for _, e := range entries {
 			m, ok := e.(map[string]any)
 			if !ok {
 				continue
 			}
-			if name, ok := kube.NestedString(
+			if name, ok := k8smeta.NestedString(
 				m, "sourceRef", "storeRef", "name"); ok && name != "" {
-				kind, _ := kube.NestedString(
+				kind, _ := k8smeta.NestedString(
 					m, "sourceRef", "storeRef", "kind")
 				fn(name, kind)
 			}

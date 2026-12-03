@@ -30,6 +30,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -84,21 +85,21 @@ func helmSecret(ns, release string, version int, status string) *corev1.Secret {
 // shared OpDyn table predates them).
 func sprawlDyn(objs ...runtime.Object) dynamic.Interface {
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRArgoAnalysisRun] = "AnalysisRunList"
-	kinds[kube.GVRArgoExperiment] = "ExperimentList"
-	kinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	kinds[k8smeta.GVRArgoAnalysisRun] = "AnalysisRunList"
+	kinds[k8smeta.GVRArgoExperiment] = "ExperimentList"
+	kinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 	return testutil.NewFakeDyn(kinds, objs...)
 }
 
 func TestSprawlGCDeletesDeadOwnerReports(t *testing.T) {
 	// Orphaned: owned by a ReplicaSet that is gone.
-	orphan := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+	orphan := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 		"apps", "vr-orphan", 3*time.Hour, sprawlOwner("ReplicaSet", "gone-rs"))
 	// Live owner: the ReplicaSet exists.
-	liveOwner := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+	liveOwner := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 		"apps", "vr-live", 3*time.Hour, sprawlOwner("ReplicaSet", "live-rs"))
 	// Too young: owner gone but under the orphan window.
-	young := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+	young := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 		"apps", "vr-young", 30*time.Minute, sprawlOwner("ReplicaSet", "gone-rs"))
 	rs := liveReplicaSet("apps", "live-rs")
 	cs := fake.NewSimpleClientset(rs)
@@ -110,12 +111,12 @@ func TestSprawlGCDeletesDeadOwnerReports(t *testing.T) {
 	if !strings.Contains(res.Why, "vulnerabilityreports") {
 		t.Fatalf("why missing report kind: %q", res.Why)
 	}
-	if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
+	if _, err := p.Dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").
 		Get(t.Context(), "vr-orphan", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("dead-owner report should be deleted, err=%v", err)
 	}
 	for _, name := range []string{"vr-live", "vr-young"} {
-		if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
+		if _, err := p.Dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").
 			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("report %s must survive: %v", name, err)
 		}
@@ -144,13 +145,13 @@ func sprawlArgoCR(gvr schema.GroupVersionResource, kind, ns, name string,
 // are GC'd (the Rollouts controller never prunes them); Running ones
 // and records inside the window survive.
 func TestSprawlGCCollectsCompletedAnalysisRuns(t *testing.T) {
-	done := sprawlArgoCR(kube.GVRArgoAnalysisRun, "AnalysisRun",
+	done := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
 		"apps", "ar-done", 3*time.Hour, "Successful")
-	failed := sprawlArgoCR(kube.GVRArgoAnalysisRun, "AnalysisRun",
+	failed := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
 		"apps", "ar-failed", 4*time.Hour, "Failed")
-	running := sprawlArgoCR(kube.GVRArgoAnalysisRun, "AnalysisRun",
+	running := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
 		"apps", "ar-running", 5*time.Hour, "Running")
-	young := sprawlArgoCR(kube.GVRArgoAnalysisRun, "AnalysisRun",
+	young := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun",
 		"apps", "ar-young", 30*time.Minute, "Successful")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(done, failed, running, young))
 	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
@@ -158,13 +159,13 @@ func TestSprawlGCCollectsCompletedAnalysisRuns(t *testing.T) {
 		t.Fatalf("uncollected completed AnalysisRuns must fail: %+v", res)
 	}
 	for _, name := range []string{"ar-done", "ar-failed"} {
-		if _, err := p.Dyn.Resource(kube.GVRArgoAnalysisRun).Namespace("apps").
+		if _, err := p.Dyn.Resource(k8smeta.GVRArgoAnalysisRun).Namespace("apps").
 			Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("completed AnalysisRun %s should be GC'd, err=%v", name, err)
 		}
 	}
 	for _, name := range []string{"ar-running", "ar-young"} {
-		if _, err := p.Dyn.Resource(kube.GVRArgoAnalysisRun).Namespace("apps").
+		if _, err := p.Dyn.Resource(k8smeta.GVRArgoAnalysisRun).Namespace("apps").
 			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("AnalysisRun %s must survive: %v", name, err)
 		}
@@ -174,20 +175,20 @@ func TestSprawlGCCollectsCompletedAnalysisRuns(t *testing.T) {
 // rollout-scale-flap — the same GC covers Experiments: only the terminal phases
 // (Successful/Failed/Error/Inconclusive) age out.
 func TestSprawlGCCollectsCompletedExperiments(t *testing.T) {
-	done := sprawlArgoCR(kube.GVRArgoExperiment, "Experiment",
+	done := sprawlArgoCR(k8smeta.GVRArgoExperiment, "Experiment",
 		"apps", "exp-done", 3*time.Hour, "Inconclusive")
-	running := sprawlArgoCR(kube.GVRArgoExperiment, "Experiment",
+	running := sprawlArgoCR(k8smeta.GVRArgoExperiment, "Experiment",
 		"apps", "exp-running", 3*time.Hour, "Running")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(done, running))
 	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("uncollected completed Experiment must fail: %+v", res)
 	}
-	if _, err := p.Dyn.Resource(kube.GVRArgoExperiment).Namespace("apps").
+	if _, err := p.Dyn.Resource(k8smeta.GVRArgoExperiment).Namespace("apps").
 		Get(t.Context(), "exp-done", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("completed Experiment should be GC'd, err=%v", err)
 	}
-	if _, err := p.Dyn.Resource(kube.GVRArgoExperiment).Namespace("apps").
+	if _, err := p.Dyn.Resource(k8smeta.GVRArgoExperiment).Namespace("apps").
 		Get(t.Context(), "exp-running", metav1.GetOptions{}); err != nil {
 		t.Fatalf("running Experiment must survive: %v", err)
 	}
@@ -662,7 +663,7 @@ func TestSprawlGCKineGaugeScopeSeparate(t *testing.T) {
 	}
 	// A live census object — the counts ledger must hold its
 	// "resource/ns" tuple next to the kine ledger's "kind/ns/name".
-	rep := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+	rep := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 		"apps", "vr-census", 30*time.Minute, sprawlOwner("ReplicaSet", "rs-census"))
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "configmap", "apps", "big-cm")
 	testutil.CleanupMetric(t, apiObjectCountGauge, "vulnerabilityreports", "apps")
@@ -695,9 +696,9 @@ func TestSprawlGCKineGaugeScopeSeparate(t *testing.T) {
 // rolling out) skips without metering; any other failure is metered
 // and reported so the sweep's error accounting stays honest.
 func TestDeleteOrphanReportVerdicts(t *testing.T) {
-	rk := sprawlKindRef{kube.GVRVulnerabilityReport,
+	rk := sprawlKindRef{k8smeta.GVRVulnerabilityReport,
 		"vulnerabilityreport", "vulnerabilityreports"}
-	obj := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+	obj := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 		"apps", "vr-x", time.Hour, nil)
 	dyn := sprawlDyn(obj).(*dynamicfake.FakeDynamicClient)
 	p := &apiObjectSprawlReportGCCheck{Deps: &probefw.Deps{
@@ -706,7 +707,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 	if !p.deleteOrphanReport(t.Context(), logr.Discard(), rk, obj) {
 		t.Fatal("live orphan report delete must succeed")
 	}
-	if _, err := dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
+	if _, err := dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").
 		Get(t.Context(), "vr-x", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("report not deleted: %v", err)
 	}
@@ -722,7 +723,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 				fmt.Errorf("rbac pending"))
 		})
 	if p.deleteOrphanReport(t.Context(), logr.Discard(), rk,
-		sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+		sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 			"apps", "vr-y", time.Hour, nil)) {
 		t.Fatal("forbidden delete must not count as collected")
 	}
@@ -733,7 +734,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 			return true, nil, fmt.Errorf("apiserver down")
 		})
 	if p.deleteOrphanReport(t.Context(), logr.Discard(), rk,
-		sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
+		sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport",
 			"apps", "vr-z", time.Hour, nil)) {
 		t.Fatal("generic delete failure must report false")
 	}
@@ -782,9 +783,9 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 	ownerUIDMismatch := &metav1.OwnerReference{Kind: "Pod", Name: "live-pod", UID: "pod-uid-old", Controller: ptr.To(true)}
 	ownerMissing := &metav1.OwnerReference{Kind: "Pod", Name: "gone-pod", UID: "pod-uid-gone", Controller: ptr.To(true)}
 
-	repLive := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-live", 3*time.Hour, ownerLive)
-	repMismatch := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-mismatch", 3*time.Hour, ownerUIDMismatch)
-	repMissing := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-missing", 3*time.Hour, ownerMissing)
+	repLive := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-live", 3*time.Hour, ownerLive)
+	repMismatch := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-mismatch", 3*time.Hour, ownerUIDMismatch)
+	repMissing := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-missing", 3*time.Hour, ownerMissing)
 
 	cs := fake.NewSimpleClientset(livePod)
 	var podLists int
@@ -800,11 +801,11 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 	if podLists != 1 {
 		t.Fatalf("pods list count = %d, want 1 via sweep snapshot p.Pod", podLists)
 	}
-	if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), "vr-pod-live", metav1.GetOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), "vr-pod-live", metav1.GetOptions{}); err != nil {
 		t.Fatalf("live-pod report must survive: %v", err)
 	}
 	for _, gone := range []string{"vr-pod-mismatch", "vr-pod-missing"} {
-		if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := p.Dyn.Resource(k8smeta.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("orphaned report %s should be deleted, err=%v", gone, err)
 		}
 	}
@@ -814,7 +815,7 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 	csErr.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("pods list failed")
 	})
-	repErr := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-err", 3*time.Hour, ownerMissing)
+	repErr := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-err", 3*time.Hour, ownerMissing)
 	pErr := probetest.NewDeps(csErr, sprawlDyn(repErr))
 	chkErr := NewAPIObjectSprawlReportGCCheck(pErr).(*apiObjectSprawlReportGCCheck)
 	if chkErr.reportOwnerGone(probetest.SweepCtx(t.Context(), pErr), repErr) {

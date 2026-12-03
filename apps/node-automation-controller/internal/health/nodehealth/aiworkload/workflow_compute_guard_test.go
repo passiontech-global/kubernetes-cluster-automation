@@ -21,7 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -113,7 +113,7 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "wf-arch-stuck", wfCompReasonArgoArchiveStuck)); got != 1 {
 			t.Fatalf("expected archiving stuck gauge=1, got %v", got)
 		}
-		listDry, _ := dynDry.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
+		listDry, _ := dynDry.Resource(k8smeta.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
 		if len(listDry.Items) != 502 {
 			t.Fatalf("dry-run must preserve all 502 workflows, got %d", len(listDry.Items))
 		}
@@ -124,11 +124,11 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		pLive := probetest.NewDeps(fake.NewSimpleClientset(), dynLive)
 		probetest.FreezeNow(pLive, now)
 		_ = probetest.Drive(t, t.Context(), pLive, NewWorkflowComputeGuardCheck(pLive).(*wfCompGuardCheck))
-		listLive, _ := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
+		listLive, _ := dynLive.Resource(k8smeta.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
 		if len(listLive.Items) != 492 {
 			t.Fatalf("expected cap 10 workflows deleted (502 -> 492), got %d", len(listLive.Items))
 		}
-		if _, err := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").Get(t.Context(), "wf-arch-stuck", metav1.GetOptions{}); err != nil {
+		if _, err := dynLive.Resource(k8smeta.GVRArgoWorkflow).Namespace("argo").Get(t.Context(), "wf-arch-stuck", metav1.GetOptions{}); err != nil {
 			t.Fatalf("archiving-finalizer workflow must not be deleted: %v", err)
 		}
 	})
@@ -334,7 +334,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		var denyRay bool
 		dyn.PrependReactor("list", "rayservices", func(ktesting.Action) (bool, runtime.Object, error) {
 			if denyRay {
-				return true, nil, apierrors.NewForbidden(kube.GVRRayService.GroupResource(), "", errors.New("forbidden"))
+				return true, nil, apierrors.NewForbidden(k8smeta.GVRRayService.GroupResource(), "", errors.New("forbidden"))
 			}
 			return false, nil, nil
 		})
@@ -351,7 +351,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		}
 
 		// Sweep 2: Workflow recovers while RayService returns 403 -> Workflow gauge must clear.
-		if err := dyn.Tracker().Delete(kube.GVRArgoWorkflow, "argo", "stuck-archive"); err != nil {
+		if err := dyn.Tracker().Delete(k8smeta.GVRArgoWorkflow, "argo", "stuck-archive"); err != nil {
 			t.Fatalf("delete wf: %v", err)
 		}
 		denyRay = true

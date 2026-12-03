@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -239,14 +240,14 @@ func crossplanePodMatchesProvider(p *corev1.Pod, provider string, revToProvider 
 
 func (c *crossplaneResilienceGuardCheck) emitProviderWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	obj *unstructured.Unstructured,
 	provider, reason, detail string,
 ) bool {
 	eventNS := cmp.Or(obj.GetNamespace(), "crossplane-system")
 	cdKey := "crossplane.provider." + provider + "." + reason
 	note := fmt.Sprintf("Crossplane provider %s degraded (%s: %s)", provider, reason, detail)
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: obj.GetAPIVersion(),
@@ -262,7 +263,7 @@ func (c *crossplaneResilienceGuardCheck) emitProviderWarning(
 
 func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	obj *unstructured.Unstructured,
 	provider, kind string,
 	deletingCount int,
@@ -271,7 +272,7 @@ func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 	cdKey := "crossplane.massdelete." + provider + "." + kind
 	note := fmt.Sprintf("Crossplane mass-delete cascade detected: %d %s CRs for provider %s deleting with deletionPolicy != Orphan",
 		deletingCount, kind, provider)
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: obj.GetAPIVersion(),

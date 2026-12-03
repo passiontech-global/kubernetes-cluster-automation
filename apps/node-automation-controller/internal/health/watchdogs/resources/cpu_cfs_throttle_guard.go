@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -354,7 +355,7 @@ func (c *cpuCFSGuardCheck) emitWarning(
 	}
 	note := fmt.Sprintf("Container %s in %s/%s (%s) sustained %.0f%% CPU CFS throttling >=15m",
 		h.container, h.ns, h.podName, workload, h.ratio*100)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, cpuCFSEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, cpuCFSEventCooldown, now, k8sevents.WarningEvent{
 		Namespace:         h.ns,
 		Regarding:         reg,
 		Reason:            cpuCFSEventReason,

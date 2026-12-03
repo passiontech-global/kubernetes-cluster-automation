@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -48,7 +50,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	}
 
 	// Live re-confirm both Cluster and Pod right before destructive writes.
-	liveCR, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).Get(ctx, clusterName, metav1.GetOptions{})
+	liveCR, err := p.Dyn.Resource(k8smeta.GVRCNPGCluster).Namespace(ns).Get(ctx, clusterName, metav1.GetOptions{})
 	if err != nil {
 		heal.RefundGrant(now)
 		if !apierrors.IsNotFound(err) {
@@ -64,7 +66,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			"cluster", ns+"/"+clusterName)
 		return
 	}
-	livePrimary, _ := kube.NestedString(liveCR.Object, "status", "currentPrimary")
+	livePrimary, _ := k8smeta.NestedString(liveCR.Object, "status", "currentPrimary")
 	if cnpgPodIsPrimary(cand.pod, livePrimary) {
 		heal.RefundGrant(now)
 		log.Info("SKIP: target pod became primary on live confirm — aborting reseed",
@@ -151,7 +153,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 				Action: "stamp-cnpg-standby-reseed",
 				Now:    now,
 			}, func(pctx context.Context) error {
-				_, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).
+				_, err := p.Dyn.Resource(k8smeta.GVRCNPGCluster).Namespace(ns).
 					Patch(pctx, clusterName, types.MergePatchType, data, metav1.PatchOptions{})
 				return err
 			})
@@ -162,8 +164,8 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			"cluster", ns+"/"+clusterName)
 	}
 	cnpgStandbyReseedsTotal.WithLabelValues(ns, clusterName).Inc()
-	_ = kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("cnpg-standby-reseed."+clusterName, ns+"/"+clusterName+"/"+livePod.Name, now),
+	_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("cnpg-standby-reseed."+clusterName, ns+"/"+clusterName+"/"+livePod.Name, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "postgresql.cnpg.io/v1",

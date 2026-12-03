@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -123,7 +124,7 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 			ns = ev.Namespace
 		}
 		pk := ns + "/" + ev.InvolvedObject.Name
-		if prev, ok := multiAttachByPod[pk]; !ok || kube.EventTime(ev).After(kube.EventTime(prev)) {
+		if prev, ok := multiAttachByPod[pk]; !ok || k8sevents.EventTime(ev).After(k8sevents.EventTime(prev)) {
 			multiAttachByPod[pk] = ev
 		}
 	}
@@ -199,7 +200,7 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 
 		evAt := multiEv.FirstTimestamp.Time
 		if evAt.IsZero() {
-			evAt = kube.EventTime(multiEv)
+			evAt = k8sevents.EventTime(multiEv)
 		}
 		if !probefw.ConditionAgeOrPersisted(&c.rwoSeen, pvcKey, evAt, now, rwoDeadlockMinAge, rwoKeep, log) {
 			continue
@@ -209,8 +210,8 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 		rwoRep.Flag(rwoRollingUpdateDeadlockGauge, pvcKey, []string{pvc.Namespace, dep.Name, pvc.Name})
 		summaryRep.Find(fmt.Sprintf("pvc/%s (rwo_rollingupdate_deadlock dep=%s)", pvcKey, dep.Name))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "rwo/"+pvcKey,
-			pvcExtEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("rwo-deadlock."+pvc.Name, pvcKey, now),
+			pvcExtEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("rwo-deadlock."+pvc.Name, pvcKey, now),
 				Namespace: pvc.Namespace,
 				Reason:    "RWORollingUpdateDeadlock",
 				Note: fmt.Sprintf(

@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -173,7 +174,7 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	}}
 
 	kinds := testutil.DynListKinds()
-	kinds[kube.GVRLonghornVolume] = "VolumeList"
+	kinds[k8smeta.GVRLonghornVolume] = "VolumeList"
 	dyn := testutil.NewFakeDyn(kinds, lhVol)
 	cs := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
 

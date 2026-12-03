@@ -35,6 +35,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -121,7 +123,7 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var rep, sliceRep probefw.SweepReport
-	rawClaims, err := c.AllUnstructured(ctx, kube.GVRResourceClaim)
+	rawClaims, err := c.AllUnstructured(ctx, k8smeta.GVRResourceClaim)
 	switch {
 	case kube.IsCRDAbsent(err):
 		c.firstSeen.Prune(func(string) bool { return false })
@@ -383,7 +385,7 @@ func (c *draClaimWedgeGuardCheck) emitClaimEvent(
 	reason string,
 ) {
 	cooldownKey := "draclaim." + claim.Namespace + "." + claim.Name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, draClaimEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, draClaimEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: claim.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "resource.k8s.io/v1",
@@ -471,7 +473,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 		Now:           now,
 		BudgetGranted: true,
 	}, func(pctx context.Context) error {
-		_, perr := c.Dyn.Resource(kube.GVRResourceClaim).Namespace(claim.Namespace).
+		_, perr := c.Dyn.Resource(k8smeta.GVRResourceClaim).Namespace(claim.Namespace).
 			Patch(pctx, claim.Name, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 		return perr
 	})
@@ -492,7 +494,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 
 	c.Heals.Stamp(ck, now)
 	draClaimHealsTotal.WithLabelValues("clear_reserved_for").Inc()
-	c.InvalidateUnstructuredGVR(ctx, kube.GVRResourceClaim)
+	c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceClaim)
 	log.Info("PATCH: cleared dead status.reservedFor on wedged ResourceClaim", "claim", claimKey)
 	return true
 }

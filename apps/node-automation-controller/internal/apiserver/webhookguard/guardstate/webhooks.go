@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -219,13 +220,13 @@ func InjectorHealthy(snap *Snapshot) (bool, error) {
 // clientConfig is URL-targeted / malformed. The sweep treats those
 // like the breaker's URL entries: unmeasurable, never flagged.
 func CRDConversionServiceKey(crd *unstructured.Unstructured) (key, ns, name string, ok bool) {
-	strategy, _ := kube.NestedString(crd.Object, "spec", "conversion", "strategy")
+	strategy, _ := k8smeta.NestedString(crd.Object, "spec", "conversion", "strategy")
 	if strategy != "Webhook" {
 		return "", "", "", false
 	}
-	ns, _ = kube.NestedString(crd.Object,
+	ns, _ = k8smeta.NestedString(crd.Object,
 		"spec", "conversion", "webhook", "clientConfig", "service", "namespace")
-	name, _ = kube.NestedString(crd.Object,
+	name, _ = k8smeta.NestedString(crd.Object,
 		"spec", "conversion", "webhook", "clientConfig", "service", "name")
 	if ns == "" || name == "" {
 		return "", "", "", false

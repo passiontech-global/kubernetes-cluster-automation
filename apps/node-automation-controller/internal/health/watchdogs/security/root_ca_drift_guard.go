@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -140,7 +141,7 @@ func runRootCADriftGuard(ctx context.Context, sc *probefw.SweepContext) probefw.
 		var reason, detail string
 		switch {
 		case !ok:
-			if !kube.AgeAtLeast(ns.CreationTimestamp.Time, sc.Now, rootCAMissingMinAge) {
+			if !k8sevents.AgeAtLeast(ns.CreationTimestamp.Time, sc.Now, rootCAMissingMinAge) {
 				continue
 			}
 			reason = rootCAReasonMissing
@@ -174,7 +175,7 @@ func runRootCADriftGuard(ctx context.Context, sc *probefw.SweepContext) probefw.
 			cooldownKey := "root-ca." + ns.Name + "." + reason
 			note := fmt.Sprintf("Namespace %s has drifted %s ConfigMap compared to %s/%s: %s",
 				ns.Name, rootCAConfigMapName, rootCAReferenceNS, rootCAConfigMapName, detail)
-			sc.Events.Emit(ctx, cooldownKey, kube.WarningEvent{
+			sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 				Namespace: ns.Name,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

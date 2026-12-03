@@ -17,13 +17,14 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func (c *autoscalerRunawayBreakerCheck) emitRunawayEvents(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	findings []autoscalerRunawayFinding,
 ) {
 	for _, f := range findings {
@@ -36,7 +37,7 @@ func (c *autoscalerRunawayBreakerCheck) emitRunawayEvents(
 			f.ref.kind, f.ref.ns, f.ref.name, f.ref.scaler,
 			f.minDesired, f.desired, autoscalerSurgeWindow,
 			f.readyPods, f.desired, f.failingPods, f.totalPods)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.ref.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,

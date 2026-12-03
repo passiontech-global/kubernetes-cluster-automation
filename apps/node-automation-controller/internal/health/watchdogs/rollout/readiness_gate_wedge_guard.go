@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -115,7 +116,7 @@ func runReadinessGateWedgeGuard(ctx context.Context, sc *probefw.SweepContext, h
 	return sc.Finish()
 }
 
-func emitReadinessGateEvents(ctx context.Context, em *kube.EventEmitter, findings []readinessGateFinding) {
+func emitReadinessGateEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []readinessGateFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -123,7 +124,7 @@ func emitReadinessGateEvents(ctx context.Context, em *kube.EventEmitter, finding
 		cooldownKey := "readinessgate." + f.pod.Namespace + "." + f.pod.Name + "." + f.gate
 		note := fmt.Sprintf("Pod %s/%s has ContainersReady=True but Ready=False due to unsatisfied readinessGate %q for >=%s",
 			f.pod.Namespace, f.pod.Name, f.gate, readinessGateMinAge)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

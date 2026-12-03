@@ -18,6 +18,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -85,7 +87,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 					Name:       name,
 					UID:        cr.GetUID(),
 				}
-				health, _ := kube.NestedString(cr.Object, "status", "ceph", "health")
+				health, _ := k8smeta.NestedString(cr.Object, "status", "ceph", "health")
 				switch strings.ToUpper(strings.TrimSpace(health)) {
 				case "HEALTH_ERR":
 					addCephFinding(findings, ns, name, distCSICephReasonHealthErr,
@@ -179,7 +181,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			}
 		}
 		cdKey := "distcsi.ceph." + f.ns + "." + f.cluster + "." + f.reason
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, distCSIEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         ref,
 			Reason:            distCSICephEventReason,
@@ -220,7 +222,7 @@ func addCephFinding(findings map[string]cephDegradedFinding, ns, cluster, reason
 }
 
 func hasCephHungMDSDetail(obj map[string]any) bool {
-	details, found := kube.NestedMap(obj, "status", "ceph", "details")
+	details, found := k8smeta.NestedMap(obj, "status", "ceph", "details")
 	if !found {
 		return false
 	}

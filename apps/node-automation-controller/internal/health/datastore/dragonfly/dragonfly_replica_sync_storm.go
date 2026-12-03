@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -118,7 +119,7 @@ func (p *dragonflyReplicaSyncStormCheck) Run(ctx context.Context) probefw.Result
 	}
 
 	// Presence-gate: inspect Dragonfly CRs + Pods BEFORE firing PromQL.
-	crs, crErr := p.AllUnstructured(ctx, kube.GVRDragonfly)
+	crs, crErr := p.AllUnstructured(ctx, k8smeta.GVRDragonfly)
 	downscaled, crWarnErr := kube.DownscaledClusterCRs(ctx, crs, crErr)
 	if crWarnErr != nil {
 		log.Info("WARN: list dragonflies failed — downscaler awareness off",

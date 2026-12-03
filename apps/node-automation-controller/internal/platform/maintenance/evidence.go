@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -122,7 +123,7 @@ func kuredLockHolder(ctx context.Context, cs kubernetes.Interface) (string, erro
 // activeAutopilotPlans returns every live autopilot Plan whose status.state
 // is neither Schedulable nor Completed. An absent CRD returns (nil, nil).
 func activeAutopilotPlans(ctx context.Context, dyn dynamic.Interface) ([]unstructured.Unstructured, error) {
-	plans, err := kube.ListAllUnstructured(ctx, dyn.Resource(kube.AutopilotPlanGVR),
+	plans, err := kube.ListAllUnstructured(ctx, dyn.Resource(k8smeta.AutopilotPlanGVR),
 		metav1.ListOptions{Limit: kube.DefaultListPageSize})
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
@@ -132,7 +133,7 @@ func activeAutopilotPlans(ctx context.Context, dyn dynamic.Interface) ([]unstruc
 	}
 	var active []unstructured.Unstructured
 	for i := range plans.Items {
-		state, _ := kube.NestedString(plans.Items[i].Object, "status", "state")
+		state, _ := k8smeta.NestedString(plans.Items[i].Object, "status", "state")
 		if state != "Schedulable" && state != "Completed" {
 			active = append(active, plans.Items[i])
 		}
@@ -159,8 +160,8 @@ func listLiveMedik8s(ctx context.Context, dyn dynamic.Interface,
 		obj := &items.Items[i]
 		// A NodeMaintenance reporting Succeeded is the completed record
 		// awaiting deletion — the cordon+drain already finished.
-		if gvr == kube.GVRNodeMaintenance {
-			if phase, _ := kube.NestedString(obj.Object, "status", "phase"); phase == "Succeeded" {
+		if gvr == k8smeta.GVRNodeMaintenance {
+			if phase, _ := k8smeta.NestedString(obj.Object, "status", "phase"); phase == "Succeeded" {
 				continue
 			}
 		}
@@ -193,7 +194,7 @@ func AutopilotPlanEvidence(ctx context.Context, dyn dynamic.Interface) ([]string
 	}
 	var ev []string
 	for i := range plans {
-		state, _ := kube.NestedString(plans[i].Object, "status", "state")
+		state, _ := k8smeta.NestedString(plans[i].Object, "status", "state")
 		ev = append(ev, fmt.Sprintf("autopilot plan %s state=%s",
 			plans[i].GetName(), state))
 	}
@@ -226,7 +227,7 @@ func medik8sRemediationEvidence(ctx context.Context, dyn dynamic.Interface,
 		return nil, errors.New("no dynamic client — medik8s remediation check unverifiable (maintenance mutex)")
 	}
 	var ev []string
-	for _, gvr := range kube.Medik8sRemediationGVRs {
+	for _, gvr := range k8smeta.Medik8sRemediationGVRs {
 		items, err := listLiveMedik8s(ctx, dyn, gvr, now)
 		if err != nil {
 			return nil, fmt.Errorf("list %s.%s (maintenance mutex): %w", gvr.Resource, gvr.Group, err)

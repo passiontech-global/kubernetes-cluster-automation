@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -111,7 +112,7 @@ func (n *externalSecretNudge) buildSecretIndex(ctx context.Context,
 	n.secretIndex = map[string]secretMeta{}
 	n.secretIndexOK = map[string]bool{}
 	for ns := range namespaces {
-		items, err := kube.ListPartialOrFallback(ctx, n.meta, n.cs, n.dyn,
+		items, err := k8smeta.ListPartialOrFallback(ctx, n.meta, n.cs, n.dyn,
 			secretGVR, ns,
 			metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize})
 		if err != nil {

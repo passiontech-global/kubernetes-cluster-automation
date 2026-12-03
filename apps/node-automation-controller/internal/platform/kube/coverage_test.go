@@ -7,13 +7,11 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
-	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -21,34 +19,6 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-func TestEmitWarningEvent(t *testing.T) {
-	cs := fake.NewSimpleClientset()
-	now := time.Unix(1700000000, 0).UTC()
-	err := EmitWarningEvent(context.Background(), cs, WarningEvent{
-		Namespace:         "default",
-		Name:              "warn-1",
-		Reason:            "ZoneStarvation",
-		Note:              "zone-a has no endpoints",
-		ReportingInstance: "ctrl-0",
-		Now:               now,
-		Regarding: corev1.ObjectReference{
-			Kind:      "Service",
-			Namespace: "default",
-			Name:      "web",
-		},
-	})
-	if err != nil {
-		t.Fatalf("EmitWarningEvent: %v", err)
-	}
-	ev, err := cs.EventsV1().Events("default").Get(context.Background(), "warn-1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Get event: %v", err)
-	}
-	if ev.Reason != "ZoneStarvation" || ev.Type != corev1.EventTypeWarning || ev.ReportingController != "node-automation-controller" {
-		t.Fatalf("unexpected event: %+v", ev)
-	}
-}
 
 func TestCoreRESTClient(t *testing.T) {
 	if _, ok := CoreRESTClient(nil); ok {
@@ -201,35 +171,5 @@ func TestSweepOverlayPVCTombstonesAndNodeLookup(t *testing.T) {
 	}
 	if n, err := fn(ctx, "n1"); err != nil || n != wantNode {
 		t.Fatalf("lookup(n1) = (%v,%v)", n, err)
-	}
-}
-
-func TestNestedTimeAndNestedStatusTimeOrCreated(t *testing.T) {
-	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	u := &unstructured.Unstructured{
-		Object: map[string]any{
-			"status": map[string]any{
-				"badTime":  "not-rfc3339",
-				"goodTime": "2026-02-03T04:05:06Z",
-			},
-		},
-	}
-	u.SetCreationTimestamp(metav1.NewTime(created))
-
-	if _, ok := NestedTime(u.Object, "status", "missing"); ok {
-		t.Fatal("expected missing time to return false")
-	}
-	if _, ok := NestedTime(u.Object, "status", "badTime"); ok {
-		t.Fatal("expected invalid time to return false")
-	}
-	if got, ok := NestedTime(u.Object, "status", "goodTime"); !ok || got.Month() != time.February {
-		t.Fatalf("NestedTime = (%v,%v)", got, ok)
-	}
-
-	if got := NestedStatusTimeOrCreated(u, "badTime", "goodTime"); got.Month() != time.February {
-		t.Fatalf("NestedStatusTimeOrCreated = %v, want Feb", got)
-	}
-	if got := NestedStatusTimeOrCreated(u, "badTime", "missing"); !got.Equal(created) {
-		t.Fatalf("NestedStatusTimeOrCreated fallback = %v, want %v", got, created)
 	}
 }

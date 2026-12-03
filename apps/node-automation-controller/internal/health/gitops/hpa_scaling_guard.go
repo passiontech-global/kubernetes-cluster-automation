@@ -38,6 +38,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -350,9 +351,9 @@ func (p *hpaScalingGuardCheck) emitHPAEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameHPAScalingGuard, "event")
-	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, hpaUnhealthyMinAge, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, hpaUnhealthyMinAge, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "hpa-scaling-guard-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -401,8 +402,8 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 	maxRep.Flag(hpaMaxReplicasSaturatedGauge, key, []string{ns, name})
 	summaryRep.Find(key + "(max_replicas_saturated)")
 	ck := probefw.SelfHealKey(CheckNameHPAScalingGuard, "maxsat/"+key)
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.maxSaturatedEvents, ck, hpaMaxSaturatedEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("hpa-max-sat."+name, key, now),
+	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.maxSaturatedEvents, ck, hpaMaxSaturatedEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("hpa-max-sat."+name, key, now),
 		Namespace: ns,
 		Reason:    "HPAMaxReplicasSaturated",
 		Note: fmt.Sprintf("HPA %s pinned at currentReplicas == maxReplicas (%d) with ScalingLimited=True >=%s",

@@ -1,7 +1,7 @@
 // crdspec.go — canonical catalog of every CRD/dynamic-client GVR alongside
-// its Kubernetes Kind and ListKind. Both internal/platform/kube (GVR registry)
+// its Kubernetes Kind and ListKind. Both internal/platform/k8smeta (GVR registry)
 // and internal/platform/testhelp (dynamic client fake) consume this leaf package
-// so kube's internal tests can keep importing testhelp without an import cycle.
+// so k8smeta's internal tests can keep importing testhelp without an import cycle.
 package crdspec
 
 import "k8s.io/apimachinery/pkg/runtime/schema"
@@ -24,7 +24,7 @@ var CustomResourceDefinitionGVR = schema.GroupVersionResource{
 
 // Specs is the single canonical table of every CRD/dynamic-client GVR and its
 // Kind/ListKind pair. AST completeness tests in internal/platform/testhelp
-// verify that every exported GVR in kube/gvr.go appears here.
+// verify that every exported GVR in k8smeta/gvr.go appears here.
 var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"}, Kind: "APIService", ListKind: "APIServiceList"},
 	{GVR: CustomResourceDefinitionGVR, Kind: "CustomResourceDefinition", ListKind: "CustomResourceDefinitionList"},

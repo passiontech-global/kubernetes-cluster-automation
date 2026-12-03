@@ -30,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -112,7 +113,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 		// for the whole sweep.
 		err = kube.ListEach(ctx,
 			metav1.ListOptions{Limit: crdAuditPageSize},
-			kube.DynamicPage(a.dyn.Resource(kube.GVRCustomResourceDefinition)),
+			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRCustomResourceDefinition)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					crd := &page[i]
@@ -140,7 +141,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	if a.dyn != nil {
 		if err := kube.ListEach(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
-			kube.DynamicPage(a.dyn.Resource(kube.GVRAPIService)),
+			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
 					entry, ok := apiServiceCAEntry(&page[i])
@@ -323,7 +324,7 @@ func (a *certDriftAuditor) certSecretNameUncached(ctx context.Context, ns, certN
 			"cert", ns+"/"+certName)
 		return "", false
 	}
-	if sn, ok := kube.NestedString(
+	if sn, ok := k8smeta.NestedString(
 		cert.Object, "spec", "secretName"); ok && sn != "" {
 		return sn, true
 	}
@@ -408,12 +409,12 @@ func validatingEntries(ws []admissionv1.ValidatingWebhook) []webhookEntry {
 // outage signature. The bundle decodes from base64 — []byte fields
 // serialize that way through the apiserver's JSON.
 func crdConversionEntry(crd *unstructured.Unstructured) (webhookEntry, bool) {
-	strategy, _ := kube.NestedString(crd.Object, "spec", "conversion", "strategy")
+	strategy, _ := k8smeta.NestedString(crd.Object, "spec", "conversion", "strategy")
 	if strategy != "Webhook" {
 		return webhookEntry{}, false
 	}
 	e := webhookEntry{name: "conversion", fail: true}
-	if b64, ok := kube.NestedString(crd.Object,
+	if b64, ok := k8smeta.NestedString(crd.Object,
 		"spec", "conversion", "webhook", "clientConfig", "caBundle"); ok && b64 != "" {
 		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
@@ -425,9 +426,9 @@ func crdConversionEntry(crd *unstructured.Unstructured) (webhookEntry, bool) {
 			e.caBundle = raw
 		}
 	}
-	ns, _ := kube.NestedString(crd.Object,
+	ns, _ := k8smeta.NestedString(crd.Object,
 		"spec", "conversion", "webhook", "clientConfig", "service", "namespace")
-	name, _ := kube.NestedString(crd.Object,
+	name, _ := k8smeta.NestedString(crd.Object,
 		"spec", "conversion", "webhook", "clientConfig", "service", "name")
 	if ns != "" && name != "" {
 		e.service = &admissionv1.ServiceReference{Namespace: ns, Name: name}
@@ -486,16 +487,16 @@ func apiServiceCAEntry(u *unstructured.Unstructured) (webhookEntry, bool) {
 	if u.GetDeletionTimestamp() != nil {
 		return webhookEntry{}, false
 	}
-	svcMap, hasSvc := kube.NestedMap(u.Object, "spec", "service")
+	svcMap, hasSvc := k8smeta.NestedMap(u.Object, "spec", "service")
 	if !hasSvc || len(svcMap) == 0 {
 		return webhookEntry{}, false
 	}
-	insecure, _ := kube.NestedBool(u.Object, "spec", "insecureSkipTLSVerify")
+	insecure, _ := k8smeta.NestedBool(u.Object, "spec", "insecureSkipTLSVerify")
 	if insecure {
 		return webhookEntry{}, false
 	}
-	ns, _ := kube.NestedString(svcMap, "namespace")
-	name, _ := kube.NestedString(svcMap, "name")
+	ns, _ := k8smeta.NestedString(svcMap, "namespace")
+	name, _ := k8smeta.NestedString(svcMap, "name")
 	if ns == "" || name == "" {
 		return webhookEntry{}, false
 	}
@@ -504,7 +505,7 @@ func apiServiceCAEntry(u *unstructured.Unstructured) (webhookEntry, bool) {
 		service: &admissionv1.ServiceReference{Namespace: ns, Name: name},
 		fail:    true,
 	}
-	if b64, ok := kube.NestedString(u.Object, "spec", "caBundle"); ok && b64 != "" {
+	if b64, ok := k8smeta.NestedString(u.Object, "spec", "caBundle"); ok && b64 != "" {
 		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			logf.Log.Info("skip: APIService caBundle is not valid base64",

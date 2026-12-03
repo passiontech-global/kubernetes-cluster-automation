@@ -40,6 +40,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -212,7 +214,7 @@ func (c *distCSILockGuardCheck) scanCephRBDLocks(
 			continue
 		}
 		evTime := distCSIEventTime(ev)
-		if !evTime.IsZero() && kube.AgeAtLeast(evTime, now, distCSIEventLookback) {
+		if !evTime.IsZero() && k8sevents.AgeAtLeast(evTime, now, distCSIEventLookback) {
 			continue
 		}
 		if !distCSIRBDLockRe.MatchString(ev.Message) {
@@ -277,7 +279,7 @@ func (c *distCSILockGuardCheck) scanCephRBDLocks(
 			[]string{pod.Namespace, "Pod", pod.Name, distCSIReasonCephRBDLocked},
 			fmt.Sprintf("Pod %s stuck ContainerCreating >=%s (Ceph RBD lock; oldNode=%s:%s)", podKey, distCSIPodStuckMinAge, oldNode, oldState))
 
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.pod."+podKey, distCSIEventCooldown, now, kube.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.pod."+podKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -383,7 +385,7 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 	if c.Dyn == nil {
 		return false
 	}
-	vols, err := c.SafeAllUnstructured(ctx, kube.GVRLonghornVolume)
+	vols, err := c.SafeAllUnstructured(ctx, k8smeta.GVRLonghornVolume)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return false
@@ -404,11 +406,11 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			continue
 		}
 		ns, name := v.GetNamespace(), v.GetName()
-		robustness, _ := kube.NestedString(v.Object, "status", "robustness")
-		stateVal, _ := kube.NestedString(v.Object, "status", "state")
-		nodeID, _ := kube.NestedString(v.Object, "status", "currentNodeID")
+		robustness, _ := k8smeta.NestedString(v.Object, "status", "robustness")
+		stateVal, _ := k8smeta.NestedString(v.Object, "status", "state")
+		nodeID, _ := k8smeta.NestedString(v.Object, "status", "currentNodeID")
 		if nodeID == "" {
-			nodeID, _ = kube.NestedString(v.Object, "spec", "nodeID")
+			nodeID, _ = k8smeta.NestedString(v.Object, "spec", "nodeID")
 		}
 		nodeState := distCSIOldNodeStateUnknown
 		if nodeID != "" {
@@ -420,10 +422,10 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornFaulted,
 				[]string{ns, "Volume", name, distCSIReasonLonghornFaulted},
 				fmt.Sprintf("Longhorn Volume %s/%s robustness=faulted (node=%s:%s)", ns, name, nodeID, nodeState))
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.faulted."+ns+"."+name, distCSIEventCooldown, now, kube.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.faulted."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
-					APIVersion: kube.GVRLonghornVolume.GroupVersion().String(),
+					APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
 					Kind:       "Volume",
 					Namespace:  ns,
 					Name:       name,
@@ -443,10 +445,10 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornAttach,
 				[]string{ns, "Volume", name, distCSIReasonLonghornAttach},
 				fmt.Sprintf("Longhorn Volume %s/%s state=attaching >=%s (node=%s:%s)", ns, name, distCSILonghornAttachMinAge, nodeID, nodeState))
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.attach."+ns+"."+name, distCSIEventCooldown, now, kube.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.attach."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
-					APIVersion: kube.GVRLonghornVolume.GroupVersion().String(),
+					APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
 					Kind:       "Volume",
 					Namespace:  ns,
 					Name:       name,

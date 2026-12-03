@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -205,8 +206,8 @@ func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
 	}
 	if evicted {
 		metrics.CFTunnelGatewaySyncHealsTotal.WithLabelValues(w.namespace, "evict-pod").Inc()
-		_ = kube.EmitWarningEvent(ctx, w.cs, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("cf-gateway-sync-heal."+target.Name, w.namespace+"/"+target.Name, now),
+		_ = k8sevents.EmitWarningEvent(ctx, w.cs, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("cf-gateway-sync-heal."+target.Name, w.namespace+"/"+target.Name, now),
 			Namespace: w.namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

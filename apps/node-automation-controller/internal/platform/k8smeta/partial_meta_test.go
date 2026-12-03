@@ -1,6 +1,6 @@
 // partial_meta_test.go — unit tests for ListPartialOrFallback, its
 // metaUnsupported / dynamic / typed fallback chain, and partialFromUnstructured.
-package kube
+package k8smeta
 
 import (
 	"context"

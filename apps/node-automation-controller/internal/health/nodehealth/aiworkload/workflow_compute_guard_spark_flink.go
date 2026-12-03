@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -68,7 +69,7 @@ func (c *wfCompGuardCheck) evaluateSparks(
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	var findings []wfCompFinding
 	var cands []wfCompOrphanPodCand
-	apiVer := kube.GVRSparkApplication.GroupVersion().String()
+	apiVer := k8smeta.GVRSparkApplication.GroupVersion().String()
 
 	for i := range sparks {
 		app := &sparks[i]
@@ -76,8 +77,8 @@ func (c *wfCompGuardCheck) evaluateSparks(
 			continue
 		}
 		ns, name := app.GetNamespace(), app.GetName()
-		appState, _ := kube.NestedString(app.Object, "status", "applicationState", "state")
-		appID, _ := kube.NestedString(app.Object, "status", "sparkApplicationId")
+		appState, _ := k8smeta.NestedString(app.Object, "status", "applicationState", "state")
+		appID, _ := k8smeta.NestedString(app.Object, "status", "sparkApplicationId")
 		crTerminal := wfCompIsSparkTerminalState(appState)
 
 		var driverPod *corev1.Pod
@@ -125,7 +126,7 @@ func (c *wfCompGuardCheck) evaluateSparks(
 		for _, ex := range executors {
 			cands = append(cands, wfCompOrphanPodCand{
 				pod:        ex,
-				ownerGVR:   kube.GVRSparkApplication,
+				ownerGVR:   k8smeta.GVRSparkApplication,
 				ownerNS:    ns,
 				ownerName:  name,
 				driverPodN: driverPodName,
@@ -145,7 +146,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	var findings []wfCompFinding
 	var cands []wfCompOrphanPodCand
-	apiVer := kube.GVRFlinkDeployment.GroupVersion().String()
+	apiVer := k8smeta.GVRFlinkDeployment.GroupVersion().String()
 
 	for i := range flinks {
 		fd := &flinks[i]
@@ -153,8 +154,8 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			continue
 		}
 		ns, name := fd.GetNamespace(), fd.GetName()
-		jmStatus, _ := kube.NestedString(fd.Object, "status", "jobManagerDeploymentStatus")
-		jobState, _ := kube.NestedString(fd.Object, "status", "jobStatus", "state")
+		jmStatus, _ := k8smeta.NestedString(fd.Object, "status", "jobManagerDeploymentStatus")
+		jobState, _ := k8smeta.NestedString(fd.Object, "status", "jobStatus", "state")
 
 		var jmPod *corev1.Pod
 		var tmPods []*corev1.Pod
@@ -195,7 +196,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 				for _, tm := range tmPods {
 					cands = append(cands, wfCompOrphanPodCand{
 						pod:        tm,
-						ownerGVR:   kube.GVRFlinkDeployment,
+						ownerGVR:   k8smeta.GVRFlinkDeployment,
 						ownerNS:    ns,
 						ownerName:  name,
 						isFlink:    true,
@@ -205,7 +206,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 		}
 
-		if errStr, ok := kube.NestedString(fd.Object, "status", "error"); ok &&
+		if errStr, ok := k8smeta.NestedString(fd.Object, "status", "error"); ok &&
 			strings.Contains(strings.ToLower(errStr), "checkpoint") {
 			findings = append(findings, wfCompFinding{
 				apiVersion: cmp.Or(fd.GetAPIVersion(), apiVer),
@@ -248,7 +249,7 @@ func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
 	}
 
 	var out []wfCompFinding
-	apiVer := kube.GVRFlinkDeployment.GroupVersion().String()
+	apiVer := k8smeta.GVRFlinkDeployment.GroupVersion().String()
 	for _, s := range res.Samples {
 		if s.Value < wfCompFlinkFailCheckpointThresh {
 			continue
@@ -358,13 +359,13 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 		return apierrors.IsNotFound(err)
 	}
 	if !cand.isFlink {
-		st, _ := kube.NestedString(cr.Object, "status", "applicationState", "state")
+		st, _ := k8smeta.NestedString(cr.Object, "status", "applicationState", "state")
 		if wfCompIsSparkTerminalState(st) {
 			return true
 		}
 	} else {
-		jmStatus, _ := kube.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
-		jobState, _ := kube.NestedString(cr.Object, "status", "jobStatus", "state")
+		jmStatus, _ := k8smeta.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
+		jobState, _ := k8smeta.NestedString(cr.Object, "status", "jobStatus", "state")
 		if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 			return true
 		}
@@ -407,7 +408,7 @@ func wfCompIsFlinkJMOrJobDead(jmStatus, jobState string) bool {
 }
 
 func wfCompSparkOrphanSince(app *unstructured.Unstructured, driver *corev1.Pod, ex *corev1.Pod) time.Time {
-	if s, ok := kube.NestedString(app.Object, "status", "terminationTime"); ok && s != "" {
+	if s, ok := k8smeta.NestedString(app.Object, "status", "terminationTime"); ok && s != "" {
 		if t, err := time.Parse(time.RFC3339, s); err == nil {
 			return t
 		}

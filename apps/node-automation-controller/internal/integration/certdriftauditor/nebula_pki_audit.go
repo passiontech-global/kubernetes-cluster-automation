@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -139,8 +140,8 @@ func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 	}
 
 	metrics.NebulaCertRotatorTriggersTotal.Inc()
-	_ = kube.EmitWarningEvent(ctx, a.cs, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("nebula-rotator-trigger."+liveCJ.Name, ledgerKey+"/"+job.Name, now),
+	_ = k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("nebula-rotator-trigger."+liveCJ.Name, ledgerKey+"/"+job.Name, now),
 		Namespace: nebulaPKINamespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "batch/v1",

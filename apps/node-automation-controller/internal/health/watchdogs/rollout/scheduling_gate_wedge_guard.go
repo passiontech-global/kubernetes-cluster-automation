@@ -27,6 +27,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -92,7 +93,7 @@ func runSchedulingGateWedgeGuard(ctx context.Context, sc *probefw.SweepContext, 
 
 		persisted := false
 		if !pod.CreationTimestamp.IsZero() {
-			persisted = kube.AgeAtLeast(pod.CreationTimestamp.Time, sc.Now, schedulingGateMinAge)
+			persisted = k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, sc.Now, schedulingGateMinAge)
 		} else {
 			fsKey := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
 			persisted = sc.Persisted(fsKey)
@@ -136,7 +137,7 @@ func runSchedulingGateWedgeGuard(ctx context.Context, sc *probefw.SweepContext, 
 	return sc.Finish()
 }
 
-func emitSchedulingGateEvents(ctx context.Context, em *kube.EventEmitter, findings []schedulingGateFinding) {
+func emitSchedulingGateEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []schedulingGateFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -144,7 +145,7 @@ func emitSchedulingGateEvents(ctx context.Context, em *kube.EventEmitter, findin
 		cooldownKey := "schedgate." + f.pod.Namespace + "." + f.pod.Name
 		note := fmt.Sprintf("Pod %s/%s stuck Pending for >=%s due to schedulingGates [%s]",
 			f.pod.Namespace, f.pod.Name, schedulingGateMinAge, strings.Join(f.gates, ", "))
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

@@ -24,6 +24,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -62,7 +64,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 	var findings []capiControlFinding
 
 	// 1. MachineHealthCheck RemediationAllowed=False >= 15m.
-	mhcs, mhcAvail, mhcBlocked := c.ListOptionalCRD(ctx, log, kube.GVRCAPIMachineHealthCheck, probefw.OptionalCRDOpts{
+	mhcs, mhcAvail, mhcBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRCAPIMachineHealthCheck, probefw.OptionalCRDOpts{
 		Kind:       "MachineHealthCheck",
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
@@ -97,7 +99,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 	}
 
 	// 2. KubeadmControlPlane readyReplicas < replicas or updatedReplicas < replicas >= 30m.
-	kcps, kcpAvail, kcpBlocked := c.ListOptionalCRD(ctx, log, kube.GVRKubeadmControlPlane, probefw.OptionalCRDOpts{
+	kcps, kcpAvail, kcpBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRKubeadmControlPlane, probefw.OptionalCRDOpts{
 		Kind:       "KubeadmControlPlane",
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
@@ -113,12 +115,12 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 			if u.GetDeletionTimestamp() != nil || strings.EqualFold(u.GetAnnotations()[nodeClaimCAPIPausedAnno], "true") {
 				continue
 			}
-			desired, hasReplicas := kube.NestedInt64(u.Object, "spec", "replicas")
+			desired, hasReplicas := k8smeta.NestedInt64(u.Object, "spec", "replicas")
 			if !hasReplicas || desired <= 0 {
 				continue
 			}
-			ready, _ := kube.NestedInt64(u.Object, "status", "readyReplicas")
-			updated, _ := kube.NestedInt64(u.Object, "status", "updatedReplicas")
+			ready, _ := k8smeta.NestedInt64(u.Object, "status", "readyReplicas")
+			updated, _ := k8smeta.NestedInt64(u.Object, "status", "updatedReplicas")
 			var reason string
 			switch {
 			case ready < desired:
@@ -167,7 +169,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 			continue
 		}
 		cdKey := "capictrl." + f.kind + "." + ns + "." + f.obj.GetName() + "." + f.reason
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVer,
@@ -195,7 +197,7 @@ type capiCondInfo struct {
 }
 
 func capiCondition(u *unstructured.Unstructured, wantType string) (capiCondInfo, bool) {
-	rawConds, ok := kube.NestedSlice(u.Object, "status", "conditions")
+	rawConds, ok := k8smeta.NestedSlice(u.Object, "status", "conditions")
 	if !ok {
 		return capiCondInfo{}, false
 	}
@@ -204,14 +206,14 @@ func capiCondition(u *unstructured.Unstructured, wantType string) (capiCondInfo,
 		if !ok {
 			continue
 		}
-		t, _ := kube.NestedString(cm, "type")
+		t, _ := k8smeta.NestedString(cm, "type")
 		if t != wantType {
 			continue
 		}
-		st, _ := kube.NestedString(cm, "status")
-		reason, _ := kube.NestedString(cm, "reason")
-		msg, _ := kube.NestedString(cm, "message")
-		tsStr, _ := kube.NestedString(cm, "lastTransitionTime")
+		st, _ := k8smeta.NestedString(cm, "status")
+		reason, _ := k8smeta.NestedString(cm, "reason")
+		msg, _ := k8smeta.NestedString(cm, "message")
+		tsStr, _ := k8smeta.NestedString(cm, "lastTransitionTime")
 		since, _ := time.Parse(time.RFC3339, tsStr)
 		return capiCondInfo{status: st, reason: reason, message: msg, since: since}, true
 	}
@@ -344,7 +346,7 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 
 			eventNS := cmp.Or(ns, "kube-system")
 			cdKey := "capi.paused." + target.kind + "." + ns + "." + name
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: eventNS,
 				Regarding: corev1.ObjectReference{
 					APIVersion: target.gvr.GroupVersion().String(),
@@ -414,7 +416,7 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 		if ev.Type != "" && ev.Type != corev1.EventTypeWarning {
 			continue
 		}
-		d := now.Sub(kube.EventTime(ev))
+		d := now.Sub(k8sevents.EventTime(ev))
 		if d < 0 || d > nodeClaimCloudQuotaEventWindow {
 			continue
 		}
@@ -455,7 +457,7 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	}
 	slices.Sort(keys)
 
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, nodeClaimEventCooldown, nodeClaimCloudQuotaMaxBatchEmit, cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, nodeClaimEventCooldown, nodeClaimCloudQuotaMaxBatchEmit, cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard), now)
 	for _, k := range keys {
 		h := hits[k]
 		quotaRep.Flag(cloudNetworkQuotaExhaustedGauge, k, []string{h.ns, h.kind, h.name, h.reason})
@@ -465,7 +467,7 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 			continue
 		}
 		cdKey := "cloudquota." + h.ns + "." + h.kind + "." + h.name + "." + h.reason
-		em.Emit(ctx, cdKey, kube.WarningEvent{
+		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace: h.ns,
 			Regarding: h.regarding,
 			Reason:    nodeClaimCloudQuotaEventReason,

@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -46,7 +47,7 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 	if err != nil {
 		return nil, err
 	}
-	crs, err := d.AllUnstructured(ctx, kube.GVRRabbitMQCluster)
+	crs, err := d.AllUnstructured(ctx, k8smeta.GVRRabbitMQCluster)
 	downscaled, err := kube.DownscaledClusterCRs(ctx, crs, err)
 	if err != nil {
 		log.Info("WARN: list rabbitmqclusters failed — downscaler awareness off",

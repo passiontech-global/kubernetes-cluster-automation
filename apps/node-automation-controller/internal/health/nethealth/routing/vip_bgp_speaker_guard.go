@@ -47,6 +47,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -335,8 +336,8 @@ func (c *vipBGPSpeakerGuardCheck) recordDegraded(
 	}
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 		probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, "ev/"+key),
-		vipBGPEventCooldown, now, kube.WarningEvent{
-			Name:              kube.TruncatedEventName("vip-speaker-"+component, key, now),
+		vipBGPEventCooldown, now, k8sevents.WarningEvent{
+			Name:              k8sevents.TruncatedEventName("vip-speaker-"+component, key, now),
 			Namespace:         evNs,
 			Reason:            vipBGPEventReason,
 			Note:              fmt.Sprintf("VIP/BGP speaker %s on %s degraded: %s", component, nodeLabel, reason),

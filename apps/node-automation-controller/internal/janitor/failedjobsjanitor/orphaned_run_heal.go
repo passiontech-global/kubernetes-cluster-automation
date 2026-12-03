@@ -28,6 +28,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -66,8 +68,8 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 					if r.GetDeletionTimestamp() != nil || runTerminal(r) || runAlreadyCancelled(r, rk.kind) {
 						continue
 					}
-					startAt, ok := kube.NestedTime(r.Object, "status", "startTime")
-					if !ok || !kube.AgeAtLeast(startAt, now, orphanedRunMinAge) {
+					startAt, ok := k8smeta.NestedTime(r.Object, "status", "startTime")
+					if !ok || !k8sevents.AgeAtLeast(startAt, now, orphanedRunMinAge) {
 						continue
 					}
 					cp := r.DeepCopy()
@@ -197,7 +199,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 
 		firstSeen, seen := j.orphanFirstSeen.Observe(ledgerKey, now)
-		if !seen || !kube.AgeAtLeast(firstSeen, now, orphanedRunMinAge) {
+		if !seen || !k8sevents.AgeAtLeast(firstSeen, now, orphanedRunMinAge) {
 			continue
 		}
 
@@ -214,8 +216,8 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
-		liveStart, ok := kube.NestedTime(liveRun.Object, "status", "startTime")
-		if !ok || !kube.AgeAtLeast(liveStart, now, orphanedRunMinAge) {
+		liveStart, ok := k8smeta.NestedTime(liveRun.Object, "status", "startTime")
+		if !ok || !k8sevents.AgeAtLeast(liveStart, now, orphanedRunMinAge) {
 			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
@@ -292,8 +294,8 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		j.orphanFirstSeen.Forget(ledgerKey)
 		healed++
 		metrics.OrphanedRunsCancelledTotal.WithLabelValues(c.kind, c.ns).Inc()
-		_ = kube.EmitWarningEvent(ctx, j.cs, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("orphan-run-cancel."+c.name, ledgerKey, now),
+		_ = k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("orphan-run-cancel."+c.name, ledgerKey, now),
 			Namespace: c.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: liveRun.GetAPIVersion(),
@@ -321,10 +323,10 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 
 func runAlreadyCancelled(r *unstructured.Unstructured, kind string) bool {
 	if kind == "buildrun" {
-		state, _ := kube.NestedString(r.Object, "spec", "state")
+		state, _ := k8smeta.NestedString(r.Object, "spec", "state")
 		return state == "Cancelled"
 	}
-	status, _ := kube.NestedString(r.Object, "spec", "status")
+	status, _ := k8smeta.NestedString(r.Object, "spec", "status")
 	return status == "Cancelled" || status == "CancelledRunFinally" || status == "StoppedRunFinally"
 }
 
@@ -406,14 +408,14 @@ func runIsOrphaned(
 	lastReason := "terminal_backing_pods"
 	for _, p := range backing {
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			if finishedAt, ok := terminalPodFinishedAt(p); ok && !kube.AgeAtLeast(finishedAt, now, orphanedRunMinAge) {
+			if finishedAt, ok := terminalPodFinishedAt(p); ok && !k8sevents.AgeAtLeast(finishedAt, now, orphanedRunMinAge) {
 				// Terminal backing pod just finished (<20m): PipelineRun may be between sequential Tasks.
 				return false, ""
 			}
 			continue
 		}
 		if p.DeletionTimestamp != nil {
-			if !kube.AgeAtLeast(p.DeletionTimestamp.Time, now, orphanedRunMinAge) {
+			if !k8sevents.AgeAtLeast(p.DeletionTimestamp.Time, now, orphanedRunMinAge) {
 				return false, ""
 			}
 			continue
@@ -426,7 +428,7 @@ func runIsOrphaned(
 				}
 			}
 		}
-		if p.Status.Phase == corev1.PodPending && kube.AgeAtLeast(p.CreationTimestamp.Time, now, orphanedRunMinAge) {
+		if p.Status.Phase == corev1.PodPending && k8sevents.AgeAtLeast(p.CreationTimestamp.Time, now, orphanedRunMinAge) {
 			if pvcDeadReason := pendingPodDeadNodePVCReason(p, nodesByName, pvcsByKey, pvsByName); pvcDeadReason != "" {
 				lastReason = "pending_pvc_on_" + pvcDeadReason
 				continue

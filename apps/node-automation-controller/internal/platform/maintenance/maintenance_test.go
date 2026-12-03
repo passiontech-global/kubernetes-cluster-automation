@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -42,7 +43,7 @@ func maintenanceDynFake(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 // at all (a brand-new Plan before the controller writes one).
 func maintenancePlan(name, state string) *unstructured.Unstructured {
 	u := testhelp.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", name, nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", name, nil)
 	if state != "" {
 		u.Object["status"] = map[string]any{"state": state}
 	}
@@ -242,13 +243,13 @@ func TestMaintenanceActiveMedik8sRemediation(t *testing.T) {
 		held bool
 	}{
 		{"self-node-remediation", []runtime.Object{remObj(
-			kube.GVRSelfNodeRemediation, "SelfNodeRemediation", "medik8s", "w1-snr", "")}, true},
+			k8smeta.GVRSelfNodeRemediation, "SelfNodeRemediation", "medik8s", "w1-snr", "")}, true},
 		{"fence-agents-remediation", []runtime.Object{remObj(
-			kube.GVRFenceAgentsRemediation, "FenceAgentsRemediation", "medik8s", "w1-far", "")}, true},
+			k8smeta.GVRFenceAgentsRemediation, "FenceAgentsRemediation", "medik8s", "w1-far", "")}, true},
 		{"node-maintenance running", []runtime.Object{remObj(
-			kube.GVRNodeMaintenance, "NodeMaintenance", "", "w1", "Running")}, true},
+			k8smeta.GVRNodeMaintenance, "NodeMaintenance", "", "w1", "Running")}, true},
 		{"node-maintenance succeeded", []runtime.Object{remObj(
-			kube.GVRNodeMaintenance, "NodeMaintenance", "", "w1", "Succeeded")}, false},
+			k8smeta.GVRNodeMaintenance, "NodeMaintenance", "", "w1", "Succeeded")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			held, why, err := MaintenanceActive(ctx, cs,
@@ -404,15 +405,15 @@ func TestMedik8sRemediationEvidencePagesThroughObjects(t *testing.T) {
 		return testhelp.Unstructured(gvr.GroupVersion().WithKind(kind), ns, name, nil)
 	}
 	objs := []runtime.Object{
-		rem(kube.GVRNodeMaintenance, "NodeMaintenance", "", "done"),
+		rem(k8smeta.GVRNodeMaintenance, "NodeMaintenance", "", "done"),
 	}
 	// Give the finished record its Succeeded phase, then two live
 	// objects — the second deliberately beyond a 2-per-page boundary.
 	objs[0].(*unstructured.Unstructured).Object["status"] =
 		map[string]any{"phase": "Succeeded"}
 	live := []runtime.Object{
-		rem(kube.GVRSelfNodeRemediation, "SelfNodeRemediation", "medik8s", "w1-snr"),
-		rem(kube.GVRFenceAgentsRemediation, "FenceAgentsRemediation", "medik8s", "w1-far"),
+		rem(k8smeta.GVRSelfNodeRemediation, "SelfNodeRemediation", "medik8s", "w1-snr"),
+		rem(k8smeta.GVRFenceAgentsRemediation, "FenceAgentsRemediation", "medik8s", "w1-far"),
 	}
 	var lists int
 	dyn := &pagedDyn{
@@ -555,7 +556,7 @@ func TestMedik8sTargetNodeLongestPrefix(t *testing.T) {
 	nodeNames := map[string]bool{"worker-1": true, "worker-1-gpu": true}
 	obj := func(name string, annos map[string]string) *unstructured.Unstructured {
 		u := testhelp.Unstructured(
-			kube.GVRSelfNodeRemediation.GroupVersion().WithKind("SelfNodeRemediation"),
+			k8smeta.GVRSelfNodeRemediation.GroupVersion().WithKind("SelfNodeRemediation"),
 			"medik8s", name, nil)
 		u.SetAnnotations(annos)
 		return u
@@ -875,8 +876,8 @@ func TestVerdictScopeSurfacesFailingGVRAndError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(
 				schema.GroupResource{
-					Group:    kube.GVRNodeMaintenance.Group,
-					Resource: kube.GVRNodeMaintenance.Resource,
+					Group:    k8smeta.GVRNodeMaintenance.Group,
+					Resource: k8smeta.GVRNodeMaintenance.Resource,
 				}, "", errors.New("cannot list resource"))
 		})
 
@@ -929,8 +930,8 @@ func TestStampMaintenanceTargetsDegradedCleansExpiredOwnedStampButKeepsActive(t 
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(
 				schema.GroupResource{
-					Group:    kube.GVRNodeMaintenance.Group,
-					Resource: kube.GVRNodeMaintenance.Resource,
+					Group:    k8smeta.GVRNodeMaintenance.Group,
+					Resource: k8smeta.GVRNodeMaintenance.Resource,
 				}, "", errors.New("forbidden"))
 		})
 

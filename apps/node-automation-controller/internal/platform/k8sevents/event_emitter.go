@@ -1,7 +1,7 @@
 // event_emitter.go — cooldown-deduplicated, per-sweep-capped Kubernetes
 // Warning Event emitter built on ledger.CooldownSet, TruncatedEventName,
 // and EmitWarningEvent.
-package kube
+package k8sevents
 
 import (
 	"context"

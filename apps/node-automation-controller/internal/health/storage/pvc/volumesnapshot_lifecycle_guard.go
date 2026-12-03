@@ -31,6 +31,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -116,8 +118,8 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 	liveFirstSeen := map[string]bool{}
 	carriedKinds := map[string]bool{}
 
-	vscStuck, vscWedge, vscInfo, vscListed := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds, nil, false)
-	vsStuck, vsWedge, _, _ := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
+	vscStuck, vscWedge, vscInfo, vscListed := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds, nil, false)
+	vsStuck, vsWedge, _, _ := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -213,9 +215,9 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 				}
 			}
 		} else {
-			readyToUse, _ := kube.NestedBool(obj.Object, "status", "readyToUse")
-			errMap, hasErrMap := kube.NestedMap(obj.Object, "status", "error")
-			errStr, hasErrStr := kube.NestedString(obj.Object, "status", "error")
+			readyToUse, _ := k8smeta.NestedBool(obj.Object, "status", "readyToUse")
+			errMap, hasErrMap := k8smeta.NestedMap(obj.Object, "status", "error")
+			errStr, hasErrStr := k8smeta.NestedString(obj.Object, "status", "error")
 			hasErr := (hasErrMap && len(errMap) > 0) || (hasErrStr && errStr != "")
 			if outVSCInfo != nil {
 				outVSCInfo[name] = hasErr
@@ -260,7 +262,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		case reason == vsReasonTerminatingStuck && age >= volumeSnapshotTerminatingWedgeMinAge:
 			wedgeCount++
 		case kind == "VolumeSnapshot" && reason == vsReasonNotReady && age >= volumeSnapshotMissingVSCMinAge:
-			boundVSC, _ := kube.NestedString(obj.Object, "status", "boundVolumeSnapshotContentName")
+			boundVSC, _ := k8smeta.NestedString(obj.Object, "status", "boundVolumeSnapshotContentName")
 			if boundVSC == "" {
 				wedgeCount++
 			} else if vscListed {
@@ -298,7 +300,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) emitStuckEvent(
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, volumeSnapshotEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, volumeSnapshotEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "snapshot.storage.k8s.io/v1",

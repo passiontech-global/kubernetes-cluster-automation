@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	natestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -49,7 +50,7 @@ func makeCNPGStandbyFixture(now time.Time, opts struct {
 
 	var b *unstructured.Unstructured
 	if opts.withBackup {
-		b = natestutil.Unstructured(kube.GVRCNPGBackup.GroupVersion().WithKind("Backup"), "db", "pg-bkp-1", map[string]any{
+		b = natestutil.Unstructured(k8smeta.GVRCNPGBackup.GroupVersion().WithKind("Backup"), "db", "pg-bkp-1", map[string]any{
 			"spec": map[string]any{"cluster": map[string]any{"name": "pg-main"}},
 			"status": map[string]any{
 				"phase":     "completed",
@@ -187,7 +188,7 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		if after := testutil.ToFloat64(cnpgStandbyReseedsTotal.WithLabelValues("db", "pg-main")); after != before+1 {
 			t.Fatalf("cnpgStandbyReseedsTotal = %v, want %v", after, before+1)
 		}
-		liveCR, err := dyn.Resource(kube.GVRCNPGCluster).Namespace("db").Get(t.Context(), "pg-main", metav1.GetOptions{})
+		liveCR, err := dyn.Resource(k8smeta.GVRCNPGCluster).Namespace("db").Get(t.Context(), "pg-main", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

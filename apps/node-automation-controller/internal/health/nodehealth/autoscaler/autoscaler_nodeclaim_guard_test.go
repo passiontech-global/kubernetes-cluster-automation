@@ -18,7 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -94,8 +94,8 @@ func TestAutoscalerNodeClaimGuardDetectsAndGCsOrphan(t *testing.T) {
 	liveNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "live-node-1"}}
 
 	kinds := testutil.DynListKinds()
-	kinds[kube.GVRKarpenterNodeClaim] = "NodeClaimList"
-	kinds[kube.GVRCAPIMachine] = "MachineList"
+	kinds[k8smeta.GVRKarpenterNodeClaim] = "NodeClaimList"
+	kinds[k8smeta.GVRCAPIMachine] = "MachineList"
 	dyn := testutil.NewFakeDyn(kinds, orphanNC, backedNC, stuckMachine)
 	cs := fake.NewSimpleClientset(liveNode, casCM)
 
@@ -109,7 +109,7 @@ func TestAutoscalerNodeClaimGuardDetectsAndGCsOrphan(t *testing.T) {
 	}
 
 	// nc-orphan (no backing node) should have been UID-deleted; nc-backed must remain.
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
+	remaining, err := dyn.Resource(k8smeta.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list nodeclaims: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestAutoscalerNodeClaimGuardDryRunSuppressesGC(t *testing.T) {
 	if res.Pass {
 		t.Fatalf("expected FAIL on orphan NodeClaim")
 	}
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
+	remaining, err := dyn.Resource(k8smeta.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(remaining.Items) != 1 {
 		t.Fatalf("dry-run must suppress NodeClaim GC, got %d (err=%v)", len(remaining.Items), err)
 	}
@@ -566,7 +566,7 @@ func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *te
 	ncA := mkOrphan("nc-a")
 	ncB := mkOrphan("nc-b")
 	kinds := testutil.DynListKinds()
-	kinds[kube.GVRKarpenterNodeClaim] = "NodeClaimList"
+	kinds[k8smeta.GVRKarpenterNodeClaim] = "NodeClaimList"
 	dyn := testutil.NewFakeDyn(kinds, ncA, ncB)
 	cs := fake.NewSimpleClientset()
 
@@ -579,7 +579,7 @@ func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *te
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
+	remaining, err := dyn.Resource(k8smeta.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list nodeclaims: %v", err)
 	}

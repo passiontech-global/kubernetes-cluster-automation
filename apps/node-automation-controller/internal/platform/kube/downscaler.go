@@ -89,7 +89,7 @@ func DownscaledClusterCRs(ctx context.Context, items []unstructured.Unstructured
 	for i := range items {
 		cr := &items[i]
 		var reps *int32
-		if n, found := NestedInt64(cr.Object, "spec", "replicas"); found {
+		if n, found, err := unstructured.NestedInt64(cr.Object, "spec", "replicas"); found && err == nil {
 			r := int32(n)
 			reps = &r
 		}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -76,11 +77,11 @@ func workspacePVCRefs(pvc *metav1.PartialObjectMetadata) []workspacePVCRef {
 func runRefGVR(kind string) (schema.GroupVersionResource, bool) {
 	switch kind {
 	case "PipelineRun":
-		return kube.GVRTektonPipelineRun, true
+		return k8smeta.GVRTektonPipelineRun, true
 	case "TaskRun":
-		return kube.GVRTektonTaskRun, true
+		return k8smeta.GVRTektonTaskRun, true
 	case "BuildRun":
-		return kube.GVRShipwrightBuildRun, true
+		return k8smeta.GVRShipwrightBuildRun, true
 	}
 	return schema.GroupVersionResource{}, false
 }

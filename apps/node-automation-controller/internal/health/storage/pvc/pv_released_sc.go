@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -100,8 +101,8 @@ func (c *pvcLifecycleGuardCheck) scanDefaultStorageClasses(
 	}
 	scDefaultRep.Flag(storageClassDefaultAnomalyGauge, reason, []string{reason})
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "sc-default/"+reason,
-		pvcExtEventCooldown, now, kube.WarningEvent{
-			Name:      kube.TruncatedEventName("sc-default."+reason, reason, now),
+		pvcExtEventCooldown, now, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("sc-default."+reason, reason, now),
 			Namespace: "default",
 			Reason:    "StorageClassDefaultAnomaly",
 			Note:      note,

@@ -15,20 +15,21 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func (c *ssaWarCheck) emitWarning(
 	ctx context.Context,
-	em *kube.EventEmitter,
+	em *k8sevents.EventEmitter,
 	f ssaWarFinding,
 ) bool {
 	w := f.workload
 	cdKey := "ssawar." + w.ns + "." + w.kind + "." + w.name
 	note := fmt.Sprintf("SSA field-manager war on %s %s/%s (managers=%s): %s",
 		w.kind, w.ns, w.name, f.managers, f.detail)
-	return em.Emit(ctx, cdKey, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apps/v1",

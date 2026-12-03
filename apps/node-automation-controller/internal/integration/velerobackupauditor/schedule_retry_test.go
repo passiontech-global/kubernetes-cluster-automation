@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kfake "k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -108,7 +109,7 @@ func TestVeleroAutoRetryFailedBackupCreatesBackupAndPatchesSchedule(t *testing.T
 	if got := retried.GetLabels()["tier"]; got != "gold" {
 		t.Fatalf("inherited template label tier = %q, want gold", got)
 	}
-	if ttl, _ := kube.NestedString(retried.Object, "spec", "ttl"); ttl != "72h0m0s" {
+	if ttl, _ := k8smeta.NestedString(retried.Object, "spec", "ttl"); ttl != "72h0m0s" {
 		t.Fatalf("copied spec.ttl = %q, want 72h0m0s", ttl)
 	}
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -236,7 +237,7 @@ func (p *fluxKustomizationHealthCheck) fluxSourceNudgeFresh(ctx context.Context,
 func (p *fluxKustomizationHealthCheck) fluxKustDepsReady(ctx context.Context,
 	kust *unstructured.Unstructured) bool {
 
-	deps, found := kube.NestedSlice(kust.Object, "spec", "dependsOn")
+	deps, found := k8smeta.NestedSlice(kust.Object, "spec", "dependsOn")
 	if !found {
 		return true
 	}
@@ -259,7 +260,7 @@ func (p *fluxKustomizationHealthCheck) fluxKustDepsReady(ctx context.Context,
 		if err != nil || dep == nil {
 			return false
 		}
-		c, ok := kube.ConditionOf(dep.Object, "Ready")
+		c, ok := k8smeta.ConditionOf(dep.Object, "Ready")
 		if !ok || c.Status != "True" {
 			return false
 		}

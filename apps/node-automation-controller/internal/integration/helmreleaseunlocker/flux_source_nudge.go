@@ -21,6 +21,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -38,7 +39,7 @@ const (
 // fluxKustomizationGVR is the second consumer kind the artifact
 // healer scans (kustomize-controller owns the same stale-artifact
 // failure class as helm-controller).
-var fluxKustomizationGVR = kube.GVRFluxKustomization
+var fluxKustomizationGVR = k8smeta.GVRFluxKustomization
 
 // fluxSourceRef is a resolved source object coordinates tuple.
 type fluxSourceRef struct{ kind, namespace, name string }
@@ -106,10 +107,10 @@ func hrSourceRef(hr *unstructured.Unstructured) (fluxSourceRef, bool) {
 // spec.chart.spec.sourceRef (not spec.chartRef: HelmChart), so both the
 // upstream repository and the HelmChart artifact are nudged.
 func hrStatusHelmChartRef(hr *unstructured.Unstructured) (fluxSourceRef, bool) {
-	if cKind, _ := kube.NestedString(hr.Object, "spec", "chartRef", "kind"); cKind == "HelmChart" {
+	if cKind, _ := k8smeta.NestedString(hr.Object, "spec", "chartRef", "kind"); cKind == "HelmChart" {
 		return fluxSourceRef{}, false
 	}
-	hc, _ := kube.NestedString(hr.Object, "status", "helmChart")
+	hc, _ := k8smeta.NestedString(hr.Object, "status", "helmChart")
 	ns, name, ok := strings.Cut(hc, "/")
 	if !ok || ns == "" || name == "" {
 		return fluxSourceRef{}, false

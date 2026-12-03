@@ -7,7 +7,7 @@ package helmreleaseunlocker
 import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // hrReleaseName mirrors upstream flux's GetReleaseName():
@@ -17,10 +17,10 @@ import (
 // bare object name. It is the `name=` label helm puts on its release
 // secrets.
 func hrReleaseName(hr *unstructured.Unstructured) string {
-	if n, _ := kube.NestedString(hr.Object, "spec", "releaseName"); n != "" {
+	if n, _ := k8smeta.NestedString(hr.Object, "spec", "releaseName"); n != "" {
 		return n
 	}
-	if ns, _ := kube.NestedString(hr.Object, "spec", "targetNamespace"); ns != "" {
+	if ns, _ := k8smeta.NestedString(hr.Object, "spec", "targetNamespace"); ns != "" {
 		return ns + "-" + hr.GetName()
 	}
 	return hr.GetName()
@@ -32,7 +32,7 @@ func hrReleaseName(hr *unstructured.Unstructured) string {
 // workload the chart renders). Hook Jobs live here, not in the
 // storage namespace.
 func hrReleaseNS(hr *unstructured.Unstructured) string {
-	if ns, _ := kube.NestedString(hr.Object, "spec", "targetNamespace"); ns != "" {
+	if ns, _ := k8smeta.NestedString(hr.Object, "spec", "targetNamespace"); ns != "" {
 		return ns
 	}
 	return hr.GetNamespace()
@@ -44,7 +44,7 @@ func hrReleaseNS(hr *unstructured.Unstructured) string {
 // part of the chain (it only locates the installed release, not its
 // bookkeeping).
 func hrStorageNS(hr *unstructured.Unstructured) string {
-	if ns, _ := kube.NestedString(hr.Object, "spec", "storageNamespace"); ns != "" {
+	if ns, _ := k8smeta.NestedString(hr.Object, "spec", "storageNamespace"); ns != "" {
 		return ns
 	}
 	return hr.GetNamespace()

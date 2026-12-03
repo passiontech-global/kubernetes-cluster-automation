@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -143,9 +144,9 @@ func (d *Deps) AllCRDs(ctx context.Context) ([]apiextensionsv1.CustomResourceDef
 		}
 		if d.Dyn == nil {
 			return nil, fmt.Errorf("no dynamic client — %s census unverifiable",
-				kube.GVRCustomResourceDefinition.Resource)
+				k8smeta.GVRCustomResourceDefinition.Resource)
 		}
-		items, err := safeListUnstructuredGVR(lctx, d, kube.GVRCustomResourceDefinition)
+		items, err := safeListUnstructuredGVR(lctx, d, k8smeta.GVRCustomResourceDefinition)
 		if err != nil {
 			return nil, err
 		}

@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -83,7 +84,7 @@ func (p *gatewayRouteHealthCheck) loadGrants(ctx context.Context,
 	c.grantsTried = true
 	loadedAny := false
 	forbiddenAny := false
-	for _, gvr := range kube.ReferenceGrantGVRs {
+	for _, gvr := range k8smeta.ReferenceGrantGVRs {
 		// The per-sweep unstructured snapshot memoizes one LIST per
 		// GVR; absent versions (NoMatch/NotFound) are tolerated, while
 		// 403 Forbidden is tracked separately so an RBAC-restricted
@@ -252,7 +253,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	// through the per-sweep snapshot census; a failed census is the
 	// same tolerated sub-failure (verdict stays "not provably
 	// downscaled", fail closed).
-	ros, err := p.AllUnstructured(ctx, kube.GVRArgoRollout)
+	ros, err := p.AllUnstructured(ctx, k8smeta.GVRArgoRollout)
 	if err != nil {
 		// NoMatch = the cluster has no Argo Rollouts CRD — there are
 		// simply no rollout workloads to exempt, the same verdict a
@@ -273,10 +274,10 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 		if r.GetNamespace() != ns {
 			continue
 		}
-		tl, _ := kube.NestedStringMap(r.Object,
+		tl, _ := k8smeta.NestedStringMap(r.Object,
 			"spec", "template", "metadata", "labels")
 		var replicas *int32
-		if reps, found := kube.NestedInt64(r.Object, "spec", "replicas"); found {
+		if reps, found := k8smeta.NestedInt64(r.Object, "spec", "replicas"); found {
 			v := int32(reps)
 			replicas = &v
 		}

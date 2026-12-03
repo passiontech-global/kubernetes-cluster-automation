@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -76,7 +77,7 @@ func (r *zombieSidecarReaper) zombiePod(p *corev1.Pod, now time.Time) string {
 			return "" // app container still running or never started
 		}
 		term := st.State.Terminated
-		if !kube.AgeAtLeast(term.FinishedAt.Time, now, zombieSidecarTermAge) {
+		if !k8sevents.AgeAtLeast(term.FinishedAt.Time, now, zombieSidecarTermAge) {
 			return "" // too fresh or missing FinishedAt — fail closed
 		}
 		if term.ExitCode != 0 && p.Spec.RestartPolicy != corev1.RestartPolicyNever {

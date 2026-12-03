@@ -31,6 +31,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -269,8 +270,8 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 				apiVersion = "v1"
 			}
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
-				"emptydir/"+key, emptyDirEventCooldown, now, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("unbounded-emptydir."+name, key, now),
+				"emptydir/"+key, emptyDirEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("unbounded-emptydir."+name, key, now),
 					Namespace: ns,
 					Regarding: corev1.ObjectReference{
 						APIVersion: apiVersion,
@@ -439,8 +440,8 @@ func (c *imageResilienceAuditorCheck) auditGhostEphemeralStorage(
 			rep.Find(fmt.Sprintf("%s/%s (ghost_ephemeral_storage_limit)", pod.Namespace, pod.Name))
 		}
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
-			"ghost-ephemeral/"+key, ghostEphemeralEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("ghost-ephemeral."+pod.Name, key, now),
+			"ghost-ephemeral/"+key, ghostEphemeralEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("ghost-ephemeral."+pod.Name, key, now),
 				Namespace: pod.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",

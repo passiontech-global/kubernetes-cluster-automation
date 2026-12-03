@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -148,7 +149,7 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 	lists := map[schema.GroupVersionResource][]unstructured.Unstructured{}
 	v1Items := -1
 	for _, res := range op.resources {
-		if res.gvr == kube.GVRExternalSecretV1Beta1 && v1Items > 0 {
+		if res.gvr == k8smeta.GVRExternalSecretV1Beta1 && v1Items > 0 {
 			continue
 		}
 		items, listed := lists[res.gvr]
@@ -166,7 +167,7 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 				items = l
 			}
 			lists[res.gvr] = items
-			if res.gvr == kube.GVRExternalSecretV1 {
+			if res.gvr == k8smeta.GVRExternalSecretV1 {
 				v1Items = len(items)
 			}
 		}

@@ -14,7 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -29,7 +29,7 @@ func TestEmitWarningDeduped(t *testing.T) {
 		return false, nil, nil
 	})
 	var cd state.CooldownSet
-	we := kube.WarningEvent{
+	we := k8sevents.WarningEvent{
 		Namespace:         "apps",
 		Reason:            "TestWarning",
 		Note:              "something happened",

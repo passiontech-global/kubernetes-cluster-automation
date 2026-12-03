@@ -25,6 +25,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -418,9 +419,9 @@ func eligibleDeploymentForRelax(ctx context.Context, dep *appsv1.Deployment) boo
 
 func (c *topologySpreadZoneDeadlockCheck) emitTopologyEvent(ctx context.Context, kind, ns, name, zone string, now time.Time) {
 	key := ns + "/" + kind + "/" + name + "/" + zone
-	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, topologyEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, topologyEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: ns,
-		Name:      kube.TruncatedEventName("topology-zone-deadlock."+name, key, now),
+		Name:      k8sevents.TruncatedEventName("topology-zone-deadlock."+name, key, now),
 		Reason:    "TopologyZoneDeadlock",
 		Note:      fmt.Sprintf("%s %s/%s has Pending pods >=10m blocked by topology.kubernetes.io/zone against dead zone(s) %s", kind, ns, name, zone),
 		Regarding: corev1.ObjectReference{

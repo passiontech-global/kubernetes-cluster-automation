@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -46,7 +47,7 @@ func readyDeploy(ns, name string, replicas, ready int32) *appsv1.Deployment {
 	}
 }
 
-var fluxKustGVR = kube.GVRFluxKustomization
+var fluxKustGVR = k8smeta.GVRFluxKustomization
 
 // A Kustomization parked Ready=False/ArtifactFailed for 20m gets the
 // requestedAt nudge and the check FAILs.

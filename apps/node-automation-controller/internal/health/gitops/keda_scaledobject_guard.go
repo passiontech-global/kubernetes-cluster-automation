@@ -20,6 +20,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -89,7 +90,7 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	log := logf.FromContext(ctx)
 	now := p.Now()
-	sos, err := p.AllUnstructured(ctx, kube.GVRKedaScaledObject)
+	sos, err := p.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
 	switch {
 	case kube.IsCRDAbsent(err):
 		// KEDA absent — still reconcile the ledgers: a tuple/seen
@@ -125,7 +126,7 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 				Action: "stamp-keda-scaledobject",
 				Now:    now,
 			}, func(pctx context.Context) error {
-				_, perr := p.Dyn.Resource(kube.GVRKedaScaledObject).
+				_, perr := p.Dyn.Resource(k8smeta.GVRKedaScaledObject).
 					Namespace(so.GetNamespace()).Patch(pctx, so.GetName(),
 					types.MergePatchType, data, metav1.PatchOptions{})
 				return perr
@@ -136,10 +137,10 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 			return err
 		}
 		var reasons []string
-		if c, ok := kube.ConditionOf(so.Object, "Ready"); ok && c.Status == "False" {
+		if c, ok := k8smeta.ConditionOf(so.Object, "Ready"); ok && c.Status == "False" {
 			reasons = append(reasons, "ready_false")
 		}
-		if c, ok := kube.ConditionOf(so.Object, "Active"); ok && c.Status == "Unknown" {
+		if c, ok := k8smeta.ConditionOf(so.Object, "Active"); ok && c.Status == "Unknown" {
 			reasons = append(reasons, "active_unknown")
 		}
 		if len(reasons) == 0 {
@@ -205,13 +206,13 @@ func (p *kedaScaledObjectGuardCheck) rescueZeroTarget(ctx context.Context,
 	log logr.Logger, so *unstructured.Unstructured, now time.Time) bool {
 
 	ns := so.GetNamespace()
-	target, ok := kube.NestedString(so.Object, "spec", "scaleTargetRef", "name")
+	target, ok := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "name")
 	if !ok || target == "" {
 		return false
 	}
-	minReplicas, _ := kube.NestedInt64(so.Object, "spec", "minReplicaCount")
+	minReplicas, _ := k8smeta.NestedInt64(so.Object, "spec", "minReplicaCount")
 	rescue := max(int32(minReplicas), 1)
-	declared, _ := kube.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
+	declared, _ := k8smeta.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
 	return rescueZeroScaleTarget(ctx, p.Deps, log, zeroTargetRescueOpts{
 		checkName:    CheckNameKedaScaledObjectGuard,
 		sourceLabel:  "keda",

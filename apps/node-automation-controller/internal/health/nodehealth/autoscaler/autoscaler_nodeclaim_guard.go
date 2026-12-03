@@ -33,6 +33,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -214,7 +216,7 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) ([]nodeClaimGCCandidate, []unstructured.Unstructured, bool) {
-	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.SafeAllUnstructured)
+	claims, gvr, err := kube.ListFirstGVR(ctx, k8smeta.KarpenterNodeClaimGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil, true
@@ -237,7 +239,7 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 		nc := &claims[i]
 		name := nc.GetName()
 		if dt := nc.GetDeletionTimestamp(); dt != nil {
-			if kube.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
+			if k8sevents.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
 				rep.Emit(nodeClaimStuckGauge, "NodeClaim/"+name+"/"+nodeClaimReasonDeleting,
 					[]string{"NodeClaim", "", name, nodeClaimReasonDeleting},
 					fmt.Sprintf("NodeClaim/%s stuck Deleting >=%s", name, nodeClaimDeletingMinAge))
@@ -278,7 +280,7 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (bool, bool) {
-	machines, err := c.SafeAllUnstructured(ctx, kube.GVRCAPIMachine)
+	machines, err := c.SafeAllUnstructured(ctx, k8smeta.GVRCAPIMachine)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return false, true
@@ -300,17 +302,17 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 		m := &machines[i]
 		ns, name := m.GetNamespace(), m.GetName()
 		if dt := m.GetDeletionTimestamp(); dt != nil {
-			if kube.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
+			if k8sevents.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
 				rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonDeleting,
 					[]string{"Machine", ns, name, nodeClaimReasonDeleting},
 					fmt.Sprintf("Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
-				c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+				c.emitWarning(ctx, log, now, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 					fmt.Sprintf("CAPI Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
 			}
 			continue
 		}
 
-		phase, _ := kube.NestedString(m.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(m.Object, "status", "phase")
 		readyCond, hasReady := nodeClaimFindCond(m, "Ready")
 		isReady := strings.EqualFold(phase, "Running") && (!hasReady || readyCond.Status == "True")
 		if hasReady && readyCond.Status == "True" && !strings.EqualFold(phase, "Failed") {
@@ -332,7 +334,7 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 		rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonNotReady,
 			[]string{"Machine", ns, name, nodeClaimReasonNotReady},
 			fmt.Sprintf("Machine %s/%s not Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
-		c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+		c.emitWarning(ctx, log, now, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 			fmt.Sprintf("CAPI Machine %s/%s non-Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
 	}
 	return len(machines) > 0, true
@@ -400,7 +402,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 
 	var orphans []nodeClaimGCCandidate
 	for _, cand := range candidates {
-		nodeName, _ := kube.NestedString(cand.obj.Object, "status", "nodeName")
+		nodeName, _ := k8smeta.NestedString(cand.obj.Object, "status", "nodeName")
 		if nodeName != "" && liveNodes[nodeName] {
 			continue
 		}
@@ -457,13 +459,13 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 	}
 }
 
-func nodeClaimFindCond(u *unstructured.Unstructured, condType string) (kube.Condition, bool) {
-	for _, cond := range kube.Conditions(u.Object, "status", "conditions") {
+func nodeClaimFindCond(u *unstructured.Unstructured, condType string) (k8smeta.Condition, bool) {
+	for _, cond := range k8smeta.Conditions(u.Object, "status", "conditions") {
 		if cond.Type == condType {
 			return cond, true
 		}
 	}
-	return kube.Condition{}, false
+	return k8smeta.Condition{}, false
 }
 
 func (c *nodeClaimGuardCheck) emitWarning(
@@ -479,7 +481,7 @@ func (c *nodeClaimGuardCheck) emitWarning(
 		eventNS = "kube-system"
 	}
 	cdKey := "nodeclaim." + kind + "." + ns + "." + name
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

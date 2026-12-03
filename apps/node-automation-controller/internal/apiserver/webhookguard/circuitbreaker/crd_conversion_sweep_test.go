@@ -18,7 +18,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -121,7 +121,7 @@ func TestCRDSweepBounceHungSkipsPodGetsDuringCooldown(t *testing.T) {
 
 func TestCRDSweepEvalCRDsCountsSharedServicesErrOnce(t *testing.T) {
 	makeCRD := func(name string) unstructured.Unstructured {
-		return *testutil.Unstructured(kube.GVRCustomResourceDefinition.GroupVersion().WithKind("CustomResourceDefinition"),
+		return *testutil.Unstructured(k8smeta.GVRCustomResourceDefinition.GroupVersion().WithKind("CustomResourceDefinition"),
 			"", name, map[string]any{
 				"spec": map[string]any{
 					"conversion": map[string]any{

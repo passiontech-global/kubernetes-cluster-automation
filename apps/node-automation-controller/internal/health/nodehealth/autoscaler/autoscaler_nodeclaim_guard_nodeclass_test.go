@@ -16,13 +16,13 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func nodeClaimNodeClassListKinds() map[schema.GroupVersionResource]string {
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRKarpenterNodeClaim] = "NodeClaimList"
+	kinds[k8smeta.GVRKarpenterNodeClaim] = "NodeClaimList"
 	kinds[nodeClaimGVRNodePool] = "NodePoolList"
 	for _, nc := range nodeClaimNodeClassTargets {
 		kinds[nc.gvr] = nc.kind + "List"
@@ -153,7 +153,7 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 		_ = dyn.Resource(tSpec.gvr).Delete(t.Context(), strings.ToLower(tSpec.kind[:3])+"-bad", metav1.DeleteOptions{})
 	}
 	_ = dyn.Resource(nodeClaimGVRNodePool).Delete(t.Context(), "gpu-pool", metav1.DeleteOptions{})
-	_ = dyn.Resource(kube.GVRKarpenterNodeClaim).Delete(t.Context(), "nc-drifted-old", metav1.DeleteOptions{})
+	_ = dyn.Resource(k8smeta.GVRKarpenterNodeClaim).Delete(t.Context(), "nc-drifted-old", metav1.DeleteOptions{})
 
 	probetest.FreezeNow(p, now.Add(5*time.Minute))
 	res2 := probetest.Drive(t, t.Context(), p, chk)

@@ -23,7 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -151,7 +151,7 @@ func runAPIServerAdmissionTokenGuard(ctx context.Context, sc *probefw.SweepConte
 	return sc.Finish()
 }
 
-func emitAdmissionTokenEvents(ctx context.Context, em *kube.EventEmitter, findings []admissionTokenFinding) {
+func emitAdmissionTokenEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []admissionTokenFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -159,7 +159,7 @@ func emitAdmissionTokenEvents(ctx context.Context, em *kube.EventEmitter, findin
 		cooldownKey := "apitoken." + f.kind + "." + f.target
 		note := fmt.Sprintf("API server %s anomaly on %q sustained >=%s (value=%.2f)",
 			f.kind, f.target, admissionTokenMinAge, f.value)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: admissionTokenEventNamespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

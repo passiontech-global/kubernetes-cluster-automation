@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -360,13 +360,13 @@ func TestVeleroAuditorDataMovementWedged(t *testing.T) {
 	}
 
 	objs := []runtime.Object{
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-old", "InProgress", 7*time.Hour, rfc(7*time.Hour)),
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-young", "InProgress", time.Hour, rfc(time.Hour)),
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-accepted", "Accepted", 8*time.Hour, ""),
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-prepared", "Prepared", 8*time.Hour, ""),
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-canceling", "Canceling", 7*time.Hour, ""),
-		buildDM(kube.GVRVeleroDataUpload, "DataUpload", "velero", "du-done", "Completed", 9*time.Hour, rfc(9*time.Hour)),
-		buildDM(kube.GVRVeleroDataDownload, "DataDownload", "velero", "dd-old", "Prepared", 8*time.Hour, ""),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-old", "InProgress", 7*time.Hour, rfc(7*time.Hour)),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-young", "InProgress", time.Hour, rfc(time.Hour)),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-accepted", "Accepted", 8*time.Hour, ""),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-prepared", "Prepared", 8*time.Hour, ""),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-canceling", "Canceling", 7*time.Hour, ""),
+		buildDM(k8smeta.GVRVeleroDataUpload, "DataUpload", "velero", "du-done", "Completed", 9*time.Hour, rfc(9*time.Hour)),
+		buildDM(k8smeta.GVRVeleroDataDownload, "DataDownload", "velero", "dd-old", "Prepared", 8*time.Hour, ""),
 	}
 	a := newVeleroAuditor(newDynFake(objs...), now)
 	if err := a.auditDataMovement(ctx); err != nil {
@@ -401,7 +401,7 @@ func TestVeleroAuditorDataMovementWedged(t *testing.T) {
 			continue
 		}
 		u.Object["status"].(map[string]any)["phase"] = "Completed"
-		if _, err := a.dyn.Resource(kube.GVRVeleroDataUpload).
+		if _, err := a.dyn.Resource(k8smeta.GVRVeleroDataUpload).
 			Namespace("velero").Update(ctx, u, metav1.UpdateOptions{}); err != nil {
 			t.Fatalf("update dataupload: %v", err)
 		}

@@ -18,7 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -51,11 +51,11 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 	})
 
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRIssuer] = "IssuerList"
-	kinds[kube.GVRClusterIssuer] = "ClusterIssuerList"
-	kinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
+	kinds[k8smeta.GVRIssuer] = "IssuerList"
+	kinds[k8smeta.GVRClusterIssuer] = "ClusterIssuerList"
+	kinds[k8smeta.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 
-	badIssuer := testutil.Unstructured(kube.GVRIssuer.GroupVersion().WithKind("Issuer"), "apps", "bad-issuer", map[string]any{
+	badIssuer := testutil.Unstructured(k8smeta.GVRIssuer.GroupVersion().WithKind("Issuer"), "apps", "bad-issuer", map[string]any{
 		"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -65,7 +65,7 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 			}},
 		},
 	})
-	freshClusterIssuer := testutil.Unstructured(kube.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "bad-cluster-issuer", map[string]any{
+	freshClusterIssuer := testutil.Unstructured(k8smeta.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "bad-cluster-issuer", map[string]any{
 		"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -77,13 +77,13 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 	})
 
 	pemBytes := testCertPEM(t, now.Add(12*24*time.Hour))
-	apiSvcWithCert := testutil.Unstructured(kube.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.custom.io", map[string]any{
+	apiSvcWithCert := testutil.Unstructured(k8smeta.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.custom.io", map[string]any{
 		"spec": map[string]any{
 			"service":  map[string]any{"namespace": "kube-system", "name": "metrics-server"},
 			"caBundle": base64.StdEncoding.EncodeToString(pemBytes),
 		},
 	})
-	apiSvcEmpty := testutil.Unstructured(kube.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.empty.io", map[string]any{
+	apiSvcEmpty := testutil.Unstructured(k8smeta.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1beta1.empty.io", map[string]any{
 		"spec": map[string]any{
 			"service": map[string]any{"namespace": "kube-system", "name": "custom-api"},
 		},
@@ -129,7 +129,7 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 	_ = unstructured.SetNestedSlice(badIssuer.Object, []any{map[string]any{
 		"type": "Ready", "status": "True",
 	}}, "status", "conditions")
-	_, _ = dyn.Resource(kube.GVRIssuer).Namespace("apps").Update(ctx, badIssuer, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(k8smeta.GVRIssuer).Namespace("apps").Update(ctx, badIssuer, metav1.UpdateOptions{})
 	if err := a.auditIssuers(ctx); err != nil {
 		t.Fatalf("auditIssuers 2: %v", err)
 	}

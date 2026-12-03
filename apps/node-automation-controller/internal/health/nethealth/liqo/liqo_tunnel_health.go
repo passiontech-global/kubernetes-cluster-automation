@@ -22,6 +22,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -116,7 +117,7 @@ func liqoPeerName(obj *unstructured.Unstructured) string {
 		{"status", "clusterID"},
 		{"spec", "clusterID"},
 	} {
-		if v, _ := kube.NestedString(obj.Object, path...); v != "" {
+		if v, _ := k8smeta.NestedString(obj.Object, path...); v != "" {
 			return v
 		}
 	}
@@ -129,7 +130,7 @@ func liqoPeerName(obj *unstructured.Unstructured) string {
 // evidence (the object may predate status reporting).
 func liqoDisconnectedFor(obj *unstructured.Unstructured, now time.Time) (time.Duration, bool) {
 	for _, typ := range []string{"Connected", "Established"} {
-		c, ok := kube.ConditionOf(obj.Object, typ)
+		c, ok := k8smeta.ConditionOf(obj.Object, typ)
 		if !ok {
 			continue
 		}
@@ -175,7 +176,7 @@ var liqoEndpointPaths = [][]string{
 // ("" when none of the known shapes carries one).
 func liqoEndpointOf(obj *unstructured.Unstructured) string {
 	for _, path := range liqoEndpointPaths {
-		if v, _ := kube.NestedString(obj.Object, path...); v != "" {
+		if v, _ := k8smeta.NestedString(obj.Object, path...); v != "" {
 			return v
 		}
 	}
@@ -360,9 +361,9 @@ var liqoTunnelCRs = []struct {
 	reason string
 	gvr    schema.GroupVersionResource
 }{
-	{"connection_disconnected", kube.GVRLiqoConnection},
-	{"gateway_client_disconnected", kube.GVRLiqoGatewayClient},
-	{"gateway_server_disconnected", kube.GVRLiqoGatewayServer},
+	{"connection_disconnected", k8smeta.GVRLiqoConnection},
+	{"gateway_client_disconnected", k8smeta.GVRLiqoGatewayClient},
+	{"gateway_server_disconnected", k8smeta.GVRLiqoGatewayServer},
 }
 
 // liqoReasonForbidden reports whether an emitted tuple's reason

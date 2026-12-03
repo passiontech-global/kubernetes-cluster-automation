@@ -12,18 +12,18 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 )
 
 // endpointsWarningClient returns a dynamic client whose WarningHandler
 // drops only the apiserver's Endpoints deprecation header.
 func endpointsWarningClient(cfg *rest.Config, dyn dynamic.Interface) (dynamic.Interface, error) {
 	if dyn != nil {
-		if _, ok := cfg.WarningHandler.(kube.EndpointGuardWarnings); ok {
+		if _, ok := cfg.WarningHandler.(k8sevents.EndpointGuardWarnings); ok {
 			return dyn, nil
 		}
 	}
 	cfg = rest.CopyConfig(cfg)
-	cfg.WarningHandler = kube.NewWarningHandler()
+	cfg.WarningHandler = k8sevents.NewWarningHandler()
 	return dynamic.NewForConfig(cfg)
 }

@@ -17,7 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 )
 
@@ -51,7 +51,7 @@ func TestMedik8sRemediationMaxAgeBoundary(t *testing.T) {
 		{"no-timestamp", time.Time{}, true}, // unverifiable → fail closed
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			obj := medik8sCRAt(kube.GVRNodeMaintenance, "NodeMaintenance",
+			obj := medik8sCRAt(k8smeta.GVRNodeMaintenance, "NodeMaintenance",
 				"", "w1", "Running", tc.created)
 			held, why, err := MaintenanceActiveWithClock(ctx, cs,
 				maintenanceDynFake(obj), now)

@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -53,7 +54,7 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 				// real pause duration from first sight; an entry pruned on
 				// unpause means a re-pause restarts the clock, and the UID in
 				// the key keeps a delete+recreate from inheriting pause time.
-				isPaused, _ := kube.NestedBool(s.Object, "spec", "paused")
+				isPaused, _ := k8smeta.NestedBool(s.Object, "spec", "paused")
 				if isPaused {
 					lk := pausedLedgerKey(string(s.GetUID()), ns, name)
 					pausedNow[lk] = true
@@ -141,7 +142,7 @@ func (a *veleroBackupAuditor) flagMissingBackups(ctx context.Context,
 func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 	s, b *unstructured.Unstructured, ns, schedule string) {
 	log := logf.FromContext(ctx)
-	phase, _ := kube.NestedString(b.Object, "status", "phase")
+	phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
 	// velero-bsl-audit — terminal failures and wedged in-flight phases are
 	// flagged on their own reason series before the Completed path
 	// runs: Failed/PartiallyFailed/FailedValidation flag immediately,
@@ -151,7 +152,7 @@ func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 		flag := reason == "failed"
 		if reason == "stuck" {
 			since := b.GetCreationTimestamp().Time
-			if st, ok := kube.NestedString(
+			if st, ok := k8smeta.NestedString(
 				b.Object, "status", "startTimestamp"); ok {
 				if t, err := time.Parse(time.RFC3339, st); err == nil {
 					since = t
@@ -176,9 +177,9 @@ func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 	// gate on `found`: a Completed backup with no progress block at
 	// all (older Velero, stripped status) is "can't tell", not empty —
 	// without the gate every absent-progress backup false-flags.
-	items, itemsFound := kube.NestedInt64(
+	items, itemsFound := k8smeta.NestedInt64(
 		b.Object, "status", "progress", "itemsBackedUp")
-	total, totalFound := kube.NestedInt64(
+	total, totalFound := k8smeta.NestedInt64(
 		b.Object, "status", "progress", "totalItems")
 	if (itemsFound && items == 0) || (totalFound && total == 0) {
 		a.seenBad.Set(metrics.VeleroBackupEmptyOrErrored, 1,
@@ -186,14 +187,14 @@ func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 		log.Info("velero backup completed with zero items",
 			"backup", b.GetNamespace()+"/"+b.GetName(), "schedule", ns+"/"+schedule)
 	}
-	if errs, _ := kube.NestedInt64(b.Object, "status", "errors"); errs > 0 {
+	if errs, _ := k8smeta.NestedInt64(b.Object, "status", "errors"); errs > 0 {
 		a.seenBad.Set(metrics.VeleroBackupEmptyOrErrored, 1,
 			backupKey{ns, schedule, "errors"}, ns, schedule, "errors")
 		log.Info("velero backup completed with item errors",
 			"backup", b.GetNamespace()+"/"+b.GetName(), "schedule", ns+"/"+schedule,
 			"errors", errs)
 	}
-	if warns, _ := kube.NestedInt64(b.Object, "status", "warnings"); warns > 0 {
+	if warns, _ := k8smeta.NestedInt64(b.Object, "status", "warnings"); warns > 0 {
 		a.seenBad.Set(metrics.VeleroBackupEmptyOrErrored, 1,
 			backupKey{ns, schedule, "warnings"}, ns, schedule, "warnings")
 		log.Info("velero backup completed with item warnings",
@@ -226,7 +227,7 @@ func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 // RFC3339 strings on the unstructured Backup; an unparseable value
 // falls through to the next source rather than reading as zero-age.
 func veleroBackupDoneAt(b *unstructured.Unstructured) time.Time {
-	return kube.NestedStatusTimeOrCreated(b, "completionTimestamp", "startTimestamp")
+	return k8smeta.NestedStatusTimeOrCreated(b, "completionTimestamp", "startTimestamp")
 }
 
 // scheduleRunsWeeklyOrMonthly reports whether the Schedule's cron
@@ -237,7 +238,7 @@ func veleroBackupDoneAt(b *unstructured.Unstructured) time.Time {
 // unparseable or absent cron reads as NOT exempt — a Schedule we
 // cannot prove is infrequent still gets the stale check.
 func scheduleRunsWeeklyOrMonthly(s *unstructured.Unstructured) bool {
-	cron, _ := kube.NestedString(s.Object, "spec", "schedule")
+	cron, _ := k8smeta.NestedString(s.Object, "spec", "schedule")
 	cron = strings.TrimSpace(cron)
 	// Macro cadences: the weekly-or-slower aliases exempt; the
 	// daily-or-faster ones (@hourly/@daily/@reboot) do not.
@@ -286,7 +287,7 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 	s, latestBackup *unstructured.Unstructured, ns, schedule string,
 	activeSchedules map[string]bool, bslCache map[string]bool, log logr.Logger) {
 
-	phase, _ := kube.NestedString(latestBackup.Object, "status", "phase")
+	phase, _ := k8smeta.NestedString(latestBackup.Object, "status", "phase")
 	if !isFailedBackupPhase(phase) {
 		return
 	}
@@ -307,7 +308,7 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 			"schedule", schedKey, "failedBackup", latestBackup.GetName())
 		return
 	}
-	bslName, _ := kube.NestedString(s.Object, "spec", "template", "storageLocation")
+	bslName, _ := k8smeta.NestedString(s.Object, "spec", "template", "storageLocation")
 	if bslName == "" {
 		bslName = "default"
 	}
@@ -397,7 +398,7 @@ func (a *veleroBackupAuditor) isBSLAvailable(ctx context.Context,
 		cache[key] = false
 		return false
 	}
-	phase, _ := kube.NestedString(bsl.Object, "status", "phase")
+	phase, _ := k8smeta.NestedString(bsl.Object, "status", "phase")
 	avail := phase == "Available"
 	cache[key] = avail
 	return avail
@@ -435,7 +436,7 @@ func truncateDNSLabel(v string) string {
 func buildRetryBackup(scheduleObj, failedBackup *unstructured.Unstructured,
 	ns, schedule string, now time.Time) *unstructured.Unstructured {
 	labels := map[string]string{}
-	if tplMeta, ok := kube.NestedStringMap(
+	if tplMeta, ok := k8smeta.NestedStringMap(
 		scheduleObj.Object, "spec", "template", "metadata", "labels"); ok {
 		for k, v := range tplMeta {
 			labels[k] = v
@@ -445,7 +446,7 @@ func buildRetryBackup(scheduleObj, failedBackup *unstructured.Unstructured,
 	labels[kube.LabelVeleroRetryOf] = truncateDNSLabel(failedBackup.GetName())
 
 	specCopy := map[string]any{}
-	if rawTpl, found := kube.NestedMap(scheduleObj.Object, "spec", "template"); found && rawTpl != nil {
+	if rawTpl, found := k8smeta.NestedMap(scheduleObj.Object, "spec", "template"); found && rawTpl != nil {
 		if copied, ok := runtime.DeepCopyJSONValue(rawTpl).(map[string]any); ok {
 			specCopy = copied
 		}

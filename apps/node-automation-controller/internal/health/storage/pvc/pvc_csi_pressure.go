@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -92,8 +93,8 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 			csiRep.Flag(csiVolumePressureGauge, k, []string{cn.Name, drv.Name})
 			summaryRep.Find(fmt.Sprintf("csinode/%s (%d/%d volumes)", k, used, limit))
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "csinode/"+k,
-				pvcExtEventCooldown, now, kube.WarningEvent{
-					Name:      kube.TruncatedEventName("csinode-pressure."+cn.Name+"."+drv.Name, k, now),
+				pvcExtEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("csinode-pressure."+cn.Name+"."+drv.Name, k, now),
 					Namespace: "default",
 					Reason:    "CSINodeVolumePressure",
 					Note: fmt.Sprintf(

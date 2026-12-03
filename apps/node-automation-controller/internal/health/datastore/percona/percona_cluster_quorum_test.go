@@ -24,7 +24,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -34,7 +34,7 @@ import (
 // percona-degraded-quorum degraded-quorum branch, which lives on the default path.
 func pxcCluster(ns, name string, ready, size int64) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRPerconaXtraDBCluster.GroupVersion().WithKind("PerconaXtraDBCluster"),
+		k8smeta.GVRPerconaXtraDBCluster.GroupVersion().WithKind("PerconaXtraDBCluster"),
 		ns, name,
 		map[string]any{"status": map[string]any{
 			"state": "ready",
@@ -47,7 +47,7 @@ func pxcCluster(ns, name string, ready, size int64) *unstructured.Unstructured {
 // only needs the object itself plus its member pods.
 func pgCluster(ns, name string) *unstructured.Unstructured {
 	return testutil.Unstructured(
-		kube.GVRPerconaPGCluster.GroupVersion().WithKind("PerconaPGCluster"),
+		k8smeta.GVRPerconaPGCluster.GroupVersion().WithKind("PerconaPGCluster"),
 		ns, name,
 		map[string]any{"status": map[string]any{
 			"state": "ready",

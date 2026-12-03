@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -288,7 +289,7 @@ func TestLinkerdTemplatePatchPatchesRollout(t *testing.T) {
 		},
 	}
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[kube.GVRArgoRollout] = "RolloutList"
+	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds,
 		&unstructured.Unstructured{Object: rollout})
 	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
@@ -303,7 +304,7 @@ func TestLinkerdTemplatePatchPatchesRollout(t *testing.T) {
 	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatalf("unannotated Rollout binary port must fail: %+v", res)
 	}
-	got, err := dyn.Resource(kube.GVRArgoRollout).Namespace("apps").
+	got, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").
 		Get(t.Context(), "api", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)

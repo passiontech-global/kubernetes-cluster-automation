@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -101,12 +102,12 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 		key := ns + "/" + name
 
 		// (1) wedged failover/restart phase.
-		phase, _ := kube.NestedString(cr.Object, "status", "phase")
+		phase, _ := k8smeta.NestedString(cr.Object, "status", "phase")
 		if cnpgStuckPhases[cnpgPhaseKey(phase)] {
 			lk := "phase/" + key
 			live[lk] = true
 			persisted := false
-			if ts, ok := kube.NestedString(
+			if ts, ok := k8smeta.NestedString(
 				cr.Object, "status", "phaseTimestamp"); ok {
 				if t, err := time.Parse(time.RFC3339, ts); err == nil {
 					persisted = now.Sub(t) >= minAge
@@ -126,8 +127,8 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 		}
 
 		// (2) ready instances short of the declared count.
-		instances, iok := kube.NestedNumber(cr.Object, "status", "instances")
-		ready, rok := kube.NestedNumber(cr.Object, "status", "readyInstances")
+		instances, iok := k8smeta.NestedNumber(cr.Object, "status", "instances")
+		ready, rok := k8smeta.NestedNumber(cr.Object, "status", "readyInstances")
 		if iok && rok && ready < instances {
 			lk := "replicas/" + key
 			live[lk] = true
@@ -140,7 +141,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 
 		// (3) continuous archiving switched off — PITR dead while
 		// scheduled snapshots keep looking green.
-		if c, ok := kube.ConditionOf(cr.Object, "ContinuousArchiving"); ok &&
+		if c, ok := k8smeta.ConditionOf(cr.Object, "ContinuousArchiving"); ok &&
 			c.Status == "False" {
 			// Same minAge gate as the sibling branches: the
 			// condition can flap during a backup-window restart, and
@@ -160,8 +161,8 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 		// that never lands, split-brain still reconciling) held past
 		// the window. A zero-instance cluster is still bootstrapping
 		// — exempt.
-		curPrimary, _ := kube.NestedString(cr.Object, "status", "currentPrimary")
-		tgtPrimary, _ := kube.NestedString(cr.Object, "status", "targetPrimary")
+		curPrimary, _ := k8smeta.NestedString(cr.Object, "status", "currentPrimary")
+		tgtPrimary, _ := k8smeta.NestedString(cr.Object, "status", "targetPrimary")
 		primaryBad := iok && instances > 0 &&
 			(curPrimary == "" ||
 				(tgtPrimary != "" && curPrimary != tgtPrimary))
@@ -304,8 +305,8 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 		// fence guards the LIVE primary; a current/target
 		// disagreement means a failover is in flight and every
 		// fence is protective until it lands.
-		curPrimary, _ := kube.NestedString(cr.Object, "status", "currentPrimary")
-		tgtPrimary, _ := kube.NestedString(cr.Object, "status", "targetPrimary")
+		curPrimary, _ := k8smeta.NestedString(cr.Object, "status", "currentPrimary")
+		tgtPrimary, _ := k8smeta.NestedString(cr.Object, "status", "targetPrimary")
 		// targetPrimary is only populated while a switchover/
 		// failover is targeted — an empty target is "no operation
 		// planned", NOT a disagreement (blocking on it would
@@ -518,7 +519,7 @@ func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 		BudgetGranted: true,
 	}, func(pctx context.Context) error {
 		var perr error
-		patched, perr = p.Dyn.Resource(kube.GVRCNPGCluster).
+		patched, perr = p.Dyn.Resource(k8smeta.GVRCNPGCluster).
 			Namespace(cr.GetNamespace()).Patch(
 			pctx, cr.GetName(), types.MergePatchType, data,
 			metav1.PatchOptions{})

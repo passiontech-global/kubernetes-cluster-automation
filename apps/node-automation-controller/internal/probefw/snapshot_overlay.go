@@ -6,6 +6,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -237,7 +238,7 @@ func (d *Deps) InvalidateUnstructured(ctx context.Context) {
 func (d *Deps) InvalidateUnstructuredGVR(ctx context.Context, gvr schema.GroupVersionResource) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.resetUnstructGVR(gvr)
-		if gvr == kube.GVRCustomResourceDefinition {
+		if gvr == k8smeta.GVRCustomResourceDefinition {
 			s.crds.reset()
 		}
 	}

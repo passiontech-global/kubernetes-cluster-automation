@@ -38,6 +38,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -461,8 +462,8 @@ func (c *mountedSecretReloadGuardCheck) emitNormalEvent(
 	}
 	note := fmt.Sprintf("Rolled %s %s/%s after non-subPath mounted Secret change (hash=%s)",
 		w.kind, w.ns, w.name, digest[:12])
-	err := kube.EmitNormalEvent(ctx, c.CS, kube.WarningEvent{
-		Name:      kube.TruncatedEventName(cdKey, cdKey, now),
+	err := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName(cdKey, cdKey, now),
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,
@@ -494,7 +495,7 @@ func (c *mountedSecretReloadGuardCheck) emitWarningEvent(
 	cdKey := "drift:" + w.kind + ":" + w.ns + ":" + w.name
 	note := fmt.Sprintf("Mounted Secret digest changed for %s %s/%s (hash=%s); rollout deferred or blocked",
 		w.kind, w.ns, w.name, digest[:12])
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mountedSecretEventCooldown, now, kube.WarningEvent{
+	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mountedSecretEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,

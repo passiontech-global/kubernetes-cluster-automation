@@ -40,6 +40,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -176,7 +178,7 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 }
 
 func (c *infEPPGuardCheck) listPools(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) ([]unstructured.Unstructured, bool) {
-	v1Items, _, v1Blocked := c.ListOptionalCRD(ctx, log, kube.GVRInferencePoolV1, probefw.OptionalCRDOpts{
+	v1Items, _, v1Blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRInferencePoolV1, probefw.OptionalCRDOpts{
 		Kind:   "InferencePool",
 		Rep:    rep,
 		Ledger: &c.emitted,
@@ -184,7 +186,7 @@ func (c *infEPPGuardCheck) listPools(ctx context.Context, log logr.Logger, rep *
 	if len(v1Items) > 0 || v1Blocked {
 		return v1Items, v1Blocked
 	}
-	v1a2Items, _, v1a2Blocked := c.ListOptionalCRD(ctx, log, kube.GVRInferencePoolV1Alpha2, probefw.OptionalCRDOpts{
+	v1a2Items, _, v1a2Blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRInferencePoolV1Alpha2, probefw.OptionalCRDOpts{
 		Kind:   "InferencePool",
 		Rep:    rep,
 		Ledger: &c.emitted,
@@ -287,7 +289,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 	liveFirstSeen map[string]bool,
 ) ([]infEPPFinding, []infEPPHealCandidate) {
 	ns, name := pool.GetNamespace(), pool.GetName()
-	apiVersion := cmp.Or(pool.GetAPIVersion(), kube.GVRInferencePoolV1.GroupVersion().String())
+	apiVersion := cmp.Or(pool.GetAPIVersion(), k8smeta.GVRInferencePoolV1.GroupVersion().String())
 	targetKey := ns + "/" + name
 	var findings []infEPPFinding
 	var candidates []infEPPHealCandidate
@@ -403,7 +405,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 
 func (c *infEPPGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f infEPPFinding) {
 	cdKey := "infepp." + f.ns + "." + f.pool + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, infEPPEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, infEPPEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -492,18 +494,18 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 	}
 }
 
-func infEPPCollectConditions(u *unstructured.Unstructured) map[string]kube.Condition {
-	out := map[string]kube.Condition{}
-	for _, cond := range kube.Conditions(u.Object, "status", "conditions") {
+func infEPPCollectConditions(u *unstructured.Unstructured) map[string]k8smeta.Condition {
+	out := map[string]k8smeta.Condition{}
+	for _, cond := range k8smeta.Conditions(u.Object, "status", "conditions") {
 		out[cond.Type] = cond
 	}
-	if parents, ok := kube.NestedSlice(u.Object, "status", "parents"); ok {
+	if parents, ok := k8smeta.NestedSlice(u.Object, "status", "parents"); ok {
 		for _, p := range parents {
 			pm, ok := p.(map[string]any)
 			if !ok {
 				continue
 			}
-			for _, cond := range kube.Conditions(pm, "conditions") {
+			for _, cond := range k8smeta.Conditions(pm, "conditions") {
 				if _, exists := out[cond.Type]; !exists || strings.EqualFold(cond.Status, "False") {
 					out[cond.Type] = cond
 				}
@@ -516,7 +518,7 @@ func infEPPCollectConditions(u *unstructured.Unstructured) map[string]kube.Condi
 func infEPPResolveRef(u *unstructured.Unstructured) (ns, name string) {
 	ns = u.GetNamespace()
 	for _, field := range []string{"endpointPickerRef", "extensionRef"} {
-		ref, ok := kube.NestedMap(u.Object, "spec", field)
+		ref, ok := k8smeta.NestedMap(u.Object, "spec", field)
 		if !ok {
 			continue
 		}
@@ -533,10 +535,10 @@ func infEPPResolveRef(u *unstructured.Unstructured) (ns, name string) {
 }
 
 func infEPPBackendSelector(u *unstructured.Unstructured) map[string]string {
-	if sel, ok := kube.NestedStringMap(u.Object, "spec", "selector", "matchLabels"); ok && len(sel) > 0 {
+	if sel, ok := k8smeta.NestedStringMap(u.Object, "spec", "selector", "matchLabels"); ok && len(sel) > 0 {
 		return sel
 	}
-	if sel, ok := kube.NestedStringMap(u.Object, "spec", "selector"); ok && len(sel) > 0 {
+	if sel, ok := k8smeta.NestedStringMap(u.Object, "spec", "selector"); ok && len(sel) > 0 {
 		return sel
 	}
 	return nil

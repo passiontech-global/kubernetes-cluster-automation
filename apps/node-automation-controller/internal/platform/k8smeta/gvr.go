@@ -12,7 +12,7 @@
 // Domain groups mirror the operator each CRD belongs to; the
 // clusterhealthprobes operator-watchdog table is the largest
 // consumer.
-package kube
+package k8smeta
 
 import (
 	"k8s.io/apimachinery/pkg/runtime/schema"

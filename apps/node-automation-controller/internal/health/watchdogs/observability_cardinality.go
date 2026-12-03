@@ -17,7 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
@@ -274,7 +274,7 @@ func (p *observabilityPipelineCheck) emitCardinalityEvent(
 ) error {
 	now := p.Now()
 	ns, regarding := p.obsTargetRef(ctx, backend)
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		Name:              fmt.Sprintf("observability-cardinality.%x", now.UnixNano()),
 		Namespace:         ns,
 		Regarding:         regarding,

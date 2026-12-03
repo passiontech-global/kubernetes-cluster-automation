@@ -17,7 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -36,7 +36,7 @@ func TestOrphanWorkspacePVCLiveRefSkipsPodListEntirely(t *testing.T) {
 			return false, nil, nil // fall through to the tracker
 		})
 	// No terminal condition → the PipelineRun is still running.
-	live := fjjRun(kube.GVRTektonPipelineRun, "PipelineRun",
+	live := fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun",
 		"cicd", "pr-live", "", 0)
 	dyn := fjjDynFake(live)
 	j := &failedJobsJanitor{

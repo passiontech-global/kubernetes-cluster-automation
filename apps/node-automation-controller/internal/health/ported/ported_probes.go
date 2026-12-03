@@ -15,7 +15,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -262,7 +262,7 @@ func (p *podStatusCheck) Run(ctx context.Context) probefw.Result {
 	var bad []string
 	for i := range pods {
 		pod := pods[i]
-		if age, ok := kube.AgeSince(pod.CreationTimestamp.Time, p.Now()); !ok || age < p.cfg.SkipDuration {
+		if age, ok := k8sevents.AgeSince(pod.CreationTimestamp.Time, p.Now()); !ok || age < p.cfg.SkipDuration {
 			continue // too young — still allowed to be Pending
 		}
 		if pod.Status.Phase != corev1.PodRunning &&

@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -72,7 +73,7 @@ const (
 // helmReleaseRetryGVRs are the HelmRelease API versions the check
 // probes — v2 is current, v2beta2 the previous storage version; the
 // first List that succeeds wins.
-var helmReleaseRetryGVRs = kube.HelmReleaseGVRs
+var helmReleaseRetryGVRs = k8smeta.HelmReleaseGVRs
 
 // fluxHRFailureReasons are the Ready=False reasons that mean the
 // helm action itself failed — combined with the "retries exhausted"
@@ -118,7 +119,7 @@ func (p *fluxHRRetriesCheck) Run(ctx context.Context) probefw.Result {
 	var hrByKey map[string]*unstructured.Unstructured
 	for i := range hrs {
 		hr := &hrs[i]
-		if suspended, _ := kube.NestedBool(
+		if suspended, _ := k8smeta.NestedBool(
 			hr.Object, "spec", "suspend"); suspended {
 			continue
 		}
@@ -163,7 +164,7 @@ func (p *fluxHRRetriesCheck) Run(ctx context.Context) probefw.Result {
 // message and lastTransitionTime from a HelmRelease. ok=false when no
 // Ready condition exists at all.
 func fluxHRReadyCondition(hr *unstructured.Unstructured) (status, reason, message string, since time.Time, ok bool) {
-	c, ok := kube.ConditionOf(hr.Object, "Ready")
+	c, ok := k8smeta.ConditionOf(hr.Object, "Ready")
 	if !ok {
 		return "", "", "", time.Time{}, false
 	}
@@ -176,7 +177,7 @@ func fluxHRReadyCondition(hr *unstructured.Unstructured) (status, reason, messag
 // unverifiable chain.
 func (p *fluxHRRetriesCheck) fluxHRDepsReady(hr *unstructured.Unstructured,
 	hrByKey map[string]*unstructured.Unstructured) bool {
-	deps, found := kube.NestedSlice(hr.Object, "spec", "dependsOn")
+	deps, found := k8smeta.NestedSlice(hr.Object, "spec", "dependsOn")
 	if !found {
 		return true // no dependsOn — vacuously ready
 	}
@@ -207,7 +208,7 @@ func (p *fluxHRRetriesCheck) fluxHRDepsReady(hr *unstructured.Unstructured,
 // fluxHRReadyStrings is the status-only half of fluxHRReadyCondition
 // for dependency checks.
 func fluxHRReadyStrings(obj *unstructured.Unstructured) (status, reason, message string) {
-	c, ok := kube.ConditionOf(obj.Object, "Ready")
+	c, ok := k8smeta.ConditionOf(obj.Object, "Ready")
 	if !ok {
 		return "", "", ""
 	}

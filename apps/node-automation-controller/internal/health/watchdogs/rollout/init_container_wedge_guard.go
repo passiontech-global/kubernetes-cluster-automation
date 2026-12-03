@@ -27,6 +27,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -99,7 +100,7 @@ type initWedgeFinding struct {
 func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, initWedgeEventCooldown, initWedgeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameInitContainerWedgeGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, initWedgeEventCooldown, initWedgeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameInitContainerWedgeGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -139,7 +140,7 @@ func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		cooldownKey := "initwedge." + f.pod.Namespace + "." + f.pod.Name + "." + f.initContainer + "." + f.reason
 		note := fmt.Sprintf("Pod %s initContainer %q wedged (%s): %s",
 			podKey, f.initContainer, f.reason, f.detail)
-		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -208,7 +209,7 @@ func initWedgeClassifyStatus(st corev1.ContainerStatus, podSince time.Time, regu
 		if !matched {
 			return "", "", false
 		}
-		if !kube.AgeAtLeast(podSince, now, minAge) {
+		if !k8sevents.AgeAtLeast(podSince, now, minAge) {
 			return "", "", false
 		}
 		msg := w.Message
@@ -222,7 +223,7 @@ func initWedgeClassifyStatus(st corev1.ContainerStatus, podSince time.Time, regu
 		if since.IsZero() {
 			since = podSince
 		}
-		if !kube.AgeAtLeast(since, now, minAge) {
+		if !k8sevents.AgeAtLeast(since, now, minAge) {
 			return "", "", false
 		}
 		return initWedgeReasonLongRunning,

@@ -30,6 +30,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -215,9 +216,9 @@ func (p *apiserverRelistStormCheck) emitRelistStormEvent(ctx context.Context,
 		msg = fmt.Sprintf("apiserver relist storm: top LIST offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-relist-storm-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{

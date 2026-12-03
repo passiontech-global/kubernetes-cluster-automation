@@ -36,6 +36,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -151,7 +153,7 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 		if ns == "" {
 			ns = kyvernoDefaultNamespace
 		}
-		stateVal, _ := kube.NestedString(u.Object, "status", "state")
+		stateVal, _ := k8smeta.NestedString(u.Object, "status", "state")
 		age := p.urAge(u, now, seenFallback)
 
 		if p.isGCEligible(u, stateVal, age) {
@@ -400,10 +402,10 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 	log logr.Logger, ns string, findings []string, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, "event/"+ns)
-	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, 0, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, 0, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

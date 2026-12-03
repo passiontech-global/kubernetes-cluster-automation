@@ -25,6 +25,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -84,7 +85,7 @@ const (
 // argoCDAppGVR is the Application CRD the argocd-app-stuck auditor reads —
 // argoproj.io/v1alpha1 (distinct from the argoproj.io/v1beta1
 // ArgoCD cluster CR the operator watchdog already scans).
-var argocdAppGVR = kube.GVRArgoCDApplication
+var argocdAppGVR = k8smeta.GVRArgoCDApplication
 
 var (
 	// argocd-app-stuck — ArgoCD Application stuck.
@@ -158,7 +159,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 			return err
 		}
 
-		health, _ := kube.NestedString(app.Object,
+		health, _ := k8smeta.NestedString(app.Object,
 			"status", "health", "status")
 		// A Progressing roll-up whose only non-Healthy managed
 		// workloads are ones the go-kube-downscaler parked at
@@ -179,7 +180,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 		reasonSet := map[string]bool{}
 		hasComparisonError := false
 		hasTransientComparisonError := false
-		for _, c := range kube.Conditions(app.Object, "status", "conditions") {
+		for _, c := range k8smeta.Conditions(app.Object, "status", "conditions") {
 			typ := c.Type
 			lower := strings.ToLower(typ)
 			isCmp := strings.Contains(lower, "comparisonerror")

@@ -30,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -105,8 +106,8 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumPolicies(
 		gvr  schema.GroupVersionResource
 		kind string
 	}{
-		{gvr: kube.GVRCiliumNetworkPolicy, kind: "CiliumNetworkPolicy"},
-		{gvr: kube.GVRCiliumClusterwideNetworkPolicy, kind: "CiliumClusterwideNetworkPolicy"},
+		{gvr: k8smeta.GVRCiliumNetworkPolicy, kind: "CiliumNetworkPolicy"},
+		{gvr: k8smeta.GVRCiliumClusterwideNetworkPolicy, kind: "CiliumClusterwideNetworkPolicy"},
 	}
 
 	policySeenKeep := map[string]bool{}
@@ -178,7 +179,7 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 	bgpRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	items, _, err := c.AllUnstructuredFirst(ctx, kube.CiliumBGPNodeConfigGVRs)
+	items, _, err := c.AllUnstructuredFirst(ctx, k8smeta.CiliumBGPNodeConfigGVRs)
 	switch {
 	case kube.IsCRDAbsent(err):
 		// CRD absent — prune any stale series and first-seen entries.
@@ -199,7 +200,7 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 		cfg := &items[i]
 		node := cfg.GetName()
 		nodeDownSince := ciliumBGPNodeConditionDownSince(cfg)
-		instances, ok := kube.NestedSlice(cfg.Object, "status", "bgpInstances")
+		instances, ok := k8smeta.NestedSlice(cfg.Object, "status", "bgpInstances")
 		if !ok {
 			continue
 		}
@@ -209,10 +210,10 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 				continue
 			}
 			asn := "unknown"
-			if n, ok := kube.NestedNumber(inst, "localASN"); ok {
+			if n, ok := k8smeta.NestedNumber(inst, "localASN"); ok {
 				asn = strconv.FormatInt(n, 10)
 			}
-			peers, ok := kube.NestedSlice(inst, "peers")
+			peers, ok := k8smeta.NestedSlice(inst, "peers")
 			if !ok {
 				continue
 			}
@@ -221,18 +222,18 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 				if !ok {
 					continue
 				}
-				sessionState, _ := kube.NestedString(peerMap, "sessionState")
+				sessionState, _ := k8smeta.NestedString(peerMap, "sessionState")
 				if strings.EqualFold(sessionState, "established") {
 					continue
 				}
-				peer, _ := kube.NestedString(peerMap, "peerAddress")
+				peer, _ := k8smeta.NestedString(peerMap, "peerAddress")
 				if peer == "" {
-					peer, _ = kube.NestedString(peerMap, "name")
+					peer, _ = k8smeta.NestedString(peerMap, "name")
 				}
 				if peer == "" {
 					peer = "unknown"
 				}
-				since, ok := kube.NestedTime(peerMap, "lastTransitionTime")
+				since, ok := k8smeta.NestedTime(peerMap, "lastTransitionTime")
 				if !ok || since.IsZero() {
 					since = nodeDownSince
 				}
@@ -267,7 +268,7 @@ func carryPolicyByKind(rep, summaryRep *probefw.SweepReport, ledger *state.Gauge
 }
 
 func ciliumBGPNodeConditionDownSince(cfg *unstructured.Unstructured) time.Time {
-	if cond, ok := kube.ConditionOf(cfg.Object, "BGPPeerDown"); ok &&
+	if cond, ok := k8smeta.ConditionOf(cfg.Object, "BGPPeerDown"); ok &&
 		strings.EqualFold(cond.Status, "True") && !cond.LastTransitionTime.IsZero() {
 		return cond.LastTransitionTime
 	}
@@ -291,7 +292,7 @@ func earlierTime(cur, candidate time.Time) time.Time {
 // detail string, the earliest observed error timestamp across all errored
 // entries (zero if none carry a timestamp), and whether an error was found.
 func ciliumPolicyStatusError(u *unstructured.Unstructured) (detail string, since time.Time, errored bool) {
-	if nodesMap, ok := kube.NestedMap(u.Object, "status", "nodes"); ok {
+	if nodesMap, ok := k8smeta.NestedMap(u.Object, "status", "nodes"); ok {
 		nodeNames := make([]string, 0, len(nodesMap))
 		for k := range nodesMap {
 			nodeNames = append(nodeNames, k)
@@ -302,25 +303,25 @@ func ciliumPolicyStatusError(u *unstructured.Unstructured) (detail string, since
 			if !ok {
 				continue
 			}
-			okVal, hasOK := kube.NestedBool(nm, "ok")
+			okVal, hasOK := k8smeta.NestedBool(nm, "ok")
 			if hasOK && !okVal {
 				errored = true
 				if detail == "" {
-					errMsg, _ := kube.NestedString(nm, "error")
+					errMsg, _ := k8smeta.NestedString(nm, "error")
 					if errMsg != "" {
 						detail = "node=" + node + ": " + errMsg
 					} else {
 						detail = "node=" + node + " ok=false"
 					}
 				}
-				if ts, ok := kube.NestedTime(nm, "lastUpdated"); ok {
+				if ts, ok := k8smeta.NestedTime(nm, "lastUpdated"); ok {
 					since = earlierTime(since, ts)
 				}
 			}
 		}
 	}
 
-	if cond, ok := kube.ConditionOf(u.Object, "Valid"); ok && strings.EqualFold(cond.Status, "False") {
+	if cond, ok := k8smeta.ConditionOf(u.Object, "Valid"); ok && strings.EqualFold(cond.Status, "False") {
 		errored = true
 		if detail == "" {
 			switch {
@@ -335,7 +336,7 @@ func ciliumPolicyStatusError(u *unstructured.Unstructured) (detail string, since
 		since = earlierTime(since, cond.LastTransitionTime)
 	}
 
-	if derivMap, ok := kube.NestedMap(u.Object, "status", "derivativePolicies"); ok {
+	if derivMap, ok := k8smeta.NestedMap(u.Object, "status", "derivativePolicies"); ok {
 		names := make([]string, 0, len(derivMap))
 		for k := range derivMap {
 			names = append(names, k)
@@ -346,18 +347,18 @@ func ciliumPolicyStatusError(u *unstructured.Unstructured) (detail string, since
 			if !ok {
 				continue
 			}
-			okVal, hasOK := kube.NestedBool(dm, "ok")
+			okVal, hasOK := k8smeta.NestedBool(dm, "ok")
 			if hasOK && !okVal {
 				errored = true
 				if detail == "" {
-					errMsg, _ := kube.NestedString(dm, "error")
+					errMsg, _ := k8smeta.NestedString(dm, "error")
 					if errMsg != "" {
 						detail = "derivative=" + k + ": " + errMsg
 					} else {
 						detail = "derivative=" + k + " ok=false"
 					}
 				}
-				if ts, ok := kube.NestedTime(dm, "lastUpdated"); ok {
+				if ts, ok := k8smeta.NestedTime(dm, "lastUpdated"); ok {
 					since = earlierTime(since, ts)
 				}
 			}

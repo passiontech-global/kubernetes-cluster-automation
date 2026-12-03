@@ -42,6 +42,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -178,9 +179,9 @@ func (p *coreDNSForwardSaturationCheck) emitSaturationEvent(ctx context.Context,
 	log logr.Logger, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "event")
-	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, coreDNSFwdSatEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, coreDNSFwdSatEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, kube.WarningEvent{
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "coredns-forward-saturation-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -461,8 +462,8 @@ func (p *coreDNSForwardSaturationCheck) emitNdotsAuditEvent(
 	ratio, qps float64,
 ) {
 	ck := probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "ndots/"+kind+"/"+ns+"/"+name)
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.ndotsEventCooldown, ck, coreDNSNdotsEventCooldown, now, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("coredns-ndots."+kind+"."+ns+"."+name, kind+"/"+ns+"/"+name, now),
+	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.ndotsEventCooldown, ck, coreDNSNdotsEventCooldown, now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("coredns-ndots."+kind+"."+ns+"."+name, kind+"/"+ns+"/"+name, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apps/v1",

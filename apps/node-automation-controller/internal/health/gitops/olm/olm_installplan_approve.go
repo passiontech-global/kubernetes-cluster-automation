@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -51,11 +53,11 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		if plan.GetNamespace() != "everest" {
 			continue
 		}
-		if approved, _ := kube.NestedBool(
+		if approved, _ := k8smeta.NestedBool(
 			plan.Object, "spec", "approved"); approved {
 			continue // already approved — nothing to heal
 		}
-		if age, ok := kube.AgeSince(plan.GetCreationTimestamp().Time, now); !ok ||
+		if age, ok := k8sevents.AgeSince(plan.GetCreationTimestamp().Time, now); !ok ||
 			age < olmInstallPlanApproveMinAge {
 			continue
 		}
@@ -66,7 +68,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		// approving it again just re-asserts spec.approved every
 		// sweep while the operator waits for a human (or a new
 		// Subscription revision) to resolve the failure.
-		if phase, _ := kube.NestedString(
+		if phase, _ := k8smeta.NestedString(
 			plan.Object, "status", "phase"); phase == "Failed" {
 			continue
 		}
@@ -124,7 +126,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 // conditions carry ResolutionFailed=True — approving a plan whose
 // resolution already failed changes nothing but the label.
 func resolutionFailed(obj map[string]any) bool {
-	conds, found := kube.NestedSlice(obj,
+	conds, found := k8smeta.NestedSlice(obj,
 		"status", "conditions")
 	if !found {
 		return false
@@ -134,8 +136,8 @@ func resolutionFailed(obj map[string]any) bool {
 		if !ok {
 			continue
 		}
-		typ, _ := kube.NestedString(m, "type")
-		status, _ := kube.NestedString(m, "status")
+		typ, _ := k8smeta.NestedString(m, "type")
+		status, _ := k8smeta.NestedString(m, "status")
 		if typ == "ResolutionFailed" && status == "True" {
 			return true
 		}

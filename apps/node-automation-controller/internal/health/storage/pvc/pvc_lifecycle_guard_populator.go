@@ -24,6 +24,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -153,7 +155,7 @@ func (c *pvcLifecycleGuardCheck) scanVolumePopulators(
 		summaryRep.Find(fmt.Sprintf("pvc/%s (%s)", pvcKey, pvcPopulatorMissingReason))
 
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "populator/"+pvcKey,
-			pvcExtEventCooldown, now, kube.WarningEvent{
+			pvcExtEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: pvc.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -187,17 +189,17 @@ func isExternalVolumePopulatorRef(ref *corev1.TypedObjectReference) bool {
 }
 
 func volumePopulatorSourceKind(vp *unstructured.Unstructured) (group, kind string) {
-	if g, ok := kube.NestedString(vp.Object, "sourceKind", "group"); ok {
+	if g, ok := k8smeta.NestedString(vp.Object, "sourceKind", "group"); ok {
 		group = g
 	}
-	if k, ok := kube.NestedString(vp.Object, "sourceKind", "kind"); ok {
+	if k, ok := k8smeta.NestedString(vp.Object, "sourceKind", "kind"); ok {
 		kind = k
 	}
 	if kind != "" {
 		return group, kind
 	}
-	group, _ = kube.NestedString(vp.Object, "spec", "sourceKind", "group")
-	kind, _ = kube.NestedString(vp.Object, "spec", "sourceKind", "kind")
+	group, _ = k8smeta.NestedString(vp.Object, "spec", "sourceKind", "group")
+	kind, _ = k8smeta.NestedString(vp.Object, "spec", "sourceKind", "kind")
 	return group, kind
 }
 
@@ -331,7 +333,7 @@ func (c *pvcLifecycleGuardCheck) flagCSIStorageCapacity(
 	summaryRep.Find(fmt.Sprintf("csistoragecapacity/%s/%s (%s)", csc.Namespace, csc.Name, reason))
 
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "csc/"+k,
-		pvcExtEventCooldown, now, kube.WarningEvent{
+		pvcExtEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: csc.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "storage.k8s.io/v1",

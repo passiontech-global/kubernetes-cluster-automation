@@ -6,6 +6,7 @@
 package apiserver
 
 import (
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -20,13 +21,13 @@ var operatorTargets = []operatorTarget{
 			// GatewayClass has no top-level status.observedGeneration
 			// — the serving controller stamps the reconciled
 			// generation inside conditions[type=Accepted] only.
-			{gvr: kube.GVRGatewayClass, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRGatewayClass, reason: opReasonStaleGWStatus,
 				stuck: gatewayClassStuck, owns: ciliumOwnsGatewayClass},
-			{gvr: kube.GVRGateway, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRGateway, reason: opReasonStaleGWStatus,
 				stuck: gatewayObjectStuck, owns: ciliumOwnsGatewayObject},
-			{gvr: kube.GVRHTTPRoute, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRHTTPRoute, reason: opReasonStaleGWStatus,
 				stuck: gatewayStatusStuck, owns: ciliumOwnsRouteParent},
-			{gvr: kube.GVRGRPCRoute, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRGRPCRoute, reason: opReasonStaleGWStatus,
 				stuck: gatewayStatusStuck, owns: ciliumOwnsRouteParent},
 		},
 	},
@@ -37,7 +38,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=scylla-operator",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRScyllaCluster,
+			gvr:    k8smeta.GVRScyllaCluster,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -51,7 +52,7 @@ var operatorTargets = []operatorTarget{
 		resources: []opStuckResource{{
 			// Dragonfly CRD status carries only {isRollingUpdate, phase} —
 			// no status.observedGeneration or status.conditions.
-			gvr:    kube.GVRDragonfly,
+			gvr:    k8smeta.GVRDragonfly,
 			reason: opReasonNoPhase, stuck: emptyStatusPhase,
 		}},
 	},
@@ -62,7 +63,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app=helm-controller",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRHelmReleaseV2,
+			gvr:    k8smeta.GVRHelmReleaseV2,
 			reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen,
 		}},
 	},
@@ -73,7 +74,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app=kustomize-controller",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRFluxKustomization,
+			gvr:    k8smeta.GVRFluxKustomization,
 			reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen,
 		}},
 	},
@@ -88,15 +89,15 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app=source-controller",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{
-			{gvr: kube.GVRFluxGitRepository,
+			{gvr: k8smeta.GVRFluxGitRepository,
 				reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen},
-			{gvr: kube.GVRFluxHelmRepository,
+			{gvr: k8smeta.GVRFluxHelmRepository,
 				reason: kcmReasonStaleGen, stuck: helmRepoStaleGen},
-			{gvr: kube.GVRFluxHelmChart,
+			{gvr: k8smeta.GVRFluxHelmChart,
 				reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen},
-			{gvr: kube.GVRFluxOCIRepository,
+			{gvr: k8smeta.GVRFluxOCIRepository,
 				reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen},
-			{gvr: kube.GVRFluxBucket,
+			{gvr: k8smeta.GVRFluxBucket,
 				reason: kcmReasonStaleGen, stuck: fluxUnsuspendedStaleGen},
 		},
 	},
@@ -113,11 +114,11 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{
-			{gvr: kube.GVRFluxInstance,
+			{gvr: k8smeta.GVRFluxInstance,
 				reason: kcmReasonStaleGen, stuck: fluxOperatorStaleGen},
-			{gvr: kube.GVRFluxResourceSet,
+			{gvr: k8smeta.GVRFluxResourceSet,
 				reason: kcmReasonStaleGen, stuck: fluxOperatorStaleGen},
-			{gvr: kube.GVRFluxResourceSetInputProvider,
+			{gvr: k8smeta.GVRFluxResourceSetInputProvider,
 				reason: kcmReasonStaleGen, stuck: fluxOperatorStaleGen},
 		},
 	},
@@ -142,12 +143,12 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=cert-manager",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{
-			{gvr: kube.GVRCertificate,
+			{gvr: k8smeta.GVRCertificate,
 				reason: opReasonNoConditions, stuck: noStatusConditions},
 			// Certificate reports observedGeneration inside
 			// status.conditions[].observedGeneration (no top-level
 			// status.observedGeneration in the cert-manager CRD schema).
-			{gvr: kube.GVRCertificate,
+			{gvr: k8smeta.GVRCertificate,
 				reason: kcmReasonStaleGen, stuck: condObservedGenStale},
 		},
 	},
@@ -166,9 +167,9 @@ var operatorTargets = []operatorTarget{
 		resources: []opStuckResource{
 			// ExternalSecret CRD has no observedGeneration (top-level or
 			// in conditions) — watch status.conditions presence only.
-			{gvr: kube.GVRExternalSecretV1,
+			{gvr: k8smeta.GVRExternalSecretV1,
 				reason: opReasonNoConditions, stuck: noStatusConditions},
-			{gvr: kube.GVRExternalSecretV1Beta1,
+			{gvr: k8smeta.GVRExternalSecretV1Beta1,
 				reason: opReasonNoConditions, stuck: noStatusConditions},
 		},
 	},
@@ -179,7 +180,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=rabbitmq-cluster-operator",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRRabbitMQCluster,
+			gvr:    k8smeta.GVRRabbitMQCluster,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -192,7 +193,7 @@ var operatorTargets = []operatorTarget{
 		resources: []opStuckResource{
 			// ScaledObject CRD has no observedGeneration (top-level or
 			// in conditions) — watch status.conditions presence only.
-			{gvr: kube.GVRKedaScaledObject,
+			{gvr: k8smeta.GVRKedaScaledObject,
 				reason: opReasonNoConditions, stuck: noStatusConditions},
 		},
 	},
@@ -210,7 +211,7 @@ var operatorTargets = []operatorTarget{
 		resources: []opStuckResource{
 			// ArgoCD CRD has no status.observedGeneration — watch
 			// status.phase presence only.
-			{gvr: kube.GVRArgoCD,
+			{gvr: k8smeta.GVRArgoCD,
 				reason: opReasonNoPhase, stuck: emptyStatusPhase},
 		},
 	},
@@ -221,9 +222,9 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=kargo,app.kubernetes.io/component=controller",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{
-			{gvr: kube.GVRKargoStage,
+			{gvr: k8smeta.GVRKargoStage,
 				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
-			{gvr: kube.GVRKargoWarehouse,
+			{gvr: k8smeta.GVRKargoWarehouse,
 				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
 		},
 	},
@@ -234,7 +235,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "control-plane=controller-manager",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVREverestDatabaseCluster,
+			gvr:    k8smeta.GVREverestDatabaseCluster,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -245,7 +246,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=shipwright-build-controller",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRShipwrightBuild,
+			gvr:    k8smeta.GVRShipwrightBuild,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -280,7 +281,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=node-healthcheck-operator",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRNodeHealthCheck,
+			gvr:    k8smeta.GVRNodeHealthCheck,
 			reason: opReasonNoStatus, stuck: noStatusAtAll,
 		}},
 	},
@@ -291,7 +292,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=self-node-remediation-operator",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRSelfNodeRemediation,
+			gvr:    k8smeta.GVRSelfNodeRemediation,
 			reason: opReasonNoStatus, stuck: noStatusAtAll,
 		}},
 	},
@@ -311,7 +312,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRPerconaXtraDBCluster,
+			gvr:    k8smeta.GVRPerconaXtraDBCluster,
 			reason: kcmReasonStaleGen, stuck: perconaUnpausedStaleGen,
 		}},
 	},
@@ -323,7 +324,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRPerconaPGCluster,
+			gvr:    k8smeta.GVRPerconaPGCluster,
 			reason: kcmReasonStaleGen, stuck: perconaUnpausedStaleGen,
 		}},
 	},
@@ -335,7 +336,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRPerconaServerMongoDB,
+			gvr:    k8smeta.GVRPerconaServerMongoDB,
 			reason: kcmReasonStaleGen, stuck: perconaUnpausedStaleGen,
 		}},
 	},
@@ -359,7 +360,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRTektonPipelineRun,
+			gvr:    k8smeta.GVRTektonPipelineRun,
 			reason: opReasonNoConditions, stuck: noStatusConditions,
 		}},
 	},
@@ -371,7 +372,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRShipwrightOperatorBuild,
+			gvr:    k8smeta.GVRShipwrightOperatorBuild,
 			reason: opReasonNoConditions, stuck: noStatusConditions,
 		}},
 	},
@@ -389,7 +390,7 @@ var operatorTargets = []operatorTarget{
 		podSelector: "app.kubernetes.io/name=argo-rollouts",
 		stuckMinAge: operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRArgoRollout,
+			gvr:    k8smeta.GVRArgoRollout,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -411,11 +412,11 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{
-			{gvr: kube.GVRGateway, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRGateway, reason: opReasonStaleGWStatus,
 				stuck: gatewayObjectStuck, owns: cftOwnsGatewayObject},
-			{gvr: kube.GVRHTTPRoute, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRHTTPRoute, reason: opReasonStaleGWStatus,
 				stuck: gatewayStatusStuck, owns: cftOwnsRouteParent},
-			{gvr: kube.GVRGRPCRoute, reason: opReasonStaleGWStatus,
+			{gvr: k8smeta.GVRGRPCRoute, reason: opReasonStaleGWStatus,
 				stuck: gatewayStatusStuck, owns: cftOwnsRouteParent},
 		},
 	},
@@ -431,7 +432,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRCNPGCluster,
+			gvr:    k8smeta.GVRCNPGCluster,
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
@@ -447,7 +448,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVVeleroBackup,
+			gvr:    k8smeta.GVVeleroBackup,
 			reason: opReasonNoPhase, stuck: emptyStatusPhase,
 		}},
 	},
@@ -469,11 +470,11 @@ var operatorTargets = []operatorTarget{
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{
 			{
-				gvr:    kube.GVRFenceAgentsRemediation,
+				gvr:    k8smeta.GVRFenceAgentsRemediation,
 				reason: opReasonNoStatus, stuck: noStatusAtAll,
 			},
 			{
-				gvr:    kube.GVRFenceAgentsRemediation,
+				gvr:    k8smeta.GVRFenceAgentsRemediation,
 				reason: opReasonStuckRemediation, stuck: farRemediationStuck,
 			},
 		},
@@ -489,7 +490,7 @@ var operatorTargets = []operatorTarget{
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
 		resources: []opStuckResource{{
-			gvr:    kube.GVRLiqoForeignCluster,
+			gvr:    k8smeta.GVRLiqoForeignCluster,
 			reason: opReasonNoConditions, stuck: noStatusConditions,
 		}},
 	},

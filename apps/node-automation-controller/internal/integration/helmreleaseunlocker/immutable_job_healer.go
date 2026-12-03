@@ -20,6 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -64,10 +65,10 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 	now := u.now.Now()
 	for i := range kustomizations.Items {
 		k := &kustomizations.Items[i]
-		if suspended, _ := kube.NestedBool(k.Object, "spec", "suspend"); suspended {
+		if suspended, _ := k8smeta.NestedBool(k.Object, "spec", "suspend"); suspended {
 			continue
 		}
-		c, _ := kube.ConditionOf(k.Object, "Ready")
+		c, _ := k8smeta.ConditionOf(k.Object, "Ready")
 		if c.Status != "False" || !strings.Contains(strings.ToLower(c.Message), "field is immutable") {
 			continue
 		}
@@ -104,7 +105,7 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 		// spec.targetNamespace wins, else the Kustomization's own
 		// namespace.
 		jobNS := k.GetNamespace()
-		if tns, _ := kube.NestedString(k.Object, "spec", "targetNamespace"); tns != "" {
+		if tns, _ := k8smeta.NestedString(k.Object, "spec", "targetNamespace"); tns != "" {
 			jobNS = tns
 		}
 		if jobRefNS != "" {

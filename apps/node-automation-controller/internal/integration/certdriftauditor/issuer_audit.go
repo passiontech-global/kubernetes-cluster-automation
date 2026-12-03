@@ -15,6 +15,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -34,8 +35,8 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 		gvr  schema.GroupVersionResource
 		kind string
 	}{
-		{kube.GVRIssuer, "Issuer"},
-		{kube.GVRClusterIssuer, "ClusterIssuer"},
+		{k8smeta.GVRIssuer, "Issuer"},
+		{k8smeta.GVRClusterIssuer, "ClusterIssuer"},
 	} {
 		items, err := kube.ListAll(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
@@ -59,7 +60,7 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 			if u.GetDeletionTimestamp() != nil {
 				continue
 			}
-			cond, ok := kube.ConditionOf(u.Object, "Ready")
+			cond, ok := k8smeta.ConditionOf(u.Object, "Ready")
 			if ok && cond.Status == "True" {
 				continue
 			}

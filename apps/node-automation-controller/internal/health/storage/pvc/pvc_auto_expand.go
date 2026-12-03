@@ -23,6 +23,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -315,7 +316,7 @@ func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 	cdKey := "lowspace." + b.ns + "." + b.name
 	note := fmt.Sprintf("PVC %s/%s has %.1f%% free space (<15%%) sustained >=%s",
 		b.ns, b.name, b.freeRatio*100, pvcAutoExpandMinDuration)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -340,7 +341,7 @@ func (c *pvcAutoExpandCheck) emitLowInodesEvent(
 	cdKey := "lowinodes." + b.ns + "." + b.name
 	note := fmt.Sprintf("PVC %s/%s has %.1f%% free inodes (<10%%) sustained >=%s",
 		b.ns, b.name, b.freeRatio*100, pvcAutoExpandMinDuration)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -364,7 +365,7 @@ func (c *pvcAutoExpandCheck) emitPausedEvent(
 	now time.Time,
 ) {
 	cdKey := "pvc-expand-pause." + reason + "." + pvc.Namespace + "." + pvc.Name
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: pvc.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

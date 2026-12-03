@@ -36,6 +36,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -75,7 +77,7 @@ func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 	sliceRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	rawSlices, avail, blocked := c.ListOptionalCRD(ctx, log, kube.GVRResourceSlice, probefw.OptionalCRDOpts{
+	rawSlices, avail, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRResourceSlice, probefw.OptionalCRDOpts{
 		Kind:       "ResourceSlice",
 		Rep:        sliceRep,
 		SummaryRep: summaryRep,
@@ -247,7 +249,7 @@ func (c *draClaimWedgeGuardCheck) emitDRASliceEvent(
 	f *draSliceFinding,
 ) {
 	cdKey := "draslice." + f.slice.Name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, draClaimEventCooldown, now, kube.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, draClaimEventCooldown, now, k8sevents.WarningEvent{
 		Regarding: corev1.ObjectReference{
 			APIVersion: "resource.k8s.io/v1",
 			Kind:       "ResourceSlice",
@@ -296,7 +298,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			Now:           now,
 			BudgetGranted: true,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(kube.GVRResourceSlice).Delete(dctx, sliceObj.Name, delOpts)
+			return c.Dyn.Resource(k8smeta.GVRResourceSlice).Delete(dctx, sliceObj.Name, delOpts)
 		})
 		if derr != nil {
 			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {
@@ -310,7 +312,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 		}
 		c.sliceHeals.Stamp(ck, now)
 		draClaimHealsTotal.WithLabelValues("delete_stale_slice").Inc()
-		c.InvalidateUnstructuredGVR(ctx, kube.GVRResourceSlice)
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
 		deleted++
 		log.Info("DELETE: removed stale DRA ResourceSlice",
 			"slice", sliceObj.Name, "driver", f.driver, "node", f.node, "reason", f.reason)

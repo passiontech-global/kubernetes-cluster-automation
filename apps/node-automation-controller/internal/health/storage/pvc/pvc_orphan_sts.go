@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -217,8 +218,8 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 		orphanRep.Flag(orphanSTSPVCGauge, pvcKey, []string{pvc.Namespace, pvc.Name, stsName})
 		summaryRep.Find(fmt.Sprintf("pvc/%s (orphan_sts_pvc sts=%s %s)", pvcKey, stsName, reason))
 		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "orphan-sts-pvc/"+pvcKey,
-			pvcExtEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("orphan-sts-pvc."+pvc.Name, pvcKey, now),
+			pvcExtEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("orphan-sts-pvc."+pvc.Name, pvcKey, now),
 				Namespace: pvc.Namespace,
 				Reason:    "OrphanStatefulSetPVC",
 				Note: fmt.Sprintf(

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -93,7 +94,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		}
 	}
 	if kind == "" && opts.allowRollout && (want == "" || want == "Rollout") {
-		r, rerr := d.Unstructured(ctx, kube.GVRArgoRollout, opts.ns, opts.targetName)
+		r, rerr := d.Unstructured(ctx, k8smeta.GVRArgoRollout, opts.ns, opts.targetName)
 		if rerr != nil {
 			return false
 		}
@@ -102,7 +103,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 			annotations = kube.EffectiveAnnos(ctx, r)
 			rv = r.GetResourceVersion()
 			targetObj = r
-			if reps, found := kube.NestedInt64(r.Object, "spec", "replicas"); found {
+			if reps, found := k8smeta.NestedInt64(r.Object, "spec", "replicas"); found {
 				v := int32(reps)
 				replicas = &v
 			}
@@ -164,7 +165,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 			_, perr = d.CS.AppsV1().StatefulSets(opts.ns).Patch(pctx, opts.targetName,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 		case "Rollout":
-			_, perr = d.Dyn.Resource(kube.GVRArgoRollout).Namespace(opts.ns).
+			_, perr = d.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace(opts.ns).
 				Patch(pctx, opts.targetName, types.MergePatchType, payload, metav1.PatchOptions{})
 		}
 		return perr
@@ -190,7 +191,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 	case "StatefulSet":
 		d.InvalidateStatefulSets(ctx)
 	case "Rollout":
-		d.InvalidateUnstructuredGVR(ctx, kube.GVRArgoRollout)
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoRollout)
 	}
 	d.Heals.Stamp(ck, now)
 	log.Info("SCALE: "+opts.sourceLabel+" cold-start rescue — target wedged at 0 while the scaler is unhealthy",

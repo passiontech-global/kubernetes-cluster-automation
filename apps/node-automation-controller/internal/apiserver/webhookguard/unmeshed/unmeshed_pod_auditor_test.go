@@ -34,6 +34,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -839,7 +840,7 @@ func TestUnmeshedRemediationKuredLockDefers(t *testing.T) {
 // even when no node is cordoned.
 func TestUnmeshedRemediationAutopilotPlanDefers(t *testing.T) {
 	plan := testutil.Unstructured(
-		kube.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
+		k8smeta.AutopilotPlanGVR.GroupVersion().WithKind("Plan"), "", "upgrade-1", nil)
 	_ = unstructured.SetNestedField(plan.Object, "Running", "status", "state")
 	dyn := wgDyn(plan)
 	cs := upSeed(

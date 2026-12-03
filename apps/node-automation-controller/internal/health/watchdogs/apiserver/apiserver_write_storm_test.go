@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -155,7 +156,7 @@ func TestWriteStormHealDisabledStillDetects(t *testing.T) {
 	if res.Pass {
 		t.Fatal("storm past window must fail even with heals off")
 	}
-	got, err := dyn.Resource(kube.GVRFluxKustomization).
+	got, err := dyn.Resource(k8smeta.GVRFluxKustomization).
 		Namespace("apps").Get(t.Context(), "stormed", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
@@ -200,7 +201,7 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 		if u.GetName() == "pre-suspended" {
 			continue // already down before the storm — not our patch
 		}
-		got, err := dyn.Resource(kube.GVRFluxKustomization).
+		got, err := dyn.Resource(k8smeta.GVRFluxKustomization).
 			Namespace(u.GetNamespace()).Get(t.Context(), u.GetName(), metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get %s/%s: %v", u.GetNamespace(), u.GetName(), err)
@@ -228,7 +229,7 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 		} else {
 			ns = "apps"
 		}
-		got, _ := dyn.Resource(kube.GVRFluxKustomization).
+		got, _ := dyn.Resource(k8smeta.GVRFluxKustomization).
 			Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 		annos, _, _ := unstructured.NestedStringMap(got.Object, "metadata", "annotations")
 		if _, stamped := annos[kube.AnnoWriteStormSuspendedBy]; stamped && name != "pre-suspended" {
@@ -289,12 +290,12 @@ func TestWriteStormRestoreOnlyStamped(t *testing.T) {
 	if !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
-	got, _ := dyn.Resource(kube.GVRFluxKustomization).
+	got, _ := dyn.Resource(k8smeta.GVRFluxKustomization).
 		Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
 		t.Fatal("stamped object was not restored after storm cleared")
 	}
-	got, _ = dyn.Resource(kube.GVRFluxKustomization).
+	got, _ = dyn.Resource(k8smeta.GVRFluxKustomization).
 		Namespace("apps").Get(t.Context(), "hand-suspended", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("hand-suspended object was resurrected — restore must be stamped-only")
@@ -326,7 +327,7 @@ func TestWriteStormHealDisabledDoesNotRestore(t *testing.T) {
 	if ch.reliefDue {
 		t.Fatal("heal-disabled restore must disarm reliefDue")
 	}
-	got, err := dyn.Resource(kube.GVRFluxKustomization).
+	got, err := dyn.Resource(k8smeta.GVRFluxKustomization).
 		Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
@@ -370,7 +371,7 @@ func TestWriteStormRestoreDeferredDuringMaintenance(t *testing.T) {
 	if !ch.suspended || !ch.reliefDue {
 		t.Fatal("deferred restore must keep suspended/reliefDue armed for retry")
 	}
-	got, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
+	got, _ := dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("restore mutated Flux object while maintenance mutex was held")
 	}
@@ -415,7 +416,7 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 	ch2.reliefDue = true
 
 	_ = probetest.Drive(t, t.Context(), ch2.Deps, ch2)
-	got, _ := dyn2.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
+	got, _ := dyn2.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
 		t.Fatal("single-GVR list failure aborted restore of Kustomization")
 	}

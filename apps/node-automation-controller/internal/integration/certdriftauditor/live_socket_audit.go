@@ -33,6 +33,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -296,7 +298,7 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 		// Metadata-first path: avoid pulling Secret bodies across the wire and
 		// re-parsing tls.crt whenever (UID, ResourceVersion) is unchanged.
 		var items []metav1.PartialObjectMetadata
-		items, err = kube.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
+		items, err = k8smeta.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
 			corev1.SchemeGroupVersion.WithResource("secrets"),
 			metav1.NamespaceAll, opts)
 		if err == nil {
@@ -457,7 +459,7 @@ func (a *certDriftAuditor) emitLiveDriftEvent(ctx context.Context, t *liveProbeT
 		"Service %s/%s serves TLS cert serial=%s (expires %s) which differs from Secret %s/%s serial=%s (expires %s)",
 		t.svc.Namespace, t.svc.Name, servedSerial, t.servedCert.NotAfter.Format(time.RFC3339),
 		t.svc.Namespace, t.secret.name, t.secret.serialHex, t.secret.notAfter.Format(time.RFC3339))
-	if err := kube.EmitWarningEvent(ctx, a.cs, kube.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
 		Namespace: t.svc.Namespace,
 		Name:      fmt.Sprintf("%s.live-tls-drift.%d", t.svc.Name, now.Unix()),
 		Reason:    "TLSLiveSocketDrift",

@@ -15,6 +15,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -265,7 +266,7 @@ func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time)
 		default:
 			continue
 		}
-		if d := now.Sub(kube.EventTime(ev)); d < -time.Minute || d > celEventLookback {
+		if d := now.Sub(k8sevents.EventTime(ev)); d < -time.Minute || d > celEventLookback {
 			continue
 		}
 		if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {

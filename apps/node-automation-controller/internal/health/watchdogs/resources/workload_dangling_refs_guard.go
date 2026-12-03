@@ -28,6 +28,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -92,7 +94,7 @@ type danglingRefEventTarget struct {
 func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, danglingRefsEventCooldown, danglingRefsMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadDanglingRefsGuard), now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, danglingRefsEventCooldown, danglingRefsMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadDanglingRefsGuard), now)
 	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
 		c.cadence.Cycles = probefw.HeavyScanCycles
 	}
@@ -200,7 +202,7 @@ func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result
 			cooldownKey := "danglingref." + ev.w.ns + "." + ev.w.kind + "." + ev.w.name + "." + ev.refKind
 			note := fmt.Sprintf("%s %s/%s references missing %s [%s]",
 				ev.w.kind, ev.w.ns, ev.w.name, ev.refKind, strings.Join(ev.missing, ", "))
-			em.Emit(ctx, cooldownKey, kube.WarningEvent{
+			em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 				Namespace: ev.w.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: ev.w.apiVersion,
@@ -426,7 +428,7 @@ func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Conte
 		// Pass nil for fallbackDyn: configmaps and secrets are always covered by
 		// typedMetaListers on c.CS, so a 403 from c.CS must surface rather than
 		// falling through to an un-reactored dynamic client in tests.
-		items, err = kube.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
+		items, err = k8smeta.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
 			corev1.SchemeGroupVersion.WithResource(resource),
 			metav1.NamespaceAll,
 			metav1.ListOptions{

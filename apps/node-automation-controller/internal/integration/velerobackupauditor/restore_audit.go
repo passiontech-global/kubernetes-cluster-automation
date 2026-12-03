@@ -21,6 +21,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -30,7 +32,7 @@ const (
 	veleroRestoreEventReason   = "VeleroRestoreStuck"
 )
 
-var veleroRestoreGVR = kube.GVVeleroRestore
+var veleroRestoreGVR = k8smeta.GVVeleroRestore
 
 func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	a.seenStuckRestore.Begin()
@@ -45,7 +47,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	err := a.veleroListEach(ctx, veleroRestoreGVR, func(page []unstructured.Unstructured) error {
 		for i := range page {
 			r := &page[i]
-			phase, _ := kube.NestedString(r.Object, "status", "phase")
+			phase, _ := k8smeta.NestedString(r.Object, "status", "phase")
 			if phase == "Failed" || phase == "PartiallyFailed" {
 				log.Info("WARN: velero restore failed",
 					"restore", r.GetNamespace()+"/"+r.GetName(), "phase", phase)
@@ -79,7 +81,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 			if instance == "" {
 				instance = "velero-backup-auditor"
 			}
-			if evErr := kube.EmitWarningEvent(ctx, a.cs, kube.WarningEvent{
+			if evErr := k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
 				Name:      fmt.Sprintf("velero-restore-stuck.%s.%x", name, now.UnixNano()),
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{

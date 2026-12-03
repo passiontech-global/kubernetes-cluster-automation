@@ -20,7 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -28,7 +28,7 @@ import (
 // identity id (0 leaves identity.id absent).
 func cepObj(ns, name string, identityID int64) *unstructured.Unstructured {
 	obj := testutil.Unstructured(
-		kube.GVRCiliumEndpoint.GroupVersion().WithKind("CiliumEndpoint"), ns, name,
+		k8smeta.GVRCiliumEndpoint.GroupVersion().WithKind("CiliumEndpoint"), ns, name,
 		map[string]any{"status": map[string]any{
 			"networking": map[string]any{
 				"addressing": []any{map[string]any{"ipv4": "10.0.0.9"}},
@@ -208,7 +208,7 @@ func cepObjFull(ns, name string, identityID int64, ipv4, nodeIP string, ownerPod
 		netObj["node"] = nodeIP
 	}
 	obj := testutil.Unstructured(
-		kube.GVRCiliumEndpoint.GroupVersion().WithKind("CiliumEndpoint"), ns, name,
+		k8smeta.GVRCiliumEndpoint.GroupVersion().WithKind("CiliumEndpoint"), ns, name,
 		map[string]any{"status": map[string]any{
 			"identity":   map[string]any{"id": identityID},
 			"networking": netObj,

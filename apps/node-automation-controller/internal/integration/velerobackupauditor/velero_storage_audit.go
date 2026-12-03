@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -32,7 +33,7 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 			for i := range page {
 				bsl := &page[i]
 				ns, name := bsl.GetNamespace(), bsl.GetName()
-				phase, _ := kube.NestedString(bsl.Object, "status", "phase")
+				phase, _ := k8smeta.NestedString(bsl.Object, "status", "phase")
 				if phase == "Available" {
 					continue
 				}
@@ -69,7 +70,7 @@ func (a *veleroBackupAuditor) auditBackupRepositories(ctx context.Context,
 			for i := range page {
 				repo := &page[i]
 				ns, name := repo.GetNamespace(), repo.GetName()
-				if phase, ok := kube.NestedString(
+				if phase, ok := k8smeta.NestedString(
 					repo.Object, "status", "phase"); ok && phase != "Ready" {
 					a.seenRepo.Set(metrics.VeleroRepoUnhealthy, 1,
 						repoKey{ns, name, "phase_not_ready"},
@@ -89,14 +90,14 @@ func (a *veleroBackupAuditor) auditBackupRepositories(ctx context.Context,
 						}
 					}
 				}
-				t, ok := kube.NestedTime(repo.Object, "status", "lastMaintenanceTime")
+				t, ok := k8smeta.NestedTime(repo.Object, "status", "lastMaintenanceTime")
 				if !ok || a.now.Now().Sub(t) <= veleroRepoMaintenanceMaxAge {
 					continue
 				}
 				a.seenRepo.Set(metrics.VeleroRepoUnhealthy, 1,
 					repoKey{ns, name, "maintenance_stale"},
 					ns, name, "maintenance_stale")
-				lmt, _ := kube.NestedString(repo.Object, "status", "lastMaintenanceTime")
+				lmt, _ := k8smeta.NestedString(repo.Object, "status", "lastMaintenanceTime")
 				log.Info("velero backup repository maintenance stale — prune/repack loop stopped",
 					"repo", ns+"/"+name, "lastMaintenanceTime", lmt,
 					"age", a.now.Now().Sub(t).Truncate(time.Hour))

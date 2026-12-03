@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -50,27 +51,27 @@ func TestOrphanScrapeAuditDetectOnlyAndFilters(t *testing.T) {
 	const oldAge = 8 * 24 * time.Hour
 	const youngAge = 6 * 24 * time.Hour
 
-	orphanVMSvc := scrapeCR(kube.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "orphan-vms", oldAge, nil, nil, nil)
-	orphanVMPod := scrapeCR(kube.GVRVMPodScrape, "VMPodScrape", "monitoring", "orphan-vmp", oldAge, nil, nil, nil)
-	orphanSM := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "orphan-sm", oldAge, nil, nil, nil)
-	orphanPM := scrapeCR(kube.GVRPodMonitor, "PodMonitor", "apps", "orphan-pm", oldAge, nil, nil, nil)
+	orphanVMSvc := scrapeCR(k8smeta.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "orphan-vms", oldAge, nil, nil, nil)
+	orphanVMPod := scrapeCR(k8smeta.GVRVMPodScrape, "VMPodScrape", "monitoring", "orphan-vmp", oldAge, nil, nil, nil)
+	orphanSM := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "orphan-sm", oldAge, nil, nil, nil)
+	orphanPM := scrapeCR(k8smeta.GVRPodMonitor, "PodMonitor", "apps", "orphan-pm", oldAge, nil, nil, nil)
 
 	// Managed / young objects that MUST be ignored.
-	youngOrphan := scrapeCR(kube.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "young-vms", youngAge, nil, nil, nil)
-	owned := scrapeCR(kube.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "owned-vms", oldAge, nil, nil, sprawlOwner("VMAgent", "vm"))
-	fluxKS := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "flux-sm", oldAge,
+	youngOrphan := scrapeCR(k8smeta.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "young-vms", youngAge, nil, nil, nil)
+	owned := scrapeCR(k8smeta.GVRVMServiceScrape, "VMServiceScrape", "monitoring", "owned-vms", oldAge, nil, nil, sprawlOwner("VMAgent", "vm"))
+	fluxKS := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "flux-sm", oldAge,
 		map[string]string{"kustomize.toolkit.fluxcd.io/name": "infra"}, nil, nil)
-	fluxHelm := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "flux-hr-sm", oldAge,
+	fluxHelm := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "flux-hr-sm", oldAge,
 		map[string]string{"helm.toolkit.fluxcd.io/name": "stack"}, nil, nil)
-	managedHelm := scrapeCR(kube.GVRPodMonitor, "PodMonitor", "apps", "helm-pm", oldAge,
+	managedHelm := scrapeCR(k8smeta.GVRPodMonitor, "PodMonitor", "apps", "helm-pm", oldAge,
 		map[string]string{"app.kubernetes.io/managed-by": "Helm"}, nil, nil)
-	managedKRO := scrapeCR(kube.GVRVMPodScrape, "VMPodScrape", "apps", "kro-vmp", oldAge,
+	managedKRO := scrapeCR(k8smeta.GVRVMPodScrape, "VMPodScrape", "apps", "kro-vmp", oldAge,
 		map[string]string{"app.kubernetes.io/managed-by": "kro"}, nil, nil)
-	managedFlux := scrapeCR(kube.GVRVMServiceScrape, "VMServiceScrape", "apps", "managed-flux", oldAge,
+	managedFlux := scrapeCR(k8smeta.GVRVMServiceScrape, "VMServiceScrape", "apps", "managed-flux", oldAge,
 		map[string]string{"app.kubernetes.io/managed-by": "kustomize-controller"}, nil, nil)
-	helmLabel := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "helm-label-sm", oldAge,
+	helmLabel := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "helm-label-sm", oldAge,
 		map[string]string{"meta.helm.sh/release-name": "prom"}, nil, nil)
-	helmAnno := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "helm-anno-sm", oldAge,
+	helmAnno := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "helm-anno-sm", oldAge,
 		nil, map[string]string{"meta.helm.sh/release-name": "prom"}, nil)
 
 	for _, want := range []struct{ kind, ns, name string }{
@@ -104,10 +105,10 @@ func TestOrphanScrapeAuditDetectOnlyAndFilters(t *testing.T) {
 		ns   string
 		name string
 	}{
-		{kube.GVRVMServiceScrape, "vmservicescrape", "monitoring", "orphan-vms"},
-		{kube.GVRVMPodScrape, "vmpodscrape", "monitoring", "orphan-vmp"},
-		{kube.GVRServiceMonitor, "servicemonitor", "apps", "orphan-sm"},
-		{kube.GVRPodMonitor, "podmonitor", "apps", "orphan-pm"},
+		{k8smeta.GVRVMServiceScrape, "vmservicescrape", "monitoring", "orphan-vms"},
+		{k8smeta.GVRVMPodScrape, "vmpodscrape", "monitoring", "orphan-vmp"},
+		{k8smeta.GVRServiceMonitor, "servicemonitor", "apps", "orphan-sm"},
+		{k8smeta.GVRPodMonitor, "podmonitor", "apps", "orphan-pm"},
 	} {
 		v, ok := testutil.GaugeSeriesValue(t, "node_automation_orphan_scrape_crd_count",
 			map[string]string{"kind": want.kind, "namespace": want.ns, "name": want.name})
@@ -148,11 +149,11 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 		name := fmt.Sprintf("orphan-sm-%d", i)
 		// Distinct ages so oldest 5 (1..5) are deterministically chosen.
 		age := time.Duration(14-i) * 24 * time.Hour
-		objs = append(objs, scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", name, age, nil, nil, nil))
+		objs = append(objs, scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", name, age, nil, nil, nil))
 		testutil.CleanupMetric(t, orphanScrapeCRDCountGauge, "servicemonitor", "apps", name)
 	}
 	// Plus one managed object that must survive GC.
-	managed := scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", "managed-sm",
+	managed := scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", "managed-sm",
 		12*24*time.Hour, map[string]string{"app.kubernetes.io/managed-by": "Helm"}, nil, nil)
 	objs = append(objs, managed)
 
@@ -190,7 +191,7 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 		}
 	}
 	for _, mustStay := range []string{"orphan-sm-6", "orphan-sm-7", "managed-sm"} {
-		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").
+		if _, err := dyn.Resource(k8smeta.GVRServiceMonitor).Namespace("apps").
 			Get(t.Context(), mustStay, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must survive sweep 1: %v", mustStay, err)
 		}
@@ -201,10 +202,10 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 func TestOrphanScrapeAuditFailOpenOnAbsentAndForbidden(t *testing.T) {
 	dyn := sprawlDyn().(*dynamicfake.FakeDynamicClient)
 	dyn.PrependReactor("list", "vmservicescrapes", func(ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewNotFound(kube.GVRVMServiceScrape.GroupResource(), "")
+		return true, nil, apierrors.NewNotFound(k8smeta.GVRVMServiceScrape.GroupResource(), "")
 	})
 	dyn.PrependReactor("list", "servicemonitors", func(ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewForbidden(kube.GVRServiceMonitor.GroupResource(), "", fmt.Errorf("rbac pending"))
+		return true, nil, apierrors.NewForbidden(k8smeta.GVRServiceMonitor.GroupResource(), "", fmt.Errorf("rbac pending"))
 	})
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
@@ -226,7 +227,7 @@ func TestOrphanScrapeAuditSuppressedTargetsDoNotBurnCap(t *testing.T) {
 		if i <= 5 {
 			annos = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
 		}
-		objs = append(objs, scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", name, age, nil, annos, nil))
+		objs = append(objs, scrapeCR(k8smeta.GVRServiceMonitor, "ServiceMonitor", "apps", name, age, nil, annos, nil))
 		testutil.CleanupMetric(t, orphanScrapeCRDCountGauge, "servicemonitor", "apps", name)
 	}
 
@@ -238,13 +239,13 @@ func TestOrphanScrapeAuditSuppressedTargetsDoNotBurnCap(t *testing.T) {
 
 	for i := 1; i <= 5; i++ {
 		name := fmt.Sprintf("sup-sm-%d", i)
-		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(k8smeta.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("suppressed %s must survive: %v", name, err)
 		}
 	}
 	for i := 6; i <= 7; i++ {
 		name := fmt.Sprintf("sup-sm-%d", i)
-		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := dyn.Resource(k8smeta.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("eligible %s must not be starved by suppressed targets, err=%v", name, err)
 		}
 	}

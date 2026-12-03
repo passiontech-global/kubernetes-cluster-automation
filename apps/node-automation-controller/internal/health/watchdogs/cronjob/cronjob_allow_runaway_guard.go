@@ -33,6 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -85,7 +86,7 @@ func NewCronJobAllowRunawayGuard(d *probefw.Deps) probefw.Check {
 func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
-	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, 0, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	var rep probefw.SweepReport
 
@@ -288,14 +289,14 @@ func cjAllowJobStart(job *batchv1.Job) time.Time {
 }
 
 func (p *cjAllowRunawayGuardCheck) emitAllowRunawayEvent(ctx context.Context,
-	em *kube.EventEmitter, cj *batchv1.CronJob, now time.Time) {
+	em *k8sevents.EventEmitter, cj *batchv1.CronJob, now time.Time) {
 
 	key := cj.Namespace + "/" + cj.Name
 	ck := probefw.SelfHealKey(CheckNameCronJobAllowRunawayGuard, "event/"+key)
 	msg := fmt.Sprintf("AllowConcurrent CronJob %s has %d active Jobs without activeDeadlineSeconds",
 		key, len(cj.Status.Active))
-	em.Emit(ctx, ck, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("cronjob-allow-runaway."+cj.Name, key, now),
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("cronjob-allow-runaway."+cj.Name, key, now),
 		Namespace: cj.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "batch/v1",
