@@ -28,6 +28,7 @@ of guaranteeing 401s/502s at request time.
 | `PPROF_ADDR` | `127.0.0.1:9116` | LOOPBACK-ONLY diagnostic listener: `net/http/pprof` under `/debug/pprof/` (validated via `httpx.ValidateLoopbackAddr` — wildcard or non-loopback binds fail boot; empty string disables the listener). |
 | `TRUSTED_PROXY_CIDRS` | `""` (empty) | Optional comma-separated list of trusted proxy CIDRs (e.g. `10.0.0.0/8,172.16.0.0/12`). When empty (the default), pre-auth rate limiting trusts `r.RemoteAddr` only to prevent header spoofing. When set and the TCP peer matches a trusted CIDR, the real client IP is extracted via right-to-left hop walking over `X-Forwarded-For` (falling back to `CF-Connecting-IP`). |
 | `WEBHOOK_MAX_PREAUTH_PER_IP` | `128` | Positive integer capping concurrent unauthenticated pre-auth body reads per client IP (`<= 0` or invalid values warn and fall back to `128`). |
+| `WEBHOOK_DEDUP_TTL` | `0` (disabled) | Optional post-HMAC `X-GitHub-Delivery` GUID deduplication TTL (Go duration such as `5m` or bare integer seconds). Disabled (`0`) by default; when enabled (`> 0`), authenticated redeliveries sharing the same delivery GUID within the TTL are suppressed idempotently (`200 OK` `{"matched":0,"skipped":"duplicate"}`) before index lookup or fan-out, bounded to 10,000 entries. Unparseable or `<= 0` values warn and fall back to `0` (disabled). |
 
 ## Not env-tunable (for completeness)
 

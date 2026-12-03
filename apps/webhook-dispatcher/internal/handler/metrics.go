@@ -47,10 +47,15 @@ var fanoutDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
 	Buckets: prometheus.ExponentialBuckets(0.05, 2, 12), // 50ms .. ~102s
 })
 
+var deliveriesDeduplicatedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "webhook_dispatcher_deliveries_deduplicated_total",
+	Help: "Authenticated GitHub webhook deliveries suppressed as duplicates by X-GitHub-Delivery.",
+})
+
 // RegisterMetrics registers the delivery/fan-out metrics on reg —
 // main builds one dedicated registry for the internal listener and
 // hands it to each package's RegisterMetrics. Panics on duplicate
 // registration; called exactly once at boot.
 func RegisterMetrics(reg *prometheus.Registry) {
-	reg.MustRegister(deliveriesTotal, fanoutTotal, fanoutDuration)
+	reg.MustRegister(deliveriesTotal, deliveriesDeduplicatedTotal, fanoutTotal, fanoutDuration)
 }

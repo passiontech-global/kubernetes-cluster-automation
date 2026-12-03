@@ -26,6 +26,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY libs/hostkit/concourseauth/ /src/libs/hostkit/concourseauth/
 COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
 COPY apps/webhook-dispatcher/ /src/apps/webhook-dispatcher/
 ARG VERSION=dev

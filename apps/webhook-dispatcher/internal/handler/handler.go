@@ -138,7 +138,8 @@ type summary struct {
 	ResourcesMatched int `json:"resources_matched"`
 }
 
-// Options configures optional Handler pre-auth and proxy-trust settings.
+// Options configures optional Handler pre-auth, proxy-trust, and
+// deduplication settings.
 type Options struct {
 	// TrustedProxyCIDRs lists peer CIDRs whose X-Forwarded-For or
 	// CF-Connecting-IP headers are trusted for client IP extraction.
@@ -148,6 +149,9 @@ type Options struct {
 	// per client IP. Non-positive values default to
 	// DefaultMaxPreAuthPerIP (128).
 	MaxPreAuthPerIP int
+	// Deduper optionally deduplicates post-HMAC deliveries by
+	// X-GitHub-Delivery GUID. Nil (default) disables deduplication.
+	Deduper DeliveryDeduper
 }
 
 // Handler verifies and dispatches webhook deliveries.
@@ -180,6 +184,8 @@ type Handler struct {
 	// concurrent pre-verification reads, per-IP counts, and body bytes.
 	ipResolver *ClientIPResolver
 	preAuth    *preAuthLimiter
+	deduper    DeliveryDeduper
+	now        func() time.Time
 	// drainMu guards draining + the request-scope wg.Add: Wait sets
 	// draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
@@ -210,6 +216,8 @@ func NewWithOptions(secret string, b Backend, opts Options) *Handler {
 		reqSem:     make(chan struct{}, maxInflightRequests),
 		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
 		preAuth:    newPreAuthLimiter(opts.MaxPreAuthPerIP),
+		deduper:    opts.Deduper,
+		now:        time.Now,
 	}
 }
 
@@ -221,7 +229,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// alphabet (GitHub's UUIDs are hex+hyphen) before any logging;
 	// the signature header is never logged at all. Event values go
 	// through the fixed metric label set pre-verification (below).
-	delivery := logSafe(r.Header.Get("X-GitHub-Delivery"))
+	rawGUID := r.Header.Get("X-GitHub-Delivery")
+	delivery := logSafe(rawGUID)
 	event := r.Header.Get("X-GitHub-Event")
 	sig := r.Header.Get("X-Hub-Signature-256")
 	// The event header is unauthenticated until the HMAC check passes
@@ -270,7 +279,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	wantType, handledEvent := resourceTypeForEvent[event]
 	if !handledEvent {
-		h.verifyUnhandled(w, r, delivery, event, eventMetric, sig)
+		h.verifyUnhandled(w, r, delivery, rawGUID, event, eventMetric, sig)
 		return
 	}
 
@@ -320,6 +329,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"delivery", delivery, "event", event,
 			"deleted", p.Deleted, "after", p.After)
 		writeSkipped(w, "deleted")
+		return
+	}
+
+	// Signature verified, payload parsed and actionable — deduplicate
+	// strictly post-HMAC and before accept() touches the index or spawns
+	// fan-out.
+	if h.isDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
 		return
 	}
 

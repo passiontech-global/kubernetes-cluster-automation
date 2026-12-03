@@ -124,6 +124,7 @@ func run(ctx context.Context, args []string) error {
 	wh := handler.NewWithOptions(cfg.WebhookSecret, client, handler.Options{
 		TrustedProxyCIDRs: cfg.TrustedProxyCIDRs,
 		MaxPreAuthPerIP:   cfg.MaxPreAuthPerIP,
+		Deduper:           handler.NewDeliveryDeduper(cfg.DedupTTL),
 	})
 
 	// All Prometheus metrics register on this dedicated registry,

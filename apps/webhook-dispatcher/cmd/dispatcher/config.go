@@ -6,11 +6,13 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/handler"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
@@ -29,6 +31,7 @@ const (
 	envPprofAddr           = "PPROF_ADDR"
 	envTrustedProxyCIDRs   = "TRUSTED_PROXY_CIDRS"
 	envWebhookMaxPreAuthIP = "WEBHOOK_MAX_PREAUTH_PER_IP"
+	envWebhookDedupTTL     = "WEBHOOK_DEDUP_TTL"
 )
 
 type dispatcherConfig struct {
@@ -43,6 +46,7 @@ type dispatcherConfig struct {
 	PprofAddr         string
 	TrustedProxyCIDRs []netip.Prefix
 	MaxPreAuthPerIP   int
+	DedupTTL          time.Duration
 }
 
 // loadConfig reads and validates the dispatcher's boot environment.
@@ -82,6 +86,7 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 		pprofAddr         string
 		trustedProxiesRaw string
 		maxPreAuthPerIP   int
+		dedupTTL          time.Duration
 	)
 	if getenv == nil {
 		webhookSecret = os.Getenv(envGitHubWebhookSecret)
@@ -94,6 +99,7 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 		pprofAddr = envx.String(envPprofAddr, "127.0.0.1:9116")
 		trustedProxiesRaw = envx.String(envTrustedProxyCIDRs, "")
 		maxPreAuthPerIP = envx.GetenvIntMin(envWebhookMaxPreAuthIP, handler.DefaultMaxPreAuthPerIP, 1)
+		dedupTTL = envx.Duration(envWebhookDedupTTL, 0)
 	} else {
 		strOr := func(key, def string) string {
 			if v := getenv(key); v != "" {
@@ -120,6 +126,7 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 					"default", handler.DefaultMaxPreAuthPerIP, "min", 1)
 			}
 		}
+		dedupTTL = parseDedupTTL(getenv(envWebhookDedupTTL))
 	}
 
 	// LOCAL_USERS carries Concourse basic auth as "user:password" —
@@ -165,7 +172,37 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 		PprofAddr:         pprofAddr,
 		TrustedProxyCIDRs: trustedProxies,
 		MaxPreAuthPerIP:   maxPreAuthPerIP,
+		DedupTTL:          dedupTTL,
 	}, nil
+}
+
+func parseDedupTTL(raw string) time.Duration {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0
+	}
+	var d time.Duration
+	if parsed, err := time.ParseDuration(v); err == nil {
+		d = parsed
+	} else if n, err := strconv.Atoi(v); err == nil {
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if int64(n) > maxSecs || int64(n) < -maxSecs {
+			logger().Warn("env duration overflows int64 — using default",
+				"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
+			return 0
+		}
+		d = time.Duration(n) * time.Second
+	} else {
+		logger().Warn("unparseable env duration ignored — using default",
+			"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
+		return 0
+	}
+	if d <= 0 {
+		logger().Warn("non-positive env duration ignored — using default",
+			"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
+		return 0
+	}
+	return d
 }
 
 func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {

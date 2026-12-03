@@ -68,6 +68,7 @@ func TestRunAcceptsTrustedProxyCIDRsAndMaxPreAuthPerIP(t *testing.T) {
 	setValidRunEnv(t)
 	t.Setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8,127.0.0.1/32")
 	t.Setenv("WEBHOOK_MAX_PREAUTH_PER_IP", "64")
+	t.Setenv("WEBHOOK_DEDUP_TTL", "5m")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := run(ctx, nil); err != nil {
@@ -629,6 +630,7 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 			"CONCOURSE_TEAM":             "platform",
 			"TRUSTED_PROXY_CIDRS":        "10.0.0.0/8",
 			"WEBHOOK_MAX_PREAUTH_PER_IP": "32",
+			"WEBHOOK_DEDUP_TTL":          "5m",
 		}
 		cfg, err := loadConfig(func(k string) string { return env[k] })
 		if err != nil {
@@ -638,8 +640,38 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 			cfg.ConcourseUser != "ops" || cfg.ConcoursePassword != "pa:ss" ||
 			cfg.ListenAddr != ":8080" || cfg.MetricsAddr != ":9115" ||
 			cfg.PprofAddr != "127.0.0.1:9116" || cfg.MaxPreAuthPerIP != 32 ||
+			cfg.DedupTTL != 5*time.Minute ||
 			len(cfg.TrustedProxyCIDRs) != 1 {
 			t.Fatalf("unexpected cfg: %+v", cfg)
+		}
+	})
+
+	t.Run("dedup_ttl_defaults_and_invalid_fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want time.Duration
+		}{
+			{raw: "", want: 0},
+			{raw: "0", want: 0},
+			{raw: "0s", want: 0},
+			{raw: "-5s", want: 0},
+			{raw: "not-a-duration", want: 0},
+			{raw: "30", want: 30 * time.Second},
+			{raw: "250ms", want: 250 * time.Millisecond},
+		} {
+			env := map[string]string{
+				"GITHUB_WEBHOOK_SECRET": "wh-sec",
+				"CI_WEBHOOK_TOKEN":      "ci-tok",
+				"LOCAL_USERS":           "ops:pw",
+				"WEBHOOK_DEDUP_TTL":     tc.raw,
+			}
+			cfg, err := loadConfig(func(k string) string { return env[k] })
+			if err != nil {
+				t.Fatalf("loadConfig(%q) failed: %v", tc.raw, err)
+			}
+			if cfg.DedupTTL != tc.want {
+				t.Fatalf("loadConfig(%q).DedupTTL = %v, want %v", tc.raw, cfg.DedupTTL, tc.want)
+			}
 		}
 	})
 

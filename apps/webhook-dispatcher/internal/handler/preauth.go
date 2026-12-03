@@ -143,7 +143,7 @@ func (h *Handler) release() {
 // without buffering up to 8 MiB, admits the request for shutdown-drain
 // tracking, and acknowledges 202.
 func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
-	delivery, event, eventMetric, sig string) {
+	delivery, rawGUID, event, eventMetric, sig string) {
 	// Gate unauthenticated streaming HMAC reads behind preAuthSem +
 	// per-IP limit so an unhandled-event flood cannot bypass pre-auth
 	// concurrency limits.
@@ -176,6 +176,9 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer h.release()
+	if h.isDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
+		return
+	}
 	deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()
 	logger().Info("webhook delivery ignored: unhandled event",
 		"remote_addr", r.RemoteAddr,

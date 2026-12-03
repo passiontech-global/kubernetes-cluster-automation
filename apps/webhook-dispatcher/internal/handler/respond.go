@@ -109,8 +109,9 @@ func writeZeroMatchedAccepted(w http.ResponseWriter) {
 // paying a map+MarshalWrite alloc per filtered delivery. The fallback
 // keeps writeSkipped total over any future reason.
 var skippedBodies = map[string][]byte{
-	"action":  []byte(`{"matched":0,"skipped":"action"}`),
-	"deleted": []byte(`{"matched":0,"skipped":"deleted"}`),
+	"action":    []byte(`{"matched":0,"skipped":"action"}`),
+	"deleted":   []byte(`{"matched":0,"skipped":"deleted"}`),
+	"duplicate": []byte(`{"matched":0,"skipped":"duplicate"}`),
 }
 
 // writeSkipped acknowledges an authenticated delivery that was
@@ -128,4 +129,24 @@ func writeSkipped(w http.ResponseWriter, reason string) {
 		"matched": 0,
 		"skipped": reason,
 	}, json.Deterministic(true))
+}
+
+// isDuplicateDelivery runs post-HMAC delivery deduplication when
+// configured. It returns true (and writes an idempotent 200 response
+// plus metrics/log) when rawGUID has already been seen within TTL.
+func (h *Handler) isDuplicateDelivery(w http.ResponseWriter, r *http.Request,
+	delivery, rawGUID, event, eventMetric string) bool {
+	if h.deduper == nil || rawGUID == "" {
+		return false
+	}
+	if !h.deduper.SeenOrMark(rawGUID, h.now()) {
+		return false
+	}
+	deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()
+	deliveriesDeduplicatedTotal.Inc()
+	logger().Info("webhook delivery ignored: duplicate delivery",
+		"remote_addr", r.RemoteAddr,
+		"delivery", delivery, "event", event)
+	writeSkipped(w, "duplicate")
+	return true
 }
