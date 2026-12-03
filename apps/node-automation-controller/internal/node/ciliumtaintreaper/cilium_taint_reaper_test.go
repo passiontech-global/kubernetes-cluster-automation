@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -393,6 +394,73 @@ func TestCiliumTaintReaperLiveDivergenceKeepsTaint(t *testing.T) {
 		cs := run(t, &live)
 		if !kube.HasTaint(testutil.GetNode(t, cs, "n1").Spec.Taints, kube.TaintCiliumAgentNotReady) {
 			t.Fatal("taint reaped though the live agent is terminating")
+		}
+	})
+}
+
+func TestCiliumTaintReaperHardeningM33(t *testing.T) {
+	t.Run("first-node UntaintNode error does not head-of-line block remaining nodes", func(t *testing.T) {
+		p1 := ciliumPod("n1", corev1.PodRunning, true)
+		p2 := ciliumPod("n2", corev1.PodRunning, true)
+		p2.Name = "cilium-y"
+		cs := fake.NewSimpleClientset(
+			testutil.Node("n1", corev1.ConditionTrue, nil, ciliumStaleTaint),
+			testutil.Node("n2", corev1.ConditionTrue, nil, ciliumStaleTaint),
+			p1, p2,
+		)
+		cs.PrependReactor("patch", "nodes", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.(ktesting.PatchAction).GetName() == "n1" {
+				return true, nil, errors.New("n1 patch error")
+			}
+			return false, nil, nil
+		})
+		r := &ciliumTaintReaper{cs: cs, queue: "cilium-taint-reaper"}
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err == nil {
+			t.Fatal("expected error from failed n1 untaint")
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "n2").Spec.Taints, kube.TaintCiliumAgentNotReady) {
+			t.Fatal("n1 untaint error head-of-line blocked n2")
+		}
+	})
+
+	t.Run("live pod Get error IncErrors instead of silently swallowing", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(
+			testutil.Node("n1", corev1.ConditionTrue, nil, ciliumStaleTaint),
+			ciliumPod("n1", corev1.PodRunning, true),
+		)
+		cs.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("pod get error")
+		})
+		r := &ciliumTaintReaper{cs: cs, queue: "cilium-taint-reaper-pod-err"}
+		before := testutil.QueueErrorCount(t, "cilium-taint-reaper-pod-err")
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := testutil.QueueErrorCount(t, "cilium-taint-reaper-pod-err") - before; got != 1 {
+			t.Fatalf("expected 1 IncError on pod Get error, got %v", got)
+		}
+	})
+
+	t.Run("Pod watch predicate and mapper ignore non-cilium CoreDNS pods", func(t *testing.T) {
+		coredns := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kube-system", Name: "coredns-0",
+				Labels: map[string]string{"k8s-app": "kube-dns"},
+			},
+			Spec: corev1.PodSpec{NodeName: "n1"},
+		}
+		if ciliumPodChanges.Create(event.CreateEvent{Object: coredns}) {
+			t.Fatal("predicate must reject non-cilium pod create")
+		}
+		if reqs := ciliumPodSweepRequests(t.Context(), coredns); len(reqs) != 0 {
+			t.Fatalf("mapper must ignore non-cilium pod, got %v", reqs)
+		}
+		cil := ciliumPod("n1", corev1.PodRunning, true)
+		if !ciliumPodChanges.Create(event.CreateEvent{Object: cil}) {
+			t.Fatal("predicate must accept kube-system k8s-app=cilium pod")
+		}
+		if ciliumPodChanges.Update(event.UpdateEvent{ObjectOld: cil, ObjectNew: cil.DeepCopy()}) {
+			t.Fatal("predicate must suppress no-op cilium pod update")
 		}
 	})
 }

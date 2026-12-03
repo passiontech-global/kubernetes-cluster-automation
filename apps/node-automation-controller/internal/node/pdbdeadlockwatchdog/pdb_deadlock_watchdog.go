@@ -133,7 +133,7 @@ func Setup(d shared.Deps) error {
 }
 
 type nsPodsEntry struct {
-	pods []corev1.Pod
+	pods []*corev1.Pod
 	err  error
 }
 
@@ -150,13 +150,13 @@ type nsPodsCache struct {
 	clusterErr    error
 }
 
-func (c *nsPodsCache) get(ctx context.Context, ns string) ([]corev1.Pod, error) {
+func (c *nsPodsCache) get(ctx context.Context, ns string) ([]*corev1.Pod, error) {
 	if c.byNS != nil {
 		if e, ok := c.byNS[ns]; ok {
 			return e.pods, e.err
 		}
 	}
-	var pods []corev1.Pod
+	var pods []*corev1.Pod
 	var err error
 	if c.census != nil {
 		if !c.clusterLoaded {
@@ -174,16 +174,22 @@ func (c *nsPodsCache) get(ctx context.Context, ns string) ([]corev1.Pod, error) 
 				if p.Namespace != ns || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 					continue
 				}
-				pods = append(pods, *p)
+				pods = append(pods, p)
 			}
 		}
 	} else {
-		pods, err = kube.ListAll(ctx, metav1.ListOptions{
+		var listed []corev1.Pod
+		listed, err = kube.ListAll(ctx, metav1.ListOptions{
 			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
 			Limit:         kube.DefaultListPageSize,
 		}, kube.Pods(c.cs, ns))
 		if err != nil {
 			metrics.IncError(c.queue)
+		} else {
+			pods = make([]*corev1.Pod, 0, len(listed))
+			for i := range listed {
+				pods = append(pods, &listed[i])
+			}
 		}
 	}
 	if c.byNS == nil {
@@ -228,7 +234,7 @@ func (w *pdbDeadlockWatchdog) run(ctx context.Context) error {
 		p := &pdbs[i]
 		blocked := p.Status.ExpectedPods > 0 && p.Status.DisruptionsAllowed == 0
 		cordonedBlocked := false
-		var pdbPods []corev1.Pod
+		var pdbPods []*corev1.Pod
 		podsListed := false
 		if blocked && anyCordoned {
 			cordonedBlocked, pdbPods, podsListed = w.pdbPodsOnCordonedNodes(ctx, p, cordoned, nsPods)
@@ -289,7 +295,7 @@ func (w *pdbDeadlockWatchdog) run(ctx context.Context) error {
 
 func (w *pdbDeadlockWatchdog) pdbPodsOnCordonedNodes(ctx context.Context,
 	p *policyv1.PodDisruptionBudget, cordoned map[string]bool,
-	nsPods *nsPodsCache) (blocked bool, matching []corev1.Pod, listOK bool) {
+	nsPods *nsPodsCache) (blocked bool, matching []*corev1.Pod, listOK bool) {
 
 	if p.Spec.Selector == nil {
 		return false, nil, true
@@ -306,12 +312,11 @@ func (w *pdbDeadlockWatchdog) pdbPodsOnCordonedNodes(ctx context.Context,
 			"pdb", p.Namespace+"/"+p.Name)
 		return true, nil, false
 	}
-	for i := range allNSPods {
-		pod := &allNSPods[i]
+	for _, pod := range allNSPods {
 		if !sel.Matches(labels.Set(pod.Labels)) {
 			continue
 		}
-		matching = append(matching, *pod)
+		matching = append(matching, pod)
 		if pod.Spec.NodeName == "" || !cordoned[pod.Spec.NodeName] {
 			continue
 		}

@@ -3,7 +3,9 @@ package deschedulerstormgate
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,6 +14,8 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -221,4 +225,97 @@ func TestStormGateSinglePodManifestUnknownOr429DoesNotTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStormGateUncordonRecoveryAndR3b(t *testing.T) {
+	t.Run("watch-triggered uncordon recovers immediately despite 1m maintVerdict memo (L14)", func(t *testing.T) {
+		now := time.Now()
+		n1 := testutil.Node("n1", corev1.ConditionTrue, nil)
+		n1.Spec.Unschedulable = true
+		n1.Spec.Taints = []corev1.Taint{{
+			Key:       kube.UnschedulableTaintKey,
+			Effect:    corev1.TaintEffectNoSchedule,
+			TimeAdded: &metav1.Time{Time: now.Add(-5 * time.Minute)},
+		}}
+		cs := fake.NewSimpleClientset(n1, deschedulerDeploy(1, nil))
+		r := &deschedulerStormGate{
+			cs:           cs,
+			dyn:          stormGateDynFake(),
+			maintVerdict: &maintenance.Verdict{},
+			now:          func() time.Time { return now },
+		}
+		if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := getDeschedulerReplicas(t, cs); got != 0 {
+			t.Fatalf("expected descheduler scaled to 0 while cordoned, got %d", got)
+		}
+
+		// Operator uncordons n1 10s later (inside maintVerdict's 1m TTL).
+		now = now.Add(10 * time.Second)
+		gotNode := testutil.GetNode(t, cs, "n1")
+		gotNode.Spec.Unschedulable = false
+		gotNode.Spec.Taints = nil
+		if _, err := cs.CoreV1().Nodes().Update(ctx, gotNode, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := getDeschedulerReplicas(t, cs); got != 1 {
+			t.Fatalf("expected immediate recovery to replicas=1 on uncordon, got %d", got)
+		}
+	})
+
+	t.Run("already held at 0 by node storm skips cluster-wide Pod/Event lists (R3b)", func(t *testing.T) {
+		n1 := testutil.Node("n1", corev1.ConditionFalse, nil)
+		deploy := deschedulerDeploy(0, map[string]string{stormGateDecisionAnno: "prev"})
+		cs := fake.NewSimpleClientset(n1, deploy)
+		var podLists, eventLists atomic.Int32
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podLists.Add(1)
+			return false, nil, nil
+		})
+		cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+			eventLists.Add(1)
+			return false, nil, nil
+		})
+		r := &deschedulerStormGate{cs: cs, dyn: stormGateDynFake(), maintVerdict: &maintenance.Verdict{}}
+		if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		if podLists.Load() != 0 || eventLists.Load() != 0 {
+			t.Fatalf("expected 0 cluster-wide lists when already held at 0, got pods=%d events=%d",
+				podLists.Load(), eventLists.Load())
+		}
+	})
+
+	t.Run("scanImagePullCensus uses warm SharedCensus via ListPodsOrCensus (R3b)", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(
+			testutil.Node("n1", corev1.ConditionTrue, nil),
+			deschedulerDeploy(1, nil),
+			stalledPod("apps", "a", "ImagePullBackOff"),
+			stalledPod("apps", "b", "ImagePullBackOff"),
+			stalledPod("apps", "c", "ErrImagePull"),
+		)
+		census := kube.NewSharedCensus(time.Minute)
+		if _, err := census.Pods(ctx, cs); err != nil {
+			t.Fatal(err)
+		}
+		var podLists atomic.Int32
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podLists.Add(1)
+			return false, nil, nil
+		})
+		r := &deschedulerStormGate{cs: cs, census: census, dyn: stormGateDynFake(), maintVerdict: &maintenance.Verdict{}}
+		if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		if podLists.Load() != 0 {
+			t.Fatalf("expected 0 Pod LIST calls when SharedCensus is warm, got %d", podLists.Load())
+		}
+		if got := getDeschedulerReplicas(t, cs); got != 0 {
+			t.Fatalf("expected descheduler scaled to 0 from warm census, got %d", got)
+		}
+	})
 }

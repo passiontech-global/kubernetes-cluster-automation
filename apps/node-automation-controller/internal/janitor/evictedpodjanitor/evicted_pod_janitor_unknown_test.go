@@ -13,7 +13,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -171,4 +173,81 @@ func TestEvictedPodJanitorUnknownHeldDuringMaintenance(t *testing.T) {
 	if !testutil.PodExistsStrict(t, cs, "ns-a", "owned-unknown") {
 		t.Fatal("maintenance mutex must hold unknown-pod deletes")
 	}
+}
+
+func TestEvictedPodJanitorHardeningM25M26R14(t *testing.T) {
+	t.Run("live confirm rejects PodUnknown that recovered to PodRunning (M25)", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		stale := epjUnknownPod("ns-a", "recovered", "w1", true, corev1.PodUnknown, "")
+		live := stale.DeepCopy()
+		live.Status.Phase = corev1.PodRunning
+		live.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "app",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		cs := fake.NewSimpleClientset(epjNode("w1", true), live)
+		// Watch-cache list (RV="0") still returns PodUnknown snapshot.
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &corev1.PodList{Items: []corev1.Pod{*stale}}, nil
+		})
+		j := &evictedPodJanitor{
+			cs:    cs,
+			queue: "evicted-pod-janitor",
+			now:   func() time.Time { return now },
+		}
+		j.unknownSeen.Observe("ns-a/recovered/uid-recovered", now.Add(-unknownPodMinAge-time.Minute))
+		if err := j.run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExistsStrict(t, cs, "ns-a", "recovered") {
+			t.Fatal("recovered Running pod was falsely deleted without live confirm")
+		}
+	})
+
+	t.Run("unknown pod delete obeys heal fleet budget and single combined Pod LIST (M26/R14)", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		evicted := epjPod("ns-a", "evicted-1", corev1.PodFailed, "Evicted", 2*time.Hour)
+		evicted.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+		evicted.UID = types.UID("uid-ev-1")
+		u1 := epjUnknownPod("ns-a", "u-1", "w1", true, corev1.PodUnknown, "")
+		u2 := epjUnknownPod("ns-a", "u-2", "w1", true, corev1.PodUnknown, "")
+		cs := fake.NewSimpleClientset(epjNode("w1", true), evicted, u1, u2)
+		var podListCount int
+		var gotFS string
+		cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			podListCount++
+			gotFS = a.(ktesting.ListAction).GetListRestrictions().Fields.String()
+			return false, nil, nil
+		})
+
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		ctx := heal.WithPolicy(t.Context(), pol)
+
+		j := &evictedPodJanitor{
+			cs:      cs,
+			dyn:     testutil.NewDynamicClient(),
+			verdict: &maintenance.Verdict{},
+			queue:   "evicted-pod-janitor",
+			now:     func() time.Time { return now },
+		}
+		j.unknownSeen.Observe("ns-a/u-1/uid-u-1", now.Add(-unknownPodMinAge-time.Minute))
+		j.unknownSeen.Observe("ns-a/u-2/uid-u-2", now.Add(-unknownPodMinAge-time.Minute))
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if podListCount != 1 {
+			t.Fatalf("pod list count = %d, want 1 combined list (R14)", podListCount)
+		}
+		if want := "status.phase!=Pending,status.phase!=Running,status.phase!=Succeeded"; gotFS != want {
+			t.Fatalf("combined field selector = %q, want %q", gotFS, want)
+		}
+		if testutil.PodExistsStrict(t, cs, "ns-a", "evicted-1") {
+			t.Fatal("evicted-1 should have been reaped")
+		}
+		// Budget=1 allows at most 1 unknown-pod delete; u-2 must stay deferred.
+		if !testutil.PodExistsStrict(t, cs, "ns-a", "u-2") {
+			t.Fatal("second unknown pod u-2 bypassed fleet heal budget=1")
+		}
+	})
 }

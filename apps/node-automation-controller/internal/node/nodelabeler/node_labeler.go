@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -186,7 +187,11 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		log.Info("sweep done", "labeled", labeled)
 		return res, nil
 	}
-	// (c) each line: <key=val> <node1> <node2> ...
+	// (c) Parse labels.txt into a per-node desired label map (last line
+	// wins per key) BEFORE patching, then emit one coalesced patch per
+	// node so duplicate conflicting keys in labels.txt converge in a
+	// single patch instead of oscillating on every reconcile (M30).
+	desiredByNode := map[string]map[string]string{}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		// '#' starts a comment anywhere on the line — full-line
 		// comments and trailing "n1 n2 # why" notes alike. Neither a
@@ -206,8 +211,7 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 				"line", line, "path", r.configPath)
 		}
 		for _, name := range fields[1:] {
-			node, ok := byName[name]
-			if !ok {
+			if _, ok := byName[name]; !ok {
 				// Likely a deleted node still listed in labels.txt —
 				// warn and move on, never hot-loop (bash exit 0).
 				// The run absorbs the miss (returns nil), so count it
@@ -217,36 +221,51 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 				log.Info("WARN: node in labels.txt not found", "node", name, "label", label)
 				continue
 			}
+			m := desiredByNode[name]
+			if m == nil {
+				m = map[string]string{}
+				desiredByNode[name] = m
+			}
+			m[key] = val
+		}
+	}
+	nodeNames := make([]string, 0, len(desiredByNode))
+	for name := range desiredByNode {
+		nodeNames = append(nodeNames, name)
+	}
+	slices.Sort(nodeNames)
+	for _, name := range nodeNames {
+		node := byName[name]
+		diff := map[string]string{}
+		for key, val := range desiredByNode[name] {
 			// Comma-ok matters for empty-valued labels: a missing key
-			// reads as "" through the plain map lookup, so
-			// `node.Labels[key] == ""` reported "already applied" for
-			// `key=` lines the node never carried — they were dropped
-			// forever (e.g. node-role.kubernetes.io/worker=).
+			// reads as "" through the plain map lookup.
 			if cur, ok := node.Labels[key]; ok && cur == val {
 				continue
 			}
-			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     r.cs,
-				Obj:    node,
-				Action: "patch-node-label",
-			}, func(ctx context.Context) error {
-				return kube.PatchNodeLabels(ctx, r.cs, name, map[string]string{key: val})
-			})
-			if err != nil {
-				metrics.IncError(r.queue)
-				log.Info("WARN: cannot label node", "node", name, "label", label, "error", err)
-				continue
-			}
-			if !executed {
-				continue
-			}
-			// Same DeepCopy mirror as the worker-role patch: a duplicate row
-			// naming this node must read as already applied without mutating
-			// the informer-cached Node object.
-			mirrorNodeLabels(byName, node, map[string]string{key: val})
-			labeled++
-			log.Info("labeled", "node", name, "label", label)
+			diff[key] = val
 		}
+		if len(diff) == 0 {
+			continue
+		}
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    node,
+			Action: "patch-node-label",
+		}, func(ctx context.Context) error {
+			return kube.PatchNodeLabels(ctx, r.cs, name, diff)
+		})
+		if err != nil {
+			metrics.IncError(r.queue)
+			log.Info("WARN: cannot label node", "node", name, "labels", diff, "error", err)
+			continue
+		}
+		if !executed {
+			continue
+		}
+		mirrorNodeLabels(byName, node, diff)
+		labeled += len(diff)
+		log.Info("labeled", "node", name, "labels", diff)
 	}
 	labeled += r.syncCompatLabels(ctx, log, byName)
 	log.Info("sweep done", "labeled", labeled)

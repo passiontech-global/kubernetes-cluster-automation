@@ -4,15 +4,20 @@
 package volumeattachmentcleaner
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 // ---------------------------------------------------------------------------
@@ -147,4 +152,59 @@ func TestVACleanerSkipsTerminatingVA(t *testing.T) {
 	if _, ok := c.orphanFirstSeen.Seen("va-terminating", time.Now()); ok {
 		t.Fatal("terminating VA tracked as orphan")
 	}
+}
+
+func TestVACleanerHardeningL13M27(t *testing.T) {
+	t.Run("recreated VA prunes old-UID orphanFirstSeen entry instead of leaking (L13)", func(t *testing.T) {
+		now := time.Now()
+		vaOld := vacAttachment("va-reborn", "gone-node", now.Add(-10*time.Minute))
+		vaOld.UID = types.UID("uid-old")
+		cs := fake.NewSimpleClientset(vacNode("alive", corev1.ConditionTrue), vaOld)
+		c := newVACleaner(cs, func() time.Time { return now })
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.orphanFirstSeen.Seen("va-reborn/uid-old", now); !ok {
+			t.Fatal("uid-old entry missing after cycle 1")
+		}
+		// Recreate same-named VA with new UID before cycle 2.
+		_ = cs.StorageV1().VolumeAttachments().Delete(ctx, "va-reborn", metav1.DeleteOptions{})
+		vaNew := vacAttachment("va-reborn", "gone-node", now.Add(-10*time.Minute))
+		vaNew.UID = types.UID("uid-new")
+		if _, err := cs.StorageV1().VolumeAttachments().Create(ctx, vaNew, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.orphanFirstSeen.Seen("va-reborn/uid-old", now); ok {
+			t.Fatal("stale uid-old entry leaked in orphanFirstSeen after VA recreation")
+		}
+		if !vaExists(t, cs, "va-reborn") {
+			t.Fatal("uid-new VA was deleted on its first sighting")
+		}
+	})
+
+	t.Run("context.Canceled on confirmLiveNode does not IncError (M27)", func(t *testing.T) {
+		now := time.Now()
+		va := vacAttachment("va-cancel", "gone-node", now.Add(-10*time.Minute))
+		va.UID = types.UID("uid-cancel")
+		cs := fake.NewSimpleClientset(vacNode("alive", corev1.ConditionTrue), va)
+		c := newVACleaner(cs, func() time.Time { return now })
+		c.queue = "vac-m27-cancel"
+		c.orphanFirstSeen.Seed(vaFirstSeenKey(va), now.Add(-time.Minute))
+
+		cs.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, context.Canceled
+		})
+		before := testutil.QueueErrorCount(t, c.queue)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := c.run(cctx); err != nil {
+			t.Fatal(err)
+		}
+		if delta := testutil.QueueErrorCount(t, c.queue) - before; delta != 0 {
+			t.Fatalf("IncError delta on context.Canceled = %v, want 0", delta)
+		}
+	})
 }

@@ -191,7 +191,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 		slice                  *discoveryv1.EndpointSlice
 	}
 	var targets []target
-	var podSlices []discoveryv1.EndpointSlice
+	var podSlices []*discoveryv1.EndpointSlice
 	for i := range slices {
 		s := &slices[i]
 		if s.DeletionTimestamp != nil {
@@ -208,7 +208,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 		}
 		if services[s.Namespace+"/"+svcName] {
 			if sliceHasPodTargetRef(s) {
-				podSlices = append(podSlices, *s)
+				podSlices = append(podSlices, s)
 			}
 			continue // parent Service alive
 		}
@@ -232,6 +232,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 	}
 	slices = nil
 
+	onConfirmErr := reap.ConfirmErrorHandler("service", func() { metrics.IncError(c.queue) })
 	deleted, _, _ := reap.Sweep(ctx, log, targets, reap.Options[target]{
 		// Deterministic victims: ns/name order, so a capped sweep
 		// reaps the same candidates every cycle instead of whichever
@@ -253,10 +254,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			case gone:
 				return true, nil
 			case confirmErr != nil:
-				log.Info("WARN: service confirm failed — slice kept (fail closed)",
-					"endpointslice", t.ns+"/"+t.name,
-					"service", t.svcName, "error", confirmErr)
-				metrics.IncError(c.queue)
+				onConfirmErr(log, t.ns+"/"+t.svcName, confirmErr)
 				return false, nil
 			default:
 				// Service actually exists — the snapshot was stale.
@@ -274,7 +272,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			// UID precondition closes the TOCTOU window between the
 			// IsNotFound re-confirm and the delete — a same-named slice
 			// recreated in between is not the object we vetted.
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     c.cs,
 				Obj:    t.slice,
 				Action: "delete-orphan-endpointslice",
@@ -285,9 +283,6 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			})
 			if err != nil {
 				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
 			}
 			c.absentStreak.Reset(t.key)
 			delete(absentNow, t.key)

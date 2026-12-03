@@ -120,8 +120,9 @@ func (j *failedJobsJanitor) run(ctx context.Context) error {
 	// shared so the two PVC-consuming duties pay one cluster list +
 	// one pod scan per namespace per run, not two.
 	census := &pvcCensus{}
-	return errors.Join(j.sweepCompletedRuns(ctx),
-		j.healOrphanedRuns(ctx),
+	runs := &runSnapshot{}
+	return errors.Join(j.sweepCompletedRunsWith(ctx, runs),
+		j.healOrphanedRunsWith(ctx, census, runs),
 		j.sweepOrphanWorkspacePVCs(ctx, census),
 		j.auditStuckTerminating(ctx, census))
 }

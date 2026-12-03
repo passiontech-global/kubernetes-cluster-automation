@@ -73,7 +73,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 	// against a drifting wall clock inside a thousands-pod page loop
 	// could straddle the threshold mid-pass.
 	now := s.now.Now()
-	stuck, names, err := s.stuckTerminatingCensus(ctx, notReadyNodes, now)
+	stuck, names, podHolders, err := s.stuckTerminatingCensus(ctx, notReadyNodes, now)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
@@ -100,6 +100,13 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 	// probe verdicts must be certified against a Ready worker kubelet
 	// (control-plane nodes are excluded because k0s CPs run no kubelet;
 	// 2 candidates prevent one flaky worker from masking a dead node).
+	lastStatefulSkip := s.statefulSkipEmitted.Last()
+	carryStatefulSkip := func(nodeName string) {
+		if lv, ok := lastStatefulSkip[nodeName]; ok {
+			s.statefulSkipEmitted.Emit(nodeName, lv...)
+		}
+	}
+
 	canaries := healthyCanaryNames(nodes, 2)
 	tainted := 0
 	for _, nodeName := range names {
@@ -125,12 +132,14 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 			continue
 		}
 		if tainted >= deadNodeCap {
+			carryStatefulSkip(nodeName)
 			log.Info("SKIP rest: cap reached", "cap", deadNodeCap, "node", nodeName, "stuckPods", count)
 			continue
 		}
 
 		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, remCache, nodeNames, canaries...)
 		if err != nil {
+			carryStatefulSkip(nodeName)
 			log.Error(err, "death check failed — node skipped (fail closed)",
 				"node", nodeName, "stuckPods", count)
 			metrics.IncError(s.queue)
@@ -152,8 +161,9 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 		// otherwise.
 		hasVolumes := false
 		if !viaSNR {
-			holds, holdsErr := s.nodeHasStatefulHolders(ctx, nodeName, vaCache, pvcCache, pvModes)
+			holds, holdsErr := s.nodeHasStatefulHolders(ctx, nodeName, vaCache, pvcCache, pvModes, podHolders[nodeName])
 			if holdsErr != nil {
+				carryStatefulSkip(nodeName)
 				log.Error(holdsErr, "stateful-holder check failed — node skipped (fail closed)",
 					"node", nodeName, "stuckPods", count)
 				metrics.IncError(s.queue)
@@ -170,8 +180,12 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 		}
 
 		fenced, err := s.fenceNode(ctx, n, count, viaSNR, hasVolumes, reason, vaCache)
-		if err != nil || !fenced {
-			continue // error logged + IncError'd inside, or suppressed by dry-run
+		if err != nil {
+			carryStatefulSkip(nodeName)
+			continue // error logged + IncError'd inside
+		}
+		if !fenced {
+			continue // suppressed by dry-run, vanished, or recovered live
 		}
 		tainted++
 	}

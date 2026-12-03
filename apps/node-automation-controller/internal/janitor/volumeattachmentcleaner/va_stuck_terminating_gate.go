@@ -57,7 +57,7 @@ func (c *volumeAttachmentCleaner) stuckTerminatingNodeDead(ctx context.Context,
 		// in the pre-pass — strip only after it held for >=2
 		// consecutive cycles (stuckReadyPrior), never on first
 		// sight.
-		if kube.NodeReady(node) && stuckReadyPrior[va.Name] {
+		if kube.NodeReady(node) && stuckReadyPrior[vaFirstSeenKey(va)] {
 			return true
 		}
 		return false
@@ -197,9 +197,10 @@ func (c *volumeAttachmentCleaner) sightStuckReadyUnused(ctx context.Context,
 	pvNames map[string]pvProbe, stuckReadyNow, stuckReadyPrior map[string]bool,
 	now time.Time, log logr.Logger) {
 	if c.stuckReadyUnused(ctx, va, nodeByName, nodePods, pvcPVs, pvNames, log) {
-		stuckReadyNow[va.Name] = true
-		_, stuckReadyPrior[va.Name] =
-			c.stuckReadyFirstSeen.Observe(vaFirstSeenKey(va), now)
+		key := vaFirstSeenKey(va)
+		stuckReadyNow[key] = true
+		_, stuckReadyPrior[key] =
+			c.stuckReadyFirstSeen.Observe(key, now)
 	}
 }
 
@@ -209,7 +210,7 @@ func (c *volumeAttachmentCleaner) sightStuckReadyUnused(ctx context.Context,
 func (c *volumeAttachmentCleaner) forgetSettledStuckReady(
 	stuckReadyNow map[string]bool) {
 	c.stuckReadyFirstSeen.Prune(func(key string) bool {
-		return stuckReadyNow[vaLedgerName(key)]
+		return stuckReadyNow[key]
 	})
 }
 

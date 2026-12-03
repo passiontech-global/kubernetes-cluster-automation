@@ -41,18 +41,18 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlock(ctx context.Context,
 
 func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	log logr.Logger, now time.Time, pdb *policyv1.PodDisruptionBudget,
-	cordoned map[string]bool, pods []corev1.Pod, podsFetched bool) {
+	cordoned map[string]bool, pods []*corev1.Pod, podsFetched bool) {
 
 	if !w.cfg.cordonedUnhealthyRelief {
 		return
 	}
-	pod := w.failingPodOnCordonedNodeWithPods(ctx, now, pdb, cordoned, pods, podsFetched)
-	if pod == nil {
+	patchCand, deleteCand := w.selectReliefCandidates(ctx, now, pdb, cordoned, pods, podsFetched)
+	if patchCand == nil && deleteCand == nil {
 		return
 	}
 
 	policy := pdb.Spec.UnhealthyPodEvictionPolicy
-	if w.cfg.unhealthyEvictionPolicyPatch &&
+	if patchCand != nil && w.cfg.unhealthyEvictionPolicyPatch &&
 		(policy == nil || *policy == policyv1.IfHealthyBudget) {
 
 		key := pdb.Namespace + "/" + pdb.Name
@@ -65,24 +65,16 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 			metrics.IncError(w.queue)
 			return
 		case proceed:
-			if heal.FluxPatchGate("pdb", pdb, "pdb/"+key, now) {
-				if w.patchUnhealthyEvictionPolicy(ctx, log, now, pdb, key) {
-					return
-				}
+			if w.patchUnhealthyEvictionPolicy(ctx, log, now, pdb, key) {
+				return
 			}
 		default:
 			return
 		}
 	}
 
-	if unreadyFor, ok := kube.PodUnreadyFor(pod, now); !ok ||
-		unreadyFor < pdbReliefDeleteMinAge {
-		return
-	}
-	if podHasDBQuorumLabel(pod) {
-		log.Info("PDB relief: skipping pod delete — DB quorum member",
-			"pdb", pdb.Namespace+"/"+pdb.Name,
-			"pod", pod.Namespace+"/"+pod.Name)
+	pod := deleteCand
+	if pod == nil {
 		return
 	}
 	key := pdb.Namespace + "/" + pdb.Name + "/" + pod.Name
@@ -94,35 +86,92 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	case !proceed:
 		return
 	}
-	deleted, err := heal.DeletePod(ctx, w.cs, &w.heals, key, pod, now)
+
+	// Live-GET confirmation (H31): verify the pod and its cordoned node
+	// against live apiserver state before deleting from an RV="0" census.
+	livePod, err := w.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		heal.RefundGrant(now)
+		if w.census != nil {
+			w.census.MarkPodDeleted(pod.UID)
+		}
+		return
+	}
+	if err != nil {
+		heal.RefundGrant(now)
+		metrics.IncError(w.queue)
+		log.Error(err, "PDB relief live pod confirm failed",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"pod", pod.Namespace+"/"+pod.Name)
+		return
+	}
+	if livePod.UID != pod.UID || livePod.DeletionTimestamp != nil ||
+		metav1.GetControllerOf(livePod) == nil || podHasDBQuorumLabel(livePod) ||
+		livePod.Spec.NodeName == "" || !podInReliefErrorState(livePod) {
+		heal.RefundGrant(now)
+		return
+	}
+	if unreadyFor, ok := kube.PodUnreadyFor(livePod, now); !ok || unreadyFor < pdbReliefDeleteMinAge {
+		heal.RefundGrant(now)
+		return
+	}
+	liveNode, err := w.cs.CoreV1().Nodes().Get(ctx, livePod.Spec.NodeName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		heal.RefundGrant(now)
+		return
+	}
+	if err != nil {
+		heal.RefundGrant(now)
+		metrics.IncError(w.queue)
+		log.Error(err, "PDB relief live node confirm failed",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"node", livePod.Spec.NodeName)
+		return
+	}
+	if !liveNode.Spec.Unschedulable {
+		heal.RefundGrant(now)
+		log.Info("PDB relief: node no longer cordoned live — skipping pod delete",
+			"pdb", pdb.Namespace+"/"+pdb.Name,
+			"node", liveNode.Name)
+		return
+	}
+
+	deleted, err := heal.DeletePod(ctx, w.cs, &w.heals, key, livePod, now)
 	if err != nil {
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB relief pod delete failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
-			"pod", pod.Namespace+"/"+pod.Name)
+			"pod", livePod.Namespace+"/"+livePod.Name)
 		return
 	}
 	if !deleted {
 		heal.RefundGrant(now)
 		return
 	}
-	w.census.MarkPodDeleted(pod.UID)
+	if w.census != nil {
+		w.census.MarkPodDeleted(livePod.UID)
+	}
 	log.Info("ACTION: deleted wedged pod to unblock cordoned drain",
 		"pdb", pdb.Namespace+"/"+pdb.Name,
-		"pod", pod.Namespace+"/"+pod.Name)
+		"pod", livePod.Namespace+"/"+livePod.Name)
 }
 
-func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Context,
+// selectReliefCandidates scans matching pods in a single pass and returns:
+//   - patchCand: oldest non-terminating, non-quorum failing pod >=5m unready
+//     (eligible to justify patching unhealthyPodEvictionPolicy=AlwaysAllow).
+//   - deleteCand: oldest non-terminating, controller-owned, non-quorum failing
+//     pod >=30m unready that is not currently cooled down.
+func (w *pdbDeadlockWatchdog) selectReliefCandidates(ctx context.Context,
 	now time.Time, pdb *policyv1.PodDisruptionBudget,
-	cordoned map[string]bool, pods []corev1.Pod, podsFetched bool) *corev1.Pod {
+	cordoned map[string]bool, pods []*corev1.Pod, podsFetched bool) (patchCand, deleteCand *corev1.Pod) {
 
 	if !podsFetched {
 		if pdb.Spec.Selector == nil {
-			return nil
+			return nil, nil
 		}
 		sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		if w.census != nil {
 			allPods, err := w.census.Pods(ctx, w.cs)
@@ -130,7 +179,7 @@ func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Conte
 				metrics.IncError(w.queue)
 				logf.FromContext(ctx).Error(err, "PDB relief pod list failed",
 					"pdb", pdb.Namespace+"/"+pdb.Name)
-				return nil
+				return nil, nil
 			}
 			for i := range allPods {
 				p := &allPods[i]
@@ -140,11 +189,10 @@ func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Conte
 					!sel.Matches(labels.Set(p.Labels)) {
 					continue
 				}
-				pods = append(pods, *p)
+				pods = append(pods, p)
 			}
 		} else {
-			var listErr error
-			pods, listErr = kube.ListAll(ctx, metav1.ListOptions{
+			listed, listErr := kube.ListAll(ctx, metav1.ListOptions{
 				FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
 				Limit:         kube.DefaultListPageSize,
 				LabelSelector: sel.String(),
@@ -153,17 +201,24 @@ func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Conte
 				metrics.IncError(w.queue)
 				logf.FromContext(ctx).Error(listErr, "PDB relief pod list failed",
 					"pdb", pdb.Namespace+"/"+pdb.Name)
-				return nil
+				return nil, nil
+			}
+			pods = make([]*corev1.Pod, 0, len(listed))
+			for i := range listed {
+				pods = append(pods, &listed[i])
 			}
 		}
 	}
-	for i := range pods {
-		pod := &pods[i]
-		if pod.Spec.NodeName == "" || !cordoned[pod.Spec.NodeName] {
+	var oldestPatchAge, oldestDeleteAge time.Duration
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" || !cordoned[pod.Spec.NodeName] {
 			continue
 		}
 		if pod.Status.Phase == corev1.PodSucceeded ||
 			pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if podHasDBQuorumLabel(pod) {
 			continue
 		}
 		unreadyFor, ok := kube.PodUnreadyFor(pod, now)
@@ -173,9 +228,20 @@ func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Conte
 		if !podInReliefErrorState(pod) {
 			continue
 		}
-		return pod
+		if patchCand == nil || unreadyFor > oldestPatchAge {
+			patchCand = pod
+			oldestPatchAge = unreadyFor
+		}
+		if unreadyFor >= pdbReliefDeleteMinAge && metav1.GetControllerOf(pod) != nil {
+			key := pdb.Namespace + "/" + pdb.Name + "/" + pod.Name
+			if !w.heals.CooledDown(key, pdbReliefCooldown, now) &&
+				(deleteCand == nil || unreadyFor > oldestDeleteAge) {
+				deleteCand = pod
+				oldestDeleteAge = unreadyFor
+			}
+		}
 	}
-	return nil
+	return patchCand, deleteCand
 }
 
 func podInReliefErrorState(pod *corev1.Pod) bool {
@@ -207,10 +273,12 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 
 	patch := []byte(`{"spec":{"unhealthyPodEvictionPolicy":"AlwaysAllow"}}`)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:     w.cs,
-		Obj:    pdb,
-		Action: "patch-pdb-unhealthy-eviction-policy",
-		Now:    now,
+		CS:       w.cs,
+		Obj:      pdb,
+		Action:   "patch-pdb-unhealthy-eviction-policy",
+		Now:      now,
+		FluxKind: "pdb",
+		FluxKey:  "pdb/" + key,
 	}, func(ctx context.Context) error {
 		_, perr := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Patch(
 			ctx, pdb.Name, types.MergePatchType, patch, metav1.PatchOptions{})

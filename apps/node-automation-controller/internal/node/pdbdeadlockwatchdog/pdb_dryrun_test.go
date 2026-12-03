@@ -62,7 +62,7 @@ func TestPDBReliefDryRunDoesNotFallbackToPodDelete(t *testing.T) {
 		cfg:   pdbConfig{cordonedUnhealthyRelief: true, unhealthyEvictionPolicyPatch: true},
 	}
 	w.relieveCordonedBlockWithPods(t.Context(), logr.Discard(), now, pdb,
-		map[string]bool{"cordoned-n1": true}, []corev1.Pod{*pod}, true)
+		map[string]bool{"cordoned-n1": true}, []*corev1.Pod{pod}, true)
 
 	if pdbPatched.Load() != 0 {
 		t.Fatalf("expected 0 PDB patches under self-heal=disabled, got %d", pdbPatched.Load())

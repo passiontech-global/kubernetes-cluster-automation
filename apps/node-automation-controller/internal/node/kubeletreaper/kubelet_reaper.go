@@ -37,9 +37,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -47,6 +51,14 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+)
+
+type probeState uint8
+
+const (
+	probeInconclusive probeState = iota
+	probeOK
+	probeFailed
 )
 
 const (
@@ -154,18 +166,24 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	// kubelet calls, so unbounded fan-out was the cluster's biggest
 	// concurrent-request burst.
 	type result struct {
-		node string
-		ok   bool
+		node  string
+		state probeState
 	}
 	workers := kubeletProbeWorkers
 	if workers > len(nodes) {
 		workers = len(nodes)
 	}
 	results := make(chan result, len(nodes))
-	jobs := make(chan string)
+	jobs := make(chan string, len(nodes))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					logf.FromContext(ctx).Error(fmt.Errorf("kubelet probe worker panic: %v", rec),
+						"worker panic recovered", "stack", string(debug.Stack()))
+				}
+			}()
 			for name := range jobs {
 				results <- result{name, r.probeSafe(ctx, name)}
 			}
@@ -184,19 +202,36 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	close(jobs)
 	wg.Wait()
 	close(results)
+	if err := ctx.Err(); err != nil {
+		r.probeOutage = true
+		return err
+	}
 
-	ok := map[string]bool{}
+	states := map[string]probeState{}
 	anyOK := false
+	definiteCount := 0
+	var failedNodes []string
 	for res := range results {
-		ok[res.node] = res.ok
-		anyOK = anyOK || res.ok
+		states[res.node] = res.state
+		switch res.state {
+		case probeOK:
+			anyOK = true
+			definiteCount++
+		case probeFailed:
+			definiteCount++
+			failedNodes = append(failedNodes, res.node)
+		}
+	}
+	if definiteCount == 0 {
+		log.Info("SKIP: all probes inconclusive — no action taken", "probed", len(states))
+		return nil
 	}
 	// Guard: zero successes across MULTIPLE probed nodes = the probe
 	// path itself is broken (apiserver/konnectivity server) — apply
 	// no decision. Mass-taint on a broken probe path is worse than
 	// one wedged node.
-	if !anyOK && len(ok) > 1 {
-		log.Info("ABORT: no node probe succeeded — probe path broken?", "results", ok)
+	if !anyOK && definiteCount > 1 {
+		log.Info("ABORT: no node probe succeeded — probe path broken?", "results", states)
 		r.probeOutage = true
 		return nil
 	}
@@ -212,17 +247,17 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	// agent list fails open too: tainting the sole worker on our
 	// own read failure is the mass-taint-on-broken-path failure
 	// this guard exists to prevent.
-	if !anyOK && len(ok) == 1 {
+	if !anyOK && definiteCount == 1 {
 		degraded, err := r.konnectivityDegraded(ctx)
 		if err != nil {
 			log.Info("one-worker probe failed — konnectivity check errored, failing open",
-				"error", err, "results", ok)
+				"error", err, "results", states)
 			r.probeOutage = true
 			return nil
 		}
 		if degraded {
 			log.Info("ABORT: single worker probe failed and konnectivity-agent degraded — tunnel suspect, not tainting",
-				"results", ok)
+				"results", states)
 			r.probeOutage = true
 			return nil
 		}
@@ -233,49 +268,53 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	// AND the kubelet Lease still fresh — across the probed workers.
 	// At >=half the suspect is the shared apiserver->kubelet path
 	// (konnectivity/mesh), not N simultaneous fake-ready kubelets,
-	// so sweep() suppresses fresh-lease taints for the cycle. One
-	// Lease read per failed node — cheap next to the probe pool's
-	// apiserver fan-out — and an unreadable lease simply doesn't
-	// count (fail closed, the same posture sweep()'s own
-	// lease-read error path takes).
+	// so sweep() suppresses fresh-lease taints for the cycle. When
+	// >=2 nodes failed, batch-list kube-node-lease once instead of
+	// N individual Lease Get calls (R14).
 	darkFresh := 0
-	leaseAlive := make(map[string]leaseVerdict, len(ok))
-	for name, o := range ok {
-		if o {
-			continue
+	leaseAlive := make(map[string]leaseVerdict, len(failedNodes))
+	if len(failedNodes) > 1 {
+		leaseByName, listErr := r.listNodeLeases(ctx)
+		for _, name := range failedNodes {
+			if listErr != nil {
+				if apierrors.IsForbidden(listErr) {
+					alive, err := r.kubeletAlive(ctx, name)
+					leaseAlive[name] = leaseVerdict{alive: alive, err: err}
+					if err == nil && alive {
+						darkFresh++
+					}
+				} else {
+					leaseAlive[name] = leaseVerdict{err: listErr}
+				}
+				continue
+			}
+			l, ok := leaseByName[name]
+			alive := ok && r.leaseObjAlive(&l)
+			leaseAlive[name] = leaseVerdict{alive: alive}
+			if alive {
+				darkFresh++
+			}
 		}
-		// One Lease read per failed node — the sweep's per-node
-		// decision below reuses this verdict instead of re-Get'ing
-		// the same Lease a second time.
+	} else if len(failedNodes) == 1 {
+		name := failedNodes[0]
 		alive, err := r.kubeletAlive(ctx, name)
 		leaseAlive[name] = leaseVerdict{alive: alive, err: err}
 		if err == nil && alive {
 			darkFresh++
 		}
 	}
-	// len(ok) > 1: a single probed worker has no siblings to
-	// cross-check — its probe-fail+fresh-lease signature IS the
-	// fake-ready case this module exists to fence (the dedicated
-	// konnectivityDegraded guard above already covers the tunnel
-	// suspect), so the fleet guard must not engage there.
-	//
-	// On a TWO-worker cluster one dark worker is NOT a mesh outage:
-	// >=half is trivially true at 1-of-2, and suppressing the
-	// healthy sibling's evidence would let a genuinely dead worker
-	// go unfenced forever. Both workers must be dark. On >=3
-	// workers the shared-path >=half posture still applies.
 	wasDark := r.meshDark
 	switch {
-	case len(ok) == 2:
+	case definiteCount == 2:
 		r.meshDark = darkFresh == 2
-	case len(ok) >= 3:
-		r.meshDark = darkFresh > 0 && darkFresh*2 >= len(ok)
+	case definiteCount >= 3:
+		r.meshDark = darkFresh > 0 && darkFresh*2 >= definiteCount
 	default:
 		r.meshDark = false
 	}
 	if r.meshDark {
 		log.Info("mesh-dark guard: >=half of probed workers fail with fresh leases — fresh-lease taints suppressed",
-			"darkFresh", darkFresh, "probed", len(ok))
+			"darkFresh", darkFresh, "probed", definiteCount)
 	}
 	// Broad-outage exit reset: freshFail windows measured while the
 	// probe path (or the mesh-dark suppression) was down are stale —
@@ -321,16 +360,17 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 		if kube.IsControlPlane(n) {
 			continue
 		}
+		st := states[n.Name]
 		// Only a NEW taint on a schedulable worker costs capacity;
 		// untaints (healthy probe) and keep-taints stay allowed.
-		atRisk := !ok[n.Name] && schedulable[n.Name] &&
+		atRisk := st == probeFailed && schedulable[n.Name] &&
 			!kube.HasTaint(n.Spec.Taints, kubeletReaperTaint)
 		if atRisk && workerNodes > 1 && len(schedulable) <= 1 {
 			log.Info("DEFER: last schedulable worker — refusing to fence the cluster",
 				"node", n.Name)
 			continue
 		}
-		if err := r.sweep(ctx, n, ok[n.Name], leaseAlive); err != nil {
+		if err := r.sweep(ctx, n, st, leaseAlive); err != nil {
 			// Best-effort per node — like the bash loop a failure on
 			// one node must not skip the rest of the sweep. The run
 			// absorbs it (returns nil), so it IncErrors here —
@@ -360,36 +400,51 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	}
 	r.freshFail.Prune(func(key string) bool { return live[key] })
 	healthy := 0
-	for _, o := range ok {
-		if o {
+	for _, st := range states {
+		if st == probeOK {
 			healthy++
 		}
 	}
-	log.Info("sweep done", "probed", len(ok), "healthy", healthy,
+	log.Info("sweep done", "probed", len(states), "healthy", healthy,
 		"sweepErrors", sweepErrs)
 	return nil
 }
 
+func (r *kubeletReaper) listNodeLeases(ctx context.Context) (map[string]coordinationv1.Lease, error) {
+	out := map[string]coordinationv1.Lease{}
+	err := kube.ListEach(ctx,
+		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		kube.Leases(r.cs, kubeletLeaseNamespace),
+		func(items []coordinationv1.Lease) error {
+			for i := range items {
+				out[items[i].Name] = items[i]
+			}
+			return nil
+		})
+	return out, err
+}
+
 // probeSafe runs probeFn under a panic guard — a panic in the probe
-// path is OUR bug, never evidence the kubelet is dead: the node reads
-// ok (inconclusive, feeds no persistence window, earns no taint) and
-// the panic is logged. Without this guard one bad probe kills a
-// worker goroutine mid-sweep — and an unrecovered panic in ANY
-// spawned goroutine takes the whole process down, bypassing
-// Periodic's Run-level recover entirely (same posture as
-// apiserver-node-reachability's probeSafe). A spent sweep budget is
-// inconclusive too: every remaining probe would fail on OUR
-// deadline, not the node's.
-func (r *kubeletReaper) probeSafe(ctx context.Context, node string) (ok bool) {
+// path or a cancelled sweep context is inconclusive (neither healthy
+// nor dead): it must never taint a node AND must never untaint or
+// wipe failure ledgers on a dead/dark node (H6).
+func (r *kubeletReaper) probeSafe(ctx context.Context, node string) (st probeState) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			logf.FromContext(ctx).Error(errors.New("kubelet probe panic"),
 				"node", node, "panic", rec)
-			ok = true // inconclusive — never taint on our own bug
+			st = probeInconclusive
 		}
 	}()
 	if ctx.Err() != nil {
-		return true
+		return probeInconclusive
 	}
-	return r.probeFn(ctx, node)
+	ok := r.probeFn(ctx, node)
+	if ctx.Err() != nil {
+		return probeInconclusive
+	}
+	if ok {
+		return probeOK
+	}
+	return probeFailed
 }

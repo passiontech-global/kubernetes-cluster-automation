@@ -52,6 +52,7 @@ package zombiesidecarreaper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -194,6 +195,9 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 					reason: "still stuck after sidecar shutdown"})
 				continue
 			}
+			if heal.CheckDryRunAt(ctx, r.cs, p, "shutdown-zombie-sidecar", now) {
+				continue
+			}
 			if shutdownAttempts >= zombieShutdownCapPerCycle {
 				shutdownSkipped++
 				continue
@@ -212,20 +216,11 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		}
 		return nil
 	}
-	var err error
-	if r.census != nil {
-		var pods []corev1.Pod
-		pods, err = r.census.Pods(ctx, r.cs)
-		if err == nil {
-			_ = visitPods(pods)
-		}
-	} else {
-		err = kube.ListEach(ctx, metav1.ListOptions{
-			FieldSelector: "status.phase=Running",
-			LabelSelector: batchv1JobNameLabel,
-			Limit:         kube.DefaultListPageSize,
-		}, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
-	}
+	err := kube.ListPodsOrCensus(ctx, r.census, r.cs, metav1.ListOptions{
+		FieldSelector: "status.phase=Running",
+		LabelSelector: batchv1JobNameLabel,
+		Limit:         kube.DefaultListPageSize,
+	}, visitPods)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
@@ -255,7 +250,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 			// UID precondition: the listed object is the zombie we
 			// vetted — a same-named replacement must start its own
 			// graceful cycle, not inherit this delete.
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     r.cs,
 				Obj:    t.pod,
 				Action: "delete-zombie-sidecar-pod",
@@ -267,12 +262,11 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 			if err != nil {
 				// The graceful ledger entry is spent whether the delete
 				// lands or fails — a failed delete re-arms the shutdown
-				// path next cycle.
-				delete(r.poked, t.key)
+				// path next cycle (unless suppressed by dry-run).
+				if !errors.Is(err, reap.ErrSuppressed) {
+					delete(r.poked, t.key)
+				}
 				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
 			}
 			delete(r.poked, t.key)
 			metrics.ZombieSidecarPodsReapedTotal.WithLabelValues(t.pod.Namespace).Inc()

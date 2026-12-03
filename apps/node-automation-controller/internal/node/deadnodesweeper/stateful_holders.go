@@ -13,60 +13,39 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
-
-// memo caches one once-per-sweep read (value + error) so N suspect
-// nodes in a cycle pay one list call instead of N.
-type memo[T any] struct {
-	fetched bool
-	val     T
-	err     error
-}
-
-func (m *memo[T]) get(fn func() (T, error)) (T, error) {
-	if m.fetched {
-		return m.val, m.err
-	}
-	m.fetched = true
-	m.val, m.err = fn()
-	return m.val, m.err
-}
 
 // volumeAttachmentCache memoizes the once-per-sweep VolumeAttachment
 // listing.
-type volumeAttachmentCache = memo[[]storagev1.VolumeAttachment]
+type volumeAttachmentCache = state.SweepMemo[[]storagev1.VolumeAttachment]
 
 // volumeAttachments returns the cluster's VolumeAttachments, listing
 // at most once per cache instance.
 func (s *deadNodeSweeper) volumeAttachments(ctx context.Context,
 	vac *volumeAttachmentCache) ([]storagev1.VolumeAttachment, error) {
-	return vac.get(func() ([]storagev1.VolumeAttachment, error) {
-		var items []storagev1.VolumeAttachment
-		err := kube.ListEach(ctx,
+	return vac.GetCtx(ctx, func(ctx context.Context) ([]storagev1.VolumeAttachment, error) {
+		return kube.ListAll(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize},
-			kube.VolumeAttachments(s.cs),
-			func(page []storagev1.VolumeAttachment) error {
-				items = append(items, page...)
-				return nil
-			})
-		return items, err
+			kube.VolumeAttachments(s.cs))
 	})
 }
 
 // pvCache memoizes the once-per-sweep PersistentVolume census.
-type pvCache = memo[map[string][]corev1.PersistentVolumeAccessMode]
+type pvCache = state.SweepMemo[map[string][]corev1.PersistentVolumeAccessMode]
 
 // pvAccessModes returns PV name → access modes, listing at most
 // once per cache.
 func (s *deadNodeSweeper) pvAccessModes(ctx context.Context,
 	pc *pvCache) (map[string][]corev1.PersistentVolumeAccessMode, error) {
-	return pc.get(func() (map[string][]corev1.PersistentVolumeAccessMode, error) {
+	return pc.GetCtx(ctx, func(ctx context.Context) (map[string][]corev1.PersistentVolumeAccessMode, error) {
 		modes := map[string][]corev1.PersistentVolumeAccessMode{}
 		err := kube.ListEach(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize},
@@ -82,12 +61,12 @@ func (s *deadNodeSweeper) pvAccessModes(ctx context.Context,
 }
 
 // pvcCache memoizes the once-per-sweep PVC census.
-type pvcCache = memo[map[string]string]
+type pvcCache = state.SweepMemo[map[string]string]
 
 // pvClaims returns claim→PV bindings, listing at most once per cache.
 func (s *deadNodeSweeper) pvClaims(ctx context.Context,
 	pc *pvcCache) (map[string]string, error) {
-	return pc.get(func() (map[string]string, error) {
+	return pc.GetCtx(ctx, func(ctx context.Context) (map[string]string, error) {
 		pvOf := map[string]string{}
 		err := kube.ListEach(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize},
@@ -119,7 +98,7 @@ func (s *deadNodeSweeper) pvClaims(ctx context.Context,
 // not pin a dead node's fence forever. A list failure is an error —
 // the caller fails closed.
 func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName string,
-	vac *volumeAttachmentCache, pc *pvcCache, pvC *pvCache) (bool, error) {
+	vac *volumeAttachmentCache, pc *pvcCache, pvC *pvCache, precomputed ...*podHolderSignals) (bool, error) {
 	// One PV census for the whole sweep (pvCache): PV-referenced
 	// attachments carry only the volume NAME — the access modes
 	// live on the PV object itself (inline CSI specs carry their
@@ -137,6 +116,32 @@ func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName s
 		if attachments[i].Spec.NodeName == nodeName && volumeAttachmentRWO(&attachments[i], pvModes) {
 			return true, nil
 		}
+	}
+
+	// Fast path: reuse the non-terminal pod signals already collected
+	// by stuckTerminatingCensus on the same node to avoid a second Pod LIST.
+	if len(precomputed) > 0 && precomputed[0] != nil {
+		sig := precomputed[0]
+		if sig.hasStatefulSetPod {
+			return true, nil
+		}
+		if len(sig.claimedPVCs) == 0 {
+			return false, nil
+		}
+		claims, claimsErr := s.pvClaims(ctx, pc)
+		if claimsErr != nil {
+			return false, fmt.Errorf("list persistentvolumeclaims: %w", claimsErr)
+		}
+		for claimKey := range sig.claimedPVCs {
+			pvName, ok := claims[claimKey]
+			if !ok {
+				continue // unbound claim — no volume to split yet
+			}
+			if pvSingleWriter(pvName, pvModes) {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 
 	// Server-side node filter with the in-code check kept — fake
@@ -290,13 +295,37 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 	log := logf.FromContext(ctx)
 	nodeName := node.Name
 
+	// Live-GET confirmation (C2): never stamp out-of-service from an
+	// informer-cached Node snapshot if the node vanished or recovered to
+	// Ready=True while probes or holder checks ran.
+	live, err := s.cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		log.Info("SKIP: node vanished before fence", "node", nodeName, "stuckPods", count)
+		return false, nil
+	}
+	if err != nil {
+		log.Error(err, "live node get failed — out-of-service taint aborted (fail closed)",
+			"node", nodeName, "stuckPods", count)
+		metrics.IncError(s.queue)
+		return false, err
+	}
+	if kube.NodeReady(live) {
+		log.Info("SKIP: node recovered Ready live — out-of-service taint aborted",
+			"node", nodeName, "stuckPods", count)
+		return false, nil
+	}
+	if kube.HasTaint(live.Spec.Taints, kube.TaintNodeOutOfService) {
+		log.Info("KEEP-TAINT: already out-of-service live", "node", nodeName, "stuckPods", count)
+		return false, nil
+	}
+
 	// Signal only: which volumes will the taint force-detach.
 	// Failure here must not veto the taint decision.
 	s.logVolumeAttachments(ctx, nodeName, vac)
 
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     s.cs,
-		Obj:    node,
+		Obj:    live,
 		Action: "taint-dead-node-out-of-service",
 		Now:    s.now.Now(),
 	}, func(ctx context.Context) error {

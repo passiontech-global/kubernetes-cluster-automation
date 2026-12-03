@@ -29,7 +29,7 @@ import (
 // metered+logged but absorbed — the next sweep retries. Reports
 // whether the patch landed so the caller can skip its own catch-up
 // spawn this cycle (KCM creates the recovery Job itself).
-func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, cj *batchv1.CronJob, now time.Time) bool {
+func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, cj *batchv1.CronJob, now time.Time) (patched, stillMissed bool) {
 	// Live quorum confirm: the sweep's CronJob list reads the watch
 	// cache (RV="0"), so verify the live object still lacks
 	// startingDeadlineSeconds and is not suspended/deleting before
@@ -38,20 +38,52 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 	if apierrors.IsNotFound(err) {
 		log.Info("skip: cronjob gone before deadline patch",
 			"cronjob", cj.Namespace+"/"+cj.Name)
-		return false
+		return false, false
 	}
 	if err != nil {
 		metrics.IncError(c.queue)
 		log.Error(err, "live cronjob get failed — deadline patch skipped (fail closed)",
 			"cronjob", cj.Namespace+"/"+cj.Name)
-		return false
+		return false, false
 	}
 	if liveCJ.DeletionTimestamp != nil ||
 		(liveCJ.Spec.Suspend != nil && *liveCJ.Spec.Suspend) ||
 		liveCJ.Spec.StartingDeadlineSeconds != nil {
 		log.Info("skip: live cronjob no longer eligible for deadline patch",
 			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
-		return false
+		return false, false
+	}
+	liveSched, ok := c.parseSchedule(log, liveCJ)
+	if !ok {
+		return false, false
+	}
+	liveAnchor := liveCJ.CreationTimestamp.Time
+	if liveCJ.Status.LastScheduleTime != nil {
+		liveAnchor = liveCJ.Status.LastScheduleTime.Time
+	}
+	if !missedOver100(liveSched, liveAnchor, now) {
+		log.Info("skip: live cronjob no longer >100 missed starts",
+			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
+		return false, false
+	}
+
+	budgetGranted := false
+	if c.verdict != nil || c.dyn != nil {
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+			Verdict: c.verdict,
+			CS:      c.cs,
+			Dyn:     c.dyn,
+			Key:     "unfreeze/" + liveCJ.Namespace + "/" + liveCJ.Name,
+			Now:     now,
+		})
+		if unverifiable {
+			metrics.IncError(c.queue)
+			return false, true
+		}
+		if !proceed {
+			return false, true
+		}
+		budgetGranted = true
 	}
 
 	// MergePatchAnnosWithFields builds the annotations half and grafts
@@ -66,19 +98,20 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 		metrics.IncError(c.queue)
 		log.Error(err, "marshal deadline patch",
 			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
-		return false
+		return false, true
 	}
 	// Flux-owned CronJobs get their spec reverted by the GitOps
 	// reconcile — stamping startingDeadlineSeconds on one is the
 	// patch half of a Heal-Revert Loop, so the shared conflict gate
 	// decides (report, never fight).
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:       c.cs,
-		Obj:      liveCJ,
-		Action:   "unfreeze-cronjob-deadline",
-		Now:      now,
-		FluxKind: "cronjob",
-		FluxKey:  liveCJ.Namespace + "/" + liveCJ.Name,
+		CS:            c.cs,
+		Obj:           liveCJ,
+		Action:        "unfreeze-cronjob-deadline",
+		Now:           now,
+		FluxKind:      "cronjob",
+		FluxKey:       liveCJ.Namespace + "/" + liveCJ.Name,
+		BudgetGranted: budgetGranted,
 	}, func(ctx context.Context) error {
 		_, perr := c.cs.BatchV1().CronJobs(liveCJ.Namespace).Patch(ctx, liveCJ.Name,
 			types.MergePatchType, payload, metav1.PatchOptions{})
@@ -88,13 +121,13 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 		metrics.IncError(c.queue)
 		log.Error(err, "startingDeadlineSeconds patch failed",
 			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
-		return false
+		return false, true
 	}
 	if !executed {
-		return false
+		return false, true
 	}
 	log.Info("PATCH: startingDeadlineSeconds=3600 — CronJob crossed the >100 missed-start cap",
 		"cronjob", liveCJ.Namespace+"/"+liveCJ.Name,
 		"schedule", liveCJ.Spec.Schedule)
-	return true
+	return true, true
 }

@@ -32,9 +32,10 @@ func (c *volumeAttachmentCleaner) sightMissingNodeOrphans(
 			continue
 		}
 		if _, ok := nodeByName[va.Spec.NodeName]; !ok {
-			orphanNow[va.Name] = true
-			_, seenPrior[va.Name] = c.orphanFirstSeen.Observe(vaFirstSeenKey(va), now)
-			if !seenPrior[va.Name] {
+			key := vaFirstSeenKey(va)
+			orphanNow[key] = true
+			_, seenPrior[key] = c.orphanFirstSeen.Observe(key, now)
+			if !seenPrior[key] {
 				log.Info("orphaned VA sighted — tracking for next cycle",
 					"va", va.Name, "node", va.Spec.NodeName)
 			}
@@ -51,7 +52,7 @@ func (c *volumeAttachmentCleaner) sightMissingNodeOrphans(
 func (c *volumeAttachmentCleaner) missingNodeReason(
 	va *storagev1.VolumeAttachment, seenPrior map[string]bool,
 	now time.Time) string {
-	if seenPrior[va.Name] &&
+	if seenPrior[vaFirstSeenKey(va)] &&
 		now.Sub(va.CreationTimestamp.Time) >= vaMissingNodeMinAge {
 		return "missing_node"
 	}
@@ -64,7 +65,7 @@ func (c *volumeAttachmentCleaner) missingNodeReason(
 func (c *volumeAttachmentCleaner) forgetReattachedOrphans(
 	orphanNow map[string]bool, log logr.Logger) {
 	c.orphanFirstSeen.Prune(func(key string) bool {
-		if orphanNow[vaLedgerName(key)] {
+		if orphanNow[key] {
 			return true
 		}
 		log.Info("orphan sighting cleared — node reappeared or VA gone", "va", vaLedgerName(key))

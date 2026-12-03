@@ -519,7 +519,8 @@ func TestRemediationItemsNilDynFailsClosed(t *testing.T) {
 	if !strings.Contains(err.Error(), "no dynamic client") {
 		t.Fatalf("error %q is not the distinct nil-dyn wiring error", err)
 	}
-	if rem.fetched {
-		t.Fatal("wiring error must not latch the cache as fetched")
+	s.dyn = deadNodeDynFake()
+	if _, retryErr := s.remediationItems(ctx, rem); retryErr != nil {
+		t.Fatalf("wiring error must not latch the cache as fetched: %v", retryErr)
 	}
 }

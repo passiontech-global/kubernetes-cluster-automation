@@ -49,6 +49,10 @@ type orphanRunCandidate struct {
 }
 
 func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
+	return j.healOrphanedRunsWith(ctx, nil, nil)
+}
+
+func (j *failedJobsJanitor) healOrphanedRunsWith(ctx context.Context, census *pvcCensus, runs *runSnapshot) error {
 	if j.dyn == nil || j.cs == nil {
 		return nil
 	}
@@ -58,37 +62,47 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 
 	var candidates []orphanRunCandidate
 	var listErrs []error
-	for _, rk := range runTTLKinds {
-		err := kube.ListEach(ctx,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize},
-			kube.DynamicPage(j.dyn.Resource(rk.gvr)),
-			func(page []unstructured.Unstructured) error {
-				for i := range page {
-					r := &page[i]
-					if r.GetDeletionTimestamp() != nil || runTerminal(r) || runAlreadyCancelled(r, rk.kind) {
-						continue
-					}
-					startAt, ok := k8smeta.NestedTime(r.Object, "status", "startTime")
-					if !ok || !k8sevents.AgeAtLeast(startAt, now, orphanedRunMinAge) {
-						continue
-					}
-					cp := r.DeepCopy()
-					candidates = append(candidates, orphanRunCandidate{
-						gvr:  rk.gvr,
-						kind: rk.kind,
-						ns:   cp.GetNamespace(),
-						name: cp.GetName(),
-						uid:  cp.GetUID(),
-						obj:  cp,
-					})
-				}
-				return nil
-			})
-		if err != nil {
-			if kube.IsCRDAbsent(err) {
-				continue
+	if runs != nil {
+		j.populateRunSnapshot(ctx, runs, now)
+		candidates = runs.orphanCands
+		for _, rk := range runTTLKinds {
+			if err := runs.orphanErrs[rk.kind]; err != nil {
+				listErrs = append(listErrs, err)
 			}
-			listErrs = append(listErrs, fmt.Errorf("list %ss for orphan check: %w", rk.kind, err))
+		}
+	} else {
+		for _, rk := range runTTLKinds {
+			err := kube.ListEach(ctx,
+				metav1.ListOptions{Limit: kube.DefaultListPageSize},
+				kube.DynamicPage(j.dyn.Resource(rk.gvr)),
+				func(page []unstructured.Unstructured) error {
+					for i := range page {
+						r := &page[i]
+						if r.GetDeletionTimestamp() != nil || runTerminal(r) || runAlreadyCancelled(r, rk.kind) {
+							continue
+						}
+						startAt, ok := k8smeta.NestedTime(r.Object, "status", "startTime")
+						if !ok || !k8sevents.AgeAtLeast(startAt, now, orphanedRunMinAge) {
+							continue
+						}
+						cp := r.DeepCopy()
+						candidates = append(candidates, orphanRunCandidate{
+							gvr:  rk.gvr,
+							kind: rk.kind,
+							ns:   cp.GetNamespace(),
+							name: cp.GetName(),
+							uid:  cp.GetUID(),
+							obj:  cp,
+						})
+					}
+					return nil
+				})
+			if err != nil {
+				if kube.IsCRDAbsent(err) {
+					continue
+				}
+				listErrs = append(listErrs, fmt.Errorf("list %ss for orphan check: %w", rk.kind, err))
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -101,6 +115,9 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 	nodes, err := kube.ListNodesCached(ctx, j.nodeReader, j.cs)
 	if err != nil {
 		return errors.Join(append(listErrs, fmt.Errorf("list nodes for orphan run check: %w", err))...)
+	}
+	if len(nodes) == 0 {
+		return errors.Join(append(listErrs, errors.New("empty node list (API flap) — abort orphan run check"))...)
 	}
 	nodesByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
@@ -140,8 +157,14 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 				pvcsByKey[pvcs[i].Namespace+"/"+pvcs[i].Name] = &pvcs[i]
 			}
 		}
-		pvs, verr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
-			kube.PersistentVolumes(j.cs))
+		var pvs []corev1.PersistentVolume
+		var verr error
+		if census != nil {
+			pvs, verr = census.listPVs(ctx, j)
+		} else {
+			pvs, verr = kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+				kube.PersistentVolumes(j.cs))
+		}
 		if verr != nil {
 			storageErr = fmt.Errorf("list pvs for orphan run check: %w", verr)
 			return storageErr
@@ -243,7 +266,52 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 				continue
 			}
 		}
-		liveOrphaned, liveReason := runIsOrphaned(liveBacking, nodesByName, pvcsByKey, pvsByName, now)
+		liveNodesByName := map[string]*corev1.Node{}
+		nodeConfirmFailed := false
+		confirmNode := func(name string) {
+			if name == "" {
+				return
+			}
+			if _, checked := liveNodesByName[name]; checked {
+				return
+			}
+			n, nerr := j.cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			switch {
+			case apierrors.IsNotFound(nerr):
+				liveNodesByName[name] = nil
+			case nerr != nil:
+				listErrs = append(listErrs, fmt.Errorf("live get node %s for orphan run check: %w", name, nerr))
+				nodeConfirmFailed = true
+			default:
+				liveNodesByName[name] = n
+			}
+		}
+		for _, p := range liveBacking {
+			if p.Spec.NodeName != "" {
+				confirmNode(p.Spec.NodeName)
+			}
+			if p.Status.Phase == corev1.PodPending {
+				for _, cn := range kube.PodClaimedPVCs(p) {
+					if pvc := pvcsByKey[p.Namespace+"/"+cn]; pvc != nil && pvc.Spec.VolumeName != "" {
+						if pv := pvsByName[pvc.Spec.VolumeName]; pv != nil && pv.Spec.NodeAffinity != nil && pv.Spec.NodeAffinity.Required != nil {
+							for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
+								for _, expr := range term.MatchExpressions {
+									if expr.Key == corev1.LabelHostname && expr.Operator == corev1.NodeSelectorOpIn {
+										for _, nn := range expr.Values {
+											confirmNode(nn)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if nodeConfirmFailed {
+			continue
+		}
+		liveOrphaned, liveReason := runIsOrphaned(liveBacking, liveNodesByName, pvcsByKey, pvsByName, now)
 		if !liveOrphaned {
 			j.orphanFirstSeen.Forget(ledgerKey)
 			continue

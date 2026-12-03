@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -49,15 +50,6 @@ const (
 	csrMinAge            = 15 * time.Minute // fresh CSRs may still be under review
 	csrMaxApprovalsRun   = 5
 )
-
-// kubeletServingUsages is the usage set a conformant kubelet-serving
-// approver accepts — any other usage (client auth!) would mint a
-// credential this signer must never produce.
-var kubeletServingUsages = map[certificatesv1.KeyUsage]struct{}{
-	certificatesv1.UsageDigitalSignature: {},
-	certificatesv1.UsageKeyEncipherment:  {},
-	certificatesv1.UsageServerAuth:       {},
-}
 
 type csrWatcher struct {
 	cs      kubernetes.Interface
@@ -106,11 +98,15 @@ func (w *csrWatcher) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	now := w.now.Now()
 
-	// Paged list — CSRs accumulate forever on clusters where nothing
-	// auto-approves them, so bound each apiserver response instead of
-	// decoding the whole pile in one shot.
+	// Paged list scoped to kubelet-serving — CSRs accumulate forever on
+	// clusters where nothing auto-approves them, so bound each apiserver
+	// response and filter by signerName server-side (in-code check stays
+	// for fake clientsets).
 	csrs, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{
+			FieldSelector: "spec.signerName=" + kubeletServingSigner,
+			Limit:         kube.DefaultListPageSize,
+		},
 		kube.CertificateSigningRequests(w.cs))
 	if err != nil {
 		return fmt.Errorf("list certificatesigningrequests: %w", err)
@@ -230,23 +226,24 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 	if !slices.Contains(csr.Spec.Groups, nodesGroup) {
 		return fail("requester groups lack " + nodesGroup)
 	}
-	// The usages must be exactly the serving triple — the in-tree
-	// kubelet-serving approver compares SETS, not subsets: a CSR
-	// asking for only "server auth" mints a malformed serving cert
-	// and is rejected the same as one smuggling "client auth". The
-	// len check runs on the de-duplicated set so [x, x, x] cannot
-	// sneak past as len 3.
-	usageSet := map[certificatesv1.KeyUsage]struct{}{}
+	// Require DigitalSignature + ServerAuth; permit KeyEncipherment (RSA),
+	// and reject any other usage (such as clientAuth). Real ECDSA/Ed25519
+	// kubelet-serving CSRs omit KeyEncipherment (H29).
+	hasDS := false
+	hasSA := false
 	for _, u := range csr.Spec.Usages {
-		usageSet[u] = struct{}{}
-	}
-	if len(usageSet) != len(kubeletServingUsages) {
-		return fail("usages are not exactly the kubelet-serving set")
-	}
-	for u := range usageSet {
-		if _, ok := kubeletServingUsages[u]; !ok {
+		switch u {
+		case certificatesv1.UsageDigitalSignature:
+			hasDS = true
+		case certificatesv1.UsageServerAuth:
+			hasSA = true
+		case certificatesv1.UsageKeyEncipherment:
+		default:
 			return fail("usage not allowed for kubelet-serving: " + string(u))
 		}
+	}
+	if !hasDS || !hasSA {
+		return fail("usages missing required digital signature or server auth")
 	}
 	block, _ := pem.Decode(csr.Spec.Request)
 	if block == nil || block.Type != "CERTIFICATE REQUEST" {
@@ -264,8 +261,8 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 	if req.Subject.CommonName != nodeUserPrefix+nodeName {
 		return fail("CSR CN is not " + csr.Spec.Username)
 	}
-	if !slices.Contains(req.Subject.Organization, nodesGroup) {
-		return fail("CSR missing O=" + nodesGroup)
+	if len(req.Subject.Organization) != 1 || req.Subject.Organization[0] != nodesGroup {
+		return fail("CSR O must be solely " + nodesGroup)
 	}
 	node, err := w.cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
@@ -280,13 +277,15 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 	// kubelet-serving cert may name only the node it serves.
 	// Email/URI SANs have no place in a serving cert at all.
 	dnsOK := map[string]struct{}{}
-	ipOK := map[string]struct{}{}
+	ipOK := map[netip.Addr]struct{}{}
 	for _, a := range node.Status.Addresses {
 		switch a.Type {
 		case corev1.NodeInternalDNS, corev1.NodeExternalDNS, corev1.NodeHostName:
 			dnsOK[a.Address] = struct{}{}
 		case corev1.NodeInternalIP, corev1.NodeExternalIP:
-			ipOK[a.Address] = struct{}{}
+			if addr, perr := netip.ParseAddr(a.Address); perr == nil {
+				ipOK[addr.Unmap()] = struct{}{}
+			}
 		}
 	}
 	if len(req.EmailAddresses) > 0 || len(req.URIs) > 0 {
@@ -298,7 +297,11 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 		}
 	}
 	for _, ip := range req.IPAddresses {
-		if _, ok := ipOK[ip.String()]; !ok {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return fail("CSR IP SAN is invalid")
+		}
+		if _, match := ipOK[addr.Unmap()]; !match {
 			return fail("CSR IP SAN is not a node address: " + ip.String())
 		}
 	}
@@ -306,11 +309,12 @@ func (w *csrWatcher) validNodeCSR(ctx context.Context,
 }
 
 // csrDecided reports whether the CSR already has a terminal
-// Approved/Denied condition.
+// Approved/Denied/Failed condition.
 func csrDecided(csr *certificatesv1.CertificateSigningRequest) bool {
 	for _, c := range csr.Status.Conditions {
 		if c.Type == certificatesv1.CertificateApproved ||
-			c.Type == certificatesv1.CertificateDenied {
+			c.Type == certificatesv1.CertificateDenied ||
+			c.Type == certificatesv1.CertificateFailed {
 			return true
 		}
 	}

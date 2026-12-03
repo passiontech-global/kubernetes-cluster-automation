@@ -6,7 +6,9 @@
 package concoursejanitor
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -15,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -29,6 +32,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		if apierrors.IsNotFound(err) {
 			log.Info("SKIP: pod not found", "pod", podName)
 		} else {
+			metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
 			log.Info("SKIP: pod get failed", "pod", podName, "error", err)
 		}
 		return false, nil
@@ -135,8 +139,33 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			"pod", podName, "nodefsOK", s.nodefsOK, "workdirOK", s.workdirOK)
 	}
 
+	drained := false
 	if _, dry := heal.DryRunReason(ctx, pod); flyOK && !dry {
 		j.drain(ctx, podName, log)
+		drained = true
+	}
+
+	// Re-verify maintenance mutex and Ready sibling capacity after a
+	// potentially 30-minute drain window before deleting the worker (H22).
+	if drained {
+		held, why, merr := j.maintenanceActive(ctx)
+		if merr != nil {
+			return false, merr
+		}
+		if held {
+			log.Info("DEFER: cluster maintenance started during drain — pod delete skipped",
+				"pod", podName, "why", why)
+			return false, nil
+		}
+		pods, lerr := j.listWorkerPods(ctx)
+		if lerr != nil {
+			return false, lerr
+		}
+		if readyWorkerSiblings(pods, podName) == 0 {
+			log.Info("SKIP: no other Ready worker after drain — aborting delete",
+				"pod", podName)
+			return false, nil
+		}
 	}
 
 	// Re-fetch right before delete: the pod snapshot from the top of
@@ -147,9 +176,17 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	if err != nil {
 		return false, fmt.Errorf("re-get pod %s before delete: %w", podName, err)
 	}
+	now := j.nowTime()
+	proceed, unverifiable := heal.Gate(ctx, log, j.maintenance, j.cs, j.dyn, "concourse-worker/"+podName, now)
+	if unverifiable {
+		return false, errors.New("maintenance/heal gate unverifiable — pod delete deferred")
+	}
+	if !proceed {
+		return false, nil
+	}
 	oldUID := fresh.UID
 	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)
-	deleted, err := j.deletePod(ctx, fresh)
+	deleted, err := j.deletePodBudget(ctx, fresh, true, now)
 	if err != nil {
 		return false, err
 	}

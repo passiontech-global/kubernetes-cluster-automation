@@ -6,6 +6,7 @@ package cronjobcatchup
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
@@ -17,22 +18,14 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
-// capped enforces the in-memory 1-catchup-per-cronjob-per-day limit
-// and prunes expired prior-day entries so lastCatchup stays bounded.
-func (c *cronJobCatchup) capped(key string) bool {
-	today := c.now.Now().UTC().Format("2006-01-02")
-	if c.lastCatchup == nil {
-		c.lastCatchup = map[string]string{}
-		return false
+// capped enforces the in-memory 1-catchup-per-window limit (max(24h,
+// schedule period)) via CooldownSet so TTL-cleaned catch-up Jobs do
+// not replay across UTC midnight or every day on weekly/monthly specs.
+func (c *cronJobCatchup) capped(key string, window time.Duration) bool {
+	if window <= 0 {
+		window = catchupDedupeAge
 	}
-	for k, day := range c.lastCatchup {
-		if day != today {
-			delete(c.lastCatchup, k)
-		}
-	}
-	// The day stamp comes from the clock seam so a pinned now really
-	// pins "today" — tests call capped() on a literally-built struct.
-	return c.lastCatchup[key] == today
+	return c.lastCatchup.CooledDown(key, window, c.nowTime())
 }
 
 // spawn clones the CronJob's JobTemplate into a <cj>-catchup-<unix>
@@ -40,8 +33,8 @@ func (c *cronJobCatchup) capped(key string) bool {
 // --from=cronjob equivalent (labels/annotations cloned, spec
 // DeepCopy'd, cronjob.kubernetes.io/instantiate: manual stamped),
 // plus the missed-catchup label that powers dedupe. A create failure
-// is metered+logged but does not abort the sweep or arm the daily
-// cap — the next tick retries. Reports whether the Job was created.
+// is metered+logged but does not abort the sweep or arm the cooldown
+// — the next tick retries. Reports whether the Job was created.
 func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1.CronJob, key string) bool {
 	// Live quorum confirm: the sweep's CronJob list reads the watch
 	// cache (RV="0"), so re-confirm against the live apiserver before
@@ -69,19 +62,36 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 		return false
 	}
 
-	// One read of the clock seam feeds both the Job-name suffix and
-	// the daily-cap stamp — a pinned now (tests) must pin both,
-	// and on a real clock the two can never straddle midnight.
-	now := c.now.Now()
+	now := c.nowTime()
+	budgetGranted := false
+	if c.verdict != nil || c.dyn != nil {
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+			Verdict: c.verdict,
+			CS:      c.cs,
+			Dyn:     c.dyn,
+			Key:     "spawn/" + key,
+			Now:     now,
+		})
+		if unverifiable {
+			metrics.IncError(c.queue)
+			return false
+		}
+		if !proceed {
+			return false
+		}
+		budgetGranted = true
+	}
+
 	suffix := fmt.Sprintf("-catchup-%d", now.Unix())
 	job := kube.ManualJobFromCronJob(liveCJ, suffix, map[string]string{
 		catchupLabel: liveCJ.Name,
 	})
 	executed, err := heal.CreateObject(ctx, heal.MutationOpts{
-		CS:     c.cs,
-		Obj:    liveCJ,
-		Action: "spawn-catchup-job",
-		Now:    now,
+		CS:            c.cs,
+		Obj:           liveCJ,
+		Action:        "spawn-catchup-job",
+		Now:           now,
+		BudgetGranted: budgetGranted,
 	}, func(ctx context.Context) error {
 		_, cerr := c.cs.BatchV1().Jobs(liveCJ.Namespace).Create(ctx, job, metav1.CreateOptions{})
 		return cerr
@@ -95,10 +105,7 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 	if !executed {
 		return false
 	}
-	if c.lastCatchup == nil {
-		c.lastCatchup = map[string]string{}
-	}
-	c.lastCatchup[key] = now.UTC().Format("2006-01-02")
+	c.lastCatchup.Stamp(key, now)
 	log.Info("CATCHUP job", "job", job.Name,
 		"cronjob", liveCJ.Namespace+"/"+liveCJ.Name,
 		"lastSchedule", liveCJ.Status.LastScheduleTime)

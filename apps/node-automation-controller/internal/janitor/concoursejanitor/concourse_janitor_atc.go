@@ -46,7 +46,12 @@ type atcClient struct {
 }
 
 func newATCClient(base string, hc *http.Client) *atcClient {
-	return &atcClient{base: strings.TrimRight(base, "/"), hc: hc}
+	trimmed := strings.TrimRight(base, "/")
+	if hc == nil {
+		baseURL, _ := url.Parse(trimmed)
+		hc = httpx.NewSameOriginClient(baseURL, cjATCTimeout, 16)
+	}
+	return &atcClient{base: trimmed, hc: hc}
 }
 
 // login configures a concourseauth.TokenSource and primes the initial
@@ -197,7 +202,12 @@ func (c *atcClient) atcDo(ctx context.Context, method, endpoint string, body []b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	hc := c.hc
+	if hc == nil {
+		baseURL, _ := url.Parse(c.base)
+		hc = httpx.NewSameOriginClient(baseURL, cjATCTimeout, 16)
+	}
+	resp, err := hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return 0, usedToken, nil, err
 	}

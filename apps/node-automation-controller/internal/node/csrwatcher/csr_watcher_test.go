@@ -601,3 +601,56 @@ func TestCSRWatcherDryRunAndSelfHealDisabled(t *testing.T) {
 		}
 	})
 }
+
+func TestCSRWatcherECDSAAndHardeningH29M34R14(t *testing.T) {
+	t.Run("ECDSA 2-usage CSR without KeyEncipherment is approved (H29)", func(t *testing.T) {
+		c := servingCSR(t, "csr-ecdsa", "n1", time.Hour, nil, []string{"2001:db8::1"})
+		c.Spec.Usages = []certificatesv1.KeyUsage{
+			certificatesv1.UsageDigitalSignature,
+			certificatesv1.UsageServerAuth,
+		}
+		// Non-canonical IPv6 on Node address must match canonical x509 IP SAN (M34).
+		node := addressedNode("n1",
+			corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: "2001:0db8:0000:0000::1"})
+		var fieldSel string
+		cs := fake.NewSimpleClientset(c, node)
+		cs.PrependReactor("list", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			fieldSel = a.(clienttesting.ListAction).GetListRestrictions().Fields.String()
+			return false, nil, nil
+		})
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-ecdsa"); !ok {
+			t.Fatal("ECDSA 2-usage kubelet-serving CSR was not approved")
+		}
+		if fieldSel != "spec.signerName="+kubeletServingSigner {
+			t.Fatalf("expected FieldSelector on signerName, got %q", fieldSel)
+		}
+	})
+
+	t.Run("extra Subject.Organization rejected and CertificateFailed skipped (M34)", func(t *testing.T) {
+		cExtraOrg := servingCSR(t, "csr-extra-org", "n1", time.Hour, nil, nil)
+		cExtraOrg.Spec.Request = csrPEM(t, nodeUserPrefix+"n1",
+			[]string{nodesGroup, "system:masters"}, nil, nil)
+
+		cFailed := servingCSR(t, "csr-failed", "n1", time.Hour, nil, nil)
+		cFailed.Status.Conditions = []certificatesv1.CertificateSigningRequestCondition{{
+			Type:   certificatesv1.CertificateFailed,
+			Status: corev1.ConditionTrue,
+		}}
+
+		cs := fake.NewSimpleClientset(cExtraOrg, cFailed, addressedNode("n1"))
+		w := newCSRWatcher(cs, true)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := csrApproved(t, cs, "csr-extra-org"); ok {
+			t.Fatal("CSR with extra Subject.Organization must be rejected")
+		}
+		if ok, _ := csrApproved(t, cs, "csr-failed"); ok {
+			t.Fatal("CertificateFailed CSR must be skipped as decided")
+		}
+	})
+}

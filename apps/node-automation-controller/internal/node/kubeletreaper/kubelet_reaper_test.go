@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -83,7 +84,7 @@ func TestKubeletReaperDefersTaintUnderOpenCircuit(t *testing.T) {
 	now := time.Now()
 	krConfigureBreaker(t, "kubelet-liveness-reaper", "w1", now)
 	r := krReaper(cs, now)
-	if err := r.sweep(t.Context(), n, false, nil); err != nil {
+	if err := r.sweep(t.Context(), n, probeFailed, nil); err != nil {
 		t.Fatalf("open circuit must defer, not error: %v", err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -101,7 +102,7 @@ func TestKubeletReaperFreshCircuitTaints(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	r := krReaper(cs, now)
-	if err := r.sweep(t.Context(), n, false, nil); err != nil {
+	if err := r.sweep(t.Context(), n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -118,7 +119,7 @@ func TestKubeletReaperHealthyProbeClearsHistory(t *testing.T) {
 	now := time.Now()
 	krConfigureBreaker(t, "kubelet-liveness-reaper", "w1", now)
 	r := krReaper(cs, now)
-	if err := r.sweep(t.Context(), n, true, nil); err != nil {
+	if err := r.sweep(t.Context(), n, probeOK, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := heal.TryAcquireTarget("kubelet-liveness-reaper", "w1",
@@ -299,7 +300,7 @@ func TestKubeletReaperFreshLeaseSkipsTaintDespiteStaleHeartbeat(t *testing.T) {
 	}
 	now := time.Now()
 	r := krReaper(cs, now)
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -324,7 +325,7 @@ func TestKubeletReaperStaleLeaseTaintsDespiteFreshHeartbeat(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	r := krReaper(cs, now)
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -343,7 +344,7 @@ func TestKubeletReaperFutureLeaseRenewalSkipsTaint(t *testing.T) {
 	}
 	now := time.Now()
 	r := krReaper(cs, now)
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -365,7 +366,7 @@ func TestKubeletReaperLeaseGetErrorFailsClosed(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	r := krReaper(cs, now)
-	if err := r.sweep(ctx, n, false, nil); err == nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err == nil {
 		t.Fatal("lease read failure must fail the node's sweep, not taint")
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -411,7 +412,7 @@ func TestKubeletReaperFreshLeaseFakeReadyTaintsAfterGrace(t *testing.T) {
 		}
 	}
 	// First observation — inside the grace window, no taint.
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -420,7 +421,7 @@ func TestKubeletReaperFreshLeaseFakeReadyTaintsAfterGrace(t *testing.T) {
 	// Still inside grace — second sweep must not taint either.
 	now = now.Add(kubeletReaperLeaseFreshGrace / 2)
 	renewLease()
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -429,7 +430,7 @@ func TestKubeletReaperFreshLeaseFakeReadyTaintsAfterGrace(t *testing.T) {
 	// Grace elapsed, lease still fresh — fake-ready confirmed.
 	now = now.Add(kubeletReaperLeaseFreshGrace)
 	renewLease()
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -465,17 +466,17 @@ func TestKubeletReaperFreshLeaseRecoveryRearms(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(kubeletReaperLeaseFreshGrace / 2)
 	renewLease()
-	if err := r.sweep(ctx, n, true, nil); err != nil { // probe recovers
+	if err := r.sweep(ctx, n, probeOK, nil); err != nil { // probe recovers
 		t.Fatal(err)
 	}
 	now = now.Add(kubeletReaperLeaseFreshGrace)
 	renewLease()
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -552,7 +553,7 @@ func TestKubeletReaperYieldsToLocalRemediationCondition(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	r := krReaper(cs, time.Now())
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -570,7 +571,7 @@ func TestKubeletReaperStaleRemediationHeartbeatDoesNotYield(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	r := krReaper(cs, time.Now())
-	if err := r.sweep(ctx, n, false, nil); err != nil {
+	if err := r.sweep(ctx, n, probeFailed, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kubeletReaperTaint) {
@@ -737,14 +738,13 @@ func TestKubeletReaperRunReadsFailedLeaseOnce(t *testing.T) {
 }
 
 // A panic inside a probe goroutine is OUR bug, not dark evidence:
-// probeSafe turns it into an inconclusive "ok" so the node is neither
-// tainted nor persisted as failing, and the process survives (an
-// unrecovered panic in a spawned goroutine would kill the whole
-// controller, bypassing Periodic's Run-level recover).
+// probeSafe turns it into probeInconclusive so the node is neither
+// tainted nor untainted/ledger-wiped, and the process survives.
 func TestKubeletReaperProbePanicIsInconclusive(t *testing.T) {
 	now := time.Now()
 	wOK := testutil.Node("w-ok", corev1.ConditionTrue, nil)
 	wPanic := krStaleNode("w-panic")
+	wPanic.Spec.Taints = []corev1.Taint{{Key: kubeletReaperTaint, Value: "true", Effect: corev1.TaintEffectNoSchedule}}
 	cs := fake.NewSimpleClientset(wOK, wPanic)
 	r := krRunReaper(cs, now, func(_ context.Context, node string) bool {
 		if node == "w-panic" {
@@ -752,14 +752,88 @@ func TestKubeletReaperProbePanicIsInconclusive(t *testing.T) {
 		}
 		return true
 	})
+	r.freshFail.Observe("w-panic", now.Add(-time.Minute))
 	if err := r.run(t.Context()); err != nil {
 		t.Fatalf("run with a panicking probe must absorb it: %v", err)
 	}
-	if kube.HasTaint(testutil.GetNode(t, cs, "w-panic").Spec.Taints, kubeletReaperTaint) {
-		t.Fatal("panicking probe tainted the node — a panic is never death evidence")
+	if !kube.HasTaint(testutil.GetNode(t, cs, "w-panic").Spec.Taints, kubeletReaperTaint) {
+		t.Fatal("panicking probe untainted an already-tainted node — inconclusive must preserve taint")
 	}
-	if !r.probeSafe(t.Context(), "w-panic") {
-		t.Fatal("probeSafe must report inconclusive-ok on a panic")
+	if _, seen := r.freshFail.Seen("w-panic", now); !seen {
+		t.Fatal("panicking probe wiped freshFail ledger")
+	}
+	if got := r.probeSafe(t.Context(), "w-panic"); got != probeInconclusive {
+		t.Fatalf("probeSafe = %v, want probeInconclusive on panic", got)
+	}
+}
+
+func TestKubeletReaperCanceledContextAbortsH6(t *testing.T) {
+	now := time.Now()
+	wOK := testutil.Node("w-ok", corev1.ConditionTrue, nil)
+	wDark := krStaleNode("w-dark")
+	wDark.Spec.Taints = []corev1.Taint{{Key: kubeletReaperTaint, Value: "true", Effect: corev1.TaintEffectNoSchedule}}
+	cs := fake.NewSimpleClientset(wOK, wDark)
+	cctx, cancel := context.WithCancel(t.Context())
+	r := krRunReaper(cs, now, func(_ context.Context, node string) bool {
+		cancel()
+		return false
+	})
+	if err := r.run(cctx); err == nil {
+		t.Fatal("expected run to return context error when cancelled mid-probe")
+	}
+	if !kube.HasTaint(testutil.GetNode(t, cs, "w-dark").Spec.Taints, kubeletReaperTaint) {
+		t.Fatal("cancelled context untainted an already-tainted node")
+	}
+}
+
+func TestKubeletReaperSkipsActivelyCordonedNodeM29(t *testing.T) {
+	now := time.Now()
+	n := krStaleNode("w-cordoned")
+	n.Spec.Unschedulable = true
+	n.Spec.Taints = []corev1.Taint{{
+		Key:       kube.UnschedulableTaintKey,
+		Effect:    corev1.TaintEffectNoSchedule,
+		TimeAdded: &metav1.Time{Time: now.Add(-5 * time.Minute)},
+	}}
+	cs := fake.NewSimpleClientset(n)
+	r := krReaper(cs, now)
+	if err := r.sweep(t.Context(), n, probeFailed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if kube.HasTaint(testutil.GetNode(t, cs, "w-cordoned").Spec.Taints, kubeletReaperTaint) {
+		t.Fatal("kubeletreaper tainted an actively-cordoned node")
+	}
+}
+
+func TestKubeletReaperBatchListsLeasesWhenMultiFailedR14(t *testing.T) {
+	now := time.Now()
+	wOK := testutil.Node("w-ok", corev1.ConditionTrue, nil)
+	w1 := krStaleNode("w1")
+	w2 := krStaleNode("w2")
+	cs := fake.NewSimpleClientset(wOK, w1, w2,
+		krLease("w1", 5*time.Second),
+		krLease("w2", 5*time.Second),
+	)
+	var gets, lists atomic.Int32
+	cs.PrependReactor("get", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		gets.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		lists.Add(1)
+		return false, nil, nil
+	})
+	r := krRunReaper(cs, now, func(_ context.Context, node string) bool {
+		return node == "w-ok"
+	})
+	if err := r.run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if gets.Load() != 0 {
+		t.Fatalf("expected 0 individual Lease Get calls when >=2 nodes failed, got %d", gets.Load())
+	}
+	if lists.Load() != 1 {
+		t.Fatalf("expected 1 batch Lease List call, got %d", lists.Load())
 	}
 }
 
@@ -797,7 +871,7 @@ func TestKubeletReaperRefundsTargetBreakerOnTaintError(t *testing.T) {
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 
 	r := krReaper(cs, now)
-	if err := r.sweep(t.Context(), n, false, nil); err == nil {
+	if err := r.sweep(t.Context(), n, probeFailed, nil); err == nil {
 		t.Fatal("expected TaintNode error")
 	}
 	if allowed, reason := heal.TryAcquireTarget(r.queue, "w-refund", now); !allowed {

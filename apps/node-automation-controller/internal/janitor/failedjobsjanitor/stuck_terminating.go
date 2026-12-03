@@ -101,7 +101,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("list volumeattachments: %w", err)
 	}
-	storageLists, err := j.listStuckStorageCandidates(ctx)
+	storageLists, err := j.listStuckStorageCandidates(ctx, census)
 	if err != nil {
 		return err
 	}
@@ -196,6 +196,9 @@ type pvcCensus struct {
 	pvcs         []metav1.PartialObjectMetadata
 	pvcsErr      error
 	pvcsSet      bool
+	pvs          []corev1.PersistentVolume
+	pvsErr       error
+	pvsSet       bool
 	nsClaims     map[string]pvcUseProbe
 	nsPodClaims  map[string]nsPodClaimsProbe
 	vas          []storagev1.VolumeAttachment
@@ -226,6 +229,19 @@ func (c *pvcCensus) listPVCs(ctx context.Context,
 	return c.pvcs, c.pvcsErr
 }
 
+// listPVs returns the shared cluster-wide PersistentVolume census,
+// listing on first call only.
+func (c *pvcCensus) listPVs(ctx context.Context,
+	j *failedJobsJanitor) ([]corev1.PersistentVolume, error) {
+	if !c.pvsSet {
+		c.pvsSet = true
+		c.pvs, c.pvsErr = kube.ListAll(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.PersistentVolumes(j.cs))
+	}
+	return c.pvs, c.pvsErr
+}
+
 // listVolumeAttachments returns the shared cluster-wide VolumeAttachment
 // census (quorum ListAll, no ResourceVersion="0"), listing on first call
 // only. cached reports whether this call hit the memoized result so
@@ -251,7 +267,7 @@ func (c *pvcCensus) readyNodes(ctx context.Context,
 	cached := c.nodeReadySet
 	if !c.nodeReadySet {
 		c.nodeReadySet = true
-		nodes, err := kube.ListNodes(ctx, j.cs)
+		nodes, err := kube.ListNodesCached(ctx, j.nodeReader, j.cs)
 		if err != nil {
 			c.nodeReadyErr = err
 		} else {

@@ -46,7 +46,13 @@ var zombieSidecarShutdownTargets = map[string]struct {
 
 // zombieSidecarHTTPClient is the module's single http.Client — the
 // 2s timeout lives here so a wedged sidecar cannot hold the sweep.
-var zombieSidecarHTTPClient = &http.Client{Timeout: zombieSidecarShutdownTimeout, Transport: hosthttpx.PooledTransport(16, nil)}
+var zombieSidecarHTTPClient = &http.Client{
+	Timeout:   zombieSidecarShutdownTimeout,
+	Transport: hosthttpx.PooledTransport(16, nil),
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // shutdownPod runs the graceful sidecar shutdown: the direct
 // pod-IP admin call first, then — when the dial fails or times out

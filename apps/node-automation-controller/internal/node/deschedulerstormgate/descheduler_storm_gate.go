@@ -75,6 +75,7 @@ package deschedulerstormgate
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -162,6 +163,8 @@ var stormTaints = kube.RemediationTaints
 
 type deschedulerStormGate struct {
 	cs kubernetes.Interface
+	// census is the shared short-TTL pod census for image-pull scanning.
+	census *kube.SharedCensus
 	// nodeReader is the informer-backed node read — the storm
 	// verdict's census rides the Node watch this reconciler
 	// already registers instead of an apiserver LIST per run.
@@ -207,7 +210,7 @@ func Setup(d shared.Deps) error {
 	// no informer.
 	return shared.SetupNoConfig(d, func() error {
 		r := &deschedulerStormGate{
-			maintVerdict: d.Maintenance, cs: d.CS, nodeReader: d.CachedClient(), dyn: d.Dyn, now: shared.SystemClock,
+			maintVerdict: d.Maintenance, cs: d.CS, census: d.Census, nodeReader: d.CachedClient(), dyn: d.Dyn, now: shared.SystemClock,
 			recorder: d.Mgr.GetEventRecorder(d.Name)}
 		if r.maintVerdict == nil {
 			// Tests wire Deps literally (Maintenance unset): fall
@@ -294,16 +297,36 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// If nodeStormSignals just observed zero actively-cordoned nodes on the
+	// watch-fresh node list, do not let a stale 1m-cached cordon verdict from
+	// the shared maintenance memo mask an immediate uncordon recovery (L14).
+	if len(ev.cordoned) == 0 && held &&
+		strings.HasPrefix(why, "node ") && strings.HasSuffix(why, " actively cordoned") {
+		held, why, err = (&maintenance.Verdict{NodeReader: r.nodeReader}).Active(ctx, r.cs, r.dyn, now)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if held {
 		ev.maintenance = []string{why}
 	}
 
-	// The cluster-wide storm reads run AFTER the deployment-exists
-	// skip so a cluster without descheduler never pays for (or fails
-	// on) them; a list error aborts the reconcile — never a "clear"
-	// verdict on blind data.
-	if err := r.clusterStormSignals(ctx, now, ev); err != nil {
-		return ctrl.Result{}, err
+	// Skip cluster-wide Event + Pod scans when node/maintenance signals already
+	// prove a storm AND descheduler is already held at 0 with a decision
+	// annotation (unless manual hold is active, which doesn't run this path
+	// anyway, or decision annotation is empty).
+	alreadyHeldAtZero := ev.storming() &&
+		deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == 0 &&
+		deploy.Annotations[stormGateHoldAnno] != "true" &&
+		deploy.Annotations[stormGateDecisionAnno] != ""
+	if !alreadyHeldAtZero {
+		// The cluster-wide storm reads run AFTER the deployment-exists
+		// skip so a cluster without descheduler never pays for (or fails
+		// on) them; a list error aborts the reconcile — never a "clear"
+		// verdict on blind data.
+		if err := r.clusterStormSignals(ctx, now, ev); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.applyVerdict(ctx, deploy, ev, now, log); err != nil {

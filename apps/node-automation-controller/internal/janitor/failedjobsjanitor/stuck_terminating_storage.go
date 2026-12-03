@@ -46,10 +46,18 @@ type stuckStorageLists struct {
 	vscs []unstructured.Unstructured
 }
 
-func (j *failedJobsJanitor) listStuckStorageCandidates(ctx context.Context) (stuckStorageLists, error) {
+func (j *failedJobsJanitor) listStuckStorageCandidates(ctx context.Context, census *pvcCensus) (stuckStorageLists, error) {
 	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize}
 	log := logf.FromContext(ctx)
-	pvs, err := kube.ListAll(ctx, opts, kube.PersistentVolumes(j.cs))
+	var (
+		pvs []corev1.PersistentVolume
+		err error
+	)
+	if census != nil {
+		pvs, err = census.listPVs(ctx, j)
+	} else {
+		pvs, err = kube.ListAll(ctx, opts, kube.PersistentVolumes(j.cs))
+	}
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			return stuckStorageLists{}, fmt.Errorf("list persistentvolumes: %w", err)

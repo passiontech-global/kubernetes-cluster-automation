@@ -21,12 +21,18 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 // deadNodeUnknownAge: Ready=Unknown must persist this long before
 // verdict path (b) is even considered — covers monitor-grace (40s),
 // lease retry storms and short network partitions.
-const deadNodeUnknownAge = 30 * time.Minute
+// remediationCRMaxAge caps how old a Succeeded remediation CR may be
+// before it reads as stale leftovers from a previous outage.
+const (
+	deadNodeUnknownAge  = 30 * time.Minute
+	remediationCRMaxAge = 90 * time.Minute
+)
 
 // medik8s remediation CRs — a fencer naming a node is the strongest
 // death certificate available in-cluster.
@@ -150,7 +156,7 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 	log := logf.FromContext(ctx)
 
 	// Path (a): a fencer CR exists for the node.
-	fenced, err := s.hasRemediationCR(ctx, n.Name, rem, nodeNames)
+	fenced, err := s.hasRemediationCR(ctx, n, rem, nodeNames)
 	if err != nil {
 		return false, false, "", err
 	}
@@ -261,7 +267,7 @@ const remediationNodeNameAnno = "remediation.medik8s.io/node-name"
 
 // remediationCache memoizes the once-per-sweep remediation CR
 // listing.
-type remediationCache = memo[[]unstructured.Unstructured]
+type remediationCache = state.SweepMemo[[]unstructured.Unstructured]
 
 // remediationItems returns both CRDs' objects, listing at most once
 // per cache instance. A missing CRD is "no evidence" for that GVR —
@@ -274,7 +280,7 @@ func (s *deadNodeSweeper) remediationItems(ctx context.Context,
 	if s.dyn == nil {
 		return nil, errors.New("no dynamic client — remediation CR check unverifiable")
 	}
-	return rem.get(func() ([]unstructured.Unstructured, error) {
+	return rem.GetCtx(ctx, func(ctx context.Context) ([]unstructured.Unstructured, error) {
 		var items []unstructured.Unstructured
 		for _, gvr := range []schema.GroupVersionResource{
 			selfNodeRemediationGVR, fenceAgentsRemediationGVR,
@@ -295,14 +301,14 @@ func (s *deadNodeSweeper) remediationItems(ctx context.Context,
 }
 
 // hasRemediationCR reports whether any medik8s remediation object
-// targets the node AND has actually fenced it: the remediation.medik8s.io/node-name
-// annotation (AUTHORITATIVE when present — a CR stamped for another node is
-// never evidence here), CR name == node name (the 1:1 shape both
-// CRDs historically use), or a "<nodeName>-" name prefix (the
-// template-suffixed shape NHC v0.6+ emits). The prefix fallback is
-// guarded by the known node set: a CR like "worker-1-gpu" or
-// "worker-1-gpu-<tpl>" belongs to the node worker-1-gpu, and a bare
-// HasPrefix match would otherwise let it fence worker-1.
+// targets the node AND has recently fenced it: the
+// remediation.medik8s.io/node-name annotation (AUTHORITATIVE when
+// present — a CR stamped for another node is never evidence here),
+// CR name == node name (the 1:1 shape both CRDs historically use), or
+// an NHC-owned "<nodeName>-" name prefix (the template-suffixed shape
+// NHC v0.6+ emits). Requiring NodeHealthCheck ownership on unannotated
+// prefix matches prevents an orphaned CR of a deleted longer-named
+// node (e.g. "worker-1-gpu") from fencing "worker-1".
 //
 // P1 fix: CR EXISTENCE is not fencing. A SelfNodeRemediation or
 // FenceAgentsRemediation is created when the drain STARTS and only
@@ -313,12 +319,23 @@ func (s *deadNodeSweeper) remediationItems(ctx context.Context,
 // A matched CR without a Succeeded condition (still running, failed,
 // or conditions not yet reconciled) is NOT evidence; the caller
 // falls through to the probe path and owes the stateful gate.
-func (s *deadNodeSweeper) hasRemediationCR(ctx context.Context, nodeName string,
+//
+// Age & outage-window correlation (H30): when timestamps are present,
+// Succeeded CRs older than remediationCRMaxAge (90m) or predating the
+// node's current NotReady transition by >5m are rejected as stale
+// leftovers from a previous outage.
+func (s *deadNodeSweeper) hasRemediationCR(ctx context.Context, n *corev1.Node,
 	rem *remediationCache, nodeNames map[string]bool) (bool, error) {
 	items, err := s.remediationItems(ctx, rem)
 	if err != nil {
 		return false, err
 	}
+	nodeName := n.Name
+	var notReadySince time.Time
+	if c := kube.NodeCondition(n, corev1.NodeReady); c != nil && c.Status != corev1.ConditionTrue {
+		notReadySince = c.LastTransitionTime.Time
+	}
+	now := s.now.Now()
 	for i := range items {
 		cr := &items[i]
 		if cr.GetDeletionTimestamp() != nil {
@@ -335,47 +352,81 @@ func (s *deadNodeSweeper) hasRemediationCR(ctx context.Context, nodeName string,
 		} else if crName == nodeName {
 			matched = true
 		} else if strings.HasPrefix(crName, nodeName+"-") &&
+			hasNHCOwnerRef(cr) &&
 			!ownedByLongerNode(crName, nodeName, nodeNames) {
 			matched = true
 		}
-		if matched && remediationCRSucceeded(cr) {
-			return true, nil
+		if !matched {
+			continue
 		}
+		succeeded, succeededTS := remediationCRSucceededAt(cr)
+		if !succeeded {
+			continue
+		}
+		refTS := succeededTS
+		if refTS.IsZero() {
+			refTS = cr.GetCreationTimestamp().Time
+		}
+		if !refTS.IsZero() {
+			if now.Sub(refTS) > remediationCRMaxAge {
+				continue // stale CR from a past incident
+			}
+			if !notReadySince.IsZero() && refTS.Before(notReadySince.Add(-5*time.Minute)) {
+				continue // predates the current NotReady episode
+			}
+		}
+		return true, nil
 	}
 	return false, nil
 }
 
+func hasNHCOwnerRef(cr *unstructured.Unstructured) bool {
+	for _, ref := range cr.GetOwnerReferences() {
+		if ref.Kind == "NodeHealthCheck" {
+			return true
+		}
+	}
+	return false
+}
+
 // remediationCRSucceeded reports whether the remediation CR's status
-// conditions certify the fence/drain COMPLETED: an explicit "Succeeded"
-// condition (medik8s SNR and FAR both emit "Succeeded") reading True,
-// falling back to another "*Succeeded" condition only when "Succeeded"
-// is absent and the CR was not marked nhc-timed-out. Checking exact
-// "Succeeded" first prevents FAR's FenceAgentActionSucceeded=True from
-// masking Succeeded=False/Unknown when pod/node cleanup has not finished.
-// CRs with no conditions yet (just created, status unreconciled) read
-// as not-fenced.
+// conditions certify the fence/drain COMPLETED.
 func remediationCRSucceeded(cr *unstructured.Unstructured) bool {
+	ok, _ := remediationCRSucceededAt(cr)
+	return ok
+}
+
+// remediationCRSucceededAt reports whether the remediation CR's status
+// conditions certify the fence/drain COMPLETED and returns the Succeeded
+// condition's LastTransitionTime when present.
+func remediationCRSucceededAt(cr *unstructured.Unstructured) (bool, time.Time) {
 	exactKnown := false
 	exactSucceeded := false
+	var exactTS time.Time
 	suffixTrue := false
+	var suffixTS time.Time
 	k8smeta.ForEachCondition(cr.Object, func(c k8smeta.Condition) bool {
 		if c.Type == "Succeeded" {
 			exactKnown = true
 			exactSucceeded = c.Status == "True"
+			exactTS = c.LastTransitionTime
 			return false
 		}
 		if strings.HasSuffix(c.Type, "Succeeded") && c.Status == "True" {
 			suffixTrue = true
+			if suffixTS.IsZero() || c.LastTransitionTime.After(suffixTS) {
+				suffixTS = c.LastTransitionTime
+			}
 		}
 		return true
 	}, "status", "conditions")
 	if exactKnown {
-		return exactSucceeded
+		return exactSucceeded, exactTS
 	}
 	if cr.GetAnnotations()["remediation.medik8s.io/nhc-timed-out"] != "" {
-		return false
+		return false, time.Time{}
 	}
-	return suffixTrue
+	return suffixTrue, suffixTS
 }
 
 // ownedByLongerNode reports whether crName is actually named after a

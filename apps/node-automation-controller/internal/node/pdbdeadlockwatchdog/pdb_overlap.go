@@ -90,8 +90,7 @@ func (w *pdbDeadlockWatchdog) detectOverlappingPDBs(ctx context.Context,
 			continue
 		}
 
-		for i := range pods {
-			pod := &pods[i]
+		for _, pod := range pods {
 			if pod.DeletionTimestamp != nil ||
 				pod.Status.Phase == corev1.PodSucceeded ||
 				pod.Status.Phase == corev1.PodFailed {

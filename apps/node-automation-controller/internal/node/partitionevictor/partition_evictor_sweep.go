@@ -90,6 +90,9 @@ func (s *partitionSweep) confirmLive(ctx context.Context) {
 				// still shows is dead state; untaintRecovered's live
 				// Get skips the node the same way.)
 				delete(s.flagged, name)
+				if s.total > 0 {
+					s.total--
+				}
 				s.log.Info("node gone since census — nothing to evict", "node", name)
 				continue
 			}
@@ -109,10 +112,12 @@ func (s *partitionSweep) confirmLive(ctx context.Context) {
 		// `flagged` so the recovery untaint below (and the
 		// mesh-wide guard) see it healed.
 		delete(s.flagged, name)
-		// Partition healed — the node's own convergence evidence:
-		// clear its breaker history now rather than waiting out the
-		// window.
-		heal.RecordTargetHealthy(s.e.queue, name)
+		// Only clear TargetBreaker history when no partition condition
+		// remains True live (a fresh <10m or zombie latch still reads
+		// as partitioned in untaintRecovered).
+		if !livePartitionTrue(live) {
+			heal.RecordTargetHealthy(s.e.queue, name)
+		}
 		s.log.Info("partition healed — skipping evict", "node", name)
 	}
 }
@@ -238,6 +243,11 @@ func (s *partitionSweep) taintFlagged(ctx context.Context) {
 			// Already fenced live — evictions may proceed without a
 			// new grant (the fence predates this sweep).
 			s.taintedNode[name] = true
+			continue
+		}
+		if kube.NodeActivelyCordoned(live, s.now) {
+			s.log.Info("DEFER: node is actively cordoned — refusing to stamp remediation taint",
+				"node", name)
 			continue
 		}
 		// Per-target non-convergent circuit breaker — a node the
@@ -485,9 +495,6 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		return false, false
 	}
 
-	var sharedPods []corev1.Pod
-	var sharedPodsErr error
-	var sharedPodsLoaded bool
 	for _, name := range names {
 		// Never evict off a node whose NoSchedule fence did not
 		// land this sweep — the taint API error or a closed breaker
@@ -497,30 +504,21 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 			continue
 		}
 		var pods []corev1.Pod
-		var err error
-		if s.e.census != nil {
-			if !sharedPodsLoaded {
-				sharedPods, sharedPodsErr = s.e.census.Pods(ctx, s.e.cs)
-				sharedPodsLoaded = true
-			}
-			err = sharedPodsErr
-			if err == nil {
-				for i := range sharedPods {
-					p := &sharedPods[i]
-					if p.Spec.NodeName == name &&
-						p.Status.Phase != corev1.PodSucceeded &&
-						p.Status.Phase != corev1.PodFailed {
-						pods = append(pods, *p)
-					}
+		err := kube.ListPodsOrCensus(ctx, s.e.census, s.e.cs, metav1.ListOptions{
+			FieldSelector: "spec.nodeName=" + name +
+				",status.phase!=Succeeded,status.phase!=Failed",
+			Limit: kube.DefaultListPageSize,
+		}, func(page []corev1.Pod) error {
+			for i := range page {
+				p := &page[i]
+				if p.Spec.NodeName == name &&
+					p.Status.Phase != corev1.PodSucceeded &&
+					p.Status.Phase != corev1.PodFailed {
+					pods = append(pods, *p)
 				}
 			}
-		} else {
-			pods, err = kube.ListAll(ctx, metav1.ListOptions{
-				FieldSelector: "spec.nodeName=" + name +
-					",status.phase!=Succeeded,status.phase!=Failed",
-				Limit: kube.DefaultListPageSize,
-			}, kube.Pods(s.e.cs, metav1.NamespaceAll))
-		}
+			return nil
+		})
 		if err != nil {
 			metrics.IncError(s.e.queue)
 			s.log.Error(err, "list pods failed", "node", name)

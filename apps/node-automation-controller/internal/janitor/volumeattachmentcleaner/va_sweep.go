@@ -10,6 +10,7 @@ package volumeattachmentcleaner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -216,7 +217,7 @@ func (c *volumeAttachmentCleaner) sweep(ctx context.Context, log logr.Logger,
 			// names — a volume re-attachment between list and delete
 			// recreates the SAME name, so only the object we vetted may
 			// be removed.
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     c.cs,
 				Obj:    t.va,
 				Action: "delete-orphan-volumeattachment",
@@ -227,9 +228,6 @@ func (c *volumeAttachmentCleaner) sweep(ctx context.Context, log logr.Logger,
 			})
 			if err != nil {
 				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
 			}
 			metrics.VolumeAttachmentsCleanedTotal.WithLabelValues(t.reason).Inc()
 			c.orphanFirstSeen.Forget(vaFirstSeenKey(t.va))
@@ -282,7 +280,9 @@ func (c *volumeAttachmentCleaner) confirmTarget(ctx context.Context,
 	// volume.
 	live, gone, err := c.confirmLiveNode(ctx, t.va.Spec.NodeName)
 	if err != nil {
-		metrics.IncError(c.queue)
+		if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
+			metrics.IncError(c.queue)
+		}
 		log.Error(err, "live node confirm failed — keeping VA (fail closed)",
 			"va", t.va.Name, "node", t.va.Spec.NodeName)
 		return false, nil
@@ -296,7 +296,9 @@ func (c *volumeAttachmentCleaner) confirmTarget(ctx context.Context,
 	// once here — the run absorbs it, so no returned-error count).
 	liveVA, err := c.confirmLiveVA(ctx, t, log)
 	if err != nil {
-		metrics.IncError(c.queue)
+		if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
+			metrics.IncError(c.queue)
+		}
 		log.Error(err, "live VA confirm failed — keeping VA (fail closed)",
 			"va", t.va.Name)
 		return false, nil

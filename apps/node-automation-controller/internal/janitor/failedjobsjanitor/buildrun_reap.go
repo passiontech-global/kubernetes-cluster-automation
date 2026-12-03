@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
@@ -79,15 +80,100 @@ type runTarget struct {
 	obj          *unstructured.Unstructured
 }
 
+// runSnapshot shares one cluster-wide list per runTTLKinds GVR across
+// sweepCompletedRunsWith and healOrphanedRunsWith in the same j.run tick,
+// cutting CI-run LIST calls in half without stale cross-sweep caching.
+type runSnapshot struct {
+	populated   bool
+	ttlTargets  map[string][]runTarget
+	ttlErrs     map[string]error
+	orphanCands []orphanRunCandidate
+	orphanErrs  map[string]error
+}
+
+func (j *failedJobsJanitor) populateRunSnapshot(ctx context.Context, snap *runSnapshot, now time.Time) {
+	if snap.populated {
+		return
+	}
+	snap.populated = true
+	snap.ttlTargets = make(map[string][]runTarget, len(runTTLKinds))
+	snap.ttlErrs = make(map[string]error, len(runTTLKinds))
+	snap.orphanErrs = make(map[string]error, len(runTTLKinds))
+	for _, rk := range runTTLKinds {
+		err := kube.ListEach(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.DynamicPage(j.dyn.Resource(rk.gvr)),
+			func(page []unstructured.Unstructured) error {
+				for i := range page {
+					r := &page[i]
+					if r.GetDeletionTimestamp() != nil {
+						continue
+					}
+					if runTerminal(r) {
+						finishedAt, ok := runFinishedAt(r)
+						if !ok || now.Sub(finishedAt) <= completedRunTTL {
+							continue
+						}
+						snap.ttlTargets[rk.kind] = append(snap.ttlTargets[rk.kind], runTarget{
+							kind:         rk.kind,
+							ns:           r.GetNamespace(),
+							name:         r.GetName(),
+							uid:          r.GetUID(),
+							completedFor: now.Sub(finishedAt),
+							obj:          r.DeepCopy(),
+						})
+						continue
+					}
+					if runAlreadyCancelled(r, rk.kind) {
+						continue
+					}
+					startAt, ok := k8smeta.NestedTime(r.Object, "status", "startTime")
+					if !ok || !k8sevents.AgeAtLeast(startAt, now, orphanedRunMinAge) {
+						continue
+					}
+					cp := r.DeepCopy()
+					snap.orphanCands = append(snap.orphanCands, orphanRunCandidate{
+						gvr:  rk.gvr,
+						kind: rk.kind,
+						ns:   cp.GetNamespace(),
+						name: cp.GetName(),
+						uid:  cp.GetUID(),
+						obj:  cp,
+					})
+				}
+				return nil
+			})
+		if err != nil && !kube.IsCRDAbsent(err) {
+			snap.ttlErrs[rk.kind] = fmt.Errorf("list %ss: %w", rk.kind, err)
+			snap.orphanErrs[rk.kind] = fmt.Errorf("list %ss for orphan check: %w", rk.kind, err)
+		}
+	}
+}
+
 // sweepCompletedRuns walks the runTTLKinds table — a failure on one
 // kind is joined into the run error without skipping the others (the
 // CRDs are independent installs; Tekton can be present without
 // Shipwright and vice versa).
 func (j *failedJobsJanitor) sweepCompletedRuns(ctx context.Context) error {
+	return j.sweepCompletedRunsWith(ctx, nil)
+}
+
+func (j *failedJobsJanitor) sweepCompletedRunsWith(ctx context.Context, snap *runSnapshot) error {
 	if j.dyn == nil {
 		return nil // no dynamic client wired — typed sweeps unaffected
 	}
 	errs := make([]error, 0, len(runTTLKinds))
+	if snap != nil {
+		j.populateRunSnapshot(ctx, snap, j.now.Now())
+		for _, rk := range runTTLKinds {
+			if err := snap.ttlErrs[rk.kind]; err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			errs = append(errs, j.deleteCompletedRunTargets(ctx, rk.gvr, rk.kind, snap.ttlTargets[rk.kind]))
+		}
+		return errors.Join(errs...)
+	}
 	for _, rk := range runTTLKinds {
 		errs = append(errs, j.sweepCompletedRunKind(ctx, rk.gvr, rk.kind))
 	}
@@ -99,7 +185,6 @@ func (j *failedJobsJanitor) sweepCompletedRuns(ctx context.Context) error {
 // precondition like every other delete in this module.
 func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 	gvr schema.GroupVersionResource, kind string) error {
-	log := logf.FromContext(ctx)
 	// Streamed pages: the TTL filter extracts only the tiny
 	// runTarget tuples (needs status conditions + completionTime, so
 	// metadata-only lists cannot serve it), and each page's run
@@ -137,6 +222,13 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 		}
 		return fmt.Errorf("list %ss: %w", kind, err)
 	}
+	return j.deleteCompletedRunTargets(ctx, gvr, kind, targets)
+}
+
+func (j *failedJobsJanitor) deleteCompletedRunTargets(ctx context.Context,
+	gvr schema.GroupVersionResource, kind string, targets []runTarget) error {
+	log := logf.FromContext(ctx)
+	now := j.now.Now()
 
 	deleted, _, capped := reap.Sweep(ctx, log, targets, reap.Options[runTarget]{
 		Cap: failedJobsDeleteCap,
@@ -146,7 +238,7 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 				"completedFor", t.completedFor.Truncate(time.Hour))
 		},
 		Delete: func(ctx context.Context, t runTarget) error {
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			return reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     j.cs,
 				Obj:    t.obj,
 				Action: "delete-completed-" + t.kind,
@@ -156,13 +248,6 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 					Namespace(t.ns).Delete(ctx, t.name,
 					kube.UIDDeleteOptions(t.uid, ""))
 			})
-			if err != nil {
-				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
-			}
-			return nil
 		},
 		OnError: reap.DeleteErrorHandler(kind,
 			func(t runTarget) string { return t.ns + "/" + t.name },

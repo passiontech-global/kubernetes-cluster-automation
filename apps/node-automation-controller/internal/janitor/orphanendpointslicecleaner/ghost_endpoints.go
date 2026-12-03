@@ -6,6 +6,7 @@ package orphanendpointslicecleaner
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"time"
 
@@ -91,7 +92,7 @@ func (c *orphanEndpointSliceCleaner) listPodUIDs(ctx context.Context) (map[strin
 }
 
 func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
-	log logr.Logger, now time.Time, podSlices []discoveryv1.EndpointSlice) (int, error) {
+	log logr.Logger, now time.Time, podSlices []*discoveryv1.EndpointSlice) (int, error) {
 	if len(podSlices) == 0 {
 		c.ghostStreak.Prune(func(string) bool { return false })
 		return 0, nil
@@ -103,11 +104,15 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		// preserve accumulated streaks (Track 1 already completed above).
 		return 0, fmt.Errorf("list pods (API flap): %w", err)
 	}
+	if len(podUIDByKey) == 0 {
+		// Empty cluster-wide pod list indicates an apiserver/RBAC flap;
+		// fail closed without pruning ghostStreak.
+		return 0, errors.New("empty pod list (API flap) — abort")
+	}
 
 	ghostNow := map[string]bool{}
 	var ghostTargets []ghostTarget
-	for i := range podSlices {
-		s := &podSlices[i]
+	for _, s := range podSlices {
 		seenInSlice := map[string]bool{}
 		var candidates []ghostCandidate
 		for j := range s.Endpoints {
@@ -158,6 +163,8 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		}
 	}
 
+	onSliceConfirmErr := reap.ConfirmErrorHandler("endpointslice", func() { metrics.IncError(c.queue) })
+	onPodConfirmErr := reap.ConfirmErrorHandler("ghost pod", func() { metrics.IncError(c.queue) })
 	remediated, _, _ := reap.Sweep(ctx, log, ghostTargets, reap.Options[ghostTarget]{
 		Less: func(a, b ghostTarget) bool {
 			if a.ns != b.ns {
@@ -177,9 +184,7 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 				return false, nil
 			}
 			if getErr != nil {
-				log.Info("WARN: endpointslice confirm failed — slice kept (fail closed)",
-					"endpointslice", t.ns+"/"+t.name, "error", getErr)
-				metrics.IncError(c.queue)
+				onSliceConfirmErr(log, t.ns+"/"+t.name, getErr)
 				return false, nil
 			}
 			if live.UID != t.uid || live.DeletionTimestamp != nil {
@@ -211,10 +216,7 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 					confirmedGhostUIDs[cand.podUID] = cand.key
 				case confirmErr != nil:
 					if !cached {
-						log.Info("WARN: ghost pod confirm failed — endpoint kept (fail closed)",
-							"endpointslice", t.ns+"/"+t.name,
-							"pod", podKey, "error", confirmErr)
-						metrics.IncError(c.queue)
+						onPodConfirmErr(log, podKey, confirmErr)
 					}
 				default:
 					if res.pod.UID == cand.podUID {
@@ -270,20 +272,19 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		},
 		Delete: func(ctx context.Context, t ghostTarget) error {
 			if t.plan.deleteWhole {
-				executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				delOpts := kube.UIDDeleteOptions(t.plan.live.UID, "")
+				delOpts.Preconditions.ResourceVersion = &t.plan.live.ResourceVersion
+				err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 					CS:     c.cs,
 					Obj:    t.plan.live,
 					Action: "delete-ghost-endpointslice",
 					Now:    now,
 				}, func(ctx context.Context) error {
 					return c.cs.DiscoveryV1().EndpointSlices(t.ns).
-						Delete(ctx, t.name, kube.UIDDeleteOptions(t.plan.live.UID, ""))
+						Delete(ctx, t.name, delOpts)
 				})
 				if err != nil {
 					return err
-				}
-				if !executed {
-					return reap.ErrSuppressed
 				}
 				for _, k := range t.plan.removedKeys {
 					c.ghostStreak.Reset(k)

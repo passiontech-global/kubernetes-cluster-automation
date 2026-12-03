@@ -242,6 +242,9 @@ func partitionEvictNamespaces() map[string]struct{} {
 			out[ns] = struct{}{}
 		}
 	}
+	if len(out) == 0 {
+		out[partitionPodNS] = struct{}{}
+	}
 	return out
 }
 
@@ -388,7 +391,7 @@ func (e *partitionEvictor) run(ctx context.Context) error {
 	// doc promises to abort, and nFlagged*2 > total let it through.
 	// Live-healed nodes left the set above; unconfirmable ones
 	// (live Get failed) deliberately still count.
-	if nFlagged*2 >= s.total {
+	if s.total > 0 && nFlagged*2 >= s.total {
 		log.Info("ABORT: nodes flagged — mesh-wide partition, no evict",
 			"flagged", nFlagged, "total", s.total, "nodes", s.sortedFlagged())
 		return nil

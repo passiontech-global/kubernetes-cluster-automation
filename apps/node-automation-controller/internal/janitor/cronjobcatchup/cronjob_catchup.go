@@ -36,11 +36,13 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -79,20 +81,15 @@ const (
 )
 
 type cronJobCatchup struct {
-	cs kubernetes.Interface
-	// queue is the module's ops name — stamped from Deps.Name (the
-	// registry row) so the periodic's name and every IncError label
-	// come from one place.
-	queue string
-	// now is the clock seam — tests pin it so schedule-relative
-	// staleness is deterministic. nil → time.Now.
-	now shared.Clock
-	// lastCatchup enforces the 1-per-cronjob-per-day cap in memory —
-	// keyed "ns/name" -> "2006-01-02" (UTC), pruned each sweep for
-	// CronJobs that vanished. An apiserver-restart-clean map only
-	// ever re-arms early, and the Job label dedupe still guards the
-	// 24h window across restarts.
-	lastCatchup map[string]string
+	cs      kubernetes.Interface
+	dyn     dynamic.Interface
+	queue   string
+	now     shared.Clock
+	verdict *maintenance.Verdict
+	// lastCatchup enforces the 1-per-cronjob-per-window cap in memory —
+	// keyed "ns/name" via CooldownSet with max(24h, schedule period),
+	// pruned each sweep for CronJobs that vanished.
+	lastCatchup state.CooldownSet
 	// missedEmitted is the CronJobTooManyMissedStarts ledger
 	// ("ns/name") of series currently held at =1 — a CronJob that
 	// got its deadline patched, was suspended, or vanished gets its
@@ -106,16 +103,22 @@ type cronJobCatchup struct {
 // nothing (no knobs to parse — SetupNoConfig is the module's shape).
 func Setup(d shared.Deps) error {
 	return shared.SetupNoConfig(d, func() error {
-		c := &cronJobCatchup{cs: d.CS, queue: d.Name, now: shared.SystemClock,
-			lastCatchup: map[string]string{}}
+		c := &cronJobCatchup{cs: d.CS, dyn: d.Dyn, queue: d.Name, verdict: d.Maintenance, now: shared.SystemClock}
 		return shared.AddPeriodic(d.Mgr, c.queue, 15*time.Minute, c.run)
 	})
+}
+
+func (c *cronJobCatchup) nowTime() time.Time {
+	if c.now != nil {
+		return c.now.Now()
+	}
+	return time.Now()
 }
 
 func (c *cronJobCatchup) run(ctx context.Context) error {
 	c.missedEmitted.Begin() // drop any aborted sweep's leftover emissions
 	log := logf.FromContext(ctx)
-	now := c.now.Now()
+	now := c.nowTime()
 
 	cronjobs, err := kube.ListAll(ctx,
 		metav1.ListOptions{
@@ -136,6 +139,10 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 		if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
 			continue // deliberately paused — honor the operator's intent
 		}
+		sched, schedOK := c.parseSchedule(log, cj)
+		if !schedOK {
+			continue // unparseable schedule — already warned
+		}
 		// cronjob-catchup — the too-many-missed-starts unfreeze runs for EVERY
 		// non-suspended CronJob, opt-in or not: unlike a backlog
 		// replay, stamping startingDeadlineSeconds has no side
@@ -143,38 +150,36 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 		// Jobs already carrying a deadline are excluded: the >100
 		// cap cannot engage while one is set.
 		if cj.Spec.StartingDeadlineSeconds == nil {
-			if sched, ok := c.parseSchedule(log, cj); ok {
-				anchor := cj.CreationTimestamp.Time
-				if cj.Status.LastScheduleTime != nil {
-					anchor = cj.Status.LastScheduleTime.Time
-				}
-				if missedOver100(sched, anchor, now) {
+			anchor := cj.CreationTimestamp.Time
+			if cj.Status.LastScheduleTime != nil {
+				anchor = cj.Status.LastScheduleTime.Time
+			}
+			if missedOver100(sched, anchor, now) {
+				patched, stillMissed := c.unfreezeDeadline(ctx, log, cj, now)
+				if stillMissed {
 					c.missedEmitted.Set(metrics.CronJobTooManyMissedStarts, 1,
 						cj.Namespace+"/"+cj.Name, cj.Namespace, cj.Name)
-					if c.unfreezeDeadline(ctx, log, cj, now) {
-						// The deadline repair hands the CronJob back
-						// to the controller, which creates its own
-						// recovery Job — spawning our catch-up in
-						// the same cycle would double-fire it.
-						continue
-					}
+				}
+				if patched {
+					// The deadline repair hands the CronJob back
+					// to the controller, which creates its own
+					// recovery Job — spawning our catch-up in
+					// the same cycle would double-fire it.
+					continue
 				}
 			}
 		}
 		if cj.Annotations[catchupAnno] != "true" {
 			continue // not opted in — backlog replay may not be idempotent
 		}
-		stale, ok := c.stale(log, cj)
-		if !ok {
-			continue // unparseable schedule — already warned
-		}
-		if !stale {
+		if !staleWithSchedule(sched, cj, now) {
 			continue
 		}
 		key := cj.Namespace + "/" + cj.Name
-		if c.capped(key) {
-			log.Info("skip: catch-up already fired today",
-				"cronjob", key)
+		dedupeWindow := catchupDedupeWindow(sched, now)
+		if c.capped(key, dedupeWindow) {
+			log.Info("skip: catch-up already fired within cooldown window",
+				"cronjob", key, "window", dedupeWindow)
 			continue
 		}
 		// The dedupe index builds lazily — sweeps that never reach a
@@ -182,25 +187,24 @@ func (c *cronJobCatchup) run(ctx context.Context) error {
 		if dedupeIdx == nil {
 			dedupeIdx = c.buildJobDedupeIndex(ctx, log)
 		}
-		if c.deduped(log, cj, dedupeIdx) {
+		if c.deduped(log, cj, dedupeIdx, dedupeWindow) {
 			continue
 		}
 		if c.spawn(ctx, log, cj, key) {
 			spawned++
 		}
 	}
-	// Drop daily-cap entries for CronJobs that no longer exist — the
-	// map is otherwise append-only per opted-in job ever caught up.
+	// Drop cooldown entries for CronJobs that no longer exist — the
+	// ledger is otherwise append-only per opted-in job ever caught up.
 	present := map[string]struct{}{}
 	for i := range cronjobs {
 		cj := &cronjobs[i]
 		present[cj.Namespace+"/"+cj.Name] = struct{}{}
 	}
-	for key := range c.lastCatchup {
-		if _, ok := present[key]; !ok {
-			delete(c.lastCatchup, key)
-		}
-	}
+	c.lastCatchup.Prune(func(key string, _ time.Time) bool {
+		_, ok := present[key]
+		return ok
+	})
 	// Prune TooManyMissedStarts series whose tuple was not re-seen —
 	// a patched (deadline now set), suspended or deleted CronJob
 	// must not pin the gauge at 1 forever.

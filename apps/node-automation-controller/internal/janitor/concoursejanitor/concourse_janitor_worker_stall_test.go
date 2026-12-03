@@ -8,11 +8,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -225,8 +231,8 @@ func TestConcourseJanitorYoungNotReadyPodKeptDespiteUnderCap(t *testing.T) {
 	}
 }
 
-// A pod still inside init-rm (an init container has not terminated)
-// is never replaced by the wedged-not-Ready path — replacing mid-wipe
+// A pod still inside init-rm (an init container has not terminated
+// and pod age < readyTimeout) is never replaced — replacing mid-wipe
 // restarts the wipe without freeing anything new.
 func TestConcourseJanitorInitRmNotReadyPodUntouched(t *testing.T) {
 	var events []string
@@ -250,6 +256,7 @@ func TestConcourseJanitorInitRmNotReadyPodUntouched(t *testing.T) {
 		}}
 	j := cjTestJanitor(cs, st,
 		&cjFakeATC{events: &events, states: map[string]string{}})
+	j.cfg.readyTimeout = 2 * time.Hour // pod is inside readyTimeout
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -261,6 +268,191 @@ func TestConcourseJanitorInitRmNotReadyPodUntouched(t *testing.T) {
 			t.Fatalf("mid init-rm pod was touched: %v", events)
 		}
 	}
+}
+
+func TestConcourseJanitorHardeningH21H22M24M26L13(t *testing.T) {
+	t.Run("pod wedged in init-rm past readyTimeout is replaced (M24)", func(t *testing.T) {
+		var events []string
+		old := time.Now().Add(-time.Hour)
+		p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", false, nil)
+		p.CreationTimestamp = metav1.NewTime(old)
+		p.Status.Conditions = []corev1.PodCondition{
+			{Type: corev1.PodReady, Status: corev1.ConditionFalse,
+				LastTransitionTime: metav1.NewTime(old)},
+		}
+		p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "init-rm",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(old)}},
+		}}
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), p, cjLocalUsers(), cjReadySibling())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 50 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		// readyTimeout is 100ms in cjTestJanitor -> pod is past readyTimeout.
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-new-concourse-worker-0" {
+			t.Fatalf("wedged init-rm pod past readyTimeout was not replaced: uid %s", got)
+		}
+	})
+
+	t.Run("native sidecar initContainer does not block worker-not-ready replacement (M24)", func(t *testing.T) {
+		var events []string
+		old := time.Now().Add(-time.Hour)
+		p := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", false, nil)
+		p.CreationTimestamp = metav1.NewTime(old)
+		p.Spec.InitContainers = []corev1.Container{{
+			Name:          "sidecar",
+			RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+		}}
+		p.Status.Conditions = []corev1.PodCondition{
+			{Type: corev1.PodReady, Status: corev1.ConditionFalse,
+				LastTransitionTime: metav1.NewTime(old)},
+		}
+		p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "sidecar",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(old)}},
+		}}
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), p, cjLocalUsers(), cjReadySibling())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 50 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		// Even inside readyTimeout, staleWorkerReason ignores native sidecars (M24).
+		j.cfg.readyTimeout = 2 * time.Hour
+		if reason := j.staleWorkerReason(ctx, p, p.Name, true, logr.Discard()); reason != "worker-not-ready" {
+			t.Fatalf("staleWorkerReason inside readyTimeout = %q, want worker-not-ready", reason)
+		}
+		j.cfg.readyTimeout = 100 * time.Millisecond
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := cjPod(t, cs, "concourse-worker-0").UID; got != "uid-new-concourse-worker-0" {
+			t.Fatalf("worker with native sidecar was not replaced: uid %s", got)
+		}
+	})
+
+	t.Run("deletePod returning 404 NotFound still prunes and waits for replacement (H21)", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			d := a.(ktesting.DeleteAction)
+			events = append(events, "delete-404:"+d.GetName())
+			_ = cs.Tracker().Delete(cjPodsGVR, d.GetNamespace(), d.GetName())
+			_ = cs.Tracker().Add(cjWorkerPod(d.GetName(), "uid-new-"+d.GetName(), "node-a", true, nil))
+			return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), d.GetName())
+		})
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, call int) (int64, int64, int64, error) {
+				if call == 1 {
+					return 160 * gib, 200 * gib, 10 * gib, nil
+				}
+				return 40 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(fmt.Sprint(events), "prune:concourse-worker-0") {
+			t.Fatalf("expected prune after 404 NotFound on delete, events: %v", events)
+		}
+	})
+
+	t.Run("sibling dying mid-drain aborts pod delete (H22)", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}}
+		// Make sibling unready during drain() inside landWorker!
+		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		atc.stateFn = func(name string) (string, error) {
+			if p99, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, "concourse-worker-99"); err == nil {
+				cp := p99.(*corev1.Pod).DeepCopy()
+				cp.Status.Conditions = nil
+				_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
+			}
+			return "landed", nil
+		}
+		j := cjTestJanitor(cs, st, atc)
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(fmt.Sprint(events), "delete:concourse-worker-0") {
+			t.Fatalf("pod deleted despite sole Ready sibling dying mid-drain: %v", events)
+		}
+	})
+
+	t.Run("exhausted heal budget defers worker delete via heal.Gate (M26)", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}}
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		now := time.Now()
+		pctx := heal.WithPolicy(ctx, pol)
+		if ok, _ := heal.Gate(pctx, logr.Discard(), nil, cs, cjPlanDynFake(), "pre-spend", now); !ok {
+			t.Fatal("expected initial budget token")
+		}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.now = func() time.Time { return now }
+		if err := j.run(pctx); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(fmt.Sprint(events), "delete:concourse-worker-0") {
+			t.Fatalf("pod deleted despite exhausted heal budget: %v", events)
+		}
+	})
+
+	t.Run("non-404 getPod error IncErrors (L13) and nil hc is safe", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		cs.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) { return 0, 0, 0, nil }}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.queue = "cj-get-pod-err-test"
+		before := testutil.QueueErrorCount(t, j.queue)
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.QueueErrorCount(t, j.queue) - before; got != 1 {
+			t.Fatalf("expected 1 IncError on non-404 getPod failure, got %v", got)
+		}
+		if c := newATCClient(cjATCBase, nil); c.hc == nil || c.hc.CheckRedirect == nil {
+			t.Fatal("newATCClient(nil) must initialize same-origin http.Client (libs:F5, L13)")
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

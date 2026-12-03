@@ -193,11 +193,11 @@ key-without-equals-sign-and-no-nodes
 		t.Fatal("control-plane node got a worker role label")
 	}
 
-	// Patch budget: w1 worker + w1 workload, w2 worker + w2 workload +
-	// w2 tier, cp1 vip = 6. The already-correct label on w1, the ghost
+	// Patch budget: w1 worker + w1 workload, w2 worker + w2 (workload+tier
+	// coalesced), cp1 vip = 5. The already-correct label on w1, the ghost
 	// node, comments, blanks and the node-less row produce none.
-	if n := nodePatchActions(cs); n != 6 {
-		t.Fatalf("expected 6 node patches, got %d", n)
+	if n := nodePatchActions(cs); n != 5 {
+		t.Fatalf("expected 5 coalesced node patches, got %d", n)
 	}
 }
 
@@ -322,7 +322,7 @@ func TestNodeLabelerInMemoryLabelsUpdated(t *testing.T) {
 		}
 	})
 
-	t.Run("changed value on a duplicated row still re-patches", func(t *testing.T) {
+	t.Run("conflicting duplicate key in labels.txt coalesces to last value without re-patching (M30)", func(t *testing.T) {
 		cfg := writeLabelsFile(t,
 			"passiontech.dev/tier=db w1\npassiontech.dev/tier=cache w1\n")
 		cs := fake.NewSimpleClientset(
@@ -331,11 +331,18 @@ func TestNodeLabelerInMemoryLabelsUpdated(t *testing.T) {
 		if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
 			t.Fatal(err)
 		}
-		if n := nodePatchActions(cs); n != 2 {
-			t.Fatalf("expected 2 node patches for two distinct values, got %d", n)
+		if n := nodePatchActions(cs); n != 1 {
+			t.Fatalf("expected 1 coalesced node patch, got %d", n)
 		}
 		if got := testutil.GetNode(t, cs, "w1").Labels["passiontech.dev/tier"]; got != "cache" {
 			t.Fatalf("final tier value = %q, want cache", got)
+		}
+		// Second reconcile must issue 0 patches (no reconcile storm).
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		if n := nodePatchActions(cs); n != 1 {
+			t.Fatalf("expected 0 extra patches on second reconcile, total %d", n)
 		}
 	})
 }

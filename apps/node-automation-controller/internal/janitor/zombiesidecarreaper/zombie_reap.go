@@ -13,6 +13,7 @@ package zombiesidecarreaper
 
 import (
 	"context"
+	"errors"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -92,7 +93,9 @@ func (r *zombieSidecarReaper) jobAllowsReap(ctx context.Context, p *corev1.Pod) 
 	case jobGone:
 		return true // Job gone — nobody recreates the pod
 	case err != nil:
-		metrics.IncError(r.queue)
+		if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
+			metrics.IncError(r.queue)
+		}
 		log.Info("WARN: job lookup failed — keeping still-Running exit-0 pod (fail closed)",
 			"pod", p.Namespace+"/"+p.Name, "job", jobName, "error", err)
 		return false

@@ -14,9 +14,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -611,6 +613,12 @@ func pdwUnreadyPod(ns, name, nodeName string, unreadyFor time.Duration,
 	waitReason string) *corev1.Pod {
 
 	pod := pdwPod(ns, name, nodeName)
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "ReplicaSet",
+		Name:       "web-rs",
+		Controller: ptr.To(true),
+	}}
 	pod.Status.Conditions = []corev1.PodCondition{{
 		Type:               corev1.PodReady,
 		Status:             corev1.ConditionFalse,
@@ -1481,4 +1489,116 @@ func TestPDBWatchdogReusesNamespacePodsAcrossBlockedAndOverlap(t *testing.T) {
 	if v, ok := pdwOverlapCount(t, "app", "pdb-a,pdb-b"); !ok || v != 1 {
 		t.Fatalf("app overlap = (%v, %v), want (1, true)", v, ok)
 	}
+}
+
+func TestPDBReliefFluxDeferralDoesNotFallThroughToDeleteH1(t *testing.T) {
+	clock := time.Now()
+	pdb := pdwBlockedPDB("app", "flux-pdb", 3, 2, 1)
+	pdb.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kustomize-controller"}}
+	pod := pdwUnreadyPod("app", "web-0", "node-cordoned", 45*time.Minute, "CrashLoopBackOff")
+	cs := fake.NewSimpleClientset(pdb, pod, pdwStaticCordonedNode("node-cordoned"))
+	w := pdwReliefWatchdog(cs, &clock)
+
+	// Trip FluxPatchGate on an isolated policy (max=3 in 30m: 2 allowed hits,
+	// 3rd is deferred) so the PDB patch is deferred by FluxPatchGate.
+	pol := heal.NewPolicy()
+	pol.ConfigureFluxConflictLoop(3, 30*time.Minute)
+	ctx := heal.WithPolicy(context.Background(), pol)
+	for range 2 {
+		if !pol.FluxPatchGate("pdb", pdb, "pdb/app/flux-pdb", clock) {
+			t.Fatal("expected initial FluxPatchGate calls to pass before limit")
+		}
+	}
+	w.relieveCordonedBlock(ctx, logr.Discard(), clock, pdb, map[string]bool{"node-cordoned": true})
+
+	gotPDB, err := cs.PolicyV1().PodDisruptionBudgets("app").Get(ctx, "flux-pdb", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPDB.Spec.UnhealthyPodEvictionPolicy != nil {
+		t.Fatal("FluxPatchGate-deferred PDB must not be patched")
+	}
+	if _, err := cs.CoreV1().Pods("app").Get(ctx, "web-0", metav1.GetOptions{}); err != nil {
+		t.Fatalf("FluxPatchGate deferral must NOT fall through to DeletePod: %v", err)
+	}
+
+	// Dry-run / self-heal=disabled must not consume FluxPatchGate hits (H1).
+	pol2 := heal.NewPolicy()
+	pol2.ConfigureFluxConflictLoop(3, 30*time.Minute)
+	pdb2 := pdwBlockedPDB("app", "flux-pdb2", 3, 2, 1)
+	pdb2.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "helm-controller"}}
+	pdb2.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+	cs2 := fake.NewSimpleClientset(pdb2, pdwUnreadyPod("app", "web-0", "node-cordoned", 45*time.Minute, "CrashLoopBackOff"), pdwStaticCordonedNode("node-cordoned"))
+	w2 := pdwReliefWatchdog(cs2, &clock)
+	ctx2 := heal.WithPolicy(context.Background(), pol2)
+	for range 4 {
+		w2.relieveCordonedBlock(ctx2, logr.Discard(), clock, pdb2, map[string]bool{"node-cordoned": true})
+	}
+	// If dry-run had poisoned FluxPatchGate, removing self-heal=disabled would now defer.
+	delete(pdb2.Annotations, kube.AnnoSelfHeal)
+	if !pol2.FluxPatchGate("pdb", pdb2, "pdb/app/flux-pdb2", clock) {
+		t.Fatal("self-heal=disabled poisoned FluxPatchGate conflict history")
+	}
+}
+
+func TestPDBReliefHardeningH31(t *testing.T) {
+	t.Run("DB quorum pod never weakens PDB unhealthyPodEvictionPolicy", func(t *testing.T) {
+		clock := time.Now()
+		pdb := pdwBlockedPDB("app", "db-pdb", 3, 2, 1)
+		pod := pdwUnreadyPod("app", "pg-0", "node-cordoned", 45*time.Minute, "CrashLoopBackOff")
+		pod.Labels[pdbDBQuorumLabels[0]] = "pg-cluster"
+		cs := fake.NewSimpleClientset(pdb, pod, pdwStaticCordonedNode("node-cordoned"))
+		w := pdwReliefWatchdog(cs, &clock)
+
+		w.relieveCordonedBlock(context.Background(), logr.Discard(), clock,
+			pdb, map[string]bool{"node-cordoned": true})
+
+		got, _ := cs.PolicyV1().PodDisruptionBudgets("app").Get(context.Background(), "db-pdb", metav1.GetOptions{})
+		if got.Spec.UnhealthyPodEvictionPolicy != nil {
+			t.Fatal("DB quorum pod must not trigger PDB AlwaysAllow patch")
+		}
+	})
+
+	t.Run("young/quorum pod does not starve older eligible controller pod", func(t *testing.T) {
+		clock := time.Now()
+		pdb := pdwBlockedPDB("app", "mix-pdb", 3, 2, 1)
+		always := policyv1.AlwaysAllow
+		pdb.Spec.UnhealthyPodEvictionPolicy = &always
+
+		youngPod := pdwUnreadyPod("app", "a-young", "node-cordoned", 10*time.Minute, "CrashLoopBackOff")
+		nakedPod := pdwUnreadyPod("app", "b-naked", "node-cordoned", 50*time.Minute, "CrashLoopBackOff")
+		nakedPod.OwnerReferences = nil
+		eligiblePod := pdwUnreadyPod("app", "c-eligible", "node-cordoned", 45*time.Minute, "CrashLoopBackOff")
+
+		cs := fake.NewSimpleClientset(pdb, youngPod, nakedPod, eligiblePod, pdwStaticCordonedNode("node-cordoned"))
+		w := pdwReliefWatchdog(cs, &clock)
+
+		w.relieveCordonedBlock(context.Background(), logr.Discard(), clock,
+			pdb, map[string]bool{"node-cordoned": true})
+
+		if _, err := cs.CoreV1().Pods("app").Get(context.Background(), "c-eligible", metav1.GetOptions{}); err == nil {
+			t.Fatal("eligible controller-owned pod >=30m was starved by earlier pods")
+		}
+		if _, err := cs.CoreV1().Pods("app").Get(context.Background(), "b-naked", metav1.GetOptions{}); err != nil {
+			t.Fatalf("naked pod must not be deleted: %v", err)
+		}
+	})
+
+	t.Run("live confirm aborts delete if node was uncordoned", func(t *testing.T) {
+		clock := time.Now()
+		pdb := pdwBlockedPDB("app", "web-pdb", 3, 2, 1)
+		always := policyv1.AlwaysAllow
+		pdb.Spec.UnhealthyPodEvictionPolicy = &always
+		pod := pdwUnreadyPod("app", "web-0", "node-uncordoned", 45*time.Minute, "CrashLoopBackOff")
+		uncordoned := testutil.Node("node-uncordoned", corev1.ConditionTrue, nil) // Spec.Unschedulable == false
+		cs := fake.NewSimpleClientset(pdb, pod, uncordoned)
+		w := pdwReliefWatchdog(cs, &clock)
+
+		w.relieveCordonedBlock(context.Background(), logr.Discard(), clock,
+			pdb, map[string]bool{"node-uncordoned": true})
+
+		if _, err := cs.CoreV1().Pods("app").Get(context.Background(), "web-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("pod deleted even though live node is no longer cordoned: %v", err)
+		}
+	})
 }

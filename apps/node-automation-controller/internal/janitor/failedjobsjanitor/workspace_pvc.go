@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -88,48 +89,74 @@ func runRefGVR(kind string) (schema.GroupVersionResource, bool) {
 
 // runRefDone reports whether the run a PVC ref points at is gone from
 // the API server or already terminal — the "nobody will read this
-// workspace again" verdict. A non-NotFound lookup error is "cannot
+// workspace again" verdict — along with its completion timestamp when
+// present and terminal so callers can enforce workspacePVCMinAge from run
+// completion rather than PVC creation. A non-NotFound lookup error is "cannot
 // prove": the caller keeps the claim (fail closed). An uninstalled
 // CRD reads as gone: a PipelineRun cannot be live where tekton.dev
 // does not exist.
 func (j *failedJobsJanitor) runRefDone(ctx context.Context, ns string,
-	ref workspacePVCRef) (bool, error) {
+	ref workspacePVCRef) (bool, time.Time, error) {
 	if ref.kind == "Job" {
 		job, err := j.cs.BatchV1().Jobs(ns).Get(ctx, ref.name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			return true, nil
+			return true, time.Time{}, nil
 		case err != nil:
-			return false, err
+			return false, time.Time{}, err
 		}
 		if job.DeletionTimestamp != nil {
-			return true, nil // already on its way out
+			return true, job.DeletionTimestamp.Time, nil // already on its way out
 		}
-		return kube.JobTerminal(job), nil
+		if !kube.JobTerminal(job) {
+			return false, time.Time{}, nil
+		}
+		ft, _ := jobFinishedAt(job)
+		return true, ft, nil
 	}
 	gvr, ok := runRefGVR(ref.kind)
 	if !ok || j.dyn == nil {
 		// Unknown kind (never happens — refs are built from the same
 		// table) or no dyn client: cannot prove the owner is gone, so
 		// the claim is kept rather than risk a live workspace.
-		return false, nil
+		return false, time.Time{}, nil
 	}
 	obj, err := j.dyn.Resource(gvr).Namespace(ns).Get(ctx, ref.name, metav1.GetOptions{})
 	switch {
 	case kube.IsCRDAbsent(err):
-		return true, nil
+		return true, time.Time{}, nil
 	case err != nil:
-		return false, err
+		return false, time.Time{}, err
 	}
 	if obj.GetDeletionTimestamp() != nil {
-		return true, nil
+		return true, obj.GetDeletionTimestamp().Time, nil
 	}
-	return runTerminal(obj), nil
+	if !runTerminal(obj) {
+		return false, time.Time{}, nil
+	}
+	ft, _ := runFinishedAt(obj)
+	return true, ft, nil
+}
+
+func jobFinishedAt(job *batchv1.Job) (time.Time, bool) {
+	if job.Status.CompletionTime != nil && !job.Status.CompletionTime.IsZero() {
+		return job.Status.CompletionTime.Time, true
+	}
+	for i := range job.Status.Conditions {
+		c := &job.Status.Conditions[i]
+		if c.Status == corev1.ConditionTrue &&
+			(c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) &&
+			!c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time, true
+		}
+	}
+	return time.Time{}, false
 }
 
 type runRefProbe struct {
-	done bool
-	err  error
+	done       bool
+	finishedAt time.Time
+	err        error
 }
 
 type runRefCache map[string]runRefProbe
@@ -141,7 +168,8 @@ type runRefCache map[string]runRefProbe
 // the rest so an errored sibling lookup is never paid for a claim that
 // is obviously still owned.
 func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, ns string,
-	refs []workspacePVCRef) (bool, error) {
+	refs []workspacePVCRef) (bool, time.Time, error) {
+	var latestFinished time.Time
 	for _, ref := range refs {
 		var res runRefProbe
 		key := ref.kind + "\x00" + ns + "\x00" + ref.name
@@ -149,20 +177,23 @@ func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, 
 			var cached bool
 			res, cached = cache[key]
 			if !cached {
-				res.done, res.err = j.runRefDone(ctx, ns, ref)
+				res.done, res.finishedAt, res.err = j.runRefDone(ctx, ns, ref)
 				cache[key] = res
 			}
 		} else {
-			res.done, res.err = j.runRefDone(ctx, ns, ref)
+			res.done, res.finishedAt, res.err = j.runRefDone(ctx, ns, ref)
 		}
 		if res.err != nil {
-			return false, res.err
+			return false, time.Time{}, res.err
 		}
 		if !res.done {
-			return false, nil
+			return false, time.Time{}, nil
+		}
+		if res.finishedAt.After(latestFinished) {
+			latestFinished = res.finishedAt
 		}
 	}
-	return true, nil
+	return true, latestFinished, nil
 }
 
 // claimedPVCNames lists the claim names non-terminal pods in ns still
@@ -278,9 +309,12 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 		// expensive LIST is paid only for claims whose owners are all
 		// gone/terminal. An errored lookup is left for Confirm to
 		// report (fail closed) rather than silently dropping a claim.
-		refsDone, err := j.runRefsDone(ctx, collectRunRefs, pvc.Namespace, refs)
+		refsDone, finishedAt, err := j.runRefsDone(ctx, collectRunRefs, pvc.Namespace, refs)
 		if err == nil && !refsDone {
 			continue
+		}
+		if err == nil && !finishedAt.IsZero() && now.Sub(finishedAt) <= workspacePVCMinAge {
+			continue // run finished too recently — keep workspace within grace period
 		}
 		if claimed(pvc.Namespace, pvc.Name) {
 			continue
@@ -323,11 +357,11 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 		// orphaned. Both are still re-checked at confirm time, so
 		// the fail-closed verdict is unchanged.
 		Confirm: func(ctx context.Context, t orphanWorkspaceTarget) (bool, error) {
-			done, err := j.runRefsDone(ctx, confirmRunRefs, t.ns, t.refs)
+			done, finishedAt, err := j.runRefsDone(ctx, confirmRunRefs, t.ns, t.refs)
 			if err != nil {
 				return false, err // cannot prove — keep, report via OnError
 			}
-			if !done {
+			if !done || (!finishedAt.IsZero() && now.Sub(finishedAt) <= workspacePVCMinAge) {
 				return false, nil
 			}
 			claims, ok := confirmClaims[t.ns]
@@ -354,7 +388,7 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 				"owners", t.refs)
 		},
 		Delete: func(ctx context.Context, t orphanWorkspaceTarget) error {
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			return reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     j.cs,
 				Obj:    t.obj,
 				Action: "delete-orphan-workspace-pvc",
@@ -363,13 +397,6 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 				return j.cs.CoreV1().PersistentVolumeClaims(t.ns).Delete(ctx, t.name,
 					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
 			})
-			if err != nil {
-				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
-			}
-			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pvc",
 			func(t orphanWorkspaceTarget) string { return t.ns + "/" + t.name },

@@ -859,7 +859,9 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 				)
 				cs.PrependReactor("list", "pods",
 					func(ktesting.Action) (bool, runtime.Object, error) {
-						return true, &corev1.PodList{}, nil
+						return true, &corev1.PodList{
+							Items: []corev1.Pod{*oescPod("kube-system", "coredns", "uid-coredns")},
+						}, nil
 					})
 				c := oescCleaner(cs)
 				for range 2 {
@@ -889,6 +891,7 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 				cs := fake.NewSimpleClientset(
 					oescService("default", "kubernetes"),
 					oescService("apps", "web"),
+					oescPod("kube-system", "coredns", "uid-coredns"),
 					slice,
 				)
 				cs.PrependReactor("get", "pods",
@@ -923,6 +926,7 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 				cs := fake.NewSimpleClientset(
 					oescService("default", "kubernetes"),
 					oescService("apps", "web"),
+					oescPod("kube-system", "coredns", "uid-coredns"),
 					slice,
 				)
 				failGet := true
@@ -1040,7 +1044,7 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 			},
 		},
 		{
-			name: "empty Pod list does not fail closed and still confirms via live Pod.Get",
+			name: "empty Pod list fails closed without blocking Track 1 or pruning ghostStreak (M27)",
 			run: func(t *testing.T) {
 				testutil.CleanupMetric(t, metrics.OrphanEndpointSlicesCleanedTotal, "apps")
 				slice := oescSlice("apps", "no-pods-slice", "web", 30*time.Minute)
@@ -1053,13 +1057,79 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 					slice,
 				)
 				c := oescCleaner(cs)
+				c.ghostStreak.Set(oescGhostKey(slice, "uid-dead"), 1)
+				err := c.run(ctx)
+				if err == nil || !strings.Contains(err.Error(), "empty pod list") {
+					t.Fatalf("expected empty pod list abort error, got %v", err)
+				}
+				if !oescSliceExists(t, cs, "apps", "no-pods-slice") {
+					t.Fatal("slice was mutated on empty pod list flap")
+				}
+				if got := c.ghostStreak.Count(oescGhostKey(slice, "uid-dead")); got != 1 {
+					t.Fatalf("ghostStreak pruned on empty pod list: got %d, want 1", got)
+				}
+			},
+		},
+		{
+			name: "Track 2 deleteWhole sets ResourceVersion precondition (H27)",
+			run: func(t *testing.T) {
+				slice := oescSlice("apps", "rv-slice", "web", 30*time.Minute)
+				slice.ResourceVersion = "100"
+				slice.Endpoints = []discoveryv1.Endpoint{
+					oescPodEndpoint("10.0.0.2", "apps", "web-dead", "uid-dead"),
+				}
+				cs := fake.NewSimpleClientset(
+					oescService("default", "kubernetes"),
+					oescService("apps", "web"),
+					oescPod("kube-system", "coredns", "uid-coredns"),
+					slice,
+				)
+				var gotRV string
+				cs.PrependReactor("delete", "endpointslices",
+					func(a ktesting.Action) (bool, runtime.Object, error) {
+						da := a.(ktesting.DeleteAction)
+						if p := da.GetDeleteOptions().Preconditions; p != nil && p.ResourceVersion != nil {
+							gotRV = *p.ResourceVersion
+						}
+						return false, nil, nil
+					})
+				c := oescCleaner(cs)
 				for range 2 {
 					if err := c.run(ctx); err != nil {
-						t.Fatalf("empty pod list must not abort run: %v", err)
+						t.Fatal(err)
 					}
 				}
-				if oescSliceExists(t, cs, "apps", "no-pods-slice") {
-					t.Fatal("all-ghost slice with 0 pods in cluster not cleaned after live Pod.Get confirm")
+				if gotRV != "100" {
+					t.Fatalf("deleteWhole ResourceVersion precondition = %q, want 100", gotRV)
+				}
+			},
+		},
+		{
+			name: "Confirm errors on context.Canceled do not IncError (M27)",
+			run: func(t *testing.T) {
+				slice := oescSlice("apps", "cancel-slice", "web", 30*time.Minute)
+				slice.Endpoints = []discoveryv1.Endpoint{
+					oescPodEndpoint("10.0.0.2", "apps", "web-dead", "uid-dead"),
+				}
+				cs := fake.NewSimpleClientset(
+					oescService("default", "kubernetes"),
+					oescService("apps", "web"),
+					oescPod("kube-system", "coredns", "uid-coredns"),
+					slice,
+				)
+				cs.PrependReactor("get", "endpointslices",
+					func(ktesting.Action) (bool, runtime.Object, error) {
+						return true, nil, context.Canceled
+					})
+				c := oescCleaner(cs)
+				c.queue = "oesc-ghost-cancel"
+				c.ghostStreak.Set(oescGhostKey(slice, "uid-dead"), orphanEndpointSliceStreak-1)
+				before := testutil.QueueErrorCount(t, c.queue)
+				if err := c.run(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if delta := testutil.QueueErrorCount(t, c.queue) - before; delta != 0 {
+					t.Fatalf("IncError delta on context.Canceled = %v, want 0", delta)
 				}
 			},
 		},

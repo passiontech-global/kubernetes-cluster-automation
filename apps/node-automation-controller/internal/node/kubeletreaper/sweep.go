@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,10 +40,14 @@ type leaseVerdict struct {
 // test call or a node that wasn't dark during the census) falls back
 // to a fresh Lease read so the gate keeps its old standalone shape.
 func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
-	ok bool, leases map[string]leaseVerdict) error {
+	st probeState, leases map[string]leaseVerdict) error {
 	log := logf.FromContext(ctx)
 
-	if ok {
+	if st == probeInconclusive {
+		log.Info("SKIP: probe inconclusive — preserving state", "node", listed.Name)
+		return nil
+	}
+	if st == probeOK {
 		// The kubelet serves :10250 — the node's own convergence
 		// evidence: clear its breaker history AND any fresh-lease
 		// persistence stamp now so the next real episode starts
@@ -112,6 +117,11 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		log.Info("YIELD: node-host-agent local remediation in flight — taint deferred",
 			"node", listed.Name,
 			"heartbeat", c.LastHeartbeatTime.Time.Format(time.RFC3339))
+		return nil
+	}
+	if kube.NodeActivelyCordoned(node, r.now.Now()) {
+		log.Info("DEFER: node is actively cordoned — refusing to stamp remediation taint",
+			"node", listed.Name)
 		return nil
 	}
 	has := kube.HasTaint(node.Spec.Taints, kubeletReaperTaint)
@@ -267,13 +277,17 @@ func (r *kubeletReaper) kubeletAlive(ctx context.Context, node string) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if lease.Spec.RenewTime.IsZero() {
-		return false, nil
+	return r.leaseObjAlive(lease), nil
+}
+
+func (r *kubeletReaper) leaseObjAlive(lease *coordinationv1.Lease) bool {
+	if lease == nil || lease.Spec.RenewTime.IsZero() {
+		return false
 	}
 	if age := r.now.Now().Sub(lease.Spec.RenewTime.Time); age < 0 {
 		// A renewal 1-2s in the future is skew, not staleness.
-		return true, nil
+		return true
 	} else {
-		return age <= kubeletReaperLeaseStale, nil
+		return age <= kubeletReaperLeaseStale
 	}
 }

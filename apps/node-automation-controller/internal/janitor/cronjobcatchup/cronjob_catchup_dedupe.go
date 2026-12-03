@@ -23,9 +23,9 @@ import (
 // snapshot buildJobDedupeIndex made, so N opted-in CronJobs cost one
 // Jobs List, not N.
 func (c *cronJobCatchup) deduped(log logr.Logger, cj *batchv1.CronJob,
-	idx *jobDedupeIndex) bool {
+	idx *jobDedupeIndex, dedupeWindow time.Duration) bool {
 	key := cj.Namespace + "/" + cj.Name
-	now := c.now.Now()
+	now := c.nowTime()
 	// Fail CLOSED: an unverifiable dedupe must skip the replay —
 	// double-firing the workload is strictly worse than a missed
 	// catch-up the next 15m sweep retries.
@@ -42,16 +42,8 @@ func (c *cronJobCatchup) deduped(log logr.Logger, cj *batchv1.CronJob,
 			"cronjob", key, "active", len(cj.Status.Active))
 		return true
 	}
-	// The dedupe window is per-CronJob: max(catchupDedupeAge, period)
-	// — a weekly/monthly job's catch-up label must keep deduping for
-	// its whole period or the next sweep would spawn a duplicate.
-	dedupeWindow := catchupDedupeAge
-	if sched, ok := c.parseSchedule(log, cj); ok {
-		if next := sched.Next(now); !next.IsZero() {
-			if p := sched.Next(next).Sub(next); p > dedupeWindow {
-				dedupeWindow = p
-			}
-		}
+	if dedupeWindow <= 0 {
+		dedupeWindow = catchupDedupeAge
 	}
 	if lj, ok := idx.labeled[key]; ok && now.Sub(lj.created) < dedupeWindow {
 		log.Info("skip: a catch-up job already exists",

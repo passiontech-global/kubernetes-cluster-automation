@@ -647,8 +647,9 @@ func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
 		if err := j.run(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if got := podLists.Load(); got != 3 {
-			t.Fatalf("worker pod LIST count across 3 wiped workers = %d, want 3", got)
+		// 1 pre-wipe + 1 post-drain list per wiped worker across 3 wiped workers = 6 (H22).
+		if got := podLists.Load(); got != 6 {
+			t.Fatalf("worker pod LIST count across 3 wiped workers = %d, want 6", got)
 		}
 	})
 
@@ -667,7 +668,8 @@ func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
 		})
 		var lists atomic.Int32
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
-			if lists.Add(1) == 2 {
+			// Call 1: pre-worker-1, Call 2: post-drain worker-1, Call 3: pre-worker-0.
+			if lists.Add(1) == 3 {
 				// Simulate worker-1 becoming unready right after its wipe finished:
 				// the refreshed snapshot on worker-0's turn must see 0 Ready siblings.
 				if p1, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, "concourse-worker-1"); err == nil {

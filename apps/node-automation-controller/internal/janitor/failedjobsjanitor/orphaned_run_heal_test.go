@@ -2,11 +2,14 @@ package failedjobsjanitor
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -397,6 +400,148 @@ func TestHealOrphanedRuns(t *testing.T) {
 		gotAll, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-all-dead", metav1.GetOptions{})
 		if s, _ := k8smeta.NestedString(gotAll.Object, "spec", "status"); s != "Cancelled" {
 			t.Fatalf("tr-all-dead with all pinned nodes dead = %q, want Cancelled", s)
+		}
+	})
+}
+
+func TestOrphanedRunHardeningH25H26R8a(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("deleted CustomRun child allows PipelineRun cancel while NoMatchError fails closed (H25)", func(t *testing.T) {
+		prDeleted := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-cr-deleted", now.Add(-45*time.Minute))
+		_ = unstructured.SetNestedSlice(prDeleted.Object, []any{
+			map[string]any{"apiVersion": "tekton.dev/v1beta1", "kind": "CustomRun", "name": "cr-gone"},
+		}, "status", "childReferences")
+
+		prNoCRD := activeRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "ci", "pr-cr-nocrd", now.Add(-45*time.Minute))
+		_ = unstructured.SetNestedSlice(prNoCRD.Object, []any{
+			map[string]any{"apiVersion": "tekton.dev/v1beta1", "kind": "CustomRun", "name": "cr-nomatch"},
+		}, "status", "childReferences")
+
+		dyn := natestutil.NewDynamicClient(prDeleted, prNoCRD)
+		dyn.PrependReactor("get", "customruns", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			ga := a.(k8stesting.GetAction)
+			if ga.GetName() == "cr-nomatch" {
+				return true, nil, &meta.NoResourceMatchError{
+					PartialResource: schema.GroupVersionResource{Group: "tekton.dev", Version: "v1beta1", Resource: "customruns"},
+				}
+			}
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "tekton.dev", Resource: "customruns"}, ga.GetName())
+		})
+		cur := now
+		cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}})
+		j := &failedJobsJanitor{cs: cs, dyn: dyn, queue: "failed-jobs-janitor", now: shared.NewClock(func() time.Time { return cur })}
+		if err := j.healOrphanedRuns(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cur = now.Add(20 * time.Minute)
+		if err := j.healOrphanedRuns(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotDeleted, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-cr-deleted", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotDeleted.Object, "spec", "status"); s != "Cancelled" {
+			t.Fatalf("pr-cr-deleted status = %q, want Cancelled", s)
+		}
+		gotNoCRD, _ := dyn.Resource(k8smeta.GVRTektonPipelineRun).Namespace("ci").Get(ctx, "pr-cr-nocrd", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(gotNoCRD.Object, "spec", "status"); s != "" {
+			t.Fatalf("pr-cr-nocrd status = %q, want empty (fail closed on NoResourceMatchError)", s)
+		}
+	})
+
+	t.Run("empty node list aborts, PodReady=True returns 0, live Node.Get rejects stale OOS taint (H26)", func(t *testing.T) {
+		tr := activeRun(k8smeta.GVRTektonTaskRun, "TaskRun", "ci", "tr-node-check", now.Add(-45*time.Minute))
+		// Healthy Ready pod (PodReady=True) created 45m ago must NOT be blamed by creation fallback.
+		readyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ci", Name: "ready-pod", CreationTimestamp: metav1.NewTime(now.Add(-45 * time.Minute)),
+				Labels: map[string]string{"tekton.dev/taskRun": "tr-node-check"},
+			},
+			Spec: corev1.PodSpec{NodeName: "oos-node"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type: corev1.PodReady, Status: corev1.ConditionTrue,
+				}},
+			},
+		}
+		oosNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "oos-node"},
+			Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: corev1.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}}},
+		}
+		if d := podOnDeadNodeFor(readyPod, oosNode, now); d != 0 {
+			t.Fatalf("podOnDeadNodeFor(PodReady=True) = %v, want 0", d)
+		}
+
+		// Empty node list aborts fail closed.
+		cur := now
+		jEmpty := &failedJobsJanitor{
+			cs: fake.NewSimpleClientset(), dyn: natestutil.NewDynamicClient(tr),
+			queue: "failed-jobs-janitor", now: shared.NewClock(func() time.Time { return cur }),
+		}
+		if err := jEmpty.healOrphanedRuns(ctx); err == nil || !strings.Contains(err.Error(), "empty node list") {
+			t.Fatalf("expected empty node list abort error, got %v", err)
+		}
+
+		// Cached node has stale OutOfService taint, live Node.Get has recovered clean node -> must NOT cancel.
+		unreadyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ci", Name: "unready-pod", CreationTimestamp: metav1.NewTime(now.Add(-45 * time.Minute)),
+				Labels: map[string]string{"tekton.dev/taskRun": "tr-node-check"},
+			},
+			Spec: corev1.PodSpec{NodeName: "recovering-node"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type: corev1.PodReady, Status: corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(now.Add(-45 * time.Minute)),
+				}},
+			},
+		}
+		staleCachedNode := corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "recovering-node"},
+			Spec: corev1.NodeSpec{Taints: []corev1.Taint{{
+				Key: corev1.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute,
+				TimeAdded: &metav1.Time{Time: now.Add(-30 * time.Minute)},
+			}}},
+		}
+		cleanLiveNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "recovering-node"}}
+		cs := fake.NewSimpleClientset(unreadyPod, cleanLiveNode)
+		dyn := natestutil.NewDynamicClient(tr)
+		nr := &fakeCachedNodeReader{nodes: []corev1.Node{staleCachedNode}}
+		j := &failedJobsJanitor{
+			cs: cs, dyn: dyn, nodeReader: nr, queue: "failed-jobs-janitor",
+			now: shared.NewClock(func() time.Time { return cur }),
+		}
+		if err := j.healOrphanedRuns(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cur = now.Add(20 * time.Minute)
+		if err := j.healOrphanedRuns(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := dyn.Resource(k8smeta.GVRTektonTaskRun).Namespace("ci").Get(ctx, "tr-node-check", metav1.GetOptions{})
+		if s, _ := k8smeta.NestedString(got.Object, "spec", "status"); s != "" {
+			t.Fatalf("recovered node confirmed via live Get should veto cancel, got status %q", s)
+		}
+	})
+
+	t.Run("run() shares runTTLKinds LIST across completed TTL and orphan heal (R8a)", func(t *testing.T) {
+		var trLists int
+		dyn := natestutil.NewDynamicClient()
+		dyn.PrependReactor("list", "taskruns", func(k8stesting.Action) (bool, runtime.Object, error) {
+			trLists++
+			return false, nil, nil
+		})
+		j := &failedJobsJanitor{
+			cs:  fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}}),
+			dyn: dyn, queue: "failed-jobs-janitor",
+			now: shared.NewClock(func() time.Time { return now }),
+		}
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if trLists != 1 {
+			t.Fatalf("taskruns list calls in j.run = %d, want 1", trLists)
 		}
 	})
 }

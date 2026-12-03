@@ -57,9 +57,24 @@ func (j *concourseWorkdirJanitor) staleWorkerReason(ctx context.Context,
 		// freshly created pods are excluded: the mid-init-rm guard in
 		// processPod owns that window, and replacing mid-wipe would
 		// restart the wipe without freeing anything new.
-		for _, s := range pod.Status.InitContainerStatuses {
-			if s.State.Terminated == nil {
-				return ""
+		// Native sidecars (RestartPolicy=Always) run for the lifetime of the
+		// pod and never terminate; regular init containers (init-rm) only
+		// shield the pod while inside j.cfg.readyTimeout (M24).
+		nativeSidecars := map[string]bool{}
+		for i := range pod.Spec.InitContainers {
+			ic := &pod.Spec.InitContainers[i]
+			if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				nativeSidecars[ic.Name] = true
+			}
+		}
+		if j.nowTime().Sub(pod.CreationTimestamp.Time) < j.cfg.readyTimeout {
+			for _, s := range pod.Status.InitContainerStatuses {
+				if nativeSidecars[s.Name] {
+					continue
+				}
+				if s.State.Terminated == nil {
+					return ""
+				}
 			}
 		}
 		if readyAt.IsZero() || j.now.Now().Sub(readyAt) < cjSteadyWorkerMinAge {

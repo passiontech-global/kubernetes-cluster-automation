@@ -8,6 +8,7 @@
 package deschedulerstormgate
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -150,7 +152,7 @@ func (r *deschedulerStormGate) clusterStormSignals(ctx context.Context,
 	// nodes. Same fail-closed posture as the events scan above: a
 	// pod-list error aborts the reconcile, never a "clear" verdict
 	// on blind data.
-	census, err := kube.ScanImagePullCensus(ctx, r.cs)
+	census, err := r.scanImagePullCensus(ctx)
 	if err != nil {
 		return fmt.Errorf(
 			"list pods (image-pull storm census): %w", err)
@@ -171,4 +173,111 @@ func (r *deschedulerStormGate) clusterStormSignals(ctx context.Context,
 		}
 	}
 	return nil
+}
+
+func (r *deschedulerStormGate) scanImagePullCensus(ctx context.Context) (kube.ImagePullCensus, error) {
+	var out kube.ImagePullCensus
+	nsSeen := map[string]bool{}
+	regPods := map[string]map[string]bool{}
+	regNS := map[string]map[string]bool{}
+
+	err := kube.ListPodsOrCensus(ctx, r.census, r.cs, metav1.ListOptions{
+		FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+		Limit:         kube.DefaultListPageSize,
+	}, func(items []corev1.Pod) error {
+		for i := range items {
+			p := &items[i]
+			if p.DeletionTimestamp != nil ||
+				p.Status.Phase == corev1.PodSucceeded ||
+				p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			podStalled := false
+			podKey := p.Namespace + "/" + p.Name
+
+			recordContainer := func(cs corev1.ContainerStatus, img string) {
+				if cs.State.Waiting == nil {
+					return
+				}
+				switch cs.State.Waiting.Reason {
+				case "ImagePullBackOff", "ErrImagePull":
+				default:
+					return
+				}
+				podStalled = true
+				if !kube.IsRegistryOutageMessage(cs.State.Waiting.Message) {
+					return
+				}
+				reg := kube.NormalizedRegistryHost(img)
+				if reg == "" {
+					reg = "unknown"
+				}
+				if regPods[reg] == nil {
+					regPods[reg] = map[string]bool{}
+					regNS[reg] = map[string]bool{}
+				}
+				regPods[reg][podKey] = true
+				regNS[reg][p.Namespace] = true
+			}
+			findImg := func(specs []corev1.Container, name, fallback string) string {
+				for j := range specs {
+					if specs[j].Name == name {
+						return cmp.Or(specs[j].Image, fallback)
+					}
+				}
+				return fallback
+			}
+
+			for _, cs := range p.Status.ContainerStatuses {
+				recordContainer(cs, findImg(p.Spec.Containers, cs.Name, cs.Image))
+			}
+			for _, cs := range p.Status.InitContainerStatuses {
+				recordContainer(cs, findImg(p.Spec.InitContainers, cs.Name, cs.Image))
+			}
+			for _, cs := range p.Status.EphemeralContainerStatuses {
+				img := cs.Image
+				for j := range p.Spec.EphemeralContainers {
+					if p.Spec.EphemeralContainers[j].Name == cs.Name {
+						img = cmp.Or(p.Spec.EphemeralContainers[j].Image, img)
+						break
+					}
+				}
+				recordContainer(cs, img)
+			}
+			if podStalled {
+				out.StallPods++
+				nsSeen[p.Namespace] = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return kube.ImagePullCensus{}, err
+	}
+	out.StallNamespaces = len(nsSeen)
+	if len(regPods) > 0 {
+		regs := make([]string, 0, len(regPods))
+		for reg := range regPods {
+			regs = append(regs, reg)
+		}
+		slices.Sort(regs)
+		out.RegistryOutages = make([]kube.RegistryPullOutage, 0, len(regs))
+		for _, reg := range regs {
+			pods := make([]string, 0, len(regPods[reg]))
+			for pk := range regPods[reg] {
+				pods = append(pods, pk)
+			}
+			slices.Sort(pods)
+			if len(pods) > 5 {
+				pods = pods[:5]
+			}
+			out.RegistryOutages = append(out.RegistryOutages, kube.RegistryPullOutage{
+				Registry:       reg,
+				PodCount:       len(regPods[reg]),
+				NamespaceCount: len(regNS[reg]),
+				SamplePods:     pods,
+			})
+		}
+	}
+	return out, nil
 }

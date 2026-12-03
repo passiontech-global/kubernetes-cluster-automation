@@ -47,6 +47,10 @@ func (c *cronJobCatchup) stale(log logr.Logger, cj *batchv1.CronJob) (bool, bool
 	if !ok {
 		return false, false
 	}
+	return staleWithSchedule(sched, cj, c.nowTime()), true
+}
+
+func staleWithSchedule(sched cron.Schedule, cj *batchv1.CronJob, now time.Time) bool {
 	// The first tick strictly after lastScheduleTime is the run the
 	// controller owed us next. Still in the future means healthy,
 	// however long ago the last run was: a weekday-only job idle
@@ -60,26 +64,50 @@ func (c *cronJobCatchup) stale(log logr.Logger, cj *batchv1.CronJob) (bool, bool
 		anchor = cj.Status.LastScheduleTime.Time
 	}
 	missed := sched.Next(anchor)
-	now := c.now.Now()
 	if missed.IsZero() {
 		// An impossible schedule (`0 0 31 2 *` — Feb 31 does not
 		// exist) has no next tick at all: nothing is owed, so it can
 		// never be stale. Treating the zero time as a missed tick in
 		// the past would replay the workload every sweep.
-		return false, true
+		return false
 	}
 	if !missed.Before(now) {
-		return false, true
+		return false
 	}
 	// Grace: the period of the MISSED tick — the gap to the tick
 	// after it, not the upcoming cadence — so a */5 job gets a tight
 	// bound while a sparse schedule is not flagged prematurely.
-	period := sched.Next(missed).Sub(missed)
+	// When Next(missed) returns zero (e.g., >5y sparse schedule gap across
+	// non-leap 2100), fall back to catchupMinStaleGrace rather than computing
+	// a negative/overflowing duration (L13).
+	nextAfterMissed := sched.Next(missed)
+	if nextAfterMissed.IsZero() {
+		return now.Sub(missed) > catchupMinStaleGrace
+	}
+	period := nextAfterMissed.Sub(missed)
 	threshold := period + catchupMinStaleGrace
 	if 2*period > threshold {
 		threshold = 2 * period
 	}
-	return now.Sub(missed) > threshold, true
+	return now.Sub(missed) > threshold
+}
+
+// catchupDedupeWindow computes the per-CronJob dedupe horizon:
+// max(catchupDedupeAge, schedule period), guarding zero Next returns on
+// >5y sparse schedules.
+func catchupDedupeWindow(sched cron.Schedule, now time.Time) time.Duration {
+	dedupeWindow := catchupDedupeAge
+	if sched == nil {
+		return dedupeWindow
+	}
+	if next := sched.Next(now); !next.IsZero() {
+		if after := sched.Next(next); !after.IsZero() {
+			if p := after.Sub(next); p > dedupeWindow {
+				dedupeWindow = p
+			}
+		}
+	}
+	return dedupeWindow
 }
 
 // ---------------------------------------------------------------------------

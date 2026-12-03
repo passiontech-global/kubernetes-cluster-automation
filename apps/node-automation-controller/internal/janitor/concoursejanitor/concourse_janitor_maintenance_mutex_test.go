@@ -109,19 +109,21 @@ func TestConcourseJanitorMaintenanceRecheckedPerWorker(t *testing.T) {
 	cjReplaceOnDelete(cs, &events, true)
 	st := &cjFakeStats{events: &events, calls: map[string]int{},
 		fn: func(string, int) (int64, int64, int64, error) {
-			// A drain starts while the first worker is in flight.
-			n, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
-			if err != nil {
-				return 0, 0, 0, err
-			}
-			n.Spec.Unschedulable = true // fail-closed cordon evidence
-			if _, err := cs.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{}); err != nil {
-				return 0, 0, 0, err
-			}
-			return 160 * gib, 200 * gib, 10 * gib, nil // would wipe worker-1
+			return 160 * gib, 200 * gib, 10 * gib, nil // would wipe
 		}}
 	j := cjTestJanitor(cs, st,
 		&cjFakeATC{events: &events, states: map[string]string{}})
+	// A drain starts once worker-1 has been wiped (after its delete/replace) —
+	// worker-0 must be deferred before its stats read or delete.
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		obj, err := cs.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", "w1")
+		if err == nil {
+			n := obj.(*corev1.Node).DeepCopy()
+			n.Spec.Unschedulable = true
+			_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), n, "")
+		}
+		return false, nil, nil
+	})
 	if err := j.run(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -4,11 +4,13 @@ package failedjobsjanitor
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -29,6 +31,9 @@ func deadNodeReason(n *corev1.Node) string {
 }
 
 func podOnDeadNodeFor(p *corev1.Pod, n *corev1.Node, now time.Time) time.Duration {
+	if kube.PodReadyCond(p) {
+		return 0
+	}
 	if n != nil {
 		for _, t := range n.Spec.Taints {
 			if t.Key == corev1.TaintNodeOutOfService && t.TimeAdded != nil && !t.TimeAdded.IsZero() {
@@ -125,7 +130,11 @@ func hasActiveCustomRunChild(ctx context.Context, dyn dynamic.Interface, ns stri
 		}
 		cr, gerr := dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 		if gerr != nil {
-			if apierrors.IsNotFound(gerr) && !kube.IsCRDAbsent(gerr) {
+			var statusErr *apierrors.StatusError
+			if apierrors.IsNotFound(gerr) && !meta.IsNoMatchError(gerr) &&
+				errors.As(gerr, &statusErr) &&
+				statusErr.ErrStatus.Details != nil &&
+				statusErr.ErrStatus.Details.Name != "" {
 				continue
 			}
 			// Fail closed on API/CRD read errors so active CustomRuns are not falsely cancelled.

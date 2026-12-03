@@ -104,10 +104,18 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 	return nodeByName, nodeNames, notReadyNodes, untainted
 }
 
+// podHolderSignals records the per-node stateful-holder clues
+// collected inline during stuckTerminatingCensus so nodeHasStatefulHolders
+// can decide STS/RWO holders without issuing a duplicate Pod LIST.
+type podHolderSignals struct {
+	hasStatefulSetPod bool
+	claimedPVCs       map[string]struct{}
+}
+
 // stuckTerminatingCensus counts, per NotReady node, the pods stuck in
 // Terminating for longer than deadNodeStuckPodAge, returning the
-// counts plus the node names in deterministic order so the per-cycle
-// cap picks the same node.
+// counts, the node names in deterministic order so the per-cycle
+// cap picks the same node, and per-node stateful-holder signals.
 //
 // Scoped per NotReady node with server-side phase filter: Ready nodes
 // can never be fenced, so listing every pod in the cluster only to
@@ -120,9 +128,11 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 // Paged per node: 500-per-page flattens memory while folding counts
 // inline. `now` is the caller's pinned sweep clock.
 func (s *deadNodeSweeper) stuckTerminatingCensus(ctx context.Context,
-	notReadyNodes []string, now time.Time) (stuck map[string]int, names []string, err error) {
+	notReadyNodes []string, now time.Time) (stuck map[string]int, names []string, holders map[string]*podHolderSignals, err error) {
 	stuck = map[string]int{}
+	holders = make(map[string]*podHolderSignals, len(notReadyNodes))
 	for _, nodeName := range notReadyNodes {
+		sig := &podHolderSignals{}
 		err = kube.ListEach(ctx, metav1.ListOptions{
 			FieldSelector: "spec.nodeName=" + nodeName +
 				",status.phase!=Succeeded,status.phase!=Failed",
@@ -135,8 +145,26 @@ func (s *deadNodeSweeper) stuckTerminatingCensus(ctx context.Context,
 						p.Status.Phase == corev1.PodFailed {
 						continue // mirrors the FieldSelector for fake clients
 					}
-					if p.DeletionTimestamp == nil || p.Spec.NodeName == "" ||
-						p.Spec.NodeName != nodeName {
+					if p.Spec.NodeName == "" || p.Spec.NodeName != nodeName {
+						continue
+					}
+					// Collect stateful holder signals across ALL non-terminal pods
+					// on the NotReady node (not only >15m Terminating ones).
+					if !sig.hasStatefulSetPod {
+						for _, ref := range p.OwnerReferences {
+							if ref.Kind == "StatefulSet" {
+								sig.hasStatefulSetPod = true
+								break
+							}
+						}
+					}
+					for _, claimName := range kube.PodClaimedPVCs(p) {
+						if sig.claimedPVCs == nil {
+							sig.claimedPVCs = map[string]struct{}{}
+						}
+						sig.claimedPVCs[p.Namespace+"/"+claimName] = struct{}{}
+					}
+					if p.DeletionTimestamp == nil {
 						continue
 					}
 					if now.Sub(p.DeletionTimestamp.Time) <= deadNodeStuckPodAge {
@@ -147,13 +175,14 @@ func (s *deadNodeSweeper) stuckTerminatingCensus(ctx context.Context,
 				return nil
 			})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
+		holders[nodeName] = sig
 	}
 
 	for name := range stuck {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	return stuck, names, nil
+	return stuck, names, holders, nil
 }

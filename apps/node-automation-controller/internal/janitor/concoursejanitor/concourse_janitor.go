@@ -110,7 +110,7 @@ package concoursejanitor
 import (
 	"context"
 	"fmt"
-	"net/http"
+	"net/url"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -247,12 +247,13 @@ type concourseWorkdirJanitor struct {
 func Setup(d shared.Deps) error {
 	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
 	return shared.SetupWithConfig(d, newConcoursePromMetrics, func(pm *cjPromMetrics) error {
+		atcURL, _ := url.Parse(cjATCBase)
 		j := &concourseWorkdirJanitor{
 			cs:          cs,
 			queue:       d.Name,
 			stats:       &kubeletStatsReader{cs: cs},
 			prom:        pm,
-			atc:         newATCClient(cjATCBase, &http.Client{Timeout: cjATCTimeout, Transport: hosthttpx.PooledTransport(16, nil)}),
+			atc:         newATCClient(cjATCBase, hosthttpx.NewSameOriginClient(atcURL, cjATCTimeout, 16)),
 			dyn:         dyn,
 			maintenance: d.Maintenance,
 			now:         shared.SystemClock,
@@ -274,14 +275,17 @@ func Setup(d shared.Deps) error {
 	})
 }
 
+func (j *concourseWorkdirJanitor) nowTime() time.Time {
+	if j.now == nil {
+		return time.Now()
+	}
+	return j.now.Now()
+}
+
 func (j *concourseWorkdirJanitor) maintenanceActive(ctx context.Context) (bool, string, error) {
 	mctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
-	nowFn := j.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	return j.maintenance.Active(mctx, j.cs, j.dyn, nowFn())
+	return j.maintenance.Active(mctx, j.cs, j.dyn, j.nowTime())
 }
 
 func (j *concourseWorkdirJanitor) run(ctx context.Context) error {

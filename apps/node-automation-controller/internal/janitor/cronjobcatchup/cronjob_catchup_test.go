@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -73,14 +74,13 @@ func ccJobCount(t *testing.T, cs *fake.Clientset, ns string) int {
 }
 
 func newCatchup(cs *fake.Clientset) *cronJobCatchup {
-	return &cronJobCatchup{cs: cs, lastCatchup: map[string]string{}}
+	return &cronJobCatchup{cs: cs}
 }
 
 // newCatchupAt pins the clock seam so staleness against a real cron
 // schedule is deterministic.
 func newCatchupAt(cs *fake.Clientset, now time.Time) *cronJobCatchup {
-	return &cronJobCatchup{cs: cs, lastCatchup: map[string]string{},
-		now: func() time.Time { return now }}
+	return &cronJobCatchup{cs: cs, now: func() time.Time { return now }}
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +389,7 @@ func TestCronJobCatchupCreateErrorDoesNotArmCap(t *testing.T) {
 	if got := atomic.LoadInt32(&creates); got != 2 {
 		t.Fatalf("expected a create retry on the second run (cap must stay unarmed), got %d attempts", got)
 	}
-	if len(c.lastCatchup) != 0 {
+	if c.lastCatchup.Len() != 0 {
 		t.Fatal("daily cap armed despite the failed create")
 	}
 }
@@ -428,18 +428,17 @@ func TestCronJobCatchupPrunesCapForDeletedCronJob(t *testing.T) {
 	cj := ccCronJob("ops", "nightly", "*/5 * * * *", nil)
 	cs := fake.NewSimpleClientset(cj)
 	c := newCatchup(cs)
-	c.lastCatchup["ops/gone"] = "2000-01-01" // vanished CJ's stale entry
+	c.lastCatchup.Stamp("ops/gone", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)) // vanished CJ's stale entry
 	if err := c.run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.lastCatchup["ops/gone"]; ok {
+	if _, ok := c.lastCatchup.Last("ops/gone"); ok {
 		t.Fatal("cap entry for a deleted CronJob not pruned")
 	}
-	// The live stale CronJob still spawned and re-armed today's cap —
+	// The live stale CronJob still spawned and re-armed the cooldown —
 	// the prune must only drop absent keys.
-	today := time.Now().UTC().Format("2006-01-02")
-	if got := c.lastCatchup["ops/nightly"]; got != today {
-		t.Fatalf("live CronJob's cap entry = %q, want today's %q", got, today)
+	if _, ok := c.lastCatchup.Last("ops/nightly"); !ok {
+		t.Fatal("live CronJob's cooldown entry missing after spawn")
 	}
 }
 
@@ -460,12 +459,13 @@ func TestCronJobCatchupListError(t *testing.T) {
 // capped lazily initializes the daily-cap map — a reconciler built
 // without Setup (e.g. an early test construct) must not panic.
 func TestCronJobCatchupCappedLazyInit(t *testing.T) {
-	c := &cronJobCatchup{} // lastCatchup nil
-	if c.capped("ops/nightly") {
+	c := &cronJobCatchup{}
+	if c.capped("ops/nightly", catchupDedupeAge) {
 		t.Fatal("never-fired cronjob reported as capped")
 	}
-	if c.lastCatchup == nil {
-		t.Fatal("cap map not lazily initialized")
+	c.lastCatchup.Stamp("ops/nightly", time.Now())
+	if !c.capped("ops/nightly", catchupDedupeAge) {
+		t.Fatal("stamped cronjob not reported as capped")
 	}
 }
 
@@ -923,10 +923,11 @@ func TestCronJobCatchupImpossibleScheduleNotStale(t *testing.T) {
 // edits cannot be clobbered. Reports true so the caller skips its
 // own catch-up spawn this cycle (KCM's recovery Job is the catch-up).
 func TestUnfreezeDeadlineStamps(t *testing.T) {
-	cj := ccCronJob("batch", "nightly", "0 0 * * *", nil)
+	cj := ccCronJob("batch", "nightly", "0 * * * *", nil)
+	cj.CreationTimestamp = metav1.NewTime(time.Now().Add(-200 * time.Hour))
 	cs := fake.NewSimpleClientset(cj)
 	c := newCatchup(cs)
-	if !c.unfreezeDeadline(ctx, logr.Discard(), cj, time.Now()) {
+	if patched, _ := c.unfreezeDeadline(ctx, logr.Discard(), cj, time.Now()); !patched {
 		t.Fatal("unfreezeDeadline reported failure on a clean patch")
 	}
 	got, err := cs.BatchV1().CronJobs("batch").Get(ctx, "nightly", metav1.GetOptions{})
@@ -947,7 +948,8 @@ func TestUnfreezeDeadlineStamps(t *testing.T) {
 // sweep retries next cycle) but metered, and the caller still spawns
 // its own catch-up this cycle since the deadline repair never landed.
 func TestUnfreezeDeadlinePatchErrorCounted(t *testing.T) {
-	cj := ccCronJob("batch", "nightly", "0 0 * * *", nil)
+	cj := ccCronJob("batch", "nightly", "0 * * * *", nil)
+	cj.CreationTimestamp = metav1.NewTime(time.Now().Add(-200 * time.Hour))
 	cs := fake.NewSimpleClientset(cj)
 	cs.PrependReactor("patch", "cronjobs",
 		func(ktesting.Action) (bool, runtime.Object, error) {
@@ -956,7 +958,7 @@ func TestUnfreezeDeadlinePatchErrorCounted(t *testing.T) {
 	c := newCatchup(cs)
 	c.queue = "cronjob-catchup"
 	before := testutil.QueueErrorCount(t, "cronjob-catchup")
-	if c.unfreezeDeadline(ctx, logr.Discard(), cj, time.Now()) {
+	if patched, _ := c.unfreezeDeadline(ctx, logr.Discard(), cj, time.Now()); patched {
 		t.Fatal("unfreezeDeadline reported success on a failed patch")
 	}
 	if got := testutil.QueueErrorCount(t, "cronjob-catchup") - before; got != 1 {
@@ -1020,7 +1022,7 @@ func TestCronJobCatchupResourceVersionZero(t *testing.T) {
 	cj := ccCronJob("ops", "nightly", "*/5 * * * *", nil)
 	fakeCS := fake.NewSimpleClientset(cj)
 	rec := &ccRecordingCS{Interface: fakeCS}
-	c := &cronJobCatchup{cs: rec, lastCatchup: map[string]string{}}
+	c := &cronJobCatchup{cs: rec}
 	if err := c.run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1179,7 +1181,7 @@ func TestCronJobCatchupUnfreezeLiveConfirmSkipsStaleCache(t *testing.T) {
 			c := newCatchup(cs)
 			c.queue = "cronjob-catchup"
 			before := testutil.QueueErrorCount(t, "cronjob-catchup")
-			if c.unfreezeDeadline(ctx, logr.Discard(), stale, time.Now()) {
+			if patched, _ := c.unfreezeDeadline(ctx, logr.Discard(), stale, time.Now()); patched {
 				t.Fatal("unfreezeDeadline returned true despite stale-cache skip")
 			}
 			if got := patches.Load(); got != 0 {
@@ -1190,6 +1192,135 @@ func TestCronJobCatchupUnfreezeLiveConfirmSkipsStaleCache(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCronJobCatchupHardeningH28M25M26L13(t *testing.T) {
+	t.Run("CooldownSet dedupe holds across UTC midnight and across multi-day weekly periods (H28)", func(t *testing.T) {
+		// 1) Cross UTC midnight: spawn at 23:50 UTC, TTL-delete Job, sweep at 00:05 UTC -> blocked.
+		t1 := time.Date(2026, 12, 1, 23, 50, 0, 0, time.UTC)
+		cur := t1
+		cj := ccCronJob("ops", "hourly", "0 * * * *", ptr.To(metav1.NewTime(t1.Add(-10*time.Hour))))
+		cj.Spec.StartingDeadlineSeconds = ptr.To(int64(3600))
+		cs := fake.NewSimpleClientset(cj)
+		c := &cronJobCatchup{cs: cs, now: func() time.Time { return cur }}
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := ccJobCount(t, cs, "ops"); n != 1 {
+			t.Fatalf("first spawn count = %d, want 1", n)
+		}
+		jobs, _ := cs.BatchV1().Jobs("ops").List(ctx, metav1.ListOptions{})
+		_ = cs.BatchV1().Jobs("ops").Delete(ctx, jobs.Items[0].Name, metav1.DeleteOptions{})
+
+		cur = t1.Add(15 * time.Minute) // 00:05 UTC next day
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := ccJobCount(t, cs, "ops"); n != 0 {
+			t.Fatalf("spawned duplicate across UTC midnight: %d jobs", n)
+		}
+
+		// 2) Weekly CronJob: TTL-cleaned catch-up Job must not replay after 2 days (< 7d).
+		tWeek := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		curW := tWeek
+		weekly := ccCronJob("ops", "weekly", "0 0 * * 0", ptr.To(metav1.NewTime(tWeek.Add(-30*24*time.Hour))))
+		weekly.Spec.StartingDeadlineSeconds = ptr.To(int64(3600))
+		csW := fake.NewSimpleClientset(weekly)
+		cW := &cronJobCatchup{cs: csW, now: func() time.Time { return curW }}
+		if err := cW.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := ccJobCount(t, csW, "ops"); n != 1 {
+			t.Fatalf("weekly initial spawn = %d, want 1", n)
+		}
+		wJobs, _ := csW.BatchV1().Jobs("ops").List(ctx, metav1.ListOptions{})
+		_ = csW.BatchV1().Jobs("ops").Delete(ctx, wJobs.Items[0].Name, metav1.DeleteOptions{})
+
+		curW = tWeek.Add(2 * 24 * time.Hour)
+		if err := cW.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := ccJobCount(t, csW, "ops"); n != 0 {
+			t.Fatalf("weekly cronjob replayed after 2 days: %d jobs", n)
+		}
+		curW = tWeek.Add(8 * 24 * time.Hour)
+		if err := cW.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := ccJobCount(t, csW, "ops"); n != 1 {
+			t.Fatalf("weekly cronjob did not re-arm after 8 days: %d jobs", n)
+		}
+	})
+
+	t.Run("unfreezeDeadline re-checks missedOver100 live and suppresses unconfirmed gauge (M25)", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		stale := ccCronJob("batch", "caughtup", "0 * * * *", nil)
+		stale.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+		live := stale.DeepCopy()
+		live.Status.LastScheduleTime = &metav1.Time{Time: now.Add(-10 * time.Minute)}
+		cs := fake.NewSimpleClientset(live)
+		// Force watch-cache List (RV="0") to return the stale snapshot without LastScheduleTime.
+		cs.PrependReactor("list", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &batchv1.CronJobList{Items: []batchv1.CronJob{*stale}}, nil
+		})
+		var patches atomic.Int32
+		cs.PrependReactor("patch", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches.Add(1)
+			return false, nil, nil
+		})
+		t.Cleanup(func() {
+			metrics.CronJobTooManyMissedStarts.DeleteLabelValues("batch", "caughtup")
+		})
+		c := newCatchupAt(cs, now)
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if patches.Load() != 0 {
+			t.Fatalf("patches = %d, want 0 when live object already caught up", patches.Load())
+		}
+		if _, ok := testutil.GaugeSeriesValue(t,
+			"node_automation_cronjob_too_many_missed_starts",
+			map[string]string{"namespace": "batch", "cronjob": "caughtup"}); ok {
+			t.Fatal("pre-confirm gauge series emitted despite live caught-up object")
+		}
+	})
+
+	t.Run("maintenance mutex vetoes unfreeze and catch-up spawn via heal.Allowed (M26)", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		cordonedNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "maint-node"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		cj := ccCronJob("ops", "nightly", "0 * * * *", nil)
+		cj.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+		cs := fake.NewSimpleClientset(cordonedNode, cj)
+		c := &cronJobCatchup{
+			cs: cs, dyn: testutil.NewDynamicClient(), verdict: &maintenance.Verdict{},
+			now: func() time.Time { return now },
+		}
+		if err := c.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotCJ, _ := cs.BatchV1().CronJobs("ops").Get(ctx, "nightly", metav1.GetOptions{})
+		if gotCJ.Spec.StartingDeadlineSeconds != nil {
+			t.Fatal("unfreeze mutated CronJob despite active maintenance mutex")
+		}
+		if n := ccJobCount(t, cs, "ops"); n != 0 {
+			t.Fatalf("spawned %d catch-up jobs despite active maintenance mutex", n)
+		}
+	})
+
+	t.Run("zero Next(missed) on >5y leap-year gap does not overflow 2*period (L13)", func(t *testing.T) {
+		// 2096-02-29 -> 2100 is NOT a leap year, so next Feb 29 is 2104 (8y > 5y robfig/cron cap -> Next returns zero).
+		now := time.Date(2096, 3, 1, 0, 0, 0, 0, time.UTC)
+		last := metav1.NewTime(time.Date(2092, 2, 29, 0, 0, 0, 0, time.UTC))
+		cj := ccCronJob("ops", "leap", "0 0 29 2 *", &last)
+		c := newCatchupAt(fake.NewSimpleClientset(cj), now)
+		stale, ok := c.stale(logr.Discard(), cj)
+		if !ok || !stale {
+			t.Fatalf("stale = (%v,%v), want (true,true) without time.Duration overflow", stale, ok)
+		}
+	})
 }
 
 // Package-wide test context shared by this package's _test files.

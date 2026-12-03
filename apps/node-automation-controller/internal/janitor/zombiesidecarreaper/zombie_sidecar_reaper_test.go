@@ -20,8 +20,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -1047,6 +1049,138 @@ func TestZombieSidecarEdgeGuards(t *testing.T) {
 			t.Fatalf("pod %s was falsely reaped", keep)
 		}
 	}
+}
+
+func TestZombieSidecarHardeningH23H24M27M28(t *testing.T) {
+	t.Run("dry-run/self-heal suppressed pod skips shutdown POST and cap (H23)", func(t *testing.T) {
+		pDisabled := zsrPod("jobs", "aaa-disabled", 10*time.Minute, 0)
+		pDisabled.Annotations = map[string]string{"passiontech.dev/self-heal": "disabled"}
+		pDisabled.Status.PodIP = "10.0.0.10"
+		pEnabled := zsrPod("jobs", "bbb-enabled", 10*time.Minute, 0)
+		pEnabled.Status.PodIP = "10.0.0.11"
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "jobs", Name: "job-x"},
+			Status:     batchv1.JobStatus{Succeeded: 1},
+		}
+		cs := fake.NewSimpleClientset(pDisabled, pEnabled, job)
+		probe := &zsrShutdownProbe{}
+		r := zsrReaper(cs, probe)
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(probe.calls) != 1 || probe.calls[0] != "10.0.0.11" {
+			t.Fatalf("shutdown calls = %v, want only [10.0.0.11]", probe.calls)
+		}
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExists(t, cs, "jobs", "aaa-disabled") {
+			t.Fatal("disabled zombie pod was unexpectedly deleted")
+		}
+		if testutil.PodExists(t, cs, "jobs", "bbb-enabled") {
+			t.Fatal("enabled zombie pod was not reaped on cycle 2")
+		}
+	})
+
+	t.Run("zombieSidecarHTTPClient blocks HTTP redirects (H24)", func(t *testing.T) {
+		targetHits := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer redir.Close()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, redir.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := zombieSidecarHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("status = %d, want 302", resp.StatusCode)
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target was requested %d times, want 0", targetHits)
+		}
+	})
+
+	t.Run("context.Canceled on job lookup does not increment error metric (M27)", func(t *testing.T) {
+		const q = "zsr-m27-cancel"
+		metrics.PredeclareQueue(q)
+		errCount := func() float64 {
+			fams, err := ctrlmetrics.Registry.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range fams {
+				if f.GetName() != "shell_operator_hook_run_errors_total" {
+					continue
+				}
+				for _, m := range f.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "queue" && lp.GetValue() == q {
+							return m.GetCounter().GetValue()
+						}
+					}
+				}
+			}
+			return 0
+		}
+		before := errCount()
+		p := zsrPod("jobs", "z-cancel", 10*time.Minute, 0)
+		cs := fake.NewSimpleClientset(p)
+		cs.PrependReactor("get", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, context.Canceled
+		})
+		r := &zombieSidecarReaper{cs: cs, queue: q, now: time.Now, poked: map[string]bool{}}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if r.jobAllowsReap(cctx, p) {
+			t.Fatal("expected fail-closed false on canceled context")
+		}
+		if got := errCount(); got != before {
+			t.Fatalf("errors metric changed from %v to %v on context.Canceled", before, got)
+		}
+	})
+
+	t.Run("shared census sweep reads pods through ListPodsOrCensus (M28/R3b)", func(t *testing.T) {
+		zombie := zsrPod("jobs", "census-zombie", 10*time.Minute, 0)
+		nonJob := zsrPod("jobs", "non-job-pod", 10*time.Minute, 0)
+		delete(nonJob.Labels, batchv1JobNameLabel)
+		nonJob.OwnerReferences = nil
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "jobs", Name: "job-x"},
+			Status:     batchv1.JobStatus{Succeeded: 1},
+		}
+		cs := fake.NewSimpleClientset(zombie, nonJob, job)
+		probe := &zsrShutdownProbe{}
+		census := kube.NewSharedCensus(time.Minute)
+		r := &zombieSidecarReaper{
+			cs: cs, census: census, now: time.Now,
+			shutdownFn: probe.fn, poked: map[string]bool{},
+		}
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(probe.calls) != 1 || probe.calls[0] != "10.0.0.9" {
+			t.Fatalf("cycle 1 calls = %v, want [10.0.0.9]", probe.calls)
+		}
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.PodExists(t, cs, "jobs", "census-zombie") {
+			t.Fatal("census-backed zombie pod was not reaped")
+		}
+		if !testutil.PodExists(t, cs, "jobs", "non-job-pod") {
+			t.Fatal("non-job pod was falsely reaped")
+		}
+	})
 }
 
 // Package-wide test context shared by this package's _test files.

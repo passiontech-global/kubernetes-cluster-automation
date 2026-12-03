@@ -374,11 +374,16 @@ func TestDeadNodeSweeperFenceAgentsCR(t *testing.T) {
 // evidence — a name-equality-only match misses the fencing proof.
 func TestDeadNodeSweeperRemediationCRNameVariants(t *testing.T) {
 	t.Run("template-suffixed CR name", func(t *testing.T) {
+		cr := selfNodeRemediation("medik8s", "w1-snr-template")
+		cr.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "remediation.medik8s.io/v1alpha1",
+			Kind:       "NodeHealthCheck",
+			Name:       "nhc-workers",
+		}})
 		cs := fake.NewSimpleClientset(
 			testutil.Node("w1", corev1.ConditionFalse, nil),
 			stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute))
-		dyn := deadNodeDynFake(
-			selfNodeRemediation("medik8s", "w1-snr-template"))
+		dyn := deadNodeDynFake(cr)
 		s := deadNodeSweeperFor(cs, dyn, nil)
 
 		if err := s.run(ctx); err != nil {
@@ -855,7 +860,7 @@ func TestDeadNodeSweeperRemediationCRDMissing(t *testing.T) {
 				}, "")
 		})
 	s := deadNodeSweeperFor(fake.NewSimpleClientset(), dyn, nil)
-	fenced, err := s.hasRemediationCR(ctx, "w1", &remediationCache{}, nil)
+	fenced, err := s.hasRemediationCR(ctx, testutil.Node("w1", corev1.ConditionFalse, nil), &remediationCache{}, nil)
 	if err != nil || fenced {
 		t.Fatalf("missing CRD must read as no-evidence, got fenced=%v err=%v", fenced, err)
 	}
@@ -1434,8 +1439,16 @@ func TestDeadNodeSweeperStatefulHoldersFieldSelector(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "spec.nodeName=w1,status.phase!=Failed,status.phase!=Succeeded"
-	if len(selectors) != 2 || selectors[0] != want || selectors[1] != want {
-		t.Fatalf("pod list selectors = %v, want [%q, %q]", selectors, want, want)
+	if len(selectors) != 1 || selectors[0] != want {
+		t.Fatalf("pod list selectors = %v, want single-pass [%q]", selectors, want)
+	}
+	// Fallback path (direct nodeHasStatefulHolders call without precomputed signals)
+	// must also use the same FieldSelector.
+	if _, err := s.nodeHasStatefulHolders(ctx, "w1", &volumeAttachmentCache{}, &pvcCache{}, &pvCache{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(selectors) != 2 || selectors[1] != want {
+		t.Fatalf("fallback pod list selectors = %v, want [%q, %q]", selectors, want, want)
 	}
 }
 
@@ -1666,4 +1679,138 @@ func TestDeadNodeSweeperDryRunAndSelfHealDisabled(t *testing.T) {
 			t.Fatal("w-disabled was tainted despite passiontech.dev/self-heal=disabled")
 		}
 	})
+}
+
+func TestDeadNodeSweeperFenceNodeLiveReadyAbortC2(t *testing.T) {
+	// Node appears NotReady in the cached nodeReader snapshot, but live Get
+	// sees Ready=True — fenceNode must abort without stamping out-of-service.
+	cachedNode := testutil.Node("w1", corev1.ConditionFalse, nil)
+	liveNode := testutil.Node("w1", corev1.ConditionTrue, nil)
+	cs := fake.NewSimpleClientset(
+		liveNode,
+		stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+	)
+	dyn := deadNodeDynFake(selfNodeRemediation("medik8s", "w1"))
+	s := deadNodeSweeperFor(cs, dyn, nil)
+	s.nodeReader = &staticNodeReader{nodes: []corev1.Node{*cachedNode}}
+
+	if err := s.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+		t.Fatal("fenceNode stamped out-of-service despite live NodeReady=True")
+	}
+}
+
+type staticNodeReader struct {
+	nodes []corev1.Node
+}
+
+func (r *staticNodeReader) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	nl, ok := list.(*corev1.NodeList)
+	if !ok {
+		return fmt.Errorf("unexpected list type %T", list)
+	}
+	nl.Items = slices.Clone(r.nodes)
+	return nil
+}
+
+func TestDeadNodeSweeperRemediationCRHardeningH30(t *testing.T) {
+	t.Run("unannotated non-NHC prefix CR from deleted longer node does not match", func(t *testing.T) {
+		cr := selfNodeRemediation("medik8s", "w1-gpu")
+		cs := fake.NewSimpleClientset(
+			testutil.Node("w1", corev1.ConditionFalse, nil),
+			stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+		)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(cr), nil)
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("unannotated non-NHC prefix CR fenced shorter node")
+		}
+	})
+
+	t.Run("stale Succeeded CR older than 90m is rejected", func(t *testing.T) {
+		now := time.Now()
+		cr := testutil.Unstructured(selfNodeRemediationGVR.GroupVersion().WithKind("SelfNodeRemediation"),
+			"medik8s", "w1", map[string]any{
+				"status": map[string]any{
+					"conditions": []any{map[string]any{
+						"type":               "Succeeded",
+						"status":             "True",
+						"lastTransitionTime": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+					}},
+				},
+			})
+		cs := fake.NewSimpleClientset(
+			testutil.Node("w1", corev1.ConditionFalse, nil),
+			stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+		)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(cr), nil)
+		s.now = func() time.Time { return now }
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("stale >90m Succeeded CR must not fence node")
+		}
+	})
+
+	t.Run("Succeeded CR predating current NotReady transition is rejected", func(t *testing.T) {
+		now := time.Now()
+		n := testutil.Node("w1", corev1.ConditionFalse, nil)
+		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-20 * time.Minute))
+		cr := testutil.Unstructured(selfNodeRemediationGVR.GroupVersion().WithKind("SelfNodeRemediation"),
+			"medik8s", "w1", map[string]any{
+				"status": map[string]any{
+					"conditions": []any{map[string]any{
+						"type":               "Succeeded",
+						"status":             "True",
+						"lastTransitionTime": now.Add(-45 * time.Minute).UTC().Format(time.RFC3339),
+					}},
+				},
+			})
+		cs := fake.NewSimpleClientset(n, stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute))
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(cr), nil)
+		s.now = func() time.Time { return now }
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("CR from prior outage before current NotReady window must not fence node")
+		}
+	})
+}
+
+func TestDeadNodeSweeperSkipGaugePreservedOnCapAndErrorM31(t *testing.T) {
+	testutil.CleanupMetric(t, metrics.DeadNodeUnfencedStatefulSkipped, "w2")
+
+	// w2 is skipped on sweep 1 due to stateful holder, setting the skip gauge.
+	// On sweep 2, w1 hits deadNodeCap=1 ahead of w2; w2's skip gauge must stay 1.
+	cs := fake.NewSimpleClientset(
+		unknownNode("w2", 45*time.Minute),
+		stsOwnedTerminatingPod("db", "pg-0", "w2", 20*time.Minute),
+	)
+	s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+	if err := s.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ptestutil.ToFloat64(metrics.DeadNodeUnfencedStatefulSkipped.WithLabelValues("w2")); got != 1 {
+		t.Fatalf("sweep 1 skip gauge = %v, want 1", got)
+	}
+
+	// Add w1 (stateless, fenced first in sorted order, exhausting cap=1).
+	if _, err := cs.CoreV1().Nodes().Create(ctx, unknownNode("w1", 45*time.Minute), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Pods("apps").Create(ctx, stuckTerminatingPod("apps", "p1", "w1", 20*time.Minute), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ptestutil.ToFloat64(metrics.DeadNodeUnfencedStatefulSkipped.WithLabelValues("w2")); got != 1 {
+		t.Fatalf("sweep 2 skip gauge = %v after cap hit on w1, want 1", got)
+	}
 }

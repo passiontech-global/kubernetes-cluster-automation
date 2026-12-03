@@ -706,9 +706,10 @@ func TestOrphanWorkspacePVCReaper(t *testing.T) {
 	dyn := fjjDynFake(
 		// pr-live is non-terminal (no condition) — its PVC stays.
 		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-live", "", 0),
-		// pr-done is terminal but still inside the run TTL — the
-		// workspace is already dead weight and goes now.
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-done", "True", 30*time.Minute),
+		// pr-done is terminal (>= 6h ago, still inside 24h run TTL) — goes now.
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-done", "True", 8*time.Hour),
+		// pr-recent-done completed only 30m ago — its 8h-old PVC must stay within workspacePVCMinAge (L13).
+		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-recent-done", "True", 30*time.Minute),
 	)
 	// Already terminating → skipped, not re-deleted.
 	terminating := fjjWorkspacePVC("cicd", "pvc-terminating", 8*time.Hour,
@@ -720,9 +721,12 @@ func TestOrphanWorkspacePVCReaper(t *testing.T) {
 		// Owner gone from the API server → delete.
 		fjjWorkspacePVC("cicd", "pvc-owner-gone", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
-		// Owner exists but terminal → delete.
+		// Owner exists and finished >=6h ago → delete.
 		fjjWorkspacePVC("cicd", "pvc-owner-terminal", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-done")}, nil),
+		// Owner finished 30m ago despite 8h-old PVC → keep (L13).
+		fjjWorkspacePVC("cicd", "pvc-owner-recent-terminal", 8*time.Hour,
+			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-recent-done")}, nil),
 		// Owner live and non-terminal → keep.
 		fjjWorkspacePVC("cicd", "pvc-owner-live", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-live")}, nil),
@@ -772,7 +776,7 @@ func TestOrphanWorkspacePVCReaper(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"pvc-owner-live", "pvc-job-live", "pvc-mounted",
+		"pvc-owner-live", "pvc-owner-recent-terminal", "pvc-job-live", "pvc-mounted",
 		"pvc-young", "pvc-plain", "pvc-terminating"} {
 		if !fjjPVCExists(t, cs, "cicd", name) {
 			t.Fatalf("pvc %s must survive", name)

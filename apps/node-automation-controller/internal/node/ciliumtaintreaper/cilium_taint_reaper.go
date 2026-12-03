@@ -18,21 +18,27 @@
 package ciliumtaintreaper
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -40,6 +46,9 @@ import (
 
 type ciliumTaintReaper struct {
 	cs kubernetes.Interface
+	// queue is the module's ops name — stamped from Deps.Name for
+	// IncError accounting on tolerated per-node failures.
+	queue string
 	// nodeReader is the informer-backed node read — the sweep's
 	// whole-cluster census rides the Node watch this reconciler
 	// already registers; UntaintNode still re-Gets on the direct
@@ -70,13 +79,43 @@ var nodeSweepRequests = shared.SweepRequests("cilium-taint-reaper-sweep")
 // panics a hard assertion — a non-Pod carries no verdict signal.
 var ciliumPodSweepRequests handler.MapFunc = func(_ context.Context, o client.Object) []reconcile.Request {
 	pod, ok := o.(*corev1.Pod)
-	if !ok {
-		return nil
-	}
-	if pod.Spec.NodeName == "" {
-		return nil // unscheduled pod carries no verdict signal
+	if !ok || !isCiliumAgentPod(pod) || pod.Spec.NodeName == "" {
+		return nil // non-cilium or unscheduled pod carries no verdict signal
 	}
 	return shared.FixedSweepRequest("cilium-taint-reaper-sweep")
+}
+
+func isCiliumAgentPod(pod *corev1.Pod) bool {
+	return pod != nil && pod.Namespace == "kube-system" && pod.Labels["k8s-app"] == "cilium"
+}
+
+// ciliumPodChanges scopes the Pod watch to kube-system k8s-app=cilium pods
+// and drops updates that do not change agent readiness or node assignment (M33).
+var ciliumPodChanges = predicate.Funcs{
+	CreateFunc: func(e event.CreateEvent) bool {
+		pod, ok := e.Object.(*corev1.Pod)
+		return ok && isCiliumAgentPod(pod)
+	},
+	DeleteFunc: func(e event.DeleteEvent) bool {
+		pod, ok := e.Object.(*corev1.Pod)
+		return ok && isCiliumAgentPod(pod)
+	},
+	GenericFunc: func(e event.GenericEvent) bool {
+		pod, ok := e.Object.(*corev1.Pod)
+		return ok && isCiliumAgentPod(pod)
+	},
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldPod, okOld := e.ObjectOld.(*corev1.Pod)
+		newPod, okNew := e.ObjectNew.(*corev1.Pod)
+		if !okOld || !okNew {
+			return false
+		}
+		if !isCiliumAgentPod(newPod) && !isCiliumAgentPod(oldPod) {
+			return false
+		}
+		return ciliumPodHealthy(oldPod) != ciliumPodHealthy(newPod) ||
+			oldPod.Spec.NodeName != newPod.Spec.NodeName
+	},
 }
 
 // ciliumTaintChanges is the Node watch predicate — the bash jqFilter:
@@ -92,7 +131,7 @@ func newReaper(d shared.Deps) *ciliumTaintReaper {
 	if kube.KubeSystemPodInformerEnabled() {
 		podReader = cached
 	}
-	return &ciliumTaintReaper{cs: d.CS, nodeReader: cached, podReader: podReader}
+	return &ciliumTaintReaper{cs: d.CS, queue: d.Name, nodeReader: cached, podReader: podReader}
 }
 
 func Setup(d shared.Deps) error {
@@ -117,10 +156,11 @@ func Setup(d shared.Deps) error {
 				builder.WithPredicates(ciliumTaintChanges))
 		if kube.KubeSystemPodInformerEnabled() {
 			// Also react when a node's cilium pod flips Ready/not-Ready.
-			// The pod informer is already scoped to kube-system +
-			// k8s-app=cilium (manager cache options) and only exists
-			// when startup SSAR proved kube-system pods list+watch RBAC.
-			b = b.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(ciliumPodSweepRequests))
+			// Predicated to kube-system + k8s-app=cilium so unrelated
+			// kube-system pods (e.g. CoreDNS) never trigger sweeps (M33).
+			b = b.Watches(&corev1.Pod{},
+				handler.EnqueueRequestsFromMapFunc(ciliumPodSweepRequests),
+				builder.WithPredicates(ciliumPodChanges))
 		}
 		return b.Complete(shared.CountReconcile(d.Name, r.Reconcile))
 	})
@@ -192,6 +232,8 @@ func (r *ciliumTaintReaper) Reconcile(ctx context.Context, _ reconcile.Request) 
 	}
 
 	reaped := 0
+	var untaintErrs []error
+	queueName := cmp.Or(r.queue, "cilium-taint-reaper")
 	for _, node := range tainted {
 		onNode := podsByNode[node.Name]
 		if len(onNode) == 0 {
@@ -225,12 +267,22 @@ func (r *ciliumTaintReaper) Reconcile(ctx context.Context, _ reconcile.Request) 
 			// sweep re-evaluates on fresher cache.
 			live, err := r.cs.CoreV1().Pods(healthy.Namespace).
 				Get(ctx, healthy.Name, metav1.GetOptions{})
-			if err != nil || live.UID != healthy.UID || !ciliumPodHealthy(live) {
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					metrics.IncError(queueName)
+					log.Error(err, "live agent pod get failed — taint kept",
+						"node", node.Name, "pod", healthy.Name)
+				} else {
+					log.Info("SKIP: live agent pod vanished — taint kept",
+						"node", node.Name, "pod", healthy.Name)
+				}
+				continue
+			}
+			if live.UID != healthy.UID || !ciliumPodHealthy(live) {
 				log.Info("SKIP: live agent diverged from cached verdict -> taint kept",
 					"node", node.Name, "pod", healthy.Name,
-					"getErr", err != nil,
-					"uidMatch", err == nil && live.UID == healthy.UID,
-					"healthy", err == nil && ciliumPodHealthy(live))
+					"uidMatch", live.UID == healthy.UID,
+					"healthy", ciliumPodHealthy(live))
 				continue
 			}
 			log.Info("REAP: agent healthy but stale taint -> removing",
@@ -243,8 +295,14 @@ func (r *ciliumTaintReaper) Reconcile(ctx context.Context, _ reconcile.Request) 
 				return kube.UntaintNode(ctx, r.cs, node.Name, kube.TaintCiliumAgentNotReady)
 			})
 			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("remove taint %s on node %s: %w",
-					kube.TaintCiliumAgentNotReady, node.Name, err)
+				if apierrors.IsNotFound(err) {
+					log.Info("SKIP: node vanished before untaint", "node", node.Name)
+					continue
+				}
+				log.Error(err, "remove taint failed — continuing sweep", "node", node.Name)
+				untaintErrs = append(untaintErrs, fmt.Errorf("remove taint %s on node %s: %w",
+					kube.TaintCiliumAgentNotReady, node.Name, err))
+				continue
 			}
 			if executed {
 				reaped++
@@ -260,6 +318,9 @@ func (r *ciliumTaintReaper) Reconcile(ctx context.Context, _ reconcile.Request) 
 		}
 	}
 	log.Info("sweep done", "reaped", reaped, "nodes", len(nodes))
+	if len(untaintErrs) > 0 {
+		return ctrl.Result{}, errors.Join(untaintErrs...)
+	}
 	return res, nil
 }
 
