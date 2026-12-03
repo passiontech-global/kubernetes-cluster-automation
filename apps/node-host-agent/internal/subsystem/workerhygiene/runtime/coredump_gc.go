@@ -108,9 +108,7 @@ func (c *CoredumpGCCheck) coredumpGC() {
 }
 
 // podDeclaresEphemeralStorage reports whether ANY container of the
-// pod (init + regular) pins a limits.ephemeral-storage value — the
-// pods the writable-layer scan may legitimately leave alone (their
-// writable layers are already bounded by the kubelet eviction chain).
+// pod (init + regular) pins a limits.ephemeral-storage value.
 func podDeclaresEphemeralStorage(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
@@ -119,6 +117,17 @@ func podDeclaresEphemeralStorage(pod *corev1.Pod) bool {
 		if _, ok := pod.Spec.InitContainers[i].Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
 			return true
 		}
+	}
+	return podRegularContainerDeclaresEphemeralStorage(pod)
+}
+
+// podRegularContainerDeclaresEphemeralStorage reports whether ANY regular
+// (non-init) container of the pod pins a limits.ephemeral-storage bound —
+// an init container's bound must not exempt unbounded regular containers in
+// writable-layer-scan.
+func podRegularContainerDeclaresEphemeralStorage(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
 	}
 	for i := range pod.Spec.Containers {
 		if _, ok := pod.Spec.Containers[i].Resources.Limits[corev1.ResourceEphemeralStorage]; ok {

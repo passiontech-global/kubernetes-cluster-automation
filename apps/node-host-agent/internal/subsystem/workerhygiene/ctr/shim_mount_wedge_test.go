@@ -444,3 +444,172 @@ func TestShimMountWedgeMultiHolderFailedUmountAndPIDReuse(t *testing.T) {
 		}
 	})
 }
+
+func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
+	t.Run("realistic_shared_host_mnt_ns_never_matches_or_sigkills_healthy_shims", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		// Leave e.SDReply["umount"] unset so umount -l fails — healthy shims must still NEVER be killed.
+
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+
+		liveUID := wdepstest.UIDA
+		livePod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "cilium-pod", Namespace: "kube-system", UID: types.UID(liveUID)},
+		}
+		liveMount := filepath.Join(e.KubepodsDir, liveUID, "volumes", "kubernetes.io~empty-dir", "cilium")
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-hostns", "volumes", "kubernetes.io~empty-dir", "tmp")
+		sharedMountinfo := strings.Join([]string{miLine(liveMount), miLine(deadMount)}, "\n") + "\n"
+		writeMountinfo(t, e, []string{miLine(liveMount), miLine(deadMount)})
+
+		// Realistic Linux shims: every healthy shim shares /proc/1/ns/mnt and has
+		// the identical /proc/<pid>/mountinfo containing deadMount, while holding
+		// fds only to its own live pod mount.
+		for _, pid := range []int{42001, 42002} {
+			setupPinningProc(t, e, pid, "containerd-shim", "S",
+				"0::/system.slice/k0sworker.service\n",
+				"Uid:\t0\t0\t0\t0\n",
+				liveMount, sharedMountinfo)
+			if err := os.MkdirAll(filepath.Join(e.ProcDir, strconv.Itoa(pid), "ns"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, strconv.Itoa(pid), "ns", "mnt")); err != nil {
+				t.Fatal(err)
+			}
+			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "cmdline"),
+				"containerd-shim-runc-v2\x00-id\x00"+strings.Repeat(strconv.Itoa(pid%10), 64)+"\x00")
+		}
+
+		for range 3 {
+			runMountinfoCycle(e, true, livePod)
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("healthy host-mnt-ns shims were SIGKILLed: %+v", e.Kills)
+		}
+		if e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("healthy host-mnt-ns shims triggered false LatchPodTeardownWedged")
+		}
+		if e.SDRan("umount") {
+			t.Fatal("unpinned dead mount triggered premature umount -l")
+		}
+	})
+
+	t.Run("private_mnt_ns_shim_still_detected_via_proc_mountinfo", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		e.SDReply.Set("umount", "")
+
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026531840]", filepath.Join(e.ProcDir, "1", "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-privns", "volumes", "kubernetes.io~empty-dir", "data")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 42010, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			"", miLine(deadMount))
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "42010", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("mnt:[4026539999]", filepath.Join(e.ProcDir, "42010", "ns", "mnt")); err != nil {
+			t.Fatal(err)
+		}
+
+		runMountinfoCycle(e, true)
+		if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) || !e.SDRan("umount") {
+			t.Fatalf("private mnt-ns shim pinning dead mount was not remediated; latch=%v sd=%v",
+				e.H.State.Exists(latchdefs.LatchPodTeardownWedged), e.SDCmds)
+		}
+	})
+
+	t.Run("live_pod_shim_never_sigkilled_and_hostexec_nil_blocks_sigkill", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		liveUID := wdepstest.UIDA
+		liveSID := strings.Repeat("a", 64)
+		livePod := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "default", UID: types.UID(liveUID)},
+		}
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-pinned-by-live", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+
+		setupPinningProc(t, e, 42020, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount, "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "42020", "cmdline"),
+			"containerd-shim-runc-v2\x00-id\x00"+liveSID+"\x00")
+
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{livePod},
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{
+					liveUID: {{ID: liveSID, UID: liveUID, PID: 42020, Live: true}},
+				}, true
+			},
+		})
+		if len(e.Kills) != 0 {
+			t.Fatalf("live-pod shim was SIGKILLed: %+v", e.Kills)
+		}
+
+		// Also verify HostExec == nil never escalates to SIGKILL even for a dead-pod shim.
+		e2 := fixture(t)
+		e2.H.Cfg.ConsecNeeded = 1
+		e2.H.Cfg.HostExec = nil
+		deadMount2 := filepath.Join(e2.KubepodsDir, "dead-pod-no-hx", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e2, []string{miLine(deadMount2)})
+		setupPinningProc(t, e2, 42021, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n",
+			"Uid:\t0\t0\t0\t0\n",
+			deadMount2, "")
+		runMountinfoCycle(e2, true)
+		if len(e2.Kills) != 0 {
+			t.Fatalf("SIGKILL ran when HostExec == nil: %+v", e2.Kills)
+		}
+	})
+
+	t.Run("per_mount_confirm_marker_does_not_leak_across_distinct_mounts", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 2
+		e.SDReply.Set("umount", "")
+
+		deadA := filepath.Join(e.KubepodsDir, "dead-a", "volumes", "kubernetes.io~empty-dir", "c")
+		deadB := filepath.Join(e.KubepodsDir, "dead-b", "volumes", "kubernetes.io~empty-dir", "c")
+
+		// Cycle 1: mount A pinned -> pending only.
+		writeMountinfo(t, e, []string{miLine(deadA)})
+		setupPinningProc(t, e, 42030, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n", deadA, "")
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("mount A acted on cycle 1")
+		}
+
+		// Cycle 2: mount A gone, brand-new mount B appears -> must NOT act immediately!
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "42030"))
+		writeMountinfo(t, e, []string{miLine(deadB)})
+		setupPinningProc(t, e, 42031, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n", deadB, "")
+		runMountinfoCycle(e, true)
+		if e.SDRan("umount") || e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("mount B inherited mount A's confirmation streak")
+		}
+
+		// Cycle 3: mount B still pinned -> now confirmed!
+		runMountinfoCycle(e, true)
+		if !e.SDRan("umount -l "+deadB) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatalf("mount B not confirmed on cycle 2 of its own sighting; sd=%v", e.SDCmds)
+		}
+	})
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -33,7 +34,7 @@ func (c *RunTmpfsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckRunTmpfs) {
 		return
 	}
-	if !c.runTmpfsGuard(ctx) {
+	if !c.runTmpfsGuardWithEnv(ctx, e) {
 		c.d.CycleResult(wdeps.CheckRunTmpfs, "inconclusive")
 		return
 	}
@@ -64,6 +65,10 @@ const (
 // device cannot be stat'd — the mount-boundary check is the guard's
 // precondition). The caller owns the single CycleResult bump.
 func (c *RunTmpfsCheck) runTmpfsGuard(ctx context.Context) bool {
+	return c.runTmpfsGuardWithEnv(ctx, nil)
+}
+
+func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.CycleEnv) bool {
 	used, ok := c.d.DiskMaxUsageRatio(c.d.Cfg.Disk.HostRunDir)
 	if !ok {
 		return true // unmeasurable — keep the last ratio, never act blind
@@ -166,7 +171,7 @@ func (c *RunTmpfsCheck) runTmpfsGuard(ctx context.Context) bool {
 				return nil //nolint:nilerr // stat failures or single-file bind mounts skip the entry, never fatal
 			}
 			if !openFDsDone {
-				openFDs, openFDsOK = c.runTmpfsOpenFDs()
+				openFDs, openFDsOK = c.runTmpfsOpenFDsWithEnv(e)
 				openFDsDone = true
 			}
 			if !openFDsOK {
@@ -229,44 +234,68 @@ type fdID struct {
 // the old nil-map fail-open deleted .tmp files it could not prove
 // were orphaned.
 func (c *RunTmpfsCheck) runTmpfsOpenFDs() (map[fdID]struct{}, bool) {
-	pids, err := c.d.Proc.PIDs()
-	if err != nil {
-		return nil, false
-	}
+	return c.runTmpfsOpenFDsWithEnv(nil)
+}
+
+func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]struct{}, bool) {
 	set := make(map[fdID]struct{})
 	readOK := 0
 	nonENOENT := false
-	for _, pid := range pids {
-		fdDir := c.d.Proc.File(pid, "fd")
-		fds, rerr := os.ReadDir(fdDir)
-		if rerr != nil {
-			if !os.IsNotExist(rerr) {
+	statFD := func(fdDir, fdName string) {
+		// Stat the fd PATH, not its readlink target: the magic
+		// link resolves to the file the fd actually holds —
+		// including unlinked names whose target path no longer
+		// exists (the exact case this guard exists for).
+		tfi, serr := os.Stat(filepath.Join(fdDir, fdName))
+		if serr != nil {
+			if !procfs.IsGone(serr) {
 				nonENOENT = true
 			}
-			continue // raced exit — normal, never fatal
+			return
 		}
-		readOK++
-		for _, fd := range fds {
-			// Stat the fd PATH, not its readlink target: the magic
-			// link resolves to the file the fd actually holds —
-			// including unlinked names whose target path no longer
-			// exists (the exact case this guard exists for).
-			tfi, serr := os.Stat(filepath.Join(fdDir, fd.Name()))
-			if serr != nil {
-				if !os.IsNotExist(serr) {
+		if tst, tok := tfi.Sys().(*syscall.Stat_t); tok { // os stat results expose syscall.Stat_t, not unix.Stat_t
+			set[fdID{dev: tst.Dev, ino: tst.Ino}] = struct{}{}
+		}
+	}
+	var pidCount int
+	if e != nil && e.MemoPodCgroup {
+		snap := c.d.CycleProcFDs(e)
+		if !snap.OK || snap.NonGone {
+			return nil, false
+		}
+		pidCount = len(snap.ByPID)
+		for pid, entries := range snap.ByPID {
+			readOK++
+			fdDir := c.d.Proc.File(pid, "fd")
+			for _, ent := range entries {
+				statFD(fdDir, ent.FDName)
+			}
+		}
+	} else {
+		pids, err := c.d.Proc.PIDs()
+		if err != nil {
+			return nil, false
+		}
+		pidCount = len(pids)
+		for _, pid := range pids {
+			fdDir := c.d.Proc.File(pid, "fd")
+			fds, rerr := os.ReadDir(fdDir)
+			if rerr != nil {
+				if !procfs.IsGone(rerr) {
 					nonENOENT = true
 				}
-				continue
+				continue // raced exit — normal, never fatal
 			}
-			if tst, tok := tfi.Sys().(*syscall.Stat_t); tok { // os stat results expose syscall.Stat_t, not unix.Stat_t
-				set[fdID{dev: tst.Dev, ino: tst.Ino}] = struct{}{}
+			readOK++
+			for _, fd := range fds {
+				statFD(fdDir, fd.Name())
 			}
 		}
 	}
 	// Any non-ENOENT fd read error (or every fd dir unreadable) yields an
 	// incomplete open-fd set that could falsely unlink a live spool file:
 	// fail closed.
-	if nonENOENT || (len(pids) > 0 && readOK == 0) {
+	if nonENOENT || (pidCount > 0 && readOK == 0) {
 		return nil, false
 	}
 	return set, true

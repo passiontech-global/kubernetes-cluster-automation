@@ -98,15 +98,19 @@ func TestCiliumInitGatedAndUnreachable(t *testing.T) {
 }
 
 // TestCiliumInitNoTasksResets: no cilium-agent container → nothing to
-// wedge, the streak clears.
+// wedge, the streak and latch clear (L10).
 func TestCiliumInitNoTasksResets(t *testing.T) {
 	e := fixture(t)
 	e.UnixBody = []byte(`reserved:init`)
+	e.H.State.Enter(latchdefs.LatchCiliumInitStuck, "stale")
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Fails = 5
 	c.Run(context.Background(), initCycle(true))
-	if c.Fails != 5 {
-		t.Fatalf("Fails=%d want 5 — the no-agent branch stands down without clearing evidence", c.Fails)
+	if c.Fails != 0 {
+		t.Fatalf("Fails=%d want 0 on zero-container clear", c.Fails)
+	}
+	if e.H.State.Exists(latchdefs.LatchCiliumInitStuck) {
+		t.Fatal("LatchCiliumInitStuck not cleared on zero-container path")
 	}
 }
 
@@ -176,5 +180,44 @@ func TestCiliumInitDeadTaskNoKill(t *testing.T) {
 	}
 	if !strings.Contains(e.LogLines(t), "no running task to kill") {
 		t.Fatalf("missing no-kill line:\n%s", e.LogLines(t))
+	}
+}
+
+func TestCiliumH11RefusesRecycledPIDAndWrongCgroup(t *testing.T) {
+	// Wrong cgroup (PID recycled onto non-container process) -> refuse SIGKILL.
+	e := fixture(t)
+	e.MkCiliumTask(t, 9430)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9430", "cgroup"), "0::/system.slice/unrelated.service\n")
+	e.UnixBody = []byte(`reserved:init`)
+	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
+	c.Run(context.Background(), initCycle(true))
+	c.Run(context.Background(), initCycle(true))
+	if len(e.Kills) != 0 {
+		t.Fatalf("SIGKILLed PID whose cgroup lacked task ID: %+v", e.Kills)
+	}
+	if !strings.Contains(e.LogLines(t), "not in container cgroup") {
+		t.Fatalf("missing cgroup-refusal log:\n%s", e.LogLines(t))
+	}
+
+	// Starttime changed between BuildTaskMap and kill -> KillPIDVerified refuses SIGKILL.
+	e2 := fixture(t)
+	e2.MkCiliumTask(t, 9431)
+	e2.UnixBody = []byte(`reserved:init`)
+	c2 := wdepstest.Check[*cilium.CiliumInitCheck](e2.H, wdeps.CheckCiliumInit)
+	tasks, _ := e2.H.BuildTaskMap()
+	wdepstest.WriteFile(t, filepath.Join(e2.ProcDir, "9431", "stat"),
+		"9431 (fakeproc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 99999 0 0")
+	c2.Run(context.Background(), &wdeps.CycleEnv{
+		APIOK:        true,
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return tasks, true },
+	})
+	c2.Run(context.Background(), &wdeps.CycleEnv{
+		APIOK:        true,
+		WorkerActive: true,
+		TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return tasks, true },
+	})
+	if len(e2.Kills) != 0 {
+		t.Fatalf("SIGKILLed PID whose starttime changed: %+v", e2.Kills)
 	}
 }

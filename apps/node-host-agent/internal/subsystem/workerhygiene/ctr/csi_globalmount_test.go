@@ -9,6 +9,7 @@ import (
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -479,4 +480,65 @@ func TestCSIGlobalMountPrunesExpiredBudgetsAndStalePinnedSuspects(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(e.StateDir, stalePinned)); !os.IsNotExist(err) {
 		t.Fatalf("stale dynamic suspect key %s survived prune: err=%v", stalePinned, err)
 	}
+}
+
+func TestCSIGlobalMountDStateMapsFIFOAndNilHostExec(t *testing.T) {
+	t.Run("d_state_process_skips_blocking_maps_fifo_and_aborts_fail_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-dfifo", "globalmount")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"250 1 259:50 / "+gmPath+" rw - ext4 /dev/nvme50n1 rw\n")
+
+		// Seed process 5252 in D-state with an unbuffered FIFO at /proc/5252/maps:
+		// opening it without skipping D-state would block forever.
+		e.MkStatProc(t, 5252, "wedged-io", "D", "")
+		mapsFIFO := filepath.Join(e.ProcDir, "5252", "maps")
+		if err := unix.Mkfifo(mapsFIFO, 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", mapsFIFO, err)
+		}
+
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(35 * time.Minute)
+		e.SDReply.Set("umount", "")
+
+		done := make(chan struct{})
+		go func() {
+			chk.Run(context.Background(), ce)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("CSIGlobalMountCheck hung opening /proc/<pid>/maps on a D-state process")
+		}
+		if e.SDRan("umount") {
+			t.Fatal("umount must not run when D-state maps scan is inconclusive")
+		}
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCSIGlobalMount, "abort")); got != 1 {
+			t.Fatalf("abort count = %v, want 1", got)
+		}
+	})
+
+	t.Run("nil_hostexec_skips_umount_cleanly_even_with_systemd", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		e.H.Cfg.HostExec = nil
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-nohx", "globalmount")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"251 1 259:51 / "+gmPath+" rw - ext4 /dev/nvme51n1 rw\n")
+
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(35 * time.Minute)
+		chk.Run(context.Background(), ce)
+		if !strings.Contains(e.LogLines(t), "no hostexec runner") {
+			t.Fatalf("expected no hostexec runner log:\n%s", e.LogLines(t))
+		}
+	})
 }

@@ -155,9 +155,11 @@ func (c *CiliumFQDNCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	c.d.Series.CiliumFQDNPressure = 1
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: cilium-fqdn-pressure waiting_to_regenerate=%d fqdn_gc_del_delta=%.0f fails=%d (detect-only)",
-		waitingToRegen, gcDelta, c.fails))
+	if c.d.State.RateTrySpend("last-cilium-fqdn-action", fqdnEventCooldown) {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: cilium-fqdn-pressure waiting_to_regenerate=%d fqdn_gc_del_delta=%.0f fails=%d (detect-only)",
+			waitingToRegen, gcDelta, c.fails))
+	}
 	if c.d.Cfg.Client != nil && c.d.State.RateTrySpend(fqdnEventBudget, fqdnEventCooldown) {
 		now := c.d.Cfg.Seams.Host.Clock.Now()
 		_ = c.d.EmitCheckEvent(ctx, wdeps.CheckEvent{

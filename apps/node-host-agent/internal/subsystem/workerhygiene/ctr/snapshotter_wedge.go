@@ -245,19 +245,44 @@ func discoverProxySnapshotterSockets(sockDir string) ([]snapshotterTarget, error
 	return targets, nil
 }
 
+func hasDelimitedToken(s, tok string) bool {
+	isSep := func(b byte) bool {
+		return b == '-' || b == '_' || b == '.' || b == '/'
+	}
+	for off := 0; ; {
+		idx := strings.Index(s[off:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(tok)
+		leftOK := start == 0 || isSep(s[start-1])
+		rightOK := end == len(s) || isSep(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+}
+
+func isSociSnapshotterHint(lower string) bool {
+	return hasDelimitedToken(lower, "soci-snapshotter") ||
+		hasDelimitedToken(lower, "containerd-soci")
+}
+
 func isProxySnapshotterSockName(lower string) bool {
 	return strings.HasSuffix(lower, ".sock") &&
 		(strings.Contains(lower, "snapshotter") ||
 			strings.Contains(lower, "stargz") ||
 			strings.Contains(lower, "nydus") ||
-			strings.Contains(lower, "soci"))
+			isSociSnapshotterHint(lower))
 }
 
 func isProxySnapshotterDirName(lower string) bool {
 	return strings.Contains(lower, "snapshotter") ||
 		strings.Contains(lower, "stargz") ||
 		strings.Contains(lower, "nydus") ||
-		strings.Contains(lower, "soci")
+		isSociSnapshotterHint(lower)
 }
 
 func isSafeSnapshotterHint(base string) bool {
@@ -266,7 +291,7 @@ func isSafeSnapshotterHint(base string) bool {
 
 func classifyProxySnapshotter(hint string) (snapshotter string, units []string) {
 	switch {
-	case strings.Contains(hint, "soci"):
+	case isSociSnapshotterHint(hint):
 		return "soci", []string{"soci-snapshotter.service", "soci-snapshotter-grpc.service"}
 	case strings.Contains(hint, "stargz"):
 		return "stargz", []string{"stargz-snapshotter.service", "containerd-stargz-grpc.service"}
@@ -297,6 +322,7 @@ func resolveSnapshotterUnit(d *wdeps.Deps, t snapshotterTarget) string {
 				return u
 			}
 		}
+		return ""
 	}
 	return t.units[0]
 }

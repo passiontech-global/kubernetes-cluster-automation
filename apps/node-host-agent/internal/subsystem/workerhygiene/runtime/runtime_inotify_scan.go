@@ -136,16 +136,24 @@ func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLi
 	}
 
 	sameOFD := c.d.Cfg.Seams.Host.InotifySameOFDFn
-	if sameOFD == nil || c.d.Cfg.Seams.Host.InotifyFDIno != nil {
+	cmpOFD := c.d.Cfg.Seams.Host.InotifyCmpOFDFn
+	if (sameOFD == nil && cmpOFD == nil) || c.d.Cfg.Seams.Host.InotifyFDIno != nil {
 		return scan, usedCache, true
 	}
+	useLegacySameOFD := (!c.d.Cfg.Seams.Host.IsDefaultInotifySameOFD() &&
+		c.d.Cfg.Seams.Host.IsDefaultInotifyCmpOFD()) || cmpOFD == nil
 	// Refine only RUIDs near or past the clear threshold using unix.Kcmp(KCMP_FILE).
 	for ruid, entries := range rawEntriesByRUID {
 		tot := scan.byRUID[ruid]
 		if !ruidNeedsKCMP(tot, instLimit, watchLimit) || len(entries) <= 1 {
 			continue
 		}
-		deduped := dedupRUIDEntriesKCMP(entries, sameOFD)
+		var deduped []inotifyRUIDEntry
+		if useLegacySameOFD {
+			deduped = dedupRUIDEntriesKCMP(entries, sameOFD)
+		} else {
+			deduped = dedupRUIDEntriesCmpKCMP(entries, cmpOFD)
+		}
 		if len(deduped) == len(entries) {
 			continue
 		}
@@ -224,6 +232,77 @@ func dedupRUIDEntriesKCMP(entries []inotifyRUIDEntry, sameOFD func(int, int, int
 		}
 		buckets[ent.watches] = append(buckets[ent.watches], len(kept))
 		kept = append(kept, ent)
+	}
+	return kept
+}
+
+// dedupRUIDEntriesCmpKCMP collapses shared OFDs in O(N log N) per
+// watch-count bucket using 3-way kcmp(KCMP_FILE) ordering.
+func dedupRUIDEntriesCmpKCMP(entries []inotifyRUIDEntry, cmpOFD func(int, int, int, int) (int, bool)) []inotifyRUIDEntry {
+	buckets := map[int64][]inotifyRUIDEntry{}
+	var order []int64
+	for _, ent := range entries {
+		if _, exists := buckets[ent.watches]; !exists {
+			order = append(order, ent.watches)
+		}
+		buckets[ent.watches] = append(buckets[ent.watches], ent)
+	}
+	kept := make([]inotifyRUIDEntry, 0, len(entries))
+	for _, w := range order {
+		bucket := buckets[w]
+		if len(bucket) <= 1 {
+			kept = append(kept, bucket...)
+			continue
+		}
+		sawUncomparable := false
+		slices.SortStableFunc(bucket, func(a, b inotifyRUIDEntry) int {
+			if a.pid == b.pid && a.fdNum == b.fdNum {
+				return 0
+			}
+			c, ok := cmpOFD(a.pid, a.fdNum, b.pid, b.fdNum)
+			if !ok {
+				sawUncomparable = true
+				return 0
+			}
+			return c
+		})
+		if sawUncomparable {
+			var comparableEntries []inotifyRUIDEntry
+			for _, ent := range bucket {
+				if _, ok := cmpOFD(ent.pid, ent.fdNum, ent.pid, ent.fdNum); ok {
+					comparableEntries = append(comparableEntries, ent)
+				} else {
+					kept = append(kept, ent)
+				}
+			}
+			if len(comparableEntries) <= 1 {
+				kept = append(kept, comparableEntries...)
+				continue
+			}
+			bucket = comparableEntries
+			slices.SortStableFunc(bucket, func(a, b inotifyRUIDEntry) int {
+				if a.pid == b.pid && a.fdNum == b.fdNum {
+					return 0
+				}
+				c, ok := cmpOFD(a.pid, a.fdNum, b.pid, b.fdNum)
+				if !ok {
+					return 0
+				}
+				return c
+			})
+		}
+		last := bucket[0]
+		kept = append(kept, last)
+		for _, cur := range bucket[1:] {
+			if last.pid == cur.pid && last.fdNum == cur.fdNum {
+				continue
+			}
+			if c, ok := cmpOFD(last.pid, last.fdNum, cur.pid, cur.fdNum); ok && c == 0 {
+				continue
+			}
+			last = cur
+			kept = append(kept, cur)
+		}
 	}
 	return kept
 }

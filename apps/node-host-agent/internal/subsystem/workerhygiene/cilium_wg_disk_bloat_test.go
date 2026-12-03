@@ -68,9 +68,7 @@ func TestCheckCiliumWGPeers(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_wg0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.Live[4242] = true
-	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "stat"), "1 (agent) S 0 4242 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000\n")
-	e.MkTask(t, "aabbccdd-1111-2222-3333-444455556666", "cilium-agent", 4242)
+	e.MkLiveTask(t, "aabbccdd-1111-2222-3333-444455556666", "cilium-agent", 4242)
 	// actual=0 wiped peers — the `wg allowed-ips` exec answers via
 	// the systemd fake; expected=3 remote cluster members — the
 	// UnixGet stub serves this /v1/healthz body.
@@ -133,9 +131,7 @@ func TestCheckCiliumWGPeersGates(t *testing.T) {
 	e.SDReply.Set("allowed-ips", "p1=\t10.0.0.1/32\np2=\t10.0.0.2/32\np3=\t10.0.0.3/32\n"+
 		"p4=\t10.0.0.4/32\np5=\t10.0.0.5/32\n")
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{},{},{},{}]}}`)
-	e.Live[4242] = true
-	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "stat"), "1 (agent) S 0 4242 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000\n")
-	e.MkTask(t, "aabbccdd-1111-2222-3333-444455556666", "cilium-agent", 4242)
+	e.MkLiveTask(t, "aabbccdd-1111-2222-3333-444455556666", "cilium-agent", 4242)
 	wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Run(context.Background(), &wdeps.CycleEnv{
 		APIOK: true, WorkerActive: true})
 	if wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Fails != 0 {

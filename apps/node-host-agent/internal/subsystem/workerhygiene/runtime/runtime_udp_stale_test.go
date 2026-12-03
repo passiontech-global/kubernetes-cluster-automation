@@ -1174,3 +1174,57 @@ func TestUDPStalePartialDumpErrPreservesStreaks(t *testing.T) {
 		}
 	})
 }
+
+func TestUDPStaleBackfillsLocalPodUDPPortsEvenWithZeroCandidates(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
+	}
+	dnsSlice := udpEndpointSlice("dns-svc-abc", 53, "10.244.2.50")
+	e := fixture(t, node, dnsSlice)
+	setupPodNetnsProc(t, e.Fixture, 1, "40001")
+	setupPodNetnsProc(t, e.Fixture, 200, "40002")
+
+	var sock200 [48]byte
+	sock200[0] = 0x77
+	hasClientSocket := false
+	var destroyed [][48]byte
+	e.H.Cfg.Seams.Host.DumpConnectedUDPFn = func(pid int) ([]netlinkx.ConnectedUDPSocket, error) {
+		if !hasClientSocket || pid != 200 {
+			return nil, nil
+		}
+		return []netlinkx.ConnectedUDPSocket{
+			{Family: 2, SrcPort: 40000, DstIP: net.ParseIP("10.244.1.99"), DstPort: 53, ID: sock200},
+		}, nil
+	}
+	e.H.Cfg.Seams.Host.DestroyUDPSocketFn = func(_ int, _ uint8, id [48]byte) (bool, error) {
+		destroyed = append(destroyed, id)
+		return true, nil
+	}
+
+	chk := e.H.Check(wdeps.CheckUDPStale)
+	// Cycle 1: zero connected UDP candidates, but local DNS pod runs on 10.244.1.99:53/UDP.
+	localDNS := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns-local", UID: "dns-1"},
+		Spec: corev1.PodSpec{
+			NodeName: "node-a",
+			Containers: []corev1.Container{{
+				Name:  "coredns",
+				Ports: []corev1.ContainerPort{{ContainerPort: 53, Protocol: corev1.ProtocolUDP}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.99"},
+	}
+	ce1 := udpCycleEnv(200)
+	ce1.Pods = []corev1.Pod{localDNS}
+	chk.Run(context.Background(), ce1)
+
+	// Cycle 2+: local DNS pod died/removed from e.Pods and client holds stale connected UDP socket to 10.244.1.99:53.
+	hasClientSocket = true
+	ce2 := udpCycleEnv(200)
+	chk.Run(context.Background(), ce2)
+	chk.Run(context.Background(), ce2)
+	if len(destroyed) != 1 || destroyed[0] != sock200 {
+		t.Fatalf("expected stale socket to dead local UDP pod destroyed after idle backfill, got %v", destroyed)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -108,5 +109,50 @@ func TestWorkloadIdentityProxyGKE5xxDegraded(t *testing.T) {
 	}
 	if !e.H.State.Exists(latchdefs.LatchWorkloadIdentityProxyDegraded) {
 		t.Fatal("expected LatchWorkloadIdentityProxyDegraded after 3 HTTP 503 responses")
+	}
+}
+
+func TestWorkloadIdentityProxyNamespacePhaseAndSingleDetectMetric(t *testing.T) {
+	e := fixture(t)
+	probed := 0
+	e.H.Cfg.Seams.Probe.ProbeHTTPStatus = func(_ context.Context, _ string, _ string, _ time.Duration) (int, error) {
+		probed++
+		return http.StatusServiceUnavailable, nil
+	}
+	chk := wdepstest.Check[*guards.WorkloadIdentityProxyCheck](e.H, wdeps.CheckWorkloadIdentityProxy)
+
+	// Non-kube-system and Pending kube-system pods must NOT trigger probes.
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "eks-pod-identity-agent-decoy"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "eks-pod-identity-agent-starting"},
+				Status:     corev1.PodStatus{Phase: corev1.PodPending},
+			},
+		},
+	})
+	if probed != 0 {
+		t.Fatalf("probed %d times on non-kube-system / Pending pods, want 0", probed)
+	}
+
+	// Real Running kube-system proxy failing 5 cycles -> Actions{detect} bumps only ONCE.
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods: []corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "eks-pod-identity-agent-abcde"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}},
+	}
+	for i := 0; i < 5; i++ {
+		chk.Run(context.Background(), ce)
+	}
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckWorkloadIdentityProxy, "detect")); got != 1 {
+		t.Fatalf("detect metric = %v, want 1 (only on state-enter transition)", got)
 	}
 }

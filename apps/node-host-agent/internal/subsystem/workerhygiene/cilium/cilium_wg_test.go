@@ -503,3 +503,35 @@ func TestWGSysClassNetUnreadableAbortsPreservingState(t *testing.T) {
 		}
 	})
 }
+
+func TestCiliumWGUsesConfiguredIfaceAndZeroContainersClearSiblingLatches(t *testing.T) {
+	// L10: Custom WG0Iface is honored in sysfs check and `wg show <iface> allowed-ips`.
+	e := fixture(t)
+	e.H.Cfg.Cilium.WG0Iface = "wg-custom0"
+	if err := os.MkdirAll(filepath.Join(e.SysNet, "wg-custom0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.MkCiliumTask(t, 4250)
+	e.SDReply.Set("wg show wg-custom0 allowed-ips", "p1=\t10.0.0.1/32\np2=\t10.0.0.2/32\n")
+	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
+	wdepstest.Check[*cilium.CiliumWGCheck](e.H, wdeps.CheckCiliumWG).Run(
+		context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
+	if !e.SDRan("wg show wg-custom0 allowed-ips") {
+		t.Fatalf("expected wg show wg-custom0 allowed-ips; sdcmds=%v", e.SDCmds)
+	}
+
+	// L10: Zero-container paths clear sibling latches.
+	e2 := fixture(t)
+	e2.H.State.Enter(latchdefs.LatchCiliumEnvoyXDSReject, "stale")
+	e2.H.State.Enter(latchdefs.LatchCiliumBPFMapPressure, "stale")
+	wdepstest.Check[*cilium.CiliumEnvoyCheck](e2.H, wdeps.CheckCiliumEnvoy).Run(
+		context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
+	wdepstest.Check[*cilium.CiliumCheck](e2.H, wdeps.CheckCilium).Run(
+		context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
+	if e2.H.State.Exists(latchdefs.LatchCiliumEnvoyXDSReject) {
+		t.Fatal("LatchCiliumEnvoyXDSReject not cleared on zero-container path")
+	}
+	if e2.H.State.Exists(latchdefs.LatchCiliumBPFMapPressure) {
+		t.Fatal("LatchCiliumBPFMapPressure not cleared on zero-container path")
+	}
+}

@@ -91,6 +91,11 @@ func NormalizeCRIImageName(spec string) string {
 	if domain == "docker.io" && !strings.ContainsRune(rest, '/') {
 		rest = "library/" + rest
 	}
+	if digest == "" {
+		if j := strings.LastIndexByte(rest, ':'); j <= strings.LastIndexByte(rest, '/') {
+			rest += ":latest"
+		}
+	}
 	return domain + "/" + rest + digest
 }
 

@@ -105,6 +105,11 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	protectedRefs, protectedDigests := ActivePodImageSets(e.Pods)
+	for _, img := range images {
+		if img.Digest != "" && (protectedRefs[img.Ref] || protectedRefs[NormalizeCRIImageName(img.Ref)]) {
+			protectedDigests[img.Digest] = true
+		}
+	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	minAge := c.d.Cfg.Ctr.ImageGCMinAge
 

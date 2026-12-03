@@ -569,3 +569,82 @@ func TestOrphanContainerdSnapshotsSkipsMetaDBCopyWhenNoAgedUnmounted(t *testing.
 		t.Fatalf("expected ok cycle without reading metadata.db, got ok=%v logs:\n%s", got, e.LogLines(t))
 	}
 }
+
+func TestOrphanContainerdSnapshotsMetaDBCacheAndFreshMountinfoBeforePrune(t *testing.T) {
+	oldMinBytes := whruntime.OrphanSnapshotMinBytes
+	whruntime.OrphanSnapshotMinBytes = 50
+	t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
+
+	t.Run("reuses_bbolt_cache_when_metadb_stat_unchanged", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+
+		seedSnapshotDir(t, snapRoot, "20", strings.Repeat("b", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{
+			"k8s.io/1/sha256:aaa": 20,
+		})
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+		// Overwrite metadata.db in place? No — verify cache hit when WatchdogStateDir and dir are 0o555?
+		// Better: if metadata.db file size/mtime/ino stay identical while WatchdogStateDir is read-only
+		// and temp fallback is tested by making metadata.db mode 0o000 (cannot open/copy if uncached!).
+		if os.Geteuid() == 0 {
+			// Skip unreadable chmod check as root, verify second cycle after interval still passes cleanly.
+			e.Now = e.Now.Add(16 * time.Minute)
+			chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+			return
+		}
+		if err := os.Chmod(metaPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(metaPath, 0o600) })
+
+		e.Now = e.Now.Add(16 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "ok")); got != 2 {
+			t.Fatalf("expected ok=2 reusing cached metadata.db IDs without re-copying, got %v logs:\n%s", got, e.LogLines(t))
+		}
+	})
+
+	t.Run("rereads_uncached_mountinfo_before_prune", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, miPath, "")
+		e.H.Cfg.MountinfoFile = miPath
+
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+		// Sweep 2 passes a memoized stale MountinfoOnce (empty), while live MountinfoFile now mounts 99!
+		staleRead := 0
+		wdepstest.WriteFile(t, miPath,
+			"101 1 0:51 / /var/lib/k0s/containerd/io.containerd.runtime.v2.task/k8s.io/t2/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/99/fs\n")
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			MountinfoOnce: func() ([]byte, error) {
+				staleRead++
+				return []byte(""), nil
+			},
+		})
+		if staleRead != 1 {
+			t.Fatalf("staleRead=%d want 1", staleRead)
+		}
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("newly mounted snapshot 99 was pruned despite live mountinfo: %v", err)
+		}
+	})
+}

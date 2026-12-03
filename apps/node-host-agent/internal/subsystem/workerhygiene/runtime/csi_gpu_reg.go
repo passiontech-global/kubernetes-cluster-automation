@@ -425,15 +425,15 @@ func (c *CSIGuardCheck) bounceStaleCSIPods(ctx context.Context,
 	c.d.StampLocalRemediation(ctx)
 	bounced := false
 	for _, p := range live {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION csi-reg-bounce: deleting stale CSI plugin pod %s/%s (drivers missing registration: %s)",
-			p.Namespace, p.Name, strings.Join(missing, ",")))
 		if err := c.d.DeletePodGraceful(ctx, p); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: csi-registration-guard bounce %s/%s failed: %v",
 				p.Namespace, p.Name, err))
 			continue
 		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION %s: deleting stale CSI plugin pod %s/%s (drivers missing registration: %s)",
+			latchdefs.ActionCSIRegBounce, p.Namespace, p.Name, strings.Join(missing, ",")))
 		bounced = true
 		c.d.Actions.WithLabelValues(wdeps.CheckCSIGuard, "pod_delete").Inc()
 	}

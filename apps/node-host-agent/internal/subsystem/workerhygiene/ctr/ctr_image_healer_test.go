@@ -271,7 +271,7 @@ func TestNormalizeCRIImageName(t *testing.T) {
 	cases := []struct{ in, want string }{
 		// Short dockerhub names → docker.io/library/.
 		{"nginx:1.25", "docker.io/library/nginx:1.25"},
-		{"nginx", "docker.io/library/nginx"},
+		{"nginx", "docker.io/library/nginx:latest"},
 		{"docker.io/nginx:1.25", "docker.io/library/nginx:1.25"},
 		// Org path → docker.io/org/, no library insertion.
 		{"org/app:1.0", "docker.io/org/app:1.0"},

@@ -171,8 +171,6 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 			continue
 		} else {
 			wantPID, wantStart := readWedgedInitIdentity(c.d.State.Dir, id)
-			c.d.State.ClearBudget("wedged-seen-" + id)
-			c.d.State.ClearBudget(wedgedInitPrefix + id)
 			if err == nil {
 				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidData))); err == nil &&
 					pid > 0 && c.d.PidLive(pid) {
@@ -226,11 +224,21 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 					pid, id, err))
 			}
 		}
-		c.d.State.AppendLog(fmt.Sprintf("ACTION: rm wedged task dir %.12s - dead >=5m", id))
-		c.lazyUnmountRootfs(ctx, d, id)
+		if !c.lazyUnmountRootfs(ctx, d, id) {
+			continue
+		}
+		if hasMountOrSubmount(d, c.d.Cfg.MountinfoFile) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: ctr-tasks dir %.12s still has active mountpoint — skip rm", id))
+			continue
+		}
 		if err := os.RemoveAll(d); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf("suspect: rm task dir %.12s failed: %v", id, err))
+			continue
 		}
+		c.d.State.ClearBudget("wedged-seen-" + id)
+		c.d.State.ClearBudget(wedgedInitPrefix + id)
+		c.d.State.AppendLog(fmt.Sprintf("ACTION: rm wedged task dir %.12s - dead >=5m", id))
 		nClean++
 		c.d.Actions.WithLabelValues(wdeps.CheckCtrTasks, "rm_dir").Inc()
 	}
@@ -239,6 +247,9 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 		const orphanSandboxAge = 30 * time.Minute
 		now := c.d.Cfg.Seams.Host.Clock.Now()
 		for id := range sbDirs {
+			if !hexTaskIDRe.MatchString(id) {
+				continue
+			}
 			if liveDirs[id] || shimIDs[id] {
 				continue
 			}
@@ -271,12 +282,17 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 					id))
 				break
 			}
-			c.d.State.ClearBudget(marker)
+			if hasMountOrSubmount(d, c.d.Cfg.MountinfoFile) {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: orphan sandbox dir %.12s still has active submounts — skip rm", id))
+				continue
+			}
 			if err := os.RemoveAll(d); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: rm orphan sandbox dir %.12s failed: %v", id, err))
 				continue
 			}
+			c.d.State.ClearBudget(marker)
 			c.d.State.AppendLog(fmt.Sprintf(
 				"ACTION: rm orphan sandbox dir %.12s - no task dir, no shim, dir+marker >=30m", id))
 			nClean++
@@ -294,27 +310,78 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 }
 
 // lazyUnmountRootfs lazily unmounts <d>/rootfs in the HOST mount
-// namespace when it exists.
-func (c *CtrTasksCheck) lazyUnmountRootfs(ctx context.Context, d, id string) {
+// namespace when it exists. Returns false if the rootfs exists and
+// could not be verified/unmounted so os.RemoveAll never deletes into a
+// still-mounted filesystem.
+func (c *CtrTasksCheck) lazyUnmountRootfs(ctx context.Context, d, id string) bool {
 	rootfs := filepath.Join(d, "rootfs")
 	if _, err := os.Stat(rootfs); err != nil {
-		return
+		return os.IsNotExist(err)
 	}
 	host := fsx.HostSidePath(rootfs)
 	if c.d.Cfg.HostExec == nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-tasks rootfs %s of task %.12s still mounted but no hostexec runner — skip umount",
 			host, id))
-		return
+		return false
 	}
 	out, err := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", host)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-tasks umount -l %s failed: %v (%s)",
 			host, err, strings.TrimSpace(out)))
-		return
+		return false
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: umount -l rootfs of task %.12s - stale mount cleared before rm", id))
 	c.d.Actions.WithLabelValues(wdeps.CheckCtrTasks, "umount_rootfs").Inc()
+	return true
+}
+
+// hasMountOrSubmount reports true fail-closed if d or any direct child
+// (such as <d>/rootfs) has a different Stat_t.Dev than d (or parent) or
+// appears in an uncached read of mountinfoFile.
+func hasMountOrSubmount(d, mountinfoFile string) bool {
+	dStat, err := os.Lstat(d)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	dSys, ok := dStat.Sys().(*syscall.Stat_t)
+	if ok {
+		if pStat, perr := os.Lstat(filepath.Dir(d)); perr == nil {
+			if pSys, pok := pStat.Sys().(*syscall.Stat_t); pok && dSys.Dev != pSys.Dev {
+				return true
+			}
+		}
+		if ents, rerr := os.ReadDir(d); rerr == nil {
+			for _, ent := range ents {
+				if cStat, cerr := os.Lstat(filepath.Join(d, ent.Name())); cerr == nil {
+					if cSys, cok := cStat.Sys().(*syscall.Stat_t); cok && cSys.Dev != dSys.Dev {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if mountinfoFile == "" {
+		return false
+	}
+	miBytes, miErr := os.ReadFile(mountinfoFile)
+	if miErr != nil {
+		return !os.IsNotExist(miErr)
+	}
+	hostD := filepath.Clean(fsx.HostSidePath(d))
+	cleanD := filepath.Clean(d)
+	entries, _ := wdeps.ParseMountinfo(miBytes)
+	for _, ent := range entries {
+		if !ent.HasMount {
+			continue
+		}
+		mp := filepath.Clean(ent.Mountpoint)
+		if mp == hostD || strings.HasPrefix(mp, hostD+"/") ||
+			mp == cleanD || strings.HasPrefix(mp, cleanD+"/") {
+			return true
+		}
+	}
+	return false
 }

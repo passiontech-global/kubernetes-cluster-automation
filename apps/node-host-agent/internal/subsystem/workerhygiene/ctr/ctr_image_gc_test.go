@@ -158,4 +158,34 @@ func TestPreemptiveImageGC(t *testing.T) {
 			t.Fatalf("expected 1h cooldown to skip ctr calls, got new calls: %v", e.SDCmds[prevCalls:])
 		}
 	})
+
+	t.Run("untagged_and_pending_pod_protect_companion_digest_records", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.80
+		seedBlobAge(t, e.H.Cfg.K0sDataDir, "sha256:aaaa", e.Now.Add(-72*time.Hour))
+		seedBlobAge(t, e.H.Cfg.K0sDataDir, "sha256:bbbb", e.Now.Add(-72*time.Hour))
+		e.SDReply.Set("k0s ctr -n k8s.io images ls", "REF TYPE DIGEST SIZE PLATFORMS LABELS\n"+
+			"docker.io/library/nginx:latest application/vnd.oci.image.index.v1+json sha256:aaaa 10MB - -\n"+
+			"docker.io/library/nginx@sha256:aaaa application/vnd.oci.image.index.v1+json sha256:aaaa 10MB - -\n"+
+			"ghcr.io/app/stale:v1 application/vnd.oci.image.index.v1+json sha256:bbbb 10MB - -\n")
+
+		pendingPod := corev1.Pod{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Image: "nginx"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		e.H.Check(wdeps.CheckPreemptiveImageGC).Run(context.Background(), &wdeps.CycleEnv{
+			APIOK:        true,
+			WorkerActive: true,
+			Pods:         []corev1.Pod{pendingPod},
+		})
+
+		if e.SDRan("docker.io/library/nginx:latest") || e.SDRan("docker.io/library/nginx@sha256:aaaa") {
+			t.Fatalf("Pending pod untagged image or its companion digest record was removed: %v", e.SDCmds)
+		}
+		if !e.SDRan("images rm --sync -- ghcr.io/app/stale:v1") {
+			t.Fatalf("expected stale image removed; sdcmds=%v", e.SDCmds)
+		}
+	})
 }

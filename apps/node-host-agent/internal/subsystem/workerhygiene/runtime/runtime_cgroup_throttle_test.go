@@ -1106,3 +1106,32 @@ func TestCgroupThrottleAndSubprocOOMKubepodsUnreadablePreservesState(t *testing.
 		}
 	})
 }
+
+func TestCgroupThrottlePrunesMemSuspectMarkersOnPodExit(t *testing.T) {
+	e := fixture(t)
+	uid := strings.ReplaceAll(wdepstest.UIDA, "-", "_")
+	sliceRel := filepath.Join("kubepods.slice", "kubepods-burstable.slice", "kubepods-burstable-pod"+uid+".slice")
+	sliceDir := filepath.Join(e.H.Cfg.Runtime.CgroupRoot, sliceRel)
+	mkPodSlice(t, e.H.Cfg.Runtime.CgroupRoot, sliceRel, "50.0", "1", "1", "100", "0")
+
+	chk := wdepstest.Check[*runtime.CgroupThrottleCheck](e.H, wdeps.CheckCgroupThrottle)
+	ctx := context.Background()
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	chk.Run(ctx, ce) // baseline
+	for i := 2; i <= 4; i++ {
+		wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), fmt.Sprintf("high %d\nmax 0\n", i))
+		chk.Run(ctx, ce)
+	}
+	memMarker := filepath.Join(e.H.Cfg.WatchdogStateDir, "last-suspect-cgroup-mem-"+wdepstest.UIDA)
+	if _, err := os.Stat(memMarker); err != nil {
+		t.Fatalf("expected last-suspect-cgroup-mem marker %s: %v", memMarker, err)
+	}
+
+	if err := os.RemoveAll(sliceDir); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(ctx, ce)
+	if _, err := os.Stat(memMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected last-suspect-cgroup-mem marker %s pruned on pod exit, stat err=%v", memMarker, err)
+	}
+}

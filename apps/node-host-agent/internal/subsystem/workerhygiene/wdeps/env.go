@@ -10,6 +10,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -31,6 +32,8 @@ import (
 type EnvDeps struct {
 	hostctx.Deps
 	Client kubernetes.Interface
+	// Census is the optional shared ClusterCensus reflector cache (OPT-1).
+	Census *kubeutil.ClusterCensus
 	// Coord is the optional L1↔L3 nodecoord handle — cmd/agent
 	// builds it via nodecoord.NewKube; nil leaves the maintenance
 	// hold disabled.
@@ -56,11 +59,25 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// the shared hostPath default — the prom writers must honor
 		// the same override, not re-derive the dir.
 		TextfileDir: d.TextfileDir,
+		K0sDataDir:  hostPath("/var/lib/k0s"),
+		Ctr: CtrConfig{
+			IngestDir: hostPath("/var/lib/k0s/containerd/io.containerd.content.v1.content/ingest"),
+		},
+		Cilium: CiliumConfig{
+			RuntimeConfig: hostPath("/run/cilium/state/agent-runtime-config.json"),
+		},
+		Disk: DiskConfig{
+			PodLogsDir: hostPath("/var/log/pods"),
+		},
+		Net: NetConfig{
+			NetnsDir: hostPath("/run/netns"),
+		},
 		Journal: JournalConfig{
 			Dirs:             d.JournalDirs,
 			UnreadableNeeded: d.JournalUnreadableNeeded,
 		},
 		Client: d.Client,
+		Census: d.Census,
 		Coord:  d.Coord,
 	}
 	// The shared timex.Cell lives in the Host seams group — nil

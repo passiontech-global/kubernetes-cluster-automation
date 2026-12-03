@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -51,15 +52,25 @@ const (
 	orphanSnapshotPressureInterval = 5 * time.Minute
 )
 
+type metaDBCacheKey struct {
+	path      string
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtimeNano int64
+}
+
 // OrphanContainerdSnapshotsCheck detects (and optionally prunes when enabled)
 // orphaned containerd overlayfs snapshot directories on disk.
 type OrphanContainerdSnapshotsCheck struct {
 	d *wdeps.Deps
 	// MetaDBPath optionally overrides the snapshotter metadata.db path
 	// (tests); empty defaults to filepath.Join(filepath.Dir(snapRoot), "metadata.db").
-	MetaDBPath  string
-	prevOrphans map[string]bool
-	lastScan    time.Time
+	MetaDBPath    string
+	prevOrphans   map[string]bool
+	lastScan      time.Time
+	cachedMetaKey metaDBCacheKey
+	cachedMetaIDs map[string]bool
 }
 
 // NewOrphanContainerdSnapshots builds the Wave-7 orphan snapshot leak detector.
@@ -164,45 +175,24 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		return
 	}
 
-	ctrKnown := make(map[string]bool)
-	if e != nil && e.TasksOnce != nil {
-		tasks, complete := e.TasksOnce()
-		if !complete {
-			c.prevOrphans = nil
-			c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-tasks",
-				fmt.Sprintf("suspect: %s containerd task map incomplete — fail closed",
-					wdeps.CheckOrphanContainerdSnapshots),
-				orphanSnapshotSuspectGap)
-			c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
-			return
-		}
-		for _, list := range tasks {
-			for _, t := range list {
-				if t.ID != "" {
-					ctrKnown[t.ID] = true
-				}
-			}
-		}
+	metaPath := c.MetaDBPath
+	if metaPath == "" {
+		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
 	}
-	leases, lerr := c.d.CycleLeases(ctx, e)
-	if lerr != nil {
+	bboltIDs, berr := c.loadMetaDBSnapshotIDs(metaPath, c.d.Cfg.WatchdogStateDir)
+	if berr != nil {
 		c.prevOrphans = nil
-		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-leases",
-			fmt.Sprintf("suspect: %s read containerd leases failed: %v — fail closed",
-				wdeps.CheckOrphanContainerdSnapshots, lerr),
+		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-metadb",
+			fmt.Sprintf("suspect: %s read metadata.db %s failed: %v — fail closed",
+				wdeps.CheckOrphanContainerdSnapshots, metaPath, berr),
 			orphanSnapshotSuspectGap)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
 		return
 	}
-	for _, l := range leases {
-		if l.ID != "" {
-			ctrKnown[l.ID] = true
-		}
-	}
 
 	var preCandidates []string
 	for _, id := range agedUnmounted {
-		if !ctrKnown[id] {
+		if !bboltIDs[id] {
 			preCandidates = append(preCandidates, id)
 		}
 	}
@@ -214,16 +204,22 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		return
 	}
 
-	metaPath := c.MetaDBPath
-	if metaPath == "" {
-		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
+	if e != nil && e.TasksOnce != nil {
+		if _, complete := e.TasksOnce(); !complete {
+			c.prevOrphans = nil
+			c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-tasks",
+				fmt.Sprintf("suspect: %s containerd task map incomplete — fail closed",
+					wdeps.CheckOrphanContainerdSnapshots),
+				orphanSnapshotSuspectGap)
+			c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
+			return
+		}
 	}
-	bboltIDs, berr := readMetaDBSnapshotIDs(metaPath, c.d.Cfg.WatchdogStateDir, filepath.Dir(metaPath))
-	if berr != nil {
+	if _, lerr := c.d.CycleLeases(ctx, e); lerr != nil {
 		c.prevOrphans = nil
-		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-metadb",
-			fmt.Sprintf("suspect: %s read metadata.db %s failed: %v — fail closed",
-				wdeps.CheckOrphanContainerdSnapshots, metaPath, berr),
+		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-leases",
+			fmt.Sprintf("suspect: %s read containerd leases failed: %v — fail closed",
+				wdeps.CheckOrphanContainerdSnapshots, lerr),
 			orphanSnapshotSuspectGap)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
 		return
@@ -232,9 +228,6 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	var orphans []orphanSnapCandidate
 	var totalBytes int64
 	for _, id := range preCandidates {
-		if bboltIDs[id] {
-			continue
-		}
 		snapDir := filepath.Join(snapRoot, id)
 		size, _ := c.d.WalkBudgeted(e, snapDir)
 		if size <= 0 {
@@ -311,18 +304,64 @@ func (c *OrphanContainerdSnapshotsCheck) setGauges(bytes int64, count int) {
 	}
 }
 
+func (c *OrphanContainerdSnapshotsCheck) loadMetaDBSnapshotIDs(metaPath, stateDir string) (map[string]bool, error) {
+	fi, err := os.Stat(metaPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", metaPath)
+	}
+	var dev, ino uint64
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		dev = st.Dev
+		ino = st.Ino
+	}
+	key := metaDBCacheKey{
+		path:      metaPath,
+		dev:       dev,
+		ino:       ino,
+		size:      fi.Size(),
+		mtimeNano: fi.ModTime().UnixNano(),
+	}
+	if dev != 0 && ino != 0 && key == c.cachedMetaKey && c.cachedMetaIDs != nil {
+		return c.cachedMetaIDs, nil
+	}
+	ids, err := readMetaDBSnapshotIDs(metaPath, stateDir, filepath.Dir(metaPath))
+	if err != nil {
+		return nil, err
+	}
+	if dev != 0 && ino != 0 {
+		c.cachedMetaKey = key
+		c.cachedMetaIDs = ids
+	}
+	return ids, nil
+}
+
 func (c *OrphanContainerdSnapshotsCheck) pruneOrphans(
 	snapRoot string,
 	orphans []orphanSnapCandidate,
 	mounted, bboltIDs map[string]bool,
 ) (removed int, reclaimed int64, prunedIDs []string) {
+	// Re-read mountinfo uncached immediately before deleting snapshot dirs so
+	// memoized cycle-start mountinfo cannot hide a newly mounted snapshot.
+	data, merr := os.ReadFile(c.d.Cfg.MountinfoFile)
+	if merr != nil {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: %s fresh mountinfo read %s failed before prune: %v — fail closed",
+			wdeps.CheckOrphanContainerdSnapshots, c.d.Cfg.MountinfoFile, merr))
+		return 0, 0, nil
+	}
+	freshEntries, _ := wdeps.ParseMountinfo(data)
+	freshMounted := referencedSnapshotIDs(snapRoot, freshEntries)
+
 	cleanRoot := filepath.Clean(snapRoot)
 	for _, o := range orphans {
 		if removed >= orphanSnapshotPruneCap {
 			break
 		}
 		cleanPath := filepath.Clean(o.path)
-		if !isNumericID(o.id) || mounted[o.id] || bboltIDs[o.id] ||
+		if !isNumericID(o.id) || mounted[o.id] || freshMounted[o.id] || bboltIDs[o.id] ||
 			filepath.Dir(cleanPath) != cleanRoot || filepath.Base(cleanPath) != o.id {
 			continue
 		}

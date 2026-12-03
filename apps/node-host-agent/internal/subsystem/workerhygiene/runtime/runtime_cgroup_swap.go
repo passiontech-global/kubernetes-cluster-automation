@@ -86,7 +86,7 @@ func (c *CgroupSwapCheck) resolveSwapSliceDir(name string) (string, bool) {
 }
 
 // Run executes one cgroup-swap-leak round.
-func (c *CgroupSwapCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
+func (c *CgroupSwapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCgroupSwap) {
 		return
 	}
@@ -119,7 +119,7 @@ func (c *CgroupSwapCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		if cur, ok := readCgroupInt(maxFile); ok && cur == 0 {
 			continue // cap already in place
 		}
-		if err := os.WriteFile(maxFile, []byte("0\n"), 0o644); err != nil {
+		if err := c.d.WriteSysctl(ctx, maxFile, "0\n"); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: cgroup-swap-leak memory.swap.max write %s failed: %v",
 				maxFile, err))

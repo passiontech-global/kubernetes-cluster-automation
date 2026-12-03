@@ -464,3 +464,78 @@ func TestCgroupAncestorFrozenDoesNotThawOrSpendCooldown(t *testing.T) {
 		t.Fatalf("thaw action metric = %v, want 1 after self-thaw", got)
 	}
 }
+
+func TestCgroupFrozenThawDaemonSetROCgroupUsesSysctlWriter(t *testing.T) {
+	e := fixture(t)
+	hostRoot := t.TempDir()
+	e.H.Cfg.HostRoot = hostRoot
+	cg := filepath.Join(hostRoot, "sys", "fs", "cgroup")
+	e.H.Cfg.Runtime.CgroupRoot = cg
+	e.H.Cfg.Runtime.CgroupThawEnabled = true
+
+	uid := "deadbeef-1111-2222-3333-444455556666"
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ro-frozen-pod", Namespace: "prod", UID: types.UID(uid)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	wdepstest.WriteFile(t, filepath.Join(cg, "cgroup.controllers"), "cpu memory pids\n")
+	podSlice := filepath.Join(cg, "kubepods.slice", "kubepods-burstable.slice", "kubepods-burstable-pod"+strings.ReplaceAll(uid, "-", "_")+".slice")
+	freezeFile := filepath.Join(podSlice, "cgroup.freeze")
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.events"), "frozen 1\n")
+	wdepstest.WriteFile(t, freezeFile, "1\n")
+	t.Cleanup(func() {
+		_ = os.Chmod(podSlice, 0o755)
+		_ = os.Chmod(freezeFile, 0o644)
+	})
+	if err := os.Chmod(freezeFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(podSlice, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. /proc/1/root present -> writes directly through PID 1's mount ns without HostExec.
+	relFreeze, err := filepath.Rel(hostRoot, freezeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc1Freeze := filepath.Join(e.ProcDir, "1", "root", relFreeze)
+	wdepstest.WriteFile(t, proc1Freeze, "1\n")
+	var hostExecCalls [][]string
+	e.HostExec = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+		hostExecCalls = append(hostExecCalls, append([]string{name}, args...))
+		return "", nil
+	}
+
+	chk := e.H.Check(wdeps.CheckCgroupPidsFreeze)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	gotProc1, err := os.ReadFile(proc1Freeze)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotProc1) != "0" {
+		t.Fatalf("/proc/1/root freeze file = %q, want \"0\"", string(gotProc1))
+	}
+	if len(hostExecCalls) != 0 {
+		t.Fatalf("unexpected HostExec fallback when /proc/1/root writable: %v", hostExecCalls)
+	}
+
+	// 2. Without /proc/1/root -> falls back to HostExec nsenter shell command targeting /sys/fs/cgroup/...
+	if err := os.Remove(proc1Freeze); err != nil {
+		t.Fatal(err)
+	}
+	e.H.State.ClearBudget("last-cgroup-thaw-" + uid)
+	chk.Run(context.Background(), ce)
+	if len(hostExecCalls) != 1 {
+		t.Fatalf("expected 1 HostExec call on RO /host/sys without /proc/1/root, got %v", hostExecCalls)
+	}
+	cmdStr := strings.Join(hostExecCalls[0], " ")
+	wantHostPath := "/" + filepath.ToSlash(relFreeze)
+	if !strings.Contains(cmdStr, wantHostPath) || !strings.Contains(cmdStr, " 0 ") {
+		t.Fatalf("HostExec args = %v, want value 0 and target %q", hostExecCalls[0], wantHostPath)
+	}
+}

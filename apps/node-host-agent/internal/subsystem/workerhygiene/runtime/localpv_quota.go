@@ -256,7 +256,7 @@ func (c *LocalPVQuotaCheck) throttlePVTasks(ctx context.Context,
 		}
 		wf := filepath.Join(podDir, "io.weight")
 		if _, err := os.Stat(wf); err == nil {
-			if werr := os.WriteFile(wf, []byte("1"), 0o644); werr != nil {
+			if werr := c.d.WriteSysctl(ctx, wf, "1"); werr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: localpv-quota io.weight write %s failed: %v", wf, werr))
 			}
@@ -264,7 +264,7 @@ func (c *LocalPVQuotaCheck) throttlePVTasks(ctx context.Context,
 		for _, scope := range containerScopeDirs(podDir) {
 			wf := filepath.Join(scope, "io.weight")
 			if _, err := os.Stat(wf); err == nil {
-				_ = os.WriteFile(wf, []byte("1"), 0o644)
+				_ = c.d.WriteSysctl(ctx, wf, "1")
 			}
 		}
 	}

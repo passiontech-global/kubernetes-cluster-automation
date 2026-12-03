@@ -213,13 +213,15 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 						freezeInflight = s.inflight
 					}
 				}
-				if u := float64(s.ioTicks-prev.ioTicks) / dtMs; u > util {
-					util = u
+				if s.ioTicks >= prev.ioTicks {
+					if u := float64(s.ioTicks-prev.ioTicks) / dtMs; u > util {
+						util = u
+					}
 				}
 				if s.wrIOS >= prev.wrIOS {
 					dWr += s.wrIOS - prev.wrIOS
 				}
-				if s.wrTicks >= prev.wrTicks {
+				if s.wrTicks >= prev.wrTicks && s.wrIOS >= prev.wrIOS {
 					dWrMs += s.wrTicks - prev.wrTicks
 					// Per-disk max read/write await for the disk-slow-io
 					// DiskSlowIO latch — a single dying device
@@ -322,12 +324,11 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	// inflight-freeze vote) or the throttler renices/ionices idle
 	// nodes forever. The await>200ms branch is already
 	// diskstats-derived and stays ungated.
-	psiHigh := psiOK && (avg300 > ioPSIFullHigh || avg60 > ioPSIFullHigh)
-	if psiHigh && hadPrev && dtMs > 0 {
-		psiHigh = util >= ioPSIDiskConfirmUtil ||
+	psiHigh := psiOK && hadPrev && dtMs > 0 &&
+		(avg300 > ioPSIFullHigh || avg60 > ioPSIFullHigh) &&
+		(util >= ioPSIDiskConfirmUtil ||
 			maxAwait >= ioPSIDiskConfirmAwaitMs ||
-			freezeDisks > 0
-	}
+			freezeDisks > 0)
 	pressure := await > diskWriteAwaitHighMs || psiHigh
 	if !pressure {
 		c.d.CycleResult(wdeps.CheckIOPressure, "ok")
@@ -354,9 +355,6 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 	for _, pid := range pids {
-		if _, done := c.throttled[pid]; done {
-			continue
-		}
 		raw, err := os.ReadFile(c.d.Proc.File(pid, "comm"))
 		if err != nil {
 			continue
@@ -365,19 +363,30 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		if !ioThrottleTargets[comm] {
 			continue
 		}
+		if prevComm, done := c.throttled[pid]; done && prevComm == comm {
+			continue
+		}
 		// Deprioritize BOTH dimensions: renice +19 (CPU) and ionice
 		// idle (the process only gets the disk when nothing else
 		// wants it). Either failing is logged, never fatal — a pid
-		// can exit mid-sweep.
+		// can exit mid-sweep. Record/log ACTION only if at least one succeeded.
+		anyOK := false
 		if err := c.d.Cfg.Seams.Host.ReniceFn(pid); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: io-pressure-throttler renice +19 pid=%d (%s) failed: %v",
 				pid, comm, err))
+		} else {
+			anyOK = true
 		}
 		if err := c.d.Cfg.Seams.Host.IoniceIdleFn(pid); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: io-pressure-throttler ionice -c3 pid=%d (%s) failed: %v",
 				pid, comm, err))
+		} else {
+			anyOK = true
+		}
+		if !anyOK {
+			continue
 		}
 		c.throttled[pid] = comm
 		c.d.IOThrottledProcs++

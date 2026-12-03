@@ -140,6 +140,14 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.Cilium.Socket != "/host/run/cilium/cilium.sock" {
 		t.Fatalf("CiliumSocket=%q", cfg.Cilium.Socket)
 	}
+	if cfg.K0sDataDir != "/host/var/lib/k0s" ||
+		cfg.Ctr.IngestDir != "/host/var/lib/k0s/containerd/io.containerd.content.v1.content/ingest" ||
+		cfg.Cilium.RuntimeConfig != "/host/run/cilium/state/agent-runtime-config.json" ||
+		cfg.Disk.PodLogsDir != "/host/var/log/pods" ||
+		cfg.Net.NetnsDir != "/host/run/netns" {
+		t.Fatalf("hostPath-joined path defaults wrong: k0s=%q ingest=%q rt=%q podlogs=%q netns=%q",
+			cfg.K0sDataDir, cfg.Ctr.IngestDir, cfg.Cilium.RuntimeConfig, cfg.Disk.PodLogsDir, cfg.Net.NetnsDir)
+	}
 	if !cfg.Cilium.IPAMReapEnabled {
 		t.Fatal("Cilium.IPAMReapEnabled=false, want true by default")
 	}
@@ -160,9 +168,18 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.APIBackends != nil {
 		t.Fatalf("APIBackends=%v want nil", cfg.APIBackends)
 	}
-	// nil HostPath → identity join.
+	// nil HostPath → identity join (standalone mode without /host prefix).
 	if cfg.CtrTaskRoot != "/run/k0s/containerd/io.containerd.runtime.v2.task/k8s.io" {
 		t.Fatalf("identity CtrTaskRoot=%q", cfg.CtrTaskRoot)
+	}
+	if cfg.K0sDataDir != "/var/lib/k0s" ||
+		cfg.Ctr.IngestDir != "/var/lib/k0s/containerd/io.containerd.content.v1.content/ingest" ||
+		cfg.Cilium.RuntimeConfig != "/run/cilium/state/agent-runtime-config.json" ||
+		cfg.Disk.PodLogsDir != "/var/log/pods" ||
+		cfg.Net.NetnsDir != "/run/netns" ||
+		cfg.Kubelet.PKIDir != "/var/lib/k0s/kubelet/pki" {
+		t.Fatalf("standalone identity paths wrong: k0s=%q ingest=%q rt=%q podlogs=%q netns=%q pki=%q",
+			cfg.K0sDataDir, cfg.Ctr.IngestDir, cfg.Cilium.RuntimeConfig, cfg.Disk.PodLogsDir, cfg.Net.NetnsDir, cfg.Kubelet.PKIDir)
 	}
 	// The writable-layer Warning threshold defaults to 5 GiB
 	// (via the env knob's default) and must stay independent of the

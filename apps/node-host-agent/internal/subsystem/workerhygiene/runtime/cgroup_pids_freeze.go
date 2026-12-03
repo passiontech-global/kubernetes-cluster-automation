@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -328,7 +329,7 @@ func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, hits []f
 			continue
 		}
 		freezeFile := filepath.Join(h.freezeDir, "cgroup.freeze")
-		if err := writeCgroupFreezeZero(freezeFile); err != nil {
+		if err := writeCgroupFreezeZeroWith(ctx, c.d, freezeFile); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s thaw %s/%s (%s) failed: %v",
 				wdeps.CheckCgroupPidsFreeze, h.pod.Namespace, h.pod.Name, freezeFile, err))
@@ -463,15 +464,18 @@ func allScopeDirsChecked(podDir string) ([]string, error) {
 }
 
 func writeCgroupFreezeZero(path string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
+	return hostexec.WriteSysctlDirect(path, "0")
+}
+
+func writeCgroupFreezeZeroWith(ctx context.Context, d *wdeps.Deps, path string) error {
+	podMode := d.Cfg.HostRoot != "" && filepath.Clean(d.Cfg.HostRoot) != "/"
+	if !podMode {
+		err := writeCgroupFreezeZero(path)
+		if err == nil || os.IsNotExist(err) {
+			return err
+		}
 	}
-	_, werr := f.WriteString("0")
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	return werr
+	return d.WriteSysctl(ctx, path, "0")
 }
 
 func readCgroupFrozen(dir string) (frozen, selfFrozen, readErr bool) {

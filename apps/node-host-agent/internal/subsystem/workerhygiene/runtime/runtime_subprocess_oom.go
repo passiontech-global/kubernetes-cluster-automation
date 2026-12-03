@@ -315,10 +315,11 @@ func (c *SubprocOOMCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			if !st.pendingAt.IsZero() && pidOK && pid1 == st.pid1 &&
 				now.Sub(st.pendingAt) >= subprocOOMConfirm &&
 				kill > st.reported {
-				st.reported = kill
-				st.pendingAt = time.Time{}
-				c.report(ctx, uid, podByUID[uid], scope, kill, pid1,
-					oomMemStatMiB(scope))
+				if c.report(ctx, e, uid, podByUID[uid], scope, kill, pid1,
+					oomMemStatMiB(scope)) {
+					st.reported = kill
+					st.pendingAt = time.Time{}
+				}
 			} else if pidOK && pid1 != st.pid1 {
 				// init pid changed while pending — the container
 				// DID restart; the kill was legitimate.
@@ -353,29 +354,44 @@ func (c *SubprocOOMCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // SystemOOMVictim emitter. memStat carries the subproc-oom-breakdown memory.stat
 // breakdown ("anon=XMiB shmem=YMiB file=ZMiB"), appended to both
 // the event note and the log lines when non-empty.
-func (c *SubprocOOMCheck) report(ctx context.Context, uid string,
-	pod *corev1.Pod, scope string, kill int64, pid1 int, memStat string) {
-	c.d.ContainerSubprocessOOM++
+func (c *SubprocOOMCheck) report(ctx context.Context, e *wdeps.CycleEnv, uid string,
+	pod *corev1.Pod, scope string, kill int64, pid1 int, memStat string) bool {
 	base := filepath.Base(scope)
 	if memStat != "" {
 		memStat = " mem_stat=" + memStat
 	}
-	if pod == nil || c.d.Cfg.Client == nil {
+	if pod == nil {
+		if e == nil || !e.APIOK {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: container-subproc-oom scope=%s pod uid=%s oom_kill=%d pid1=%d%s — pod list inconclusive, event deferred",
+				base, uid, kill, pid1, memStat))
+			return false
+		}
+		c.d.ContainerSubprocessOOM++
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: container-subproc-oom scope=%s pod uid=%s oom_kill=%d pid1=%d%s — pod unresolvable, event skipped",
 			base, uid, kill, pid1, memStat))
-		return
+		return true
+	}
+	if c.d.Cfg.Client == nil {
+		c.d.ContainerSubprocessOOM++
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: container-subproc-oom scope=%s pod uid=%s oom_kill=%d pid1=%d%s — pod unresolvable, event skipped",
+			base, uid, kill, pid1, memStat))
+		return true
 	}
 	if err := c.d.EmitPodEvent(ctx, pod, "", "ContainerSubprocessOOMKilled",
 		fmt.Sprintf(
 			"container %s hit memcg oom_kill (total %d) but PID 1 (%d) survived %s — subprocess kill, container left running (living dead)%s",
 			base, kill, pid1, subprocOOMConfirm, memStat)); err != nil {
-		return
+		return false
 	}
+	c.d.ContainerSubprocessOOM++
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: ContainerSubprocessOOMKilled — pod %s/%s scope=%s oom_kill=%d pid1=%d%s unchanged after %s",
 		pod.Namespace, pod.Name, base, kill, pid1, memStat, subprocOOMConfirm))
 	c.d.Actions.WithLabelValues(wdeps.CheckSubprocOOM, "event").Inc()
+	return true
 }
 
 // reportGroupKill emits the ContainerCgroupOOMGroupKilled Warning

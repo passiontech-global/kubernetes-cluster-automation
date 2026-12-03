@@ -34,17 +34,21 @@ func wedgedTaskDir(t *testing.T, e *env, id string, withRootfs bool) string {
 	return dir
 }
 
-// TestCtrTasksUmountFailureStillRemoves: a failed lazy umount is
-// logged and the removal is still attempted (best effort).
-func TestCtrTasksUmountFailureStillRemoves(t *testing.T) {
+// TestCtrTasksUmountFailureAbortsRemove: a failed lazy umount is
+// logged and aborts os.RemoveAll so we never delete into a mounted rootfs,
+// keeping the confirmation marker and rm_dir metric unchanged.
+func TestCtrTasksUmountFailureAbortsRemove(t *testing.T) {
 	e := fixture(t)
 	// No SDReply["umount"] → the exec fails.
 	dir := wedgedTaskDir(t, e, strings.Repeat("4", 64), true)
 	e.H.Cycle(context.Background()) // marker only
 	e.Now = e.Now.Add(6 * time.Minute)
-	e.H.Cycle(context.Background()) // confirm → umount fails → rm anyway
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatal("wedged dir kept after the failed umount — removal must still run")
+	e.H.Cycle(context.Background()) // confirm → umount fails → abort RemoveAll
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("wedged dir removed despite failed umount: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "wedged-seen-"+filepath.Base(dir))); err != nil {
+		t.Fatalf("wedged-seen marker cleared despite failed umount: %v", err)
 	}
 	if !strings.Contains(e.LogLines(t), "umount -l "+filepath.Join(dir, "rootfs")+" failed") {
 		t.Fatalf("missing umount-failure line:\n%s", e.LogLines(t))

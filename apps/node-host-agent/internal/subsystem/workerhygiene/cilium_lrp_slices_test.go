@@ -32,8 +32,7 @@ func lrpSliceFixture(t *testing.T, f *env) {
 	if err := os.MkdirAll(filepath.Join(f.SysNet, "cilium_host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f.MkProc(t, 4343, "S", "", "")
-	f.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	f.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	f.SvcBackends = map[string]int{
 		"kube-system/kube-dns": 0, // desynced if apiserver says ready
 		"default/kubernetes":   1,

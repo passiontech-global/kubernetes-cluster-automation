@@ -106,7 +106,7 @@ func procWchan(d *wdeps.Deps, pid int) string {
 func procWchanChecked(d *wdeps.Deps, pid int) (wchan string, nonENOENT bool) {
 	data, err := os.ReadFile(d.Proc.File(pid, "wchan"))
 	if err != nil {
-		return "", !os.IsNotExist(err)
+		return "", !procfs.IsGone(err)
 	}
 	w := strings.TrimSpace(string(data))
 	if w == "0" {
@@ -127,10 +127,10 @@ func statNonENOENT(d *wdeps.Deps, pid int) bool {
 func procFileNonENOENT(d *wdeps.Deps, pid int, elem string) bool {
 	f, err := os.Open(d.Proc.File(pid, elem))
 	if err != nil {
-		return !os.IsNotExist(err)
+		return !procfs.IsGone(err)
 	}
 	var b [1]byte
 	_, rerr := f.Read(b[:])
 	_ = f.Close()
-	return rerr != nil && !errors.Is(rerr, io.EOF) && !os.IsNotExist(rerr)
+	return rerr != nil && !errors.Is(rerr, io.EOF) && !procfs.IsGone(rerr)
 }

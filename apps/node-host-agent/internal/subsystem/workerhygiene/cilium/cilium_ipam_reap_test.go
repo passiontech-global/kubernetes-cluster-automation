@@ -426,4 +426,23 @@ func TestCiliumIPAMReapGatesAndHealthyReset(t *testing.T) {
 	if !strings.Contains(e4.LogLines(t), "ACTION cilium-ipam-reap: deleted=1 failed=1 confirmed=2 remaining=1") {
 		t.Fatalf("missing partial failure ACTION log:\n%s", e4.LogLines(t))
 	}
+
+	// 6. Total UnixDelete failure (deleted=0) must NOT emit an ACTION line (L12).
+	e5 := fixture(t)
+	e5.UnixBody = []byte(`{"ipam":{"ipv4":{"used":40,"available":0}}}`)
+	e5.EndpointsBody = makeEndpointsJSON(t, []struct {
+		id       int64
+		topState string
+		state    string
+		iface    string
+		ipv4     string
+		ipv6     string
+	}{
+		{id: 901, topState: "ready", state: "ready", iface: "lxcbbb01", ipv4: "10.0.9.1"},
+	})
+	e5.EndpointDeleteErrs = map[string]error{"/v1/endpoint/901": errors.New("socket busy")}
+	runIPAMCycles(t, e5, nil, true, 3)
+	if strings.Contains(e5.LogLines(t), "ACTION cilium-ipam-reap") {
+		t.Fatalf("emitted ACTION log when deleted=0:\n%s", e5.LogLines(t))
+	}
 }

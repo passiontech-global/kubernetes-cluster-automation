@@ -453,6 +453,16 @@ func TestKonnectivityFallbackKillHeldOnAPIFailure(t *testing.T) {
 	if !strings.Contains(e.LogLines(t), "apiserver unhealthy, proxy-agent kept") {
 		t.Fatalf("missing hold log:\n%s", e.LogLines(t))
 	}
+	// M17: !e.APIOK must NOT spend last-konn-restart, reset Fails, or log KONNECTIVITY-IP-RESTART.
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-konn-restart")); !os.IsNotExist(err) {
+		t.Fatal("last-konn-restart budget spent while !e.APIOK")
+	}
+	if strings.Contains(e.LogLines(t), "KONNECTIVITY-IP-RESTART") {
+		t.Fatalf("premature KONNECTIVITY-IP-RESTART logged while !e.APIOK:\n%s", e.LogLines(t))
+	}
+	if fails := wdepstest.Check[*pods.KonnCheck](e.H, wdeps.CheckKonn).Fails; fails < 2 {
+		t.Fatalf("Fails=%d reset despite !e.APIOK", fails)
+	}
 }
 
 func TestDNSResolvDriftKillPause(t *testing.T) {

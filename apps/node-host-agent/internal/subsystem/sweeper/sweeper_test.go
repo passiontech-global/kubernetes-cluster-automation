@@ -577,6 +577,25 @@ func TestAbortWhenBaseDirUnreadable(t *testing.T) {
 	}
 }
 
+func TestAbortWhenBaseDirStatNonENOENT(t *testing.T) {
+	s, base, _ := fixture(t, nhatestutil.FakeKube())
+	notDirParent := filepath.Join(base, "file-parent")
+	if err := os.WriteFile(notDirParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// os.Stat returns ENOTDIR (non-ENOENT) for path under regular file.
+	s.cfg.BaseDir = filepath.Join(notDirParent, "child")
+
+	s.Sweep(context.Background())
+
+	if got := testutil.ToFloat64(s.cycles.WithLabelValues("abort")); got != 1 {
+		t.Fatalf("cycles abort=%v want 1 (non-ENOENT stat err)", got)
+	}
+	if got := testutil.ToFloat64(s.cycles.WithLabelValues("ok")); got != 0 {
+		t.Fatalf("cycles ok=%v want 0", got)
+	}
+}
+
 func TestZeroDirsSkipsPVList(t *testing.T) {
 	// No pvc-* candidates on disk → the whole-cluster PV List is
 	// skipped entirely; the reactor fails the test if it ever runs.

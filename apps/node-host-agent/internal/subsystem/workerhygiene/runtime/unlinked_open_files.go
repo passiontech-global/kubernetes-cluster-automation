@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -172,11 +173,67 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 	holderBytes = map[int]int64{}
 	holderIdents = map[int]procIdent{}
 	nonENOENT := 0
+	var fdSnap wdeps.ProcFDSnapshot
+	useSnap := e != nil && e.MemoPodCgroup
+	if useSnap {
+		fdSnap = c.d.CycleProcFDs(e)
+		if !fdSnap.OK {
+			return 0, 0, nil, nil, nil, false
+		}
+		if fdSnap.NonGone {
+			nonENOENT++
+		}
+	}
+	processFD := func(pid int, fdDir, fdName, target string) {
+		if !strings.HasSuffix(target, " (deleted)") {
+			return
+		}
+		// memfd/shm deleted files pin anonymous memory or tmpfs,
+		// not the filesystem that is full — counting them would
+		// inflate the metric and could attribute shipper-held
+		// bytes no remedy can release.
+		if strings.HasPrefix(target, "/memfd:") ||
+			strings.HasPrefix(target, "/dev/shm/") ||
+			strings.HasPrefix(target, "/run/shm/") {
+			return
+		}
+		link := filepath.Join(fdDir, fdName)
+		dev, ino, size, ok := c.d.Cfg.Seams.Host.DeletedFDStatFn(link)
+		if !ok || size < unlinkedFDsMinBytes {
+			return
+		}
+		k := inodeKey{dev: dev, ino: ino}
+		if !seen[k] {
+			seen[k] = true
+			total += size
+			count++
+		}
+		// Shipper attribution is per-(pid,inode), independent
+		// of the global dedup — a file shared with a non-shipper
+		// holder still counts toward the shipper's SIGHUP call.
+		if comm := c.procComm(pid); unlinkedSighupComms[comm] {
+			if shipperSeen[pid] == nil {
+				shipperSeen[pid] = map[inodeKey]bool{}
+				statComm, startTime, _ := c.d.Proc.Identity(pid)
+				holderIdents[pid] = procIdent{comm: statComm, startTime: startTime}
+			}
+			if !shipperSeen[pid][k] {
+				shipperSeen[pid][k] = true
+				holderBytes[pid] += size
+			}
+		}
+	}
 	for _, pid := range pids {
 		fdDir := c.d.Proc.File(pid, "fd")
+		if useSnap {
+			for _, ent := range fdSnap.ByPID[pid] {
+				processFD(pid, fdDir, ent.FDName, ent.Target)
+			}
+			continue
+		}
 		fds, err := os.ReadDir(fdDir)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !procfs.IsGone(err) {
 				nonENOENT++
 			}
 			continue
@@ -185,47 +242,12 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 			link := filepath.Join(fdDir, fd.Name())
 			target, err := os.Readlink(link)
 			if err != nil {
-				if !os.IsNotExist(err) {
+				if !procfs.IsGone(err) {
 					nonENOENT++
 				}
 				continue
 			}
-			if !strings.HasSuffix(target, " (deleted)") {
-				continue
-			}
-			// memfd/shm deleted files pin anonymous memory or tmpfs,
-			// not the filesystem that is full — counting them would
-			// inflate the metric and could attribute shipper-held
-			// bytes no remedy can release.
-			if strings.HasPrefix(target, "/memfd:") ||
-				strings.HasPrefix(target, "/dev/shm/") ||
-				strings.HasPrefix(target, "/run/shm/") {
-				continue
-			}
-			dev, ino, size, ok := c.d.Cfg.Seams.Host.DeletedFDStatFn(link)
-			if !ok || size < unlinkedFDsMinBytes {
-				continue
-			}
-			k := inodeKey{dev: dev, ino: ino}
-			if !seen[k] {
-				seen[k] = true
-				total += size
-				count++
-			}
-			// Shipper attribution is per-(pid,inode), independent
-			// of the global dedup — a file shared with a non-shipper
-			// holder still counts toward the shipper's SIGHUP call.
-			if comm := c.procComm(pid); unlinkedSighupComms[comm] {
-				if shipperSeen[pid] == nil {
-					shipperSeen[pid] = map[inodeKey]bool{}
-					statComm, startTime, _ := c.d.Proc.Identity(pid)
-					holderIdents[pid] = procIdent{comm: statComm, startTime: startTime}
-				}
-				if !shipperSeen[pid][k] {
-					shipperSeen[pid][k] = true
-					holderBytes[pid] += size
-				}
-			}
+			processFD(pid, fdDir, fd.Name(), target)
 		}
 	}
 	if nonENOENT > 0 {

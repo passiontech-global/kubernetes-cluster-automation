@@ -20,6 +20,9 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -248,6 +251,70 @@ type Deps struct {
 	// Wave-13A self-healing guards — Prometheus gauges registered on /metrics.
 	CgroupFrozenWedgedPods     prometheus.Gauge     // Running non-Terminating pods with cgroup.freeze wedge
 	PodCgroupPidsPressureRatio *prometheus.GaugeVec // top pids.current/pids.max ratio by (namespace, pod, container)
+
+	taskCfgMu    sync.Mutex
+	taskCfgCache map[string]cachedTaskConfig
+}
+
+// ProcFDEntry records one open descriptor name + readlink target from /proc/<pid>/fd.
+type ProcFDEntry struct {
+	FDName string
+	Target string
+}
+
+// ProcFDSnapshot caches /proc/*/fd ReadDir + Readlink across runtime guards
+// within a single cycle (OPT-3).
+type ProcFDSnapshot struct {
+	ByPID   map[int][]ProcFDEntry
+	NonGone bool
+	OK      bool
+}
+
+// CycleProcFDs returns the cycle's /proc/<pid>/fd snapshot, memoized onto e
+// when e.MemoPodCgroup is enabled (Hygiene.Cycle); hand-built test CycleEnvs
+// always scan fresh.
+func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
+	if e != nil && e.MemoPodCgroup && e.procFDsDone {
+		return e.procFDs
+	}
+	pids, pidsOK := d.CyclePIDs(e)
+	if !pidsOK {
+		return ProcFDSnapshot{OK: false}
+	}
+	snap := ProcFDSnapshot{
+		ByPID: make(map[int][]ProcFDEntry, len(pids)),
+		OK:    true,
+	}
+	for _, pid := range pids {
+		fdDir := d.Proc.File(pid, "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			if !procfs.IsGone(err) {
+				snap.NonGone = true
+			}
+			continue
+		}
+		entries := make([]ProcFDEntry, 0, len(fds))
+		for _, fd := range fds {
+			target, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if lerr != nil {
+				if !procfs.IsGone(lerr) {
+					snap.NonGone = true
+				}
+				continue
+			}
+			entries = append(entries, ProcFDEntry{
+				FDName: fd.Name(),
+				Target: target,
+			})
+		}
+		snap.ByPID[pid] = entries
+	}
+	if e != nil && e.MemoPodCgroup {
+		e.procFDs = snap
+		e.procFDsDone = true
+	}
+	return snap
 }
 
 // WriteSysctl writes a sysctl/sysfs/cgroup control file using the shared

@@ -28,7 +28,17 @@ func (s *Sweeper) Sweep(ctx context.Context) {
 	defer func() { s.duration.Set(s.cfg.Clock.Now().Sub(start).Seconds()) }()
 
 	fi, err := os.Stat(s.cfg.BaseDir)
-	if err != nil || !fi.IsDir() {
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Error("ABORT: cannot stat base dir", "base", s.cfg.BaseDir, "error", err)
+			s.cycles.WithLabelValues("abort").Inc()
+			return
+		}
+		log.Info("skip cycle: base dir absent", "base", s.cfg.BaseDir)
+		s.cycles.WithLabelValues("ok").Inc()
+		return
+	}
+	if !fi.IsDir() {
 		log.Info("skip cycle: base dir absent", "base", s.cfg.BaseDir)
 		s.cycles.WithLabelValues("ok").Inc()
 		return

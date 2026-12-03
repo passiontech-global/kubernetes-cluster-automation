@@ -100,11 +100,14 @@ func (c *WorkloadIdentityProxyCheck) Run(ctx context.Context, e *wdeps.CycleEnv)
 		return
 	}
 
+	wasLatched := c.d.State.Exists(latchdefs.LatchWorkloadIdentityProxyDegraded)
 	c.d.State.Enter(latchdefs.LatchWorkloadIdentityProxyDegraded, detail)
 	c.d.State.SuspectLog(latchdefs.LatchWorkloadIdentityProxyDegraded,
 		fmt.Sprintf("suspect: %s degraded: %s", wdeps.CheckWorkloadIdentityProxy, detail),
 		wiProxySuspectLogCadence)
-	c.d.Actions.WithLabelValues(wdeps.CheckWorkloadIdentityProxy, "detect").Inc()
+	if !wasLatched {
+		c.d.Actions.WithLabelValues(wdeps.CheckWorkloadIdentityProxy, "detect").Inc()
+	}
 	c.d.CycleResult(wdeps.CheckWorkloadIdentityProxy, "ok")
 }
 
@@ -113,9 +116,9 @@ func detectWIProxyTargets(pods []corev1.Pod) []wiProxyTarget {
 	var out []wiProxyTarget
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil ||
-			p.Status.Phase == corev1.PodSucceeded ||
-			p.Status.Phase == corev1.PodFailed {
+		if p.Namespace != "kube-system" ||
+			p.DeletionTimestamp != nil ||
+			p.Status.Phase != corev1.PodRunning {
 			continue
 		}
 		switch {

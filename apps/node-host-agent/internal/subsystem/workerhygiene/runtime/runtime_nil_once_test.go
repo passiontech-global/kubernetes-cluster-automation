@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
@@ -98,6 +99,8 @@ func TestRuntimeNilOnceFallbacksAndInconclusiveAbort(t *testing.T) {
 		e := fixture(t)
 		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
 			"   8       0 sda 10 0 100 50 10 0 100 50 0 100 100\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 300 100 6000 4000 0 2000 5000\n")
 		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "pressure", "io"),
 			"some avg10=50.00 avg60=50.00 avg300=50.00 total=100\n"+
 				"full avg10=50.00 avg60=50.00 avg300=50.00 total=100\n")
@@ -111,15 +114,22 @@ func TestRuntimeNilOnceFallbacksAndInconclusiveAbort(t *testing.T) {
 		}
 
 		chk := e.H.Check(wdeps.CheckIOPressure)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true}) // baseline diskstats cycle
+		e.Now = e.Now.Add(time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 400 100 6000 34000 0 32000 5000\n")
 		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 		if !reniced {
 			t.Fatal("PidsOnce nil fallback did not throttle kopia pid 4242")
 		}
-		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckIOPressure, "ok")); got != 1 {
-			t.Fatalf("ok cycles=%v want 1", got)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckIOPressure, "ok")); got != 2 {
+			t.Fatalf("ok cycles=%v want 2", got)
 		}
 
 		// PidsOK=false aborts inconclusive without panicking.
+		e.Now = e.Now.Add(time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 500 100 6000 64000 0 62000 5000\n")
 		chk.Run(ctx, &wdeps.CycleEnv{
 			WorkerActive: true,
 			PidsOnce:     func() []int { return nil },

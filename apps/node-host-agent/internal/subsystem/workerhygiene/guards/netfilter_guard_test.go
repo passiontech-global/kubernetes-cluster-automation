@@ -675,4 +675,21 @@ func TestR15NftMonitorClassifiesStatesAndStat0000WithoutFIFO(t *testing.T) {
 	if got := chk.nftMonitor(6419); got != nftCmdNonMonitor {
 		t.Fatalf("stat-only nft nftMonitor=%v want nftCmdNonMonitor", got)
 	}
+
+	// M16: flags before monitor (`nft -j monitor`, `nft --json -a monitor`) must
+	// be recognized as monitor, while `nft -j list ruleset` stays non-monitor.
+	for pid, argv := range map[int]string{
+		6420: "nft\x00-j\x00monitor\x00",
+		6421: "nft\x00-a\x00--json\x00monitor\x00",
+		6422: "/usr/sbin/nft\x00-n\x00monitor\x00",
+	} {
+		f.MkProc(t, pid, "S", argv, "")
+		if got := chk.nftMonitor(pid); got != nftCmdMonitor {
+			t.Fatalf("pid=%d (%q) nftMonitor=%v want nftCmdMonitor", pid, argv, got)
+		}
+	}
+	f.MkProc(t, 6423, "S", "nft\x00-j\x00list\x00ruleset\x00", "")
+	if got := chk.nftMonitor(6423); got != nftCmdNonMonitor {
+		t.Fatalf("nft -j list ruleset nftMonitor=%v want nftCmdNonMonitor", got)
+	}
 }

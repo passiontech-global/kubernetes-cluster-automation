@@ -407,15 +407,15 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// listing→evict race: a same-name pod is a different object and
 	// the apiserver refuses (kubeutil.EvictPodV1).
 	ev := kubeutil.EvictPodV1(victim)
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION: psi-memory-thrash evicted pod %s/%s - mem=%d bytes, psi_full_avg60=%.1f mem_free=%.3f",
-		victim.Namespace, victim.Name, mem, avg60, free))
 	if err := c.d.Cfg.Client.PolicyV1().Evictions(victim.Namespace).
 		Evict(ctx, ev); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: psi-memory-thrash evict %s/%s failed: %v",
 			victim.Namespace, victim.Name, err))
 	} else {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: psi-memory-thrash evicted pod %s/%s - mem=%d bytes, psi_full_avg60=%.1f mem_free=%.3f",
+			victim.Namespace, victim.Name, mem, avg60, free))
 		c.d.Actions.WithLabelValues(wdeps.CheckPSIThrash, "pod_evict").Inc()
 	}
 	c.d.CycleResult(wdeps.CheckPSIThrash, "ok")

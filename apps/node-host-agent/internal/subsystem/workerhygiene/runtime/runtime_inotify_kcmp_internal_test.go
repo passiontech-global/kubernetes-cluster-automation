@@ -75,3 +75,57 @@ func TestDedupRUIDEntriesKCMPSkipsOtherWatchBuckets(t *testing.T) {
 		t.Fatalf("dedup across buckets=%d want 2", len(got))
 	}
 }
+
+func TestDedupRUIDEntriesCmpKCMP8000ScaleAndFallback(t *testing.T) {
+	const total = 8000
+	entries := make([]inotifyRUIDEntry, 0, total)
+	for i := 0; i < total; i++ {
+		entries = append(entries, inotifyRUIDEntry{
+			pid: 1000 + i, fdNum: 3, watches: 1,
+		})
+	}
+	calls := 0
+	// Map every pid into 4000 distinct OFDs (two pids share each OFD via modulo 4000).
+	got := dedupRUIDEntriesCmpKCMP(entries, func(pid1, _, pid2, _ int) (int, bool) {
+		calls++
+		k1 := (pid1 - 1000) % 4000
+		k2 := (pid2 - 1000) % 4000
+		if k1 < k2 {
+			return -1, true
+		}
+		if k1 > k2 {
+			return 1, true
+		}
+		return 0, true
+	})
+	if len(got) != 4000 {
+		t.Fatalf("deduped=%d want 4000", len(got))
+	}
+	// O(N log N) upper bound: 8000 entries must take well under 500k comparisons (vs 32M O(N^2)).
+	if calls > 500000 {
+		t.Fatalf("kcmp comparison count=%d exceeds O(N log N) budget", calls)
+	}
+
+	// Uncomparable entry (exited PID) must be preserved safely without corrupting others.
+	withGone := []inotifyRUIDEntry{
+		{pid: 10, fdNum: 3, watches: 1},
+		{pid: 20, fdNum: 3, watches: 1}, // vanishes
+		{pid: 30, fdNum: 3, watches: 1}, // shares OFD with 10
+	}
+	gotGone := dedupRUIDEntriesCmpKCMP(withGone, func(pid1, _, pid2, _ int) (int, bool) {
+		if pid1 == 20 || pid2 == 20 {
+			return 0, false
+		}
+		k1, k2 := pid1%20, pid2%20
+		if k1 < k2 {
+			return -1, true
+		}
+		if k1 > k2 {
+			return 1, true
+		}
+		return 0, true
+	})
+	if len(gotGone) != 2 {
+		t.Fatalf("with uncomparable entry dedup=%d want 2 (%+v)", len(gotGone), gotGone)
+	}
+}

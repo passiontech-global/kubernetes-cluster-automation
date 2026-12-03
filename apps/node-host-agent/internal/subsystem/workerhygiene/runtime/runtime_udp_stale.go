@@ -33,7 +33,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -63,7 +62,7 @@ type UDPStaleCheck struct {
 	cachedHealth   map[string]bool
 	cidrCachedAt   time.Time
 	healthCachedAt time.Time
-	cachedSlices   *discoveryv1.EndpointSliceList
+	cachedSlices   []udpSliceView
 	slicesCachedAt time.Time
 	// everSeenUDP remembers every (ip, port) that has EVER appeared as
 	// a UDP EndpointSlice endpoint — including endpoints with
@@ -176,14 +175,37 @@ func (c *UDPStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				p.Status.Phase == corev1.PodFailed {
 				continue
 			}
+			var podIPs []string
 			if s := canonicalIP(p.Status.PodIP); s != "" {
 				localPodIPs[s] = true
+				podIPs = append(podIPs, s)
 			}
 			for _, pip := range p.Status.PodIPs {
 				if s := canonicalIP(pip.IP); s != "" {
 					localPodIPs[s] = true
+					podIPs = append(podIPs, s)
 				}
 			}
+			// Backfill everSeenUDP for local UDP container ports before any
+			// candidate check so a local UDP endpoint that dies on an idle
+			// cycle is already recorded in the ledger (L12).
+			for ci := range p.Spec.Containers {
+				for _, cp := range p.Spec.Containers[ci].Ports {
+					if cp.Protocol == corev1.ProtocolUDP && cp.ContainerPort > 0 && cp.ContainerPort <= 65535 {
+						for _, ip := range podIPs {
+							c.everSeenUDP.Add(ipPort{ip: ip, port: uint16(cp.ContainerPort)}.key())
+						}
+					}
+				}
+			}
+		}
+	}
+	// When ClusterCensus is wired (shared informer, zero extra API calls),
+	// seed everSeenUDP on every cycle regardless of len(candidates).
+	if !c.everSeenSeeded && c.d.Cfg.Census != nil {
+		if slices, ok := c.censusEndpointSliceViews(ctx); ok {
+			_, _ = c.collectUDPSlices(slices, localPodIPs, true)
+			c.everSeenSeeded = true
 		}
 	}
 
@@ -268,11 +290,11 @@ func (c *UDPStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Lazy API verification: EndpointSlices only (lightweight, in NHA's
 	// RBAC), fail closed on any error. Services/Pods cluster-wide lists
 	// were removed — 403 on services and 512Mi OOM on pods.
-	if c.d.Cfg.Client == nil {
+	if c.d.Cfg.Client == nil && c.d.Cfg.Census == nil {
 		c.d.CycleResult(wdeps.CheckUDPStale, "abort")
 		return
 	}
-	sliceList, err := c.listEndpointSlices(ctx)
+	sliceViews, err := c.listEndpointSliceViews(ctx)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: udp-stale-socket lazy EndpointSlices list failed (fail closed): %v", err))
@@ -296,76 +318,7 @@ func (c *UDPStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// A socket may only be destroyed when its exact dst ip:port is in
 	// the ledger but no longer live — that is a dead Service backend,
 	// not a direct Pod-to-Pod flow reusing the port.
-	udpPorts := make(map[uint16]map[string]bool)
-	sliceEndpoints := map[string]bool{}
-	for i := range sliceList.Items {
-		sl := &sliceList.Items[i]
-		hasUDPPort := false
-		for _, p := range sl.Ports {
-			if p.Port != nil && *p.Port > 0 && *p.Port <= 65535 &&
-				p.Protocol != nil && *p.Protocol == corev1.ProtocolUDP {
-				hasUDPPort = true
-				break
-			}
-		}
-		if !hasUDPPort {
-			continue
-		}
-		// liveByAddr distinguishes a genuinely serving endpoint from one
-		// that merely still appears in a slice while Terminating /
-		// Serving=false, scoped strictly to this slice.
-		liveByAddr := map[string]bool{}
-		for _, ep := range sl.Endpoints {
-			serving := ep.Conditions.Serving != nil && *ep.Conditions.Serving
-			if ep.Conditions.Serving == nil &&
-				(ep.Conditions.Ready == nil || *ep.Conditions.Ready) {
-				serving = true
-			}
-			for _, addr := range ep.Addresses {
-				if s := canonicalIP(addr); s != "" {
-					if _, seen := liveByAddr[s]; !seen || serving {
-						liveByAddr[s] = serving
-					}
-				}
-			}
-		}
-		for _, p := range sl.Ports {
-			// Port 0 is never a Service port; negative/out-of-range
-			// would wrap the uint16 cast. Nil protocol means the
-			// Kubernetes TCP default — NOT UDP.
-			if p.Port == nil || *p.Port <= 0 || *p.Port > 65535 {
-				continue
-			}
-			if p.Protocol == nil || *p.Protocol != corev1.ProtocolUDP {
-				continue
-			}
-			port := uint16(*p.Port)
-			active := udpPorts[port]
-			if active == nil {
-				active = map[string]bool{}
-				udpPorts[port] = active
-			}
-			for s, serving := range liveByAddr {
-				epKey := ipPort{ip: s, port: port}.key()
-				c.everSeenUDP.Add(epKey)
-				sliceEndpoints[epKey] = true
-				if serving {
-					active[s] = true // liveUDPSet — only serving endpoints
-				}
-			}
-			// One-time backfill: a backend on THIS node is excluded
-			// from rawCandidates while it lives, so without this its
-			// ip:port would never enter the ledger and a later
-			// blackhole to it could not be recognised (P0 F.1.2).
-			if !c.everSeenSeeded {
-				for ip := range localPodIPs {
-					epKey := ipPort{ip: ip, port: port}.key()
-					c.everSeenUDP.Add(epKey)
-					sliceEndpoints[epKey] = true
-				}
-			}
-		}
-	}
+	udpPorts, sliceEndpoints := c.collectUDPSlices(sliceViews, localPodIPs, !c.everSeenSeeded)
 	c.everSeenSeeded = true
 
 	// A connected socket whose SrcPort is locally bound in the same

@@ -216,12 +216,15 @@ func TestPSIThrashRunSlabLeakSuppressesEvict(t *testing.T) {
 
 func TestPSIThrashRunEvictsVictimThenCooldown(t *testing.T) {
 	ctx := context.Background()
+	victim := psiPod("hog", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
 	d, f := gDeps(t)
+	if _, err := f.CS.CoreV1().Pods("app").Create(ctx, &victim, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	c := &PSIThrashCheck{d: d}
 	psiProcFiles(t, d, 90, 800, 100000, 0)
 
 	// 1 GiB-RSS Burstable pod attributed via its /proc cgroup line.
-	victim := psiPod("hog", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
 	mkPodMemProc(t, d, 500, wdepstest.UIDA, 1<<20)
 	e := runEnv(victim)
 	e.PidsOnce = wdepstest.PidsOf(500)
@@ -1271,4 +1274,31 @@ func TestDentryStateUnusedAndGuardNegativeDentry(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestPSIThrashEvictErrorDoesNotEmitActionLog(t *testing.T) {
+	ctx := context.Background()
+	d, f := gDeps(t)
+	c := &PSIThrashCheck{d: d}
+	psiProcFiles(t, d, 90, 800, 100000, 0)
+
+	victim := psiPod("hog", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
+	mkPodMemProc(t, d, 500, wdepstest.UIDA, 1<<20)
+	f.CS.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			return true, nil, os.ErrPermission
+		}
+		return false, nil, nil
+	})
+	e := runEnv(victim)
+	e.PidsOnce = wdepstest.PidsOf(500)
+
+	c.Run(ctx, e)
+	c.Run(ctx, e)
+	if log := f.LogLines(t); strings.Contains(log, "ACTION: psi-memory-thrash evicted pod") {
+		t.Fatalf("emitted ACTION log on failed Evict:\n%s", log)
+	}
+	if got := testutil.ToFloat64(d.Actions.WithLabelValues(wdeps.CheckPSIThrash, "pod_evict")); got != 0 {
+		t.Fatalf("pod_evict=%v want 0", got)
+	}
 }

@@ -58,6 +58,7 @@ func (c *CiliumCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		// (calico cluster, hub): clear any false-positive state.
 		c.fails = 0
 		c.d.State.Exit(latchdefs.LatchCiliumAgentDown, nil)
+		c.d.State.Exit(latchdefs.LatchCiliumBPFMapPressure, nil)
 		c.d.CycleResult(wdeps.CheckCilium, "ok")
 		return
 	}

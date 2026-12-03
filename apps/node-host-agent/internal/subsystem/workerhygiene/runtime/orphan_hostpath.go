@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -67,7 +69,7 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	for _, root := range c.d.Cfg.Disk.OrphanHostPathDirs {
 		ents, err := os.ReadDir(root)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !procfs.IsGone(err) {
 				readErr = true
 			}
 			continue
@@ -141,6 +143,12 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: orphan-hostpath PV list failed: %v — removal half inconclusive",
 			err))
+	} else if len(pvs.Items) == 0 && len(cands) > 0 {
+		// Fail closed like sweeper: an empty cluster PV list while pvc-* dirs
+		// sit on disk is indistinguishable from a wiped watch cache / API error.
+		c.d.State.AppendLog("suspect: orphan-hostpath PV list empty while pvc-* dirs exist — fail closed")
+		c.d.CycleResult(wdeps.CheckOrphanHP, "abort")
+		return
 	} else {
 		for _, pv := range pvs.Items {
 			pvNames[pv.Name] = true
@@ -177,6 +185,12 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 					time.Hour)
 				continue
 			}
+			if !c.pvGoneQuorum(ctx, cd.path, cd.name) {
+				continue
+			}
+			if !c.dirUnmountedUncached(cd.path) {
+				continue
+			}
 			if rerr := os.RemoveAll(cd.path); rerr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: orphan-hostpath remove %s failed: %v", cd.path, rerr))
@@ -202,6 +216,56 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // checkOrphanedHostPathVolumes forwards to the migrated Check —
 // tests written before the interface still call the old method
 // shape.
+
+// pvGoneQuorum verifies via consistent quorum Get (RV="") that neither
+// pvc-<uuid> nor <uuid> exists, failing closed on any non-NotFound error.
+func (c *OrphanHPCheck) pvGoneQuorum(ctx context.Context, dirPath, dirName string) bool {
+	names := []string{dirName}
+	if trimmed := strings.TrimPrefix(dirName, "pvc-"); trimmed != "" && trimmed != dirName {
+		names = append(names, trimmed)
+	}
+	for _, pvName := range names {
+		_, err := c.d.Cfg.Client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+		if err == nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: orphan-hostpath %s PV %s present on quorum get — skip rm",
+				dirPath, pvName))
+			return false
+		}
+		if !apierrors.IsNotFound(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: orphan-hostpath %s quorum get %s failed: %v — skip rm",
+				dirPath, pvName, err))
+			return false
+		}
+	}
+	return true
+}
+
+// dirUnmountedUncached re-reads Cfg.MountinfoFile uncached immediately before
+// removing an orphan dir so newly mounted volumes fail closed.
+func (c *OrphanHPCheck) dirUnmountedUncached(dirPath string) bool {
+	data, err := os.ReadFile(c.d.Cfg.MountinfoFile)
+	if err != nil {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: orphan-hostpath mountinfo read %s failed before rm %s: %v — skip rm",
+			c.d.Cfg.MountinfoFile, dirPath, err))
+		return false
+	}
+	cleanDir := filepath.Clean(dirPath)
+	prefix := cleanDir + "/"
+	entries, _ := wdeps.ParseMountinfo(data)
+	for _, m := range entries {
+		mp := filepath.Clean(m.Mountpoint)
+		if mp == cleanDir || strings.HasPrefix(mp, prefix) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: orphan-hostpath %s has active mount %s — skip rm",
+				dirPath, mp))
+			return false
+		}
+	}
+	return true
+}
 
 // orphanHPKnownPV reports whether a pvc-* dir name still maps to a
 // live PV — exact match plus the trimmed-uuid variants provisioners

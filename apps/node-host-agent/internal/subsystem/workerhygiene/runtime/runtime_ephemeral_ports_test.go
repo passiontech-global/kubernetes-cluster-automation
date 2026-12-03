@@ -424,7 +424,10 @@ func TestR11EphemeralPortsPartialProcUnreadablePreservesMarkerAndLatch(t *testin
 
 		e.H.Cfg.Seams.Host.TCPTablesFn = func(pid int) (netlinkx.TCPCensus, error) {
 			if pid == 4001 {
-				return netlinkx.TCPCensus{States: map[uint8]int{tcpStateCloseWait: 3000}}, nil
+				return netlinkx.TCPCensus{
+					States:           map[uint8]int{tcpStateCloseWait: 3000},
+					OutboundPerTuple: map[string]int{"127.0.0.1:50000": 3000},
+				}, nil
 			}
 			return netlinkx.TCPCensus{States: map[uint8]int{tcpStateCloseWait: 1}}, nil
 		}
@@ -538,4 +541,60 @@ func TestR11EphemeralPortsPartialProcUnreadablePreservesMarkerAndLatch(t *testin
 			t.Fatalf("stale port-leak marker not pruned after recovery: err=%v", err)
 		}
 	})
+}
+
+func TestEphemeralPorts25kInbound443NotPressuredVsSaturatedOutboundTuple(t *testing.T) {
+	e := fixture(t)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "net", "ipv4", "ip_local_port_range"),
+		"32768 60999\n")
+	nsDir := filepath.Join(e.ProcDir, "1", "ns")
+	if err := os.MkdirAll(nsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink("net:[1001]", filepath.Join(nsDir, "net"))
+
+	// Case 1: 25,000 ESTABLISHED inbound sockets on listening port :443 plus
+	// 25,000 outbound connections distributed evenly across 50 destinations
+	// (500 per tuple) -> neither saturates the 28,232-port per-tuple ceiling.
+	outboundSaturated := false
+	e.H.Cfg.Seams.Host.TCPTablesFn = func(int) (netlinkx.TCPCensus, error) {
+		if outboundSaturated {
+			return netlinkx.TCPCensus{
+				States: map[uint8]int{1: 23500},
+				OutboundPerTuple: map[string]int{
+					"10.0.0.50:443": 23500, // 23500 / 28232 = 83.2% >= 80%
+				},
+			}, nil
+		}
+		perTuple := make(map[string]int, 50)
+		for i := 0; i < 50; i++ {
+			perTuple[fmt.Sprintf("10.0.1.%d:443", i)] = 500
+		}
+		return netlinkx.TCPCensus{
+			States:           map[uint8]int{1: 50000, 10: 1}, // 25k inbound + 25k distributed outbound
+			ListenPorts:      map[uint16]bool{443: true},
+			OutboundPerTuple: perTuple,
+		}, nil
+	}
+
+	chk := e.H.Check(wdeps.CheckEphemeralPorts)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		PidsOnce:     func() []int { return []int{1} },
+		PidsOK:       func() bool { return true },
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchEphemeralPortPressure) {
+		t.Fatal("25k inbound :443 + distributed outbound connections falsely armed LatchEphemeralPortPressure")
+	}
+
+	// Case 2: single destination tuple hits 23,500 / 28,232 (83.2% >= 80%) -> arms after 2 cycles.
+	outboundSaturated = true
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchEphemeralPortPressure) {
+		t.Fatal("saturated single outbound tuple (23500/28232) failed to arm LatchEphemeralPortPressure")
+	}
 }

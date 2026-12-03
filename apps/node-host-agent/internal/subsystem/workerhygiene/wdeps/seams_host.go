@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -72,11 +73,12 @@ type Host struct {
 	LinkDelFn func(name string) error
 	// InotifyFDIno returns the open-file-description identity of one
 	// /proc/<pid>/fd/<fdName> entry when explicitly stubbed by a test;
-	// on Linux all anon_inode:inotify fds share one kernel inode, so
-	// ApplyDefaults leaves InotifyFDIno nil and uses InotifySameOFDFn
-	// (unix.Kcmp KCMP_FILE) on pressured RUIDs instead.
+	// on Linux all anon_inode:inotify fds share one kernel singleton inode, so
+	// ApplyDefaults leaves InotifyFDIno nil and uses InotifyCmpOFDFn
+	// (unix.Kcmp KCMP_FILE 3-way ordering) on pressured RUIDs instead.
 	InotifyFDIno     func(pid int, fdName string) (ino uint64, ok bool)
 	InotifySameOFDFn func(pid1, fd1, pid2, fd2 int) bool
+	InotifyCmpOFDFn  func(pid1, fd1, pid2, fd2 int) (cmp int, ok bool)
 	// TCPTablesFn overrides netlinkx.TCPTables for tests that cannot
 	// read host proc/netlink sockets.
 	TCPTablesFn func(pid int) (netlinkx.TCPCensus, error)
@@ -108,6 +110,24 @@ type Host struct {
 // loopDetachBudget bounds the host-namespace losetup call — far below the
 // shared 30s systemd default so a wedged device can never stall a cycle.
 const loopDetachBudget = 30 * time.Second
+
+// IsDefaultInotifySameOFD reports whether InotifySameOFDFn is nil or
+// still points at the built-in default (not overridden by a test stub).
+func (s *Host) IsDefaultInotifySameOFD() bool {
+	if s == nil || s.InotifySameOFDFn == nil {
+		return true
+	}
+	return reflect.ValueOf(s.InotifySameOFDFn).Pointer() == reflect.ValueOf(inotifySameOFD).Pointer()
+}
+
+// IsDefaultInotifyCmpOFD reports whether InotifyCmpOFDFn is nil or still
+// points at the built-in default (not overridden by a test stub).
+func (s *Host) IsDefaultInotifyCmpOFD() bool {
+	if s == nil || s.InotifyCmpOFDFn == nil {
+		return true
+	}
+	return reflect.ValueOf(s.InotifyCmpOFDFn).Pointer() == reflect.ValueOf(inotifyCmpOFD).Pointer()
+}
 
 // mountStatTimeout bounds the host-namespace `stat -f` mount probe.
 const mountStatTimeout = 3 * time.Second
@@ -186,6 +206,9 @@ func (s *Host) applyDefaults(c *Config) {
 	// anon_inode:inotify fds share one kernel singleton inode.
 	if s.InotifySameOFDFn == nil {
 		s.InotifySameOFDFn = inotifySameOFD
+	}
+	if s.InotifyCmpOFDFn == nil {
+		s.InotifyCmpOFDFn = inotifyCmpOFD
 	}
 	if s.TCPTablesFn == nil {
 		s.TCPTablesFn = netlinkx.TCPTables

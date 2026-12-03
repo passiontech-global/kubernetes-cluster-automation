@@ -38,8 +38,7 @@ func lrpFixture(t *testing.T, objs ...runtime.Object) *env {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.MkProc(t, 4343, "S", "", "")
-	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	e.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	return e
 }
 
@@ -262,8 +261,7 @@ func TestLRPRunDeleteFailureThenCooldown(t *testing.T) {
 func TestLRPRunDesyncKillsAgentAndBouncesEnvoy(t *testing.T) {
 	pod := nldPod("node-local-dns-ddd444", wdepstest.UIDA)
 	e := lrpFixture(t, kubeDNSSlice(true), pod)
-	e.MkProc(t, 555, "S", "", "")
-	e.MkTask(t, wdepstest.UIDF, "cilium-envoy", 555)
+	e.MkLiveTask(t, wdepstest.UIDF, "cilium-envoy", 555)
 	e.SvcBackends = map[string]int{
 		"kube-system/kube-dns": 0, // desynced
 		"default/kubernetes":   1,

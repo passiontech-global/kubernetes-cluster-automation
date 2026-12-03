@@ -269,3 +269,49 @@ func TestCtrClientUnavailableAndUnimplemented(t *testing.T) {
 		t.Fatalf("unimplemented Images err = %v, want ErrCtrUnavailable", err)
 	}
 }
+
+type hangingImages struct {
+	imagesv1.UnimplementedImagesServer
+	delay time.Duration
+}
+
+func (hi hangingImages) List(ctx context.Context, _ *imagesv1.ListImagesRequest) (*imagesv1.ListImagesResponse, error) {
+	select {
+	case <-time.After(hi.delay):
+		return &imagesv1.ListImagesResponse{}, nil
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+func TestCtrClientAppliesRPCTimeoutWithLongParentDeadline(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "slow.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	gs := grpc.NewServer()
+	imagesv1.RegisterImagesServer(gs, hangingImages{delay: 5 * time.Second})
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := NewCtrClient(sock)
+	c.timeout = 80 * time.Millisecond
+	defer func() { _ = c.Close() }()
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	start := time.Now()
+	_, err = c.Images(parentCtx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected Images RPC to time out under c.timeout")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Images RPC took %v; c.timeout did not bound 15m parent deadline", elapsed)
+	}
+}

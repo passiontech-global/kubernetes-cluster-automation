@@ -26,7 +26,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -34,6 +33,7 @@ const (
 	shimWedgeMaxActionsPerCycle = 5
 	shimWedgeCooldown           = 10 * time.Minute
 	shimWedgeCooldownPrefix     = "last-shim-wedge-"
+	shimWedgeMarkerPrefix       = "shim-wedge-seen-"
 )
 
 type deadPodMount struct {
@@ -48,7 +48,9 @@ type shimWedgeIncident struct {
 	startTime        string
 	isShim           bool
 	hostRootVerified bool
+	belongsToLivePod bool
 	mount            string
+	mountKey         string
 	uid              string
 }
 
@@ -102,23 +104,39 @@ func matchDeadPodMount(target string, deadMounts []deadPodMount) (deadPodMount, 
 	return deadPodMount{}, false
 }
 
+func shimWedgeMountKey(mount string) string {
+	sum := sha256.Sum256([]byte(mount))
+	return hex.EncodeToString(sum[:8])
+}
+
+func shimArgvID(argv []string) string {
+	if id, ok := shimFlagValue(argv, "id"); ok && id != "" {
+		return id
+	}
+	if m := shimIDRe.FindStringSubmatch(strings.Join(argv, " ")); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
 func (c *MountinfoCheck) reconcileShimMountWedges(
 	ctx context.Context,
 	e *wdeps.CycleEnv,
 	entries []wdeps.MountEntry,
 	hostPodsDir string,
 	podLive map[string]bool,
+	tasksOnce func() (map[string][]wdeps.CtrTask, bool),
 ) bool {
 	if e == nil || !e.APIOK {
 		// Fail closed when API is unreachable: do not scan, act, clear
-		// streak, or release any held pod-teardown-wedged latch.
+		// markers, or release any held pod-teardown-wedged latch.
 		return true
 	}
 	c.d.State.PruneExpiredBudgets(shimWedgeCooldownPrefix, shimWedgeCooldown)
 
 	deadMounts := extractDeadPodMountsEntries(entries, hostPodsDir, podLive)
 	if len(deadMounts) == 0 {
-		c.shimWedgeStreak = 0
+		c.d.State.PruneMarkers(shimWedgeMarkerPrefix, nil)
 		c.d.State.ExitFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo, nil)
 		return true
 	}
@@ -126,6 +144,43 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	pids, pidsOK := c.d.CyclePIDs(e)
 	if !pidsOK {
 		return false
+	}
+
+	deadMountByUID := make(map[string]deadPodMount, len(deadMounts))
+	for _, dm := range deadMounts {
+		if _, exists := deadMountByUID[dm.uid]; !exists {
+			deadMountByUID[dm.uid] = dm
+		}
+	}
+
+	var taskByID map[string]wdeps.CtrTask
+	taskByIDComplete := false
+	taskByIDLoaded := false
+	loadTaskByID := func() (map[string]wdeps.CtrTask, bool) {
+		if taskByIDLoaded {
+			return taskByID, taskByIDComplete
+		}
+		taskByIDLoaded = true
+		var tm map[string][]wdeps.CtrTask
+		if tasksOnce != nil {
+			tm, taskByIDComplete = tasksOnce()
+		} else {
+			tm, taskByIDComplete = c.d.CycleTasks(e)
+		}
+		taskByID = make(map[string]wdeps.CtrTask)
+		for _, list := range tm {
+			for _, t := range list {
+				if t.ID != "" {
+					taskByID[t.ID] = t
+				}
+			}
+		}
+		return taskByID, taskByIDComplete
+	}
+
+	pid1MntNS, pid1MntErr := os.Readlink(c.d.Proc.File(1, "ns", "mnt"))
+	if pid1MntErr != nil && !procfs.IsGone(pid1MntErr) {
+		pid1MntNS = ""
 	}
 
 	var stats map[int]procfs.Stat
@@ -165,14 +220,14 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		fdDir := c.d.Proc.File(pid, "fd")
 		fds, fdErr := os.ReadDir(fdDir)
 		if fdErr != nil {
-			if !os.IsNotExist(fdErr) {
+			if !procfs.IsGone(fdErr) {
 				inconclusive = true
 			}
 		} else {
 			for _, fd := range fds {
 				target, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
 				if lerr != nil {
-					if !os.IsNotExist(lerr) {
+					if !procfs.IsGone(lerr) {
 						inconclusive = true
 					}
 					continue
@@ -187,22 +242,83 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		}
 
 		if !pinned {
-			miBytes, miErr := os.ReadFile(c.d.Proc.File(pid, "mountinfo"))
-			if miErr != nil {
-				if !os.IsNotExist(miErr) {
+			for _, linkName := range []string{"cwd", "root"} {
+				target, lerr := os.Readlink(c.d.Proc.File(pid, linkName))
+				if lerr != nil {
+					if !procfs.IsGone(lerr) {
+						inconclusive = true
+					}
+					continue
+				}
+				cleanTarget := filepath.Clean(strings.TrimSuffix(target, " (deleted)"))
+				if dm, ok := matchDeadPodMount(cleanTarget, deadMounts); ok {
+					matched = dm
+					pinned = true
+					break
+				}
+			}
+		}
+
+		isShim := strings.HasPrefix(st.Comm, "containerd-shim")
+		var sid string
+		if isShim {
+			if state != "D" && state != "Z" {
+				argv := c.d.Proc.CmdlineIfUnblocked(pid, st, true)
+				sid = shimArgvID(argv)
+			} else {
+				_, dzSid, dzOK, dzInc := dzShimScopeChecked(c.d, pid)
+				if dzInc {
 					inconclusive = true
 				}
-			} else {
-				for ln := range strings.SplitSeq(string(miBytes), "\n") {
-					f := strings.Fields(ln)
-					if len(f) < 5 {
-						continue
+				if dzOK {
+					sid = dzSid
+				}
+			}
+		}
+
+		if !pinned && sid != "" {
+			tMap, tComplete := loadTaskByID()
+			if !tComplete {
+				inconclusive = true
+			}
+			if t, ok := tMap[sid]; ok {
+				if dm, isDead := deadMountByUID[t.UID]; isDead {
+					matched = dm
+					pinned = true
+				}
+			} else if dm, isDead := deadMountByUID[sid]; isDead {
+				matched = dm
+				pinned = true
+			}
+		}
+
+		// Only scan /proc/<pid>/mountinfo when /proc/<pid>/ns/mnt succeeds AND
+		// differs from /proc/1/ns/mnt; host-mnt-ns shims share PID 1's mount
+		// table and would otherwise match every dead mount on the node.
+		if !pinned && pid1MntErr == nil && pid1MntNS != "" {
+			procMntNS, mErr := os.Readlink(c.d.Proc.File(pid, "ns", "mnt"))
+			if mErr != nil {
+				if !procfs.IsGone(mErr) {
+					inconclusive = true
+				}
+			} else if procMntNS != pid1MntNS {
+				miBytes, miErr := os.ReadFile(c.d.Proc.File(pid, "mountinfo"))
+				if miErr != nil {
+					if !procfs.IsGone(miErr) {
+						inconclusive = true
 					}
-					mp := filepath.Clean(procfs.UnescapeMountPath(f[4]))
-					if dm, ok := matchDeadPodMount(mp, deadMounts); ok {
-						matched = dm
-						pinned = true
-						break
+				} else {
+					for ln := range strings.SplitSeq(string(miBytes), "\n") {
+						f := strings.Fields(ln)
+						if len(f) < 5 {
+							continue
+						}
+						mp := filepath.Clean(procfs.UnescapeMountPath(f[4]))
+						if dm, ok := matchDeadPodMount(mp, deadMounts); ok {
+							matched = dm
+							pinned = true
+							break
+						}
 					}
 				}
 			}
@@ -210,6 +326,17 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 
 		if !pinned {
 			continue
+		}
+
+		belongsToLivePod := podLive[matched.uid]
+		if sid != "" && !belongsToLivePod {
+			tMap, tComplete := loadTaskByID()
+			if !tComplete {
+				inconclusive = true
+				belongsToLivePod = true
+			} else if t, ok := tMap[sid]; ok && podLive[t.UID] {
+				belongsToLivePod = true
+			}
 		}
 
 		hostRootOK, shimInc := verifyHostRootShim(c.d, pid)
@@ -221,41 +348,74 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			comm:             st.Comm,
 			state:            state,
 			startTime:        statStartTime(st),
-			isShim:           strings.HasPrefix(st.Comm, "containerd-shim"),
+			isShim:           isShim,
 			hostRootVerified: hostRootOK,
+			belongsToLivePod: belongsToLivePod,
 			mount:            matched.mount,
+			mountKey:         shimWedgeMountKey(matched.mount),
 			uid:              matched.uid,
 		})
 	}
 
 	if len(incidents) == 0 {
 		if !inconclusive {
-			c.shimWedgeStreak = 0
+			c.d.State.PruneMarkers(shimWedgeMarkerPrefix, nil)
 			c.d.State.ExitFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo, nil)
 		}
 		return !inconclusive
 	}
 
-	c.shimWedgeStreak++
 	need := c.d.Cfg.ConsecNeeded
 	if need <= 0 {
 		need = 1
 	}
-	if c.shimWedgeStreak < need {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: mountinfo-hygiene dead-pod mount %s (uid=%s) pinned by pid=%d%s",
-			incidents[0].mount, incidents[0].uid, incidents[0].pid,
-			subframe.Progress(c.shimWedgeStreak, need)))
+	seenMounts := make(map[string]bool, len(incidents))
+	confirmedMount := make(map[string]bool, len(incidents))
+	loggedPending := make(map[string]bool, len(incidents))
+	var confirmedIncidents []shimWedgeIncident
+	for _, inc := range incidents {
+		seenMounts[inc.mountKey] = true
+		if need <= 1 {
+			confirmedMount[inc.mountKey] = true
+			confirmedIncidents = append(confirmedIncidents, inc)
+			continue
+		}
+		if conf, checked := confirmedMount[inc.mountKey]; checked {
+			if conf {
+				confirmedIncidents = append(confirmedIncidents, inc)
+			}
+			continue
+		}
+		minAge := time.Duration(max(need-2, 0)) * c.d.Cfg.Interval
+		_, confirmed := c.d.State.ConfirmMarker(shimWedgeMarkerPrefix+inc.mountKey, minAge)
+		confirmedMount[inc.mountKey] = confirmed
+		if confirmed {
+			confirmedIncidents = append(confirmedIncidents, inc)
+		} else if !loggedPending[inc.mountKey] {
+			loggedPending[inc.mountKey] = true
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: mountinfo-hygiene dead-pod mount %s (uid=%s) pinned by pid=%d — confirming next cycle",
+				inc.mount, inc.uid, inc.pid))
+		}
+	}
+	if !inconclusive {
+		c.d.State.PruneMarkers(shimWedgeMarkerPrefix, func(id string) bool {
+			return seenMounts[id]
+		})
+	}
+
+	if len(confirmedIncidents) == 0 {
 		return !inconclusive
 	}
 
 	c.d.State.EnterFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckMountinfo,
-		fmt.Sprintf("ebusy-mount=%s pid=%d uid=%s", incidents[0].mount, incidents[0].pid, incidents[0].uid))
+		fmt.Sprintf("ebusy-mount=%s pid=%d uid=%s",
+			confirmedIncidents[0].mount, confirmedIncidents[0].pid, confirmedIncidents[0].uid))
 
 	held := c.d.HoldLocalAction(ctx)
 	umountResult := map[string]bool{}
 	actions := 0
-	for _, inc := range incidents {
+	for _, inc := range confirmedIncidents {
 		if actions >= shimWedgeMaxActionsPerCycle {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: mountinfo-hygiene EBUSY shim-wedge actions capped at %d this cycle",
@@ -279,11 +439,15 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		if !c.d.State.RateOK(cdKey, shimWedgeCooldown) {
 			continue
 		}
-		if !inc.isShim || !inc.hostRootVerified {
+		if !inc.isShim || !inc.hostRootVerified || inc.belongsToLivePod {
+			reason := "non-host-root"
+			if inc.belongsToLivePod {
+				reason = "live-pod"
+			}
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: mountinfo-hygiene EBUSY dead-pod mount %s (uid=%s) pinned by non-host-root pid=%d — shim kill refused",
-				inc.mount, inc.uid, inc.pid))
-			if c.d.Cfg.Systemd != nil {
+				"suspect: mountinfo-hygiene EBUSY dead-pod mount %s (uid=%s) pinned by %s pid=%d — shim kill refused",
+				inc.mount, inc.uid, reason, inc.pid))
+			if c.d.Cfg.HostExec != nil {
 				if _, attempted := umountResult[inc.mount]; !attempted {
 					umountResult[inc.mount] = c.ebusyLazyUmount(ctx, inc)
 					actions++
@@ -294,7 +458,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		}
 
 		unmounted := false
-		if c.d.Cfg.Systemd != nil {
+		if c.d.Cfg.HostExec != nil {
 			if res, attempted := umountResult[inc.mount]; !attempted {
 				res = c.ebusyLazyUmount(ctx, inc)
 				umountResult[inc.mount] = res
@@ -304,7 +468,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 				unmounted = res
 			}
 		}
-		if !unmounted && runtimeKillComm(inc.comm) && c.d.Cfg.Seams.Host.KillFn != nil {
+		if !unmounted && c.d.Cfg.HostExec != nil && runtimeKillComm(inc.comm) && c.d.Cfg.Seams.Host.KillFn != nil {
 			if !c.reverifyShimBeforeKill(inc) {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: mountinfo-hygiene EBUSY shim pid=%d identity changed before kill — skipped",

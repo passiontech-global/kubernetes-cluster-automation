@@ -460,6 +460,9 @@ func (c *CgroupThrottleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.State.PruneMarkers(hoststate.SuspectBudgetPrefix+"cgroup-cfs-", func(id string) bool {
 		return seenUIDs[id]
 	})
+	c.d.State.PruneMarkers(hoststate.SuspectBudgetPrefix+"cgroup-mem-", func(id string) bool {
+		return seenUIDs[id]
+	})
 	if !pidsInconclusive {
 		c.d.PodCgroupPIDsMaxUtilRatio = maxRatio
 	}

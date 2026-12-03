@@ -73,13 +73,20 @@ func ciliumAgentTasks(d *wdeps.Deps, e *wdeps.CycleEnv) (tasks []wdeps.CtrTask, 
 func killNamedTasks(d *wdeps.Deps, tasks []wdeps.CtrTask, name string) bool {
 	killed := false
 	for _, t := range tasks {
-		if t.Live && t.PID > 0 {
-			if err := d.Cfg.Seams.Host.KillFn(t.PID, syscall.SIGKILL); err != nil {
-				d.State.AppendLog(fmt.Sprintf(
-					"suspect: kill %s pid=%d failed: %v", name, t.PID, err))
-			} else {
-				killed = true
-			}
+		if !t.Live || t.PID <= 0 {
+			continue
+		}
+		if !d.Proc.CgroupContains(t.PID, t.ID) {
+			d.State.AppendLog(fmt.Sprintf(
+				"suspect: kill %s pid=%d id=%.12s refused — not in container cgroup (recycled pid?)",
+				name, t.PID, t.ID))
+			continue
+		}
+		if err := d.KillPIDVerified(t.PID, syscall.SIGKILL, t.Comm, t.StartTime); err != nil {
+			d.State.AppendLog(fmt.Sprintf(
+				"suspect: kill %s pid=%d failed: %v", name, t.PID, err))
+		} else {
+			killed = true
 		}
 	}
 	return killed

@@ -1249,3 +1249,57 @@ func TestInotifyProcFDUnreadableAbortsPreservesLatch(t *testing.T) {
 		}
 	})
 }
+
+func TestInotifyCmpOFD8000EqualWatchScaleDoesNotQuadraticBlowup(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 8192
+	writeInotifySysctls(t, e, 8192, 524288)
+	// Create 4000 pids holding 2 equal-watch inotify fds each (8000 total entries)
+	// representing 1000 real OFDs (mod 1000) so dedup keeps pressure healthy (< 85%).
+	const numPIDs = 4000
+	pids := make([]int, 0, numPIDs)
+	for i := 0; i < numPIDs; i++ {
+		pid := 10000 + i
+		pids = append(pids, pid)
+		// Write minimal proc status + 2 inotify fds manually to keep test fixture setup fast.
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprintf("%d/status", pid)), "Uid:\t1000\t1000\n")
+		for _, fd := range []int{3, 4} {
+			fdPath := filepath.Join(e.ProcDir, fmt.Sprintf("%d/fd/%d", pid, fd))
+			if err := os.MkdirAll(filepath.Dir(fdPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("anon_inode:inotify", fdPath); err != nil {
+				t.Fatal(err)
+			}
+			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprintf("%d/fdinfo/%d", pid, fd)), "pos:\t0\ninotify wd:1 ino:1\n")
+		}
+	}
+	var cmpCalls int
+	e.H.Cfg.Seams.Host.InotifyCmpOFDFn = func(pid1, fd1, pid2, fd2 int) (int, bool) {
+		cmpCalls++
+		k1 := ((pid1-10000)*2 + (fd1 - 3)) % 1000
+		k2 := ((pid2-10000)*2 + (fd2 - 3)) % 1000
+		if k1 < k2 {
+			return -1, true
+		}
+		if k1 > k2 {
+			return 1, true
+		}
+		return 0, true
+	}
+	e.H.Check(wdeps.CheckInotifyHygiene).Run(
+		context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return pids },
+			PidsOK:       func() bool { return true },
+		})
+	if cmpCalls == 0 {
+		t.Fatal("expected InotifyCmpOFDFn to be invoked for 8000-entry pressured RUID")
+	}
+	if cmpCalls > 500000 {
+		t.Fatalf("cmpCalls=%d too high for O(N log N) over 8000 entries", cmpCalls)
+	}
+	if inotifyLatched(e) {
+		t.Fatal("1000 unique OFDs out of 8192 ceiling should not latch")
+	}
+}

@@ -9,9 +9,11 @@ import (
 	"os"
 	"strings"
 
-	discoveryv1 "k8s.io/api/discovery/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -55,7 +57,7 @@ func (c *UDPStaleCheck) podNetnsReps(pids []int) ([]udpNetnsRep, bool) {
 		}
 		link, err := os.Readlink(c.d.Proc.File(pid, "ns", "net"))
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !procfs.IsGone(err) {
 				readErr = true
 			}
 			continue
@@ -99,24 +101,22 @@ func (c *UDPStaleCheck) resolvePodCIDRs(ctx context.Context) []*net.IPNet {
 
 	refreshHealth := c.healthCachedAt.IsZero() || now.Sub(c.healthCachedAt) >= udpPodCIDRCacheTTL
 	refreshCIDRs := raw == "" && !(len(c.cachedCIDR) > 0 && now.Sub(c.cidrCachedAt) < udpPodCIDRCacheTTL)
-	if (refreshHealth || refreshCIDRs) && c.d.Cfg.Client != nil {
-		nodes, err := c.d.Cfg.Client.CoreV1().Nodes().List(ctx,
-			metav1.ListOptions{ResourceVersion: "0"})
-		if err == nil {
+	if refreshHealth || refreshCIDRs {
+		if cNodes, ok := c.loadNodes(ctx); ok {
 			seen := map[string]bool{}
 			health := map[string]bool{}
 			var nodeNets []*net.IPNet
-			for i := range nodes.Items {
-				node := &nodes.Items[i]
+			for i := range cNodes {
+				node := &cNodes[i]
 				for _, anno := range []string{ciliumIPv4HealthAnno, ciliumIPv6HealthAnno,
 					ciliumIPv4HostAnno, ciliumIPv6HostAnno} {
 					if s := canonicalIP(node.Annotations[anno]); s != "" {
 						health[s] = true
 					}
 				}
-				rawCIDRs := node.Spec.PodCIDRs
-				if len(rawCIDRs) == 0 && node.Spec.PodCIDR != "" {
-					rawCIDRs = []string{node.Spec.PodCIDR}
+				rawCIDRs := node.PodCIDRs
+				if len(rawCIDRs) == 0 && node.PodCIDR != "" {
+					rawCIDRs = []string{node.PodCIDR}
 				}
 				for _, cidr := range rawCIDRs {
 					cidr = strings.TrimSpace(cidr)
@@ -166,7 +166,83 @@ func canonicalIP(raw string) string {
 	return ip.String()
 }
 
-func (c *UDPStaleCheck) listEndpointSlices(ctx context.Context) (*discoveryv1.EndpointSliceList, error) {
+type udpSlicePort struct {
+	port     int32
+	protocol corev1.Protocol
+}
+
+type udpSliceEndpoint struct {
+	addresses []string
+	serving   *bool
+	ready     *bool
+}
+
+type udpSliceView struct {
+	ports     []udpSlicePort
+	endpoints []udpSliceEndpoint
+}
+
+func (c *UDPStaleCheck) loadNodes(ctx context.Context) ([]kubeutil.CensusNode, bool) {
+	if c.d.Cfg.Census != nil {
+		if nodes, ok := c.d.Cfg.Census.Nodes(ctx); ok {
+			return nodes, true
+		}
+	}
+	if c.d.Cfg.Client == nil {
+		return nil, false
+	}
+	nodes, err := c.d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	if err != nil {
+		return nil, false
+	}
+	out := make([]kubeutil.CensusNode, len(nodes.Items))
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		out[i] = kubeutil.CensusNode{
+			Name:        n.Name,
+			PodCIDR:     n.Spec.PodCIDR,
+			PodCIDRs:    n.Spec.PodCIDRs,
+			Annotations: n.Annotations,
+		}
+	}
+	return out, true
+}
+
+func (c *UDPStaleCheck) censusEndpointSliceViews(ctx context.Context) ([]udpSliceView, bool) {
+	if c.d.Cfg.Census == nil {
+		return nil, false
+	}
+	slices, ok := c.d.Cfg.Census.EndpointSlices(ctx)
+	if !ok {
+		return nil, false
+	}
+	views := make([]udpSliceView, len(slices))
+	for i := range slices {
+		sl := &slices[i]
+		var ports []udpSlicePort
+		for _, p := range sl.Ports {
+			if p.Port == nil || p.Protocol == nil {
+				continue
+			}
+			ports = append(ports, udpSlicePort{port: *p.Port, protocol: *p.Protocol})
+		}
+		eps := make([]udpSliceEndpoint, len(sl.Endpoints))
+		for j, ep := range sl.Endpoints {
+			eps[j] = udpSliceEndpoint{
+				addresses: ep.Addresses,
+				serving:   ep.Serving,
+				ready:     ep.Ready,
+			}
+		}
+		views[i] = udpSliceView{ports: ports, endpoints: eps}
+	}
+	return views, true
+}
+
+func (c *UDPStaleCheck) listEndpointSliceViews(ctx context.Context) ([]udpSliceView, error) {
+	if views, ok := c.censusEndpointSliceViews(ctx); ok {
+		return views, nil
+	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	if c.cachedSlices != nil && now.Sub(c.slicesCachedAt) < udpEndpointSliceCacheTTL {
 		return c.cachedSlices, nil
@@ -176,7 +252,90 @@ func (c *UDPStaleCheck) listEndpointSlices(ctx context.Context) (*discoveryv1.En
 	if err != nil {
 		return nil, err
 	}
-	c.cachedSlices = sliceList
+	views := make([]udpSliceView, len(sliceList.Items))
+	for i := range sliceList.Items {
+		sl := &sliceList.Items[i]
+		var ports []udpSlicePort
+		for _, p := range sl.Ports {
+			if p.Port == nil || p.Protocol == nil {
+				continue
+			}
+			ports = append(ports, udpSlicePort{port: *p.Port, protocol: *p.Protocol})
+		}
+		eps := make([]udpSliceEndpoint, len(sl.Endpoints))
+		for j, ep := range sl.Endpoints {
+			eps[j] = udpSliceEndpoint{
+				addresses: ep.Addresses,
+				serving:   ep.Conditions.Serving,
+				ready:     ep.Conditions.Ready,
+			}
+		}
+		views[i] = udpSliceView{ports: ports, endpoints: eps}
+	}
+	c.cachedSlices = views
 	c.slicesCachedAt = now
-	return sliceList, nil
+	return views, nil
+}
+
+func (c *UDPStaleCheck) collectUDPSlices(
+	slices []udpSliceView,
+	localPodIPs map[string]bool,
+	backfillLocal bool,
+) (map[uint16]map[string]bool, map[string]bool) {
+	udpPorts := make(map[uint16]map[string]bool)
+	sliceEndpoints := map[string]bool{}
+	for i := range slices {
+		sl := &slices[i]
+		hasUDPPort := false
+		for _, p := range sl.ports {
+			if p.port > 0 && p.port <= 65535 && p.protocol == corev1.ProtocolUDP {
+				hasUDPPort = true
+				break
+			}
+		}
+		if !hasUDPPort {
+			continue
+		}
+		liveByAddr := map[string]bool{}
+		for _, ep := range sl.endpoints {
+			serving := ep.serving != nil && *ep.serving
+			if ep.serving == nil && (ep.ready == nil || *ep.ready) {
+				serving = true
+			}
+			for _, addr := range ep.addresses {
+				if s := canonicalIP(addr); s != "" {
+					if _, seen := liveByAddr[s]; !seen || serving {
+						liveByAddr[s] = serving
+					}
+				}
+			}
+		}
+		for _, p := range sl.ports {
+			if p.port <= 0 || p.port > 65535 || p.protocol != corev1.ProtocolUDP {
+				continue
+			}
+			port := uint16(p.port)
+			active := udpPorts[port]
+			if active == nil {
+				active = map[string]bool{}
+				udpPorts[port] = active
+			}
+			for s, serving := range liveByAddr {
+				epKey := ipPort{ip: s, port: port}.key()
+				c.everSeenUDP.Add(epKey)
+				sliceEndpoints[epKey] = true
+				if serving {
+					active[s] = true
+				}
+			}
+			if backfillLocal {
+				for ip := range localPodIPs {
+					epKey := ipPort{ip: ip, port: port}.key()
+					c.everSeenUDP.Add(epKey)
+					sliceEndpoints[epKey] = true
+				}
+			}
+		}
+	}
+	return udpPorts, sliceEndpoints
 }

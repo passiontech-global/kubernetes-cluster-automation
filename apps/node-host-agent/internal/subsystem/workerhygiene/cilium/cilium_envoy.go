@@ -86,6 +86,7 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.xdsFails = 0
 		c.xdsInit = false
 		c.d.State.Exit(latchdefs.LatchCiliumEnvoyDown, nil)
+		c.d.State.Exit(latchdefs.LatchCiliumEnvoyXDSReject, nil)
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
 		return
 	}

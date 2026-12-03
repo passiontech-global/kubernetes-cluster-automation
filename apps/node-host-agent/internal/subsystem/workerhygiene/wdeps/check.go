@@ -210,6 +210,9 @@ type CycleEnv struct {
 	// EphemeralPortsCheck's combined TCP+UDP InNetNS pass so UDPStaleCheck
 	// avoids a second InNetNS per pod netns in the same 60s cycle.
 	NetnsDiagCache map[string]NetnsUDPDiag
+
+	procFDs     ProcFDSnapshot
+	procFDsDone bool
 }
 
 // NetnsUDPDiag holds one pod netns's UDP sock_diag result from a shared

@@ -20,8 +20,7 @@ import (
 // task — the shared task map only indexes uid-annotated dirs.
 func mkCiliumContainer(t *testing.T, e *env, name string, pid int) {
 	t.Helper()
-	e.MkTask(t, wdepstest.UIDF, name, pid)
-	e.Live[pid] = true
+	e.MkLiveTask(t, wdepstest.UIDF, name, pid)
 }
 
 func TestCiliumEnvoyUnreadyKillAfterConsec(t *testing.T) {

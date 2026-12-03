@@ -19,7 +19,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -1117,6 +1119,65 @@ func TestSATokenTTLStallRecycledUIDSkipped(t *testing.T) {
 	}
 }
 
+func TestSATokenTTLGetOrPatchFailureNeverEmitsEvent(t *testing.T) {
+	mkPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	t.Run("non_notfound_get_error_returns_without_event_or_patch", func(t *testing.T) {
+		p := mkPod()
+		e := fixture(t, p)
+		ctx := context.Background()
+		tokDir := filepath.Join(e.KubepodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~projected", "kube-api-access-xyz")
+		wdepstest.WriteFile(t, filepath.Join(tokDir, "token"), fakeJWT(e.Now.Add(30*time.Second).Unix())+"\n")
+
+		e.CS.PrependReactor("get", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+			return true, nil, os.ErrPermission
+		})
+
+		chk := wdepstest.Check[*runtime.SATokenTTLCheck](e.H, wdeps.CheckSATokenTTL)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*p}})
+
+		evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs.Items) != 0 {
+			t.Fatalf("emitted %d events despite non-NotFound Pods().Get failure", len(evs.Items))
+		}
+	})
+
+	t.Run("patch_failure_suppresses_event_and_action", func(t *testing.T) {
+		p := mkPod()
+		e := fixture(t, p)
+		ctx := context.Background()
+		tokDir := filepath.Join(e.KubepodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~projected", "kube-api-access-xyz")
+		wdepstest.WriteFile(t, filepath.Join(tokDir, "token"), fakeJWT(e.Now.Add(30*time.Second).Unix())+"\n")
+
+		e.CS.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+			return true, nil, os.ErrPermission
+		})
+
+		chk := wdepstest.Check[*runtime.SATokenTTLCheck](e.H, wdeps.CheckSATokenTTL)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*p}})
+
+		evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs.Items) != 0 {
+			t.Fatalf("emitted %d SATokenRotationStalled events despite Patch failure", len(evs.Items))
+		}
+		if strings.Contains(e.LogLines(t), "ACTION: sa-token-ttl nudged") {
+			t.Fatalf("emitted ACTION log despite Patch failure:\n%s", e.LogLines(t))
+		}
+	})
+}
+
 func TestLocalPVQuotaIncompleteTasksDefersWithoutPoisoningLedger(t *testing.T) {
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-incomplete"},
@@ -1383,5 +1444,54 @@ func TestR12SubprocOOMPartialCgroupProcs0000(t *testing.T) {
 	chk.Run(context.Background(), ce)
 	if e.H.ContainerSubprocessOOM != 1 {
 		t.Fatalf("ContainerSubprocessOOM=%d want 1 (genuine restart should not emit)", e.H.ContainerSubprocessOOM)
+	}
+}
+
+func TestSubprocOOMFailedEmitOrInconclusiveAPIRetriesOnRecovery(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	h := e.H
+	h.Cfg.Runtime.CgroupRoot = t.TempDir()
+	ctx := context.Background()
+	chk := wdepstest.Check[*runtime.SubprocOOMCheck](h, wdeps.CheckSubprocOOM)
+
+	scope := mkOOMScope(t, e, wdepstest.UIDA, "aaa111", 1, 4242)
+	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}})
+	wdepstest.WriteFile(t, filepath.Join(scope, "memory.events"), "oom_kill 2\n")
+	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}})
+	e.Now = e.Now.Add(65 * time.Second)
+
+	// 1. Inconclusive pod list (!APIOK, Pods=nil) must NOT advance st.reported or bump counter.
+	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: false})
+	if h.ContainerSubprocessOOM != 0 {
+		t.Fatalf("ContainerSubprocessOOM=%d want 0 on !APIOK", h.ContainerSubprocessOOM)
+	}
+
+	// 2. EmitPodEvent failure must NOT advance st.reported or bump counter.
+	failEvents := true
+	e.CS.PrependReactor("create", "events", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if failEvents {
+			return true, nil, os.ErrPermission
+		}
+		return false, nil, nil
+	})
+	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}})
+	if h.ContainerSubprocessOOM != 0 {
+		t.Fatalf("ContainerSubprocessOOM=%d want 0 when EmitPodEvent fails", h.ContainerSubprocessOOM)
+	}
+
+	// 3. Recovery -> retries and emits event cleanly!
+	failEvents = false
+	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}})
+	if h.ContainerSubprocessOOM != 1 {
+		t.Fatalf("ContainerSubprocessOOM=%d want 1 on recovery retry", h.ContainerSubprocessOOM)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "ContainerSubprocessOOMKilled" {
+		t.Fatalf("events=%+v err=%v", evs.Items, err)
 	}
 }

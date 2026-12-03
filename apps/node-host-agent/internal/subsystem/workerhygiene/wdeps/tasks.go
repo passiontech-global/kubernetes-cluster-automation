@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -234,11 +235,21 @@ func ParseMountinfo(data []byte) ([]MountEntry, int) {
 // this pod still around", replacing `ctr tasks ls` so no ctr socket
 // is needed inside the agent pod.
 type CtrTask struct {
-	ID   string // task dir name — the containerd container/sandbox id cri-containerd-*.scope units are named after
-	UID  string // io.kubernetes.pod.uid annotation
-	Name string // io.kubernetes.container.name annotation ("pause"/"POD" = sandbox infra)
-	PID  int    // init.pid contents
-	Live bool   // kill -0 ok and not zombie
+	ID        string // task dir name — the containerd container/sandbox id cri-containerd-*.scope units are named after
+	UID       string // io.kubernetes.pod.uid annotation
+	Name      string // io.kubernetes.container.name annotation ("pause"/"POD" = sandbox infra)
+	PID       int    // init.pid contents
+	Comm      string // /proc/<pid>/stat comm captured with PID (H11)
+	StartTime string // /proc/<pid>/stat starttime (field 22) captured with PID (H11)
+	Live      bool   // kill -0 ok and not zombie
+}
+
+type cachedTaskConfig struct {
+	ino       uint64
+	size      int64
+	mtimeNano int64
+	uid       string
+	name      string
 }
 
 // BuildTaskMap scans CtrTaskRoot/*/ and SandboxCtlRoot/*/ once per
@@ -257,6 +268,7 @@ func (d *Deps) BuildTaskMap() (map[string][]CtrTask, bool) {
 	d.TaskMapBuilds++
 	m := map[string][]CtrTask{}
 	complete := true
+	seenCfgPaths := map[string]bool{}
 	for i, root := range []string{d.Cfg.CtrTaskRoot, d.Cfg.SandboxCtlRoot} {
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -278,30 +290,34 @@ func (d *Deps) BuildTaskMap() (map[string][]CtrTask, bool) {
 				continue
 			}
 			dir := filepath.Join(root, e.Name())
-			cfgData, err := os.ReadFile(filepath.Join(dir, "config.json"))
-			if err != nil {
-				if !os.IsNotExist(err) {
+			cfgPath := filepath.Join(dir, "config.json")
+			uid, cname, ok, cfgErr := d.readCachedTaskConfig(cfgPath)
+			if cfgErr != nil {
+				if !os.IsNotExist(cfgErr) {
 					complete = false
 					if d.State != nil {
 						d.State.AppendLog(fmt.Sprintf(
 							"suspect: ctr task %s/config.json unreadable: %v — task map incomplete",
-							dir, err))
+							dir, cfgErr))
 					}
 				}
 				continue
 			}
-			um := PodUIDRe.FindSubmatch(cfgData)
-			if um == nil {
+			seenCfgPaths[cfgPath] = true
+			if !ok || uid == "" {
 				continue
 			}
-			t := CtrTask{ID: e.Name(), UID: string(um[1])}
-			if nm := ContainerNameRe.FindSubmatch(cfgData); nm != nil {
-				t.Name = string(nm[1])
-			}
+			t := CtrTask{ID: e.Name(), UID: uid, Name: cname}
 			if pidData, err := os.ReadFile(filepath.Join(dir, "init.pid")); err == nil {
 				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidData))); err == nil {
 					t.PID = pid
 					t.Live = d.PidLive(pid)
+					if pid > 0 {
+						if comm, startTime, idOK := d.Proc.Identity(pid); idOK {
+							t.Comm = comm
+							t.StartTime = startTime
+						}
+					}
 				}
 			} else if !os.IsNotExist(err) {
 				complete = false
@@ -314,7 +330,68 @@ func (d *Deps) BuildTaskMap() (map[string][]CtrTask, bool) {
 			m[t.UID] = append(m[t.UID], t)
 		}
 	}
+	if complete {
+		d.pruneTaskConfigCache(seenCfgPaths)
+	}
 	return m, complete
+}
+
+func (d *Deps) readCachedTaskConfig(cfgPath string) (uid, name string, hasUID bool, err error) {
+	fi, serr := os.Stat(cfgPath)
+	if serr != nil {
+		return "", "", false, serr
+	}
+	var ino uint64
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		ino = st.Ino
+	}
+	size := fi.Size()
+	mtime := fi.ModTime().UnixNano()
+
+	d.taskCfgMu.Lock()
+	if d.taskCfgCache != nil {
+		if ent, ok := d.taskCfgCache[cfgPath]; ok &&
+			ent.ino == ino && ent.size == size && ent.mtimeNano == mtime {
+			d.taskCfgMu.Unlock()
+			return ent.uid, ent.name, ent.uid != "", nil
+		}
+	}
+	d.taskCfgMu.Unlock()
+
+	cfgData, rerr := os.ReadFile(cfgPath)
+	if rerr != nil {
+		return "", "", false, rerr
+	}
+	if um := PodUIDRe.FindSubmatch(cfgData); um != nil {
+		uid = string(um[1])
+		if nm := ContainerNameRe.FindSubmatch(cfgData); nm != nil {
+			name = string(nm[1])
+		}
+	}
+
+	d.taskCfgMu.Lock()
+	if d.taskCfgCache == nil {
+		d.taskCfgCache = map[string]cachedTaskConfig{}
+	}
+	d.taskCfgCache[cfgPath] = cachedTaskConfig{
+		ino:       ino,
+		size:      size,
+		mtimeNano: mtime,
+		uid:       uid,
+		name:      name,
+	}
+	d.taskCfgMu.Unlock()
+	return uid, name, uid != "", nil
+}
+
+func (d *Deps) pruneTaskConfigCache(seen map[string]bool) {
+	d.taskCfgMu.Lock()
+	for k := range d.taskCfgCache {
+		if !seen[k] {
+			delete(d.taskCfgCache, k)
+		}
+	}
+	d.taskCfgMu.Unlock()
 }
 
 // CyclePIDs returns the cycle's /proc PID list via e.PidsOnce when

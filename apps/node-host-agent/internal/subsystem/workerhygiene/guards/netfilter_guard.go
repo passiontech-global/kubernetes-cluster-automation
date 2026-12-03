@@ -157,8 +157,16 @@ func (c *NetfilterGuardCheck) nftMonitor(pid int) nftMonitorResult {
 		}
 		return nftCmdNonMonitor
 	}
-	if len(args) >= 2 && filepath.Base(args[0]) == "nft" && args[1] == "monitor" {
-		return nftCmdMonitor
+	if len(args) >= 2 && filepath.Base(args[0]) == "nft" {
+		for _, arg := range args[1:] {
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			if arg == "monitor" {
+				return nftCmdMonitor
+			}
+			break
+		}
 	}
 	return nftCmdNonMonitor
 }

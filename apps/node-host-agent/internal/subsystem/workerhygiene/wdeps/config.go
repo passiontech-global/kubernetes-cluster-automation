@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -92,6 +93,8 @@ type Config struct {
 	NebulaIface    string // overlay iface MTU baseline (neb1 = 1300)
 	HostResolvConf string // host resolv.conf (dns drift baseline)
 	Client         kubernetes.Interface
+	// Census is the optional shared ClusterCensus reflector cache (OPT-1).
+	Census *kubeutil.ClusterCensus
 	// Coord is the L1↔L3 nodecoord handle (platform/nodecoord) —
 	// nil disables the maintenance hold (tests, minimal wiring).
 	// Destructive paths (pod deletes, policy evictions) consult

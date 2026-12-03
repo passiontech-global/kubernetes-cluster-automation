@@ -230,8 +230,7 @@ func TestParseEnvoyXDSRejected(t *testing.T) {
 
 func TestCheckCiliumEnvoyXDSReject(t *testing.T) {
 	e := fixture(t)
-	e.MkProc(t, 4242, "S", "", "")
-	e.MkTask(t, wdepstest.UIDA, "cilium-envoy", 4242)
+	e.MkLiveTask(t, wdepstest.UIDA, "cilium-envoy", 4242)
 	stats := []string{
 		"cluster_manager.cds.update_rejected: 5\n",
 		"cluster_manager.cds.update_rejected: 6\n",
@@ -279,8 +278,7 @@ func TestCheckCiliumLRPDNS(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The LRP gate requires a live cilium-agent task.
-	e.MkProc(t, 4343, "S", "", "")
-	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	e.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	pod, _ := e.CS.CoreV1().Pods("kube-system").Get(
 		context.Background(), "node-local-dns-a1b2c", metav1.GetOptions{})
 	e.H.Cfg.Seams.Probe.DNSProbe = func(context.Context, string, string, time.Duration) bool { return false }
@@ -337,8 +335,7 @@ func TestCheckCiliumLRPDNSTCPHalfWedge(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.MkProc(t, 4343, "S", "", "")
-	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	e.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	pod, _ := e.CS.CoreV1().Pods("kube-system").Get(
 		context.Background(), "node-local-dns-b2c3d", metav1.GetOptions{})
 	// UDP answers, TCP silent — a one-sided wedge still counts.
@@ -371,8 +368,7 @@ func TestCheckCiliumLRPServiceDesync(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.MkProc(t, 4343, "S", "", "")
-	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	e.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	e.SvcBackends = map[string]int{
 		"kube-system/kube-dns": 0, // desynced — ready endpoints, no backends
 		"default/kubernetes":   1,
@@ -425,8 +421,7 @@ func TestCheckCiliumLRPDesyncSuppressesPodDelete(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.MkProc(t, 4343, "S", "", "")
-	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4343)
+	e.MkLiveTask(t, wdepstest.UIDB, "cilium-agent", 4343)
 	e.SvcBackends = map[string]int{"kube-system/kube-dns": 0, "default/kubernetes": 1}
 	// :53 is dead on both transports — the desync explains it.
 	e.H.Cfg.Seams.Probe.DNSProbe = func(context.Context, string, string, time.Duration) bool { return false }

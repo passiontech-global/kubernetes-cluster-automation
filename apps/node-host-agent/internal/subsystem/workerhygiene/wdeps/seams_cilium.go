@@ -42,10 +42,18 @@ type Cilium struct {
 // (peers at "(none)" are wiped). The cilium-wg-peer-gc check's derived read —
 // tests drive it through the hostexec fake.
 func (s *Cilium) WGAllowedIPs(ctx context.Context, hx *hostexec.Runner) (int, error) {
+	return s.WGAllowedIPsOn(ctx, hx, "cilium_wg0")
+}
+
+// WGAllowedIPsOn is WGAllowedIPs for an explicit WireGuard interface name.
+func (s *Cilium) WGAllowedIPsOn(ctx context.Context, hx *hostexec.Runner, iface string) (int, error) {
 	if hx == nil {
 		return 0, errors.New("no hostexec runner wired")
 	}
-	out, err := hx.Exec(ctx, hostexec.NSAll, "wg", "show", "cilium_wg0", "allowed-ips")
+	if iface == "" {
+		iface = "cilium_wg0"
+	}
+	out, err := hx.Exec(ctx, hostexec.NSAll, "wg", "show", iface, "allowed-ips")
 	if err != nil {
 		return 0, err
 	}
@@ -131,7 +139,7 @@ func (s *Cilium) ServiceBackends(ctx context.Context, socket string) (map[string
 	return ParseCiliumServiceBackends(body)
 }
 
-func (s *Cilium) applyDefaults(_ *Config) {
+func (s *Cilium) applyDefaults(c *Config) {
 	if s.UnixGet == nil {
 		s.UnixGet = probee.UnixGet
 	}
@@ -139,11 +147,18 @@ func (s *Cilium) applyDefaults(_ *Config) {
 		s.UnixDelete = probee.UnixDelete
 	}
 	if s.WGDump == nil {
+		iface := ""
+		if c != nil {
+			iface = c.Cilium.WG0Iface
+		}
+		if iface == "" {
+			iface = defaultCiliumWG0Iface
+		}
 		s.WGDump = func(ctx context.Context, hx *hostexec.Runner) (string, error) {
 			if hx == nil {
 				return "", errors.New("no hostexec runner wired")
 			}
-			return hx.Exec(ctx, hostexec.NSAll, "wg", "show", "cilium_wg0", "dump")
+			return hx.Exec(ctx, hostexec.NSAll, "wg", "show", iface, "dump")
 		}
 	}
 	if s.MonotonicNow == nil {

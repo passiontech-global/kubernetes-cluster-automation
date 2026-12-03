@@ -220,7 +220,9 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// job-control-stopped init, while the do_wait wedge the
 	// SIGQUIT freeze leaves ignores it; either way the signal is
 	// rate-limited and harmless.
-	if !probeTimedOut {
+	if sd == nil {
+		// No systemd client wired: do not claim PID 1 responsiveness.
+	} else if !probeTimedOut {
 		c.unrespFails = 0
 		c.d.State.Exit(latchdefs.LatchSystemdUnresponsive, nil)
 	} else if !c.d.StreakPending(&c.unrespFails, fmt.Sprintf(
@@ -243,7 +245,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 	triggered := len(stale) >= systemdSessionAbandonedMin ||
-		(!probeTimedOut && latency > systemdDbusSlowSeconds)
+		(sd != nil && !probeTimedOut && latency > systemdDbusSlowSeconds)
 	if !triggered {
 		if !probeTimedOut {
 			c.d.State.Exit(latchdefs.LatchSystemdSessionBloat, nil)
@@ -261,16 +263,29 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	reaped := 0
+	attempted := 0
+	const maxConsecTimeouts = 2
+	consecTimeouts := 0
 	for _, id := range stale {
-		if reaped >= systemdSessionMaxTerminate {
+		if ctx.Err() != nil || attempted >= systemdSessionMaxTerminate {
 			break
 		}
+		attempted++
 		if _, err := hx.Exec(ctx, hostexec.NSAll, "loginctl", "terminate-session", id); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: systemd-session-hygiene terminate-session %s failed: %v",
 				id, err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				consecTimeouts++
+				if consecTimeouts >= maxConsecTimeouts {
+					break
+				}
+			} else {
+				consecTimeouts = 0
+			}
 			continue
 		}
+		consecTimeouts = 0
 		reaped++
 	}
 	if reaped > 0 {

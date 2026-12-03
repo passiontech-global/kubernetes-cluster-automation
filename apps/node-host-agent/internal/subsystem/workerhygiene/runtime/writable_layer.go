@@ -82,7 +82,7 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 				if uid := snapshotPodUID(c.d, filepath.Base(snap), mountIDs, taskUIDs); uid != "" {
 					pod = podByUID[uid]
 				}
-				if podDeclaresEphemeralStorage(pod) {
+				if podRegularContainerDeclaresEphemeralStorage(pod) {
 					continue
 				}
 				c.emitWLayerBloatEvent(ctx, pod, fsDir, size)
@@ -102,7 +102,7 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 	}
 	for _, uidDir := range uidDirs {
 		pod := podByUID[filepath.Base(uidDir)]
-		if podDeclaresEphemeralStorage(pod) {
+		if podRegularContainerDeclaresEphemeralStorage(pod) {
 			continue
 		}
 		vols, vErr := readDirNamesChecked(filepath.Join(

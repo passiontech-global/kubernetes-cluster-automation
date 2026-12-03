@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +12,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -111,11 +114,15 @@ func TestHostOOMVictimEvent(t *testing.T) {
 // --- orphan-hostpath: orphan hostPath dirs ---
 
 func TestOrphanHostPathVolumes(t *testing.T) {
-	e := fixture(t)
+	unrelatedPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-other"},
+	}
+	e := fixture(t, unrelatedPV)
 	h := e.H
 	ctx := context.Background()
 	root := t.TempDir()
 	h.Cfg.Disk.OrphanHostPathDirs = []string{filepath.Join(root, "prov")}
+	wdepstest.WriteFile(t, h.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
 	prov := h.Cfg.Disk.OrphanHostPathDirs[0]
 	if err := os.MkdirAll(filepath.Join(prov, "pvc-orphan1"), 0o755); err != nil {
 		t.Fatal(err)
@@ -159,6 +166,64 @@ func TestOrphanHostPathVolumes(t *testing.T) {
 	if _, err := os.Stat(liveDir); err != nil {
 		t.Fatal("PV-backed dir treated as orphan")
 	}
+}
+
+func TestOrphanHostPathFailClosedRails(t *testing.T) {
+	setup := func(t *testing.T, objs ...k8sruntime.Object) (*env, string) {
+		t.Helper()
+		e := fixture(t, objs...)
+		e.DiskUsed = 0.90
+		prov := filepath.Join(t.TempDir(), "prov")
+		orphanDir := filepath.Join(prov, "pvc-orphan-rail")
+		if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := e.Now.Add(-48 * time.Hour)
+		if err := os.Chtimes(orphanDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		e.H.Cfg.Disk.OrphanHostPathDirs = []string{prov}
+		return e, orphanDir
+	}
+
+	t.Run("empty_pv_list_aborts_fail_closed", func(t *testing.T) {
+		e, orphanDir := setup(t) // 0 PVs in cluster
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+		wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("empty PV list deleted orphan dir instead of failing closed: %v", err)
+		}
+	})
+
+	t.Run("quorum_get_error_skips_delete", func(t *testing.T) {
+		e, orphanDir := setup(t, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-other"}})
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+		e.CS.PrependReactor("get", "persistentvolumes", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("quorum PV.Get error deleted orphan dir: %v", err)
+		}
+	})
+
+	t.Run("active_mount_or_missing_mountinfo_skips_delete", func(t *testing.T) {
+		e, orphanDir := setup(t, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-other"}})
+		// Missing mountinfo fails closed.
+		_ = os.Remove(e.H.Cfg.MountinfoFile)
+		wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("missing mountinfo deleted orphan dir: %v", err)
+		}
+
+		// Active mount inside orphanDir fails closed.
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"20 1 0:99 / "+filepath.ToSlash(orphanDir)+" rw - ext4 /dev/sdb rw\n")
+		wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("mounted orphan dir was deleted: %v", err)
+		}
+	})
 }
 
 func TestNodeAgentPromTextfileWrite(t *testing.T) {

@@ -267,6 +267,61 @@ func TestCgroupSwapLeakBelowFloorAndDormant(t *testing.T) {
 	}
 }
 
+func TestCgroupSwapLeakDaemonSetROCgroupUsesSysctlWriter(t *testing.T) {
+	e := fixture(t)
+	h := e.H
+	ctx := context.Background()
+	hostRoot := t.TempDir()
+	h.Cfg.HostRoot = hostRoot
+	cg := filepath.Join(hostRoot, "sys", "fs", "cgroup")
+	h.Cfg.Runtime.CgroupRoot = cg
+
+	kp := filepath.Join(cg, "kubepods.slice")
+	swapMax := filepath.Join(kp, "memory.swap.max")
+	wdepstest.WriteFile(t, filepath.Join(kp, "memory.swap.current"), "134217728\n")
+	wdepstest.WriteFile(t, swapMax, "max\n")
+	t.Cleanup(func() {
+		_ = os.Chmod(kp, 0o755)
+		_ = os.Chmod(swapMax, 0o644)
+	})
+	if err := os.Chmod(swapMax, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(kp, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	var hostExecCalls [][]string
+	e.HostExec = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+		hostExecCalls = append(hostExecCalls, append([]string{name}, args...))
+		return "", nil
+	}
+
+	// 1. /proc/1/root present -> writes directly without HostExec.
+	proc1Max := filepath.Join(e.ProcDir, "1", "root", "sys", "fs", "cgroup", "kubepods.slice", "memory.swap.max")
+	wdepstest.WriteFile(t, proc1Max, "max\n")
+	wdepstest.Check[*runtime.CgroupSwapCheck](h, wdeps.CheckCgroupSwap).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
+	if got := nhReadFile(t, proc1Max); got != "0\n" {
+		t.Fatalf("/proc/1/root swap.max = %q, want \"0\\n\"", got)
+	}
+	if len(hostExecCalls) != 0 {
+		t.Fatalf("unexpected HostExec fallback when /proc/1/root writable: %v", hostExecCalls)
+	}
+
+	// 2. Without /proc/1/root -> falls back to HostExec nsenter shell command.
+	if err := os.Remove(proc1Max); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.Check[*runtime.CgroupSwapCheck](h, wdeps.CheckCgroupSwap).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
+	if len(hostExecCalls) != 1 {
+		t.Fatalf("expected 1 HostExec call on RO /host/sys without /proc/1/root, got %v", hostExecCalls)
+	}
+	cmdStr := strings.Join(hostExecCalls[0], " ")
+	if !strings.Contains(cmdStr, "/sys/fs/cgroup/kubepods.slice/memory.swap.max") {
+		t.Fatalf("HostExec args = %v, want /sys/fs/cgroup/kubepods.slice/memory.swap.max", hostExecCalls[0])
+	}
+}
+
 func TestUnlinkedOpenFilesPidsOKFalseAndProcErrorPreserveGaugesAndLastScan(t *testing.T) {
 	e := fixture(t)
 	h := e.H

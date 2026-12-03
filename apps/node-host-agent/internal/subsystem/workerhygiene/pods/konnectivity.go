@@ -196,12 +196,12 @@ func DeleteKonnectivityPod(d *wdeps.Deps, ctx context.Context, pods []corev1.Pod
 func procFileReadNonENOENT(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
-		return !os.IsNotExist(err)
+		return !procfs.IsGone(err)
 	}
 	var b [1]byte
 	_, rerr := f.Read(b[:])
 	_ = f.Close()
-	return rerr != nil && !errors.Is(rerr, io.EOF) && !os.IsNotExist(rerr)
+	return rerr != nil && !errors.Is(rerr, io.EOF) && !procfs.IsGone(rerr)
 }
 
 // KonnCheck is the 30-konnectivity stale-identifier guard as a
@@ -352,40 +352,35 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.State.Enter(latchdefs.LatchKonnectivityIPMismatch,
 		fmt.Sprintf("host=%s node-ip=%s", agentHost, nodeIP))
 	if c.Fails >= c.d.Cfg.ConsecNeeded {
-		if c.d.HoldLocalAction(ctx) {
+		if !e.APIOK {
+			// A failed pod LIST leaves e.Pods incomplete — do NOT spend
+			// last-konn-restart, reset Fails, or log KONNECTIVITY-IP-RESTART.
+			c.d.State.AppendLog("suspect: konnectivity stale-id " +
+				"remediation held — apiserver unhealthy, proxy-agent kept")
+		} else if c.d.HoldLocalAction(ctx) {
 			c.d.State.AppendLog("suspect: konnectivity pod delete held — cluster maintenance in progress")
 		} else if c.d.State.RateTrySpend("last-konn-restart", c.d.Cfg.MinRestartInterval) {
 			// Budget spent atomically BEFORE acting — a failed action
 			// still consumed it (conservative, rate_spend parity).
-			c.Fails = 0
-			// NPD contract: "recreating konnectivity-agent ..." fires the
-			// KonnectivityStaleId filelog pattern.
-			c.d.State.AppendLog("KONNECTIVITY-IP-RESTART: " +
-				latchdefs.ReasonKonnectivityAgentRecreate +
-				fmt.Sprintf(" sandbox - stale identifier host=%s != node-ip=%s",
-					agentHost, nodeIP))
 			switch DeleteKonnectivityPod(c.d, ctx, e.Pods) {
 			case KonnDeleted:
+				c.Fails = 0
+				// NPD contract: "recreating konnectivity-agent ..." fires the
+				// KonnectivityStaleId filelog pattern.
+				c.d.State.AppendLog("KONNECTIVITY-IP-RESTART: " +
+					latchdefs.ReasonKonnectivityAgentRecreate +
+					fmt.Sprintf(" sandbox - stale identifier host=%s != node-ip=%s",
+						agentHost, nodeIP))
 				c.d.Actions.WithLabelValues(wdeps.CheckKonn, "pod_delete").Inc()
 			case KonnNoPod:
-				// The fallback SIGKILL is only safe when the pod LIST
-				// was healthy: !e.APIOK means e.Pods may be empty
-				// because the read failed, not because no agent pod
-				// exists — and killing the agent while the API is
-				// unwell severs the control path the recovery needs.
-				if !e.APIOK {
-					c.d.State.AppendLog("suspect: konnectivity stale-id " +
-						"remediation held — apiserver unhealthy, proxy-agent kept")
-				} else if stalePID > 0 {
+				if stalePID > 0 {
 					// No API pod found (list succeeded but pod renamed)
-					// — kill the stale proxy-agent directly. Least-bad:
-					// a container restart alone can't fix env baked at
-					// pod create, but it still clears a hung agent
-					// while humans look.
+					// — kill the stale proxy-agent directly.
 					if err := c.d.KillPIDVerified(stalePID, syscall.SIGKILL, staleComm, staleStartTime); err != nil {
 						c.d.State.AppendLog(fmt.Sprintf(
 							"suspect: kill stale proxy-agent pid=%d failed: %v", stalePID, err))
 					} else {
+						c.Fails = 0
 						c.d.State.AppendLog(fmt.Sprintf(
 							"ACTION: killed stale proxy-agent pid=%d — no API pod found",
 							stalePID))

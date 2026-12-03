@@ -12,6 +12,11 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -70,5 +75,47 @@ func TestWritableLayerScanGatedByDiskPressure(t *testing.T) {
 					len(walked), tc.wantWalk, tc.diskUsed)
 			}
 		})
+	}
+}
+
+func TestWritableLayerInitContainerLimitDoesNotExemptRegularContainer(t *testing.T) {
+	f := wdepstest.New(t)
+	cfg := f.Cfg
+	cfg.ApplyDefaults()
+	cfg.Disk.WLayerBloatThresholdBytes = 100
+	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
+		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	f.Bind(d)
+	d.Cycles, d.Actions = subframe.Counters("wl-test", "cycles", "actions")
+	w := &WritableLayerCheck{d: d}
+
+	uid := strings.Repeat("d", 36)
+	vol := filepath.Join(cfg.PodsDir, uid, "volumes", "kubernetes.io~empty-dir", "scratch")
+	wdepstest.WriteFile(t, filepath.Join(vol, "big"), strings.Repeat("x", 256))
+
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "init-limited", UID: types.UID(uid)},
+		Spec: corev1.PodSpec{
+			NodeName: "node-a",
+			InitContainers: []corev1.Container{{
+				Name: "init",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "app"}}, // unbounded regular container
+		},
+	}
+
+	w.writableLayerScan(context.Background(), &wdeps.CycleEnv{
+		Pods: []corev1.Pod{pod}, APIOK: true, WorkerActive: true,
+	})
+	evs, err := f.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 || evs.Items[0].Reason != "ContainerWritableLayerBloat" {
+		t.Fatalf("expected ContainerWritableLayerBloat event when only InitContainer has limit, got %+v", evs.Items)
 	}
 }

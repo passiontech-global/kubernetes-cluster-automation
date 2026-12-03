@@ -67,9 +67,8 @@ const (
 
 // MountinfoCheck is the mountinfo table hygiene check.
 type MountinfoCheck struct {
-	d               *wdeps.Deps
-	fails           int
-	shimWedgeStreak int
+	d     *wdeps.Deps
+	fails int
 }
 
 // NewMountinfo builds the mountinfo-hygiene check.
@@ -295,7 +294,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	pressureOK := c.checkMountPressure(ctx, entries, lines)
 	loopOK := c.reapOrphanLoops(ctx, e, entries, hostPodsDir, podLive, tasksOnce)
-	shimWedgeOK := c.reconcileShimMountWedges(ctx, e, entries, hostPodsDir, podLive)
+	shimWedgeOK := c.reconcileShimMountWedges(ctx, e, entries, hostPodsDir, podLive, tasksOnce)
 	if !pressureOK || !loopOK || !shimWedgeOK || sawTaskStatErr || sawVolScanErr || sawIncompleteTasks {
 		c.d.CycleResult(wdeps.CheckMountinfo, "abort")
 		return

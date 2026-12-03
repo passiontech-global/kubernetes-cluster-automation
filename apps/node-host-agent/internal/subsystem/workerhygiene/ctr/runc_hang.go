@@ -213,12 +213,12 @@ func hasContainerdShimAncestor(d *wdeps.Deps, pid int) bool {
 func procFileReadNonENOENT(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
-		return !os.IsNotExist(err)
+		return !procfs.IsGone(err)
 	}
 	var b [1]byte
 	_, rerr := f.Read(b[:])
 	_ = f.Close()
-	return rerr != nil && !errors.Is(rerr, io.EOF) && !os.IsNotExist(rerr)
+	return rerr != nil && !errors.Is(rerr, io.EOF) && !procfs.IsGone(rerr)
 }
 
 // scanHungRuntimes returns the pids currently qualifying as hung:

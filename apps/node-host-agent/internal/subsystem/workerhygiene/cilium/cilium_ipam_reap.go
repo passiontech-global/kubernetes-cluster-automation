@@ -249,10 +249,16 @@ func (c *CiliumIPAMCheck) reapZombieEndpoints(ctx context.Context, e *wdeps.Cycl
 		deleted++
 		delete(c.seenZombies, id)
 	}
-	if deleted > 0 && c.d.Actions != nil {
-		c.d.Actions.WithLabelValues(wdeps.CheckCiliumIPAM, "endpoint-delete").Add(float64(deleted))
+	if deleted > 0 {
+		if c.d.Actions != nil {
+			c.d.Actions.WithLabelValues(wdeps.CheckCiliumIPAM, "endpoint-delete").Add(float64(deleted))
+		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION cilium-ipam-reap: deleted=%d failed=%d confirmed=%d remaining=%d",
+			deleted, failed, len(confirmed), len(confirmed)-deleted))
+	} else {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: cilium-ipam-reap deleted=0 failed=%d confirmed=%d remaining=%d",
+			failed, len(confirmed), len(confirmed)-deleted))
 	}
-	c.d.State.AppendLog(fmt.Sprintf(
-		"ACTION cilium-ipam-reap: deleted=%d failed=%d confirmed=%d remaining=%d",
-		deleted, failed, len(confirmed), len(confirmed)-deleted))
 }

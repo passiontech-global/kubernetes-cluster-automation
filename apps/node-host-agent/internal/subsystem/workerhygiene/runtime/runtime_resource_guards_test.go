@@ -535,6 +535,83 @@ func TestIOPressurePSINeedsDiskActivity(t *testing.T) {
 	}
 }
 
+func TestIOPressureM14Guards(t *testing.T) {
+	psiHot := "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" +
+		"full avg10=1.00 avg60=46.50 avg300=40.00 total=0\n"
+
+	t.Run("cycle1_uncorroborated_psi_never_throttles", func(t *testing.T) {
+		e := fixture(t)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "pressure", "io"), psiHot)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 300 100 6000 4000 0 2000 5000\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "comm"), "kopia\n")
+		reniced := 0
+		e.H.Cfg.Seams.Host.ReniceFn = func(int) error { reniced++; return nil }
+		e.H.Cfg.Seams.Host.IoniceIdleFn = func(int) error { return nil }
+		wdepstest.Check[*runtime.IOPressureCheck](e.H, wdeps.CheckIOPressure).Run(
+			context.Background(), &wdeps.CycleEnv{WorkerActive: true, PidsOnce: func() []int { return []int{4242} }})
+		if reniced != 0 || e.H.IOThrottledProcs != 0 {
+			t.Fatalf("cycle 1 without baseline delta throttled idle node: reniced=%d procs=%d", reniced, e.H.IOThrottledProcs)
+		}
+	})
+
+	t.Run("both_renice_and_ionice_fail_no_action_and_recycled_comm_requalifies", func(t *testing.T) {
+		e := fixture(t)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "pressure", "io"), psiHot)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 300 100 6000 4000 0 2000 5000\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "comm"), "kopia\n")
+
+		reniceFail := true
+		ioniceFail := true
+		reniceCalls := 0
+		e.H.Cfg.Seams.Host.ReniceFn = func(int) error {
+			reniceCalls++
+			if reniceFail {
+				return os.ErrPermission
+			}
+			return nil
+		}
+		e.H.Cfg.Seams.Host.IoniceIdleFn = func(int) error {
+			if ioniceFail {
+				return os.ErrPermission
+			}
+			return nil
+		}
+		chk := wdepstest.Check[*runtime.IOPressureCheck](e.H, wdeps.CheckIOPressure)
+		env := &wdeps.CycleEnv{WorkerActive: true, PidsOnce: func() []int { return []int{4242} }}
+		chk.Run(context.Background(), env) // baseline
+		e.Now = e.Now.Add(time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 400 100 6000 34000 0 32000 5000\n")
+		chk.Run(context.Background(), env)
+		if e.H.IOThrottledProcs != 0 || strings.Contains(e.LogLines(t), "ACTION: io-pressure-throttler") {
+			t.Fatalf("failed renice+ionice still logged ACTION / counted throttled=%d", e.H.IOThrottledProcs)
+		}
+
+		// Succeed now, then recycle pid 4242 to another target comm (velero) -> re-qualifies.
+		reniceFail = false
+		ioniceFail = false
+		e.Now = e.Now.Add(time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 500 100 6000 64000 0 62000 5000\n")
+		chk.Run(context.Background(), env)
+		if e.H.IOThrottledProcs != 1 {
+			t.Fatalf("throttled=%d want 1", e.H.IOThrottledProcs)
+		}
+
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "comm"), "velero\n")
+		e.Now = e.Now.Add(time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "diskstats"),
+			"   8       0 sda 1000 200 8000 500 600 100 6000 94000 0 92000 5000\n")
+		before := reniceCalls
+		chk.Run(context.Background(), env)
+		if reniceCalls == before || e.H.IOThrottledProcs != 2 {
+			t.Fatalf("recycled pid comm=velero was skipped by throttled[4242]: throttled=%d", e.H.IOThrottledProcs)
+		}
+	})
+}
+
 // --- conntrack-tcp-liberal-guard ---
 
 func TestConntrackLiberalGuard(t *testing.T) {
@@ -672,6 +749,29 @@ func TestClockJumpFutureMarkerIgnored(t *testing.T) {
 	}
 }
 
+func TestClockJumpDeleteFailDoesNotEmitActionLog(t *testing.T) {
+	e := fixture(t)
+	h := e.H
+	ctx := context.Background()
+	konn := konnPodOnNode(wdepstest.UIDC)
+	// Intentionally do NOT create konn in fake clientset -> Delete returns NotFound (KonnDeleteFailed).
+	logs := t.TempDir()
+	h.Cfg.Disk.PodLogsDir = logs
+	wdepstest.WriteFile(t, filepath.Join(logs,
+		"kube-system_konnectivity-agent-abc12_"+wdepstest.UIDC,
+		"konnectivity-agent", "0.log"),
+		"x509: certificate has expired\n")
+	wdepstest.WriteFile(t, filepath.Join(e.StateDir, "clock-stepped-at"),
+		fmt.Sprintf("%d\n", e.Now.Add(-1*time.Minute).Unix()))
+
+	wdepstest.Check[*runtime.ClockJumpCheck](h, wdeps.CheckClockJump).Run(ctx, &wdeps.CycleEnv{
+		Pods: []corev1.Pod{*konn}, APIOK: true, WorkerActive: true,
+	})
+	if strings.Contains(e.LogLines(t), "ACTION: clock-jump-session-healer") {
+		t.Fatalf("emitted ACTION log even though DeleteKonnectivityPod did not delete:\n%s", e.LogLines(t))
+	}
+}
+
 // --- orphan-hostpath early return ---
 
 func TestOrphanHostPathEarlyReturnSkipsPVList(t *testing.T) {
@@ -715,8 +815,12 @@ func TestOrphanHostPathEarlyReturnSkipsPVList(t *testing.T) {
 }
 
 func TestOrphanHostPathHoldLocalAction(t *testing.T) {
-	e := fixture(t)
+	unrelatedPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-other"},
+	}
+	e := fixture(t, unrelatedPV)
 	e.DiskUsed = 0.90
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
 	prov := t.TempDir()
 	orphanDir := filepath.Join(prov, "pvc-held-123")
 	if err := os.MkdirAll(orphanDir, 0o755); err != nil {

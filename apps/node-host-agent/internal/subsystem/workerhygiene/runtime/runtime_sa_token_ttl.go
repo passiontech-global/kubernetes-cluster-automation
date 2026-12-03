@@ -201,15 +201,18 @@ func (c *SATokenTTLCheck) stall(ctx context.Context, pod *corev1.Pod,
 	// visible on a fresh read.
 	live, err := c.d.Cfg.Client.CoreV1().Pods(pod.Namespace).
 		Get(ctx, pod.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: sa-token-ttl live pod get %s/%s failed: %v",
+				pod.Namespace, pod.Name, err))
+		}
 		return
 	}
-	if err == nil && live != nil {
-		if live.UID != pod.UID || live.Status.Phase != corev1.PodRunning || live.DeletionTimestamp != nil {
-			return
-		}
-		pod = live
+	if live == nil || live.UID != pod.UID || live.Status.Phase != corev1.PodRunning || live.DeletionTimestamp != nil {
+		return
 	}
+	pod = live
 	if prev := pod.Annotations[saTokenResyncAnnotation]; prev != "" {
 		if t, err := strconv.ParseInt(prev, 10, 64); err == nil {
 			age := now.Sub(time.Unix(t, 0))
@@ -218,8 +221,6 @@ func (c *SATokenTTLCheck) stall(ctx context.Context, pod *corev1.Pod,
 			}
 		}
 	}
-	// Past the cooldown — report once per nudge window.
-	c.emitEvent(ctx, pod, ttl)
 	// Patch ONLY the annotation — merge-patch keeps every other
 	// field untouched; the kubelet volumeManager sees the pod
 	// update and re-syncs the projected volume.
@@ -233,6 +234,8 @@ func (c *SATokenTTLCheck) stall(ctx context.Context, pod *corev1.Pod,
 			pod.Namespace, pod.Name, err))
 		return
 	}
+	// Report once per nudge window only after Patch succeeded.
+	c.emitEvent(ctx, pod, ttl)
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: sa-token-ttl nudged %s/%s (token-resync-at) — projected token %s ttl=%ds",
 		pod.Namespace, pod.Name, filepath.Base(filepath.Dir(tokenFile)), ttl))

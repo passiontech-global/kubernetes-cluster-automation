@@ -7,11 +7,9 @@ import (
 	"bufio"
 	"context"
 	json "encoding/json/v2"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -244,20 +242,20 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 		} else {
 			st, sok = c.d.Proc.Stat(pid)
 		}
-		if sok && len(st.Fields) > 0 && (st.Fields[0] == "X" || st.Fields[0] == "x") {
+		if sok && len(st.Fields) > 0 && (st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
 			continue
 		}
 		fdDir := c.d.Proc.File(pid, "fd")
 		fds, err := os.ReadDir(fdDir)
 		if err != nil {
-			if !isProcGoneErr(err) {
+			if !procfs.IsGone(err) {
 				inconclusive = true
 			}
 		} else {
 			for _, fd := range fds {
 				link, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
 				if lerr != nil {
-					if !isProcGoneErr(lerr) {
+					if !procfs.IsGone(lerr) {
 						inconclusive = true
 					}
 					continue
@@ -271,7 +269,7 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 		for _, linkName := range []string{"cwd", "root"} {
 			link, lerr := os.Readlink(c.d.Proc.File(pid, linkName))
 			if lerr != nil {
-				if !isProcGoneErr(lerr) {
+				if !procfs.IsGone(lerr) {
 					inconclusive = true
 				}
 				continue
@@ -281,9 +279,25 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 				return pinned, false
 			}
 		}
+		// Re-read live /proc/<pid>/stat immediately before opening maps so a
+		// D-state process holding mm->mmap_lock cannot deadlock the cycle.
+		liveSt, liveOK := c.d.Proc.Stat(pid)
+		if !liveOK || len(liveSt.Fields) == 0 {
+			if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+				inconclusive = true
+			}
+			continue
+		}
+		switch liveSt.Fields[0] {
+		case "D":
+			inconclusive = true
+			continue
+		case "Z", "X", "x":
+			continue
+		}
 		mapsFile, merr := os.Open(c.d.Proc.File(pid, "maps"))
 		if merr != nil {
-			if !isProcGoneErr(merr) {
+			if !procfs.IsGone(merr) {
 				inconclusive = true
 			}
 			continue
@@ -299,16 +313,12 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 				}
 			}
 		}
-		if serr := sc.Err(); serr != nil && !isProcGoneErr(serr) {
+		if serr := sc.Err(); serr != nil && !procfs.IsGone(serr) {
 			inconclusive = true
 		}
 		_ = mapsFile.Close()
 	}
 	return pinned, inconclusive
-}
-
-func isProcGoneErr(err error) bool {
-	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
 }
 
 func matchGlobalMountPath(raw string, targets []csiGlobalMount, pid int, pinned map[string]int) {

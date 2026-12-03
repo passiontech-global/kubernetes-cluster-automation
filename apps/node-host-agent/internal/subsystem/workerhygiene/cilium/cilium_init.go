@@ -39,6 +39,8 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	if len(tasks) == 0 {
+		c.Fails = 0
+		c.d.State.Exit(latchdefs.LatchCiliumInitStuck, nil)
 		c.d.CycleResult(wdeps.CheckCiliumInit, "ok")
 		return
 	}

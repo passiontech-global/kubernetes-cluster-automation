@@ -223,9 +223,9 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	if c.d.Cfg.Systemd == nil {
-		c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-nosd",
-			fmt.Sprintf("suspect: %s stale globalmount confirmed but no systemd client — skip umount",
+	if c.d.Cfg.HostExec == nil {
+		c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-nohx",
+			fmt.Sprintf("suspect: %s stale globalmount confirmed but no hostexec runner — skip umount",
 				wdeps.CheckCSIGlobalMount),
 			csiGlobalMountLogCadence)
 		c.d.CycleResult(wdeps.CheckCSIGlobalMount, "ok")
@@ -247,9 +247,6 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		cdKey := csiGlobalMountCooldownPrefix + gm.key
 		if !c.d.State.RateOK(cdKey, csiGlobalMountUnmountCooldown) {
-			continue
-		}
-		if c.d.Cfg.HostExec == nil {
 			continue
 		}
 		out, uerr := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", gm.mount)

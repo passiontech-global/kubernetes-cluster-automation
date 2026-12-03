@@ -135,7 +135,7 @@ func (c *CtrClient) dropConn(conn *grpc.ClientConn) {
 
 func (c *CtrClient) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	cancel := func() {}
-	if _, has := ctx.Deadline(); !has && c.timeout > 0 {
+	if c.timeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
 	}
 	return metadata.AppendToOutgoingContext(ctx, "containerd-namespace", c.namespace), cancel

@@ -11,6 +11,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -568,4 +570,36 @@ func TestR12GPUGuardAPIOKFalseAndLiveGPUsEACCES(t *testing.T) {
 			t.Fatalf("expected plugin pod bounced at t=6m after sysfs vendor recovery, get err=%v", err)
 		}
 	})
+}
+
+func TestCSIGuardBounceErrorDoesNotLogAction(t *testing.T) {
+	cn := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{{Name: "ebs.csi.aws.com"}},
+		},
+	}
+	live := csiPluginPod("csi-live-node-a", "kube-system", "uid-live")
+	live.Spec.Volumes = []corev1.Volume{{
+		Name: "reg",
+		VolumeSource: corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/kubelet/plugins_registry"},
+		},
+	}}
+	e := fixture(t, cn, live)
+	if err := os.MkdirAll(pluginsRegistryDir(e), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.CS.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, kruntime.Object, error) {
+		return true, nil, os.ErrPermission
+	})
+	e.H.Cfg.Wave2.CSIGuardMode = envx.ModeOn
+	e.H.Cfg.Wave2.CSIHealEnabled = true
+	e.H.Cfg.Wave2.CSIGuardMissingMin = 0
+	e.H.Cfg.Wave2.CSIGuardBounceCooldownMin = 30
+
+	wdepstest.Check[*runtime.CSIGuardCheck](e.H, wdeps.CheckCSIGuard).Run(context.Background(), cycleWithPods(*live))
+	if strings.Contains(e.LogLines(t), "ACTION csi-reg-bounce: deleting stale CSI plugin pod") {
+		t.Fatalf("emitted ACTION csi-reg-bounce log despite failed pod delete:\n%s", e.LogLines(t))
+	}
 }

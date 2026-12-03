@@ -1137,3 +1137,75 @@ func TestR31UnreadableCgroupOrStatusMarksInconclusive(t *testing.T) {
 		})
 	}
 }
+
+func TestCtrTasksH9MountSafetyAndM20SandboxGuards(t *testing.T) {
+	t.Run("nil_hostexec_and_mountinfo_rootfs_abort_removeall", func(t *testing.T) {
+		// Case 1: HostExec == nil with rootfs present aborts RemoveAll.
+		e := fixture(t)
+		e.H.Cfg.HostExec = nil
+		id := strings.Repeat("e", 64)
+		dir := filepath.Join(e.CtrDir, id)
+		wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "77779")
+		wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
+		wdepstest.WriteFile(t, filepath.Join(dir, "rootfs", "bin", "sh"), "#!/bin/sh\n")
+		e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		e.Now = e.Now.Add(6 * time.Minute)
+		e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("dir removed when HostExec == nil: %v", err)
+		}
+		if v := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCtrTasks, "rm_dir")); v != 0 {
+			t.Fatalf("rm_dir = %v, want 0", v)
+		}
+
+		// Case 2: umount -l returns 0, but rootfs is still listed in mountinfo (private propagation) -> abort RemoveAll.
+		e2 := fixture(t)
+		e2.SDReply.Set("umount", "")
+		dir2 := filepath.Join(e2.CtrDir, id)
+		wdepstest.WriteFile(t, filepath.Join(dir2, "init.pid"), "77780")
+		wdepstest.WriteFile(t, filepath.Join(dir2, "config.json"), `{"annotations":{}}`)
+		wdepstest.WriteFile(t, filepath.Join(dir2, "rootfs", "bin", "sh"), "#!/bin/sh\n")
+		wdepstest.WriteFile(t, e2.H.Cfg.MountinfoFile,
+			"260 1 0:60 / "+filepath.Join(dir2, "rootfs")+" rw - overlay overlay rw\n")
+		e2.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		e2.Now = e2.Now.Add(6 * time.Minute)
+		e2.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(dir2); err != nil {
+			t.Fatalf("dir2 removed while rootfs still in mountinfo: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e2.StateDir, "wedged-seen-"+id)); err != nil {
+			t.Fatalf("wedged-seen marker cleared while rootfs still mounted: %v", err)
+		}
+	})
+
+	t.Run("cri_sandbox_reaper_requires_hex_id_and_no_submounts", func(t *testing.T) {
+		e := fixture(t)
+		nonHex := filepath.Join(e.SbDir, "not-a-sandbox-id")
+		hexID := strings.Repeat("d", 64)
+		mountedSB := filepath.Join(e.SbDir, hexID)
+		for _, d := range []string{nonHex, mountedSB} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			old := e.Now.Add(-45 * time.Minute)
+			if err := os.Chtimes(d, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+			"261 1 0:61 / "+filepath.Join(mountedSB, "shm")+" rw - tmpfs shm rw\n")
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		ce := &wdeps.CycleEnv{WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(35 * time.Minute)
+		chk.Run(context.Background(), ce)
+
+		if _, err := os.Stat(nonHex); err != nil {
+			t.Fatalf("non-hex dir %s was removed by cri-sandbox-reaper: %v", nonHex, err)
+		}
+		if _, err := os.Stat(mountedSB); err != nil {
+			t.Fatalf("sandbox dir %s with active submount was removed: %v", mountedSB, err)
+		}
+	})
+}

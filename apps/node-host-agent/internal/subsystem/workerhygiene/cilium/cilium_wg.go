@@ -210,11 +210,15 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumWG, "abort")
 		return
 	}
-	if _, err := os.Stat(filepath.Join(c.d.Cfg.SysClassNet, "cilium_wg0")); err != nil {
+	wgIface := c.d.Cfg.Cilium.WG0Iface
+	if wgIface == "" {
+		wgIface = "cilium_wg0"
+	}
+	if _, err := os.Stat(filepath.Join(c.d.Cfg.SysClassNet, wgIface)); err != nil {
 		if !os.IsNotExist(err) {
 			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-wg-peers stat %s/cilium_wg0 failed: %v — inconclusive, keeping state",
-				c.d.Cfg.SysClassNet, err))
+				"suspect: cilium-wg-peers stat %s/%s failed: %v — inconclusive, keeping state",
+				c.d.Cfg.SysClassNet, wgIface, err))
 			c.d.CycleResult(wdeps.CheckCiliumWG, "abort")
 			return
 		}
@@ -241,8 +245,13 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	if !running {
 		// No live cilium-agent — sig9 owns agent-down; killing
-		// nothing here is correct, not a miss.
+		// nothing here is correct, not a miss. When zero cilium-agent
+		// containers exist at all, clear the stale WG latch too.
 		c.Fails = 0
+		if len(tasks) == 0 {
+			c.peerStats = nil
+			c.d.State.Exit(latchdefs.LatchCiliumWGPeerWipe, nil)
+		}
 		c.d.CycleResult(wdeps.CheckCiliumWG, "ok")
 		return
 	}
@@ -277,7 +286,7 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		c.prunePeers(seen)
 	} else {
-		actual, err = c.d.Cfg.Seams.Cilium.WGAllowedIPs(ctx, c.d.Cfg.HostExec)
+		actual, err = c.d.Cfg.Seams.Cilium.WGAllowedIPsOn(ctx, c.d.Cfg.HostExec, wgIface)
 	}
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(

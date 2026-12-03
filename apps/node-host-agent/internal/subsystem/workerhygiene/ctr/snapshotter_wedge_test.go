@@ -44,9 +44,11 @@ func TestSnapshotterWedgePresenceGate(t *testing.T) {
 		e := fixture(t)
 		sockDir := t.TempDir()
 		e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
-		// Regular unrelated sockets must not trigger snapshotter probing.
+		// Regular unrelated sockets (including substring "soci" in associate.sock) must not trigger probing.
 		wdepstest.WriteFile(t, filepath.Join(sockDir, "containerd.sock"), "")
 		wdepstest.WriteFile(t, filepath.Join(sockDir, "cilium.sock"), "")
+		wdepstest.WriteFile(t, filepath.Join(sockDir, "associate.sock"), "")
+		wdepstest.WriteFile(t, filepath.Join(sockDir, "social", "app.sock"), "")
 		probed := false
 		e.H.Cfg.Seams.Probe.SnapshotterProbeFn = func(context.Context, string, string, time.Duration) error {
 			probed = true
@@ -75,7 +77,7 @@ func TestSnapshotterWedgeThreeHangsLatchRestartHoldAndCooldown(t *testing.T) {
 	e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
 	sockPath := filepath.Join(sockDir, "soci-snapshotter-grpc", "soci-snapshotter-grpc.sock")
 	wdepstest.WriteFile(t, sockPath, "")
-	e.SDReply.Set("systemctl show --property=LoadState --value soci-snapshotter.service", "loaded\n")
+	e.SDReply.Set("systemctl show -p LoadState --value soci-snapshotter.service", "loaded\n")
 	e.SDReply.Set("systemctl restart soci-snapshotter.service", "")
 
 	var probeTimeouts []time.Duration
@@ -225,10 +227,30 @@ func TestSnapshotterWedgeNilSystemdDoesNotBurnCooldown(t *testing.T) {
 
 	// Wiring Systemd afterward must restart immediately without cooldown wait.
 	e.H.Cfg.Systemd = savedSD
-	e.SDReply.Set("systemctl show --property=LoadState --value soci-snapshotter.service", "loaded\n")
+	e.SDReply.Set("systemctl show -p LoadState --value soci-snapshotter.service", "loaded\n")
 	e.SDReply.Set("systemctl restart soci-snapshotter.service", "")
 	chk.Run(context.Background(), ce)
 	if !e.SDRan("systemctl restart soci-snapshotter.service") {
 		t.Fatalf("expected immediate restart once Systemd is wired; sdcmds=%v", e.SDCmds)
+	}
+}
+
+func TestSnapshotterWedgeSkipsRestartWhenUnitMissing(t *testing.T) {
+	e := fixture(t)
+	sockDir := t.TempDir()
+	e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
+	sockPath := filepath.Join(sockDir, "soci-snapshotter.sock")
+	wdepstest.WriteFile(t, sockPath, "")
+	e.H.Cfg.Seams.Probe.SnapshotterProbeFn = func(context.Context, string, string, time.Duration) error {
+		return context.DeadlineExceeded
+	}
+	// UnitExists returns false because no LoadState reply is stubbed.
+	chk := e.H.Check(wdeps.CheckCtrSnapshotter)
+	ce := &wdeps.CycleEnv{WorkerActive: true}
+	for range 3 {
+		chk.Run(context.Background(), ce)
+	}
+	if e.SDRan("systemctl restart") {
+		t.Fatalf("restarted nonexistent snapshotter unit; sdcmds=%v", e.SDCmds)
 	}
 }

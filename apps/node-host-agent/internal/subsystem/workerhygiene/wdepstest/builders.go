@@ -30,6 +30,23 @@ func (f *Fixture) MkTask(t *testing.T, uid, containerName string, pid int) {
 	WriteFile(t, filepath.Join(dir, "init.pid"), strconv.Itoa(pid))
 }
 
+// MkLiveTask creates a containerd task dir for pod uid along with a
+// realistic 22-field /proc/<pid>/stat and /proc/<pid>/cgroup containing
+// the task dir ID so CgroupContains and KillPIDVerified pass.
+func (f *Fixture) MkLiveTask(t *testing.T, uid, containerName string, pid int) {
+	t.Helper()
+	f.MkTask(t, uid, containerName, pid)
+	if pid <= 0 {
+		return
+	}
+	taskID := "task-" + containerName + "-" + uid[:8]
+	WriteFile(t, filepath.Join(f.ProcDir, strconv.Itoa(pid), "stat"),
+		fmt.Sprintf("%d (fakeproc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0", pid))
+	WriteFile(t, filepath.Join(f.ProcDir, strconv.Itoa(pid), "cgroup"),
+		fmt.Sprintf("0::/kubepods.slice/kubepods-pod%s.slice/cri-containerd-%s.scope\n", uid, taskID))
+	f.Live[pid] = true
+}
+
 // MkProc puts a fake process under ProcDir: stat with the given
 // state char + optional cmdline/environ content. When a cmdline is
 // given the comm field mirrors the kernel contract — argv[0]'s
@@ -73,16 +90,21 @@ func (f *Fixture) MkStatProc(t *testing.T, pid int, comm, state, wchan string) {
 }
 
 // MkCiliumTask creates a cilium-agent containerd task dir with a live
-// init pid.
+// init pid, 22-field stat, and container cgroup.
 func (f *Fixture) MkCiliumTask(t *testing.T, pid int) {
 	t.Helper()
-	dir := filepath.Join(f.CtrDir, "ciliumagent"+strings.Repeat("0", 54))
+	taskID := "ciliumagent" + strings.Repeat("0", 54)
+	dir := filepath.Join(f.CtrDir, taskID)
 	cfg := `{"annotations":{"io.kubernetes.pod.uid":"` + UIDE +
 		`","io.kubernetes.container.name":"cilium-agent"}}`
 	WriteFile(t, filepath.Join(dir, "config.json"), cfg)
 	WriteFile(t, filepath.Join(dir, "init.pid"), strconv.Itoa(pid))
 	WriteFile(t, filepath.Join(dir, "log.json"), "{}\n")
 	f.MkProc(t, pid, "S", "", "")
+	WriteFile(t, filepath.Join(f.ProcDir, strconv.Itoa(pid), "stat"),
+		fmt.Sprintf("%d (fakeproc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0", pid))
+	WriteFile(t, filepath.Join(f.ProcDir, strconv.Itoa(pid), "cgroup"),
+		fmt.Sprintf("0::/kubepods.slice/kubepods-pod%s.slice/cri-containerd-%s.scope\n", UIDE, taskID))
 }
 
 // TerminatingPod builds a pod on node-a whose deletion started ago.

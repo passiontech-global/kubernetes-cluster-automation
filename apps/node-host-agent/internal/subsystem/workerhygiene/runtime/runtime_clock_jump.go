@@ -170,11 +170,11 @@ func (c *ClockJumpCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckClockJump, "ok")
 		return
 	}
-	c.d.State.AppendLog("ACTION: clock-jump-session-healer " +
-		latchdefs.ReasonKonnectivityAgentRecreate +
-		fmt.Sprintf(" %s/%s - fresh clock-step marker + 401/x509 in log",
-			konn.Namespace, konn.Name))
 	if pods.DeleteKonnectivityPod(c.d, ctx, e.Pods) == pods.KonnDeleted {
+		c.d.State.AppendLog("ACTION: clock-jump-session-healer " +
+			latchdefs.ReasonKonnectivityAgentRecreate +
+			fmt.Sprintf(" %s/%s - fresh clock-step marker + 401/x509 in log",
+				konn.Namespace, konn.Name))
 		c.d.Actions.WithLabelValues(wdeps.CheckClockJump, "pod_delete").Inc()
 	}
 	c.d.CycleResult(wdeps.CheckClockJump, "ok")

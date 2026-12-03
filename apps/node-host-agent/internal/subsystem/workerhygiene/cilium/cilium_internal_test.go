@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -235,13 +236,15 @@ func TestCiliumEnvoyXDSBookkeepingResets(t *testing.T) {
 	}
 
 	// A successful kill resets the same fields.
+	f.MkLiveTask(t, wdepstest.UIDF, "cilium-envoy", 555)
 	c.fails, c.xdsFails, c.xdsInit, c.xdsLast = 3, 2, true, 42
 	c.killCiliumEnvoy(context.Background(), []wdeps.CtrTask{
-		{Name: "cilium-envoy", Live: true, PID: 555},
+		{ID: "task-cilium-envoy-" + wdepstest.UIDF[:8], Name: "cilium-envoy", Live: true, PID: 555, Comm: "fakeproc", StartTime: "12345"},
 	}, "test")
 	if c.fails != 0 || c.xdsFails != 0 || c.xdsInit {
-		t.Fatalf("kill did not reset: fails=%d xdsFails=%d xdsInit=%v",
-			c.fails, c.xdsFails, c.xdsInit)
+		logb, _ := os.ReadFile(d.Cfg.WatchdogLogFile)
+		t.Fatalf("kill did not reset: fails=%d xdsFails=%d xdsInit=%v log=%s",
+			c.fails, c.xdsFails, c.xdsInit, string(logb))
 	}
 	killed := false
 	for _, k := range f.Kills {
@@ -264,8 +267,7 @@ func TestCiliumEnvoyXDSBookkeepingResets(t *testing.T) {
 // cycles': a third call proves the fall-through.
 func TestCiliumEnvoyXDSKillSkipsReadyProbe(t *testing.T) {
 	d, f := cDeps(t)
-	f.MkTask(t, wdepstest.UIDF, "cilium-envoy", 555)
-	f.Live[555] = true
+	f.MkLiveTask(t, wdepstest.UIDF, "cilium-envoy", 555)
 
 	// A growing update_rejected sum: the first read only baselines,
 	// ConsecNeeded (2) positive deltas then fire the kill on the
@@ -444,8 +446,7 @@ func TestEvalEnvoyXDSPagesInconclusive(t *testing.T) {
 
 	// Stats page unreachable → inconclusive, baseline still unset.
 	d, f := cDeps(t)
-	f.MkTask(t, wdepstest.UIDF, "cilium-envoy", 555)
-	f.Live[555] = true
+	f.MkLiveTask(t, wdepstest.UIDF, "cilium-envoy", 555)
 	d.Cfg.Seams.Probe.HTTPGetBody = func(context.Context, string, time.Duration) ([]byte, error) {
 		return nil, errors.New("connection refused")
 	}

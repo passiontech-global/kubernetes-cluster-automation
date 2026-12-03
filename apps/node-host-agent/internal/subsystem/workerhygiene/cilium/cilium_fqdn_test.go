@@ -287,3 +287,20 @@ func TestCiliumFQDNDefaultStreamingProbeFiltersMetrics(t *testing.T) {
 		t.Fatalf("CiliumFQDNPressure=%d want 1 via streaming /metrics probe", e.H.Series.CiliumFQDNPressure)
 	}
 }
+
+func TestCiliumFQDNActionLogThrottled(t *testing.T) {
+	e := fixture(t)
+	e.MkCiliumTask(t, 4007)
+	e.EndpointsBody = []byte(`[{"id":1,"status":{"state":"waiting-to-regenerate"}}]`)
+	e.FQDNCacheBody = []byte(`[{"fqdn":"api.github.com."}]`)
+	e.HTTPBodies[e.H.Cfg.Cilium.MetricsURL] = []byte(
+		"cilium_endpoint_state{endpoint_state=\"waiting-to-regenerate\"} 2\n",
+	)
+	for range 5 {
+		e.H.Cycle(context.Background())
+		e.Now = e.Now.Add(2 * time.Minute)
+	}
+	if n := strings.Count(e.LogLines(t), "ACTION: cilium-fqdn-pressure"); n != 1 {
+		t.Fatalf("ACTION: cilium-fqdn-pressure logged %d times inside 30m, want 1:\n%s", n, e.LogLines(t))
+	}
+}

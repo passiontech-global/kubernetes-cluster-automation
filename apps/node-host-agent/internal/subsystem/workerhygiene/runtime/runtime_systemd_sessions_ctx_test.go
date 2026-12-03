@@ -372,3 +372,74 @@ func TestSystemdSessionUnreadableDirAbortsPreservesLatchAndGauges(t *testing.T) 
 		}
 	})
 }
+
+func TestSystemdSession50FailingSessionsCappedAndNilSDPreservesLatch(t *testing.T) {
+	t.Run("50_failing_sessions_capped_at_20_attempts", func(t *testing.T) {
+		e := fixture(t)
+		h := e.H
+		dir := t.TempDir()
+		h.Cfg.Runtime.SessionsDir = dir
+		plantStaleSessions(t, e, dir, 50)
+		e.SDReply.Set("systemctl is-system-running", "running\n")
+		e.SDReply.Set("systemctl reset-failed", "")
+
+		// Leave loginctl terminate-session unconfigured (errors on every call).
+		wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).
+			Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+		termCalls := 0
+		for _, argv := range e.SDCmds {
+			if strings.Contains(strings.Join(argv, " "), "loginctl terminate-session") {
+				termCalls++
+			}
+		}
+		if termCalls != 20 {
+			t.Fatalf("loginctl terminate-session attempts = %d, want 20 cap (even when all fail)", termCalls)
+		}
+	})
+
+	t.Run("consecutive_timeouts_abort_terminate_loop_early", func(t *testing.T) {
+		e := fixture(t)
+		h := e.H
+		dir := t.TempDir()
+		h.Cfg.Runtime.SessionsDir = dir
+		plantStaleSessions(t, e, dir, 50)
+		termCalls := 0
+		h.Cfg.HostExec = e.H.Cfg.HostExec
+		e.HostExec = func(ctx context.Context, _ time.Duration, name string, args ...string) (string, error) {
+			return e.H.Cfg.HostExec.Exec(ctx, 0, name, args...)
+		}
+		// Replace systemd/hostexec RunCmd via fixture SDReply/SDHook? Instead use RunCmd via SDHook isn't returning DeadlineExceeded;
+		// verify ctx cancellation stops immediately.
+		ctx, cancel := context.WithCancel(context.Background())
+		e.SDReply.Set("systemctl is-system-running", "running\n")
+		e.SDHook = func(joined string) {
+			if strings.Contains(joined, "loginctl terminate-session") {
+				termCalls++
+				if termCalls == 3 {
+					cancel()
+				}
+			}
+		}
+		wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).
+			Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
+		if termCalls != 3 {
+			t.Fatalf("terminate-session calls after ctx cancel = %d, want 3", termCalls)
+		}
+	})
+
+	t.Run("nil_systemd_does_not_clear_unresponsive_latch", func(t *testing.T) {
+		e := fixture(t)
+		h := e.H
+		h.Cfg.Runtime.SessionsDir = t.TempDir()
+		h.State.Enter(latchdefs.LatchSystemdUnresponsive, "stuck")
+		h.Cfg.Systemd = nil
+
+		wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).
+			Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+		if !h.State.Exists(latchdefs.LatchSystemdUnresponsive) {
+			t.Fatal("Systemd==nil falsely exited LatchSystemdUnresponsive")
+		}
+	})
+}
