@@ -1,0 +1,321 @@
+package drverify
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"filippo.io/age"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+type mockR2Server struct {
+	mu      sync.Mutex
+	objects map[string]struct {
+		data []byte
+		lm   string
+	}
+}
+
+func newMockR2Server() *mockR2Server {
+	return &mockR2Server{
+		objects: map[string]struct {
+			data []byte
+			lm   string
+		}{},
+	}
+}
+
+func (m *mockR2Server) put(key string, data []byte, ts time.Time) {
+	m.mu.Lock()
+	m.objects[key] = struct {
+		data []byte
+		lm   string
+	}{data: data, lm: ts.UTC().Format("2006-01-02T15:04:05.000Z")}
+	m.mu.Unlock()
+}
+
+func (m *mockR2Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
+	key := ""
+	if len(parts) == 2 {
+		key = parts[1]
+	}
+	if r.URL.Query().Get("list-type") == "2" {
+		prefix := r.URL.Query().Get("prefix")
+		m.mu.Lock()
+		var buf strings.Builder
+		buf.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>`)
+		for k, v := range m.objects {
+			if strings.HasPrefix(k, prefix) {
+				var kb bytes.Buffer
+				_ = xml.EscapeText(&kb, []byte(k))
+				fmt.Fprintf(&buf, `<Contents><Key>%s</Key><LastModified>%s</LastModified><Size>%d</Size></Contents>`,
+					kb.String(), v.lm, len(v.data))
+			}
+		}
+		buf.WriteString(`</ListBucketResult>`)
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(buf.String()))
+		return
+	}
+	m.mu.Lock()
+	obj, ok := m.objects[key]
+	m.mu.Unlock()
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	_, _ = w.Write(obj.data)
+}
+
+func encryptWithAge(t *testing.T, pub age.Recipient, plain []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := age.Encrypt(&buf, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestHelpersHeaderAndTOCFilter(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.dump")
+	bad := filepath.Join(dir, "bad.dump")
+	_ = os.WriteFile(good, []byte("PGDMPrest"), 0o600)
+	_ = os.WriteFile(bad, []byte("NOTPG"), 0o600)
+	if err := VerifyPGDMPHeader(good); err != nil {
+		t.Fatalf("VerifyPGDMPHeader good failed: %v", err)
+	}
+	if err := VerifyPGDMPHeader(bad); err == nil {
+		t.Fatal("VerifyPGDMPHeader bad succeeded, want error")
+	}
+	filtered := FilterTOCList("1; TABLE kine\n2; EXTENSION - pg_repack\n3; COMMENT - EXTENSION pg_repack\n4; INDEX kine_pkey\n")
+	if strings.Contains(filtered, "pg_repack") || !strings.Contains(filtered, "TABLE kine") {
+		t.Fatalf("unexpected FilterTOCList output: %q", filtered)
+	}
+}
+
+func TestRunFullR2AgeDecryptAndLastOKPersistence(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r2 := newMockR2Server()
+	r2Srv := httptest.NewServer(r2)
+	defer r2Srv.Close()
+
+	var tgBodies []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		tgBodies = append(tgBodies, string(b))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tgSrv.Close()
+
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	r2Plain := []byte("PGDMP-r2-decrypted-content")
+	r2Enc := encryptWithAge(t, id.Recipient(), r2Plain)
+	r2.put("nonprod/kine/kine-nonprod-20261203T010000Z.dump.age", r2Enc, now.Add(-1*time.Hour))
+
+	secretsDir := t.TempDir()
+	writeSecret := func(sub, file, val string) {
+		p := filepath.Join(secretsDir, sub, file)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte(val), 0o600)
+	}
+	writeSecret("kine", "kine-pg-password", "pgpw")
+	writeSecret("kine-r2", "access-key", "ak")
+	writeSecret("kine-r2", "secret-key", "sk")
+	writeSecret("kine-r2-age", "age.agekey", id.String()+"\n")
+
+	statusDir := t.TempDir()
+	keyBytes := []byte("databasus-secret-key-bytes")
+	_ = os.WriteFile(filepath.Join(statusDir, "databasus-key-live"), keyBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(statusDir, "databasus-key-1p-b64"),
+		[]byte(base64.StdEncoding.EncodeToString(keyBytes)), 0o600)
+
+	cs := fake.NewSimpleClientset()
+	var out bytes.Buffer
+
+	var seenDBs []string
+	err = Run(t.Context(), Config{
+		ClusterName:      "nonprod",
+		DBHosts:          []string{"db.local:5432"},
+		R2Endpoint:       r2Srv.URL,
+		R2Bucket:         "passiontech-kine-backup",
+		R2Prefix:         "nonprod/kine/",
+		R2MaxAgeHours:    36,
+		Namespace:        "node-ops",
+		StatusConfigMap:  "dr-restore-verifier-status",
+		ScratchDir:       t.TempDir(),
+		StatusDir:        statusDir,
+		SecretsDir:       secretsDir,
+		TelegramAPIBase:  tgSrv.URL,
+		TelegramBotToken: "tg-tok",
+		TelegramChatID:   "-1001",
+		TelegramThreadID: "844334",
+		Kube:             cs,
+		Now:              func() time.Time { return now },
+		DumpFunc: func(_ context.Context, _, _, _, dumpPath string) error {
+			return os.WriteFile(dumpPath, []byte("PGDMP-live"), 0o600)
+		},
+		RestoreFunc: func(_ context.Context, dumpPath, dbName string) (int64, int64, error) {
+			seenDBs = append(seenDBs, dbName)
+			data, err := os.ReadFile(dumpPath)
+			if err != nil {
+				return 0, 0, err
+			}
+			if dbName == "dr_restore_r2_test" && !bytes.Equal(data, r2Plain) {
+				return 0, 0, fmt.Errorf("unexpected decrypted R2 bytes: %q", data)
+			}
+			return 42, 17, nil
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err != nil {
+		t.Fatalf("dr-verify Run failed: %v\n%s", err, out.String())
+	}
+	if len(seenDBs) != 2 || seenDBs[0] != "dr_restore_test" || seenDBs[1] != "dr_restore_r2_test" {
+		t.Fatalf("seenDBs = %v", seenDBs)
+	}
+
+	cm, err := cs.CoreV1().ConfigMaps("node-ops").Get(t.Context(), "dr-restore-verifier-status", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTS := fmt.Sprintf("%d", now.Unix())
+	if cm.Data["last_ok_kine"] != wantTS || cm.Data["last_ok_databasus"] != wantTS || cm.Data["r2_age_decrypted"] != "1" {
+		t.Fatalf("unexpected CM data: %+v", cm.Data)
+	}
+	if !strings.Contains(cm.Data["metrics"], fmt.Sprintf(`passiontech_dr_restore_last_ok_timestamp_seconds{target="kine"} %s`, wantTS)) ||
+		!strings.Contains(cm.Data["metrics"], `passiontech_dr_restore_r2_age_decrypted{target="kine"} 1`) ||
+		strings.Contains(cm.Data["metrics"], `passiontech_dr_restore_last_ok_timestamp_seconds{target="etcd"}`) {
+		t.Fatalf("unexpected CM metrics:\n%s", cm.Data["metrics"])
+	}
+
+	// Second run: R2 age decrypt fails + databasus key mismatch -> error returned,
+	// BUT last_ok_kine and last_ok_databasus MUST persist from prior CM!
+	later := now.Add(7 * 24 * time.Hour)
+	r2.put("nonprod/kine/kine-nonprod-20261210T010000Z.dump.age", []byte("age-encryption.org/v1\ncorrupted"), later.Add(-1*time.Hour))
+	wrongSum := sha256.Sum256([]byte("wrong-key"))
+	_ = wrongSum
+	_ = os.WriteFile(filepath.Join(statusDir, "databasus-key-1p-b64"),
+		[]byte(base64.StdEncoding.EncodeToString([]byte("wrong-key"))), 0o600)
+
+	err = Run(t.Context(), Config{
+		ClusterName:      "nonprod",
+		DBHosts:          []string{"db.local:5432"},
+		R2Endpoint:       r2Srv.URL,
+		R2Bucket:         "passiontech-kine-backup",
+		R2Prefix:         "nonprod/kine/",
+		R2MaxAgeHours:    36,
+		Namespace:        "node-ops",
+		StatusConfigMap:  "dr-restore-verifier-status",
+		ScratchDir:       t.TempDir(),
+		StatusDir:        statusDir,
+		SecretsDir:       secretsDir,
+		TelegramAPIBase:  tgSrv.URL,
+		TelegramBotToken: "tg-tok",
+		TelegramChatID:   "-1001",
+		Kube:             cs,
+		Now:              func() time.Time { return later },
+		DumpFunc: func(_ context.Context, _, _, _, dumpPath string) error {
+			return os.WriteFile(dumpPath, []byte("PGDMP-live"), 0o600)
+		},
+		RestoreFunc: func(context.Context, string, string) (int64, int64, error) {
+			return 42, 17, nil
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err == nil {
+		t.Fatal("expected dr-verify error when R2 decrypt and databasus fail")
+	}
+
+	cm2, _ := cs.CoreV1().ConfigMaps("node-ops").Get(t.Context(), "dr-restore-verifier-status", metav1.GetOptions{})
+	if cm2.Data["last_ok_kine"] != wantTS || cm2.Data["last_ok_databasus"] != wantTS || cm2.Data["r2_age_decrypted"] != "0" {
+		t.Fatalf("last_ok should persist across failed run (want %s), got: %+v", wantTS, cm2.Data)
+	}
+	if !strings.Contains(cm2.Data["metrics"], `passiontech_dr_restore_verified_timestamp_seconds{target="kine",state="failed"} 0`) ||
+		!strings.Contains(cm2.Data["metrics"], fmt.Sprintf(`passiontech_dr_restore_last_ok_timestamp_seconds{target="kine"} %s`, wantTS)) {
+		t.Fatalf("unexpected failed-run metrics:\n%s", cm2.Data["metrics"])
+	}
+	if len(tgBodies) != 2 || !strings.Contains(tgBodies[1], "FAILED") {
+		t.Fatalf("expected FAILED telegram alert on second run, got %v", tgBodies)
+	}
+}
+
+func TestDrVerifyExporterPreservesLastOKAndServesHTTP(t *testing.T) {
+	h := NewMetricsHandler(ExporterConfig{Namespace: "node-ops", StatusConfigMap: "dr-restore-verifier-status"})
+	srv := httptest.NewServer(h.ServeMux())
+	defer srv.Close()
+
+	// 1) Cold start fallback
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/metrics", nil)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(cold), `passiontech_dr_restore_verified_timestamp_seconds{target="kine",state="missing"} 0`) {
+		t.Fatalf("cold metrics unexpected:\n%s", cold)
+	}
+
+	// 2) Ok snapshot followed by failed snapshot with 0 in CM -> last_ok preserved;
+	// skipped target with last_ok=0 suppressed so DrRestoreVerificationStale does not false-fire.
+	h.Update(map[string]string{
+		"updated":           "1700000100",
+		"last_ok_kine":      "1700000100",
+		"last_ok_etcd":      "0",
+		"last_ok_databasus": "1700000100",
+		"r2_age_decrypted":  "1",
+		"metrics": "passiontech_dr_restore_verified_timestamp_seconds{target=\"kine\",state=\"ok\"} 1700000100\n" +
+			"passiontech_dr_restore_verified_timestamp_seconds{target=\"etcd\",state=\"skipped\"} 0",
+	})
+	h.Update(map[string]string{
+		"updated":          "1700000900",
+		"r2_age_decrypted": "0",
+		"metrics": "passiontech_dr_restore_verified_timestamp_seconds{target=\"kine\",state=\"failed\"} 0\n" +
+			"passiontech_dr_restore_verified_timestamp_seconds{target=\"etcd\",state=\"skipped\"} 0",
+	})
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/metrics", nil)
+	resp2, _ := srv.Client().Do(req2)
+	got2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	text := string(got2)
+	if !strings.Contains(text, `passiontech_dr_restore_last_ok_timestamp_seconds{target="kine"} 1700000100`) ||
+		!strings.Contains(text, `passiontech_dr_restore_last_ok_timestamp_seconds{target="databasus"} 1700000100`) ||
+		strings.Contains(text, `passiontech_dr_restore_last_ok_timestamp_seconds{target="etcd"}`) ||
+		!strings.Contains(text, `passiontech_dr_restore_r2_age_decrypted{target="kine"} 0`) {
+		t.Fatalf("metrics did not preserve/suppress last_ok properly:\n%s", text)
+	}
+
+	// Ensure errors package unused warning avoided
+	_ = errors.New("")
+}

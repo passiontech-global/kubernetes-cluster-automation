@@ -1,0 +1,239 @@
+// virtualizor.go — fence_virtualizor provider implementation over Virtualizor
+// Enduser API (index.php?act=listvs|start|poweroff).
+package providers
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+)
+
+// VirtualizorSpec returns the AgentSpec for fence_virtualizor.
+func VirtualizorSpec() fencing.AgentSpec {
+	return fencing.AgentSpec{
+		Name:      "fence_virtualizor",
+		ShortDesc: "Fence agent for Virtualizor VPS",
+		LongDesc:  "fence_virtualizor is a Power Fencing agent which can be used with Virtualizor enduser API to fence VPS (hard poweroff/start).",
+		VendorURL: "https://www.virtualizor.com",
+		Params: []fencing.ParamSpec{
+			{Name: "api_url", LongOpt: "api-url", Required: true, ShortDesc: "Virtualizor panel base URL (e.g. https://panel.provider:4083)"},
+			{Name: "api_key", LongOpt: "api-key", Required: true, ShortDesc: "Virtualizor API key"},
+			{Name: "api_pass", LongOpt: "api-pass", Required: true, ShortDesc: "Virtualizor API password"},
+			{Name: "insecure", LongOpt: "insecure", Default: "true", ContentType: "boolean", ShortDesc: "Skip TLS verification for self-signed panel certs"},
+		},
+		Connect: connectVirtualizor,
+	}
+}
+
+type virtualizorSession struct {
+	baseURL string
+	apiKey  string
+	apiPass string
+	client  *http.Client
+}
+
+func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Session, error) {
+	timeout := parseTimeout(opts["shell-timeout"], 20*time.Second)
+	base := strings.TrimRight(opts["api-url"], "/") + "/index.php"
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	insecure := !strings.EqualFold(strings.TrimSpace(opts["insecure"]), "false")
+	tr := httpx.PooledTransport(4, &tls.Config{
+		InsecureSkipVerify: insecure, //nolint:gosec // Virtualizor panels commonly serve self-signed certs
+		MinVersion:         tls.VersionTLS12,
+	})
+	client := &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
+	}
+	s := &virtualizorSession{
+		baseURL: base,
+		apiKey:  opts["api-key"],
+		apiPass: opts["api-pass"],
+		client:  client,
+	}
+	if _, err := s.listVPS(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *virtualizorSession) send(ctx context.Context, params map[string]string) (map[string]any, error) {
+	q := url.Values{}
+	for k, v := range params {
+		q.Set(k, v)
+	}
+	q.Set("api", "json")
+	q.Set("apikey", s.apiKey)
+	q.Set("apipass", s.apiPass)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"?"+q.Encode(), nil)
+	if err != nil {
+		return nil, httpx.StripURLError(err)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, httpx.StripURLError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _, err := httpx.ReadBounded(resp.Body, 4<<20)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &result)
+	}
+	if result == nil {
+		result = map[string]any{}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return result, nil
+}
+
+func (s *virtualizorSession) listVPS(ctx context.Context) (map[string]map[string]any, error) {
+	res, err := s.send(ctx, map[string]string{"act": "listvs"})
+	if err != nil {
+		return nil, err
+	}
+	vses := res
+	if sub, ok := res["vs"].(map[string]any); ok {
+		vses = sub
+	}
+	out := map[string]map[string]any{}
+	for k, v := range vses {
+		if m, ok := v.(map[string]any); ok {
+			if _, hasID := m["vpsid"]; hasID {
+				out[k] = m
+			}
+		}
+	}
+	return out, nil
+}
+
+func virtVPSIPs(vps map[string]any) []string {
+	var ips []string
+	collect := func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, item := range t {
+				if s := anyToString(item); s != "" {
+					ips = append(ips, s)
+				}
+			}
+		case []any:
+			for _, item := range t {
+				if s := anyToString(item); s != "" {
+					ips = append(ips, s)
+				}
+			}
+		case string:
+			if t != "" {
+				ips = append(ips, t)
+			}
+		}
+	}
+	collect(vps["ips"])
+	collect(vps["ip"])
+	return ips
+}
+
+func (s *virtualizorSession) getVPS(ctx context.Context, plug string) (map[string]any, error) {
+	vses, err := s.listVPS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v, ok := vses[plug]; ok {
+		return v, nil
+	}
+	for _, v := range vses {
+		if plug == anyToString(v["vpsid"]) ||
+			plug == anyToString(v["hostname"]) ||
+			plug == anyToString(v["vps_name"]) ||
+			sliceContains(virtVPSIPs(v), plug) {
+			return v, nil
+		}
+	}
+	return nil, fmt.Errorf("vps %q not found", plug)
+}
+
+func (s *virtualizorSession) GetPowerStatus(ctx context.Context, plug string) (fencing.PowerState, error) {
+	vps, err := s.getVPS(ctx, plug)
+	if err != nil {
+		return "", err
+	}
+	res, err := s.send(ctx, map[string]string{
+		"act": "start",
+		"svs": anyToString(vps["vpsid"]),
+	})
+	if err != nil {
+		return "", err
+	}
+	stVal := anyToString(res["status"])
+	if stVal == "" || stVal == "1" {
+		return fencing.PowerOn, nil
+	}
+	return fencing.PowerOff, nil
+}
+
+func (s *virtualizorSession) SetPowerStatus(ctx context.Context, plug, action string) error {
+	actMap := map[string]string{"on": "start", "off": "poweroff"}
+	actName, ok := actMap[action]
+	if !ok {
+		return fmt.Errorf("invalid action %q", action)
+	}
+	vps, err := s.getVPS(ctx, plug)
+	if err != nil {
+		return err
+	}
+	res, err := s.send(ctx, map[string]string{
+		"act": actName,
+		"svs": anyToString(vps["vpsid"]),
+		"do":  "1",
+	})
+	if err != nil {
+		return err
+	}
+	done, _ := res["done"].(bool)
+	if !done {
+		return errors.New("virtualizor action returned done=false")
+	}
+	return nil
+}
+
+func (s *virtualizorSession) List(ctx context.Context) ([]fencing.Outlet, error) {
+	vses, err := s.listVPS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]fencing.Outlet, 0, len(vses))
+	for id, v := range vses {
+		out = append(out, fencing.Outlet{
+			ID:     id,
+			Alias:  anyToString(v["hostname"]),
+			Status: fencing.PowerOn,
+		})
+	}
+	return out, nil
+}
+
+func (s *virtualizorSession) Close() error {
+	if tr, ok := s.client.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+	return nil
+}

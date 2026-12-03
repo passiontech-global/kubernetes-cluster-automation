@@ -147,7 +147,7 @@ jobs:
       - name: Run govulncheck
         run: |
           set -euo pipefail
-          for m in libs/hostkit libs/jinja apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
+          for m in libs/hostkit libs/jinja apps/fence-agents apps/holmesgpt-bridge apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
             echo "::group::govulncheck $m"
             (cd "$m" && govulncheck ./...)
             echo "::endgroup::"

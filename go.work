@@ -1,6 +1,8 @@
 go 1.27.4
 
 use (
+	./apps/fence-agents
+	./apps/holmesgpt-bridge
 	./apps/node-automation-controller
 	./apps/node-host-agent
 	./apps/webhook-dispatcher

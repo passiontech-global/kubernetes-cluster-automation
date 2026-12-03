@@ -1,7 +1,7 @@
 # kubernetes-cluster-automation
 
-Moonrepo monorepo for node lifecycle automation on Kubernetes: three
-apps plus two shared leaf libraries, five independent Go modules wired
+Moonrepo monorepo for node lifecycle automation on Kubernetes: five
+apps plus two shared leaf libraries, seven independent Go modules wired
 by a committed `go.work` (CI sets `GOWORK=off` — deps resolve
 per-module there).
 
@@ -9,6 +9,8 @@ per-module there).
 
 | Module | Kind | Owns |
 |--------|------|------|
+| `apps/fence-agents` | Go module | ClusterLabs-compatible fence agents (`fence_contabo`, `fence_datahub`, `fence_virtualizor`) |
+| `apps/holmesgpt-bridge` | Go module | Alertmanager/Flux -> HolmesGPT `/api/chat` -> Telegram bridge + `search-runbook` CLI |
 | `apps/node-automation-controller` | Go module | controller-runtime operator: 32 modules + 142-check cluster-health sweep |
 | `apps/node-host-agent` | Go module | per-node agent (DaemonSet + standalone systemd unit) |
 | `apps/webhook-dispatcher` | Go module | GitHub org webhook → Concourse check fan-out |
@@ -28,6 +30,8 @@ Each module carries its own `AGENTS.md` with the authoritative
 directory map, layering rules, conventions, and verify commands —
 read it before editing that module:
 
+- `apps/fence-agents/AGENTS.md`
+- `apps/holmesgpt-bridge/AGENTS.md`
 - `apps/node-automation-controller/AGENTS.md`
 - `apps/node-host-agent/AGENTS.md`
 - `apps/webhook-dispatcher/AGENTS.md`
@@ -54,8 +58,8 @@ read it before editing that module:
 
 ```sh
 # per module (moon equivalents: moon run <project>:test :vet :format :lint)
-for m in libs/hostkit libs/jinja apps/webhook-dispatcher \
-         apps/node-automation-controller apps/node-host-agent; do
+for m in libs/hostkit libs/jinja apps/fence-agents apps/holmesgpt-bridge \
+         apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
   (cd "$m" && \
     GOWORK=off gofmt -l . && \
     GOWORK=off go vet ./... && \

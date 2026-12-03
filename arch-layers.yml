@@ -143,6 +143,33 @@ depguard:
       deny:
         - {pkg: "{mod}/libs/jinja", desc: "webhook-dispatcher must not import libs/jinja (template rendering is a node-host-agent concern)"}
 
+    - name: fence-agents-no-jinja
+      files:
+        - "**/fence-agents/**"
+      deny:
+        - {pkg: "{mod}/libs/jinja", desc: "fence-agents must not import libs/jinja (template rendering is a node-host-agent concern)"}
+
+    - name: holmesgpt-bridge-no-jinja
+      files:
+        - "**/holmesgpt-bridge/**"
+      deny:
+        - {pkg: "{mod}/libs/jinja", desc: "holmesgpt-bridge must not import libs/jinja (template rendering is a node-host-agent concern)"}
+
+    - name: fence-agents-no-raw-env
+      files:
+        - "**/fence-agents/internal/**"
+        - "!**/fence-agents/internal/**/*_test.go"
+      deny:
+        - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage)"}
+
+    - name: holmesgpt-bridge-no-raw-env
+      files:
+        - "**/holmesgpt-bridge/internal/**"
+        - "!**/holmesgpt-bridge/internal/**/*_test.go"
+        - "!**/holmesgpt-bridge/internal/runbook/**"
+      deny:
+        - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage); runbook keeps os.ReadFile"}
+
     # ===== webhook-dispatcher =====
     - name: whd-verify-stdlib-only
       files:

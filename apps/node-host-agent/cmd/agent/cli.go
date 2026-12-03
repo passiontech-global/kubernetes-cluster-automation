@@ -18,11 +18,14 @@ import (
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/concourseinit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/drverify"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/etcdrescue"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/evpurge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/hostconverge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/k0sdrift"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/kinebackup"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/kinecheckdb"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/nebularotate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/nebulasign"
 )
 
@@ -111,6 +114,24 @@ var subcommands = []subcommand{
 		desc: "rescue a k0s etcd at backend quota\n" + usageIndent +
 			"(compact -> online defrag -> offline defrag -> alarm disarm -> canary)",
 		run: etcdrescue.Cmd,
+	},
+	{
+		name:  "kine-backup",
+		flags: "[--exporter] [--mode=run|precheck|exporter] [--use-existing-dump]",
+		desc:  "pg_dump + age X25519 encrypt + R2 SigV4 backup/prune or /metrics exporter",
+		run:   kinebackup.Cmd,
+	},
+	{
+		name:  "dr-verify",
+		flags: "[--exporter] [--cluster=NAME] [--namespace=NS] [--status-cm=NAME]",
+		desc:  "verify kine/R2(age)/databasus DR restore or serve /metrics exporter",
+		run:   drverify.Cmd,
+	},
+	{
+		name:  "nebula-rotate",
+		flags: "[--exporter] [--namespace=NS] [--secret-name=NAME] [--duration=2160h]",
+		desc:  "in-cluster Nebula node cert rotation or serve /metrics exporter",
+		run:   nebularotate.Cmd,
 	},
 }
 

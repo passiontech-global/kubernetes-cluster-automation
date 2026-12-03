@@ -28,6 +28,8 @@ func TestDiffSets(t *testing.T) {
 
 func TestAllAppDockerfilesHostkitCopies(t *testing.T) {
 	for _, app := range []string{
+		"fence-agents",
+		"holmesgpt-bridge",
 		"node-automation-controller",
 		"node-host-agent",
 		"webhook-dispatcher",

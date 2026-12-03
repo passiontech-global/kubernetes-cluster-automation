@@ -58,6 +58,12 @@ func TestSubcommandUsageText(t *testing.T) {
   node-host-agent rescue-etcd [--k0s-dir=DIR] [--endpoint=URL] [--force-offline]
                                             rescue a k0s etcd at backend quota
                                             (compact -> online defrag -> offline defrag -> alarm disarm -> canary)
+  node-host-agent kine-backup [--exporter] [--mode=run|precheck|exporter] [--use-existing-dump]
+                                            pg_dump + age X25519 encrypt + R2 SigV4 backup/prune or /metrics exporter
+  node-host-agent dr-verify [--exporter] [--cluster=NAME] [--namespace=NS] [--status-cm=NAME]
+                                            verify kine/R2(age)/databasus DR restore or serve /metrics exporter
+  node-host-agent nebula-rotate [--exporter] [--namespace=NS] [--secret-name=NAME] [--duration=2160h]
+                                            in-cluster Nebula node cert rotation or serve /metrics exporter
 `
 	if got := subcommandUsageText(); got != want {
 		t.Fatalf("usage text drifted:\n--- got ---\n%s\n--- want ---\n%s",
@@ -73,6 +79,7 @@ func TestSubcommandUsageText(t *testing.T) {
 		"version", "concourse-worker-init", "concourse-runc-wrapper",
 		"converge-once", "nebula-sign", "purge-events", "check-kine-db",
 		"check-k0s-drift", "rescue-etcd",
+		"kine-backup", "dr-verify", "nebula-rotate",
 	} {
 		if !seen[name] {
 			t.Fatalf("subcommand %q missing from dispatch table", name)
@@ -301,5 +308,19 @@ func TestDispatchRescueEtcdArgParsing(t *testing.T) {
 		"--k0s-dir=" + filepath.Join(t.TempDir(), "no-such")})
 	if !handled || code != 1 {
 		t.Fatalf("rescue-etcd missing k0s-dir=(%d,%v) want (1,true)", code, handled)
+	}
+}
+
+func TestDispatchWave3CSubcommandArgParsing(t *testing.T) {
+	for _, sub := range []string{"kine-backup", "dr-verify", "nebula-rotate"} {
+		if code, handled := dispatch([]string{"nha", sub, "--bogus"}); !handled || code != 2 {
+			t.Fatalf("%s --bogus=(%d,%v) want (2,true)", sub, code, handled)
+		}
+		if code, handled := dispatch([]string{"nha", sub, "-h"}); !handled || code != 0 {
+			t.Fatalf("%s -h=(%d,%v) want (0,true)", sub, code, handled)
+		}
+	}
+	if code, handled := dispatch([]string{"nha", "kine-backup", "--mode=invalid"}); !handled || code != 2 {
+		t.Fatalf("kine-backup --mode=invalid=(%d,%v) want (2,true)", code, handled)
 	}
 }

@@ -1,0 +1,22 @@
+# Environment variables (`holmesgpt-bridge`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | HTTP bind host for the webhook/metrics server. |
+| `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/healthz`, `/readyz`, and `/metrics`. |
+| `CLUSTER_NAME` | `nonprod` | Cluster label included in HolmesGPT prompts and Telegram RCA headers. |
+| `TELEGRAM_CHAT_ID` | `-1002344134363` | Target Telegram supergroup/chat ID. |
+| `TELEGRAM_THREAD_ID` | `109` | Optional Telegram forum topic (`message_thread_id`) when numeric. |
+| `TELEGRAM_BOT_TOKEN` | _(empty)_ | Telegram Bot API token; required for `/readyz` and message delivery. |
+| `TELEGRAM_API_BASE` | `https://api.telegram.org` | Telegram Bot API base URL (overridable for tests/proxies). |
+| `HOLMES_URL` | `http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat` | HolmesGPT `/api/chat` endpoint URL; required for `/readyz`. |
+| `HOLMES_TIMEOUT_SEC` | `90` | Per-investigation HolmesGPT HTTP timeout in seconds (minimum `5`). |
+| `DEDUP_TTL_SEC` | `1800` | Alert/Flux deduplication TTL in seconds (`0` disables dedup). |
+| `QUEUE_MAXSIZE` | `100` | Bounded investigation worker queue capacity (minimum `1`). |
+| `MIN_INVESTIGATION_INTERVAL_SEC` | `0` | Minimum pacing interval in seconds between HolmesGPT calls. |
+| `RATE_LIMIT_COOLDOWN_SEC` | `120` | Default cooldown duration in seconds after HolmesGPT HTTP 429. |
+| `TELEGRAM_MIN_INTERVAL_SEC` | `0` | Minimum interval in seconds between Telegram `sendMessage` requests. |
+| `TELEGRAM_MAX_RETRY_AFTER_SEC` | `30` | Cap in seconds for obeying Telegram HTTP 429 `retry_after` (minimum `1`). |
+| `IGNORED_ALERTNAMES` | `Watchdog,InfoInhibitor` | Comma-separated extra alert names to suppress (`Watchdog` and `InfoInhibitor` are always ignored). |
+| `MIN_SEVERITY` | _(empty)_ | Optional minimum Alertmanager severity filter (`info`, `warning`, `error`, `critical`). |
+| `HOLMES_RUNBOOK_PATH` | `/etc/holmes/runbook/runbook.md` | Default runbook Markdown path for `search-runbook` / `search_runbook`. |

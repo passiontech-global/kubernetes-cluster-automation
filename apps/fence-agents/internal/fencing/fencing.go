@@ -1,0 +1,489 @@
+// fencing.go — ClusterLabs fence-agents CLI, stdin key=value parser, XML
+// metadata generator, and power-control state machine (on/off/reboot/status/
+// list/monitor/validate-all). Replaces /usr/share/fence/fencing.py without
+// pycurl's sticky-POST bug.
+package fencing
+
+import (
+	"bufio"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/term"
+)
+
+// Exit codes matching ClusterLabs fence-agents fencing.py.
+const (
+	ExitOK        = 0
+	ExitError     = 1
+	ExitStatusOff = 2
+)
+
+// PowerState is "on" or "off".
+type PowerState string
+
+const (
+	PowerOn  PowerState = "on"
+	PowerOff PowerState = "off"
+)
+
+// Outlet represents one fenceable target returned by List().
+type Outlet struct {
+	ID     string
+	Alias  string
+	Status PowerState
+}
+
+// ParamSpec describes one metadata parameter for ClusterLabs XML output.
+type ParamSpec struct {
+	Name        string
+	LongOpt     string
+	Required    bool
+	Default     string
+	ShortDesc   string
+	ContentType string // "string" | "boolean" | "integer" | "second"
+}
+
+// AgentSpec describes a concrete fence agent provider.
+type AgentSpec struct {
+	Name      string
+	ShortDesc string
+	LongDesc  string
+	VendorURL string
+	Params    []ParamSpec
+	Connect   func(ctx context.Context, opts map[string]string) (Session, error)
+}
+
+// Session is an authenticated provider connection.
+type Session interface {
+	GetPowerStatus(ctx context.Context, plug string) (PowerState, error)
+	SetPowerStatus(ctx context.Context, plug string, action string) error
+	List(ctx context.Context) ([]Outlet, error)
+	Close() error
+}
+
+// Options holds parsed CLI + stdin options.
+type Options struct {
+	Values       map[string]string
+	Action       string
+	Plug         string
+	ShellTimeout time.Duration
+	PowerWait    time.Duration
+	PowerTimeout time.Duration
+	Delay        time.Duration
+	Verbose      bool
+	Quiet        bool
+	ShowHelp     bool
+	ShowVersion  bool
+}
+
+// NormalizeKey maps ClusterLabs option aliases to canonical longopt keys.
+func NormalizeKey(k string) string {
+	k = strings.TrimSpace(k)
+	k = strings.TrimPrefix(k, "--")
+	k = strings.ReplaceAll(k, "_", "-")
+	switch k {
+	case "o", "option":
+		return "action"
+	case "n", "port", "nodename":
+		return "plug"
+	case "l":
+		return "username"
+	case "p":
+		return "password"
+	case "login":
+		return "username"
+	case "passwd":
+		return "password"
+	default:
+		return k
+	}
+}
+
+// ParseStdin reads ClusterLabs key=value lines from r.
+func ParseStdin(r io.Reader) map[string]string {
+	out := map[string]string{}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			out[NormalizeKey(line)] = "1"
+			continue
+		}
+		out[NormalizeKey(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+// ParseArgs merges defaults, optional stdin key=value pairs, and CLI args.
+func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) {
+	vals := map[string]string{
+		"action":        "reboot",
+		"shell-timeout": "20",
+		"power-wait":    "5",
+		"power-timeout": "20",
+		"delay":         "0",
+	}
+	for _, p := range spec.Params {
+		if p.Default != "" {
+			vals[p.LongOpt] = p.Default
+		}
+	}
+	if stdin != nil {
+		for k, v := range ParseStdin(stdin) {
+			vals[k] = v
+		}
+	}
+
+	var showHelp, showVersion, verbose, quiet bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "-h", "--help":
+			showHelp = true
+			continue
+		case "-V", "--version":
+			showVersion = true
+			continue
+		case "-v", "--verbose":
+			verbose = true
+			continue
+		case "-q", "--quiet":
+			quiet = true
+			continue
+		case "--":
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			raw := a[2:]
+			if k, v, ok := strings.Cut(raw, "="); ok {
+				vals[NormalizeKey(k)] = v
+			} else {
+				key := NormalizeKey(raw)
+				if key == "insecure" {
+					vals[key] = "true"
+					continue
+				}
+				if i+1 >= len(args) {
+					return Options{}, fmt.Errorf("missing value for %s", a)
+				}
+				i++
+				vals[key] = args[i]
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) == 2 {
+			key := NormalizeKey(a[1:])
+			if i+1 >= len(args) {
+				return Options{}, fmt.Errorf("missing value for %s", a)
+			}
+			i++
+			vals[key] = args[i]
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 2 {
+			// Handle -oVALUE short form
+			key := NormalizeKey(a[1:2])
+			vals[key] = a[2:]
+			continue
+		}
+		return Options{}, fmt.Errorf("unexpected positional argument %q", a)
+	}
+
+	parseSec := func(key string, def int) time.Duration {
+		if raw := strings.TrimSpace(vals[key]); raw != "" {
+			if f, err := strconv.ParseFloat(raw, 64); err == nil && f >= 0 {
+				return time.Duration(f * float64(time.Second))
+			}
+		}
+		return time.Duration(def) * time.Second
+	}
+
+	return Options{
+		Values:       vals,
+		Action:       strings.ToLower(strings.TrimSpace(vals["action"])),
+		Plug:         strings.TrimSpace(vals["plug"]),
+		ShellTimeout: parseSec("shell-timeout", 20),
+		PowerWait:    parseSec("power-wait", 5),
+		PowerTimeout: parseSec("power-timeout", 20),
+		Delay:        parseSec("delay", 0),
+		Verbose:      verbose,
+		Quiet:        quiet,
+		ShowHelp:     showHelp,
+		ShowVersion:  showVersion,
+	}, nil
+}
+
+// Validate checks required options for the requested action.
+func Validate(spec AgentSpec, opts Options) error {
+	switch opts.Action {
+	case "metadata", "on", "off", "reboot", "status", "list", "monitor", "validate-all":
+	default:
+		return fmt.Errorf("unsupported action %q", opts.Action)
+	}
+	if opts.Action == "metadata" {
+		return nil
+	}
+	for _, p := range spec.Params {
+		if p.Required && strings.TrimSpace(opts.Values[p.LongOpt]) == "" {
+			return fmt.Errorf("missing required parameter --%s", p.LongOpt)
+		}
+	}
+	switch opts.Action {
+	case "on", "off", "reboot", "status":
+		if opts.Plug == "" {
+			return errors.New("missing required parameter --plug")
+		}
+	}
+	return nil
+}
+
+// MetadataXML renders ClusterLabs fence-agent XML metadata.
+func MetadataXML(spec AgentSpec) string {
+	type content struct {
+		Type    string `xml:"type,attr"`
+		Default string `xml:"default,attr,omitempty"`
+	}
+	type parameter struct {
+		Name      string  `xml:"name,attr"`
+		Unique    string  `xml:"unique,attr"`
+		Required  string  `xml:"required,attr"`
+		Getopt    string  `xml:"getopt,attr"`
+		Content   content `xml:"content"`
+		ShortDesc string  `xml:"shortdesc"`
+	}
+	type action struct {
+		Name string `xml:"name,attr"`
+	}
+	type resourceAgent struct {
+		XMLName    xml.Name    `xml:"resource-agent"`
+		Name       string      `xml:"name,attr"`
+		ShortDesc  string      `xml:"shortdesc,attr"`
+		LongDesc   string      `xml:"longdesc"`
+		VendorURL  string      `xml:"vendorurl"`
+		Parameters []parameter `xml:"parameters>parameter"`
+		Actions    []action    `xml:"actions>action"`
+	}
+
+	params := make([]parameter, 0, len(spec.Params)+5)
+	for _, p := range spec.Params {
+		req := "0"
+		if p.Required {
+			req = "1"
+		}
+		ct := p.ContentType
+		if ct == "" {
+			ct = "string"
+		}
+		params = append(params, parameter{
+			Name:      p.LongOpt,
+			Unique:    "0",
+			Required:  req,
+			Getopt:    "--" + p.LongOpt,
+			Content:   content{Type: ct, Default: p.Default},
+			ShortDesc: p.ShortDesc,
+		})
+	}
+	params = append(params,
+		parameter{Name: "action", Unique: "0", Required: "0", Getopt: "-o, --action", Content: content{Type: "string", Default: "reboot"}, ShortDesc: "Fencing action"},
+		parameter{Name: "plug", Unique: "0", Required: "0", Getopt: "-n, --plug", Content: content{Type: "string"}, ShortDesc: "Target node/instance/IP"},
+		parameter{Name: "shell-timeout", Unique: "0", Required: "0", Getopt: "--shell-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Wait X seconds for cmd prompt"},
+		parameter{Name: "power-wait", Unique: "0", Required: "0", Getopt: "--power-wait", Content: content{Type: "second", Default: "5"}, ShortDesc: "Wait X seconds after issuing ON/OFF"},
+		parameter{Name: "power-timeout", Unique: "0", Required: "0", Getopt: "--power-timeout", Content: content{Type: "second", Default: "20"}, ShortDesc: "Test X seconds for status change"},
+	)
+
+	actions := []action{
+		{Name: "on"}, {Name: "off"}, {Name: "reboot"}, {Name: "status"},
+		{Name: "list"}, {Name: "monitor"}, {Name: "metadata"}, {Name: "validate-all"},
+	}
+
+	ra := resourceAgent{
+		Name:       spec.Name,
+		ShortDesc:  spec.ShortDesc,
+		LongDesc:   spec.LongDesc,
+		VendorURL:  spec.VendorURL,
+		Parameters: params,
+		Actions:    actions,
+	}
+	raw, _ := xml.MarshalIndent(ra, "", "  ")
+	return xml.Header + string(raw) + "\n"
+}
+
+// Run executes the fence agent CLI lifecycle and returns a ClusterLabs exit code.
+func Run(ctx context.Context, spec AgentSpec, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var stdinReader io.Reader
+	if stdin != nil {
+		if f, ok := stdin.(interface{ Fd() uintptr }); !ok || !term.IsTerminal(int(f.Fd())) {
+			stdinReader = stdin
+		}
+	}
+	opts, err := ParseArgs(spec, args, stdinReader)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
+		return ExitError
+	}
+	if opts.ShowVersion {
+		_, _ = fmt.Fprintln(stdout, version)
+		return ExitOK
+	}
+	if opts.ShowHelp {
+		_, _ = fmt.Fprintf(stdout, "Usage: %s [options]\n%s\n", spec.Name, spec.ShortDesc)
+		for _, p := range spec.Params {
+			_, _ = fmt.Fprintf(stdout, "  --%-18s %s\n", p.LongOpt, p.ShortDesc)
+		}
+		_, _ = fmt.Fprintln(stdout, "  -o, --action           Fencing action (on|off|reboot|status|list|monitor|metadata|validate-all)")
+		_, _ = fmt.Fprintln(stdout, "  -n, --plug             Target instance ID, hostname, or IP")
+		return ExitOK
+	}
+	if err := Validate(spec, opts); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", spec.Name, err)
+		return ExitError
+	}
+	if opts.Action == "metadata" {
+		_, _ = fmt.Fprint(stdout, MetadataXML(spec))
+		return ExitOK
+	}
+	if opts.Action == "validate-all" {
+		return ExitOK
+	}
+
+	if opts.Delay > 0 && (opts.Action == "off" || opts.Action == "reboot") {
+		select {
+		case <-time.After(opts.Delay):
+		case <-ctx.Done():
+			return ExitError
+		}
+	}
+
+	sess, err := spec.Connect(ctx, opts.Values)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: connect failed: %v\n", spec.Name, err)
+		return ExitError
+	}
+	defer func() { _ = sess.Close() }()
+
+	if opts.Action == "monitor" {
+		return ExitOK
+	}
+
+	if opts.Action == "list" {
+		outlets, err := sess.List(ctx)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: list failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		for _, o := range outlets {
+			_, _ = fmt.Fprintf(stdout, "%s,%s\n", o.ID, o.Alias)
+		}
+		return ExitOK
+	}
+
+	if opts.Action == "status" {
+		st, err := sess.GetPowerStatus(ctx, opts.Plug)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: status failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if st == PowerOff {
+			if !opts.Quiet {
+				_, _ = fmt.Fprintln(stdout, "Status: OFF")
+			}
+			return ExitStatusOff
+		}
+		if !opts.Quiet {
+			_, _ = fmt.Fprintln(stdout, "Status: ON")
+		}
+		return ExitOK
+	}
+
+	waitAndPoll := func(target PowerState) error {
+		if opts.PowerWait > 0 {
+			select {
+			case <-time.After(opts.PowerWait):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		deadline := time.Now().Add(opts.PowerTimeout)
+		for {
+			st, err := sess.GetPowerStatus(ctx, opts.Plug)
+			if err == nil && st == target {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
+			}
+			select {
+			case <-time.After(1 * time.Second):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+
+	switch opts.Action {
+	case "off":
+		if err := sess.SetPowerStatus(ctx, opts.Plug, "off"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: off failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if err := waitAndPoll(PowerOff); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: off verify failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if !opts.Quiet {
+			_, _ = fmt.Fprintln(stdout, "Success: Powered OFF")
+		}
+		return ExitOK
+
+	case "on":
+		if err := sess.SetPowerStatus(ctx, opts.Plug, "on"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: on failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if err := waitAndPoll(PowerOn); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: on verify failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if !opts.Quiet {
+			_, _ = fmt.Fprintln(stdout, "Success: Powered ON")
+		}
+		return ExitOK
+
+	case "reboot":
+		if err := sess.SetPowerStatus(ctx, opts.Plug, "off"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: reboot (off) failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if err := waitAndPoll(PowerOff); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: reboot (off verify) failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if err := sess.SetPowerStatus(ctx, opts.Plug, "on"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: reboot (on) failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if err := waitAndPoll(PowerOn); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: reboot (on verify) failed: %v\n", spec.Name, err)
+			return ExitError
+		}
+		if !opts.Quiet {
+			_, _ = fmt.Fprintln(stdout, "Success: Rebooted")
+		}
+		return ExitOK
+	}
+	return ExitError
+}

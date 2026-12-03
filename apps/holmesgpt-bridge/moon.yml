@@ -1,0 +1,101 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: 'go'
+layer: 'application'
+stack: 'backend'
+tags:
+  - 'docker'
+
+dependsOn:
+  - 'hostkit'
+
+project:
+  title: 'holmesgpt-bridge'
+  description: 'Closed-loop Alertmanager/Flux -> HolmesGPT -> Telegram bridge and bounded runbook search CLI.'
+
+tasks:
+  test:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+      - 'docs/env.md'
+      - '/.github/workflows/ci.yml'
+      - '/.github/workflows/release-app.yml'
+      - '/.github/workflows/release-holmesgpt-bridge.yml'
+
+  vet:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+
+  lint:
+    inputs:
+      - '/libs/hostkit/**/*.go'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+
+  build:
+    script: 'CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/holmesgpt-bridge ./cmd/holmesgpt-bridge'
+    toolchains: 'system'
+    inputs:
+      - '$VERSION'
+      - 'cmd/**/*.go'
+      - 'internal/**/*.go'
+      - '!**/*_test.go'
+      - '!internal/envdoc/**'
+      - '!internal/releaseglob/**'
+      - 'go.mod'
+      - '/libs/hostkit/**/*.go'
+      - '!/libs/hostkit/**/*_test.go'
+      - '!/libs/hostkit/envdoc/**'
+      - '!/libs/hostkit/releaseglob/**'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+      - '/mise.toml'
+    outputs:
+      - 'bin/holmesgpt-bridge'
+
+  image-push:
+    script: |
+      set -eu
+      : "${KO_DOCKER_REPO:?KO_DOCKER_REPO unset}"
+      args=""
+      for t in $(echo "${TAGS:-latest}" | tr ',' ' '); do
+        args="$args -t ${KO_DOCKER_REPO}:$t"
+      done
+      cache_args=""
+      if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
+         { [ -n "${ACTIONS_CACHE_URL:-}" ] || [ -n "${ACTIONS_RESULTS_URL:-}" ]; }; then
+        cache_args="--cache-from type=gha,scope=holmesgpt-bridge --cache-to type=gha,scope=holmesgpt-bridge,mode=max,ignore-error=true"
+      fi
+      docker buildx build --push $cache_args --build-arg "VERSION=${VERSION:-dev}" $args -f "$PWD/Dockerfile" "$PWD/../.."
+    toolchains: 'system'
+    inputs:
+      - '$VERSION'
+      - '$TAGS'
+      - '$KO_DOCKER_REPO'
+      - 'cmd/**/*.go'
+      - 'internal/**/*.go'
+      - '!**/*_test.go'
+      - '!internal/envdoc/**'
+      - '!internal/releaseglob/**'
+      - 'go.mod'
+      - 'Dockerfile'
+      - '/.dockerignore'
+      - '/libs/hostkit/**/*.go'
+      - '!/libs/hostkit/**/*_test.go'
+      - '!/libs/hostkit/envdoc/**'
+      - '!/libs/hostkit/releaseglob/**'
+      - '/libs/hostkit/go.mod'
+      - '/libs/hostkit/go.sum'
+      - '/mise.toml'
+    options:
+      cache: false
+
+  image:
+    deps:
+      - 'image-push'
+    options:
+      cache: false

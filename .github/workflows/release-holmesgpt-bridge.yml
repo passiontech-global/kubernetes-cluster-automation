@@ -1,0 +1,50 @@
+name: Release holmesgpt-bridge
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/holmesgpt-bridge/**"
+      - "libs/hostkit/envx/**"
+      - "libs/hostkit/fsx/**"
+      - "libs/hostkit/httpx/**"
+      - "libs/hostkit/logx/**"
+      - "libs/hostkit/go.mod"
+      - "libs/hostkit/go.sum"
+      - ".moon/workspace.yml"
+      - ".moon/tasks/*.yml"
+      - "mise.toml"
+      - ".dockerignore"
+      - ".github/actions/gha-cache-env/**"
+      - ".github/workflows/release-app.yml"
+      - ".github/workflows/release-holmesgpt-bridge.yml"
+      - '!**/*.md'
+      - '!**/*_test.go'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0). Empty = auto semver bump"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the GitHub release as a prerelease"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-holmesgpt-bridge
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: ./.github/workflows/release-app.yml
+    with:
+      app: holmesgpt-bridge
+      version: ${{ inputs.version || '' }}
+      prerelease: ${{ inputs.prerelease || false }}
+      uses_buildx: true
+      lib_paths: "libs/hostkit/envx/** libs/hostkit/fsx/** libs/hostkit/httpx/** libs/hostkit/logx/** libs/hostkit/go.mod libs/hostkit/go.sum"

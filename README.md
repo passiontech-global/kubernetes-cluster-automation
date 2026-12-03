@@ -6,12 +6,16 @@ one app in this workspace, alongside the per-node host agent.
 
 ## Apps
 
+- [fence-agents](apps/fence-agents/README.md) — ClusterLabs-compatible Go fence agents (`fence_contabo`, `fence_datahub`, `fence_virtualizor`) for `FenceAgentsRemediation`.
+- [holmesgpt-bridge](apps/holmesgpt-bridge/README.md) — closed-loop Alertmanager/Flux -> HolmesGPT `/api/chat` -> Telegram bridge and bounded `search-runbook` CLI.
 - [node-automation-controller](apps/node-automation-controller/README.md) — controller-runtime operator replacing the shell-operator Deployment + bash hooks for node lifecycle automation.
 - [node-host-agent](apps/node-host-agent/README.md) — per-node agent (DaemonSet) for the kubernetes-node-automation stack.
 - [webhook-dispatcher](apps/webhook-dispatcher/README.md) — GitHub org webhook fan-out to Concourse resource check webhooks (push/release/tag-create -> git, pull_request -> github-pr).
 
 | App                               | Moon project                 | Kind                                                  | Image                                                   |
 | --------------------------------- | ---------------------------- | ----------------------------------------------------- | ------------------------------------------------------- |
+| `apps/fence-agents`               | `fence-agents`               | InitContainer binary bundle (`FenceAgentsRemediation`) | `ghcr.io/passiontech-global/fence-agents`              |
+| `apps/holmesgpt-bridge`           | `holmesgpt-bridge`           | Deployment + InitContainer (`search-runbook`)         | `ghcr.io/passiontech-global/holmesgpt-bridge`           |
 | `apps/node-automation-controller` | `node-automation-controller` | Deployment (controller-runtime operator)              | `ghcr.io/passiontech-global/node-automation-controller` |
 | `apps/node-host-agent`            | `node-host-agent`            | DaemonSet (per-node agent)                            | `ghcr.io/passiontech-global/node-host-agent`            |
 | `apps/webhook-dispatcher`         | `webhook-dispatcher`         | Deployment (GitHub webhook → Concourse check fan-out) | `ghcr.io/passiontech-global/webhook-dispatcher`         |
@@ -21,6 +25,8 @@ one app in this workspace, alongside the per-node host agent.
 ```
 .moon/                       moon workspace config + shared tasks
 apps/
+  fence-agents/                moon project (own go.mod, Dockerfile)
+  holmesgpt-bridge/            moon project (own go.mod, Dockerfile)
   node-automation-controller/  moon project (own go.mod, .ko.yaml, Dockerfile)
   node-host-agent/             moon project (own go.mod, Dockerfile)
   webhook-dispatcher/          moon project (own go.mod, .ko.yaml, Dockerfile)
@@ -60,7 +66,7 @@ Common tasks (`test`, `vet`, `format`, `lint`) are defined once in
 apps tagged `docker`; `build`/`image` live in each app's `moon.yml`. All
 binaries come from mise — moon tasks run on the `system` toolchain.
 
-A committed `go.work` covers all five modules (the three apps plus
+A committed `go.work` covers all seven modules (the five apps plus
 `libs/hostkit` and `libs/jinja`), so `go` and gopls work
 from the repo root. CI sets `GOWORK=off`, keeping release builds on
 per-module dependency resolution.

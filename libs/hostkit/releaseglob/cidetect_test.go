@@ -238,7 +238,7 @@ func TestLoadWorkspaceGraphAndResolveLiveRepo(t *testing.T) {
 	if !slices.Equal(g.Libs, []string{"hostkit", "jinja"}) {
 		t.Fatalf("Libs = %v, want [hostkit jinja]", g.Libs)
 	}
-	for _, app := range []string{"node-automation-controller", "node-host-agent", "webhook-dispatcher"} {
+	for _, app := range []string{"fence-agents", "holmesgpt-bridge", "node-automation-controller", "node-host-agent", "webhook-dispatcher"} {
 		meta, ok := g.Apps[app]
 		if !ok {
 			t.Fatalf("missing app %q in WorkspaceGraph", app)
@@ -246,7 +246,7 @@ func TestLoadWorkspaceGraphAndResolveLiveRepo(t *testing.T) {
 		if !meta.HasDockerfile {
 			t.Errorf("%s expected HasDockerfile=true", app)
 		}
-		if wantKo := app != "node-host-agent"; meta.HasKo != wantKo {
+		if wantKo := app == "node-automation-controller" || app == "webhook-dispatcher"; meta.HasKo != wantKo {
 			t.Errorf("%s HasKo = %v, want %v", app, meta.HasKo, wantKo)
 		}
 	}
@@ -268,7 +268,7 @@ func TestLoadWorkspaceGraphAndResolveLiveRepo(t *testing.T) {
 		res := ResolveAffected([]string{"libs/hostkit/" + pkg + "/probe.go"}, g)
 		var wantDocker, wantKo []string
 		wantVuln := []string{"libs/hostkit"}
-		for _, app := range []string{"node-automation-controller", "node-host-agent", "webhook-dispatcher"} {
+		for _, app := range []string{"fence-agents", "holmesgpt-bridge", "node-automation-controller", "node-host-agent", "webhook-dispatcher"} {
 			if g.Apps[app].LibImports["libs/hostkit/"+pkg] {
 				wantDocker = append(wantDocker, app)
 				if g.Apps[app].HasKo {
