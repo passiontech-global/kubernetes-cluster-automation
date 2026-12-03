@@ -2,13 +2,24 @@
 // debug/assert parity): they only log, never count a group error.
 package hostconfig
 
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+)
+
 // ---------- verify (informational) ----------
 
 // groupVerify is the informational tail group (ansible debug/assert
 // parity) — its probes only log; they never count a group error.
 func (c *cyc) groupVerify() {
-	if out, err := c.r.run(c.ctx, "getent", "ahosts", c.v("cp_endpoint")); err == nil {
-		logger().Info("hostconfig verify: cp_endpoint resolves", "getent", out)
+	if addrs, err := c.r.cfg.ResolveHostFn(c.ctx, c.v("cp_endpoint")); err == nil && len(addrs) > 0 {
+		logger().Info("hostconfig verify: cp_endpoint resolves", "addrs", strings.Join(addrs, ","))
 	} else {
 		logger().Warn("hostconfig verify: cp_endpoint does not resolve",
 			"cp_endpoint", c.v("cp_endpoint"), "error", err)
@@ -18,4 +29,63 @@ func (c *cyc) groupVerify() {
 	} else {
 		logger().Warn("hostconfig verify: cc/qdisc unreadable", "error", err)
 	}
+}
+
+// resolveHostAHosts replicates `getent ahosts <name>` in Go: IP literals
+// return directly, <hostRoot>/etc/hosts is checked first so host-pinned
+// entries (like api.test.internal) resolve even without NSS, and DNS
+// queries fall back to net.DefaultResolver inside PID 1's netns in
+// pod mode.
+func resolveHostAHosts(ctx context.Context, hostRoot, name string) ([]string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("empty host")
+	}
+	if ip := net.ParseIP(name); ip != nil {
+		return []string{ip.String()}, nil
+	}
+	if addrs := lookupEtcHosts(filepath.Join(hostRoot, "etc", "hosts"), name); len(addrs) > 0 {
+		return addrs, nil
+	}
+	lookup := func() ([]string, error) {
+		return net.DefaultResolver.LookupHost(ctx, name)
+	}
+	if hostRoot != "/" {
+		var addrs []string
+		err := netlinkx.InNetNS(1, func() error {
+			var lerr error
+			addrs, lerr = lookup()
+			return lerr
+		})
+		return addrs, err
+	}
+	return lookup()
+}
+
+func lookupEtcHosts(path, target string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var addrs []string
+	seen := make(map[string]struct{})
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || net.ParseIP(fields[0]) == nil {
+			continue
+		}
+		for _, alias := range fields[1:] {
+			if strings.EqualFold(alias, target) {
+				if _, ok := seen[fields[0]]; !ok {
+					seen[fields[0]] = struct{}{}
+					addrs = append(addrs, fields[0])
+				}
+				break
+			}
+		}
+	}
+	return addrs
 }

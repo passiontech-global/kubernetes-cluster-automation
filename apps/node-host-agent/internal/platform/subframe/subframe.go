@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -50,6 +51,7 @@ type Base struct {
 	HostRoot         string        // host fs root — "/" = already on host (no nsenter)
 	ProcRoot         string        // host /proc (hostPID pod or host binary)
 	Systemd          *systemd.Client
+	HostExec         *hostexec.Runner
 	// Watchdog is the parsed node-watchdog.conf — the middle layer
 	// of every env → conf → package-default chain. Nil → every
 	// WD_SIG_* check runs (pre-conf behaviour).
@@ -74,6 +76,7 @@ func FromDeps(d hostctx.Deps) Base {
 		WatchdogLogFile:  d.WatchdogLogFile,
 		HostRoot:         d.HostRoot,
 		Systemd:          d.Systemd,
+		HostExec:         d.HostExec,
 		Watchdog:         d.Watchdog,
 		WatchdogSrc:      d.WatchdogSrc,
 		Clock:            d.Clock,
@@ -180,13 +183,21 @@ func Counters(subsystem, cyclesHelp, actionsHelp string) (cycles, actions *prome
 // goroutines (nethealth's route guard, workerhygiene's feeder)
 // must keep reading through the mutexed reloader themselves and
 // never through this helper.
-func (b *Base) BeginCycle() (*watchdogconf.Config, func(string) bool) {
-	if b.WatchdogSrc != nil {
-		b.Watchdog = b.WatchdogSrc.Get()
+// SignalGate refreshes wd from src when non-nil and returns the
+// resolved conf plus the sigOn kill-switch predicate Dispatch consumes:
+// nil conf → every check runs (the documented pre-conf contract).
+func SignalGate(wd *watchdogconf.Config, src *watchdogconf.Reloader) (*watchdogconf.Config, func(string) bool) {
+	if src != nil {
+		wd = src.Get()
 	}
-	wd := b.Watchdog
 	sigOn := func(name string) bool {
 		return wd == nil || wd.SignalEnabled(name)
 	}
+	return wd, sigOn
+}
+
+func (b *Base) BeginCycle() (*watchdogconf.Config, func(string) bool) {
+	wd, sigOn := SignalGate(b.Watchdog, b.WatchdogSrc)
+	b.Watchdog = wd
 	return wd, sigOn
 }

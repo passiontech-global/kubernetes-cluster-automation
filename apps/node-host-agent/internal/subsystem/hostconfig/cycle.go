@@ -11,12 +11,12 @@ import (
 	"embed"
 	"errors"
 	"os"
-	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
@@ -65,17 +65,7 @@ func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
 		c.err("hostconfig: topology", "node", r.cfg.NodeName, "error", e)
 	}
 	// Order mirrors node_tuning.yaml + hub_converge.yaml.
-	for _, g := range c.groups() {
-		if ctx.Err() != nil {
-			c.err("hostconfig: cycle deadline exceeded", "group", g.name, "error", ctx.Err())
-			break
-		}
-		c.group(g.name, g.run)
-		// Step boundary: a converge runs 17 groups of exec/file
-		// work — stamp the loop's liveness beat between them so a
-		// legitimately slow group never reads as a wedge.
-		cycle.Heartbeat(ctx)
-	}
+	subframe.DispatchTracked(ctx, c.groups(), c.groupHooks())
 	// Vars lazily resolve during the groups too — eval failures and
 	// reference cycles land in Vars.Errors (fail-closed Undefined).
 	for _, e := range t.Vars.Errors()[varsSeen:] {
@@ -118,37 +108,52 @@ func (c *cyc) err(msg string, args ...any) {
 	logger().Error(msg, args...)
 }
 
-// cycGroup is one entry in the ordered converge registry: the
-// prometheus `cycles` group label plus the group body CycleWithErrors
-// runs under c.group's error/panic accounting.
-type cycGroup struct {
-	name string
-	run  func()
-}
-
 // groups builds the ordered group list CycleWithErrors iterates. The
 // ORDER is load-bearing — it mirrors node_tuning.yaml +
 // hub_converge.yaml playbook order and must not be resequenced.
-func (c *cyc) groups() []cycGroup {
-	return []cycGroup{
-		{"base", c.groupBase},                   // T1/T2/A4/T16 + hostname pin
-		{"resolved", c.groupResolved},           // T3
-		{"nodelocaldns", c.groupNLD},            // T4
-		{"nebula", c.groupNebula},               // T5b
-		{"watchdog", c.groupWatchdog},           // T6 (+T15/systemd watchdog)
-		{"imagepulls", c.groupPulls},            // T7 + T17
-		{"nodeip_cpu", c.groupNodeCPU},          // T8 + T10
-		{"coredns", c.groupCoreDNS},             // T9 (stub + hub)
-		{"bwaudit", c.groupBwAudit},             // T11
-		{"security", c.groupSecurity},           // fail2ban + sshd hardening
-		{"timesync", c.groupTimesync},           // timesyncd converge + RTC-in-UTC
-		{"apilb", c.groupAPILB},                 // T12 (incl. fallback-map strip)
-		{"swap", c.groupSwap},                   // node_tuning_swap.yaml
-		{"hub-metrics-fw", c.groupHubMetricsFW}, // node_exporter_hub.yaml (standalone)
-		{"api-lb-vm", c.groupAPILBVM},           // api_lb_guard.yaml converge
-		{"kine", c.groupKineService},            // Phase 3: kine.service split into its own unit
-		{"etcdctl", c.groupEtcdctl},             // embedded-etcd controllers: /var/lib/k0s/bin/etcdctl
-		{"verify", c.groupVerify},
+func (c *cyc) groups() []subframe.TrackedGroup {
+	step := func(name string, fn func()) subframe.TrackedGroup {
+		return subframe.TrackedGroup{
+			Name: name,
+			Run:  func(context.Context) { fn() },
+		}
+	}
+	return []subframe.TrackedGroup{
+		step("base", c.groupBase),                   // T1/T2/A4/T16 + hostname pin
+		step("resolved", c.groupResolved),           // T3
+		step("nodelocaldns", c.groupNLD),            // T4
+		step("nebula", c.groupNebula),               // T5b
+		step("watchdog", c.groupWatchdog),           // T6 (+T15/systemd watchdog)
+		step("imagepulls", c.groupPulls),            // T7 + T17
+		step("nodeip_cpu", c.groupNodeCPU),          // T8 + T10
+		step("coredns", c.groupCoreDNS),             // T9 (stub + hub)
+		step("bwaudit", c.groupBwAudit),             // T11
+		step("security", c.groupSecurity),           // fail2ban + sshd hardening
+		step("timesync", c.groupTimesync),           // timesyncd converge + RTC-in-UTC
+		step("apilb", c.groupAPILB),                 // T12 (incl. fallback-map strip)
+		step("swap", c.groupSwap),                   // node_tuning_swap.yaml
+		step("hub-metrics-fw", c.groupHubMetricsFW), // node_exporter_hub.yaml (standalone)
+		step("api-lb-vm", c.groupAPILBVM),           // api_lb_guard.yaml converge
+		step("kine", c.groupKineService),            // Phase 3: kine.service split into its own unit
+		step("etcdctl", c.groupEtcdctl),             // embedded-etcd controllers: /var/lib/k0s/bin/etcdctl
+		step("verify", c.groupVerify),
+	}
+}
+
+func (c *cyc) groupHooks() subframe.GroupHooks {
+	return subframe.GroupHooks{
+		Cycles:   c.r.cycles,
+		ErrCount: func() int { return c.errs },
+		OnCancel: func(group string, err error) {
+			c.err("hostconfig: cycle deadline exceeded", "group", group, "error", err)
+		},
+		OnPanic: func(group string, rec any, stack []byte) {
+			c.err("hostconfig group panicked", "group", group, "panic", rec, "stack", string(stack))
+		},
+		// Step boundary: a converge runs 17 groups of exec/file
+		// work — stamp the loop's liveness beat between them so a
+		// legitimately slow group never reads as a wedge.
+		AfterStep: cycle.Heartbeat,
 	}
 }
 
@@ -157,20 +162,7 @@ func (c *cyc) groups() []cycGroup {
 // it did, {"panic"} when it panicked (a panic also counts toward the
 // cycle's error total).
 func (c *cyc) group(name string, fn func()) {
-	before := c.errs
-	defer func() {
-		if rec := recover(); rec != nil {
-			c.err("hostconfig group panicked", "group", name, "panic", rec, "stack", string(debug.Stack()))
-			c.r.cycles.WithLabelValues(name, "panic").Inc()
-			return
-		}
-		if c.errs > before {
-			c.r.cycles.WithLabelValues(name, "error").Inc()
-		} else {
-			c.r.cycles.WithLabelValues(name, "ok").Inc()
-		}
-	}()
-	fn()
+	subframe.RunTrackedGroup(c.ctx, name, func(context.Context) { fn() }, c.groupHooks())
 }
 
 func (c *cyc) v(name string) string { return c.t.Vars.Str(name) }

@@ -320,7 +320,7 @@ func (c *cyc) convergeHostPortsGuard() {
 		enabled = c.vb("host_internal_ports_guard_enabled")
 	}
 	if !enabled {
-		_, _ = r.run(ctx, "systemctl", "disable", "--now", "host-internal-ports-guard.service")
+		_ = r.sysd().DisableNow(ctx, "host-internal-ports-guard.service")
 		uch, _ := r.removeManaged("/etc/systemd/system/host-internal-ports-guard.service")
 		_, _ = r.removeManaged("/etc/host-internal-ports-guard.nft")
 		if uch {

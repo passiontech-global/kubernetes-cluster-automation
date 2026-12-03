@@ -214,29 +214,29 @@ func TestCtrShimScopeFailClosed(t *testing.T) {
 func TestLazyUnmountWithoutSystemdIsLogOnly(t *testing.T) {
 	f := wdepstest.New(t)
 	d := ctrDeps(t, f)
-	d.Cfg.Systemd = nil
+	d.Cfg.HostExec = nil
 	dir := filepath.Join(f.CtrDir, "deadbeef"+strings.Repeat("0", 50))
 	wdepstest.WriteFile(t, filepath.Join(dir, "rootfs", "bin", "sh"), "#!/bin/sh\n")
 	c := &CtrTasksCheck{d: d}
 	c.lazyUnmountRootfs(context.Background(), dir, "deadbeef")
-	// No systemd client → log-only, no panic, best-effort removal left
+	// No hostexec runner → log-only, no panic, best-effort removal left
 	// to the caller. The suspect line is the observable.
 	log := f.LogLines(t)
-	if !strings.Contains(log, "no systemd client — skip umount") {
-		t.Fatalf("missing nil-systemd skip line:\n%s", log)
+	if !strings.Contains(log, "no hostexec runner — skip umount") {
+		t.Fatalf("missing nil-hostexec skip line:\n%s", log)
 	}
 }
 
 func TestUmountOrphanWithoutSystemdSkips(t *testing.T) {
 	f := wdepstest.New(t)
 	d := ctrDeps(t, f)
-	d.Cfg.Systemd = nil
+	d.Cfg.HostExec = nil
 	c := &MountinfoCheck{d: d}
 	if c.umountOrphan(context.Background(), "/run/k0s/orphan/rootfs") {
-		t.Fatal("no systemd client must keep the orphan mount")
+		t.Fatal("no hostexec runner must keep the orphan mount")
 	}
-	if !strings.Contains(f.LogLines(t), "no systemd client — skip umount") {
-		t.Fatalf("missing nil-systemd skip line:\n%s", f.LogLines(t))
+	if !strings.Contains(f.LogLines(t), "no hostexec runner — skip umount") {
+		t.Fatalf("missing nil-hostexec skip line:\n%s", f.LogLines(t))
 	}
 }
 

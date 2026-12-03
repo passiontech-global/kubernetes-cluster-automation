@@ -209,4 +209,16 @@ func TestDBusHelpersAndDisabledPaths(t *testing.T) {
 	if _, err := b.dbusSystemState(ctx); !errors.Is(err, errDBusUnavailable) {
 		t.Fatalf("dbusSystemState = %v", err)
 	}
+	if err := b.dbusDisableNow(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("dbusDisableNow = %v", err)
+	}
+	if err := b.dbusSetProperty(ctx, "foo.service", "CPUWeight=500"); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("dbusSetProperty = %v", err)
+	}
+	if props, err := parsePropertyAssignments([]string{"CPUWeight=500", "CPUQuota=180%"}); err != nil || len(props) != 2 {
+		t.Fatalf("parsePropertyAssignments = (%+v, %v)", props, err)
+	}
+	if _, err := parsePropertyAssignments([]string{"MemoryMax=1G"}); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("unsupported property should trigger CLI fallback, got %v", err)
+	}
 }

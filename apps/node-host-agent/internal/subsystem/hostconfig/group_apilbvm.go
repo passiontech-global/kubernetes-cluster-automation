@@ -210,7 +210,7 @@ CA_FILE=/etc/api-backend-guard/ca.crt
 
 	// the shell guard is retired — prune covers it globally too, but
 	// sweep it here so this group is self-contained.
-	_, _ = r.run(ctx, "systemctl", "disable", "--now", "api-backend-guard.timer", "api-backend-guard.service")
+	_ = r.sysd().DisableNow(ctx, "api-backend-guard.timer", "api-backend-guard.service")
 	rm := false
 	for _, p := range []string{
 		"/etc/systemd/system/api-backend-guard.timer",

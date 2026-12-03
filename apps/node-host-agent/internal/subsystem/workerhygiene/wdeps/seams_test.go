@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -183,7 +183,7 @@ func TestWGAllowedIPs(t *testing.T) {
 	ctx := context.Background()
 	e.SDReply["wg show cilium_wg0 allowed-ips"] =
 		"pubA\t10.0.0.2/32 10.0.0.3/32\npubB\t(none)\n"
-	n, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.Systemd)
+	n, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.HostExec)
 	if err != nil {
 		t.Fatalf("WGAllowedIPs: %v", err)
 	}
@@ -191,19 +191,19 @@ func TestWGAllowedIPs(t *testing.T) {
 		t.Fatalf("allowed-ips peers=%d want 1", n)
 	}
 	if !e.SDRan("wg show cilium_wg0 allowed-ips") {
-		t.Fatal("wg allowed-ips not execed through the systemd client")
+		t.Fatal("wg allowed-ips not execed through the hostexec runner")
 	}
 
 	// The exec failing surfaces its error, not a zero count.
 	e.SDReply = map[string]string{}
-	if _, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.Systemd); err == nil {
+	if _, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.HostExec); err == nil {
 		t.Fatal("unconfigured wg exec must error")
 	}
 
-	e.D.Cfg.Systemd = nil
+	e.D.Cfg.HostExec = nil
 	if _, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, nil); err == nil ||
-		!strings.Contains(err.Error(), "no systemd client wired") {
-		t.Fatalf("nil client error=%v", err)
+		!strings.Contains(err.Error(), "no hostexec runner wired") {
+		t.Fatalf("nil runner error=%v", err)
 	}
 }
 
@@ -212,12 +212,12 @@ func TestWGAllowedIPs(t *testing.T) {
 func TestWGDumpPeers(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.D.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *systemd.Client) (string, error) {
+	e.D.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "iface\tpsk\t12.0.0.9:51820\t(none)\n" +
 			peerRow("pubA", "10.0.0.2/32", 1700000000, 100, 200) +
 			"too-few-columns\n", nil
 	}
-	peers, err := e.D.Cfg.Seams.Cilium.WGDumpPeers(ctx, e.D.Cfg.Systemd)
+	peers, err := e.D.Cfg.Seams.Cilium.WGDumpPeers(ctx, e.D.Cfg.HostExec)
 	if err != nil {
 		t.Fatalf("WGDumpPeers: %v", err)
 	}
@@ -228,10 +228,10 @@ func TestWGDumpPeers(t *testing.T) {
 	}
 
 	wantErr := errors.New("dump failed")
-	e.D.Cfg.Seams.Cilium.WGDump = func(context.Context, *systemd.Client) (string, error) {
+	e.D.Cfg.Seams.Cilium.WGDump = func(context.Context, *hostexec.Runner) (string, error) {
 		return "", wantErr
 	}
-	if _, err := e.D.Cfg.Seams.Cilium.WGDumpPeers(ctx, e.D.Cfg.Systemd); !errors.Is(err, wantErr) {
+	if _, err := e.D.Cfg.Seams.Cilium.WGDumpPeers(ctx, e.D.Cfg.HostExec); !errors.Is(err, wantErr) {
 		t.Fatalf("dump error=%v want %v", err, wantErr)
 	}
 }

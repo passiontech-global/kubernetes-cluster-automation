@@ -31,6 +31,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
@@ -550,7 +551,7 @@ func TestCiliumHealthzOnceCallsUnixGetOncePerCycleAndResets(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.SysNet, "cilium_wg0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e.H.Cfg.Seams.Cilium.WGDump = func(context.Context, *systemd.Client) (string, error) {
+	e.H.Cfg.Seams.Cilium.WGDump = func(context.Context, *hostexec.Runner) (string, error) {
 		return "pub1\tpsk\t12.0.0.9:51820\t10.0.0.2/32\t1800000000\t100\t200\t25\n", nil
 	}
 	e.UnixBody = []byte(`{"ipam":{"ipv4":{"used":2,"available":10}},"cluster":{"nodes":[{}]}}`)
@@ -930,7 +931,7 @@ func TestCycleCiliumSysClassNetChmod0000AndENOENTRecovery(t *testing.T) {
 	e.MkStatProc(t, 4242, "cilium-agent", "S", "")
 	e.MkTask(t, wdepstest.UIDB, "cilium-agent", 4242)
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
-	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *systemd.Client) (string, error) {
+	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "pubA\tpsk\t12.0.0.9:51820\t(none)\t0\t0\t0\t25\n", nil
 	}
 

@@ -13,8 +13,8 @@ import (
 
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -125,10 +125,9 @@ type Config struct {
 	spotIMDSFetchFn  func(ctx context.Context, req *http.Request) (status int, body []byte, err error)
 
 	// journalFetch runs `journalctl <args>` on the host (nsenter
-	// wrapper when HostRoot != "/") — nil builds the default via the
-	// systemd package; tests substitute a fake.
+	// wrapper when HostRoot != "/") — nil builds the default via
+	// hostexec.Runner; tests substitute a fake.
 	journalFetch func(ctx context.Context, args ...string) (string, error)
-	ownedSD      *systemd.Client
 }
 
 func (c *Config) applyDefaults() {
@@ -184,22 +183,15 @@ func (c *Config) applyDefaults() {
 		c.ReadonlyFSTypes = defaultReadonlyFSTypes
 	}
 	if c.journalFetch == nil {
-		// The SHARED wiring client when wired — one D-Bus connection
-		// for the whole process; the reporter's own connection would
-		// duplicate it for zero benefit. Only hand-built configs
-		// (tests) still get an owned client.
-		sd := c.Systemd
-		if sd != nil {
-			c.journalFetch = func(ctx context.Context, args ...string) (string, error) {
-				return sd.Exec(ctx, "journalctl", args...)
-			}
-		} else {
-			sd := systemd.New(systemd.Config{HostRoot: c.HostRoot,
+		// Use the shared HostExec runner when wired; hand-built configs
+		// (tests) fall back to a dedicated hostexec.Runner.
+		hx := c.HostExec
+		if hx == nil {
+			hx = hostexec.New(hostexec.Config{HostRoot: c.HostRoot,
 				ScrubSystemdEnv: true})
-			c.ownedSD = sd
-			c.journalFetch = func(ctx context.Context, args ...string) (string, error) {
-				return sd.Exec(ctx, "journalctl", args...)
-			}
+		}
+		c.journalFetch = func(ctx context.Context, args ...string) (string, error) {
+			return hx.Exec(ctx, hostexec.NSAll, "journalctl", args...)
 		}
 	}
 	if c.Clock == nil {

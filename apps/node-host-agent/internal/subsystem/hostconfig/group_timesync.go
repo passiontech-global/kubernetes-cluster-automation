@@ -10,7 +10,13 @@
 package hostconfig
 
 import (
+	"context"
+	"os"
 	"strings"
+	"time"
+
+	godbus "github.com/godbus/dbus/v5"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -96,17 +102,15 @@ func (c *cyc) timesyncRTC() {
 	if v := c.v("ntp_rtc_utc"); v != "" && !c.vb("ntp_rtc_utc") {
 		return
 	}
-	out, _ := r.run(ctx, "timedatectl", "show", "-p", "LocalRTC", "--value")
-	if strings.TrimSpace(out) != "yes" {
+	if !c.rtcLocal(ctx) {
 		return
 	}
-	sync, _ := r.run(ctx, "timedatectl", "show", "-p", "NTPSynchronized", "--value")
-	if strings.TrimSpace(sync) != "yes" {
+	if !c.ntpSynced(ctx) {
 		c.err("hostconfig: RTC holds local time but clock is not NTP-synchronized — " +
 			"retry after the next sync")
 		return
 	}
-	if _, err := r.run(ctx, "timedatectl", "set-local-rtc", "0"); err != nil {
+	if err := c.setLocalRTCFalse(ctx); err != nil {
 		c.err("hostconfig: set-local-rtc 0 failed", "error", err)
 		return
 	}
@@ -120,4 +124,118 @@ func (c *cyc) timesyncRTC() {
 	r.actions.WithLabelValues("timedatectl set-local-rtc 0").Inc()
 	logger().Info("hostconfig: RTC policy converged to UTC",
 		"was", "local")
+}
+
+// rtcLocal checks whether the RTC is configured for local time via
+// <HostRoot>/etc/adjtime line 3 ("LOCAL"), falling back to D-Bus
+// org.freedesktop.timedate1 on production runners.
+func (c *cyc) rtcLocal(ctx context.Context) bool {
+	if raw, err := os.ReadFile(c.r.hp("/etc/adjtime")); err == nil {
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) >= 3 {
+			return strings.EqualFold(strings.TrimSpace(lines[2]), "LOCAL")
+		}
+		return false
+	}
+	if c.r.isProductionRunner() {
+		if v, ok := timedateDBusBoolProp(ctx, c.r.cfg.HostRoot, "LocalRTC"); ok {
+			return v
+		}
+	}
+	return false
+}
+
+// ntpSynced reports whether the kernel clock is NTP-synchronized via
+// unix.Adjtimex (STA_UNSYNC cleared, state != TIME_ERROR), or D-Bus
+// org.freedesktop.timedate1 when AdjtimexFn is unset on production runners.
+func (c *cyc) ntpSynced(ctx context.Context) bool {
+	if c.r.cfg.AdjtimexFn != nil {
+		var tx unix.Timex
+		st, err := c.r.cfg.AdjtimexFn(&tx)
+		return err == nil && st != unix.TIME_ERROR && (tx.Status&unix.STA_UNSYNC) == 0
+	}
+	if c.r.isProductionRunner() {
+		if v, ok := timedateDBusBoolProp(ctx, c.r.cfg.HostRoot, "NTPSynchronized"); ok {
+			return v
+		}
+	}
+	return false
+}
+
+func (c *cyc) setLocalRTCFalse(ctx context.Context) error {
+	if c.r.isProductionRunner() {
+		if err := timedateDBusSetLocalRTC(ctx, c.r.cfg.HostRoot, false); err == nil {
+			return nil
+		}
+	}
+	_, err := c.r.run(ctx, "timedatectl", "set-local-rtc", "0")
+	return err
+}
+
+const (
+	timedateDest  = "org.freedesktop.timedate1"
+	timedatePath  = "/org/freedesktop/timedate1"
+	timedateIface = "org.freedesktop.timedate1"
+)
+
+func (r *Reconciler) isProductionRunner() bool {
+	switch r.cfg.Runner.(type) {
+	case NsenterRunner, DirectRunner:
+		return true
+	default:
+		return false
+	}
+}
+
+func dialTimedateDBus(ctx context.Context, hostRoot string) (*godbus.Conn, context.CancelFunc, error) {
+	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	sock := hostRoot
+	if sock == "" {
+		sock = "/"
+	}
+	addr := "unix:path=" + strings.TrimRight(sock, "/") + "/run/dbus/system_bus_socket"
+	conn, err := godbus.Dial(addr, godbus.WithContext(dctx))
+	if err != nil {
+		cancel()
+		return nil, func() {}, err
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		cancel()
+		return nil, func() {}, err
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		cancel()
+		return nil, func() {}, err
+	}
+	return conn, func() {
+		_ = conn.Close()
+		cancel()
+	}, nil
+}
+
+func timedateDBusBoolProp(ctx context.Context, hostRoot, prop string) (bool, bool) {
+	conn, done, err := dialTimedateDBus(ctx, hostRoot)
+	if err != nil {
+		return false, false
+	}
+	defer done()
+	v, err := conn.Object(timedateDest, timedatePath).GetProperty(timedateIface + "." + prop)
+	if err != nil {
+		return false, false
+	}
+	b, ok := v.Value().(bool)
+	return b, ok
+}
+
+func timedateDBusSetLocalRTC(ctx context.Context, hostRoot string, local bool) error {
+	conn, done, err := dialTimedateDBus(ctx, hostRoot)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return conn.Object(timedateDest, timedatePath).CallWithContext(
+		ctx, timedateIface+".SetLocalRTC", 0, local, false, false,
+	).Err
 }

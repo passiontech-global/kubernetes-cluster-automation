@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -107,19 +108,19 @@ ntp_servers: [10.0.0.1]
 		t.Fatalf("timesyncd touched on a chrony host: %v", sr.CallsMatching("systemctl"))
 	}
 	// RTC-UTC still applies on chrony hosts — machine-level contract.
-	scriptRTC(t, sr, "yes", "yes")
+	seedRTC(t, c, r, true, true)
 	c.groupTimesync()
 	if n := len(sr.CallsMatching("timedatectl set-local-rtc 0")); n != 1 {
 		t.Fatalf("chrony host skipped the RTC-UTC fix: %v", sr.CallsMatching("timedatectl"))
 	}
+	if n := len(sr.CallsMatching("timedatectl show")); n != 0 {
+		t.Fatalf("unexpected timedatectl show calls: %v", sr.CallsMatching("timedatectl show"))
+	}
 }
 
 func TestTimesyncRTCFixGatedOnSync(t *testing.T) {
-	c, _, sr := timesyncEnv(t, "", map[string]string{
-		"LocalRTC":        "yes",
-		"NTPSynchronized": "no",
-	})
-	scriptRTC(t, sr, "yes", "no")
+	c, r, sr := timesyncEnv(t, "", nil)
+	seedRTC(t, c, r, true, false)
 	c.groupTimesync()
 
 	// A skewed clock must not bake its skew into the RTC: the policy
@@ -130,11 +131,8 @@ func TestTimesyncRTCFixGatedOnSync(t *testing.T) {
 }
 
 func TestTimesyncRTCConverged(t *testing.T) {
-	c, _, sr := timesyncEnv(t, "", map[string]string{
-		"LocalRTC":        "yes",
-		"NTPSynchronized": "yes",
-	})
-	scriptRTC(t, sr, "yes", "yes")
+	c, r, sr := timesyncEnv(t, "", nil)
+	seedRTC(t, c, r, true, true)
 	c.groupTimesync()
 
 	if n := len(sr.CallsMatching("timedatectl set-local-rtc 0")); n != 1 {
@@ -144,7 +142,7 @@ func TestTimesyncRTCConverged(t *testing.T) {
 		t.Fatalf("synced time not baked into the RTC: %v", sr.CallsMatching("hwclock"))
 	}
 	// Second cycle: policy now UTC → no repeat.
-	scriptRTC(t, sr, "no", "yes")
+	seedRTC(t, c, r, false, true)
 	c.groupTimesync()
 	if n := len(sr.CallsMatching("timedatectl set-local-rtc 0")); n != 1 {
 		t.Fatalf("RTC fix repeated after convergence: %v", sr.CallsMatching("timedatectl"))
@@ -152,11 +150,8 @@ func TestTimesyncRTCConverged(t *testing.T) {
 }
 
 func TestTimesyncRTCHwclockFailureDoesNotCountAction(t *testing.T) {
-	c, r, sr := timesyncEnv(t, "", map[string]string{
-		"LocalRTC":        "yes",
-		"NTPSynchronized": "yes",
-	})
-	scriptRTC(t, sr, "yes", "yes")
+	c, r, sr := timesyncEnv(t, "", nil)
+	seedRTC(t, c, r, true, true)
 	sr.FailOn("hwclock --systohc --utc", errors.New("hwclock failed"))
 	c.groupTimesync()
 	if c.errs == 0 {
@@ -167,12 +162,20 @@ func TestTimesyncRTCHwclockFailureDoesNotCountAction(t *testing.T) {
 	}
 }
 
-// scriptRTC pre-loads the timedatectl show answers the RTC branch
-// probes; each call re-scripts so second cycles can see convergence.
-func scriptRTC(t *testing.T, sr *testutil.FakeRunner, localRTC, synced string) {
+// seedRTC populates /etc/adjtime and Reconciler.cfg.AdjtimexFn for RTC tests.
+func seedRTC(t *testing.T, c *cyc, r *Reconciler, localRTC, synced bool) {
 	t.Helper()
-	sr.Clear("LocalRTC")
-	sr.Clear("NTPSynchronized")
-	sr.On("LocalRTC", localRTC)
-	sr.On("NTPSynchronized", synced)
+	zone := "UTC"
+	if localRTC {
+		zone = "LOCAL"
+	}
+	hostWrite(t, r, "/etc/adjtime", "0.0 0 0.0\n0\n"+zone+"\n")
+	c.r.cfg.AdjtimexFn = func(tx *unix.Timex) (int, error) {
+		if !synced {
+			tx.Status = unix.STA_UNSYNC
+			return unix.TIME_ERROR, nil
+		}
+		tx.Status = 0
+		return 0, nil
+	}
 }

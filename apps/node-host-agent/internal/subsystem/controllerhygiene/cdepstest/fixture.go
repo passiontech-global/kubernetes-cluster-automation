@@ -197,11 +197,13 @@ func (f *Fixture) HostExec(_ context.Context, _ bool, _ time.Duration,
 		f.Rst = append(f.Rst, args[1])
 		return "", nil
 	case name == "systemctl" && len(args) >= 4 && args[0] == "show":
-		v, ok := f.Props[args[1]+":"+args[3]]
-		if !ok {
-			return "", errors.New("no prop")
+		if v, ok := f.Props[args[1]+":"+args[3]]; ok {
+			return v, nil
 		}
-		return v, nil
+		if args[3] == "ActiveState" {
+			return f.Active[args[1]], nil
+		}
+		return "", errors.New("no prop")
 	case name == "systemctl" && len(args) >= 2 && args[0] == "is-active":
 		return f.Active[args[1]], nil
 	}

@@ -17,7 +17,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 func TestSeamsApplyDefaults(t *testing.T) {
@@ -52,8 +51,8 @@ func TestSeamsHostExecFnDefaultNilClient(t *testing.T) {
 	var c Config
 	c.ApplyDefaults()
 	_, err := c.HostExecFn(context.Background(), false, 0, "systemctl")
-	if err == nil || !strings.Contains(err.Error(), "no systemd client wired") {
-		t.Fatalf("nil client err=%v", err)
+	if err == nil || !strings.Contains(err.Error(), "no hostexec runner wired") {
+		t.Fatalf("nil runner err=%v", err)
 	}
 }
 
@@ -134,7 +133,7 @@ func TestSeamsEtcdctlFnDefault(t *testing.T) {
 func TestSeamsExecClosureCapturesClient(t *testing.T) {
 	t.Setenv("NOTIFY_SOCKET", "")
 	var runArgv, combArgv []string
-	sd := systemd.New(hostexec.Config{
+	hx := hostexec.New(hostexec.Config{
 		HostRoot: "/", // unwrapped — the scrub prefix must be visible
 		RunCmd: func(_ context.Context, argv []string) (string, error) {
 			runArgv = argv
@@ -145,7 +144,7 @@ func TestSeamsExecClosureCapturesClient(t *testing.T) {
 			return "combined\n", nil
 		},
 	})
-	c := Config{Base: subframe.Base{Systemd: sd}}
+	c := Config{Base: subframe.Base{HostExec: hx}}
 	c.ApplyDefaults()
 
 	out, err := c.HostExecFn(context.Background(), false, time.Second,

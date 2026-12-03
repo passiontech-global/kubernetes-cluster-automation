@@ -496,7 +496,7 @@ func TestConntrackHashsizeConverge(t *testing.T) {
 	if !strings.Contains(conf, "options nf_conntrack hashsize=131072") {
 		t.Fatalf("modprobe.d hashsize not persisted:\n%s", conf)
 	}
-	if len(sr.CallsMatching("printf '%s\\n' '131072' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+	if len(sr.CallsMatching("131072 /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
 		t.Fatalf("expected Runner write of hashsize=131072, got calls=%v", sr.Calls())
 	}
 
@@ -528,7 +528,7 @@ func TestConntrackHashsizeDefault(t *testing.T) {
 	if !strings.Contains(conf, "hashsize=65536") {
 		t.Fatalf("default hashsize want 65536:\n%s", conf)
 	}
-	if len(sr.CallsMatching("printf '%s\\n' '65536' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+	if len(sr.CallsMatching("65536 /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
 		t.Fatalf("expected Runner write of hashsize=65536, got calls=%v", sr.Calls())
 	}
 }
@@ -818,7 +818,7 @@ func TestConntrackHashsizeArms(t *testing.T) {
 		r, sr, c := baseFixture(t, "")
 		hostWrite(t, r, "/sys/module/nf_conntrack/parameters/hashsize", "1024\n")
 		c.groupBase()
-		if len(sr.CallsMatching("printf '%s\\n' '65536' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+		if len(sr.CallsMatching("65536 /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
 			t.Fatalf("expected Runner write of hashsize=65536, got calls=%v", sr.Calls())
 		}
 	})

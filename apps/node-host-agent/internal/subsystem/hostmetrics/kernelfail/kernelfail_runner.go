@@ -12,6 +12,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kmsg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -29,8 +30,8 @@ func (d Deps) warpDelta(now, prev time.Time) time.Duration {
 	return warpDelta(now, prev)
 }
 
-// New applies the seam defaults and returns the engine.
-func New(d Deps) *Runner {
+// applyDefaults fills every unset seam and threshold default on Deps.
+func (d *Deps) applyDefaults() {
 	hadRunHostCmd := d.RunHostCmd != nil
 	if d.RunHostCmd == nil {
 		d.RunHostCmd = defaultRunHostCmd(d.HostRoot)
@@ -170,36 +171,55 @@ func New(d Deps) *Runner {
 	if d.Store == nil && d.StateDir != "" {
 		d.Store = hoststate.New(d.StateDir, "", nil, nil)
 	}
+}
+
+// New applies the seam defaults and returns the engine.
+func New(d Deps) *Runner {
+	d.applyDefaults()
 	r := &Runner{deps: d}
+	r.initGroups()
 	r.loadHwEvidence()
 	return r
 }
 
+func (r *Runner) initGroups() {
+	r.groups = []subframe.Group{{
+		Entries: []subframe.Entry{
+			{Name: "kernel-dmesg", Run: r.checkKernelDmesg},
+			{Name: "pid-fd-pressure", Run: func(context.Context) { r.updatePidFDPressure() }},
+			{Name: "steal-entropy", Run: func(context.Context) { r.updateStealEntropy() }},
+			{Name: "clock-skew", Run: r.checkClockSkew},
+			{Name: "clock-warp", Run: func(context.Context) { r.checkClockWarp() }},
+			{Name: "fs-readonly", Run: func(context.Context) { r.updateFSReadonlyEvidence() }},
+			{Name: "disk-prefail", Run: r.updateDiskPreFailEvidence},
+			{Name: "gpu-pcie", Run: func(context.Context) { r.updateGPUPCIe() }},
+			{Name: "hardware-health", Run: func(context.Context) { r.updateHardwareHealth() }},
+			{Name: "neighbor-table", Run: r.updateNeighborTable},
+			{Name: "nic-health", Run: func(context.Context) { r.updateNICHealth() }},
+			{Name: "ebpf-pressure", Run: func(context.Context) { r.updateEBPFPressure() }},
+			{Name: "kernel-drift", Run: r.updateKernelDrift},
+			{Name: "thermal", Run: func(context.Context) { r.updateThermal() }},
+			{Name: "netstack-drop-pressure", Run: func(context.Context) { r.updateNetstackDropPressure() }},
+			{Name: "storage-thin-pool", Run: r.updateStorageThinPoolPressure},
+			{Name: "system-slice-oom", Run: func(context.Context) { r.updateSystemSliceOOMPressure() }},
+			{Name: "rdma-fabric", Run: func(context.Context) { r.updateRDMAFabric() }},
+			{Name: "gpu-fabric", Run: r.updateGPUFabric},
+			{Name: "storage-fabric", Run: func(context.Context) { r.updateStorageFabricAndRAID() }},
+			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
+			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
+		},
+	}}
+}
+
 // Refresh runs the deep-failure latch-maintenance block once — preserving
-// check execution ordering.
+// check execution ordering and WD_SIG_* gates through subframe.Dispatch.
 func (r *Runner) Refresh(ctx context.Context) {
-	r.checkKernelDmesg(ctx)
-	r.updatePidFDPressure()
-	r.updateStealEntropy()
-	r.checkClockSkew(ctx)
-	r.checkClockWarp()
-	r.updateFSReadonlyEvidence()
-	r.updateDiskPreFailEvidence(ctx)
-	r.updateGPUPCIe()
-	r.updateHardwareHealth()
-	r.updateNeighborTable(ctx)
-	r.updateNICHealth()
-	r.updateEBPFPressure()
-	r.updateKernelDrift(ctx)
-	r.updateThermal()
-	r.updateNetstackDropPressure()
-	r.updateStorageThinPoolPressure(ctx)
-	r.updateSystemSliceOOMPressure()
-	r.updateRDMAFabric()
-	r.updateGPUFabric(ctx)
-	r.updateStorageFabricAndRAID()
-	r.updateKernelModules()
-	r.updateSwapThrash()
+	if len(r.groups) == 0 {
+		r.initGroups()
+	}
+	wd, sigOn := subframe.SignalGate(r.deps.Watchdog, r.deps.WatchdogSrc)
+	r.deps.Watchdog = wd
+	subframe.Dispatch(ctx, sigOn, nil, r.groups)
 }
 
 // Close releases the /dev/kmsg fd the session holds.

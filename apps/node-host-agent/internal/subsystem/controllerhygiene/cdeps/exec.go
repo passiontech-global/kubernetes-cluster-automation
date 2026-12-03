@@ -18,7 +18,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sdnotify"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 // defaultSystemctlBudget caps the query-shaped systemctl calls —
@@ -62,22 +61,21 @@ func ScrubSystemdEnv(env []string) []string {
 // longer than the shared client's 30s Config.Timeout (the apiserver
 // wedge gate's `timeout 90 systemctl restart`); <=0 keeps the
 // client default.
-func hostExecCtxBounded(ctx context.Context, sd *systemd.Client,
+// hostExecCtxBounded runs name args... on the host through the
+// shared hostexec runner — the HostExecFn production default.
+// nsenter-wrapped to host PID 1's namespaces inside the DaemonSet,
+// so journalctl/ss act on the host's journal and network namespace.
+func hostExecCtxBounded(ctx context.Context, hx *hostexec.Runner,
 	combined bool, budget time.Duration,
 	name string, args ...string) (string, error) {
 
-	if sd == nil {
-		return "", errors.New("no systemd client wired")
+	if hx == nil {
+		return "", errors.New("no hostexec runner wired")
 	}
-	// No argv-level env scrub here anymore: the production client
-	// is built with ScrubSystemdEnv (the runners strip
-	// NOTIFY_SOCKET/WATCHDOG_* from the child environ natively),
-	// so argv reaches the client verbatim — `env -u ... --` used to
-	// cost one extra fork per call.
 	if combined {
-		return sd.ExecCombinedBounded(ctx, budget, name, args...)
+		return hx.ExecCombinedBounded(ctx, hostexec.NSAll, budget, name, args...)
 	}
-	return sd.ExecBounded(ctx, budget, name, args...)
+	return hx.ExecBounded(ctx, hostexec.NSAll, budget, name, args...)
 }
 
 // --- named host commands over the HostExecFn seam ---
@@ -112,6 +110,11 @@ func (d *Deps) Restart(ctx context.Context, unit string) error {
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: nodecoord remediation stamp failed (attribution hint only): %v", err))
 		}
+	}
+	if d.Cfg.Systemd != nil {
+		rctx, cancel := context.WithTimeout(ctx, defaultRestartBudget)
+		defer cancel()
+		return d.Cfg.Systemd.Restart(rctx, unit)
 	}
 	_, err := d.Cfg.HostExecFn(ctx, true, defaultRestartBudget,
 		"systemctl", "restart", unit)
@@ -164,6 +167,9 @@ func (d *Deps) MainPID(ctx context.Context, unit string) (uint32, error) {
 func (d *Deps) UnitActiveState(ctx context.Context, unit string) string {
 	cctx, cancel := context.WithTimeout(ctx, defaultSystemctlBudget)
 	defer cancel()
+	if d.Cfg.Systemd != nil {
+		return d.Cfg.Systemd.ServiceState(cctx, unit)
+	}
 	out, _ := d.Cfg.HostExecFn(cctx, false, 0,
 		"systemctl", "is-active", unit)
 	return strings.TrimSpace(out)

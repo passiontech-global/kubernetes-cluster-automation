@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -228,7 +229,7 @@ func TestCtrImageHealerDefaultSeamUsesSystemdExec(t *testing.T) {
 	// argv lands on the systemd fake, which answers any `ctr
 	// images rm` with success.
 	e.H.Cfg.Seams.Ctr.Exec = func(ctx context.Context, argv ...string) error {
-		_, err := e.H.Cfg.Systemd.Exec(ctx, argv[0], argv[1:]...)
+		_, err := e.H.Cfg.HostExec.Exec(ctx, hostexec.NSAll, argv[0], argv[1:]...)
 		return err
 	}
 	e.SDReply["images rm"] = ""

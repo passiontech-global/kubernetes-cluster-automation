@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -731,28 +732,84 @@ func TestNebulaTestFailurePreservesLiveConfigAndCleansTemp(t *testing.T) {
 	}
 }
 
+type fakeNebulaNetlinkState struct {
+	rules       []netlinkx.Rule
+	added       []netlinkx.Rule
+	deleted     []netlinkx.Rule
+	flushed     []int
+	hostDel     []string
+	defaultAdds []string
+	ops         []string // ordered log: "add:1499", "add:1500", "del:1500", "del:1499", ...
+}
+
+func newFakeNebulaNetlink(seedRules ...netlinkx.Rule) (*NebulaNetlink, *fakeNebulaNetlinkState) {
+	st := &fakeNebulaNetlinkState{rules: append([]netlinkx.Rule(nil), seedRules...)}
+	nl := &NebulaNetlink{
+		LinkExists: func(string) (bool, error) { return true, nil },
+		Rules: func() ([]netlinkx.Rule, error) {
+			return append([]netlinkx.Rule(nil), st.rules...), nil
+		},
+		RuleAdd: func(ru netlinkx.Rule) error {
+			st.added = append(st.added, ru)
+			st.ops = append(st.ops, fmt.Sprintf("add:%d", ru.Priority))
+			return nil
+		},
+		RuleDel: func(ru netlinkx.Rule) error {
+			st.deleted = append(st.deleted, ru)
+			st.ops = append(st.ops, fmt.Sprintf("del:%d", ru.Priority))
+			return nil
+		},
+		RouteDelHost: func(dst net.IP, table int) error {
+			st.hostDel = append(st.hostDel, fmt.Sprintf("%s:%d", dst, table))
+			return nil
+		},
+		RouteReplaceDefault: func(dev string, src net.IP, table int) error {
+			st.defaultAdds = append(st.defaultAdds, fmt.Sprintf("%s:%s:%d", dev, src, table))
+			return nil
+		},
+		RouteFlushTable: func(table int) error {
+			st.flushed = append(st.flushed, table)
+			return nil
+		},
+		RouteTablesForDev: func(string) ([]int, error) { return nil, nil },
+	}
+	return nl, st
+}
+
 // TestNebulaDisableValidMarkerSweeps — disabled nebula on a node with
 // a well-formed marker base still runs the interpolated ip-rule/nft
 // sweep after the unconditional systemctl cleanup.
 func TestNebulaDisableValidMarkerSweeps(t *testing.T) {
 	vars := writeVarsDir(t, "interdc_nebula_enabled: false\n")
 	sr := newScripted(nil, nil)
+	seed := newIPv4Rule(1500, 100)
+	seed.Dst = parseIPv4Net("10.0.1.10")
+	nl, st := newFakeNebulaNetlink(seed)
 	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
-		VarsDir: vars, Runner: sr}, nil)
+		VarsDir: vars, Runner: sr, NebulaNetlink: nl}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := loadCyc(t, r, vars, "node-b")
 	c.groupNebula()
-	for _, want := range []string{
-		"systemctl disable --now nebula-route-guard.service",
-		"ip rule del pref 1490 to 172.29.0.0/24",
-		"ip route flush table 100",
-		"nft delete table ip nebnat",
-	} {
-		if len(sr.CallsMatching(want)) == 0 {
-			t.Fatalf("disabled sweep missing %q: %v", want, sr.Calls())
+	if len(sr.CallsMatching("systemctl disable --now nebula-route-guard.service")) == 0 ||
+		len(sr.CallsMatching("nft delete table ip nebnat")) == 0 {
+		t.Fatalf("disabled sweep missing systemctl/nft cleanup: %v", sr.Calls())
+	}
+	var del1500, del1490 bool
+	for _, ru := range st.deleted {
+		if ru.Priority == 1500 && ru.Table == 100 {
+			del1500 = true
 		}
+		if ru.Priority == 1490 && ru.Table == 101 && ru.Dst != nil && ru.Dst.String() == "172.29.0.0/24" {
+			del1490 = true
+		}
+	}
+	if !del1500 || !del1490 {
+		t.Fatalf("missing rule deletes del1500=%v del1490=%v deleted=%v", del1500, del1490, st.deleted)
+	}
+	if len(st.flushed) != 2 || st.flushed[0] != 100 || st.flushed[1] != 101 {
+		t.Fatalf("flushed tables = %v, want [100 101]", st.flushed)
 	}
 }
 
@@ -922,8 +979,9 @@ func TestNebulaRoutingHubHairpin(t *testing.T) {
 func TestNebulaRoutingWorkerNodeIPNonMarker(t *testing.T) {
 	vars := writeVarsDir(t, "")
 	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
 	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
-		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -931,8 +989,14 @@ func TestNebulaRoutingWorkerNodeIPNonMarker(t *testing.T) {
 		"[Service]\nExecStart=/usr/bin/k0s worker --node-ip=10.9.9.9\n")
 	c := loadCyc(t, r, vars, "node-b")
 	c.nebulaRouting()
-	if len(sr.CallsMatching("ip rule del pref 1490 to 172.29.0.0/24 lookup 101")) == 0 {
-		t.Fatalf("foreign marker subnet not dropped: %v", sr.Calls())
+	dropped := false
+	for _, ru := range st.deleted {
+		if ru.Priority == 1490 && ru.Table == 101 && ru.Dst != nil && ru.Dst.String() == "172.29.0.0/24" {
+			dropped = true
+		}
+	}
+	if !dropped {
+		t.Fatalf("foreign marker subnet not dropped: deleted=%v", st.deleted)
 	}
 }
 
@@ -941,25 +1005,36 @@ func TestNebulaRoutingWorkerNodeIPNonMarker(t *testing.T) {
 func TestNebulaRoutingTincRollback(t *testing.T) {
 	vars := writeVarsDir(t, "interdc_overlay_default: tinc\n")
 	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
 	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
-		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := loadCyc(t, r, vars, "node-b")
 	c.nebulaRouting()
-	if len(sr.CallsMatching("ip rule del pref 1499 ipproto tcp dport")) == 0 ||
-		len(sr.CallsMatching("ip rule del pref 1499 ipproto tcp sport")) == 0 {
-		t.Fatal("tinc rollback kept the pref-1499 direct-underlay bypass")
+	var delDport, delSport bool
+	for _, ru := range st.deleted {
+		if ru.Priority == 1499 && ru.Dport != nil {
+			delDport = true
+		}
+		if ru.Priority == 1499 && ru.Sport != nil {
+			delSport = true
+		}
 	}
-	if len(sr.CallsMatching("ip rule add pref 1500")) > 0 {
-		t.Fatal("tinc overlay added nebula pref-1500 rules")
+	if !delDport || !delSport {
+		t.Fatalf("tinc rollback kept pref-1499 bypass: deleted=%v", st.deleted)
+	}
+	for _, ru := range st.added {
+		if ru.Priority == 1500 {
+			t.Fatalf("tinc overlay added nebula pref-1500 rule: %v", ru)
+		}
 	}
 }
 
-// TestNebulaRoutingRelayBranches — self relay entries render the
-// relay SNAT/forward lines; a remote site's fallback relay surfaces
-// as an egress-relay conditional rule.
+// TestNebulaRoutingRelayBranches — self relay entries issue the
+// relay SNAT/forward rules; a remote site's fallback relay adds
+// the pref-1500 rule when egress-state-<ip> reads "relay".
 func TestNebulaRoutingRelayBranches(t *testing.T) {
 	vars := writeVarsDir(t, `interdc_nebula_enabled: true
 `)
@@ -985,26 +1060,34 @@ node-c:
   site: s1
 `)
 	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
 	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
-		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/var/lib/node-watchdog/egress-state-198.18.0.2", "relay\n")
 	c := loadCyc(t, r, vars, "node-a")
 	c.nebulaRouting()
 	// Self relay: ip_forward + per-relay return/SNAT rules.
 	for _, want := range []string{
-		"nft list chain ip nebnat post | grep -q \"saddr 198.18.0.1 return\"",
-		"net.ipv4.ip_forward=1",
+		"nft insert rule ip nebnat post oifname neb1 ip saddr 198.18.0.1 return",
+		"nft add rule ip nebnat post oifname != neb1 ip daddr 198.18.0.1 snat to 10.0.1.10",
+		"/proc/sys/net/ipv4/ip_forward",
 	} {
 		if len(sr.CallsMatching(want)) == 0 {
-			t.Fatalf("self-relay rule missing %q", want)
+			t.Fatalf("self-relay rule missing %q: %v", want, sr.Calls())
 		}
 	}
-	// Remote fallback relay for our site: the watchdog-state-gated
-	// egress rule appears in the pref-1500 script.
-	if len(sr.CallsMatching("egress-state-198.18.0.2")) == 0 {
-		t.Fatalf("egress relay rule missing for 198.18.0.2: %v", sr.Calls())
+	// Remote fallback relay for our site: gated by egress-state-<ip> == relay.
+	relayAdded := false
+	for _, ru := range st.added {
+		if ru.Priority == 1500 && ru.Table == 100 && ru.Dst != nil && ru.Dst.IP.String() == "198.18.0.2" {
+			relayAdded = true
+		}
+	}
+	if !relayAdded {
+		t.Fatalf("egress relay rule missing for 198.18.0.2: added=%v", st.added)
 	}
 }
 
@@ -1239,40 +1322,48 @@ func TestNebulaPref1499OrderingAndRestartRetention(t *testing.T) {
 	}
 
 	srRouting := newScripted(nil, nil)
+	nlRouting, stRouting := newFakeNebulaNetlink()
 	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
-		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srRouting}, nil)
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srRouting, NebulaNetlink: nlRouting}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	loadCyc(t, r2, vars, "node-b").nebulaRouting()
-	routingCalls := srRouting.CallsMatching("ip rule add pref 1499")
-	if len(routingCalls) == 0 {
-		t.Fatalf("nebulaRouting did not emit pref 1499 rule add: %v", srRouting.Calls())
+	idxR1499, idxR1500 := -1, -1
+	for i, op := range stRouting.ops {
+		if op == "add:1499" && idxR1499 < 0 {
+			idxR1499 = i
+		}
+		if op == "add:1500" && idxR1500 < 0 {
+			idxR1500 = i
+		}
 	}
-	script := routingCalls[0]
-	idxR1499 := strings.Index(script, "ip rule add pref 1499")
-	idxR1500 := strings.Index(script, "ip rule add pref 1500")
 	if idxR1499 < 0 || idxR1500 < 0 || idxR1499 >= idxR1500 {
-		t.Fatalf("nebulaRouting must add pref 1499 (%d) before pref 1500 (%d)", idxR1499, idxR1500)
+		t.Fatalf("nebulaRouting must add pref 1499 (%d) before pref 1500 (%d): ops=%v", idxR1499, idxR1500, stRouting.ops)
 	}
 
 	varsTinc := writeVarsDir(t, "interdc_overlay_default: tinc\n")
 	srTinc := newScripted(nil, nil)
+	seed1500 := newIPv4Rule(1500, 100)
+	seed1500.Dst = parseIPv4Net("10.0.1.10")
+	nlTinc, stTinc := newFakeNebulaNetlink(seed1500)
 	r3, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
-		VarsDir: varsTinc, NebulaCertsDir: t.TempDir(), Runner: srTinc}, nil)
+		VarsDir: varsTinc, NebulaCertsDir: t.TempDir(), Runner: srTinc, NebulaNetlink: nlTinc}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	loadCyc(t, r3, varsTinc, "node-b").nebulaRouting()
-	tincCalls := srTinc.CallsMatching("ip rule del pref 1499")
-	if len(tincCalls) == 0 {
-		t.Fatalf("tinc rollback did not emit pref 1499 delete: %v", srTinc.Calls())
+	idxDel1500, idxDel1499 := -1, -1
+	for i, op := range stTinc.ops {
+		if op == "del:1500" && idxDel1500 < 0 {
+			idxDel1500 = i
+		}
+		if op == "del:1499" && idxDel1499 < 0 {
+			idxDel1499 = i
+		}
 	}
-	tincScript := tincCalls[0]
-	idxDel1500 := strings.Index(tincScript, "ip rule del pref 1500")
-	idxDel1499 := strings.Index(tincScript, "ip rule del pref 1499")
 	if idxDel1500 < 0 || idxDel1499 < 0 || idxDel1500 >= idxDel1499 {
-		t.Fatalf("tinc rollback must delete pref 1500 (%d) before pref 1499 (%d)", idxDel1500, idxDel1499)
+		t.Fatalf("tinc rollback must delete pref 1500 (%d) before pref 1499 (%d): ops=%v", idxDel1500, idxDel1499, stTinc.ops)
 	}
 }
 

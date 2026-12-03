@@ -18,7 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -39,7 +39,7 @@ func wgFixture(t *testing.T) (*env, *wdeps.CycleEnv, *string, *time.Time) {
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
 	dump := ""
 	now := time.Unix(1_800_000_000, 0)
-	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *systemd.Client) (string, error) {
+	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return dump, nil
 	}
 	e.H.Cfg.Seams.Cilium.MonotonicNow = func() time.Time { return now }
@@ -209,7 +209,7 @@ func TestWGAllowedIPsFallbackStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{}]}}`)
-	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *systemd.Client) (string, error) {
+	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "", fmt.Errorf("wg exec unavailable")
 	}
 	e.SDReply["allowed-ips"] = "pubA\t10.0.0.2/32\npubB\t(none)\n"

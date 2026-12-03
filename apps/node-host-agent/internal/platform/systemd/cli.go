@@ -162,7 +162,7 @@ func (c *Client) cliActiveAge(ctx context.Context, unit string) (time.Duration, 
 func (c *Client) cliListUnits(ctx context.Context, patterns []string) ([]UnitInfo, error) {
 	args := []string{"list-units", "--all", "--no-legend", "--plain"}
 	args = append(args, patterns...)
-	out, err := c.Exec(ctx, "systemctl", args...)
+	out, err := c.systemctl(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("systemctl list-units: %w (%s)",
 			err, strings.TrimSpace(out))
@@ -205,7 +205,7 @@ func (c *Client) cliListUnits(ctx context.Context, patterns []string) ([]UnitInf
 // fatal).
 func (c *Client) Journal(ctx context.Context, unit, since string) (string, error) {
 	argv := journalwatch.UnitWindowArgv(unit, since)
-	return c.ExecCombined(ctx, argv[0], argv[1:]...)
+	return c.exec(ctx, 0, true, argv[0], argv[1:]...)
 }
 
 // cliSystemState mirrors `systemctl is-system-running` — the state

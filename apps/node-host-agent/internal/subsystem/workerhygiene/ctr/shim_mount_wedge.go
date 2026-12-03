@@ -24,7 +24,9 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -241,8 +243,9 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	}
 	if c.shimWedgeStreak < need {
 		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: mountinfo-hygiene dead-pod mount %s (uid=%s) pinned by pid=%d (check %d/%d)",
-			incidents[0].mount, incidents[0].uid, incidents[0].pid, c.shimWedgeStreak, need))
+			"suspect: mountinfo-hygiene dead-pod mount %s (uid=%s) pinned by pid=%d%s",
+			incidents[0].mount, incidents[0].uid, incidents[0].pid,
+			subframe.Progress(c.shimWedgeStreak, need)))
 		return !inconclusive
 	}
 
@@ -354,7 +357,10 @@ func (c *MountinfoCheck) reverifyShimBeforeKill(inc shimWedgeIncident) bool {
 }
 
 func (c *MountinfoCheck) ebusyLazyUmount(ctx context.Context, inc shimWedgeIncident) bool {
-	out, err := c.d.Cfg.Systemd.Exec(ctx, "umount", "-l", inc.mount)
+	if c.d.Cfg.HostExec == nil {
+		return false
+	}
+	out, err := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", inc.mount)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: mountinfo-hygiene EBUSY umount -l %s (uid=%s, pid=%d) failed: %v (%s)",

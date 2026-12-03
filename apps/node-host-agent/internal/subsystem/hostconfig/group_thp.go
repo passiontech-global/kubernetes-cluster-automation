@@ -97,10 +97,7 @@ func (c *cyc) convergeTHP() {
 		if cur == item.want {
 			continue
 		}
-		// Never os.WriteFile on /host/sys/... — DaemonSet mounts /host/sys
-		// read-only; Runner executes inside PID-1's mount namespace.
-		cmd := fmt.Sprintf("printf '%%s\\n' %s > %s", sq(item.want), item.path)
-		if _, err := r.run(ctx, "sh", "-c", cmd); err != nil {
+		if err := r.sysctlWriter().Write(ctx, item.path, item.want); err != nil {
 			c.err("base: write THP sysfs failed",
 				"path", item.path, "from", cur, "want", item.want, "error", err)
 			continue

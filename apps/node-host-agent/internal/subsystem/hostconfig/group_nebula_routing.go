@@ -1,17 +1,22 @@
 // group_nebula_routing.go — the nebula overlay routing pass:
-// nebulaRouting renders the lighthouse/route table and the
-// port()/nodeIP() helpers it needs. Split out of
-// group_nebula.go — that file keeps install/config/restart.
-
+// nebulaRouting converges fwmark/MSS/nebnat firewall rules and manages
+// policy routing rules and overlay tables via netlinkx (with only
+// iptables/nft executed as host commands — zero sh -c or ip CLI forks).
+// Split out of group_nebula.go — that file keeps install/config/restart.
 package hostconfig
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -21,21 +26,13 @@ import (
 // node's PUBLIC ip (interdc_nebula_node.ip); the marker table + the
 // marker-daddr snat use the marker (--node-ip / registry marker).
 func (c *cyc) nebulaRouting() {
-	r, ctx, t := c.r, c.ctx, c.t
+	r, t := c.r, c.t
 	dev := c.nebDev()
 	pub, mark, mb := c.tablePub(), c.tableMark(), c.markerBase()
 	pubIP := nodeIPStr(t.Node, "ip") // interdc_nebula_node.ip (public)
 	mkIP := t.Markers[t.MeshName]    // registry marker
 	nodeIPV := nodeIP(c)             // --node-ip or hub marker
 
-	// Every value below lands unquoted inside `sh -c` command strings
-	// — several inside sed/grep patterns where quoting would corrupt
-	// the match. Charset/shape-gate them all BEFORE building commands
-	// so a malformed var can never become shell metachars. pubIP/mkIP
-	// use the *Req variant: they are REQUIRED route/SNAT sources, and
-	// an empty pass there is not "cannot inject" — it emits
-	// `src <blank>`/`snat to <blank>` that fails only inside the
-	// shell at Debug level.
 	safe := c.shToken("interdc_nebula_dev", dev) &&
 		c.shToken("interdc_nebula_table_pub", pub) &&
 		c.shToken("interdc_nebula_table_marker", mark) &&
@@ -54,179 +51,407 @@ func (c *cyc) nebulaRouting() {
 		return
 	}
 
-	// Hub hairpin prune (hub_converge.yaml, incident 2026-09-16): a
-	// stale static route in table main sending a target IP via ANOTHER
-	// mesh node's public IP blackholes the direct edge — packets hairpin
-	// through that node where rule 1500 sucks them into the tunnel.
-	if t.AmLighthouse {
-		meshIPs := map[string]bool{}
-		for _, k := range t.Nodes.Keys() {
-			nv, _ := t.Nodes.Get(k)
-			if om, ok := nv.(*jinja.OMap); ok {
-				if ip := nodeIPStr(om, "ip"); ip != "" {
-					meshIPs[ip] = true
-				}
-			}
-		}
-		for _, tgt := range t.Targets {
-			via, ok := c.hairpinVia(tgt)
-			if !ok {
-				continue
-			}
-			if meshIPs[via] {
-				logger().Info("T5b/hub: pruning hairpin route via mesh IP",
-					"target", tgt, "via", via)
-				if _, err := r.run(ctx, "ip", "route", "del", tgt+"/32", "table", "main"); err != nil {
-					// Best-effort prune — the live ip-rule converge
-					// below still routes the target correctly.
-					logger().Warn("T5b/hub: hairpin route delete failed",
-						"target", tgt, "error", err)
-				}
-			}
-		}
+	c.pruneHubHairpins()
+
+	nl := r.cfg.NebulaNetlink
+	pubID, pubOK := parseRouteTableID(pub)
+	markID, markOK := parseRouteTableID(mark)
+	if !pubOK || !markOK {
+		logger().Warn("T5b: non-numeric policy table ID — skipping netlink rule/route converge",
+			"pub", pub, "mark", mark)
+		nl = nil
 	}
 
-	// fwmark + policy-routing converge — ONE generated script run
-	// through a single host exec (the nebnat replay below uses the
-	// same technique). The old code forked `nsenter sh -c` per rule
-	// per loop: ~4 nsenter runs per mesh target plus one per
-	// direct-TCP port, every 5-minute cycle. Every interpolated
-	// value already passed the charset/shape gates above, and no
-	// line's output is parsed back, so sequential lines inside one
-	// sh -c are semantically identical to the per-command forks.
-	var rs strings.Builder
-	// fwmark for transport
-	for _, p := range []string{"dport", "sport"} {
+	// Transport fwmark for Nebula UDP packets.
+	nebPort := port(c)
+	for _, dir := range []string{"dport", "sport"} {
 		for _, chain := range []string{"OUTPUT", "PREROUTING"} {
-			fmt.Fprintf(&rs,
-				"iptables -w 5 -t mangle -C %s -p udp --%s %s -j MARK --set-mark 0x1000 2>/dev/null || "+
-					"iptables -w 5 -t mangle -A %s -p udp --%s %s -j MARK --set-mark 0x1000\n",
-				chain, p, port(c), chain, p, port(c))
+			c.ensureIptablesMangle(chain, "-p", "udp", "--"+dir, nebPort,
+				"-j", "MARK", "--set-mark", "0x1000")
 		}
 	}
-	rs.WriteString(`ip rule list | grep -q "fwmark 0x1000" || ip rule add pref 1400 fwmark 0x1000 lookup main` + "\n")
 
-	// Proactive TCP MSS clamp: double encapsulation
-	// (nebula + cilium-wg/liqo) silently blackholes TCP when a
-	// SYN carries an MSS larger than the innermost path MTU. Add
-	// idempotent mangle TCPMSS clamp rules for both POSTROUTING and
-	// FORWARD scoped per outgoing interface — neb1, cilium_wg0
-	// (gated on dev existence so dormant meshes skip), and the liqo+
-	// wildcard (probed via /sys/class/net; iptables matches the name
-	// pattern directly).
+	var existingRules []netlinkx.Rule
+	if nl != nil && nl.Rules != nil {
+		if list, err := nl.Rules(); err == nil {
+			existingRules = list
+		}
+	}
+	if nl != nil {
+		if !hasRuleMatching(existingRules, func(ru netlinkx.Rule) bool { return ru.Mark == 0x1000 }) {
+			ru := newIPv4Rule(1400, unix.RT_TABLE_MAIN)
+			ru.Mark = 0x1000
+			ruleAddBestEffort(nl, ru)
+		}
+	}
+
+	// Proactive TCP MSS clamp: double encapsulation (nebula + cilium-wg/liqo)
+	// silently blackholes TCP when SYN carries an oversized MSS.
+	hasLiqo := hasLiqoInterface(r.hp("/sys/class/net"))
+	devExists := linkExists(nl, dev)
+	wgExists := linkExists(nl, "cilium_wg0")
 	for _, chain := range []string{"POSTROUTING", "FORWARD"} {
-		for _, dev := range []string{c.nebDev(), "cilium_wg0"} {
-			fmt.Fprintf(&rs,
-				`if ip link show dev %s >/dev/null 2>&1; then `+
-					`iptables -w 5 -t mangle -C %s -o %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || `+
-					`iptables -w 5 -t mangle -A %s -o %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; fi`+"\n",
-				dev, chain, dev, chain, dev)
+		if devExists {
+			c.ensureTCPMSSClamp(chain, dev)
 		}
-		// liqo interfaces are numbered (liqo-*, liqo0, …) — probe the
-		// class dir with the glob instead of a wildcard dev name, then
-		// match traffic with the iptables `liqo+` pattern.
-		fmt.Fprintf(&rs,
-			`ls /sys/class/net | grep -q '^liqo' && { `+
-				`iptables -w 5 -t mangle -C %s -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || `+
-				`iptables -w 5 -t mangle -A %s -o liqo+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; }; true`+"\n",
-			chain, chain)
+		if wgExists {
+			c.ensureTCPMSSClamp(chain, "cilium_wg0")
+		}
+		if hasLiqo {
+			c.ensureTCPMSSClamp(chain, "liqo+")
+		}
 	}
 
-	// Populate overlay tables ALWAYS (warm standby even when
-	// overlay=tinc). pub table src = public ip; marker table src =
-	// NODE_IP only when it is a marker-base IP, else flush. The
-	// missing-dev early-out becomes a skipped block, not a script
-	// exit — the rule converge after it must still run.
-	fmt.Fprintf(&rs,
-		`if ip link show dev %s >/dev/null 2>&1; then `+
-			`ip route replace default dev %s src %s table %s; `+
-			`case "%s" in %s.*) ip route replace default dev %s src %s table %s ;; `+
-			`*) ip route flush table %s 2>/dev/null || true ;; esac; fi`+"\n",
-		dev, dev, pubIP, pub, nodeIPV, mb, dev, nodeIPV, mark, mark)
-
-	if t.Overlay == "nebula" {
-		// pref-1499 Direct-Underlay TCP bypass MUST precede pref-1500:
-		// management/CP TCP dport+sport must never be asymmetric-routed
-		// into the tunnel while pref-1500 rules are active (nethealth
-		// also re-adds lost ones).
-		for _, p := range c.nebulaDirectTCPPorts() {
-			for _, dir := range []string{"dport", "sport"} {
-				fmt.Fprintf(&rs,
-					`ip rule list pref 1499 | grep -q "ipproto tcp %s %s " || ip rule add pref 1499 ipproto tcp %s %s lookup main`+"\n",
-					dir, p, dir, p)
-			}
+	// Populate overlay tables ALWAYS (warm standby even when overlay=tinc).
+	if nl != nil && devExists {
+		if ip := net.ParseIP(pubIP); ip != nil && nl.RouteReplaceDefault != nil {
+			_ = nl.RouteReplaceDefault(dev, ip, pubID)
 		}
-		// converge ip rules: prune stale lookups for mesh dsts, ensure
-		// targets + marker CIDR → $pub, marker CIDR → $mark (pref 1490).
-		targets := append(append([]string{}, t.Targets...), t.EgressRelays...)
-		targets = append(targets, mb+".0/24")
-		for _, d := range targets {
-			fmt.Fprintf(&rs,
-				`for t in $(ip rule list pref 1500 | sed -n "s|.*to %s .*lookup \([0-9]*\).*|\1|p"); do [ "$t" = %s ] || ip rule del pref 1500 to %s lookup "$t" 2>/dev/null; done`+"\n",
-				d, pub, d)
-		}
-		for _, d := range append(append([]string{}, t.Targets...), mb+".0/24") {
-			fmt.Fprintf(&rs,
-				`ip rule list | grep -q "to %s lookup %s" || ip rule add pref 1500 to %s lookup %s`+"\n",
-				d, pub, d, pub)
-		}
-		for _, d := range t.EgressRelays {
-			fmt.Fprintf(&rs,
-				`[ "$(cat /var/lib/node-watchdog/egress-state-%s 2>/dev/null)" = relay ] && { ip rule list | grep -q "to %s lookup %s" || ip rule add pref 1500 to %s lookup %s; }; true`+"\n",
-				d, d, pub, d, pub)
-		}
-		fmt.Fprintf(&rs,
-			`for t in $(ip rule list pref 1490 | sed -n "s|.*to %s\.0/24 .*lookup \([0-9]*\).*|\1|p"); do [ "$t" = %s ] || ip rule del pref 1490 to %s.0/24 lookup "$t" 2>/dev/null; done`+"\n",
-			mb, mark, mb)
 		if strings.HasPrefix(nodeIPV, mb+".") {
-			fmt.Fprintf(&rs,
-				`ip rule list | grep -q "to %s.0/24 lookup %s" || ip rule add pref 1490 to %s.0/24 lookup %s`+"\n",
-				mb, mark, mb, mark)
-		} else {
-			fmt.Fprintf(&rs,
-				`ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null || true`+"\n",
-				mb, mark)
+			if ip := net.ParseIP(nodeIPV); ip != nil && nl.RouteReplaceDefault != nil {
+				_ = nl.RouteReplaceDefault(dev, ip, markID)
+			}
+		} else if nl.RouteFlushTable != nil {
+			_ = nl.RouteFlushTable(markID)
 		}
-		// flush foreign dev tables (stale nebula-era tables).
-		fmt.Fprintf(&rs,
-			`ip -o route show table all dev %s 2>/dev/null | sed -n "s|.* table \([0-9]*\) .*|\1|p" | sort -u | while read -r t; do [ "$t" = "%s" ] || [ "$t" = "%s" ] || ip route flush table "$t" 2>/dev/null; done`+"\n",
-			dev, pub, mark)
-	} else {
-		// overlay=tinc rollback: drop nebula-owned pref-1500/1490 rules
-		// first, then drop the pref-1499 bypass so no window exists
-		// where pref-1500 is active without pref-1499.
-		fmt.Fprintf(&rs,
-			`ip rule list pref 1500 | sed -n "s/.*to \([0-9./]*\).*/\1/p" | while read -r d; do ip rule del pref 1500 to "$d" lookup %s 2>/dev/null; done; ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null; true`+"\n",
-			pub, mb, mark)
-		for _, p := range c.nebulaDirectTCPPorts() {
-			for _, dir := range []string{"dport", "sport"} {
-				fmt.Fprintf(&rs,
-					`ip rule del pref 1499 ipproto tcp %s %s lookup main 2>/dev/null || true`+"\n", dir, p)
+	}
+
+	if nl != nil {
+		c.convergeNebulaPolicyRules(nl, existingRules, dev, mb, nodeIPV, pubID, markID)
+	}
+
+	c.convergeNebnatNFT(dev, pubIP, mkIP, mb)
+}
+
+func (c *cyc) pruneHubHairpins() {
+	if !c.t.AmLighthouse {
+		return
+	}
+	meshIPs := map[string]bool{}
+	for _, k := range c.t.Nodes.Keys() {
+		nv, _ := c.t.Nodes.Get(k)
+		if om, ok := nv.(*jinja.OMap); ok {
+			if ip := nodeIPStr(om, "ip"); ip != "" {
+				meshIPs[ip] = true
 			}
 		}
 	}
-	_, _ = r.run(ctx, "sh", "-c", rs.String()+"\ntrue")
-	// nebnat nft — replayed via a generated script (idempotent guard
-	// lines identical in effect to the ansible shell task). Marker-dst
-	// SNAT goes to the MARKER (peers accept marker srcs via cert
-	// subnets); everything else SNATs to the node PUBLIC ip.
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "nft add table ip nebnat 2>/dev/null\n")
-	fmt.Fprintf(&sb, "nft 'add chain ip nebnat post { type nat hook postrouting priority srcnat - 11; }' 2>/dev/null\n")
-	fmt.Fprintf(&sb, `nft -a list chain ip nebnat post 2>/dev/null | sed -n "s/.*ip daddr %s\.0\/24 return.*# handle \([0-9]*\).*/\1/p" | while read -r h; do nft delete rule ip nebnat post handle $h; done`+"\n", mb)
-	fmt.Fprintf(&sb, "nft list chain ip nebnat post 2>/dev/null | grep -q \"saddr %s.0/24 return\" || nft insert rule ip nebnat post oifname %s ip saddr %s.0/24 return\n", mb, dev, mb)
-	fmt.Fprintf(&sb, `if ! nft list chain ip nebnat post 2>/dev/null | grep -q "daddr %s.0/24 snat"; then `+
-		`h=$(nft -a list chain ip nebnat post 2>/dev/null | sed -n "s/.*oifname .%s. snat to %s.*# handle \([0-9]*\).*/\1/p" | head -1); `+
-		`[ -n "$h" ] && nft delete rule ip nebnat post handle $h; `+
-		`nft add rule ip nebnat post oifname %s ip daddr %s.0/24 snat to %s; fi`+"\n",
-		mb, dev, pubIP, dev, mb, mkIP)
-	fmt.Fprintf(&sb, "nft list chain ip nebnat post 2>/dev/null | grep -q \"oifname .%s. snat to %s\" || nft add rule ip nebnat post oifname %s snat to %s\n", dev, pubIP, dev, pubIP)
-	for _, e := range t.RelayMap[t.MeshName] {
-		fmt.Fprintf(&sb, "sysctl -qw net.ipv4.ip_forward=1\n")
-		fmt.Fprintf(&sb, "nft list chain ip nebnat post | grep -q \"saddr %s return\" || nft insert rule ip nebnat post oifname %s ip saddr %s return\n", e.IP, dev, e.IP)
-		fmt.Fprintf(&sb, "nft list chain ip nebnat post | grep -q \"daddr %s snat\" || nft add rule ip nebnat post oifname != %s ip daddr %s snat to %s\n", e.IP, dev, e.IP, pubIP)
+	nl := c.r.cfg.NebulaNetlink
+	for _, tgt := range c.t.Targets {
+		via, ok := c.hairpinVia(tgt)
+		if !ok || !meshIPs[via] {
+			continue
+		}
+		logger().Info("T5b/hub: pruning hairpin route via mesh IP", "target", tgt, "via", via)
+		var derr error
+		if nl != nil && nl.RouteDelHost != nil {
+			derr = nl.RouteDelHost(net.ParseIP(tgt), unix.RT_TABLE_MAIN)
+		} else {
+			_, derr = c.r.run(c.ctx, "ip", "route", "del", tgt+"/32", "table", "main")
+		}
+		if derr != nil {
+			logger().Warn("T5b/hub: hairpin route delete failed", "target", tgt, "error", derr)
+		}
 	}
-	_, _ = r.run(ctx, "sh", "-c", sb.String()+"\ntrue")
+}
+
+func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule, dev, mb, nodeIPV string, pubID, markID int) {
+	mbCIDR := parseIPv4Net(mb + ".0/24")
+	if c.t.Overlay != "nebula" {
+		// overlay=tinc rollback: drop pref-1500/1490 rules BEFORE pref-1499
+		// so no window exists with pref-1500 active and pref-1499 missing.
+		for _, ru := range rules {
+			if ru.Priority == 1500 && ru.Table == pubID {
+				del := newIPv4Rule(1500, pubID)
+				del.Dst = ru.Dst
+				ruleDelBestEffort(nl, del)
+			}
+		}
+		if mbCIDR != nil {
+			del := newIPv4Rule(1490, markID)
+			del.Dst = mbCIDR
+			ruleDelBestEffort(nl, del)
+		}
+		for _, p := range c.nebulaDirectTCPPorts() {
+			for _, ru := range tcpPortBypassRules(p) {
+				ruleDelBestEffort(nl, ru)
+			}
+		}
+		return
+	}
+
+	// pref-1499 Direct-Underlay TCP bypass MUST precede pref-1500.
+	for _, p := range c.nebulaDirectTCPPorts() {
+		for _, spec := range tcpPortBypassRules(p) {
+			if !hasRuleMatching(rules, func(ru netlinkx.Rule) bool { return sameTCPRule(ru, spec) }) {
+				ruleAddBestEffort(nl, spec)
+			}
+		}
+	}
+
+	allTargets := append(append([]string{}, c.t.Targets...), c.t.EgressRelays...)
+	allTargets = append(allTargets, mb+".0/24")
+	for _, d := range allTargets {
+		dst := parseIPv4Net(d)
+		if dst == nil {
+			continue
+		}
+		for _, ru := range rules {
+			if ru.Priority == 1500 && ru.Table != pubID && sameIPNet(ru.Dst, dst) {
+				del := newIPv4Rule(1500, ru.Table)
+				del.Dst = dst
+				ruleDelBestEffort(nl, del)
+			}
+		}
+	}
+
+	for _, d := range append(append([]string{}, c.t.Targets...), mb+".0/24") {
+		ensureDstRule(nl, rules, 1500, d, pubID)
+	}
+	for _, d := range c.t.EgressRelays {
+		raw, err := os.ReadFile(c.r.hp("/var/lib/node-watchdog/egress-state-" + d))
+		if err == nil && strings.TrimSpace(string(raw)) == "relay" {
+			ensureDstRule(nl, rules, 1500, d, pubID)
+		}
+	}
+
+	if mbCIDR != nil {
+		for _, ru := range rules {
+			if ru.Priority == 1490 && ru.Table != markID && sameIPNet(ru.Dst, mbCIDR) {
+				del := newIPv4Rule(1490, ru.Table)
+				del.Dst = mbCIDR
+				ruleDelBestEffort(nl, del)
+			}
+		}
+		if strings.HasPrefix(nodeIPV, mb+".") {
+			ensureDstRule(nl, rules, 1490, mb+".0/24", markID)
+		} else {
+			del := newIPv4Rule(1490, markID)
+			del.Dst = mbCIDR
+			ruleDelBestEffort(nl, del)
+		}
+	}
+
+	if nl.RouteTablesForDev != nil && nl.RouteFlushTable != nil {
+		if tables, err := nl.RouteTablesForDev(dev); err == nil {
+			for _, tbl := range tables {
+				if tbl != pubID && tbl != markID {
+					_ = nl.RouteFlushTable(tbl)
+				}
+			}
+		}
+	}
+}
+
+func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
+	nl := c.r.cfg.NebulaNetlink
+	if nl == nil {
+		return
+	}
+	pubID, pubOK := parseRouteTableID(pub)
+	markID, markOK := parseRouteTableID(mark)
+	if !pubOK || !markOK {
+		return
+	}
+	if nl.Rules != nil {
+		if rules, err := nl.Rules(); err == nil {
+			for _, ru := range rules {
+				if ru.Priority == 1500 && ru.Table == pubID {
+					del := newIPv4Rule(1500, pubID)
+					del.Dst = ru.Dst
+					ruleDelBestEffort(nl, del)
+				}
+			}
+		}
+	}
+	if mbCIDR := parseIPv4Net(mb + ".0/24"); mbCIDR != nil {
+		del := newIPv4Rule(1490, markID)
+		del.Dst = mbCIDR
+		ruleDelBestEffort(nl, del)
+	}
+	if nl.RouteFlushTable != nil {
+		_ = nl.RouteFlushTable(pubID)
+		_ = nl.RouteFlushTable(markID)
+	}
+}
+
+func (c *cyc) ensureIptablesMangle(chain string, matchAndTarget ...string) {
+	checkArgs := append([]string{"-w", "5", "-t", "mangle", "-C", chain}, matchAndTarget...)
+	if _, err := c.r.run(c.ctx, "iptables", checkArgs...); err != nil {
+		addArgs := append([]string{"-w", "5", "-t", "mangle", "-A", chain}, matchAndTarget...)
+		_, _ = c.r.run(c.ctx, "iptables", addArgs...)
+	}
+}
+
+func (c *cyc) ensureTCPMSSClamp(chain, iface string) {
+	c.ensureIptablesMangle(chain, "-o", iface, "-p", "tcp",
+		"--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
+}
+
+func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
+	r, ctx := c.r, c.ctx
+	_, _ = r.run(ctx, "nft", "add", "table", "ip", "nebnat")
+	_, _ = r.run(ctx, "nft", "add", "chain", "ip", "nebnat", "post",
+		"{ type nat hook postrouting priority srcnat - 11; }")
+	out, _ := r.run(ctx, "nft", "-a", "list", "chain", "ip", "nebnat", "post")
+
+	for _, h := range nftHandlesMatching(out, "ip daddr "+mb+".0/24 return") {
+		_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", h)
+	}
+	if !strings.Contains(out, "saddr "+mb+".0/24 return") {
+		_, _ = r.run(ctx, "nft", "insert", "rule", "ip", "nebnat", "post",
+			"oifname", dev, "ip", "saddr", mb+".0/24", "return")
+	}
+	oifSnat := fmt.Sprintf(`oifname %q snat to %s`, dev, pubIP)
+	if !strings.Contains(out, "daddr "+mb+".0/24 snat") {
+		if handles := nftHandlesMatching(out, oifSnat); len(handles) > 0 {
+			_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", handles[0])
+		}
+		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
+			"oifname", dev, "ip", "daddr", mb+".0/24", "snat", "to", mkIP)
+	}
+	if !strings.Contains(out, oifSnat) {
+		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
+			"oifname", dev, "snat", "to", pubIP)
+	}
+	for _, e := range c.t.RelayMap[c.t.MeshName] {
+		_ = r.sysctlWriter().Write(ctx, "/proc/sys/net/ipv4/ip_forward", "1")
+		if !strings.Contains(out, "saddr "+e.IP+" return") {
+			_, _ = r.run(ctx, "nft", "insert", "rule", "ip", "nebnat", "post",
+				"oifname", dev, "ip", "saddr", e.IP, "return")
+		}
+		if !strings.Contains(out, "daddr "+e.IP+" snat") {
+			_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
+				"oifname", "!=", dev, "ip", "daddr", e.IP, "snat", "to", pubIP)
+		}
+	}
+}
+
+var nftHandleRe = regexp.MustCompile(`#\s*handle\s+([0-9]+)`)
+
+func nftHandlesMatching(out, substr string) []string {
+	var handles []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if !strings.Contains(line, substr) {
+			continue
+		}
+		if m := nftHandleRe.FindStringSubmatch(line); m != nil {
+			handles = append(handles, m[1])
+		}
+	}
+	return handles
+}
+
+func hasLiqoInterface(sysClassNet string) bool {
+	entries, err := os.ReadDir(sysClassNet)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "liqo") {
+			return true
+		}
+	}
+	return false
+}
+
+func linkExists(nl *NebulaNetlink, name string) bool {
+	if nl == nil || nl.LinkExists == nil {
+		return false
+	}
+	ok, err := nl.LinkExists(name)
+	return err == nil && ok
+}
+
+func parseRouteTableID(s string) (int, bool) {
+	v, err := strconv.Atoi(s)
+	return v, err == nil && v > 0
+}
+
+func newIPv4Rule(prio, table int) netlinkx.Rule {
+	ru := *netlinkx.NewRule()
+	ru.Family = unix.AF_INET
+	ru.Priority = prio
+	ru.Table = table
+	return ru
+}
+
+func tcpPortBypassRules(portStr string) []netlinkx.Rule {
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil
+	}
+	u16 := uint16(p)
+	d := newIPv4Rule(1499, unix.RT_TABLE_MAIN)
+	d.IPProto = unix.IPPROTO_TCP
+	d.Dport = netlinkx.NewRulePortRange(u16, u16)
+	s := newIPv4Rule(1499, unix.RT_TABLE_MAIN)
+	s.IPProto = unix.IPPROTO_TCP
+	s.Sport = netlinkx.NewRulePortRange(u16, u16)
+	return []netlinkx.Rule{d, s}
+}
+
+func ensureDstRule(nl *NebulaNetlink, existing []netlinkx.Rule, prio int, cidrOrIP string, table int) {
+	dst := parseIPv4Net(cidrOrIP)
+	if dst == nil {
+		return
+	}
+	if hasRuleMatching(existing, func(ru netlinkx.Rule) bool {
+		return ru.Table == table && sameIPNet(ru.Dst, dst) && (prio == 0 || ru.Priority == prio)
+	}) {
+		return
+	}
+	ru := newIPv4Rule(prio, table)
+	ru.Dst = dst
+	ruleAddBestEffort(nl, ru)
+}
+
+func ruleAddBestEffort(nl *NebulaNetlink, ru netlinkx.Rule) {
+	if nl != nil && nl.RuleAdd != nil {
+		_ = nl.RuleAdd(ru)
+	}
+}
+
+func ruleDelBestEffort(nl *NebulaNetlink, ru netlinkx.Rule) {
+	if nl != nil && nl.RuleDel != nil {
+		_ = nl.RuleDel(ru)
+	}
+}
+
+func hasRuleMatching(rules []netlinkx.Rule, pred func(netlinkx.Rule) bool) bool {
+	for _, ru := range rules {
+		if pred(ru) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameTCPRule(a, b netlinkx.Rule) bool {
+	if a.Priority != b.Priority || a.IPProto != b.IPProto {
+		return false
+	}
+	samePort := func(x, y *netlinkx.RulePortRange) bool {
+		if x == nil || y == nil {
+			return x == nil && y == nil
+		}
+		return x.Start == y.Start && x.End == y.End
+	}
+	return samePort(a.Dport, b.Dport) && samePort(a.Sport, b.Sport)
+}
+
+func parseIPv4Net(s string) *net.IPNet {
+	if _, n, err := net.ParseCIDR(s); err == nil {
+		return n
+	}
+	if ip := net.ParseIP(s).To4(); ip != nil {
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
+	}
+	return nil
+}
+
+func sameIPNet(a, b *net.IPNet) bool {
+	return a != nil && b != nil && a.IP.Equal(b.IP) && bytes.Equal(a.Mask, b.Mask)
 }
 
 func port(c *cyc) string {

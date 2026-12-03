@@ -137,17 +137,14 @@ func TestKernelDriftTransientHealClearsWithoutLatch(t *testing.T) {
 		calls = append(calls, slices.Clone(argv))
 		// Apply simulated heal onto the fixture files so tick 2 reads clean.
 		if len(argv) >= 6 && argv[0] == "sh" && argv[1] == "-c" {
-			switch argv[5] {
-			case "/sys/kernel/mm/transparent_hugepage/enabled":
+			switch {
+			case argv[5] == "/sys/kernel/mm/transparent_hugepage/enabled":
 				seedTHP(t, f.deps.HostRoot, "always ["+argv[4]+"] never\n", "")
-			case "/sys/kernel/mm/transparent_hugepage/defrag":
+			case argv[5] == "/sys/kernel/mm/transparent_hugepage/defrag":
 				seedTHP(t, f.deps.HostRoot, "", "always defer ["+argv[4]+"] madvise never\n")
-			}
-		} else if len(argv) == 3 && argv[0] == "sysctl" && argv[1] == "-w" {
-			kv := strings.TrimPrefix(argv[2], "net.ipv4.conf.")
-			iface, val, ok := strings.Cut(kv, ".rp_filter=")
-			if ok {
-				seedRPFilter(t, f.deps.ProcRoot, map[string]string{iface: val})
+			case strings.HasPrefix(argv[5], "/proc/sys/net/ipv4/conf/") && strings.HasSuffix(argv[5], "/rp_filter"):
+				iface := strings.TrimSuffix(strings.TrimPrefix(argv[5], "/proc/sys/net/ipv4/conf/"), "/rp_filter")
+				seedRPFilter(t, f.deps.ProcRoot, map[string]string{iface: argv[4]})
 			}
 		}
 		return "", nil
@@ -167,12 +164,12 @@ func TestKernelDriftTransientHealClearsWithoutLatch(t *testing.T) {
 	wantCalls := [][]string{
 		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "madvise", "/sys/kernel/mm/transparent_hugepage/enabled"},
 		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "defer+madvise", "/sys/kernel/mm/transparent_hugepage/defrag"},
-		{"sysctl", "-w", "net.ipv4.conf.all.rp_filter=0"},
-		{"sysctl", "-w", "net.ipv4.conf.cilium_host.rp_filter=0"},
-		{"sysctl", "-w", "net.ipv4.conf.default.rp_filter=0"},
-		{"sysctl", "-w", "net.ipv4.conf.lxc1.rp_filter=0"},
-		{"sysctl", "-w", "net.ipv4.conf.neb1.rp_filter=0"},
-		{"sysctl", "-w", "net.ipv4.conf.nebula0.rp_filter=0"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/all/rp_filter"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/cilium_host/rp_filter"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/default/rp_filter"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/lxc1/rp_filter"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/neb1/rp_filter"},
+		{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "0", "/proc/sys/net/ipv4/conf/nebula0/rp_filter"},
 	}
 	if len(calls) != len(wantCalls) {
 		t.Fatalf("RunHostCmd calls (%d) = %v, want (%d) %v", len(calls), calls, len(wantCalls), wantCalls)

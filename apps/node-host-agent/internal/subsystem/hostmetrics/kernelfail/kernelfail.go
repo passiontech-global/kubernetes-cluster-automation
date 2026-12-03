@@ -60,7 +60,9 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -271,6 +273,10 @@ type Deps struct {
 	// used to check/restart systemd-timesyncd without forking 3
 	// nsenter systemctl processes when D-Bus is available.
 	Systemd *systemd.Client
+	// Watchdog / WatchdogSrc gate per-check WD_SIG_<NAME> kill switches
+	// via subframe.SignalGate when wired.
+	Watchdog    *watchdogconf.Config
+	WatchdogSrc *watchdogconf.Reloader
 	// Clock is the shared timex.Cell — the same pointer the
 	// Collector's cfg.Clock carries, so a post-New Clock.Set lands
 	// here exactly like the old cfg.Clock.Now() reads did.
@@ -307,10 +313,11 @@ type Deps struct {
 // the process lifetime. Only the latch-ticker goroutine drives the
 // Runner, so its state needs no lock beyond stealDelta's own.
 type Runner struct {
-	deps  Deps
-	kscan kernelScanState // kmsg.go — tail session + OOM pairing
-	steal stealDelta      // steal_entropy.go — jiffie baseline
-	warp  clockWarpState  // clockskew.go — wall-clock jump detector
+	deps   Deps
+	groups []subframe.Group
+	kscan  kernelScanState // kmsg.go — tail session + OOM pairing
+	steal  stealDelta      // steal_entropy.go — jiffie baseline
+	warp   clockWarpState  // clockskew.go — wall-clock jump detector
 	// nvmeCLI is the cached `nvme smart-log` fallback result
 	// (diskprefail.go) — the per-controller fork runs at most once
 	// per nvmeCLITTL instead of every 30s latch tick. Only the

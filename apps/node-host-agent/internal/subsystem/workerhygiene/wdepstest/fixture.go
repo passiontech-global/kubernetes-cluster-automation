@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -227,6 +228,8 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 	sd := systemd.New(systemd.Config{HostRoot: "/", RunCmd: f.sdRun,
 		RunCmdCombined: f.sdRun},
 		systemd.WithProcUptimeFile(filepath.Join(f.ProcDir, "uptime")))
+	hx := hostexec.New(hostexec.Config{HostRoot: "/", RunCmd: f.sdRun,
+		RunCmdCombined: f.sdRun})
 	// k0sworker is active and settled — the restart checks need both.
 	f.SDReply["systemctl is-active k0sworker.service"] = "active\n"
 	f.SDReply["ActiveEnterTimestampMonotonic --value k0sworker.service"] =
@@ -254,6 +257,7 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 		HostResolvConf:     f.ResolvConf,
 		Client:             f.CS,
 		Systemd:            sd,
+		HostExec:           hx,
 		ConsecNeeded:       2,
 		MinRestartInterval: 30 * time.Minute,
 		Kubelet: wdeps.KubeletConfig{
@@ -343,7 +347,7 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 	// Zombie-peer seams: the wg dump exec is canned as an error (tests
 	// stub it with synthetic dump output) and the zombie clock rides
 	// the same fake time as the host clock.
-	d.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *systemd.Client) (string, error) {
+	d.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "", errors.New("wdepstest: wg dump not stubbed")
 	}
 	d.Cfg.Seams.Cilium.MonotonicNow = func() time.Time { return f.Now }
@@ -387,10 +391,10 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 		if f.JournalExec != nil {
 			return f.JournalExec(ctx, args...)
 		}
-		if d.Cfg.Systemd == nil {
-			return "", errors.New("wdepstest: no systemd client wired")
+		if d.Cfg.HostExec == nil {
+			return "", errors.New("wdepstest: no hostexec runner wired")
 		}
-		return d.Cfg.Systemd.Exec(ctx, "journalctl", args...)
+		return d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "journalctl", args...)
 	}
 	d.Cfg.Seams.Host.HostExecFn = func(ctx context.Context, budget time.Duration, name string, args ...string) (string, error) {
 		if f.HostExec != nil {
@@ -403,10 +407,10 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 			}
 			return "", nil
 		}
-		if d.Cfg.Systemd == nil {
-			return "", errors.New("wdepstest: no systemd client wired")
+		if d.Cfg.HostExec == nil {
+			return "", errors.New("wdepstest: no hostexec runner wired")
 		}
-		return d.Cfg.Systemd.ExecBounded(ctx, budget, name, args...)
+		return d.Cfg.HostExec.ExecBounded(ctx, hostexec.NSAll, budget, name, args...)
 	}
 	// Base seams: status-code probes default 200 (healthy) unless
 	// Probes[url] errors or Status[url] overrides; the unix socket

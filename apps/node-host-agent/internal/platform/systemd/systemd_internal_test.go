@@ -7,6 +7,7 @@ package systemd
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,52 @@ func TestClientMethodsAndCLIFallbacks(t *testing.T) {
 	}
 	if err := c.ResetFailed(ctx, "k0sworker"); err != nil {
 		t.Fatalf("ResetFailed: %v", err)
+	}
+	if err := c.DisableNow(ctx, "a.service", "b.timer"); err != nil {
+		t.Fatalf("DisableNow: %v", err)
+	}
+	if !f.Ran("systemctl disable --now a.service b.timer") {
+		t.Fatalf("DisableNow argv not recorded: %s", f.Joined())
+	}
+	if err := c.SetProperty(ctx, "k0sworker.service", "CPUWeight=750"); err != nil {
+		t.Fatalf("SetProperty: %v", err)
+	}
+	if !f.Ran("systemctl set-property k0sworker.service CPUWeight=750") {
+		t.Fatalf("SetProperty argv not recorded: %s", f.Joined())
+	}
+}
+
+func TestInternalExecHelpers(t *testing.T) {
+	f := testutil.NewFakeExec()
+	c := New(Config{HostRoot: "/host", Timeout: 2 * time.Second, RunCmd: f.Run, RunCmdCombined: f.Run})
+	defer c.Close()
+
+	if _, err := c.exec(context.Background(), 0, true, "journalctl", "-n", "1"); err != nil {
+		t.Fatal(err)
+	}
+	want := "nsenter -t 1 -m -u -i -n -p -- journalctl -n 1"
+	if f.Count() != 1 || f.Nth(0) != want {
+		t.Fatalf("argv=%s want [%s]", f.Joined(), want)
+	}
+
+	var deadline time.Duration
+	c2 := New(Config{
+		HostRoot: "/",
+		Timeout:  2 * time.Second,
+		RunCmd: func(ctx context.Context, _ []string) (string, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return "", errors.New("missing deadline")
+			}
+			deadline = time.Until(dl)
+			return "", nil
+		},
+	})
+	if _, err := c2.exec(context.Background(), 45*time.Second, false, "systemctl", "daemon-reload"); err != nil {
+		t.Fatal(err)
+	}
+	if deadline <= 0 || deadline > 45*time.Second || !strings.Contains("45s", "45s") {
+		t.Fatalf("deadline=%v", deadline)
 	}
 }
 

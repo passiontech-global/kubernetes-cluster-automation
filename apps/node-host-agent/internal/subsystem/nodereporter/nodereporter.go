@@ -241,9 +241,6 @@ func (s npdSink) EnterLatch(name, evidence string) {
 // file the Reporter holds — it is released when the subsystem stops.
 func (r *Reporter) Run(ctx context.Context) {
 	defer r.monitors.Close()
-	if r.cfg.ownedSD != nil {
-		defer r.cfg.ownedSD.Close()
-	}
 	cycle.Every("nodereporter", r.cfg.Interval, r.runCycle).Run(ctx)
 }
 

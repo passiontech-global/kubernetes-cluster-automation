@@ -289,8 +289,7 @@ func (c *cyc) pruneLegacyWatchdog() {
 		}
 	}
 	if len(live) > 0 {
-		_, _ = r.run(ctx, "systemctl",
-			append([]string{"disable", "--now"}, live...)...)
+		_ = r.sysd().DisableNow(ctx, live...)
 	}
 	removed := false
 	for _, u := range watchdogconf.LegacyUnits {

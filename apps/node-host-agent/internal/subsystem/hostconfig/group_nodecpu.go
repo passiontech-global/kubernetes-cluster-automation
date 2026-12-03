@@ -42,7 +42,7 @@ ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip addr show dev %s | grep -q 
 		if ch, _ := r.writeManaged("/etc/systemd/system/k0sworker.service.d/30-cpu-weight.conf",
 			[]byte("# Managed by node-config-agent - T10 CPU starvation protection\n[Service]\nCPUWeight="+w+"\n"), 0o644); ch {
 			r.daemonReload(ctx)
-			if _, err := r.run(ctx, "systemctl", "set-property", "k0sworker.service", "CPUWeight="+w); err != nil {
+			if err := r.sysd().SetProperty(ctx, "k0sworker.service", "CPUWeight="+w); err != nil {
 				// Best-effort live apply — the declared state is on
 				// disk; the agent never restarts k0s so the drop-in
 				// lands at the next natural restart.
@@ -68,7 +68,7 @@ ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip addr show dev %s | grep -q 
 		if ch, _ := r.writeManaged("/etc/systemd/system/"+unit+".d/10-cpu-quota.conf",
 			[]byte("# Managed by node-config-agent - T10 nebula CPU bound\n[Service]\nCPUQuota="+quota+"\n"), 0o644); ch {
 			r.daemonReload(ctx)
-			if _, err := r.run(ctx, "systemctl", "set-property", unit, "CPUQuota="+quota); err != nil {
+			if err := r.sysd().SetProperty(ctx, unit, "CPUQuota="+quota); err != nil {
 				// Best-effort live apply — same drop-in contract.
 				logger().Warn("T10: set-property failed — drop-in applies at next restart",
 					"unit", unit, "value", quota, "error", err)

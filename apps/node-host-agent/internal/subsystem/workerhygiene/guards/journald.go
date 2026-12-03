@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -66,22 +67,22 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 		remedy     func(ctx context.Context, args ...string) (string, error)
 		deepRemedy func(ctx context.Context) (int, error)
 	)
-	if d.Cfg.Systemd != nil {
-		sd := d.Cfg.Systemd
+	if d.Cfg.HostExec != nil {
+		hx := d.Cfg.HostExec
 		remedy = func(ctx context.Context, args ...string) (string, error) {
-			return sd.Exec(ctx, "journalctl", args...)
+			return hx.Exec(ctx, hostexec.NSAll, "journalctl", args...)
 		}
 		deepRemedy = func(ctx context.Context) (int, error) {
-			if _, err := sd.Exec(ctx, "journalctl", "--rotate"); err != nil {
+			if _, err := hx.Exec(ctx, hostexec.NSAll, "journalctl", "--rotate"); err != nil {
 				return 0, err
 			}
 			// journalctl --verify exits non-zero whenever any corrupt file
 			// is found and reports diagnostics on stderr+stdout; parse
 			// verifyOut regardless of exit status.
-			verifyOut, _ := sd.ExecCombined(ctx, "journalctl", "--verify")
+			verifyOut, _ := hx.ExecCombined(ctx, hostexec.NSAll, "journalctl", "--verify")
 			pruned, err := journalwatch.PruneCorruptJournalFiles(d.Cfg.HostRoot, verifyOut)
 			if pruned > 0 {
-				_, _ = sd.Exec(ctx, "journalctl", "--flush")
+				_, _ = hx.Exec(ctx, hostexec.NSAll, "journalctl", "--flush")
 			}
 			return pruned, err
 		}

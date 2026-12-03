@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
@@ -430,23 +431,23 @@ func (s *Ctr) applyDefaults(c *Config) {
 		s.clock = c.Clock.Now
 	}
 	if s.Exec == nil {
-		sd := c.Systemd
+		hx := c.HostExec
 		s.Exec = func(ctx context.Context, argv ...string) error {
-			if sd == nil {
-				return errors.New("no systemd client wired")
+			if hx == nil {
+				return errors.New("no hostexec runner wired")
 			}
-			_, err := sd.Exec(ctx, argv[0], argv[1:]...)
+			_, err := hx.Exec(ctx, hostexec.NSAll, argv[0], argv[1:]...)
 			return err
 		}
 		s.defaultExecPC = reflect.ValueOf(s.Exec).Pointer()
 	}
 	if s.ExecOut == nil {
-		sd := c.Systemd
+		hx := c.HostExec
 		s.ExecOut = func(ctx context.Context, argv ...string) (string, error) {
-			if sd == nil {
-				return "", errors.New("no systemd client wired")
+			if hx == nil {
+				return "", errors.New("no hostexec runner wired")
 			}
-			return sd.Exec(ctx, argv[0], argv[1:]...)
+			return hx.Exec(ctx, hostexec.NSAll, argv[0], argv[1:]...)
 		}
 		s.defaultOutPC = reflect.ValueOf(s.ExecOut).Pointer()
 	}

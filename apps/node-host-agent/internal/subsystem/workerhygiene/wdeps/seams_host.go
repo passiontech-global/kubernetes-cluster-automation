@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -150,12 +151,12 @@ func (s *Host) applyDefaults(c *Config) {
 		}
 	}
 	if s.JournalAnyFn == nil {
-		sd := c.Systemd
+		hx := c.HostExec
 		s.JournalAnyFn = func(ctx context.Context) (string, error) {
-			if sd == nil {
-				return "", errors.New("no systemd client wired")
+			if hx == nil {
+				return "", errors.New("no hostexec runner wired")
 			}
-			return sd.ExecCombined(ctx,
+			return hx.ExecCombined(ctx, hostexec.NSAll,
 				"journalctl", "-n", "1", "--no-pager")
 		}
 	}
@@ -199,31 +200,32 @@ func (s *Host) applyDefaults(c *Config) {
 		s.DestroyUDPSocketFn = netlinkx.DestroyUDPSocket
 	}
 	if s.DetachLoopFn == nil {
+		hx := c.HostExec
 		s.DetachLoopFn = func(ctx context.Context, devPath string) error {
-			if c.Systemd == nil {
-				return errors.New("workerhygiene: no systemd client for loop detach")
+			if hx == nil {
+				return errors.New("workerhygiene: no hostexec runner for loop detach")
 			}
-			_, err := c.Systemd.ExecBounded(ctx, loopDetachBudget,
+			_, err := hx.ExecBounded(ctx, hostexec.NSAll, loopDetachBudget,
 				"losetup", "-d", "--", devPath)
 			return err
 		}
 	}
 	if s.JournalExecFn == nil {
-		sd := c.Systemd
+		hx := c.HostExec
 		s.JournalExecFn = func(ctx context.Context, args ...string) (string, error) {
-			if sd == nil {
-				return "", errors.New("no systemd client wired")
+			if hx == nil {
+				return "", errors.New("no hostexec runner wired")
 			}
-			return sd.Exec(ctx, "journalctl", args...)
+			return hx.Exec(ctx, hostexec.NSAll, "journalctl", args...)
 		}
 	}
 	if s.HostExecFn == nil {
-		sd := c.Systemd
+		hx := c.HostExec
 		s.HostExecFn = func(ctx context.Context, budget time.Duration, name string, args ...string) (string, error) {
-			if sd == nil {
-				return "", errors.New("no systemd client wired")
+			if hx == nil {
+				return "", errors.New("no hostexec runner wired")
 			}
-			return sd.ExecBounded(ctx, budget, name, args...)
+			return hx.ExecBounded(ctx, hostexec.NSAll, budget, name, args...)
 		}
 	}
 }

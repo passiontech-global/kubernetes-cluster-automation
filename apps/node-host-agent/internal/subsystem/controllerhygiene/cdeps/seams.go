@@ -170,16 +170,13 @@ func (s *Seams) applyDefaults(c *Config) {
 			return syscall.Kill(pid, sig)
 		}
 	}
-	sd := c.Systemd
+	hx := c.HostExec
 	if s.HostExecFn == nil {
-		// Every journalctl/systemctl/ss call lands here — the
-		// scrubArgv env fix (ScrubSystemdEnv parity in argv form;
-		// the seam carries no env slot) and the nsenter wrap to the
-		// HOST systemd/journald/netns both live inside
-		// hostExecCtxBounded.
+		// Every journalctl/host binary call lands here — the env scrub
+		// lives inside hostexec.Config.ScrubSystemdEnv.
 		s.HostExecFn = func(ctx context.Context, combined bool,
 			budget time.Duration, name string, args ...string) (string, error) {
-			return hostExecCtxBounded(ctx, sd, combined, budget,
+			return hostExecCtxBounded(ctx, hx, combined, budget,
 				name, args...)
 		}
 	}

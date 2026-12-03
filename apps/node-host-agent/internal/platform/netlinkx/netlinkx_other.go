@@ -54,3 +54,24 @@ func RouteGetVia(int, net.IP, uint32) (net.IP, error) { return nil, errNotLinux 
 
 // FlushNeighbors refuses off Linux.
 func FlushNeighbors(int, bool, string) (int, error) { return 0, errNotLinux }
+
+// LinkExists refuses off Linux.
+func LinkExists(int, string) (bool, error) { return false, errNotLinux }
+
+// RuleAdd refuses off Linux.
+func RuleAdd(int, netlink.Rule) error { return errNotLinux }
+
+// RuleDel refuses off Linux.
+func RuleDel(int, netlink.Rule) error { return errNotLinux }
+
+// RouteDelHost refuses off Linux.
+func RouteDelHost(int, net.IP, int) error { return errNotLinux }
+
+// RouteReplaceDefault refuses off Linux.
+func RouteReplaceDefault(int, string, net.IP, int) error { return errNotLinux }
+
+// RouteFlushTable refuses off Linux.
+func RouteFlushTable(int, int) error { return errNotLinux }
+
+// RouteTablesForDev refuses off Linux.
+func RouteTablesForDev(int, string) ([]int, error) { return nil, errNotLinux }

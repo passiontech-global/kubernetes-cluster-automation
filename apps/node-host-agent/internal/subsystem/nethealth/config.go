@@ -383,10 +383,10 @@ func (c *Config) applyDefaults() {
 		c.killFn = syscall.Kill
 	}
 	if c.journalExecFn == nil {
-		if c.Systemd != nil {
-			sd := c.Systemd
+		if c.HostExec != nil {
+			hx := c.HostExec
 			c.journalExecFn = func(ctx context.Context, args ...string) (string, error) {
-				return sd.Exec(ctx, "journalctl", args...)
+				return hx.Exec(ctx, hostexec.NSAll, "journalctl", args...)
 			}
 		} else {
 			run := c.runMountCmd

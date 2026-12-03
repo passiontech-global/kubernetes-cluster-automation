@@ -23,7 +23,8 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -126,9 +127,11 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 
 		f := testutil.NewFakeExec()
 		cfg := wdeps.Config{
+			Base: subframe.Base{
+				HostExec: hostexec.New(hostexec.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run}),
+				Clock:    timex.NewCell(func() time.Time { return now }),
+			},
 			CtrSocket: sock,
-			Clock:     timex.NewCell(func() time.Time { return now }),
-			Systemd:   systemd.New(systemd.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run}),
 		}
 		cfg.ApplyDefaults()
 		defer func() {
@@ -173,8 +176,8 @@ func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
 		f := testutil.NewFakeExec()
 		f.On("leases ls", "ID CREATED LABELS\nl-cli 2026-12-01 00:00:00 +0000 UTC -\n")
 		cfg := wdeps.Config{
+			Base:      subframe.Base{HostExec: hostexec.New(hostexec.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run})},
 			CtrSocket: filepath.Join(t.TempDir(), "absent.sock"),
-			Systemd:   systemd.New(systemd.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run}),
 		}
 		cfg.ApplyDefaults()
 		leases, err := cfg.Seams.Ctr.Leases(ctx)

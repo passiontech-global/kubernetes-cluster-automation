@@ -241,9 +241,6 @@ func (c *Config) ApplyDefaults() error {
 	if c.GuardStateDir == "" {
 		c.GuardStateDir = defaultGuardStateDir
 	}
-	if c.Runtime == "" {
-		c.Runtime = detectRuntime()
-	}
 	if c.PGContainer == "" {
 		c.PGContainer = defaultPGContainer
 	}
@@ -317,26 +314,7 @@ func (c *Config) ApplyDefaults() error {
 		c.useCLIOnly = true
 	}
 	if c.Run == nil {
-		c.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-			if len(argv) == 0 {
-				return "", errors.New("kinedb: empty argv")
-			}
-			out, serr, err := hostexec.RunEnv(ctx, env, argv, stdin)
-			// stderr stays out of the returned output — the same
-			// split as etcdmaint's CmdRunner. A psql WARNING or a
-			// "server version" notice on stderr would otherwise
-			// merge into stdout and break the `== "1"` and a|b|c
-			// parsers.
-			serr = strings.TrimSpace(serr)
-			switch {
-			case err != nil && serr != "":
-				return out, fmt.Errorf("%w: %s", err, serr)
-			case serr != "":
-				logger().Debug("kinedb command stderr",
-					"cmd", argv[0], "stderr", serr)
-			}
-			return out, err
-		}
+		c.Run = defaultRun
 	}
 	if c.RunCombined == nil {
 		c.RunCombined = func(ctx context.Context, env, argv []string, _ string) (string, error) {
@@ -346,7 +324,31 @@ func (c *Config) ApplyDefaults() error {
 	if c.StatFSFn == nil {
 		c.StatFSFn = statfsFree
 	}
+	if c.Runtime == "" {
+		c.Runtime = detectRuntime(c.Run)
+	}
 	return nil
+}
+
+func defaultRun(ctx context.Context, env, argv []string, stdin string) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("kinedb: empty argv")
+	}
+	out, serr, err := hostexec.RunEnv(ctx, env, argv, stdin)
+	// stderr stays out of the returned output — the same
+	// split as etcdmaint's CmdRunner. A psql WARNING or a
+	// "server version" notice on stderr would otherwise
+	// merge into stdout and break the `== "1"` and a|b|c
+	// parsers.
+	serr = strings.TrimSpace(serr)
+	switch {
+	case err != nil && serr != "":
+		return out, fmt.Errorf("%w: %s", err, serr)
+	case serr != "":
+		logger().Debug("kinedb command stderr",
+			"cmd", argv[0], "stderr", serr)
+	}
+	return out, err
 }
 
 // statfsFree returns the free-byte ratio of the fs holding path —
@@ -367,7 +369,7 @@ func statfsFree(path string) (float64, error) {
 // detectRuntime chooses between podman and docker. When both are installed, an
 // unused podman (0 containers) must not shadow a running docker stack (e.g.
 // production DB VM 2026-11-26).
-func detectRuntime() string {
+func detectRuntime(run Runner) string {
 	_, podErr := exec.LookPath("podman")
 	_, docErr := exec.LookPath("docker")
 	switch {
@@ -376,7 +378,7 @@ func detectRuntime() string {
 	case podErr != nil && docErr == nil:
 		return "docker"
 	case podErr == nil && docErr == nil:
-		if !runtimeHasContainers("podman") && runtimeHasContainers("docker") {
+		if !runtimeHasContainers(run, "podman") && runtimeHasContainers(run, "docker") {
 			return "docker"
 		}
 		return "podman"
@@ -385,9 +387,12 @@ func detectRuntime() string {
 	}
 }
 
-func runtimeHasContainers(rt string) bool {
+func runtimeHasContainers(run Runner, rt string) bool {
+	if run == nil {
+		run = defaultRun
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, rt, "ps", "-a", "-q").Output()
-	return err == nil && strings.TrimSpace(string(out)) != ""
+	out, err := run(ctx, nil, []string{rt, "ps", "-a", "-q"}, "")
+	return err == nil && strings.TrimSpace(out) != ""
 }

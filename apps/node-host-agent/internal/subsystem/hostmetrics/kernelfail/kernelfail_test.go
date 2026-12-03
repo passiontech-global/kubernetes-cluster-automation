@@ -885,7 +885,10 @@ func TestClockSkewAdjtimexSTANano(t *testing.T) {
 		f := kfixture(t)
 		restarted := false
 		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
-			if strings.Join(argv, " ") == "systemctl restart systemd-timesyncd" {
+			switch strings.Join(argv, " ") {
+			case "systemctl is-active systemd-timesyncd.service":
+				return "active\n", nil
+			case "systemctl restart systemd-timesyncd.service":
 				restarted = true
 			}
 			return "", nil
@@ -930,11 +933,17 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 				return "", errors.New("chronyc not found")
 			case "chronyc makestep":
 				return "", errors.New("chronyc not found")
-			case "systemctl is-active --quiet systemd-timesyncd":
-				return "", isActiveErr
-			case "systemctl is-enabled --quiet systemd-timesyncd":
-				return "", isEnabledErr
-			case "systemctl restart systemd-timesyncd":
+			case "systemctl is-active systemd-timesyncd.service":
+				if isActiveErr != nil {
+					return "inactive\n", isActiveErr
+				}
+				return "active\n", nil
+			case "systemctl is-enabled systemd-timesyncd.service":
+				if isEnabledErr != nil {
+					return "disabled\n", isEnabledErr
+				}
+				return "enabled\n", nil
+			case "systemctl restart systemd-timesyncd.service":
 				return "", restartErr
 			default:
 				t.Fatalf("unexpected RunHostCmd: %v", argv)
@@ -952,8 +961,8 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 			t.Fatal("clock-stepped marker not written after systemd-timesyncd restart")
 		}
 		want := []string{
-			"systemctl is-active --quiet systemd-timesyncd",
-			"systemctl restart systemd-timesyncd",
+			"systemctl is-active systemd-timesyncd.service",
+			"systemctl restart systemd-timesyncd.service",
 		}
 		if strings.Join(cmds, "|") != strings.Join(want, "|") {
 			t.Fatalf("cmds = %v, want %v", cmds, want)
@@ -968,8 +977,8 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 		want := []string{
 			"chronyc tracking",
 			"chronyc makestep",
-			"systemctl is-active --quiet systemd-timesyncd",
-			"systemctl restart systemd-timesyncd",
+			"systemctl is-active systemd-timesyncd.service",
+			"systemctl restart systemd-timesyncd.service",
 		}
 		if strings.Join(cmds, "|") != strings.Join(want, "|") {
 			t.Fatalf("cmds = %v, want %v", cmds, want)
@@ -984,9 +993,9 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 		want := []string{
 			"chronyc tracking",
 			"chronyc makestep",
-			"systemctl is-active --quiet systemd-timesyncd",
-			"systemctl is-enabled --quiet systemd-timesyncd",
-			"systemctl restart systemd-timesyncd",
+			"systemctl is-active systemd-timesyncd.service",
+			"systemctl is-enabled systemd-timesyncd.service",
+			"systemctl restart systemd-timesyncd.service",
 		}
 		if strings.Join(cmds, "|") != strings.Join(want, "|") {
 			t.Fatalf("cmds = %v, want %v", cmds, want)
@@ -1001,8 +1010,8 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 		want := []string{
 			"chronyc tracking",
 			"chronyc makestep",
-			"systemctl is-active --quiet systemd-timesyncd",
-			"systemctl is-enabled --quiet systemd-timesyncd",
+			"systemctl is-active systemd-timesyncd.service",
+			"systemctl is-enabled systemd-timesyncd.service",
 		}
 		if strings.Join(cmds, "|") != strings.Join(want, "|") {
 			t.Fatalf("cmds = %v, want %v", cmds, want)
@@ -1017,8 +1026,8 @@ func TestClockSkewTimesyncdFallback(t *testing.T) {
 		want := []string{
 			"chronyc tracking",
 			"chronyc makestep",
-			"systemctl is-active --quiet systemd-timesyncd",
-			"systemctl restart systemd-timesyncd",
+			"systemctl is-active systemd-timesyncd.service",
+			"systemctl restart systemd-timesyncd.service",
 		}
 		if strings.Join(cmds, "|") != strings.Join(want, "|") {
 			t.Fatalf("cmds = %v, want %v", cmds, want)

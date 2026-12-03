@@ -258,36 +258,26 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 			if procRoot == "" {
 				procRoot = "/proc"
 			}
+			writer := hostexec.SysctlWriter{
+				HostRoot:   r.deps.HostRoot,
+				ProcRoot:   procRoot,
+				RunHostCmd: r.deps.RunHostCmd,
+			}
 			for _, d := range safe {
 				switch d.kind {
 				case driftKindTHP:
-					directPath := filepath.Join(procRoot, "1", "root", "sys", "kernel", "mm", "transparent_hugepage", d.key)
-					if err := hostexec.WriteSysctlDirect(directPath, d.want); err == nil {
-						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
-						continue
-					}
-					if r.deps.HostRoot == "/" {
-						if err := hostexec.WriteSysctlDirect(d.sysfsPath, d.want); err == nil {
-							r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
-							continue
-						}
-					}
-					if out, err := r.deps.RunHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", d.want, d.sysfsPath); err != nil {
+					if err := writer.Write(ctx, d.sysfsPath, d.want); err != nil {
 						logger().Warn("hostmetrics: THP drift heal failed",
-							"key", d.key, "want", d.want, "out", out, "error", err)
+							"key", d.key, "want", d.want, "error", err)
 					} else {
 						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
 					}
 				case driftKindRPFilter:
-					directPath := filepath.Join(procRoot, "1", "root", "proc", "sys", "net", "ipv4", "conf", d.key, "rp_filter")
+					targetPath := filepath.Join(procRoot, "sys", "net", "ipv4", "conf", d.key, "rp_filter")
 					kv := fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", d.key, d.want)
-					if err := hostexec.WriteSysctlDirect(directPath, d.want); err == nil {
-						r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
-						continue
-					}
-					if out, err := r.deps.RunHostCmd(ctx, "sysctl", "-w", kv); err != nil {
+					if err := writer.Write(ctx, targetPath, d.want); err != nil {
 						logger().Warn("hostmetrics: rp_filter drift heal failed",
-							"key", d.key, "want", d.want, "out", out, "error", err)
+							"key", d.key, "want", d.want, "error", err)
 					} else {
 						r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
 					}

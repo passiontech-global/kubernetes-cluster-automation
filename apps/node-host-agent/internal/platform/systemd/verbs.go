@@ -39,7 +39,7 @@ func (c *Client) runVerb(ctx context.Context, dbusFn func(context.Context) error
 	)
 	if dl, ok := ctx.Deadline(); ok {
 		if rem := time.Until(dl); rem > c.cfg.Timeout {
-			out, err = c.ExecBounded(ctx, rem, "systemctl", args...)
+			out, err = c.exec(ctx, rem, false, "systemctl", args...)
 		} else {
 			out, err = c.systemctl(ctx, args...)
 		}
@@ -107,4 +107,22 @@ func (c *Client) ResetFailed(ctx context.Context, unit string) error {
 // DaemonReload mirrors `systemctl daemon-reload`.
 func (c *Client) DaemonReload(ctx context.Context) error {
 	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusDaemonReload(dctx) }, "daemon-reload")
+}
+
+// DisableNow mirrors `systemctl disable --now <units...>`.
+func (c *Client) DisableNow(ctx context.Context, units ...string) error {
+	if len(units) == 0 {
+		return nil
+	}
+	args := append([]string{"disable", "--now"}, units...)
+	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusDisableNow(dctx, units...) }, args...)
+}
+
+// SetProperty mirrors `systemctl set-property <unit> <assignments...>`.
+func (c *Client) SetProperty(ctx context.Context, unit string, assignments ...string) error {
+	if len(assignments) == 0 {
+		return nil
+	}
+	args := append([]string{"set-property", unit}, assignments...)
+	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusSetProperty(dctx, unit, assignments...) }, args...)
 }

@@ -30,6 +30,8 @@
 //	systemctl stop <u>             -> Stop
 //	systemctl reload-or-restart <u> -> ReloadOrRestart
 //	systemctl kill -s <SIG> <u>    -> Signal
+//	systemctl disable --now <u...> -> DisableNow
+//	systemctl set-property <u> <p> -> SetProperty
 //	systemctl daemon-reload        -> DaemonReload
 //	systemctl list-units [pats]    -> ListUnits / ListUnitsByPatterns
 //	journalctl -u <u> --since <s>  -> Journal (shared k0sworker snapshot)
@@ -139,39 +141,6 @@ func (c *Client) Close() {
 	}
 }
 
-// Exec runs an arbitrary host command — systemctl and journalctl are
-// wrapped identically (hostexec.NSAll), and other host binaries
-// (fail2ban-client, ip) share the same nsenter path. ctx is
-// additionally bounded by Config.Timeout.
-func (c *Client) Exec(ctx context.Context, name string, args ...string) (string, error) {
-	return c.exec(ctx, 0, false, name, args...)
-}
-
-// ExecCombined is Exec with the child's STDERR folded into the
-// returned output — for probes whose evidence lives off stdout
-// (journalctl reports corrupt journal files on STDERR; a
-// stdout-only capture makes the "corrupt" substring check dead
-// code). Callers that only want stdout keep Exec — the signature
-// contract is unchanged.
-func (c *Client) ExecCombined(ctx context.Context, name string, args ...string) (string, error) {
-	return c.exec(ctx, 0, true, name, args...)
-}
-
-// ExecBounded is Exec with a per-call budget replacing Config.Timeout
-// — for remediations whose bound is deliberately longer than the
-// shared 30s default (the apiserver wedge gate's `timeout 90
-// systemctl restart`). ctx still bounds the call from above;
-// budget <= 0 falls back to Config.Timeout.
-func (c *Client) ExecBounded(ctx context.Context, budget time.Duration, name string, args ...string) (string, error) {
-	return c.exec(ctx, budget, false, name, args...)
-}
-
-// ExecCombinedBounded is ExecBounded with stderr folded into the
-// returned output — the ExecCombined/ExecBounded pairing.
-func (c *Client) ExecCombinedBounded(ctx context.Context, budget time.Duration, name string, args ...string) (string, error) {
-	return c.exec(ctx, budget, true, name, args...)
-}
-
 // dbusUnavailable reports whether err is a connection-level D-Bus
 // failure — the only class of error worth retrying over the
 // systemctl transport. Unit/job errors must NOT fall back: a
@@ -200,7 +169,7 @@ func (c *Client) exec(ctx context.Context, budget time.Duration, combined bool, 
 }
 
 func (c *Client) systemctl(ctx context.Context, args ...string) (string, error) {
-	return c.Exec(ctx, "systemctl", args...)
+	return c.exec(ctx, 0, false, "systemctl", args...)
 }
 
 // Active mirrors `systemctl is-active <unit>`: true only on literal

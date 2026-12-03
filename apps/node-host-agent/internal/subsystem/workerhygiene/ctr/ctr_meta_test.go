@@ -271,7 +271,7 @@ func TestCtrMetaGatesAndStatlessShim(t *testing.T) {
 	// No systemd client → the journal half is skipped entirely: the
 	// inconclusive line count must not grow on the next round.
 	before := strings.Count(e.LogLines(t), "journal half inconclusive")
-	e.H.Cfg.Systemd = nil
+	e.H.Cfg.HostExec = nil
 	c.Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce:     func() []int { return nil },
 		WorkerActive: true,

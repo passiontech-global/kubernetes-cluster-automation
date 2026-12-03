@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -110,9 +111,9 @@ func (c *CtrMetaCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				return out, nil
 			}
-		} else if c.d.Cfg.Systemd != nil {
+		} else if c.d.Cfg.HostExec != nil {
 			journalFn = func(ctx context.Context) (string, error) {
-				return c.d.Cfg.Systemd.ExecCombined(ctx, "journalctl",
+				return c.d.Cfg.HostExec.ExecCombined(ctx, hostexec.NSAll, "journalctl",
 					"-u", "k0sworker.service", "-u", "containerd.service",
 					"--since", ctrMetaJournalWindow, "--no-pager")
 			}

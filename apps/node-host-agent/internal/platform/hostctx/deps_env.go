@@ -10,6 +10,7 @@ package hostctx
 
 import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -39,6 +40,9 @@ type EnvParams struct {
 	// Systemd is the shared host-systemd client the caller builds
 	// for HostRoot — spliced straight through into Deps.Systemd.
 	Systemd *systemd.Client
+	// HostExec is the shared host-command runner the caller builds
+	// for HostRoot — spliced straight through into Deps.HostExec.
+	HostExec *hostexec.Runner
 }
 
 // DepsFromEnv resolves the shared watchdog/host context the same way
@@ -104,6 +108,7 @@ func DepsFromEnv(p EnvParams) Deps {
 		HostPath:    hostPath,
 		HostRoot:    p.HostRoot,
 		Systemd:     p.Systemd,
+		HostExec:    p.HostExec,
 		JournalDirs: journalDirs,
 		JournalUnreadableNeeded: envx.Int(
 			envnames.EnvJournalUnreadableNeeded, 5),

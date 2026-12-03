@@ -1,0 +1,148 @@
+//go:build linux
+
+// route_ops_linux.go — policy-rule and route-table operations in pid's
+// netns (netlinkx replacements for hostconfig's `ip rule` / `ip route` /
+// `ip link` shell-outs).
+package netlinkx
+
+import (
+	"errors"
+	"fmt"
+	"net"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// LinkExists reports whether a network interface named name exists in
+// pid's network namespace.
+func LinkExists(pid int, name string) (bool, error) {
+	exists := false
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		_, lerr := h.LinkByName(name)
+		if lerr != nil {
+			var notFound netlink.LinkNotFoundError
+			if errors.As(lerr, &notFound) {
+				return nil
+			}
+			return lerr
+		}
+		exists = true
+		return nil
+	})
+	return exists, err
+}
+
+// RuleAdd installs a policy routing rule in pid's netns (ignoring EEXIST).
+func RuleAdd(pid int, rule netlink.Rule) error {
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		err := h.RuleAdd(&rule)
+		if errors.Is(err, unix.EEXIST) {
+			return nil
+		}
+		return err
+	})
+}
+
+// RuleDel deletes a policy routing rule in pid's netns (ignoring ENOENT).
+func RuleDel(pid int, rule netlink.Rule) error {
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		err := h.RuleDel(&rule)
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		return err
+	})
+}
+
+// RouteDelHost deletes a /32 host route in table from pid's netns.
+func RouteDelHost(pid int, dst net.IP, table int) error {
+	ip4 := dst.To4()
+	if ip4 == nil {
+		return fmt.Errorf("route del host: invalid IPv4 %v", dst)
+	}
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		err := h.RouteDel(&netlink.Route{
+			Dst:   &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)},
+			Table: table,
+		})
+		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	})
+}
+
+// RouteReplaceDefault replaces the IPv4 default route in table via dev with src.
+func RouteReplaceDefault(pid int, dev string, src net.IP, table int) error {
+	ip4 := src.To4()
+	if ip4 == nil {
+		return fmt.Errorf("route replace default: invalid IPv4 src %v", src)
+	}
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		link, lerr := h.LinkByName(dev)
+		if lerr != nil {
+			return lerr
+		}
+		return h.RouteReplace(&netlink.Route{
+			LinkIndex: link.Attrs().Index,
+			Src:       ip4,
+			Table:     table,
+			Scope:     netlink.SCOPE_LINK,
+		})
+	})
+}
+
+// RouteFlushTable deletes all IPv4 routes in table from pid's netns.
+func RouteFlushTable(pid int, table int) error {
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+		if rerr != nil {
+			return rerr
+		}
+		var firstErr error
+		for i := range routes {
+			if derr := h.RouteDel(&routes[i]); derr != nil &&
+				!errors.Is(derr, unix.ESRCH) && !errors.Is(derr, unix.ENOENT) &&
+				firstErr == nil {
+				firstErr = derr
+			}
+		}
+		return firstErr
+	})
+}
+
+// RouteTablesForDev returns the sorted unique IPv4 routing table IDs
+// containing routes out of dev in pid's netns.
+func RouteTablesForDev(pid int, dev string) ([]int, error) {
+	var tables []int
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		link, lerr := h.LinkByName(dev)
+		if lerr != nil {
+			var notFound netlink.LinkNotFoundError
+			if errors.As(lerr, &notFound) {
+				return nil
+			}
+			return lerr
+		}
+		routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{
+				Table:     unix.RT_TABLE_UNSPEC,
+				LinkIndex: link.Attrs().Index,
+			},
+			netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+		if rerr != nil {
+			return rerr
+		}
+		seen := map[int]bool{}
+		for i := range routes {
+			if !seen[routes[i].Table] {
+				seen[routes[i].Table] = true
+				tables = append(tables, routes[i].Table)
+			}
+		}
+		return nil
+	})
+	return tables, err
+}

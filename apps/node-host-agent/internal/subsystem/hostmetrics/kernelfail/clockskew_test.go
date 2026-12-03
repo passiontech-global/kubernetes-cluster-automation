@@ -199,9 +199,9 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 				return "       Server: 162.159.200.1 (time.cloudflare.com)\n" +
 					"       Offset: -7.803s\n" +
 					" Packet count: 9\n", nil
-			case "systemctl is-active --quiet systemd-timesyncd":
-				return "", nil
-			case "systemctl restart systemd-timesyncd":
+			case "systemctl is-active systemd-timesyncd.service":
+				return "active\n", nil
+			case "systemctl restart systemd-timesyncd.service":
 				restarted++
 				return "", nil
 			default:
@@ -234,9 +234,9 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 			switch strings.Join(argv, " ") {
 			case "timedatectl timesync-status":
 				return "       Server: n/a\nPoll interval: 0\n Packet count: 0\n", nil
-			case "systemctl is-active --quiet systemd-timesyncd":
-				return "", nil
-			case "systemctl restart systemd-timesyncd":
+			case "systemctl is-active systemd-timesyncd.service":
+				return "active\n", nil
+			case "systemctl restart systemd-timesyncd.service":
 				restarted = true
 				return "", nil
 			default:

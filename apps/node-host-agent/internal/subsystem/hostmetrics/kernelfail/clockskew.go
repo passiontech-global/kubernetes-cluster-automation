@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 // clockSkew thresholds (clock-skew): makestep fires above 0.5s or
@@ -372,35 +373,35 @@ func (r *Runner) checkClockSkew(ctx context.Context) {
 			const timesyncdUnit = "systemd-timesyncd.service"
 			var (
 				timesyncdManaged bool
-				rout             string
 				rerr             error
 			)
-			if r.deps.Systemd != nil {
-				act, aerr := r.deps.Systemd.Active(ctx, timesyncdUnit)
+			sd := r.deps.Systemd
+			if sd == nil && r.deps.RunHostCmd != nil {
+				run := r.deps.RunHostCmd
+				sd = systemd.New(systemd.Config{
+					HostRoot: "/",
+					RunCmd: func(ctx context.Context, argv []string) (string, error) {
+						return run(ctx, argv...)
+					},
+				})
+				defer sd.Close()
+			}
+			if sd != nil {
+				act, aerr := sd.Active(ctx, timesyncdUnit)
 				timesyncdManaged = aerr == nil && act
 				if !timesyncdManaged {
-					en, eerr := r.deps.Systemd.Enabled(ctx, timesyncdUnit)
+					en, eerr := sd.Enabled(ctx, timesyncdUnit)
 					timesyncdManaged = eerr == nil && en
 				}
 				if timesyncdManaged {
-					rerr = r.deps.Systemd.Restart(ctx, timesyncdUnit)
-				}
-			} else {
-				_, actErr := r.deps.RunHostCmd(ctx, "systemctl", "is-active", "--quiet", "systemd-timesyncd")
-				timesyncdManaged = actErr == nil
-				if !timesyncdManaged {
-					_, enErr := r.deps.RunHostCmd(ctx, "systemctl", "is-enabled", "--quiet", "systemd-timesyncd")
-					timesyncdManaged = enErr == nil
-				}
-				if timesyncdManaged {
-					rout, rerr = r.deps.RunHostCmd(ctx, "systemctl", "restart", "systemd-timesyncd")
+					rerr = sd.Restart(ctx, timesyncdUnit)
 				}
 			}
 			if timesyncdManaged {
 				if rerr != nil {
 					attrs := []any{
 						"triedChronyc", triedChrony,
-						"restartError", rerr, "restartOut", strings.TrimSpace(rout),
+						"restartError", rerr,
 					}
 					if triedChrony {
 						attrs = append(attrs, "chronycError", err, "chronycOut", strings.TrimSpace(out))

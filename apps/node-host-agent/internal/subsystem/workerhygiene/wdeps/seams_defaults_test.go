@@ -13,6 +13,7 @@ import (
 
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -83,8 +84,14 @@ func TestApplyDefaultsSystemdDelegation(t *testing.T) {
 		RunCmd:         f.Run,
 		RunCmdCombined: f.Run,
 	})
+	hx := hostexec.New(hostexec.Config{
+		HostRoot:       "/",
+		RunCmd:         f.Run,
+		RunCmdCombined: f.Run,
+	})
 	var cfg wdeps.Config
 	cfg.Systemd = sd
+	cfg.HostExec = hx
 	cfg.ApplyDefaults()
 	ctx := context.Background()
 
@@ -138,8 +145,8 @@ func TestApplyDefaultsSystemdDelegation(t *testing.T) {
 		t.Fatalf("host-exec argv wrong: %s", f.Joined())
 	}
 
-	// Cilium.WGDump → sd.Exec("wg","show","cilium_wg0","dump").
-	if out, err = cfg.Seams.Cilium.WGDump(ctx, sd); err != nil ||
+	// Cilium.WGDump → hx.Exec(ctx, hostexec.NSAll, "wg","show","cilium_wg0","dump").
+	if out, err = cfg.Seams.Cilium.WGDump(ctx, hx); err != nil ||
 		out != "WG-DUMP\n" {
 		t.Fatalf("WGDump = %q,%v", out, err)
 	}

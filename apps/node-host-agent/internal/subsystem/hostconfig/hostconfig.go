@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
@@ -131,6 +133,20 @@ type Config struct {
 	// defaults to netlinkx.RouteGetVia(1, ...); fake Runners stay on
 	// the CLI seam unless explicitly set.
 	RouteGetViaFn func(dst net.IP, mark uint32) (net.IP, error)
+	// NebulaNetlink holds the netlinkx rule/route/link operations
+	// nebulaRouting and groupNebula's disable path use in place of
+	// `ip`/`sh -c` shells. Nil on production Runners defaults to
+	// PID-1 netlinkx calls; fake Runners keep nil unless set in tests.
+	NebulaNetlink *NebulaNetlink
+	// ResolveHostFn resolves a hostname to IP addresses in the host
+	// network namespace — the in-process replacement for `getent ahosts`.
+	// Nil -> <HostRoot>/etc/hosts lookup followed by net.DefaultResolver
+	// inside PID 1's netns (when HostRoot != "/").
+	ResolveHostFn func(ctx context.Context, name string) ([]string, error)
+	// AdjtimexFn probes kernel clock sync status (`STA_UNSYNC` /
+	// `TIME_ERROR`) — in-process replacement for `timedatectl show -p NTPSynchronized`.
+	// Nil on production Runners defaults to unix.Adjtimex.
+	AdjtimexFn func(tx *unix.Timex) (int, error)
 	// DownloadDir caches fetched archives (nebula/coredns/haproxy deb).
 	DownloadDir string
 	// Standalone marks the on-host systemd deployment (hub/infra/API-LB
@@ -146,6 +162,20 @@ type Config struct {
 	// Coord checks cluster maintenance windows before retry heals (e.g.
 	// Nebula SIGHUP reload retry). Nil in standalone mode / unit tests.
 	Coord *nodecoord.Coord
+}
+
+// NebulaNetlink parameterizes PID-1 netlink rule/route/link calls for
+// nebula overlay routing and teardown so tests can swap an in-memory
+// implementation.
+type NebulaNetlink struct {
+	LinkExists          func(name string) (bool, error)
+	Rules               func() ([]netlinkx.Rule, error)
+	RuleAdd             func(rule netlinkx.Rule) error
+	RuleDel             func(rule netlinkx.Rule) error
+	RouteDelHost        func(dst net.IP, table int) error
+	RouteReplaceDefault func(dev string, src net.IP, table int) error
+	RouteFlushTable     func(table int) error
+	RouteTablesForDev   func(dev string) ([]int, error)
 }
 
 func (c *Config) applyDefaults() {
@@ -166,6 +196,14 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Runner == nil {
 		c.Runner = NsenterRunner{}
+	}
+	if c.ProcRoot == "" {
+		switch c.Runner.(type) {
+		case NsenterRunner, DirectRunner:
+			c.ProcRoot = "/proc"
+		default:
+			c.ProcRoot = filepath.Join(c.HostRoot, "proc")
+		}
 	}
 	if c.TCPProbe == nil {
 		c.TCPProbe = func(ctx context.Context, addr string, timeout time.Duration) error {
@@ -213,6 +251,49 @@ func (c *Config) applyDefaults() {
 			c.RouteGetViaFn = func(dst net.IP, mark uint32) (net.IP, error) {
 				return netlinkx.RouteGetVia(1, dst, mark)
 			}
+		}
+	}
+	if c.NebulaNetlink == nil {
+		switch c.Runner.(type) {
+		case NsenterRunner, DirectRunner:
+			c.NebulaNetlink = &NebulaNetlink{
+				LinkExists: func(name string) (bool, error) {
+					return netlinkx.LinkExists(1, name)
+				},
+				Rules: func() ([]netlinkx.Rule, error) {
+					return netlinkx.Rules(1)
+				},
+				RuleAdd: func(rule netlinkx.Rule) error {
+					return netlinkx.RuleAdd(1, rule)
+				},
+				RuleDel: func(rule netlinkx.Rule) error {
+					return netlinkx.RuleDel(1, rule)
+				},
+				RouteDelHost: func(dst net.IP, table int) error {
+					return netlinkx.RouteDelHost(1, dst, table)
+				},
+				RouteReplaceDefault: func(dev string, src net.IP, table int) error {
+					return netlinkx.RouteReplaceDefault(1, dev, src, table)
+				},
+				RouteFlushTable: func(table int) error {
+					return netlinkx.RouteFlushTable(1, table)
+				},
+				RouteTablesForDev: func(dev string) ([]int, error) {
+					return netlinkx.RouteTablesForDev(1, dev)
+				},
+			}
+		}
+	}
+	if c.ResolveHostFn == nil {
+		hostRoot := c.HostRoot
+		c.ResolveHostFn = func(ctx context.Context, name string) ([]string, error) {
+			return resolveHostAHosts(ctx, hostRoot, name)
+		}
+	}
+	if c.AdjtimexFn == nil {
+		switch c.Runner.(type) {
+		case NsenterRunner, DirectRunner:
+			c.AdjtimexFn = unix.Adjtimex
 		}
 	}
 	if c.Clock == nil {

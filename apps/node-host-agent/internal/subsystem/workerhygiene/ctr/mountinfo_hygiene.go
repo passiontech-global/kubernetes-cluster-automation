@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -449,13 +450,13 @@ func taskDirListed(root, id string) bool {
 // mount namespace. No systemd client (tests/nil) or a failed umount
 // keeps the orphan (and the marker) for the next cycle.
 func (c *MountinfoCheck) umountOrphan(ctx context.Context, mount string) bool {
-	if c.d.Cfg.Systemd == nil {
+	if c.d.Cfg.HostExec == nil {
 		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: mountinfo-hygiene orphan %s confirmed but no systemd client — skip umount",
+			"suspect: mountinfo-hygiene orphan %s confirmed but no hostexec runner — skip umount",
 			mount))
 		return false
 	}
-	out, err := c.d.Cfg.Systemd.Exec(ctx, "umount", "-l", mount)
+	out, err := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", mount)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: mountinfo-hygiene umount -l %s failed: %v (%s)",

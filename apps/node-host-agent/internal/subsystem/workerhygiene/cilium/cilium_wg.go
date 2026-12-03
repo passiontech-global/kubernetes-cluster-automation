@@ -251,7 +251,7 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// zombie peers (tx flowing, rx dead, stale/no handshake) can be
 	// excluded from the healthy count. The dump exec failing keeps
 	// the cilium-wg-peer-gc allowed-ips count path (backward compatibility).
-	peers, dumpErr := c.d.Cfg.Seams.Cilium.WGDumpPeers(ctx, c.d.Cfg.Systemd)
+	peers, dumpErr := c.d.Cfg.Seams.Cilium.WGDumpPeers(ctx, c.d.Cfg.HostExec)
 	if dumpErr != nil {
 		peers = nil
 	}
@@ -277,7 +277,7 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		c.prunePeers(seen)
 	} else {
-		actual, err = c.d.Cfg.Seams.Cilium.WGAllowedIPs(ctx, c.d.Cfg.Systemd)
+		actual, err = c.d.Cfg.Seams.Cilium.WGAllowedIPs(ctx, c.d.Cfg.HostExec)
 	}
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(

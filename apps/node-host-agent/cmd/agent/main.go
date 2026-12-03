@@ -60,6 +60,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/agent"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
@@ -175,6 +176,8 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 	// argv prefix the exec wrappers used to pay a fork for.
 	sdClient := systemd.New(systemd.Config{HostRoot: hostRoot,
 		ScrubSystemdEnv: true})
+	hostRunner := hostexec.New(hostexec.Config{HostRoot: hostRoot,
+		ScrubSystemdEnv: true})
 
 	// One clientset for the whole process: each NewForConfig builds
 	// its own http.Transport + TLS pool, so sweeper, workerhygiene
@@ -217,6 +220,7 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 		HostRoot: hostRoot,
 		NodeName: cfg.NodeName,
 		Systemd:  sdClient,
+		HostExec: hostRunner,
 	})
 
 	// Guarantee reboot detection and boot-scoped latch cleanup finish

@@ -792,14 +792,14 @@ func TestDetectRuntimePrefersActiveDockerOverEmptyPodman(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if got := detectRuntime(); got != "docker" {
+	if got := detectRuntime(nil); got != "docker" {
 		t.Fatalf("detectRuntime()=%q want docker when podman has 0 containers", got)
 	}
 	// If podman has containers too, podman remains preferred.
 	if err := os.WriteFile(podman, []byte("#!/bin/sh\necho def456\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := detectRuntime(); got != "podman" {
+	if got := detectRuntime(nil); got != "podman" {
 		t.Fatalf("detectRuntime()=%q want podman when podman has containers", got)
 	}
 }

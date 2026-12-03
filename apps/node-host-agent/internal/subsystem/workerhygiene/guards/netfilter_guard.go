@@ -50,6 +50,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -486,14 +487,14 @@ func (c *NetfilterGuardCheck) probeLegacyRules(ctx context.Context) {
 		c.d.Series.IPTablesLegacyLeakedRules = 0
 		return
 	}
-	if c.d.Cfg.Systemd == nil {
+	if c.d.Cfg.HostExec == nil {
 		return
 	}
 	timeout := time.Duration(c.d.Cfg.Wave2.NetfilterGuardCmdTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	out, err := c.d.Cfg.Systemd.ExecBounded(ctx, timeout, "iptables-legacy-save")
+	out, err := c.d.Cfg.HostExec.ExecBounded(ctx, hostexec.NSAll, timeout, "iptables-legacy-save")
 	if err != nil {
 		return // inconclusive — keep the last good gauge
 	}

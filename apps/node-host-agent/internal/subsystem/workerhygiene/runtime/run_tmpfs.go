@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -85,8 +86,8 @@ func (c *RunTmpfsCheck) runTmpfsGuard(ctx context.Context) bool {
 	// nsenter-wrapped to the host namespaces, so JournalVacuumDir
 	// is the HOST view (/run/log/journal), not the container's
 	// /host/ path.
-	if sd := c.d.Cfg.Systemd; sd != nil {
-		if _, err := sd.Exec(ctx, "journalctl",
+	if hx := c.d.Cfg.HostExec; hx != nil {
+		if _, err := hx.Exec(ctx, hostexec.NSAll, "journalctl",
 			"--directory="+c.d.Cfg.Disk.JournalVacuumDir,
 			"--vacuum-size=16M"); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 // Cilium holds the Cilium agent unix-API seams — UnixGet (shared read
@@ -29,8 +29,8 @@ type Cilium struct {
 	// WGDump returns the raw `wg show cilium_wg0 dump` output —
 	// the zombie-peer evidence source (TSV: one interface
 	// line, then one 8-column line per peer). Seam (default execs
-	// wg through the systemd client).
-	WGDump func(ctx context.Context, sd *systemd.Client) (string, error)
+	// wg through the hostexec runner).
+	WGDump func(ctx context.Context, hx *hostexec.Runner) (string, error)
 	// MonotonicNow supplies "now" to the per-peer zombie state
 	// machine — seam so tests drive cycles (default time.Now).
 	MonotonicNow func() time.Time
@@ -38,14 +38,14 @@ type Cilium struct {
 
 // WGAllowedIPs returns how many cilium_wg0 peers carry a real
 // allowed-ips set — `wg show cilium_wg0 allowed-ips` through the
-// systemd exec wrapper (sd is Config.Systemd), ParseWGAllowedIPs'd
+// hostexec runner (hx is Config.HostExec), ParseWGAllowedIPs'd
 // (peers at "(none)" are wiped). The cilium-wg-peer-gc check's derived read —
-// tests drive it through the systemd exec fake.
-func (s *Cilium) WGAllowedIPs(ctx context.Context, sd *systemd.Client) (int, error) {
-	if sd == nil {
-		return 0, errors.New("no systemd client wired")
+// tests drive it through the hostexec fake.
+func (s *Cilium) WGAllowedIPs(ctx context.Context, hx *hostexec.Runner) (int, error) {
+	if hx == nil {
+		return 0, errors.New("no hostexec runner wired")
 	}
-	out, err := sd.Exec(ctx, "wg", "show", "cilium_wg0", "allowed-ips")
+	out, err := hx.Exec(ctx, hostexec.NSAll, "wg", "show", "cilium_wg0", "allowed-ips")
 	if err != nil {
 		return 0, err
 	}
@@ -64,8 +64,8 @@ type WGDumpPeer struct {
 // WGDumpPeers returns the parsed cilium_wg0 dump peer rows — the
 // Zombie-peer read. Derived over the WGDump seam so tests
 // stub the one exec.
-func (s *Cilium) WGDumpPeers(ctx context.Context, sd *systemd.Client) ([]WGDumpPeer, error) {
-	out, err := s.WGDump(ctx, sd)
+func (s *Cilium) WGDumpPeers(ctx context.Context, hx *hostexec.Runner) ([]WGDumpPeer, error) {
+	out, err := s.WGDump(ctx, hx)
 	if err != nil {
 		return nil, err
 	}
@@ -139,11 +139,11 @@ func (s *Cilium) applyDefaults(_ *Config) {
 		s.UnixDelete = probee.UnixDelete
 	}
 	if s.WGDump == nil {
-		s.WGDump = func(ctx context.Context, sd *systemd.Client) (string, error) {
-			if sd == nil {
-				return "", errors.New("no systemd client wired")
+		s.WGDump = func(ctx context.Context, hx *hostexec.Runner) (string, error) {
+			if hx == nil {
+				return "", errors.New("no hostexec runner wired")
 			}
-			return sd.Exec(ctx, "wg", "show", "cilium_wg0", "dump")
+			return hx.Exec(ctx, hostexec.NSAll, "wg", "show", "cilium_wg0", "dump")
 		}
 	}
 	if s.MonotonicNow == nil {

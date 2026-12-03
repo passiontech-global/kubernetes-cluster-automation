@@ -13,6 +13,7 @@ package hostctx
 
 import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -65,6 +66,10 @@ type Deps struct {
 	// consumers degrade to "no systemd client wired" and the
 	// dependent checks no-op/log-degrade.
 	Systemd *systemd.Client
+	// HostExec is the shared host-command runner for non-systemd
+	// binaries (journalctl, umount, losetup, iptables-legacy-save,
+	// loginctl, k0s ctr, wg) — may be nil in unit tests.
+	HostExec *hostexec.Runner
 	// JournalDirs / JournalUnreadableNeeded are the shared
 	// journald blindness-detector inputs — the storage dirs are the
 	// "journald is installed" witness.

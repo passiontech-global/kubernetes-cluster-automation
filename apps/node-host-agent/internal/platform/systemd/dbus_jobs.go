@@ -10,7 +10,10 @@ package systemd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	sdbus "github.com/coreos/go-systemd/v22/dbus"
@@ -204,6 +207,117 @@ func (b *dbusBackend) dbusResetFailed(ctx context.Context, unit string) error {
 				errDBusUnavailable, unit, err)
 		}
 		return fmt.Errorf("dbus reset-failed %s: %w", unit, err)
+	}
+	return nil
+}
+
+// dbusDisableNow mirrors `systemctl disable --now <units...>`.
+func (b *dbusBackend) dbusDisableNow(ctx context.Context, units ...string) error {
+	if len(units) == 0 {
+		return nil
+	}
+	conn, err := b.systemConn(ctx)
+	if err != nil {
+		return err
+	}
+	norm := make([]string, len(units))
+	for i, u := range units {
+		norm[i] = normalizeUnit(u)
+	}
+	if _, err := conn.DisableUnitFilesContext(ctx, norm, false); err != nil {
+		if isTransportDead(err) {
+			b.dropConn(conn)
+			return fmt.Errorf("%w: dbus disable %v: %w",
+				errDBusUnavailable, norm, err)
+		}
+		return fmt.Errorf("dbus disable %v: %w", norm, err)
+	}
+	var stopErrs []error
+	for _, u := range norm {
+		if err := b.dbusJob(ctx, u, "stop"); err != nil {
+			if errors.Is(err, errDBusUnavailable) {
+				return err
+			}
+			if isNotFoundErr(err) {
+				continue
+			}
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	return errors.Join(stopErrs...)
+}
+
+// parsePropertyAssignments maps `systemctl set-property` KEY=VALUE strings
+// onto systemd D-Bus properties. Unrecognized properties return
+// errDBusUnavailable so runVerb falls back to the CLI cleanly.
+func parsePropertyAssignments(assignments []string) ([]sdbus.Property, error) {
+	props := make([]sdbus.Property, 0, len(assignments))
+	for _, a := range assignments {
+		key, val, ok := strings.Cut(a, "=")
+		if !ok {
+			return nil, fmt.Errorf("%w: dbus set-property malformed %q", errDBusUnavailable, a)
+		}
+		switch key {
+		case "CPUWeight":
+			if val == "" {
+				props = append(props, sdbus.Property{
+					Name:  "CPUWeight",
+					Value: godbus.MakeVariant(uint64(math.MaxUint64)),
+				})
+				continue
+			}
+			n, err := strconv.ParseUint(val, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: dbus set-property CPUWeight %q: %w", errDBusUnavailable, val, err)
+			}
+			props = append(props, sdbus.Property{
+				Name:  "CPUWeight",
+				Value: godbus.MakeVariant(n),
+			})
+		case "CPUQuota":
+			if val == "" || strings.EqualFold(val, "infinity") {
+				props = append(props, sdbus.Property{
+					Name:  "CPUQuotaPerSecUSec",
+					Value: godbus.MakeVariant(uint64(math.MaxUint64)),
+				})
+				continue
+			}
+			pctStr, hasPct := strings.CutSuffix(val, "%")
+			if !hasPct {
+				return nil, fmt.Errorf("%w: dbus set-property CPUQuota %q", errDBusUnavailable, val)
+			}
+			pct, err := strconv.ParseFloat(pctStr, 64)
+			if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 {
+				return nil, fmt.Errorf("%w: dbus set-property CPUQuota %q", errDBusUnavailable, val)
+			}
+			props = append(props, sdbus.Property{
+				Name:  "CPUQuotaPerSecUSec",
+				Value: godbus.MakeVariant(uint64(math.Round(pct * 10000))),
+			})
+		default:
+			return nil, fmt.Errorf("%w: dbus set-property unsupported %q", errDBusUnavailable, a)
+		}
+	}
+	return props, nil
+}
+
+// dbusSetProperty mirrors `systemctl set-property <unit> <assignments...>`.
+func (b *dbusBackend) dbusSetProperty(ctx context.Context, unit string, assignments ...string) error {
+	props, err := parsePropertyAssignments(assignments)
+	if err != nil {
+		return err
+	}
+	conn, err := b.systemConn(ctx)
+	if err != nil {
+		return err
+	}
+	if err := conn.SetUnitPropertiesContext(ctx, normalizeUnit(unit), false, props...); err != nil {
+		if isTransportDead(err) {
+			b.dropConn(conn)
+			return fmt.Errorf("%w: dbus set-property %s: %w",
+				errDBusUnavailable, unit, err)
+		}
+		return fmt.Errorf("dbus set-property %s: %w", unit, err)
 	}
 	return nil
 }

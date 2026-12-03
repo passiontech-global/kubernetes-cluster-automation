@@ -55,10 +55,10 @@ func TestConvergeTHPDefaultsAndIdempotency(t *testing.T) {
 	if len(sr.CallsMatching("systemd-tmpfiles --create "+thpTmpfilesPath)) != 1 {
 		t.Fatalf("expected 1 systemd-tmpfiles call, got %v", sr.Calls())
 	}
-	if len(sr.CallsMatching("printf '%s\\n' 'madvise' > "+thpEnabledPath)) != 1 {
+	if len(sr.CallsMatching("madvise "+thpEnabledPath)) != 1 {
 		t.Fatalf("expected enabled sysfs write call, got %v", sr.Calls())
 	}
-	if len(sr.CallsMatching("printf '%s\\n' 'defer+madvise' > "+thpDefragPath)) != 1 {
+	if len(sr.CallsMatching("defer+madvise "+thpDefragPath)) != 1 {
 		t.Fatalf("expected defrag sysfs write call, got %v", sr.Calls())
 	}
 	if got := promtestutil.ToFloat64(r.actions.WithLabelValues("thp:enabled")); got != 1 {
@@ -109,8 +109,8 @@ func TestConvergeTHPOverridePrecedence(t *testing.T) {
 		!strings.Contains(tf, "w "+thpDefragPath+" - - - - madvise") {
 		t.Fatalf("vars override tmpfiles wrong:\n%s", tf)
 	}
-	if len(sr.CallsMatching("printf '%s\\n' 'never' > "+thpEnabledPath)) != 1 ||
-		len(sr.CallsMatching("printf '%s\\n' 'madvise' > "+thpDefragPath)) != 1 {
+	if len(sr.CallsMatching("never "+thpEnabledPath)) != 1 ||
+		len(sr.CallsMatching("madvise "+thpDefragPath)) != 1 {
 		t.Fatalf("vars override sysfs writes wrong: %v", sr.Calls())
 	}
 
@@ -142,8 +142,8 @@ func TestConvergeTHPOverridePrecedence(t *testing.T) {
 		!strings.Contains(tf2, "w "+thpDefragPath+" - - - - never") {
 		t.Fatalf("config override tmpfiles wrong:\n%s", tf2)
 	}
-	if len(sr2.CallsMatching("printf '%s\\n' 'always' > "+thpEnabledPath)) != 1 ||
-		len(sr2.CallsMatching("printf '%s\\n' 'never' > "+thpDefragPath)) != 1 {
+	if len(sr2.CallsMatching("always "+thpEnabledPath)) != 1 ||
+		len(sr2.CallsMatching("never "+thpDefragPath)) != 1 {
 		t.Fatalf("config override sysfs writes wrong: %v", sr2.Calls())
 	}
 }

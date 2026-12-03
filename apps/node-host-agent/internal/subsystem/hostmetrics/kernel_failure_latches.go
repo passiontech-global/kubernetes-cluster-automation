@@ -67,6 +67,8 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		OpenEBSLocalDir:  c.cfg.OpenEBSLocalDir,
 		Store:            c.state,
 		Systemd:          c.cfg.Systemd,
+		Watchdog:         c.cfg.Watchdog,
+		WatchdogSrc:      c.cfg.WatchdogSrc,
 		Clock:            c.cfg.Clock,
 		TickInterval:     c.cfg.LatchInterval,
 		Adjtimex: func(tx *unix.Timex) (int, error) {

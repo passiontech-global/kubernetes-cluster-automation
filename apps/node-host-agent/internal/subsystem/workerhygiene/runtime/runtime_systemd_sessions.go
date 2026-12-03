@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -252,7 +253,8 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchSystemdSessionBloat, fmt.Sprintf(
 		"abandoned=%d dbus_latency=%.2fs", len(stale), latency))
-	if sd == nil || probeTimedOut || c.d.HoldLocalAction(ctx) {
+	hx := c.d.Cfg.HostExec
+	if hx == nil || probeTimedOut || c.d.HoldLocalAction(ctx) {
 		// No host exec wired, PID1 is frozen, or maintenance hold —
 		// evidence + latch only; skip loginctl/systemctl mutations.
 		c.d.CycleResult(wdeps.CheckSystemdSessions, "ok")
@@ -263,7 +265,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if reaped >= systemdSessionMaxTerminate {
 			break
 		}
-		if _, err := sd.Exec(ctx, "loginctl", "terminate-session", id); err != nil {
+		if _, err := hx.Exec(ctx, hostexec.NSAll, "loginctl", "terminate-session", id); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: systemd-session-hygiene terminate-session %s failed: %v",
 				id, err))
@@ -279,7 +281,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			Add(float64(reaped))
 	}
 	if c.d.State.RateTrySpend("last-systemd-reset-failed", systemdResetFailedInterval) {
-		if _, err := sd.Exec(ctx, "systemctl", "reset-failed"); err != nil {
+		if _, err := hx.Exec(ctx, hostexec.NSAll, "systemctl", "reset-failed"); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: systemd-session-hygiene reset-failed failed: %v", err))
 		} else {

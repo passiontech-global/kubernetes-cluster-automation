@@ -28,7 +28,7 @@ func (c *cyc) groupAPILB() {
 	if !c.vb("api_lb_enabled") {
 		// rollback: unpin (BOTH marker styles) + stop/disable; cfg/unit
 		// files stay on disk for re-enable (ansible parity).
-		_, _ = r.run(ctx, "systemctl", "disable", "--now", "api-local-lb.service")
+		_ = r.sysd().DisableNow(ctx, "api-local-lb.service")
 		c.unpinHosts()
 		return
 	}
@@ -114,7 +114,7 @@ func (c *cyc) groupAPILB() {
 	}
 	// distro haproxy.service ships /etc/haproxy/haproxy.cfg (:80
 	// frontend) — A1 runs a dedicated unit; keep the distro one off.
-	_, _ = r.run(ctx, "systemctl", "disable", "--now", "haproxy.service")
+	_ = r.sysd().DisableNow(ctx, "haproxy.service")
 	_ = r.ensureDir("/etc/haproxy", 0o755)
 	// Candidate-staged validate-then-promote (applyNftUnit parity):
 	// haproxy -c runs on the CANDIDATE — a bad render never sits at
@@ -187,7 +187,7 @@ table ip api_local_dnat {
 		nftChanged = nch
 	}
 	// sweep the invented separate-unit deployment of the first port.
-	_, _ = r.run(ctx, "systemctl", "disable", "--now", "api-lb-dnat.service")
+	_ = r.sysd().DisableNow(ctx, "api-lb-dnat.service")
 	_, _ = r.removeManaged("/etc/systemd/system/api-lb-dnat.service")
 	_, _ = r.removeManaged("/etc/nftables.d/api-lb-dnat.nft")
 	unit, err := r.render("api-local-lb.service.j2", tctx)

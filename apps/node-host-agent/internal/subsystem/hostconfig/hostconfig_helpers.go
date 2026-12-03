@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
@@ -39,6 +40,18 @@ func (r *Reconciler) downloadDir() string {
 // built per call because tests re-stub cfg.Runner/cfg.CmdTimeout
 // after New().
 func (r *Reconciler) host() converge.Host { return converge.Host{Root: r.cfg.HostRoot} }
+
+// sysctlWriter targets sysfs/sysctl files using HostRoot + ProcRoot
+// and falls back to r.run when direct writes fail.
+func (r *Reconciler) sysctlWriter() hostexec.SysctlWriter {
+	return hostexec.SysctlWriter{
+		HostRoot: r.cfg.HostRoot,
+		ProcRoot: r.cfg.ProcRoot,
+		RunHostCmd: func(ctx context.Context, argv ...string) (string, error) {
+			return r.run(ctx, argv[0], argv[1:]...)
+		},
+	}
+}
 
 // sysd is the systemctl verb seam, same lazy-build reasoning as host.
 // When Runner is a production NsenterRunner/DirectRunner and Config

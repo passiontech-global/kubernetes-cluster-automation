@@ -17,7 +17,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 func TestScrubSystemdEnv(t *testing.T) {
@@ -49,8 +48,8 @@ type fakeSeams struct {
 	combErr  error
 }
 
-func newFakeSystemd(fs *fakeSeams) *systemd.Client {
-	return systemd.New(hostexec.Config{
+func newFakeHostExec(fs *fakeSeams) *hostexec.Runner {
+	return hostexec.New(hostexec.Config{
 		HostRoot: "/", // unwrapped — the argv must be seen verbatim
 		RunCmd: func(_ context.Context, argv []string) (string, error) {
 			fs.runArgv = argv
@@ -66,16 +65,16 @@ func newFakeSystemd(fs *fakeSeams) *systemd.Client {
 func TestHostExecCtxBoundedNilClient(t *testing.T) {
 	_, err := hostExecCtxBounded(context.Background(), nil,
 		false, 0, "systemctl", "is-active", "x")
-	if err == nil || !strings.Contains(err.Error(), "no systemd client wired") {
-		t.Fatalf("nil client err=%v want 'no systemd client wired'", err)
+	if err == nil || !strings.Contains(err.Error(), "no hostexec runner wired") {
+		t.Fatalf("nil runner err=%v want 'no hostexec runner wired'", err)
 	}
 }
 
 func TestHostExecCtxBoundedSelectsSeam(t *testing.T) {
 	fs := &fakeSeams{runOut: "stdout\n", combOut: "combined\n"}
-	sd := newFakeSystemd(fs)
+	hx := newFakeHostExec(fs)
 
-	out, err := hostExecCtxBounded(context.Background(), sd,
+	out, err := hostExecCtxBounded(context.Background(), hx,
 		false, 0, "journalctl", "-n", "1")
 	if err != nil || out != "stdout\n" {
 		t.Fatalf("combined=false out=%q err=%v", out, err)
@@ -89,7 +88,7 @@ func TestHostExecCtxBoundedSelectsSeam(t *testing.T) {
 	}
 
 	fs.combArgv = nil
-	out, err = hostExecCtxBounded(context.Background(), sd,
+	out, err = hostExecCtxBounded(context.Background(), hx,
 		true, 0, "journalctl", "-u", "u")
 	if err != nil || out != "combined\n" {
 		t.Fatalf("combined=true out=%q err=%v", out, err)
@@ -244,7 +243,7 @@ func TestSdNotify(t *testing.T) {
 // transport stands in for at the exec seam.
 func TestDefaultHostExecFnPassesArgvVerbatim(t *testing.T) {
 	fs := &fakeSeams{runOut: "ok"}
-	c := Config{Base: subframe.Base{Systemd: newFakeSystemd(fs)}}
+	c := Config{Base: subframe.Base{HostExec: newFakeHostExec(fs)}}
 	c.ApplyDefaults()
 	out, err := c.HostExecFn(context.Background(), false, 0,
 		"systemctl", "is-active", "u")

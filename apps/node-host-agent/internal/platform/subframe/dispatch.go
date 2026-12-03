@@ -19,6 +19,7 @@ package subframe
 
 import (
 	"context"
+	"runtime/debug"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -27,6 +28,12 @@ import (
 // {check,result} cycles CounterVec — the exact strings the
 // per-subsystem dispatch blocks counted before the helper existed.
 const (
+	// ResultOK counts a group/check that completed without error.
+	ResultOK = "ok"
+	// ResultError counts a group/check that recorded at least one error.
+	ResultError = "error"
+	// ResultPanic counts a group/check that panicked (recovered).
+	ResultPanic = "panic"
 	// ResultDisabled counts a check skipped by its WD_SIG_<NAME>
 	// kill switch.
 	ResultDisabled = "disabled"
@@ -77,11 +84,13 @@ func Dispatch(ctx context.Context, sigOn func(string) bool,
 	cycles *prometheus.CounterVec, groups []Group) {
 	for _, g := range groups {
 		if g.GateOK != nil && !g.GateOK() {
-			if g.GateLabel != "" {
-				cycles.WithLabelValues(g.GateLabel, ResultUptimeGate).Inc()
-			} else {
-				for _, e := range g.Entries {
-					cycles.WithLabelValues(e.Name, ResultUptimeGate).Inc()
+			if cycles != nil {
+				if g.GateLabel != "" {
+					cycles.WithLabelValues(g.GateLabel, ResultUptimeGate).Inc()
+				} else {
+					for _, e := range g.Entries {
+						cycles.WithLabelValues(e.Name, ResultUptimeGate).Inc()
+					}
 				}
 			}
 			continue
@@ -89,9 +98,83 @@ func Dispatch(ctx context.Context, sigOn func(string) bool,
 		for _, e := range g.Entries {
 			if sigOn == nil || sigOn(e.Name) {
 				e.Run(ctx)
-			} else {
+			} else if cycles != nil {
 				cycles.WithLabelValues(e.Name, ResultDisabled).Inc()
 			}
+		}
+	}
+}
+
+// TrackedGroup is one named step in an ordered converge/check cycle
+// where the dispatcher tracks ok/error/panic outcomes, panic recovery,
+// stop-on-cancel, and post-step liveness heartbeats.
+type TrackedGroup struct {
+	Name string
+	Run  func(context.Context)
+}
+
+// GroupHooks parameterizes DispatchTracked and RunTrackedGroup for
+// subsystems whose cycles CounterVec records ResultOK/ResultError/ResultPanic
+// per group.
+type GroupHooks struct {
+	Cycles    *prometheus.CounterVec
+	SigOn     func(string) bool
+	ErrCount  func() int
+	OnCancel  func(group string, err error)
+	OnPanic   func(group string, rec any, stack []byte)
+	AfterStep func(context.Context)
+}
+
+// RunTrackedGroup executes fn under panic recovery and records
+// ResultPanic, ResultError (when h.ErrCount increased), or ResultOK on
+// h.Cycles.
+func RunTrackedGroup(ctx context.Context, name string, fn func(context.Context), h GroupHooks) {
+	before := 0
+	if h.ErrCount != nil {
+		before = h.ErrCount()
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			if h.OnPanic != nil {
+				h.OnPanic(name, rec, debug.Stack())
+			}
+			if h.Cycles != nil {
+				h.Cycles.WithLabelValues(name, ResultPanic).Inc()
+			}
+			return
+		}
+		if h.Cycles != nil {
+			if h.ErrCount != nil && h.ErrCount() > before {
+				h.Cycles.WithLabelValues(name, ResultError).Inc()
+			} else {
+				h.Cycles.WithLabelValues(name, ResultOK).Inc()
+			}
+		}
+	}()
+	fn(ctx)
+}
+
+// DispatchTracked runs groups in declaration order, halting if ctx is
+// cancelled before a group starts (calling h.OnCancel), honouring
+// optional h.SigOn gates, wrapping each group in RunTrackedGroup, and
+// invoking h.AfterStep after each executed group.
+func DispatchTracked(ctx context.Context, groups []TrackedGroup, h GroupHooks) {
+	for _, g := range groups {
+		if err := ctx.Err(); err != nil {
+			if h.OnCancel != nil {
+				h.OnCancel(g.Name, err)
+			}
+			break
+		}
+		if h.SigOn != nil && !h.SigOn(g.Name) {
+			if h.Cycles != nil {
+				h.Cycles.WithLabelValues(g.Name, ResultDisabled).Inc()
+			}
+			continue
+		}
+		RunTrackedGroup(ctx, g.Name, g.Run, h)
+		if h.AfterStep != nil {
+			h.AfterStep(ctx)
 		}
 	}
 }

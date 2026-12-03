@@ -42,23 +42,17 @@ func (c *cyc) groupNebula() {
 		// nebula-owned ip rules and flush BOTH policy tables. The
 		// systemctl cleanup interpolates nothing, so it runs even
 		// when a vars value would fail the charset gate below.
-		_, _ = r.run(ctx, "systemctl", "disable", "--now", "nebula-route-guard.service")
-		_, _ = r.run(ctx, "systemctl", "disable", "--now", unit)
+		_ = r.sysd().DisableNow(ctx, "nebula-route-guard.service")
+		_ = r.sysd().DisableNow(ctx, unit)
 		pub, mark := c.tablePub(), c.tableMark()
-		// Vars land unquoted inside the sh -c below — charset-gate
-		// before building the command (nebulaRouting does the same);
-		// a refused value skips ONLY the interpolated sweep.
+		// Vars are validated before sweeping rules/tables/nft.
 		if !(c.shToken("interdc_nebula_table_pub", pub) &&
 			c.shToken("interdc_nebula_table_marker", mark) &&
 			c.shMarkerBase("interdc_marker_base", c.markerBase())) {
 			return
 		}
-		_, _ = r.run(ctx, "sh", "-c", fmt.Sprintf(
-			`ip rule list pref 1500 | sed -n "s/.*to \([0-9./]*\).*/\1/p" | while read -r d; do ip rule del pref 1500 to "$d" lookup %s 2>/dev/null; done; `+
-				`ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null; `+
-				`ip route flush table %s 2>/dev/null; ip route flush table %s 2>/dev/null; `+
-				`nft delete table ip nebnat 2>/dev/null; true`,
-			pub, c.markerBase(), mark, pub, mark))
+		c.sweepDisabledNebulaNetlink(pub, mark, c.markerBase())
+		_, _ = r.run(ctx, "nft", "delete", "table", "ip", "nebnat")
 		return
 	}
 	// T5b: kernel TUN device required (ansible assert) — stat through
