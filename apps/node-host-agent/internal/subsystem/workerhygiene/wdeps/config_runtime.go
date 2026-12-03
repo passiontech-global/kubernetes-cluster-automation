@@ -6,6 +6,8 @@
 package wdeps
 
 import (
+	"time"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -31,7 +33,21 @@ type RuntimeConfig struct {
 	// with "false"); PidsPressureEvictEnabled remains opt-in (default false).
 	CgroupThawEnabled        bool
 	PidsPressureEvictEnabled bool
+
+	// Wave-15 guards: P0-5 daemon FD / containerd meta.db pressure (DefaultOn=true)
+	// and P2-1 emptyDir {medium: Memory} tmpfs usage (DefaultOn=true).
+	DaemonFDPressureMode         envx.Mode
+	ContainerdMetaDBCeilingBytes int64
+	ContainerdMetaDBLatencyFloor time.Duration
+	EmptyDirMemoryMode           envx.Mode
+	EmptyDirMemoryUnboundedBytes int64
 }
+
+const (
+	defaultContainerdMetaDBCeilingBytes = int64(1 << 30) // 1 GiB
+	defaultContainerdMetaDBLatencyFloor = 500 * time.Millisecond
+	defaultEmptyDirMemoryUnboundedBytes = int64(1 << 30) // 1 GiB
+)
 
 // applyDefaults fills the unprefixed host paths for direct-New
 // callers — ConfigFromEnv already resolved both knobs through
@@ -45,6 +61,21 @@ func (r *RuntimeConfig) applyDefaults() {
 	}
 	if r.SATokenMinTTLSec <= 0 {
 		r.SATokenMinTTLSec = defaultSATokenMinTTLSec
+	}
+	if r.DaemonFDPressureMode == envx.ModeAuto {
+		r.DaemonFDPressureMode = envx.ModeOn
+	}
+	if r.ContainerdMetaDBCeilingBytes <= 0 {
+		r.ContainerdMetaDBCeilingBytes = defaultContainerdMetaDBCeilingBytes
+	}
+	if r.ContainerdMetaDBLatencyFloor <= 0 {
+		r.ContainerdMetaDBLatencyFloor = defaultContainerdMetaDBLatencyFloor
+	}
+	if r.EmptyDirMemoryMode == envx.ModeAuto {
+		r.EmptyDirMemoryMode = envx.ModeOn
+	}
+	if r.EmptyDirMemoryUnboundedBytes <= 0 {
+		r.EmptyDirMemoryUnboundedBytes = defaultEmptyDirMemoryUnboundedBytes
 	}
 }
 
@@ -62,5 +93,17 @@ func (r *RuntimeConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 			defaultSATokenMinTTLSec),
 		envx.BoolKnob(envnames.EnvCgroupThawEnabled, &r.CgroupThawEnabled, true),
 		envx.BoolKnob(envnames.EnvPidsPressureEvictEnabled, &r.PidsPressureEvictEnabled, false),
+		{Name: envnames.EnvDaemonFDPressureEnabled, Resolve: func(name string) {
+			r.DaemonFDPressureMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.Int64Knob(envnames.EnvContainerdMetaDBCeilingBytes, &r.ContainerdMetaDBCeilingBytes,
+			defaultContainerdMetaDBCeilingBytes),
+		envx.DurationKnob(envnames.EnvContainerdMetaDBLatencyFloor, &r.ContainerdMetaDBLatencyFloor,
+			defaultContainerdMetaDBLatencyFloor),
+		{Name: envnames.EnvEmptyDirMemoryEnabled, Resolve: func(name string) {
+			r.EmptyDirMemoryMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.Int64Knob(envnames.EnvEmptyDirMemoryUnboundedBytes, &r.EmptyDirMemoryUnboundedBytes,
+			defaultEmptyDirMemoryUnboundedBytes),
 	}
 }

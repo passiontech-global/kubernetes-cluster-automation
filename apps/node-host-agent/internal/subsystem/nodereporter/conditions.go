@@ -171,6 +171,9 @@ var conditionOrder = []string{
 	latchdefs.LatchNodeRebootRequired,
 	latchdefs.LatchSwapThrashing,
 	latchdefs.LatchWorkloadIdentityProxyDegraded,
+	// Wave-15 self-healing wave — appended at the tail so the 89
+	// existing conditions keep their rendered order.
+	latchdefs.LatchDaemonFDPressure,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

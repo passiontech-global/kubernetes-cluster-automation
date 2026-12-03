@@ -251,6 +251,8 @@ type Deps struct {
 	// Wave-13A self-healing guards — Prometheus gauges registered on /metrics.
 	CgroupFrozenWedgedPods     prometheus.Gauge     // Running non-Terminating pods with cgroup.freeze wedge
 	PodCgroupPidsPressureRatio *prometheus.GaugeVec // top pids.current/pids.max ratio by (namespace, pod, container)
+	// Wave-15 self-healing guards — Prometheus gauges registered on /metrics.
+	PodEmptyDirMemoryBytes *prometheus.GaugeVec // top-10 emptyDir {medium: Memory} tmpfs usage by (namespace, pod, volume)
 
 	taskCfgMu    sync.Mutex
 	taskCfgCache map[string]cachedTaskConfig

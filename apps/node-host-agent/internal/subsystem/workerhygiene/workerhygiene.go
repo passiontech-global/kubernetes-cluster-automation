@@ -206,6 +206,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_pod_cgroup_pids_pressure_ratio",
 		Help: "Current pids.current / pids.max utilization ratio for pod/container cgroups >=90% sustained >=2 cycles.",
 	}, []string{"namespace", "pod", "container"})
+	d.PodEmptyDirMemoryBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_pod_emptydir_memory_bytes",
+		Help: "Live tmpfs bytes used by pressured pod emptyDir {medium: Memory} mounts (top-10 offenders).",
+	}, []string{"namespace", "pod", "volume"})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -214,7 +218,8 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,
-		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio); err != nil {
+		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio,
+		d.PodEmptyDirMemoryBytes); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

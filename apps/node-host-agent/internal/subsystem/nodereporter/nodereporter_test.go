@@ -290,6 +290,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.NodeRebootRequired:            {"NodeRebootNotRequired", "no aged /var/run/reboot-required marker"},
 		nodecond.SwapThrashing:                 {"SwapActivityNormal", "swap paging rate and usage within healthy bounds"},
 		nodecond.WorkloadIdentityProxyDegraded: {"WorkloadIdentityProxyHealthy", "local workload identity metadata proxy responsive"},
+		// wave-15 self-healing latch→condition surface.
+		nodecond.CondDaemonFDPressure: {"DaemonFDHealthy", "watched daemon open-FD ratios below 85% and containerd meta.db healthy"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

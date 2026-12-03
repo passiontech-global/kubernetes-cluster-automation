@@ -119,6 +119,11 @@ const (
 	// Wave-14A self-healing guards — appended at the tail so existing
 	// check labels keep their dispatch order.
 	CheckWorkloadIdentityProxy = "workload-identity-proxy" // local EKS/GKE workload identity metadata proxy probe
+
+	// Wave-15 self-healing guards — appended at the tail so existing
+	// check labels keep their dispatch order.
+	CheckDaemonFDPressure = "daemon-fd-pressure" // P0-5 daemon open-FD ratio & containerd meta.db bloat guard
+	CheckEmptyDirMemory   = "emptydir-memory"    // P2-1 per-pod emptyDir {medium: Memory} tmpfs statfs guard
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

@@ -255,6 +255,9 @@ const (
 	LatchNodeRebootRequired            = "node-reboot-required"             // 14A.1 hostmetrics /var/run/reboot-required aged >=7d
 	LatchSwapThrashing                 = "swap-thrashing"                   // 14A.1 hostmetrics sustained swap thrashing >=2000 pages/s & SwapFree <50% >=3 ticks
 	LatchWorkloadIdentityProxyDegraded = "workload-identity-proxy-degraded" // 14A.1 workerhygiene local WI metadata proxy failing >=3 ticks
+
+	// Wave-15 self-healing latches.
+	LatchDaemonFDPressure = "daemon-fd-pressure" // P0-5 workerhygiene daemon open-FD ratio >=85%/75% or containerd meta.db >1GiB >=15m
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -466,6 +469,9 @@ var LatchDefs = []LatchDef{
 	{Name: LatchNodeRebootRequired, Owner: "hostmetrics"},
 	{Name: LatchSwapThrashing, Owner: "hostmetrics"},
 	{Name: LatchWorkloadIdentityProxyDegraded, Owner: "workerhygiene"},
+
+	// Wave-15 self-healing latches.
+	{Name: LatchDaemonFDPressure, Owner: "workerhygiene"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

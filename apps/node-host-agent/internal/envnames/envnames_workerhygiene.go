@@ -147,4 +147,12 @@ const (
 	// cgroup.freeze wedge thawing and pod cgroup pids.max eviction.
 	EnvCgroupThawEnabled        = "NODE_HOST_AGENT_CGROUP_THAW_ENABLED"
 	EnvPidsPressureEvictEnabled = "NODE_HOST_AGENT_PIDS_PRESSURE_EVICT_ENABLED"
+
+	// Wave-15 self-healing guards: P0-5 daemon FD / containerd meta.db
+	// pressure latch and P2-1 emptyDir {medium: Memory} tmpfs usage guard.
+	EnvDaemonFDPressureEnabled      = "NODE_HOST_AGENT_DAEMON_FD_PRESSURE_ENABLED"
+	EnvContainerdMetaDBCeilingBytes = "NODE_HOST_AGENT_CONTAINERD_METADB_CEILING_BYTES"
+	EnvContainerdMetaDBLatencyFloor = "NODE_HOST_AGENT_CONTAINERD_METADB_LATENCY_FLOOR"
+	EnvEmptyDirMemoryEnabled        = "NODE_HOST_AGENT_EMPTYDIR_MEMORY_ENABLED"
+	EnvEmptyDirMemoryUnboundedBytes = "NODE_HOST_AGENT_EMPTYDIR_MEMORY_UNBOUNDED_BYTES"
 )

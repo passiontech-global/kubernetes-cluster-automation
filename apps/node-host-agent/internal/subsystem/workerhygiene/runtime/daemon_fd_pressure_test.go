@@ -1,0 +1,164 @@
+package runtime_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+)
+
+func seedProcDaemonFDs(t *testing.T, procRoot string, pid int, comm string, cmdline []string, softLimit uint64, targets []string) {
+	t.Helper()
+	pidDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+	fdDir := filepath.Join(pidDir, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if len(cmdline) > 0 {
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte(strings.Join(cmdline, "\x00")+"\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limits := fmt.Sprintf("Limit                     Soft Limit           Hard Limit           Units\nMax open files            %-20d %-20d files\n", softLimit, softLimit*2)
+	if err := os.WriteFile(filepath.Join(pidDir, "limits"), []byte(limits), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i, tgt := range targets {
+		if err := os.Symlink(tgt, filepath.Join(fdDir, fmt.Sprintf("%d", i+3))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func makeTargets(n int, target string) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = target
+	}
+	return out
+}
+
+func TestDaemonFDPressureThreeTickHysteresisAndSampleCap(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+
+	// 1200 sockets (>1024 sample cap) out of 1300 soft limit = 92.3% >= 85%.
+	targets := makeTargets(1200, "socket:[12345]")
+	targets[0] = "anon_inode:inotify"
+	targets[1] = "pipe:[99]"
+	targets[2] = "/var/log/pods/x.log (deleted)"
+	seedProcDaemonFDs(t, e.ProcDir, 101, "containerd", nil, 1300, targets)
+	// Also seed non-watched daemon at 99% to ensure only watched daemons count.
+	seedProcDaemonFDs(t, e.ProcDir, 202, "random-app", nil, 10, makeTargets(9, "socket:[1]"))
+
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{101, 202} },
+		PidsOK:       func() bool { return true },
+	}
+
+	// Ticks 1 & 2: must NOT latch yet (3-tick confirmation).
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latched after 1 tick, want 3 consecutive >=85% ticks")
+	}
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latched after 2 ticks, want 3 consecutive >=85% ticks")
+	}
+
+	// Tick 3: latches with top FD categories sampled (capped at 1024).
+	chk.Run(context.Background(), ce)
+	if len(e.Kills) != 0 {
+		t.Fatalf("must NEVER kill containerd or any daemon, got kills=%+v", e.Kills)
+	}
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected state-daemon-fd-pressure latch after 3 consecutive >=85% ticks")
+	}
+	logs := e.LogLines(t)
+	if !strings.Contains(logs, "STATE-ENTER: daemon-fd-pressure") || !strings.Contains(logs, "containerd") {
+		t.Fatalf("expected STATE-ENTER log to mention containerd, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "top_fds=[socket=1021,") {
+		t.Fatalf("expected 1024-capped FD leak category breakdown in log, got:\n%s", logs)
+	}
+
+	// Drop to 80% (between 75% and 85% hysteresis band) — latch MUST stay armed.
+	fdDir := filepath.Join(e.ProcDir, "101", "fd")
+	for i := 1043; i < 1203; i++ {
+		_ = os.Remove(filepath.Join(fdDir, fmt.Sprintf("%d", i)))
+	}
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latch cleared in hysteresis band (80%), want hold until <75%")
+	}
+
+	// Drop to 60% (<75%) — latch MUST clear cleanly.
+	for i := 783; i < 1043; i++ {
+		_ = os.Remove(filepath.Join(fdDir, fmt.Sprintf("%d", i)))
+	}
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected latch to clear below 75% hysteresis threshold")
+	}
+}
+
+func TestDaemonFDPressureMetaDBBloatSustained15m(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+	now := time.Unix(1_700_000_000, 0)
+	e.H.Cfg.Seams.Host.Clock.Set(func() time.Time { return now })
+	e.H.Cfg.Runtime.ContainerdMetaDBCeilingBytes = 1024
+	e.H.Cfg.Runtime.ContainerdMetaDBLatencyFloor = 500 * time.Millisecond
+
+	metaPath := filepath.Join(e.H.Cfg.K0sDataDir, "containerd/io.containerd.metadata.v1.bolt/meta.db")
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return nil },
+		PidsOK:       func() bool { return true },
+	}
+
+	// Elevated meta.db WITHOUT elevated CRI latency must NOT latch.
+	e.H.CtrMetaProbeLatencySec = 0.05
+	chk.Run(context.Background(), ce)
+	now = now.Add(20 * time.Minute)
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latched on meta.db bloat without elevated CRI latency")
+	}
+
+	// Elevated meta.db WITH elevated CRI latency: starts 15m timer, latches after 15m.
+	e.H.CtrMetaProbeLatencySec = 0.75
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latched before 15m sustained window")
+	}
+	now = now.Add(14 * time.Minute)
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("latched at 14m (<15m)")
+	}
+	now = now.Add(2 * time.Minute)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected latch after >=15m sustained meta.db bloat + elevated CRI latency")
+	}
+}

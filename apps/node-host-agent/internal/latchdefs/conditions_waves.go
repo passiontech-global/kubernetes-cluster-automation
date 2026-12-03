@@ -231,4 +231,13 @@ var waveCondDefs = map[string]CondDef{
 		AutoEnterEvent: true,
 		AutoExitEvent:  true,
 	},
+	// --- wave-15 self-healing wave ---
+	LatchDaemonFDPressure: {
+		Type:           nodecond.CondDaemonFDPressure,
+		DefaultReason:  "DaemonFDHealthy",
+		DefaultMessage: "watched daemon open-FD ratios below 85% and containerd meta.db healthy",
+		ProblemReason:  "DaemonFDPressureDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
 }
