@@ -14,7 +14,7 @@ WORKDIR /src
 # busts when go.mod/go.sum (or the hostkit replace target's go.mod) change —
 # not on every source edit. libs/hostkit is go.mod-replaced, so `go mod
 # download` only needs its go.mod, not its sources.
-COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/go.mod libs/hostkit/go.sum libs/hostkit/
 COPY apps/node-automation-controller/go.mod apps/node-automation-controller/go.sum apps/node-automation-controller/
 WORKDIR /src/apps/node-automation-controller
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -22,7 +22,15 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 # Full source only after deps are cached. ARG VERSION sits just above
 # `go build` so bumping it invalidates the link layer, not the downloads.
-COPY libs/hostkit/ /src/libs/hostkit/
+# Copy only the imported libs/hostkit subpackages so edits to unrelated
+# hostkit packages do not invalidate this build layer.
+COPY libs/hostkit/concourseauth/ /src/libs/hostkit/concourseauth/
+COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
+COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
+COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+COPY libs/hostkit/nodecond/ /src/libs/hostkit/nodecond/
+COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY apps/node-automation-controller/ /src/apps/node-automation-controller/
 ARG VERSION=dev
 ARG TARGETOS=linux
