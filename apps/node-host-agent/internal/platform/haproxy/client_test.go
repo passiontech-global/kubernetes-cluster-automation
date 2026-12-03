@@ -81,7 +81,6 @@ func TestServerActionDisablesAndShutsDownAllLanes(t *testing.T) {
 		"disable server konnectivity_local_back/api_ctrl_1",
 		"shutdown sessions server konnectivity_local_back/api_ctrl_1",
 		"disable server k0sjoin_local_back/api_ctrl_1",
-		"shutdown sessions server k0sjoin_local_back/api_ctrl_1",
 	}
 	mu.Lock()
 	got := append([]string(nil), cmds...)

@@ -988,5 +988,29 @@ spec:
 				t.Fatalf("/healthz status=%d want 200", code)
 			}
 		})
+
+		t.Run("pprof_disabled_with_empty_env", func(t *testing.T) {
+			env := sandboxEnv(t, map[string]string{
+				"NODE_HOST_AGENT_PPROF_BIND_ADDRESS": "",
+				"NODE_HOST_AGENT_ENABLE_HOSTCONFIG":  "false",
+			})
+			ra := startAgent(t, binPath, env, []string{"metrics", "probe"},
+				"--metrics-bind-address=127.0.0.1:0",
+				"--health-probe-bind-address=127.0.0.1:0",
+				"--standalone",
+				"--node-name=pprof-env-off-e2e",
+			)
+			defer ra.stopAndWait(t)
+
+			if ra.start.PprofLoopbackAddr != "" {
+				t.Fatalf("pprofLoopbackAddr=%q want empty when env is empty", ra.start.PprofLoopbackAddr)
+			}
+			if addr, ok := ra.addrs["pprof-loopback"]; ok {
+				t.Fatalf("pprof-loopback unexpectedly bound at %q when env disabled", addr)
+			}
+			if code, _ := httpGet(t, fmt.Sprintf("http://%s/healthz", ra.addrs["probe"])); code != http.StatusOK {
+				t.Fatalf("/healthz status=%d want 200", code)
+			}
+		})
 	})
 }

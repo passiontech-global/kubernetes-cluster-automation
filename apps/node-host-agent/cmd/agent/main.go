@@ -298,7 +298,7 @@ func main() {
 	// DaemonSet and the standalone units can override without
 	// flags; the flag wins.
 	flag.StringVar(&pprofAddr, "pprof-bind-address",
-		envx.String(envnames.EnvPprofBindAddress, "127.0.0.1:9116"),
+		envx.LookupString(envnames.EnvPprofBindAddress, "127.0.0.1:9116"),
 		"LOOPBACK-ONLY address the /debug/pprof endpoints bind to "+
 			"(empty disables the listener; env "+
 			envnames.EnvPprofBindAddress+" feeds the default)")

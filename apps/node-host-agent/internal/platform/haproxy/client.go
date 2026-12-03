@@ -197,20 +197,21 @@ func (c Client) ServerAction(ctx context.Context, primary string,
 			continue
 		}
 		s := strings.TrimSpace(out)
+		noSuchServer := strings.Contains(s, "No such server")
 		switch {
 		case s == "":
 			// Command accepted.
 		case i > 0:
-			if !strings.Contains(s, "No such server") {
+			if !noSuchServer {
 				c.log().Warn("haproxy companion backend rejected command — tolerated",
 					"command", action, "backend", be, "server", name, "reply", s)
 			}
-		case strings.Contains(s, "No such server") && tolerateMissingPrimary:
+		case noSuchServer && tolerateMissingPrimary:
 			// Expected miss on primary for static-only entries.
 		default:
 			return fmt.Errorf("%s server %s/%s: %s", action, be, name, s)
 		}
-		if action == "disable" {
+		if action == "disable" && !noSuchServer {
 			c.ShutdownSessions(ctx, be, name)
 		}
 	}
