@@ -608,3 +608,20 @@ func TestBuildAgentConfigReconcilesBootBeforeSubsystems(t *testing.T) {
 		t.Fatalf("DiskPreFail = %s, want True", conds["DiskPreFail"])
 	}
 }
+
+func TestCensusWiredToOnStart(t *testing.T) {
+	stubKubeClient(t, func() (kubernetes.Interface, error) {
+		return testutil.FakeKube(), nil
+	})
+	disableAllSubsystems(t)
+	t.Setenv(envnames.EnvEnableHygiene, "true")
+	t.Setenv(envnames.EnvEnableNethealth, "true")
+
+	cfg, _ := testBuildAgentConfig("node-a", "p", false)
+	if cfg.OnStart == nil {
+		t.Fatal("cfg.OnStart = nil, want ClusterCensus starter wired across workerhygiene + nethealth")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.OnStart(ctx)
+}

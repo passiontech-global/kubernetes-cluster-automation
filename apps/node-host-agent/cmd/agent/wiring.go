@@ -20,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/apiprober"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/concoursecache"
@@ -66,6 +67,12 @@ type wiring struct {
 	// independently). Built lazily by coordOnce on first use.
 	coordMu sync.Mutex
 	coord   *nodecoord.Coord
+
+	// census is the ONE shared kubeutil.ClusterCensus reflector cache
+	// shared between nethealth and workerhygiene (OPT-1), eliminating
+	// periodic cluster-wide paginated LISTs. Built lazily on first use.
+	censusMu sync.Mutex
+	census   *kubeutil.ClusterCensus
 
 	// Deps is the shared watchdog/host context — embedded so the
 	// Build closures read w.Watchdog, w.HostPath(...), w.VarsDir
@@ -154,6 +161,21 @@ func (w *wiring) coordOnce(cs kubernetes.Interface) *nodecoord.Coord {
 		w.coord = c
 	}
 	return w.coord
+}
+
+// censusOnce returns the shared kubeutil.ClusterCensus reflector cache so
+// nethealth and workerhygiene/runtime_udp_stale share one minimal-projection
+// watch store instead of issuing independent cluster-wide LISTs (OPT-1).
+func (w *wiring) censusOnce(cs kubernetes.Interface) *kubeutil.ClusterCensus {
+	if cs == nil {
+		return nil
+	}
+	w.censusMu.Lock()
+	defer w.censusMu.Unlock()
+	if w.census == nil {
+		w.census = kubeutil.NewClusterCensus(cs, w.Clock.Now)
+	}
+	return w.census
 }
 
 // onOff adapts a bool default (the standalone-flipped defKube) to the
@@ -286,7 +308,7 @@ func (w *wiring) descriptors() []Descriptor {
 			Needs:   Needs{Kube: true, NodeName: true},
 			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
 				return std(w, workerhygiene.EnvDeps{Deps: w.Deps, Client: cs,
-					Coord: w.coordOnce(cs)},
+					Coord: w.coordOnce(cs), Census: w.censusOnce(cs)},
 					workerhygiene.ConfigFromEnv, workerhygiene.New)
 			},
 		},
@@ -310,7 +332,8 @@ func (w *wiring) descriptors() []Descriptor {
 						coord = w.coordOnce(cs)
 					}
 				}
-				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs},
+				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs,
+					Census: w.censusOnce(cs)},
 					nethealth.ConfigFromEnv, nethealth.New)
 			},
 		},
