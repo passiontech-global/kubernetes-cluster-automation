@@ -71,6 +71,8 @@ type SockstatV6 struct {
 // An error return leaves both maps zeroed: inconclusive, never a
 // fabricated zero census.
 type TCPCensus struct {
-	States   map[uint8]int
-	PerTuple map[string]int
+	States           map[uint8]int
+	PerTuple         map[string]int
+	ListenPorts      map[uint16]bool
+	OutboundPerTuple map[string]int
 }

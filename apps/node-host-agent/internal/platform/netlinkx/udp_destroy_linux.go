@@ -98,9 +98,20 @@ func DumpConnectedAndBoundUDP(pid int) ([]ConnectedUDPSocket, map[uint16]bool, e
 // netlink fd before running the UDP dump so unread TCP diag packets
 // cannot leak into the UDP results.
 func DumpTCPAndUDP(pid int) (tcp TCPCensus, tcpErr error, socks []ConnectedUDPSocket, bound map[uint16]bool, udpErr error) {
+	return DumpTCPAndUDPWithPortRange(pid, 0, 0)
+}
+
+// DumpTCPAndUDPWithPortRange enters pid's network namespace ONCE, opens a
+// NETLINK_SOCK_DIAG socket, and runs both the range-aware TCP census and
+// the connected+bound UDP dump.
+func DumpTCPAndUDPWithPortRange(pid int, loPort, hiPort uint16) (tcp TCPCensus, tcpErr error, socks []ConnectedUDPSocket, bound map[uint16]bool, udpErr error) {
 	err := InNetNS(pid, func() error {
 		tcp, tcpErr, socks, bound, udpErr = dumpTCPAndUDPWith(
-			diagSock, tcpCensusDumpWithFD, dumpConnectedUDPWithFD, udpBoundPortsWithFD)
+			diagSock,
+			func(fd int, buf []byte, out *TCPCensus) error {
+				return tcpCensusDumpWithRange(fd, buf, out, loPort, hiPort)
+			},
+			dumpConnectedUDPWithFD, udpBoundPortsWithFD)
 		return nil
 	})
 	if err != nil {

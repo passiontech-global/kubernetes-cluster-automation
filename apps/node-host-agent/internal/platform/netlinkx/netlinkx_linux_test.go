@@ -256,3 +256,48 @@ func TestThreadSelfNetNSAndConcurrentSameNetNS(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDiagCensusWithRangeFiltersInboundAndListenPorts(t *testing.T) {
+	mkV4 := func(ip [4]byte, sport, dport uint16, state uint8) []byte {
+		m := inetDiagMsg(unix.AF_INET, state, sport, dport)
+		copy(m[16+24:16+28], ip[:])
+		return m
+	}
+
+	var batch []byte
+	// Listen on 443 and 40000 (inside ephemeral range).
+	batch = append(batch, mkV4([4]byte{0, 0, 0, 0}, 443, 0, tcpStateListen)...)
+	batch = append(batch, mkV4([4]byte{0, 0, 0, 0}, 40000, 0, tcpStateListen)...)
+	// 5 inbound connections on sport=443 -> must be excluded from OutboundPerTuple.
+	for i := range 5 {
+		batch = append(batch, mkV4([4]byte{10, 0, 0, 1}, 443, uint16(50000+i), tcpStateEstablished)...)
+	}
+	// 2 inbound connections on sport=40000 (a LISTEN port inside [32768, 60999]) -> excluded.
+	batch = append(batch, mkV4([4]byte{10, 0, 0, 2}, 40000, 51000, tcpStateEstablished)...)
+	batch = append(batch, mkV4([4]byte{10, 0, 0, 2}, 40000, 51000, tcpStateEstablished)...)
+	// 3 outbound connections with ephemeral sport=45000..45002 to 10.0.0.9:8080 -> included.
+	for i := range 3 {
+		batch = append(batch, mkV4([4]byte{10, 0, 0, 9}, uint16(45000+i), 8080, tcpStateEstablished)...)
+	}
+
+	out := TCPCensus{
+		States:           map[uint8]int{},
+		PerTuple:         map[string]int{},
+		ListenPorts:      map[uint16]bool{},
+		OutboundPerTuple: map[string]int{},
+	}
+	if _, err := parseListenPorts(batch, out.ListenPorts); err != nil {
+		t.Fatalf("parseListenPorts: %v", err)
+	}
+	if _, err := parseDiagCensusWithRange(batch, &out, 32768, 60999); err != nil {
+		t.Fatalf("parseDiagCensusWithRange: %v", err)
+	}
+	if len(out.OutboundPerTuple) != 1 {
+		t.Fatalf("OutboundPerTuple len = %d (%v), want 1 (only outbound 10.0.0.9:8080)", len(out.OutboundPerTuple), out.OutboundPerTuple)
+	}
+	for k, n := range out.OutboundPerTuple {
+		if ep := DiagEndpoint(k); ep != "10.0.0.9:8080" || n != 3 {
+			t.Fatalf("OutboundPerTuple[%q]=%d, want 10.0.0.9:8080=3", ep, n)
+		}
+	}
+}
