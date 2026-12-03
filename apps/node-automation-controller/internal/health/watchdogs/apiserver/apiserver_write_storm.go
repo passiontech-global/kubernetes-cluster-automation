@@ -399,7 +399,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	if len(targets) == 0 {
 		return allOK
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), Now: now})
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), Now: now, SkipPartitionGuard: true})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

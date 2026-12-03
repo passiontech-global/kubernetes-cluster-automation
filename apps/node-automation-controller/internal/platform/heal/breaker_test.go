@@ -201,3 +201,25 @@ func TestWithTargetBreaker(t *testing.T) {
 		t.Fatalf("circuit open = (%v, %q, called=%v), want (false, non-empty, false)", allowed, reason, called)
 	}
 }
+
+func TestTargetBreakerHydrateDeletesExpiredExistingEntry(t *testing.T) {
+	t.Parallel()
+
+	b := NewTargetBreaker(2, time.Hour)
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	if ok, _ := b.TryAcquireTarget("m", "n1", t0); !ok {
+		t.Fatal("initial acquire denied")
+	}
+	// Advance past window and hydrate with only expired stamps for ("m", "n1").
+	expiredAt := t0.Add(2 * time.Hour)
+	b.Hydrate([]PersistedBreakerEntry{{
+		Module: "m",
+		Target: "n1",
+		Stamps: []int64{t0.UnixNano()},
+		Open:   true,
+	}}, expiredAt)
+
+	if _, exists := b.targets[breakerTarget{module: "m", target: "n1"}]; exists {
+		t.Fatal("expected expired existing target entry deleted during Hydrate")
+	}
+}

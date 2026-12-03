@@ -327,7 +327,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameAutoscalerRunawayBreaker, "restore/hpa/"+hpa.Namespace+"/"+hpa.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: ck, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: ck, Now: now, SkipPartitionGuard: true})
 		switch {
 		case unverifiable:
 			c.IncError(ctx)
@@ -417,7 +417,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseScalers(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameAutoscalerRunawayBreaker, "restore/so/"+so.GetNamespace()+"/"+so.GetName())
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: ck, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: ck, Now: now, SkipPartitionGuard: true})
 		switch {
 		case unverifiable:
 			c.IncError(ctx)

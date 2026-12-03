@@ -67,7 +67,7 @@ func (b *Budget) SetChangeHook(fn func()) {
 }
 
 // Snapshot returns a copy of active grant stamps inside the trailing
-// window as of now, trimming expired stamps first.
+// window as of now, trimming expired stamps and sorting ascending first.
 func (b *Budget) Snapshot(now time.Time) []time.Time {
 	if b == nil {
 		return nil
@@ -75,14 +75,18 @@ func (b *Budget) Snapshot(now time.Time) []time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.grants = trimWindow(b.grants, now.Add(-b.window))
+	slices.SortFunc(b.grants, func(a, c time.Time) int {
+		return a.Compare(c)
+	})
 	out := make([]time.Time, len(b.grants))
 	copy(out, b.grants)
 	return out
 }
 
 // Hydrate merges persisted grant stamps that are still inside the
-// trailing window as of now, deduplicating by nanosecond timestamp and
-// sorting ascending without firing onChange.
+// trailing window as of now, preserving local multiplicity while
+// deduplicating incoming remote stamps against local counts and sorting
+// ascending without firing onChange.
 func (b *Budget) Hydrate(stamps []time.Time, now time.Time) {
 	if b == nil {
 		return
@@ -91,23 +95,22 @@ func (b *Budget) Hydrate(stamps []time.Time, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.grants = trimWindow(b.grants, cut)
-	seen := make(map[int64]struct{}, len(b.grants)+len(stamps))
+	localCount := make(map[int64]int, len(b.grants))
 	kept := make([]time.Time, 0, len(b.grants)+len(stamps))
 	for _, s := range b.grants {
-		ns := s.UnixNano()
-		if _, ok := seen[ns]; !ok {
-			seen[ns] = struct{}{}
-			kept = append(kept, s)
-		}
+		localCount[s.UnixNano()]++
+		kept = append(kept, s)
 	}
 	for _, s := range stamps {
-		if s.After(cut) {
-			ns := s.UnixNano()
-			if _, ok := seen[ns]; !ok {
-				seen[ns] = struct{}{}
-				kept = append(kept, s)
-			}
+		if !s.After(cut) {
+			continue
 		}
+		ns := s.UnixNano()
+		if localCount[ns] > 0 {
+			localCount[ns]--
+			continue
+		}
+		kept = append(kept, s)
 	}
 	slices.SortFunc(kept, func(a, c time.Time) int {
 		return a.Compare(c)

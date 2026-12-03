@@ -641,3 +641,58 @@ func TestSSAWarGuardArgoRolloutPresenceAndWar(t *testing.T) {
 		}
 	})
 }
+
+func apiserverFrozenPartitionPolicy(now time.Time) *heal.Policy {
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	mkWorker := func(name string, ready corev1.ConditionStatus) corev1.Node {
+		return corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}},
+		}
+	}
+	pol.ObserveClusterNodes([]corev1.Node{
+		mkWorker("pw-1", corev1.ConditionTrue),
+		mkWorker("pw-2", corev1.ConditionTrue),
+		mkWorker("pw-3", corev1.ConditionTrue),
+	}, now.Add(-2*time.Minute))
+	pol.ObserveClusterNodes([]corev1.Node{
+		mkWorker("pw-1", corev1.ConditionFalse),
+		mkWorker("pw-2", corev1.ConditionFalse),
+		mkWorker("pw-3", corev1.ConditionTrue),
+	}, now.Add(-time.Minute))
+	return pol
+}
+
+func TestSSAWarGuardClearExpiredPauseBypassesPartitionGuard(t *testing.T) {
+	ssaWarGauge.Reset()
+	t.Cleanup(ssaWarGauge.Reset)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	pol := apiserverFrozenPartitionPolicy(base)
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	dep := ssaWarMakeDeployment("apps", "web", "10", 1, nil, map[string]string{
+		ssaWarAnnoKustomize:  "disabled",
+		ssaWarAnnoPausedBy:   CheckNameSSAFieldManagerWarGuard,
+		ssaWarAnnoPauseUntil: base.Add(-time.Minute).UTC().Format(time.RFC3339),
+	})
+	cs := fake.NewSimpleClientset(dep)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+	chk := NewSSAFieldManagerWarGuardCheck(d)
+
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+		t.Fatalf("expected clean Pass when clearing expired pause, got %+v", res)
+	}
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[ssaWarAnnoKustomize] != "" || got.Annotations[ssaWarAnnoPausedBy] != "" || got.Annotations[ssaWarAnnoPauseUntil] != "" {
+		t.Fatalf("expected expired Flux pause cleared despite frozen PartitionGuard, got %+v", got.Annotations)
+	}
+}

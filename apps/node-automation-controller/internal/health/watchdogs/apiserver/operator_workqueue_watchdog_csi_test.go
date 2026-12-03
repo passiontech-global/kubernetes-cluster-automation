@@ -415,3 +415,149 @@ func TestCSISidecarWatchdogMultiCSIIsolationAndNilSC(t *testing.T) {
 		t.Fatalf("expected efsSnap to remain 0 on content-fallback ebs snapshot, got %v", v)
 	}
 }
+
+func TestCSISidecarWatchdogStaticEmptyStorageClassAndSnapContentBlocked(t *testing.T) {
+	provLease := "external-provisioner-leader-ebs-csi-aws-com"
+	snapLease := "external-snapshotter-leader-ebs-csi-aws-com"
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, provLease, csiReasonProvPVCPending)
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, snapLease, csiReasonSnapshotStalled)
+
+	base := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
+
+	defSC := &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ebs-default",
+			Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"},
+		},
+		Provisioner:       "ebs.csi.aws.com",
+		VolumeBindingMode: ptr.To(storagev1.VolumeBindingImmediate),
+	}
+	// Explicit storageClassName: "" opts out of dynamic provisioning (static PV binding)
+	// and must NEVER map to defSC or blame the default CSI provisioner.
+	staticPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "app",
+			Name:              "pvc-static-empty-sc",
+			ResourceVersion:   "1",
+			CreationTimestamp: metav1.NewTime(base.Add(-30 * time.Minute)),
+		},
+		Spec:   corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("")},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+	}
+	dynamicNilPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "pvc-nil-sc"},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: nil},
+	}
+	if got := resolvePVCStorageClass(staticPVC, map[string]*storagev1.StorageClass{"ebs-default": defSC}, defSC); got != nil {
+		t.Fatalf("resolvePVCStorageClass(storageClassName=\"\") = %v, want nil", got.Name)
+	}
+	if got := resolvePVCStorageClass(dynamicNilPVC, map[string]*storagev1.StorageClass{"ebs-default": defSC}, defSC); got != defSC {
+		t.Fatalf("resolvePVCStorageClass(storageClassName=nil) = %v, want defSC", got)
+	}
+
+	provLeaderPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "kube-system",
+			Name:            "ebs-prov-ctrl-0",
+			UID:             types.UID("csi-pod-prov"),
+			OwnerReferences: shCtlrOwned("ebs-prov-ctrl"),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapLeaderPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "kube-system",
+			Name:            "ebs-snap-ctrl-0",
+			UID:             types.UID("csi-pod-snap"),
+			OwnerReferences: shCtlrOwned("ebs-snap-ctrl"),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	vscEBS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshotClass",
+		"metadata":   map[string]any{"name": "ebs-vsc"},
+		"driver":     "ebs.csi.aws.com",
+	}}
+	vsEBS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshot",
+		"metadata": map[string]any{
+			"namespace":         "app",
+			"name":              "snap-ebs-1",
+			"resourceVersion":   "1",
+			"creationTimestamp": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		"spec":   map[string]any{"volumeSnapshotClassName": "ebs-vsc"},
+		"status": map[string]any{"readyToUse": false},
+	}}
+
+	lProv := shLease("kube-system", provLease, "ebs-prov-ctrl-0_1", 5*time.Second, base)
+	lSnap := shLease("kube-system", snapLease, "ebs-snap-ctrl-0_2", 5*time.Second, base)
+
+	cs := fake.NewSimpleClientset(defSC, staticPVC, provLeaderPod, snapLeaderPod, lProv, lSnap)
+	provEvictCount := 0
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			if ca, ok := act.(ktesting.CreateAction); ok && strings.Contains(fmt.Sprint(ca.GetObject()), "ebs-prov-ctrl-0") {
+				provEvictCount++
+			}
+			return true, act.(ktesting.CreateAction).GetObject(), nil
+		}
+		return false, nil, nil
+	})
+	dyn := probetest.OpDyn(vscEBS, vsEBS)
+	blockSnapContent := false
+	dyn.PrependReactor("list", "volumesnapshotcontents", func(ktesting.Action) (bool, runtime.Object, error) {
+		if blockSnapContent {
+			return true, nil, fmt.Errorf("apiserver timeout listing volumesnapshotcontents")
+		}
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(cs, dyn)
+	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+
+	// Sweep 1 at base.
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	// Sweep 2 at +16m: static PVC must NOT blame/evict provLease; stalled snapshot flags snapLease.
+	t2 := base.Add(16 * time.Minute)
+	for _, name := range []string{provLease, snapLease} {
+		cur, _ := cs.CoordinationV1().Leases("kube-system").Get(t.Context(), name, metav1.GetOptions{})
+		cur.Spec.RenewTime = &metav1.MicroTime{Time: t2.Add(-5 * time.Second)}
+		_, _ = cs.CoordinationV1().Leases("kube-system").Update(t.Context(), cur, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(d, t2)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass {
+		t.Fatal("expected snapLease stall failure")
+	}
+	if v, _ := shOpFrozenGauge(t, provLease, csiReasonProvPVCPending); v != 0 {
+		t.Fatalf("static storageClassName=\"\" PVC must not freeze default CSI provisioner, got %v", v)
+	}
+	if provEvictCount != 0 {
+		t.Fatalf("static storageClassName=\"\" PVC must not evict default CSI provisioner, got evictions=%d", provEvictCount)
+	}
+	if v, _ := shOpFrozenGauge(t, snapLease, csiReasonSnapshotStalled); v != 1 {
+		t.Fatalf("expected snapLease frozen=1, got %v", v)
+	}
+
+	// Sweep 3 at +17m with VolumeSnapshotContent list blocked -> evalFailed carries snapLease frozen + InfraErr.
+	blockSnapContent = true
+	t3 := t2.Add(time.Minute)
+	for _, name := range []string{provLease, snapLease} {
+		cur, _ := cs.CoordinationV1().Leases("kube-system").Get(t.Context(), name, metav1.GetOptions{})
+		cur.Spec.RenewTime = &metav1.MicroTime{Time: t3.Add(-5 * time.Second)}
+		_, _ = cs.CoordinationV1().Leases("kube-system").Update(t.Context(), cur, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(d, t3)
+	res3 := probetest.Drive(t, t.Context(), d, chk)
+	if res3.Pass || res3.Infra == nil {
+		t.Fatalf("expected carried FAIL with InfraErr when VolumeSnapshotContent list is blocked, got %+v", res3)
+	}
+	if v, _ := shOpFrozenGauge(t, snapLease, csiReasonSnapshotStalled); v != 1 {
+		t.Fatalf("expected snapLease frozen=1 carried on snapContentBlocked, got %v", v)
+	}
+}

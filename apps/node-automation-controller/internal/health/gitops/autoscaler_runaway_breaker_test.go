@@ -475,3 +475,100 @@ func TestAutoscalerRunawayDryRunBeforeFluxGateAndKEDAScalerPause(t *testing.T) {
 		t.Fatal("KEDA breaker must pause ScaledObject, NOT Deployment.Spec.Paused")
 	}
 }
+
+func TestAutoscalerRunawayRestoresBypassPartitionGuard(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "api", "hpa")
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "worker", "keda")
+	})
+
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	mkWorker := func(name string, ready corev1.ConditionStatus) corev1.Node {
+		return corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}},
+		}
+	}
+	pol.ObserveClusterNodes([]corev1.Node{
+		mkWorker("pw-1", corev1.ConditionTrue),
+		mkWorker("pw-2", corev1.ConditionTrue),
+		mkWorker("pw-3", corev1.ConditionTrue),
+	}, base.Add(-2*time.Minute))
+	pol.ObserveClusterNodes([]corev1.Node{
+		mkWorker("pw-1", corev1.ConditionFalse),
+		mkWorker("pw-2", corev1.ConditionFalse),
+		mkWorker("pw-3", corev1.ConditionTrue),
+	}, base.Add(-time.Minute))
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", UID: "dep-api"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-hpa",
+			Annotations: map[string]string{
+				annoAutoscalerRunawayPaused:           "true",
+				annoAutoscalerRunawayPrevSelectPolicy: string(autoscalingv2.MaxChangePolicySelect),
+			},
+		},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "api"},
+			Behavior: &autoscalingv2.HorizontalPodAutoscalerBehavior{
+				ScaleUp: &autoscalingv2.HPAScalingRules{
+					SelectPolicy: ptr.To(autoscalingv2.DisabledPolicySelect),
+				},
+			},
+		},
+	}
+	workerDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "worker", UID: "dep-worker"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	so := probetest.UnstructuredObj("keda.sh/v1alpha1", "ScaledObject", "apps", "worker-so", 1, 1)
+	so.SetAnnotations(map[string]string{
+		annoAutoscalerRunawayPaused: "true",
+		annoKEDAPausedReplicas:      "2",
+	})
+	so.Object["spec"] = map[string]any{
+		"scaleTargetRef": map[string]any{"kind": "Deployment", "name": "worker"},
+	}
+
+	objs := append([]runtime.Object{dep, hpa, workerDep}, makeDeploymentPods("apps", "api", "api-rs", 2, 0, 0, 0)...)
+	objs = append(objs, makeDeploymentPods("apps", "worker", "worker-rs", 2, 0, 0, 0)...)
+	cs := fake.NewSimpleClientset(objs...)
+	dyn := probetest.OpDyn(so)
+	p := probetest.NewDeps(cs, dyn)
+	p.Policy = pol
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("expected Pass on recovered autoscaler restore sweep, got %+v", res)
+	}
+
+	gotHPA, err := cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "api-hpa", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHPA.Spec.Behavior == nil || gotHPA.Spec.Behavior.ScaleUp == nil || gotHPA.Spec.Behavior.ScaleUp.SelectPolicy == nil ||
+		*gotHPA.Spec.Behavior.ScaleUp.SelectPolicy != autoscalingv2.MaxChangePolicySelect {
+		t.Fatalf("expected HPA selectPolicy restored to Max despite frozen PartitionGuard, got %+v", gotHPA.Spec.Behavior)
+	}
+	if gotHPA.Annotations[annoAutoscalerRunawayPaused] != "" || gotHPA.Annotations[annoAutoscalerRunawayPrevSelectPolicy] != "" {
+		t.Fatalf("expected HPA pause annotations cleared, got %+v", gotHPA.Annotations)
+	}
+
+	gotSO, err := dyn.Resource(so.GroupVersionKind().GroupVersion().WithResource("scaledobjects")).Namespace("apps").Get(t.Context(), "worker-so", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSO.GetAnnotations()[annoAutoscalerRunawayPaused] != "" || gotSO.GetAnnotations()[annoKEDAPausedReplicas] != "" {
+		t.Fatalf("expected ScaledObject pause annotations cleared despite frozen PartitionGuard, got %+v", gotSO.GetAnnotations())
+	}
+}

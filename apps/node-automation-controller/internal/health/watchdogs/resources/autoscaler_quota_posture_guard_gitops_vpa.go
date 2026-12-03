@@ -846,11 +846,14 @@ func vpaEventCountInWindow(ev *corev1.Event, now time.Time) int {
 	}
 	// Cumulative ev.Count / Series.Count over days must not be counted as >=5
 	// evictions within the trailing 1h window when FirstTimestamp (or EventTime
-	// for an events.k8s.io Series) predates the window; count only the latest
-	// in-window occurrence.
+	// for an events.k8s.io Series, or CreationTimestamp fallback) predates the
+	// window; count only the latest in-window occurrence.
 	firstSeen := ev.FirstTimestamp.Time
 	if firstSeen.IsZero() && ev.Series != nil {
 		firstSeen = ev.EventTime.Time
+	}
+	if firstSeen.IsZero() {
+		firstSeen = ev.CreationTimestamp.Time
 	}
 	if !firstSeen.IsZero() && now.Sub(firstSeen) > autoscalerVPAEvictionWindow {
 		return 1

@@ -251,7 +251,49 @@ func stripCorefileComment(line string) string {
 
 func tokenizeCorefileLine(line string) []string {
 	// Separate '{', '}', and ';' outside quotes so single-line server blocks
-	// such as `.:53 { forward . /etc/resolv.conf; loop }` parse cleanly.
-	replacer := strings.NewReplacer("{", " { ", "}", " } ", ";", " ; ")
-	return strings.Fields(replacer.Replace(line))
+	// such as `.:53 { forward . /etc/resolv.conf; loop }` parse cleanly
+	// without splitting delimiters or spaces inside quoted arguments.
+	var tokens []string
+	inQuote := false
+	escaped := false
+	start := -1
+	flush := func(end int) {
+		if start >= 0 {
+			tokens = append(tokens, line[start:end])
+			start = -1
+		}
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if start < 0 {
+				start = i
+			}
+			inQuote = true
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			flush(i)
+		case '{', '}', ';':
+			flush(i)
+			tokens = append(tokens, line[i:i+1])
+		default:
+			if start < 0 {
+				start = i
+			}
+		}
+	}
+	flush(len(line))
+	return tokens
 }

@@ -696,3 +696,76 @@ func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("expected resumed-job bookkeeping annotation cleared even with Flux label, got %+v", gotJob.Annotations)
 	}
 }
+
+func TestSchedulerPreemptionRestoresBypassPartitionGuard(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_PREEMPTION_BREAKER_ENABLED", "true")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pol := apiserverFrozenPartitionPolicy(base)
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	expiredJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "paused-job",
+			UID:       "pj-uid",
+			Annotations: map[string]string{
+				annoPreemptionSuspendedUntil: base.Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
+	}
+	trimmedDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "trimmed-dep",
+			UID:       "td-uid",
+			Annotations: map[string]string{
+				annoPreemptionOrigReplicas:    "5",
+				annoPreemptionTrimmedReplicas: "2",
+				annoPreemptionSuspendedUntil:  base.Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w1", "", 0, false),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}},
+		expiredJob,
+		trimmedDep,
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = pol
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("expected Pass on preemption restore sweep, got %+v", res)
+	}
+
+	gotJob, err := cs.BatchV1().Jobs("apps").Get(t.Context(), "paused-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotJob.Spec.Suspend == nil || *gotJob.Spec.Suspend {
+		t.Fatalf("expected paused Job unsuspended despite frozen PartitionGuard, got %v", gotJob.Spec.Suspend)
+	}
+	if gotJob.Annotations[annoPreemptionSuspendedUntil] != "" {
+		t.Fatalf("expected Job TTL annotation cleared, got %+v", gotJob.Annotations)
+	}
+
+	gotDep, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "trimmed-dep", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDep.Spec.Replicas == nil || *gotDep.Spec.Replicas != 5 {
+		t.Fatalf("expected trimmed Deployment replicas restored to 5 despite frozen PartitionGuard, got %v", gotDep.Spec.Replicas)
+	}
+	if gotDep.Annotations[annoPreemptionOrigReplicas] != "" ||
+		gotDep.Annotations[annoPreemptionTrimmedReplicas] != "" ||
+		gotDep.Annotations[annoPreemptionSuspendedUntil] != "" {
+		t.Fatalf("expected Deployment preemption annotations cleared, got %+v", gotDep.Annotations)
+	}
+}

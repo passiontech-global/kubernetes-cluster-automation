@@ -243,6 +243,9 @@ func (b *TargetBreaker) Hydrate(entries []PersistedBreakerEntry, now time.Time) 
 			}
 		}
 		if len(stamps) == 0 {
+			if existing != nil {
+				delete(b.targets, k)
+			}
 			continue
 		}
 		slices.SortFunc(stamps, func(a, c time.Time) int {

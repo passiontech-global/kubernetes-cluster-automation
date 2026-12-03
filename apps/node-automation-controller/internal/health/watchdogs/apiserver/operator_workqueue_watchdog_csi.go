@@ -186,6 +186,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 	snapAvail := false
 	snapBlocked := false
 	snapClassBlocked := false
+	snapContentBlocked := false
 	if needSnapshot {
 		snaps, snapAvail, snapBlocked = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshot, probefw.OptionalCRDOpts{
 			Kind:       "VolumeSnapshot",
@@ -196,7 +197,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 				Kind:       "VolumeSnapshotClass",
 				SummaryRep: rep,
 			})
-			snapContents, _, _ = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshotContent, probefw.OptionalCRDOpts{
+			snapContents, _, snapContentBlocked = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshotContent, probefw.OptionalCRDOpts{
 				Kind:       "VolumeSnapshotContent",
 				SummaryRep: rep,
 			})
@@ -231,7 +232,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 				stalled = p.csiStalledResizePVCs(now, entry, pvcs, scByName, defaultSC, liveObjFSKeys)
 			}
 		case csiKindSnapshotter:
-			if snapBlocked || snapClassBlocked {
+			if snapBlocked || snapClassBlocked || snapContentBlocked {
 				evalFailed = true
 			} else if snapAvail {
 				stalled = p.csiStalledSnapshots(now, entry, snaps, vscDriverByName, defaultVSCDriver, vsContentDriverByName, liveObjFSKeys)
@@ -698,7 +699,10 @@ func resolvePVCStorageClass(
 	byName map[string]*storagev1.StorageClass,
 	defSC *storagev1.StorageClass,
 ) *storagev1.StorageClass {
-	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+	if pvc.Spec.StorageClassName != nil {
+		if *pvc.Spec.StorageClassName == "" {
+			return nil
+		}
 		return byName[*pvc.Spec.StorageClassName]
 	}
 	return defSC

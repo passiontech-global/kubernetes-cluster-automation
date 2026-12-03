@@ -362,7 +362,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	if len(targets) == 0 {
 		return true
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), Now: now})
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), Now: now, SkipPartitionGuard: true})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

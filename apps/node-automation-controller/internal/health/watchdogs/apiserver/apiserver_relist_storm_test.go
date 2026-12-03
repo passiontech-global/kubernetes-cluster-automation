@@ -591,3 +591,39 @@ func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		t.Fatal("expected carried relist storm gauge on circuit-open")
 	}
 }
+
+func TestRelistStormRestoreBypassesPartitionGuard(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pol := apiserverFrozenPartitionPolicy(base)
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	cs := fake.NewSimpleClientset(
+		stormCronJob("tools", "ours", false, ptr.To(true), "2026-11-09T00:00:00Z"),
+	)
+	p := relistStormProber(t, cs, 0.1, 0.2, nil)
+	p.Policy = pol
+	probetest.FreezeNow(p, base)
+
+	ch := relistStormCheck(t, p)
+	ch.suspended = true
+	ch.restoreDue = true
+
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+		t.Fatalf("expected quiet restore Pass, got %+v", res)
+	}
+	ours, err := cs.BatchV1().CronJobs("tools").Get(t.Context(), "ours", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ours.Spec.Suspend == nil || *ours.Spec.Suspend {
+		t.Fatal("expected relist-storm restore to unsuspend CronJob despite frozen PartitionGuard")
+	}
+	if ours.Annotations[kube.AnnoRelistStormSuspendedBy] != "" {
+		t.Fatalf("expected AnnoRelistStormSuspendedBy cleared, got %+v", ours.Annotations)
+	}
+	if ch.restoreDue || ch.suspended {
+		t.Fatalf("expected restoreDue/suspended cleared after restore, got restoreDue=%v suspended=%v", ch.restoreDue, ch.suspended)
+	}
+}

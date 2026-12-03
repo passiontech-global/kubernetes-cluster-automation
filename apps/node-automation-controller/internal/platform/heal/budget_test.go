@@ -702,3 +702,71 @@ func TestGateOwnerRefundExactlyOnce(t *testing.T) {
 			proceed, unverifiable)
 	}
 }
+
+func TestBudgetHydratePreservesLocalMultiplicityAndCountAwareMerge(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	t1 := t0.Add(time.Second)
+
+	// 1. Two pre-existing local grants sharing the exact same UnixNano() must NOT
+	//    collapse when Hydrate runs with one (or two) matching remote stamps.
+	b := NewBudget(3, time.Minute)
+	if !b.Allow(t0) {
+		t.Fatal("first local grant denied unexpectedly")
+	}
+	if !b.Allow(t0) {
+		t.Fatal("second local grant denied unexpectedly")
+	}
+	b.Hydrate([]time.Time{t0}, t0.Add(2*time.Second))
+	if snap := b.Snapshot(t0.Add(2 * time.Second)); len(snap) != 2 {
+		t.Fatalf("Snapshot len after Hydrate([t0]) = %d, want 2 (local multiplicity lost)", len(snap))
+	}
+	// Retrying Hydrate with both stamps [t0, t0] stays at 2 (idempotent, not 4).
+	b.Hydrate([]time.Time{t0, t0}, t0.Add(2*time.Second))
+	if snap := b.Snapshot(t0.Add(2 * time.Second)); len(snap) != 2 {
+		t.Fatalf("Snapshot len after retry Hydrate([t0, t0]) = %d, want 2", len(snap))
+	}
+	if !b.Allow(t1) {
+		t.Fatal("3rd grant should succeed under max=3")
+	}
+	if b.Allow(t1) {
+		t.Fatal("4th grant should be denied under max=3")
+	}
+
+	// 2. Fresh budget hydrating two remote grants at identical UnixNano() keeps both,
+	//    and max(localCount, remoteCount) keeps the larger count when remote > local.
+	b2 := NewBudget(3, time.Minute)
+	if !b2.Allow(t0) {
+		t.Fatal("b2 local grant denied")
+	}
+	b2.Hydrate([]time.Time{t0, t0, t1}, t0.Add(2*time.Second))
+	snap2 := b2.Snapshot(t0.Add(2 * time.Second))
+	if len(snap2) != 3 {
+		t.Fatalf("b2 Snapshot len = %d, want 3 (2 at t0 + 1 at t1)", len(snap2))
+	}
+	if b2.Allow(t0.Add(3 * time.Second)) {
+		t.Fatal("b2 should be full at cap=3 after count-aware Hydrate")
+	}
+}
+
+func TestBudgetSnapshotSortsAscending(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	b := NewBudget(5, time.Minute)
+	// Slightly out-of-order module clocks passed to Allow.
+	b.Allow(t0.Add(20 * time.Second))
+	b.Allow(t0.Add(5 * time.Second))
+	b.Allow(t0.Add(10 * time.Second))
+
+	snap := b.Snapshot(t0.Add(30 * time.Second))
+	if len(snap) != 3 {
+		t.Fatalf("Snapshot len = %d, want 3", len(snap))
+	}
+	for i := 1; i < len(snap); i++ {
+		if snap[i].Before(snap[i-1]) {
+			t.Fatalf("Snapshot not sorted ascending: %v", snap)
+		}
+	}
+}

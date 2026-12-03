@@ -310,7 +310,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			continue
 		}
 
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now})
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
 			p.IncError(ctx)
 			break
@@ -431,7 +431,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if !kube.TryReserveWorkloadKey(ctx, key) {
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now})
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now, SkipPartitionGuard: true})
 		if unverifiable {
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.IncError(ctx)

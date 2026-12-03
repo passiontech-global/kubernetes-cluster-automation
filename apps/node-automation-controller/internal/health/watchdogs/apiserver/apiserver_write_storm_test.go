@@ -513,3 +513,39 @@ func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		t.Fatal("expected carried write storm gauge on circuit-open")
 	}
 }
+
+func TestWriteStormRestoreBypassesPartitionGuard(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pol := apiserverFrozenPartitionPolicy(base)
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	stampedKS := fluxKS("apps", "was-stormed", true,
+		map[string]string{kube.AnnoWriteStormSuspendedBy: "2025-01-01T00:00:00Z"}, true)
+	d, _ := stormDeps(t, 0, 0, nil)
+	d.Dyn = probetest.OpDyn(stampedKS)
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+
+	ch := stormCheck(d, true)
+	ch.suspended = true
+	ch.reliefDue = true
+
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+		t.Fatalf("expected quiet restore Pass, got %+v", res)
+	}
+	got, err := d.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
+		t.Fatal("expected write-storm restore to unsuspend Flux Kustomization despite frozen PartitionGuard")
+	}
+	if got.GetAnnotations()[kube.AnnoWriteStormSuspendedBy] != "" {
+		t.Fatalf("expected AnnoWriteStormSuspendedBy cleared, got %+v", got.GetAnnotations())
+	}
+	if ch.reliefDue || ch.suspended {
+		t.Fatalf("expected reliefDue/suspended cleared after restore, got reliefDue=%v suspended=%v", ch.reliefDue, ch.suspended)
+	}
+}

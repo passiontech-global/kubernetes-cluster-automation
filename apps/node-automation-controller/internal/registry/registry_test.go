@@ -337,7 +337,7 @@ func TestSetupModules(t *testing.T) {
 			t.Fatalf("SetupModules: %v", err)
 		}
 		// 33 runnable rows minus the 19 gate-skippers = 14 runnables
-		// (the 142 CheckReg rows register nothing regardless).
+		// (the 145 CheckReg rows register nothing regardless).
 		if len(m.Added) != 14 {
 			t.Fatalf("registered %d runnables, want 14", len(m.Added))
 		}

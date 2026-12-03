@@ -658,6 +658,7 @@ func TestAutoscalerQuotaPostureGuardVPASeriesWindowAndSkew(t *testing.T) {
 	vpaSeries := autoscalerPostureTestVPA("ml", "vpa-series", "Auto", "Deployment", "series-app", nil)
 	vpaMultiDay := autoscalerPostureTestVPA("ml", "vpa-multiday", "Auto", "Deployment", "multiday-app", nil)
 	vpaFuture := autoscalerPostureTestVPA("ml", "vpa-future", "Auto", "Deployment", "future-app", nil)
+	vpaOldCreated := autoscalerPostureTestVPA("ml", "vpa-oldcreated", "Auto", "Deployment", "oldcreated-app", nil)
 
 	// 1. events.k8s.io Series within 1h with Series.Count=5 -> MUST fire eviction_thrash.
 	evSeries := &corev1.Event{
@@ -684,9 +685,17 @@ func TestAutoscalerQuotaPostureGuardVPASeriesWindowAndSkew(t *testing.T) {
 		EventTime:      metav1.MicroTime{Time: base.Add(10 * time.Minute)},
 		InvolvedObject: corev1.ObjectReference{Kind: "VerticalPodAutoscaler", Namespace: "ml", Name: "vpa-future"},
 	}
+	// 4. Legacy Event with zero FirstTimestamp, Series==nil, Count=10, and CreationTimestamp 3 days ago -> falls back to CreationTimestamp and counts as 1.
+	evOldCreated := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-oldcreated", CreationTimestamp: metav1.NewTime(base.Add(-72 * time.Hour))},
+		Reason:         "EvictedByVPA",
+		Count:          10,
+		LastTimestamp:  metav1.NewTime(base.Add(-5 * time.Minute)),
+		InvolvedObject: corev1.ObjectReference{Kind: "VerticalPodAutoscaler", Namespace: "ml", Name: "vpa-oldcreated"},
+	}
 
-	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), vpaSeries, vpaMultiDay, vpaFuture)
-	cs := fake.NewSimpleClientset(evSeries, evMultiDay, evFuture)
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), vpaSeries, vpaMultiDay, vpaFuture, vpaOldCreated)
+	cs := fake.NewSimpleClientset(evSeries, evMultiDay, evFuture, evOldCreated)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
 	chk := NewAutoscalerQuotaPostureGuardCheck(p)
@@ -700,7 +709,7 @@ func TestAutoscalerQuotaPostureGuardVPASeriesWindowAndSkew(t *testing.T) {
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected Series.Count=5 + LastObservedTime to trigger eviction_thrash, got %v", m)
 	}
-	for _, vpaName := range []string{"vpa-multiday", "vpa-future"} {
+	for _, vpaName := range []string{"vpa-multiday", "vpa-future", "vpa-oldcreated"} {
 		if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", map[string]string{
 			"namespace": "ml", "vpa": vpaName, "reason": vpaReasonEvictionThrash,
 		}); m != nil {

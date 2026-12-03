@@ -203,6 +203,16 @@ func TestAnalyzeCorefilePostureSingleLineAndOpeningBraceBlocks(t *testing.T) {
 			corefile: `.:53 { forward . /etc/resolv.conf; health.:8080 { lameduck 5s } }`,
 			want:     []string{corefileReasonForwardNoLoop},
 		},
+		{
+			name:     "quoted braces and semicolons do not shift block depth",
+			corefile: `.:53 { rewrite name regex "foo { bar; \"}\" }" baz; forward . /etc/resolv.conf; loop }`,
+			want:     nil,
+		},
+		{
+			name:     "unbalanced brace inside quotes does not hide missing loop",
+			corefile: `.:53 { rewrite name regex "foo } bar" baz; forward . /etc/resolv.conf }`,
+			want:     []string{corefileReasonForwardNoLoop},
+		},
 	}
 
 	for _, tc := range tests {

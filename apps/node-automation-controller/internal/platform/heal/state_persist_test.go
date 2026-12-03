@@ -1,6 +1,7 @@
 package heal
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -132,5 +133,43 @@ func TestPolicyMarshalStateBoundedUnder4KiB(t *testing.T) {
 	}
 	if len(raw) >= MaxPersistedStateBytes {
 		t.Fatalf("bounded payload len=%d, want <%d", len(raw), MaxPersistedStateBytes)
+	}
+}
+
+func TestPolicyMarshalStateTrimsOldestBudgetStampsWhenOutOfOrder(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	p := NewPolicy()
+	p.ConfigureBudget(500, time.Hour)
+	// Seed oldest stamp AFTER a newer stamp (out-of-order clock) + enough grants
+	// to exceed MaxPersistedStateBytes so MarshalState trims from the front.
+	for i := 1; i < 250; i++ {
+		p.budgetGate(now.Add(time.Duration(i) * time.Second))
+	}
+	oldest := now // out-of-order oldest stamp inserted last
+	p.budgetGate(oldest)
+
+	raw, err := p.MarshalState(now.Add(300 * time.Second))
+	if err != nil {
+		t.Fatalf("MarshalState: %v", err)
+	}
+	if len(raw) >= MaxPersistedStateBytes {
+		t.Fatalf("bounded payload len=%d, want <%d", len(raw), MaxPersistedStateBytes)
+	}
+	var st PersistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(st.Budget) == 0 {
+		t.Fatal("expected non-empty trimmed Budget stamps")
+	}
+	if st.Budget[0] <= oldest.UnixNano() {
+		t.Fatalf("expected out-of-order oldest stamp %d trimmed first, min kept=%d", oldest.UnixNano(), st.Budget[0])
+	}
+	for i := 1; i < len(st.Budget); i++ {
+		if st.Budget[i] < st.Budget[i-1] {
+			t.Fatalf("persisted Budget stamps not sorted ascending at index %d", i)
+		}
 	}
 }
