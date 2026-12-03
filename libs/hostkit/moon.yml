@@ -21,12 +21,16 @@ fileGroups:
 
 tasks:
   # releaseglob's TestGovulncheckMapping reads .github/workflows/ci.yml
-  # and runs `go list -deps ./cmd/...` in every app — declare those as
-  # test inputs so `moon ci` re-runs hostkit:test on workflow or app
-  # dependency edits.
+  # and runs `go list -deps ./cmd/...` in every app, and
+  # TestGolangciYMLMatchesArchLayers compares /arch-layers.yml against
+  # /.golangci.yml — declare those as test inputs so `moon ci` re-runs
+  # hostkit:test on workflow, arch-layers, linter, or app dep edits.
   test:
     inputs:
+      - '/arch-layers.yml'
+      - '/.golangci.yml'
       - '/.github/workflows/ci.yml'
+      - '/apps/*/Dockerfile'
       - '/apps/*/go.mod'
       - '/apps/*/go.sum'
       - '/apps/*/cmd/**/*.go'

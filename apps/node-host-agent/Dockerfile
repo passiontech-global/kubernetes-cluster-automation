@@ -28,7 +28,15 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # `go build` so bumping it invalidates the link layer, not the downloads.
 # Destinations are absolute: WORKDIR is already /src/apps/node-host-agent
 # here, so a relative dest would nest under it instead of landing at /src.
-COPY libs/hostkit/ /src/libs/hostkit/
+# Copy only the imported libs/hostkit subpackages so edits to unrelated
+# hostkit packages do not invalidate this build layer.
+COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
+COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
+COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+COPY libs/hostkit/ledger/ /src/libs/hostkit/ledger/
+COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+COPY libs/hostkit/nodecond/ /src/libs/hostkit/nodecond/
+COPY libs/hostkit/timex/ /src/libs/hostkit/timex/
 COPY libs/jinja/ /src/libs/jinja/
 COPY apps/node-host-agent/ /src/apps/node-host-agent/
 ARG VERSION=dev

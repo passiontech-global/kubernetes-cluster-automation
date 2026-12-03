@@ -13,7 +13,7 @@ WORKDIR /src
 # busts when go.mod/go.sum (or the hostkit replace target's go.mod) change —
 # not on every source edit. libs/hostkit is go.mod-replaced, so `go mod
 # download` only needs its go.mod, not its sources.
-COPY libs/hostkit/go.mod libs/hostkit/go.sum libs/hostkit/
+COPY libs/hostkit/go.* libs/hostkit/
 COPY apps/webhook-dispatcher/go.mod apps/webhook-dispatcher/go.sum apps/webhook-dispatcher/
 WORKDIR /src/apps/webhook-dispatcher
 RUN --mount=type=cache,target=/go/pkg/mod \

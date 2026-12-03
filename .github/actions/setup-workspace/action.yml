@@ -47,7 +47,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .moon/cache
-        key: ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        key: ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}${{ hashFiles('mise.toml', 'arch-layers.yml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**', '.github/actions/**') }}
         restore-keys: |
           ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}
           moon-${{ runner.os }}-

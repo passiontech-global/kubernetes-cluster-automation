@@ -14,7 +14,7 @@ WORKDIR /src
 # busts when go.mod/go.sum (or the hostkit replace target's go.mod) change —
 # not on every source edit. libs/hostkit is go.mod-replaced, so `go mod
 # download` only needs its go.mod, not its sources.
-COPY libs/hostkit/go.mod libs/hostkit/go.sum libs/hostkit/
+COPY libs/hostkit/go.* libs/hostkit/
 COPY apps/node-automation-controller/go.mod apps/node-automation-controller/go.sum apps/node-automation-controller/
 WORKDIR /src/apps/node-automation-controller
 RUN --mount=type=cache,target=/go/pkg/mod \
