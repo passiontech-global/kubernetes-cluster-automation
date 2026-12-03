@@ -36,48 +36,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install toolchain (go + moon pinned in mise.toml)
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up workspace and caches
+        uses: ./.github/actions/setup-workspace
         with:
-          path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: go-mod-${{ runner.os }}-
-
-      - name: Cache Go build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
-
-      # .moon/cache holds moon's task cache + the per-project
-      # golangci-lint caches (content-addressed, safe to share across
-      # runs). Keyed on toolchain/config/manifest hashes so .go edits
-      # reuse the cache instead of churning GitHub Actions' 10 GB limit;
-      # Prune steps below also evict stale golangci-lint entries older
-      # than 3 days (moon clean only prunes moon outputs).
-      - name: Cache moon workspace cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
-          restore-keys: moon-${{ runner.os }}-
-
-      - name: Check go.work is in sync
-        # Nothing else guards go.work: every CI go build runs GOWORK=off
-        # (deps resolve per-module), so a stale workspace file never
-        # breaks CI — it breaks the next workspace-aware local build.
-        # sync must run with GOWORK unset (the job-level GOWORK=off
-        # would disable workspace mode and make it a no-op).
-        run: |
-          env -u GOWORK go work sync
-          git diff --exit-code -- go.work go.work.sum
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          check-go-work: "true"
 
       - name: Run affected tasks
         run: moon ci :format :vet :lint :lint-dockerfile :test :build
@@ -180,12 +143,7 @@ jobs:
           done
 
       - name: Prune moon cache
-        run: |
-          moon clean --lifetime "3 days"
-          if [ -d .moon/cache/golangci-lint ]; then
-            find .moon/cache/golangci-lint -type f -mtime +3 -delete
-            find .moon/cache/golangci-lint -type d -empty -delete
-          fi
+        uses: ./.github/actions/prune-moon-cache
 
   lint-main:
     if: github.event_name == 'push' || github.event_name == 'schedule'
@@ -204,38 +162,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install toolchain (go + moon pinned in mise.toml)
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up workspace and caches
+        uses: ./.github/actions/setup-workspace
         with:
-          path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: go-mod-${{ runner.os }}-
-
-      - name: Cache Go build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
-
-      # Same cache scheme as the PR job above.
-      - name: Cache moon workspace cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
-          restore-keys: moon-${{ runner.os }}-
-
-      - name: Check go.work is in sync
-        run: |
-          env -u GOWORK go work sync
-          git diff --exit-code -- go.work go.work.sum
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          check-go-work: "true"
 
       - name: Lint and vet main
         run: moon run :format :vet :lint :lint-dockerfile :build
@@ -257,12 +188,7 @@ jobs:
           done
 
       - name: Prune moon cache
-        run: |
-          moon clean --lifetime "3 days"
-          if [ -d .moon/cache/golangci-lint ]; then
-            find .moon/cache/golangci-lint -type f -mtime +3 -delete
-            find .moon/cache/golangci-lint -type d -empty -delete
-          fi
+        uses: ./.github/actions/prune-moon-cache
 
   # Resolve which app images a PR actually touches BEFORE the
   # docker-build matrix is evaluated (strategy.matrix cannot read a

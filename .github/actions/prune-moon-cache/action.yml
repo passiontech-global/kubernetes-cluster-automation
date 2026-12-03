@@ -1,0 +1,13 @@
+name: prune-moon-cache
+description: Prune stale moon task outputs and golangci-lint cache entries older than 3 days.
+runs:
+  using: composite
+  steps:
+    - name: Prune moon cache
+      shell: bash
+      run: |
+        moon clean --lifetime "3 days"
+        if [ -d .moon/cache/golangci-lint ]; then
+          find .moon/cache/golangci-lint -type f -mtime +3 -delete
+          find .moon/cache/golangci-lint -type d -empty -delete
+        fi

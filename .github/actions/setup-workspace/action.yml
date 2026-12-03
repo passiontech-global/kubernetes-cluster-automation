@@ -1,0 +1,65 @@
+name: setup-workspace
+description: >-
+  Install pinned toolchain (go + moon + tools from mise.toml), restore/save Go
+  module/build and moon workspace caches, and optionally verify go.work sync.
+inputs:
+  github-token:
+    description: "GitHub token passed to jdx/mise-action"
+    required: true
+  moon-cache-scope:
+    description: "Optional scope (e.g. app name) included in the moon cache key"
+    required: false
+    default: ""
+  check-go-work:
+    description: "Verify go.work and go.work.sum are in sync after toolchain setup"
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Install toolchain (go + moon pinned in mise.toml)
+      uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+
+    - name: Cache Go modules
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/go/pkg/mod
+        key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
+        restore-keys: go-mod-${{ runner.os }}-
+
+    - name: Cache Go build cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/go-build
+        key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
+        restore-keys: |
+          go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+
+    # .moon/cache holds moon's task cache + the per-project
+    # golangci-lint caches (content-addressed, safe to share across
+    # runs). Keyed on toolchain/config/manifest hashes so .go edits
+    # reuse the cache instead of churning GitHub Actions' 10 GB limit;
+    # prune-moon-cache also evicts stale golangci-lint entries older
+    # than 3 days (moon clean only prunes moon outputs).
+    - name: Cache moon workspace cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .moon/cache
+        key: ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**', '.github/actions/**') }}
+        restore-keys: |
+          ${{ inputs.moon-cache-scope != '' && format('moon-{0}-{1}-', runner.os, inputs.moon-cache-scope) || format('moon-{0}-', runner.os) }}
+          moon-${{ runner.os }}-
+
+    - name: Check go.work is in sync
+      if: inputs.check-go-work == 'true'
+      shell: bash
+      # Nothing else guards go.work: every CI go build runs GOWORK=off
+      # (deps resolve per-module), so a stale workspace file never
+      # breaks CI — it breaks the next workspace-aware local build.
+      # sync must run with GOWORK unset (the job-level GOWORK=off
+      # would disable workspace mode and make it a no-op).
+      run: |
+        env -u GOWORK go work sync
+        git diff --exit-code -- go.work go.work.sum

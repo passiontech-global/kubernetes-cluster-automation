@@ -75,38 +75,11 @@ jobs:
           # surface — drop it.
           persist-credentials: false
 
-      - name: Install toolchain (go + git-cliff + ko + moon pinned in mise.toml)
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # Same cache pair as ci.yml — the release job runs moon
-      # lint/vet/test plus a cold `go build`; without these every
-      # release re-downloads the module graph and rebuilds from
-      # scratch.
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up workspace and caches
+        uses: ./.github/actions/setup-workspace
         with:
-          path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: go-mod-${{ runner.os }}-
-
-      - name: Cache Go build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
-
-      - name: Cache moon workspace cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .moon/cache
-          key: moon-${{ runner.os }}-${{ inputs.app }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
-          restore-keys: |
-            moon-${{ runner.os }}-${{ inputs.app }}-
-            moon-${{ runner.os }}-
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          moon-cache-scope: ${{ inputs.app }}
 
       - name: Compute version and changelog
         id: rel
@@ -422,9 +395,4 @@ jobs:
         run: docker logout ghcr.io || true
 
       - name: Prune moon cache
-        run: |
-          moon clean --lifetime "3 days"
-          if [ -d .moon/cache/golangci-lint ]; then
-            find .moon/cache/golangci-lint -type f -mtime +3 -delete
-            find .moon/cache/golangci-lint -type d -empty -delete
-          fi
+        uses: ./.github/actions/prune-moon-cache
