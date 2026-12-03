@@ -10,7 +10,6 @@ package maintenance
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
@@ -22,15 +21,13 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
 	// kuredDaemonSetNS/Name is where the kured reboot lock lives.
 	kuredDaemonSetNS   = "kube-system"
 	kuredDaemonSetName = "kured"
-	// KuredLockAnno is the reboot-coordination annotation kured holds
-	// while a node drains for its reboot window.
-	KuredLockAnno = "weave.works/kured-node-lock"
 	// medik8sRemediationMaxAge caps how old a live remediation CR may
 	// be before it stops counting as maintenance evidence — the same
 	// shape as kube's 45m cordon window: a wedged SelfNodeRemediation
@@ -94,11 +91,14 @@ func KuredLockEvidence(ctx context.Context, cs kubernetes.Interface) ([]string, 
 // "" means no lock (or kured not installed). kured writes
 // weave.works/kured-node-lock as a JSON object
 // ({"nodeID":"<node>"}), so the raw annotation value is NOT the
-// node name: resolving it through kuredLockNodeID keeps a
-// one-node reboot lock scoped to that node instead of degrading
-// every lock to the cluster-wide hold. The read prefers the sweep
-// census via maintenanceDaemonSet when a MaintenanceSnapshotProvider
-// rides ctx; every other caller gets the direct namespaced GET.
+// node name: resolving it through nodecond.ParseKuredLockNodeID keeps
+// a one-node reboot lock scoped to that node instead of degrading
+// every lock to the cluster-wide hold. An unparseable / nodeID-less
+// non-empty value falls back to the raw string so callers degrade to
+// the conservative cluster-wide hold rather than silently dropping the
+// lock signal. The read prefers the sweep census via
+// maintenanceDaemonSet when a MaintenanceSnapshotProvider rides ctx;
+// every other caller gets the direct namespaced GET.
 func kuredLockHolder(ctx context.Context, cs kubernetes.Interface) (string, error) {
 	ds, err := maintenanceDaemonSet(ctx, cs, kuredDaemonSetNS, kuredDaemonSetName)
 	switch {
@@ -109,29 +109,14 @@ func kuredLockHolder(ctx context.Context, cs kubernetes.Interface) (string, erro
 		// kured not installed on this cluster — no signal.
 		return "", nil
 	}
-	return kuredLockNodeID(ds.Annotations[KuredLockAnno]), nil
-}
-
-// kuredLockNodeID extracts the node name from a kured lock
-// annotation value. The documented kured format is a JSON object
-// carrying nodeID; a value that is not that JSON falls back to the
-// raw string (older writers stamped the node name directly). A JSON
-// document WITHOUT a usable nodeID returns the raw value unchanged —
-// it cannot resolve to a live node, so callers degrade to the
-// conservative cluster-wide hold rather than silently dropping the
-// lock signal.
-func kuredLockNodeID(raw string) string {
+	raw := ds.Annotations[nodecond.KuredLockAnno]
 	if raw == "" {
-		return ""
+		return "", nil
 	}
-	var lock struct {
-		NodeID string `json:"nodeID,case:ignore"`
+	if nodeID, ok := nodecond.ParseKuredLockNodeID(raw); ok {
+		return nodeID, nil
 	}
-	if err := json.Unmarshal([]byte(raw), &lock); err == nil &&
-		lock.NodeID != "" {
-		return lock.NodeID
-	}
-	return raw
+	return raw, nil
 }
 
 // activeAutopilotPlans returns every live autopilot Plan whose status.state

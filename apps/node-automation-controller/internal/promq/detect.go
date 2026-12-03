@@ -431,21 +431,8 @@ func (d *TargetDetector) fallbackForMode(mode ObsBackendMode) ObsTarget {
 }
 
 func probeHealthTarget(ctx context.Context, httpClient *http.Client, target ObsTarget, timeout time.Duration) bool {
-	pctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, target.HealthURL, nil)
-	if err != nil {
-		return false
-	}
-	resp, err := httpClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
-	if err != nil {
-		return false
-	}
-	body, _, readErr := httpx.ReadBounded(resp.Body, maxProbeBodyBytes)
-	httpx.DrainAndClose(resp.Body, drainOnClose)
-
-	if readErr != nil || resp.StatusCode != http.StatusOK {
+	status, body, _, err := httpx.GetBounded(ctx, httpClient, target.HealthURL, timeout, maxProbeBodyBytes)
+	if err != nil || status != http.StatusOK {
 		return false
 	}
 	if target.ExpectedBody != "" && !strings.Contains(string(body), target.ExpectedBody) {

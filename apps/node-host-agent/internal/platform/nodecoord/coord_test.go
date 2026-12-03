@@ -166,7 +166,7 @@ func TestHoldEmergencyHealHoldsInsideConfirmedWindow(t *testing.T) {
 }
 
 // TestHoldEmergencyHealKuredSurvivesFlap: a SUCCESSFULLY READ kured
-// drain lock keeps holding HoldEmergencyHeal through kuredHealTTL
+// drain lock keeps holding HoldEmergencyHeal through nodecond.KuredHealTTL
 // (10m) of apiserver failure — a kured drain legitimately runs for
 // minutes — then fails open.
 func TestHoldEmergencyHealKuredSurvivesFlap(t *testing.T) {
@@ -184,19 +184,19 @@ func TestHoldEmergencyHealKuredSurvivesFlap(t *testing.T) {
 	if !c.HoldEmergencyHeal(context.Background()) {
 		t.Fatal("want hold on confirmed kured lock")
 	}
-	// API dies 5m later — inside kuredHealTTL the confirmed lock
+	// API dies 5m later — inside nodecond.KuredHealTTL the confirmed lock
 	// still holds (cachedAt is forced stale so the error path runs).
 	fail = true
 	c.Now = func() time.Time { return t0.Add(5 * time.Minute) }
 	c.cachedAt = t0.Add(-2 * CacheTTL)
 	if !c.HoldEmergencyHeal(context.Background()) {
-		t.Fatal("want hold through flap inside kuredHealTTL")
+		t.Fatal("want hold through flap inside KuredHealTTL")
 	}
 	// Past the 10m window the unverifiable lock drops → fail open.
-	c.Now = func() time.Time { return t0.Add(kuredHealTTL + time.Minute) }
+	c.Now = func() time.Time { return t0.Add(nodecond.KuredHealTTL + time.Minute) }
 	c.cachedAt = t0.Add(-2 * CacheTTL)
 	if c.HoldEmergencyHeal(context.Background()) {
-		t.Fatal("want fail-open after kuredHealTTL of API failure")
+		t.Fatal("want fail-open after KuredHealTTL of API failure")
 	}
 }
 

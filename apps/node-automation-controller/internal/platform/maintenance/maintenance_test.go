@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // maintenanceDynFake returns a dynamic fake that knows the PlanList
@@ -143,7 +144,7 @@ func TestKuredLockEvidence(t *testing.T) {
 		{"absent daemonset", nil, nil},
 		{"no lock annotation", []runtime.Object{maintenanceKured(nil)}, nil},
 		{"lock held", []runtime.Object{maintenanceKured(
-			map[string]string{KuredLockAnno: "w1"})},
+			map[string]string{nodecond.KuredLockAnno: "w1"})},
 			[]string{"kured lock held by w1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,7 +300,7 @@ func TestMaintenanceActiveNilDynFailsClosed(t *testing.T) {
 func TestMaintenanceActiveWhyIsFirstSignalEvidence(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		maintenanceCordoned("w1", time.Minute),
-		maintenanceKured(map[string]string{KuredLockAnno: "w2"}))
+		maintenanceKured(map[string]string{nodecond.KuredLockAnno: "w2"}))
 	dyn := maintenanceDynFake(maintenancePlan("up", "InProgress"))
 	held, why, err := MaintenanceActive(ctx, cs, dyn)
 	if err != nil {
@@ -516,12 +517,12 @@ func TestVerdictActiveSticksErrorWithinTTL(t *testing.T) {
 // StampMaintenanceTargets convergence — the Phase-3 reliability work.
 // ---------------------------------------------------------------------------
 
-// kuredLockNodeID decodes the documented {"nodeID":"<node>"} JSON
-// shape and falls back to the raw value for anything else — an
-// unresolvable value must reach the caller intact so it can degrade
-// to the conservative cluster-wide hold instead of silently reading
-// as "no lock".
-func TestKuredLockNodeID(t *testing.T) {
+// kuredLockHolder decodes the documented {"nodeID":"<node>"} JSON
+// shape via nodecond.ParseKuredLockNodeID and falls back to the raw
+// value for anything else — an unresolvable value must reach the
+// caller intact so it can degrade to the conservative cluster-wide
+// hold instead of silently reading as "no lock".
+func TestKuredLockHolder(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"", ""},
 		{`{"nodeID":"w1"}`, "w1"},
@@ -535,8 +536,13 @@ func TestKuredLockNodeID(t *testing.T) {
 		{`{"other":"x"}`, `{"other":"x"}`},
 		{"not-json{", "not-json{"},
 	} {
-		if got := kuredLockNodeID(tc.in); got != tc.want {
-			t.Fatalf("kuredLockNodeID(%q) = %q, want %q", tc.in, got, tc.want)
+		cs := fake.NewSimpleClientset(maintenanceKured(map[string]string{nodecond.KuredLockAnno: tc.in}))
+		got, err := kuredLockHolder(ctx, cs)
+		if err != nil {
+			t.Fatalf("kuredLockHolder(%q) err: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("kuredLockHolder(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

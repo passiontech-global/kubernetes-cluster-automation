@@ -36,12 +36,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
-// localRemediationLease bounds every L1 self-heal signal: the
-// agent's stamps carry ~3m horizons and the condition's heartbeat
-// freshness uses the same window — one constant so the three reads
-// cannot drift apart.
-const localRemediationLease = 3 * time.Minute
-
 // localRemediationHold reports whether pod's node (or pod itself)
 // is inside a node-host-agent L1 self-heal window — see the file
 // header for the three signals. Pod-level signals cost zero API
@@ -61,7 +55,7 @@ func localRemediationHold(ctx context.Context, cs kubernetes.Interface,
 	}
 	// Signal 1 — the pod itself was just bounced by the agent.
 	if t, ok := kube.AnnoTime(pod, nodecond.AnnoLastPodHealedAt); ok &&
-		now.Sub(t) < localRemediationLease {
+		now.Sub(t) < nodecond.LocalRemediationLease {
 		return true, nil
 	}
 	if pod.Spec.NodeName == "" {
@@ -99,7 +93,7 @@ func localRemediationHold(ctx context.Context, cs kubernetes.Interface,
 	// node-condition-sweeper clears), so it does not hold.
 	if c := kube.NodeCondition(node, nodecond.CondLocalRemediation); c != nil &&
 		c.Status == corev1.ConditionTrue &&
-		kube.CondHeartbeatLive(c, localRemediationLease, now) {
+		kube.CondHeartbeatLive(c, nodecond.LocalRemediationLease, now) {
 		return true, nil
 	}
 	return false, nil

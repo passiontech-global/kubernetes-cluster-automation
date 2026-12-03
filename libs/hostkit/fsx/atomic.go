@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"sync/atomic"
 
@@ -28,7 +27,6 @@ const renameFallbackLogCap = 1024
 const bindMountMemoCap = renameFallbackLogCap
 
 type bindMountEntry struct {
-	renamePtr uintptr
 	renameGen uint64
 	id        fileIdentity
 }
@@ -38,44 +36,45 @@ var (
 	renameFallbackLogged = make(map[string]bool)
 
 	renameSeamMu sync.RWMutex
+	renameFile   = os.Rename
 	renameGen    atomic.Uint64
 
 	bindMountMu   sync.RWMutex
 	bindMountMemo = make(map[string]bindMountEntry)
 )
 
-// SetRenameFile swaps RenameFile under lock and bumps the memoization
-// generation so two closures created by the same factory function never
-// alias in bindMountMemo and parallel callers stay race-free. It returns
-// a restore function suitable for t.Cleanup.
+// SetRenameFile swaps the package rename seam under lock and bumps the
+// memoization generation so two closures created by the same factory
+// function never alias in bindMountMemo and parallel callers stay
+// race-free. It returns a restore function suitable for t.Cleanup.
 func SetRenameFile(fn func(oldpath, newpath string) error) func() {
 	renameSeamMu.Lock()
-	prev := RenameFile
-	RenameFile = fn
+	prev := renameFile
+	renameFile = fn
 	renameGen.Add(1)
 	renameSeamMu.Unlock()
 	return func() {
 		renameSeamMu.Lock()
-		RenameFile = prev
+		renameFile = prev
 		renameGen.Add(1)
 		renameSeamMu.Unlock()
 	}
 }
 
 func currentRenameFile() func(oldpath, newpath string) error {
-	fn, _, _ := currentRenameState()
+	fn, _ := currentRenameState()
 	return fn
 }
 
-func currentRenameState() (func(oldpath, newpath string) error, uintptr, uint64) {
+func currentRenameState() (func(oldpath, newpath string) error, uint64) {
 	renameSeamMu.RLock()
-	fn := RenameFile
+	fn := renameFile
 	gen := renameGen.Load()
 	renameSeamMu.RUnlock()
 	if fn == nil {
-		return os.Rename, 0, gen
+		return os.Rename, gen
 	}
-	return fn, reflect.ValueOf(fn).Pointer(), gen
+	return fn, gen
 }
 
 // memoizedDirectWrite services a WriteFileAtomic* call whose target
@@ -94,7 +93,7 @@ func currentRenameState() (func(oldpath, newpath string) error, uintptr, uint64)
 // serialize — fine: only bind-mounted files (a handful per node,
 // written once per sweep) ever reach it, and their direct writes
 // were never atomic anyway.
-func memoizedDirectWrite(cleanPath string, rptr uintptr, rgen uint64, write func() error) (bool, error) {
+func memoizedDirectWrite(cleanPath string, rgen uint64, write func() error) (bool, error) {
 	// Fast path: the overwhelming majority of WriteFileAtomic* calls
 	// hit paths with no memo entry — an RLock map probe is the only
 	// cost they pay.
@@ -112,8 +111,8 @@ func memoizedDirectWrite(cleanPath string, rptr uintptr, rgen uint64, write func
 		return false, nil
 	}
 	curID, statOK := statFileIdentity(cleanPath)
-	if entry.renamePtr != rptr || entry.renameGen != rgen || !statOK || curID != entry.id {
-		// Stale entry: RenameFile swapped, target replaced or
+	if entry.renameGen != rgen || !statOK || curID != entry.id {
+		// Stale entry: SetRenameFile swapped, target replaced or
 		// removed — drop it and let the caller re-probe through the
 		// atomic path.
 		delete(bindMountMemo, cleanPath)
@@ -130,14 +129,14 @@ func memoizedDirectWrite(cleanPath string, rptr uintptr, rgen uint64, write func
 	// wrote it and the memo must not vouch for the new inode.
 	if id, ok := statFileIdentity(cleanPath); ok &&
 		id.dev == entry.id.dev && id.ino == entry.id.ino {
-		bindMountMemo[cleanPath] = bindMountEntry{renamePtr: rptr, renameGen: rgen, id: id}
+		bindMountMemo[cleanPath] = bindMountEntry{renameGen: rgen, id: id}
 	} else {
 		delete(bindMountMemo, cleanPath)
 	}
 	return true, nil
 }
 
-func memoizeBindMountLocked(cleanPath string, rptr uintptr, rgen uint64) {
+func memoizeBindMountLocked(cleanPath string, rgen uint64) {
 	id, ok := statFileIdentity(cleanPath)
 	if !ok {
 		return
@@ -145,10 +144,10 @@ func memoizeBindMountLocked(cleanPath string, rptr uintptr, rgen uint64) {
 	if _, exists := bindMountMemo[cleanPath]; !exists && len(bindMountMemo) >= bindMountMemoCap {
 		return
 	}
-	bindMountMemo[cleanPath] = bindMountEntry{renamePtr: rptr, renameGen: rgen, id: id}
+	bindMountMemo[cleanPath] = bindMountEntry{renameGen: rgen, id: id}
 }
 
-func fallbackDirectWrite(cleanPath string, rptr uintptr, rgen uint64, ebusy bool, write func() error) error {
+func fallbackDirectWrite(cleanPath string, rgen uint64, ebusy bool, write func() error) error {
 	bindMountMu.Lock()
 	defer bindMountMu.Unlock()
 	if err := write(); err != nil {
@@ -161,7 +160,7 @@ func fallbackDirectWrite(cleanPath string, rptr uintptr, rgen uint64, ebusy bool
 		return err
 	}
 	if ebusy {
-		memoizeBindMountLocked(cleanPath, rptr, rgen)
+		memoizeBindMountLocked(cleanPath, rgen)
 	}
 	return nil
 }
@@ -245,13 +244,12 @@ func WriteFileAtomicWith(path string, data []byte, opts AtomicOpts) error {
 
 	var (
 		renameFn func(oldpath, newpath string) error
-		rptr     uintptr
 		rgen     uint64
 		useMemo  = opts.Rename == nil
 	)
 	if useMemo {
-		renameFn, rptr, rgen = currentRenameState()
-		if handled, err := memoizedDirectWrite(cleanPath, rptr, rgen, directWrite); handled {
+		renameFn, rgen = currentRenameState()
+		if handled, err := memoizedDirectWrite(cleanPath, rgen, directWrite); handled {
 			return err
 		}
 	} else {
@@ -277,7 +275,7 @@ func WriteFileAtomicWith(path string, data []byte, opts AtomicOpts) error {
 	if !useMemo {
 		return directWrite()
 	}
-	return fallbackDirectWrite(cleanPath, rptr, rgen, isBindMountEBUSYErr(err), directWrite)
+	return fallbackDirectWrite(cleanPath, rgen, isBindMountEBUSYErr(err), directWrite)
 }
 
 // WriteFileDirectWith is the shared direct-write engine behind

@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -55,29 +56,12 @@ const (
 	// StampTimeout bounds each Node→Cluster write — best-effort by
 	// contract, never worth stalling a heal cycle.
 	StampTimeout = 3 * time.Second
-	// LocalRemediationLease is how long the
-	// LocalRemediationInProgress condition stays meaningful — the
-	// cluster side trusts it only while LastHeartbeatTime is fresh
-	// (< ~3m), so a crashed agent cannot freeze L3 remediation for
-	// the whole episode.
-	LocalRemediationLease = 3 * time.Minute
 	// kuredLockTTL bounds how long a SUCCESSFULLY READ kured drain
 	// lock keeps holding through apiserver errors in the
 	// stale-while-error verdict — a brief flap must not drop the
 	// drain hold, but an unverifiable lock cannot hold forever.
 	// Same freshness quantum as the annotation cache.
 	kuredLockTTL = CacheTTL
-	// kuredHealTTL is the wider kured-lock window
-	// HoldEmergencyHeal trusts through API failure — a kured drain
-	// legitimately runs for minutes, and the fail-open self-heal
-	// gate only ever holds on POSITIVELY KNOWN maintenance, so the
-	// unverifiable hold may live longer than the verdict cache's.
-	kuredHealTTL = 10 * time.Minute
-
-	// conditionReason is the NodeCondition Reason stamped with
-	// LocalRemediationInProgress — stable string the cluster side
-	// matches on.
-	conditionReason = "L1SelfHeal"
 )
 
 // StatusCondition is the nodes/status patch payload for the
@@ -89,7 +73,7 @@ type StatusCondition struct {
 	Type string
 	// Status is corev1.ConditionStatus as a string ("True"/"False").
 	Status string
-	// Reason is the machine-readable cause (conditionReason).
+	// Reason is the machine-readable cause (nodecond.LocalRemediationReason).
 	Reason string
 	// Message is the human-readable detail — carries the lease
 	// expiry hint for operators reading kubectl describe.
@@ -139,15 +123,7 @@ type Coord struct {
 	// Maintenance callers share ONE apiserver GET (singleflight)
 	// instead of stampeding it; the fetch runs outside c.mu so the
 	// mutex never spans network I/O.
-	flight *annoFlight
-}
-
-// annoFlight is one shared annotation fetch: done closes after v/err
-// are published, so every waiter observes the same verdict.
-type annoFlight struct {
-	done chan struct{}
-	v    Verdict
-	err  error
+	flight ledger.Singleflight[Verdict]
 }
 
 func (c *Coord) now() time.Time {
@@ -190,129 +166,89 @@ func (c *Coord) Maintenance(ctx context.Context) (Verdict, error) {
 		c.mu.Unlock()
 		return Verdict{}, errors.New("nodecoord: nil GetAnnos")
 	}
-	// Singleflight: a fetch already in progress is shared — every
-	// concurrent caller waits on the same apiserver GET instead of
-	// stampeding it (the mutex never spans the network call).
-	if f := c.flight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.v, f.err
-		case <-ctx.Done():
-			return Verdict{}, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		c.mu.Unlock()
-		return Verdict{}, err
-	}
-	f := &annoFlight{done: make(chan struct{})}
-	c.flight = f
 	c.mu.Unlock()
 
-	var (
-		annos     map[string]string
-		taintKeys []string
-		err       error
-		v         Verdict
-		settled   bool
-		locked    bool
-	)
-	defer func() {
-		if !settled {
-			if !locked {
-				c.mu.Lock()
-				locked = true
-			}
-			if c.flight == f {
-				c.flight = nil
-			}
-			if f.err == nil {
-				f.err = errors.New("nodecoord: fetch panicked")
-			}
-			close(f.done)
+	return c.flight.Do(ctx, func(flightCtx context.Context) (Verdict, error) {
+		c.mu.Lock()
+		if c.cacheGood && c.now().Sub(c.cachedAt) < CacheTTL {
+			v := c.verdictLocked(c.cached, c.cachedTaints, c.cachedAt)
 			c.mu.Unlock()
-			locked = false
-		} else if locked {
-			c.mu.Unlock()
-			locked = false
+			return v, nil
 		}
-	}()
+		c.mu.Unlock()
 
-	// Detach from caller 1's cancellation so an early abort by one
-	// waiter does not fail the shared singleflight fetch for sibling
-	// callers; StampTimeout still bounds the apiserver GET.
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StampTimeout)
-	defer cancel()
-	if c.GetNode != nil {
-		annos, taintKeys, err = c.GetNode(fetchCtx)
-	} else {
-		annos, err = c.GetAnnos(fetchCtx)
-	}
-
-	c.mu.Lock()
-	locked = true
-	if c.flight == f {
-		c.flight = nil
-	}
-	if err != nil {
-		if c.cacheGood {
-			v = c.verdictLocked(c.cached, c.cachedTaints, c.cachedAt)
-			// Fresh evidence wins over the error — a cached TRUE
-			// verdict keeps holding through the flap, but a cached
-			// FALSE is NOT overwritten: an API error is not
-			// evidence of a hold. The raw cached annotation map
-			// carries no expiry of its own, so bound the kured
-			// half by kuredLockTTL measured from the last
-			// successful read; the maintenance half stays bounded
-			// by its own timestamp.
-			kured := c.lastKuredLocked &&
-				c.now().Sub(c.lastKuredAt) < kuredLockTTL
-			v.KuredLocked = kured
-			v.Active = kured || c.maintActiveLocked()
+		// StampTimeout still bounds the apiserver GET; flightCtx is
+		// already detached from waiter cancellations by Singleflight.Do.
+		fetchCtx, cancel := context.WithTimeout(flightCtx, StampTimeout)
+		defer cancel()
+		var (
+			annos     map[string]string
+			taintKeys []string
+			err       error
+		)
+		if c.GetNode != nil {
+			annos, taintKeys, err = c.GetNode(fetchCtx)
+		} else {
+			annos, err = c.GetAnnos(fetchCtx)
 		}
-	} else {
-		c.cached = annos
-		c.cachedTaints = taintKeys
-		c.cachedAt = c.now()
-		c.cacheGood = true
-		v = c.verdictLocked(annos, taintKeys, c.cachedAt)
-		c.lastKuredLocked = v.KuredLocked
-		c.lastKuredAt = c.cachedAt
-		if v.MaintenanceUntil.After(c.now()) &&
-			v.MaintenanceUntil.After(c.lastMaintUntil) {
-			c.lastMaintUntil = v.MaintenanceUntil
-			// Monotonic twin: c.now() is time.Now() in
-			// production — Add preserves its monotonic
-			// reading, so Before/After against it count REAL
-			// elapsed time. lastMaintUntil itself was parsed
-			// from an RFC3339 annotation (no monotonic
-			// component), which is exactly why the wall
-			// comparison raced clock steps. Under an injected
-			// test clock both sides stay deterministic.
-			c.maintUntilMono = c.now().Add(
-				v.MaintenanceUntil.Sub(c.now()))
-		} else if v.MaintenanceUntil.Before(c.lastMaintUntil) {
-			// L3 shortened or CLEARED the window (annotation
-			// removed → zero/past MaintenanceUntil): sync the
-			// monotonic twin to the new deadline — or drop it —
-			// so an apiserver outage can't resurrect the
-			// cancelled window via HoldEmergencyHeal. An
-			// unchanged value keeps the existing mono deadline.
-			c.lastMaintUntil = v.MaintenanceUntil
-			c.maintUntilMono = time.Time{}
-			if v.MaintenanceUntil.After(c.now()) {
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		var v Verdict
+		if err != nil {
+			if c.cacheGood {
+				v = c.verdictLocked(c.cached, c.cachedTaints, c.cachedAt)
+				// Fresh evidence wins over the error — a cached TRUE
+				// verdict keeps holding through the flap, but a cached
+				// FALSE is NOT overwritten: an API error is not
+				// evidence of a hold. The raw cached annotation map
+				// carries no expiry of its own, so bound the kured
+				// half by kuredLockTTL measured from the last
+				// successful read; the maintenance half stays bounded
+				// by its own timestamp.
+				kured := c.lastKuredLocked &&
+					c.now().Sub(c.lastKuredAt) < kuredLockTTL
+				v.KuredLocked = kured
+				v.Active = kured || c.maintActiveLocked()
+			}
+		} else {
+			c.cached = annos
+			c.cachedTaints = taintKeys
+			c.cachedAt = c.now()
+			c.cacheGood = true
+			v = c.verdictLocked(annos, taintKeys, c.cachedAt)
+			c.lastKuredLocked = v.KuredLocked
+			c.lastKuredAt = c.cachedAt
+			if v.MaintenanceUntil.After(c.now()) &&
+				v.MaintenanceUntil.After(c.lastMaintUntil) {
+				c.lastMaintUntil = v.MaintenanceUntil
+				// Monotonic twin: c.now() is time.Now() in
+				// production — Add preserves its monotonic
+				// reading, so Before/After against it count REAL
+				// elapsed time. lastMaintUntil itself was parsed
+				// from an RFC3339 annotation (no monotonic
+				// component), which is exactly why the wall
+				// comparison raced clock steps. Under an injected
+				// test clock both sides stay deterministic.
 				c.maintUntilMono = c.now().Add(
 					v.MaintenanceUntil.Sub(c.now()))
+			} else if v.MaintenanceUntil.Before(c.lastMaintUntil) {
+				// L3 shortened or CLEARED the window (annotation
+				// removed → zero/past MaintenanceUntil): sync the
+				// monotonic twin to the new deadline — or drop it —
+				// so an apiserver outage can't resurrect the
+				// cancelled window via HoldEmergencyHeal. An
+				// unchanged value keeps the existing mono deadline.
+				c.lastMaintUntil = v.MaintenanceUntil
+				c.maintUntilMono = time.Time{}
+				if v.MaintenanceUntil.After(c.now()) {
+					c.maintUntilMono = c.now().Add(
+						v.MaintenanceUntil.Sub(c.now()))
+				}
 			}
 		}
-	}
-	f.v, f.err = v, err
-	close(f.done)
-	settled = true
-	c.mu.Unlock()
-	locked = false
-	return v, err
+		return v, err
+	})
 }
 
 // verdictLocked decodes the annotation map and taint keys through the
@@ -360,7 +296,7 @@ func (c *Coord) HoldLocalAction(ctx context.Context) bool {
 //   - a successful verdict read with Active set, or
 //   - a previously CONFIRMED MaintenanceUntil window still open
 //     (now < lastMaintUntil), or
-//   - a kured drain lock read within kuredHealTTL
+//   - a kured drain lock read within nodecond.KuredHealTTL
 //
 // Every API failure with none of those returns false — an
 // unverifiable state is never a reason to freeze the very heals
@@ -371,7 +307,7 @@ func (c *Coord) HoldEmergencyHeal(ctx context.Context) bool {
 		return v.Active
 	}
 	c.mu.Lock()
-	kured := c.lastKuredLocked && c.now().Sub(c.lastKuredAt) < kuredHealTTL
+	kured := c.lastKuredLocked && c.now().Sub(c.lastKuredAt) < nodecond.KuredHealTTL
 	maintOpen := c.maintActiveLocked()
 	c.mu.Unlock()
 	return kured || maintOpen
@@ -404,9 +340,9 @@ func (c *Coord) StampLocalRemediation(ctx context.Context) error {
 	return c.stampCondition(ctx, StatusCondition{
 		Type:   nodecond.CondLocalRemediation,
 		Status: "True",
-		Reason: conditionReason,
+		Reason: nodecond.LocalRemediationReason,
 		Message: fmt.Sprintf("L1 self-heal in progress; condition trusted while heartbeat < %s",
-			LocalRemediationLease),
+			nodecond.LocalRemediationLease),
 	})
 }
 
@@ -432,7 +368,7 @@ func (c *Coord) StampPodHealed(ctx context.Context, ns, name string) error {
 	if err := c.stampCondition(ctx, StatusCondition{
 		Type:    nodecond.CondLocalRemediation,
 		Status:  "True",
-		Reason:  conditionReason,
+		Reason:  nodecond.LocalRemediationReason,
 		Message: fmt.Sprintf("L1 bounced pod %s/%s; heartbeat refreshed", ns, name),
 	}); err != nil && firstErr == nil {
 		firstErr = err

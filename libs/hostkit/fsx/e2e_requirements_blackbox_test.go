@@ -31,16 +31,16 @@ func reqAssertNoTempLeaks(t *testing.T, dir string) {
 	}
 }
 
-func reqRegisterMemoCleanup(t *testing.T, origRename func(string, string) error, paths ...string) {
+func reqRegisterMemoCleanup(t *testing.T, paths ...string) {
 	t.Helper()
 	cleaned := append([]string(nil), paths...)
 	t.Cleanup(func() {
-		fsx.RenameFile = func(string, string) error { return syscall.EACCES }
+		restore := fsx.SetRenameFile(func(string, string) error { return syscall.EACCES })
+		defer restore()
 		for _, p := range cleaned {
 			_ = os.Remove(p)
 			_ = fsx.WriteFileAtomicNoSync(p, "evict")
 		}
-		fsx.RenameFile = origRename
 	})
 }
 
@@ -280,14 +280,13 @@ func TestE2EReqTier1_F17_EBUSYMemoization(t *testing.T) {
 	t.Run("EBUSY_MemoizedAcrossWriteFileAtomicFamily", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "hosts")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(p, "v1"); err != nil {
 			t.Fatalf("WriteFileAtomic(v1): %v", err)
@@ -322,14 +321,13 @@ func TestE2EReqTier1_F17_EBUSYMemoization(t *testing.T) {
 		pDot := filepath.Join(dir, ".", "hosts")
 		pDotDot := filepath.Join(dir, "sub", "..", "hosts")
 
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, pClean)
+		reqRegisterMemoCleanup(t, pClean)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(pClean, "c1"); err != nil {
 			t.Fatalf("WriteFileAtomic(clean): %v", err)
@@ -353,14 +351,13 @@ func TestE2EReqTier1_F17_EBUSYMemoization(t *testing.T) {
 		dir := t.TempDir()
 		p1 := filepath.Join(dir, "hosts-1")
 		p2 := filepath.Join(dir, "hosts-2")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p1, p2)
+		reqRegisterMemoCleanup(t, p1, p2)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(p1, "one"); err != nil {
 			t.Fatalf("WriteFileAtomic(p1): %v", err)
@@ -380,18 +377,17 @@ func TestE2EReqTier1_F17_EBUSYMemoization(t *testing.T) {
 			t.Fatalf("seed writable target: %v", err)
 		}
 
-		orig := fsx.RenameFile
 		// Register memo cleanup FIRST, then chmod restore AFTER so LIFO restores 0755 before removing p.
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 		t.Cleanup(func() {
 			_ = os.Chmod(dir, 0o755)
 		})
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(p, "v1"); err != nil {
 			t.Fatalf("prime EBUSY memo: %v", err)
@@ -422,14 +418,13 @@ func TestE2EReqTier1_F17_EBUSYMemoization(t *testing.T) {
 	t.Run("EBUSY_NoSyncFirstMemoizesForSyncWriters", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "metrics.prom")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomicNoSync(p, "v1"); err != nil {
 			t.Fatalf("WriteFileAtomicNoSync: %v", err)
@@ -614,10 +609,9 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 	t.Run("EACCES_PropagatesAndNeverMemoizes", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "denied")
-		orig := fsx.RenameFile
-		t.Cleanup(func() { fsx.RenameFile = orig })
+		restore := fsx.SetRenameFile(func(string, string) error { return syscall.EACCES })
+		t.Cleanup(restore)
 
-		fsx.RenameFile = func(string, string) error { return syscall.EACCES }
 		err := fsx.WriteFileAtomic(p, "v1")
 		if !errors.Is(err, syscall.EACCES) {
 			t.Fatalf("WriteFileAtomic err = %v, want EACCES", err)
@@ -627,9 +621,9 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 		}
 		reqAssertNoTempLeaks(t, dir)
 
-		fsx.RenameFile = orig
+		restore()
 		if err := fsx.WriteFileAtomic(p, "v2"); err != nil {
-			t.Fatalf("retry with real RenameFile failed: %v", err)
+			t.Fatalf("retry with real os.Rename failed: %v", err)
 		}
 		if got := fsx.ReadTrimmed(p); got != "v2" {
 			t.Fatalf("ReadTrimmed = %q, want %q", got, "v2")
@@ -639,14 +633,12 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 	t.Run("EXDEV_FallsBackEveryTimeWithoutMemoizing", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "cross-dev")
-		orig := fsx.RenameFile
-		t.Cleanup(func() { fsx.RenameFile = orig })
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EXDEV
-		}
+		}))
 
 		for _, v := range []string{"a", "b", "c"} {
 			if err := fsx.WriteFileAtomic(p, v); err != nil {
@@ -664,14 +656,13 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 	t.Run("InodeChange_InvalidatesMemo", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "remounted")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(p, "v1"); err != nil {
 			t.Fatalf("WriteFileAtomic(v1): %v", err)
@@ -686,7 +677,7 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 		if err := os.WriteFile(replacement, []byte("replaced"), 0o644); err != nil {
 			t.Fatalf("WriteFile(replacement): %v", err)
 		}
-		if err := orig(replacement, p); err != nil {
+		if err := os.Rename(replacement, p); err != nil {
 			t.Fatalf("os.Rename replacement: %v", err)
 		}
 		_, ino2 := reqStatInode(t, p)
@@ -711,19 +702,18 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 	t.Run("RenameFileSwap_InvalidatesMemo", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "swapped")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
-		fsx.RenameFile = func(string, string) error { return syscall.EBUSY }
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 		if err := fsx.WriteFileAtomic(p, "under-ebusy"); err != nil {
 			t.Fatalf("WriteFileAtomic(ebusy): %v", err)
 		}
 
 		var permCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			permCalls.Add(1)
 			return syscall.EPERM
-		}
+		}))
 		err := fsx.WriteFileAtomic(p, "should-fail")
 		if !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("WriteFileAtomic after RenameFile swap err = %v, want EPERM", err)
@@ -738,19 +728,18 @@ func TestE2EReqTier2_F17_MemoBoundariesAndInvalidation(t *testing.T) {
 
 	t.Run("MemoCap1024_BoundedAndEvictsCleanly", func(t *testing.T) {
 		dir := t.TempDir()
-		orig := fsx.RenameFile
 		const totalPaths = 1040
 		paths := make([]string, 0, totalPaths)
 		for i := range totalPaths {
 			paths = append(paths, filepath.Join(dir, fmt.Sprintf("f-%d", i)))
 		}
-		reqRegisterMemoCleanup(t, orig, paths...)
+		reqRegisterMemoCleanup(t, paths...)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		// First pass: write all 1040 distinct paths under EBUSY. Every path invokes RenameFile
 		// once on first write; up to remaining bindMountMemo capacity (<= 1024) are memoized
@@ -815,9 +804,8 @@ func TestE2EReqTier3_F1_F17_PairwiseInteractions(t *testing.T) {
 		}
 
 		bindPath := filepath.Join(dir, "hosts")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, bindPath)
-		fsx.RenameFile = func(string, string) error { return syscall.EBUSY }
+		reqRegisterMemoCleanup(t, bindPath)
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 
 		if err := fsx.WriteFileAtomic(bindPath, "first"); err != nil {
 			t.Fatalf("bind v1: %v", err)
@@ -850,14 +838,13 @@ func TestE2EReqTier3_F1_F17_PairwiseInteractions(t *testing.T) {
 		if err := os.WriteFile(p, []byte("long-initial-secret"), 0o600); err != nil {
 			t.Fatalf("seed 0600: %v", err)
 		}
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
 		var renameCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			renameCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		if err := fsx.WriteFileAtomic(p, "shorter"); err != nil {
 			t.Fatalf("WriteFileAtomic(v1): %v", err)
@@ -880,20 +867,19 @@ func TestE2EReqTier3_F1_F17_PairwiseInteractions(t *testing.T) {
 	t.Run("PerCallOptsRename_IsolatedFrom_GlobalRenameFile", func(t *testing.T) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "isolated")
-		orig := fsx.RenameFile
-		reqRegisterMemoCleanup(t, orig, p)
+		reqRegisterMemoCleanup(t, p)
 
 		var globalCalls atomic.Int32
-		fsx.RenameFile = func(string, string) error {
+		t.Cleanup(fsx.SetRenameFile(func(string, string) error {
 			globalCalls.Add(1)
 			return syscall.EBUSY
-		}
+		}))
 
 		var optsCalls atomic.Int32
 		if err := fsx.WriteFile(p, []byte("via-opts"), fsx.Opts{
 			Rename: func(oldpath, newpath string) error {
 				optsCalls.Add(1)
-				return orig(oldpath, newpath)
+				return os.Rename(oldpath, newpath)
 			},
 		}); err != nil {
 			t.Fatalf("WriteFile(Opts.Rename): %v", err)
@@ -982,17 +968,16 @@ func TestE2EReqTier4_Scenario1_MixedBindMountAndRegularConvergence(t *testing.T)
 		t.Fatalf("Chtimes(latch): %v", err)
 	}
 
-	orig := fsx.RenameFile
-	reqRegisterMemoCleanup(t, orig, hostsPath)
+	reqRegisterMemoCleanup(t, hostsPath)
 
 	var hostsRenames atomic.Int32
-	fsx.RenameFile = func(oldpath, newpath string) error {
+	t.Cleanup(fsx.SetRenameFile(func(oldpath, newpath string) error {
 		if filepath.Base(newpath) == "hosts" {
 			hostsRenames.Add(1)
 			return syscall.EBUSY
 		}
-		return orig(oldpath, newpath)
-	}
+		return os.Rename(oldpath, newpath)
+	}))
 
 	// Prime 1st pass so bind-mounted hosts is memoized before concurrent workers run.
 	if err := fsx.WriteFileAtomic(hostsPath, "127.0.0.1 localhost\n"); err != nil {

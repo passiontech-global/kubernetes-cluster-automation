@@ -15,15 +15,6 @@ import (
 	"path/filepath"
 )
 
-// RenameFile is the rename(2) seam — tests stub it to inject rename
-// failures (sweeping the staging file) without a real filesystem
-// fault. Same seam hostutil exposes, so its delegation can keep its
-// existing stubs pointed here.
-//
-// Deprecated: mutate via SetRenameFile, which guards swaps with
-// renameSeamMu and keeps parallel callers race-free.
-var RenameFile = os.Rename
-
 // Opts tunes WriteFile — the shared staging→fsync→rename core. The
 // knobs that legitimately differ between consumers are the staging
 // name shape and the page-cache hook; the durability contract (payload
@@ -70,9 +61,9 @@ type Opts struct {
 	// lost latch reads as "condition cleared".
 	NoSync bool
 	// Rename is the rename(2) seam for THIS write — tests inject a
-	// stub per call instead of mutating the package-level
-	// RenameFile (which would race parallel tests). Nil falls back
-	// to RenameFile.
+	// stub per call instead of mutating the package-level rename seam
+	// (which would race parallel tests). Nil falls back to the package
+	// rename seam configured via SetRenameFile.
 	Rename func(oldpath, newpath string) error
 }
 
@@ -119,7 +110,7 @@ func WriteFile(path string, data []byte, opts Opts) error {
 }
 
 // Promote finishes a staged file's install: mode pin, payload fsync,
-// AfterSync hook, Close, rename (through the RenameFile seam), and
+// AfterSync hook, Close, rename (through the package rename seam), and
 // the DirSync — the exact WriteFile core from "the bytes are in the
 // staging file" onward. It exists for STREAMING writers (an HTTP
 // body, a tar member, a copied binary) that must write the stage

@@ -26,9 +26,7 @@ func TestWriteFileAtomicFallbackOnBindMountErrno(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "etc-hosts")
 
-			orig := RenameFile
-			RenameFile = func(string, string) error { return errno }
-			t.Cleanup(func() { RenameFile = orig })
+			t.Cleanup(SetRenameFile(func(string, string) error { return errno }))
 
 			if err := WriteFileAtomic(path, "127.0.0.1 localhost\n"); err != nil {
 				t.Fatalf("WriteFileAtomic: %v", err)
@@ -60,9 +58,7 @@ func TestWriteFileAtomicNoFallbackOnOtherRenameError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return syscall.EACCES }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EACCES }))
 
 	if err := WriteFileAtomic(path, "x"); !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("WriteFileAtomic = %v, want EACCES", err)
@@ -107,9 +103,7 @@ func TestWriteFileAtomicNoSyncFallbackAndError(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "metric.prom")
 
-			orig := RenameFile
-			RenameFile = func(string, string) error { return errno }
-			t.Cleanup(func() { RenameFile = orig })
+			t.Cleanup(SetRenameFile(func(string, string) error { return errno }))
 
 			if err := WriteFileAtomicNoSync(path, "up 1\n"); err != nil {
 				t.Fatalf("WriteFileAtomicNoSync: %v", err)
@@ -128,9 +122,7 @@ func TestWriteFileAtomicNoSyncFallbackAndError(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "metric.prom")
 
-		orig := RenameFile
-		RenameFile = func(string, string) error { return syscall.EACCES }
-		t.Cleanup(func() { RenameFile = orig })
+		t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EACCES }))
 
 		if err := WriteFileAtomicNoSync(path, "up 1\n"); !errors.Is(err, syscall.EACCES) {
 			t.Fatalf("WriteFileAtomicNoSync = %v, want EACCES", err)
@@ -157,12 +149,10 @@ func TestWriteFileAtomicEBUSYMemoization(t *testing.T) {
 	uncleanPath := filepath.Join(dir, ".", "hosts")
 
 	var renameCalls atomic.Int64
-	orig := RenameFile
-	RenameFile = func(string, string) error {
+	t.Cleanup(SetRenameFile(func(string, string) error {
 		renameCalls.Add(1)
 		return syscall.EBUSY
-	}
-	t.Cleanup(func() { RenameFile = orig })
+	}))
 
 	if err := WriteFileAtomic(path, "v1\n"); err != nil {
 		t.Fatalf("first WriteFileAtomic: %v", err)
@@ -197,10 +187,10 @@ func TestWriteFileAtomicEBUSYMemoization(t *testing.T) {
 	// EXDEV must NOT be memoized as a bind-mount EBUSY.
 	exdevPath := filepath.Join(dir, "exdev")
 	var exdevCalls atomic.Int64
-	RenameFile = func(string, string) error {
+	t.Cleanup(SetRenameFile(func(string, string) error {
 		exdevCalls.Add(1)
 		return syscall.EXDEV
-	}
+	}))
 	if err := WriteFileAtomic(exdevPath, "a"); err != nil {
 		t.Fatalf("EXDEV 1: %v", err)
 	}
@@ -218,12 +208,10 @@ func TestWriteFileAtomicEBUSYMemoInvalidatedOnInodeChange(t *testing.T) {
 	path := filepath.Join(dir, "hosts")
 
 	var renameCalls atomic.Int64
-	orig := RenameFile
-	RenameFile = func(string, string) error {
+	t.Cleanup(SetRenameFile(func(string, string) error {
 		renameCalls.Add(1)
 		return syscall.EBUSY
-	}
-	t.Cleanup(func() { RenameFile = orig })
+	}))
 
 	if err := WriteFileAtomic(path, "v1\n"); err != nil {
 		t.Fatal(err)
@@ -256,15 +244,12 @@ func TestWriteFileAtomicEBUSYMemoInvalidatedOnRenameSwap(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hosts")
 
-	orig := RenameFile
-	t.Cleanup(func() { RenameFile = orig })
-
-	RenameFile = func(string, string) error { return syscall.EBUSY }
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 	if err := WriteFileAtomic(path, "v1\n"); err != nil {
 		t.Fatal(err)
 	}
 
-	RenameFile = func(string, string) error { return syscall.EPERM }
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EPERM }))
 	if err := WriteFileAtomic(path, "v2\n"); !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("after RenameFile swap: err = %v, want EPERM", err)
 	}
@@ -282,9 +267,7 @@ func TestWriteFileAtomicEBUSYMemoEvictedOnDirectWriteError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hosts")
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return syscall.EBUSY }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 
 	if err := WriteFileAtomic(path, "v1\n"); err != nil {
 		t.Fatal(err)
@@ -333,9 +316,7 @@ func TestWriteFileAtomicEBUSYMemoCapBounded(t *testing.T) {
 	resetBindMountMemoForTest(t)
 	dir := t.TempDir()
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return syscall.EBUSY }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 
 	for i := range bindMountMemoCap + 20 {
 		p := filepath.Join(dir, fmt.Sprintf("f-%d", i))
@@ -382,9 +363,7 @@ func TestWriteFileAtomicConcurrentFirstEBUSYRaceFree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return syscall.EBUSY }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EBUSY }))
 
 	const workers = 8
 	const iters = 25
@@ -445,9 +424,7 @@ func TestWriteFileAtomicEXDEVCreateModeNotMaskedByUmask(t *testing.T) {
 	oldUmask := syscall.Umask(0o077)
 	t.Cleanup(func() { syscall.Umask(oldUmask) })
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return syscall.EXDEV }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EXDEV }))
 
 	for _, tc := range []struct {
 		name string

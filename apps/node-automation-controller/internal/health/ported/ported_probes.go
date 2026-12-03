@@ -163,37 +163,34 @@ func (p *httpContentCheck) Run(ctx context.Context) probefw.Result {
 			expected = target.ExpectedBody
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return probefw.Result{Why: fmt.Sprintf("build request: %v", err)}
-	}
-	resp, err := p.HTTPClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
+	res, err := httpx.Get(ctx, p.HTTPClient, targetURL, 0, func(resp *http.Response) (probefw.Result, error) {
+		if resp.StatusCode != http.StatusOK {
+			return probefw.Result{Why: fmt.Sprintf("GET %s: status %d, want 200",
+				targetURL, resp.StatusCode)}, nil
+		}
+		body, truncated, err := httpx.ReadBounded(resp.Body, httpBodyReadCap)
+		if err != nil {
+			return probefw.Result{Why: fmt.Sprintf("read body: %v", err)}, nil
+		}
+		if !strings.Contains(string(body), expected) {
+			// The read is capped: a miss on a truncated body is
+			// inconclusive, not a clean FAIL — the expected string may
+			// sit past the byte cap, and reading further is not an
+			// option. Report infra so a huge healthy body never reads
+			// as a false content failure.
+			if truncated {
+				return probefw.Result{Infra: fmt.Errorf(
+					"body truncated at cap (%d bytes), match inconclusive",
+					httpBodyReadCap)}, nil
+			}
+			return probefw.Result{Why: fmt.Sprintf("body missing %q", expected)}, nil
+		}
+		return probefw.Result{Pass: true}, nil
+	})
 	if err != nil {
 		return probefw.Result{Why: fmt.Sprintf("GET %s: %v", targetURL, err)}
 	}
-	defer httpx.DrainAndClose(resp.Body, 64<<10)
-	if resp.StatusCode != http.StatusOK {
-		return probefw.Result{Why: fmt.Sprintf("GET %s: status %d, want 200",
-			targetURL, resp.StatusCode)}
-	}
-	body, truncated, err := httpx.ReadBounded(resp.Body, httpBodyReadCap)
-	if err != nil {
-		return probefw.Result{Why: fmt.Sprintf("read body: %v", err)}
-	}
-	if !strings.Contains(string(body), expected) {
-		// The read is capped: a miss on a truncated body is
-		// inconclusive, not a clean FAIL — the expected string may
-		// sit past the byte cap, and reading further is not an
-		// option. Report infra so a huge healthy body never reads
-		// as a false content failure.
-		if truncated {
-			return probefw.Result{Infra: fmt.Errorf(
-				"body truncated at cap (%d bytes), match inconclusive",
-				httpBodyReadCap)}
-		}
-		return probefw.Result{Why: fmt.Sprintf("body missing %q", expected)}
-	}
-	return probefw.Result{Pass: true}
+	return res
 }
 
 // probePodRestarts ports pod-restarts-check: FAIL when any container

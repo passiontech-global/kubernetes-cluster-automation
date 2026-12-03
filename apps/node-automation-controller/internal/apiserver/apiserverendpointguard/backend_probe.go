@@ -184,27 +184,22 @@ func probeTransportFromConfig(cfg *rest.Config) (http.RoundTripper, error) {
 // transport — new TCP+TLS handshake per probe), treat any non-2xx as
 // a wedge signal, and decode the JSON body (bounded) into out.
 func fetchJSON(ctx context.Context, client *http.Client, ip, path, accept string, out any) error {
-	url := "https://" + net.JoinHostPort(ip, endpointGuardPort) + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	resp, err := client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
-	if err != nil {
-		return err
-	}
-	defer httpx.DrainAndClose(resp.Body, endpointGuardMaxDrainBytes)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	br := httpx.NewBoundedReader(resp.Body, endpointGuardMaxBodyBytes)
-	if err := json.UnmarshalRead(br, out); err != nil {
-		return err
-	}
-	return br.Err()
+	rawURL := "https://" + net.JoinHostPort(ip, endpointGuardPort) + path
+	_, err := httpx.Get(ctx, client, rawURL, 0, func(resp *http.Response) (struct{}, error) {
+		if resp.StatusCode != http.StatusOK {
+			return struct{}{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		br := httpx.NewBoundedReader(resp.Body, endpointGuardMaxBodyBytes)
+		if err := json.UnmarshalRead(br, out); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, br.Err()
+	}, func(req *http.Request) {
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+	})
+	return err
 }
 
 // fetchListRV GETs a core-API list path on one backend and returns the

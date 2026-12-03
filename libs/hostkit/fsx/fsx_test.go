@@ -113,9 +113,7 @@ func TestWriteFileRenameFailureSweepsStaging(t *testing.T) {
 		t.Fatalf("initial WriteFile: %v", err)
 	}
 
-	orig := RenameFile
-	RenameFile = func(string, string) error { return errors.New("stubbed rename failure") }
-	t.Cleanup(func() { RenameFile = orig })
+	t.Cleanup(SetRenameFile(func(string, string) error { return errors.New("stubbed rename failure") }))
 
 	if err := WriteFile(path, []byte("never-promoted"), Opts{Mode: 0o644}); err == nil {
 		t.Fatal("WriteFile succeeded despite stubbed rename failure")
