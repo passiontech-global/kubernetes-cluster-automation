@@ -1297,8 +1297,16 @@ exit 0
 				}
 				return fmt.Errorf("PodCPUCFSThrottled event not yet posted")
 			})
-			if strings.Contains(ra.logsCombined(), "ENOENT") || strings.Contains(ra.logsCombined(), "no such file or directory") {
-				t.Fatalf("ENOENT error logged during SuspectLog:\n%s", ra.logsCombined())
+			for _, line := range strings.Split(ra.logsCombined(), "\n") {
+				// Sandbox runs without PID 1's /run/systemd/private socket; depending on
+				// t.TempDir() length vs the 108-byte sockaddr_un limit, the startup dial
+				// returns either ENOENT or EINVAL before falling back to systemctl.
+				if strings.Contains(line, `"msg":"systemd: dbus unavailable`) {
+					continue
+				}
+				if strings.Contains(line, "ENOENT") || strings.Contains(line, "no such file or directory") {
+					t.Fatalf("ENOENT error logged during SuspectLog:\n%s", ra.logsCombined())
+				}
 			}
 		})
 
