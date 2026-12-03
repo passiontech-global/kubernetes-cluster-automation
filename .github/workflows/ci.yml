@@ -52,20 +52,16 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          changed=$(git diff --name-only FETCH_HEAD...HEAD)
+          ko_apps=$(git diff --name-only FETCH_HEAD...HEAD \
+            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode ko))
           nac=false
           wd=false
-          while IFS= read -r p; do
-            case "$p" in
-              ""|*.md|*_test.go) continue ;;
-              apps/node-automation-controller/*|libs/hostkit/ledger/*|libs/hostkit/nodecond/*|libs/hostkit/timex/*)
-                nac=true ;;
-              apps/webhook-dispatcher/*)
-                wd=true ;;
-              libs/hostkit/concourseauth/*|libs/hostkit/envx/*|libs/hostkit/httpx/*|libs/hostkit/logx/*|libs/hostkit/go.mod|libs/hostkit/go.sum|mise.toml)
-                nac=true; wd=true ;;
-            esac
-          done <<< "$changed"
+          if grep -qx 'node-automation-controller' <<< "$ko_apps"; then
+            nac=true
+          fi
+          if grep -qx 'webhook-dispatcher' <<< "$ko_apps"; then
+            wd=true
+          fi
           echo "nac=$nac" >> "$GITHUB_OUTPUT"
           echo "wd=$wd" >> "$GITHUB_OUTPUT"
 
@@ -99,43 +95,13 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          changed=$(git diff --name-only FETCH_HEAD...HEAD)
-          scan_hk=false scan_jinja=false scan_whd=false scan_nac=false scan_nha=false
-          while IFS= read -r p; do
-            case "$p" in
-              ""|*_test.go) continue ;;
-              mise.toml|.github/workflows/*)
-                scan_hk=true; scan_jinja=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
-              libs/hostkit/concourseauth/*.go)
-                scan_hk=true; scan_whd=true; scan_nac=true ;;
-              libs/hostkit/fsx/*.go)
-                scan_hk=true; scan_nha=true ;;
-              libs/hostkit/ledger/*.go|libs/hostkit/nodecond/*.go|libs/hostkit/timex/*.go)
-                scan_hk=true; scan_nac=true; scan_nha=true ;;
-              libs/hostkit/envdoc/*.go|libs/hostkit/releaseglob/*.go)
-                scan_hk=true ;;
-              libs/hostkit/go.mod|libs/hostkit/go.sum|libs/hostkit/*.go)
-                scan_hk=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
-              libs/jinja/go.mod|libs/jinja/go.sum|libs/jinja/*.go)
-                scan_jinja=true; scan_nha=true ;;
-              apps/webhook-dispatcher/*.go|apps/webhook-dispatcher/go.mod|apps/webhook-dispatcher/go.sum)
-                scan_whd=true ;;
-              apps/node-automation-controller/*.go|apps/node-automation-controller/go.mod|apps/node-automation-controller/go.sum)
-                scan_nac=true ;;
-              apps/node-host-agent/*.go|apps/node-host-agent/go.mod|apps/node-host-agent/go.sum)
-                scan_nha=true ;;
-            esac
-          done <<< "$changed"
-          modules=()
-          $scan_hk && modules+=(libs/hostkit)
-          $scan_jinja && modules+=(libs/jinja)
-          $scan_whd && modules+=(apps/webhook-dispatcher)
-          $scan_nac && modules+=(apps/node-automation-controller)
-          $scan_nha && modules+=(apps/node-host-agent)
-          if [ ${#modules[@]} -eq 0 ]; then
+          affected=$(git diff --name-only FETCH_HEAD...HEAD \
+            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode govulncheck))
+          if [ -z "$affected" ]; then
             echo "No affected Go modules changed; skipping govulncheck."
             exit 0
           fi
+          mapfile -t modules <<< "$affected"
           for m in "${modules[@]}"; do
             echo "::group::govulncheck $m"
             (cd "$m" && govulncheck ./...)
@@ -193,20 +159,28 @@ jobs:
   # Resolve which app images a PR actually touches BEFORE the
   # docker-build matrix is evaluated (strategy.matrix cannot read a
   # same-job step output). apps/<app>/** maps to that app; libs/
-  # changes map to the apps whose dependency graph consumes them —
-  # the same split the release workflows' lib_paths encode. An empty
-  # result makes docker-build's matrix empty and the job skips.
+  # changes map dynamically to the apps whose GOWORK=off `go list -deps
+  # ./cmd/...` graph consumes them. An empty result makes docker-build's
+  # matrix empty and the job skips.
   docker-detect:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.detect.outputs.matrix }}
+    env:
+      # committed go.work is for local dev; CI resolves deps per-module
+      GOWORK: off
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Set up workspace and caches
+        uses: ./.github/actions/setup-workspace
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Detect affected apps
         id: detect
@@ -215,25 +189,8 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          changed=$(git diff --name-only FETCH_HEAD...HEAD)
-          matrix=$(jq -nc --arg changed "$changed" '
-            def consumers($p):
-              if ($p | startswith("apps/")) then
-                ($p | split("/"))[1] |
-                if . == "node-host-agent" or . == "node-automation-controller" or . == "webhook-dispatcher" then [.] else [] end
-              elif ($p | startswith("libs/jinja/")) then ["node-host-agent"]
-              elif ($p | startswith("libs/hostkit/envx/")) or ($p | startswith("libs/hostkit/httpx/")) or $p == "libs/hostkit/go.mod" or $p == "libs/hostkit/go.sum" then
-                ["node-host-agent","node-automation-controller","webhook-dispatcher"]
-              elif ($p | startswith("libs/hostkit/logx/")) then ["node-host-agent","node-automation-controller","webhook-dispatcher"]
-              elif ($p | startswith("libs/hostkit/concourseauth/")) then ["node-automation-controller","webhook-dispatcher"]
-              elif ($p | startswith("libs/hostkit/nodecond/")) or ($p | startswith("libs/hostkit/timex/")) then ["node-host-agent","node-automation-controller"]
-              elif ($p | startswith("libs/hostkit/fsx/")) then ["node-host-agent"]
-              elif ($p | startswith("libs/hostkit/ledger/")) then ["node-host-agent","node-automation-controller"]
-              elif $p == "mise.toml" then ["node-host-agent","node-automation-controller","webhook-dispatcher"]
-              elif $p == ".dockerignore" then ["node-host-agent","node-automation-controller","webhook-dispatcher"]
-              else [] end;
-            [ $changed | split("\n")[] | select(length > 0) | select((endswith(".md") or endswith("_test.go")) | not) | consumers(.) ]
-            | add // [] | unique | {app: .}')
+          matrix=$(git diff --name-only FETCH_HEAD...HEAD \
+            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode docker))
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "affected apps: $matrix"
 
