@@ -3,23 +3,21 @@
 // map[string]int: CooldownSet ("acted on at T; suppress repeats
 // inside the window"), FirstSeenLedger ("first seen at T; a
 // condition counts as persistent only once now-first exceeds the
-// window") and StreakLedger ("consecutive sweeps the condition
-// held"). Ported verbatim from
+// window"), StreakLedger ("consecutive sweeps the condition held"),
+// SeenSet, and TimedSeenSet. Ported verbatim from
 // node-automation-controller's internal/platform/state — the state
 // package keeps type aliases so its ~95 call sites compile
 // unchanged, while node-host-agent consumes the types directly.
 //
 // Like GaugeLedger (which stays app-side: it is typed on
 // *prometheus.GaugeVec) the zero value is ready to use (lazy arm on
-// first write). CooldownSet locks: the controller's Deps.Heals is
-// one ledger shared by every check in the sweep, and the
-// cluster-health-probes run loop drives checks through a bounded
-// worker pool, so two checks may stamp the same ledger
-// concurrently. FirstSeenLedger and StreakLedger stay lock-free —
-// they are per-check instance state, one goroutine touches a given
-// check per sweep. The maps are deliberately unbounded: keys live
-// only as long as the condition they track, and Prune/Forget is the
-// caller's hygiene hook for resolved ones.
+// first write). Zero-value ledgers apply DefaultMaxEntries (10,000)
+// lazily, evicting expired entries first where timestamps exist and
+// otherwise the oldest entry; SetMaxEntries(n) overrides the cap
+// (n < 0 disables the ceiling). CooldownSet and TimedSeenSet lock;
+// FirstSeenLedger, SeenSet, and StreakLedger stay lock-free per-check
+// state (use ConcurrentFirstSeenLedger, ConcurrentSeenSet, and
+// ConcurrentStreakLedger when sharing across goroutines).
 package ledger
 
 import (
@@ -38,8 +36,32 @@ const cooldownFutureSkew = time.Minute
 
 // CooldownSet tracks the last action stamp per key.
 type CooldownSet struct {
-	mu   sync.RWMutex
-	last map[string]time.Time
+	mu         sync.RWMutex
+	last       map[string]time.Time
+	idx        timeIndex
+	maxEntries int
+}
+
+// SetMaxEntries sets the entry ceiling for c (n < 0 means unlimited;
+// n == 0 restores DefaultMaxEntries). If c currently holds more than
+// the new limit, the oldest entries are evicted immediately.
+func (c *CooldownSet) SetMaxEntries(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxEntries = normalizeMaxEntries(n)
+	if limit := resolveMaxEntries(c.maxEntries); limit > 0 {
+		for len(c.last) > limit {
+			if k, _, ok := c.idx.popOldest(); ok {
+				delete(c.last, k)
+			} else {
+				break
+			}
+		}
+		if len(c.last) == 0 {
+			c.last = nil
+			c.idx.clear()
+		}
+	}
 }
 
 // CooledDown reports whether key was stamped inside cooldown of now.
@@ -87,6 +109,7 @@ func (c *CooldownSet) CooledDown(key string, cooldown time.Duration, now time.Ti
 		return true
 	}
 	c.last[key] = now
+	c.idx.upsert(key, now)
 	return true
 }
 
@@ -100,7 +123,19 @@ func (c *CooldownSet) Stamp(key string, now time.Time) {
 	if c.last == nil {
 		c.last = map[string]time.Time{}
 	}
+	if _, exists := c.last[key]; !exists {
+		if limit := resolveMaxEntries(c.maxEntries); limit > 0 {
+			for len(c.last) >= limit {
+				if k, _, ok := c.idx.popOldest(); ok {
+					delete(c.last, k)
+				} else {
+					break
+				}
+			}
+		}
+	}
 	c.last[key] = now
+	c.idx.upsert(key, now)
 }
 
 // Forget drops key's stamp — the next CooledDown reads uncooled.
@@ -110,8 +145,10 @@ func (c *CooldownSet) Forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.last, key)
+	c.idx.remove(key)
 	if len(c.last) == 0 {
 		c.last = nil
+		c.idx.clear()
 	}
 }
 
@@ -131,11 +168,13 @@ func (c *CooldownSet) Prune(keep func(key string, last time.Time) bool) int {
 	for k, last := range c.last {
 		if !keep(k, last) {
 			delete(c.last, k)
+			c.idx.remove(k)
 			pruned++
 		}
 	}
 	if len(c.last) == 0 {
 		c.last = nil
+		c.idx.clear()
 	}
 	return pruned
 }
@@ -168,11 +207,13 @@ func (c *CooldownSet) PruneExpired(now time.Time, maxAge time.Duration) int {
 	for k, last := range c.last {
 		if delta := now.Sub(last); delta > maxAge || delta < -cooldownFutureSkew {
 			delete(c.last, k)
+			c.idx.remove(k)
 			pruned++
 		}
 	}
 	if len(c.last) == 0 {
 		c.last = nil
+		c.idx.clear()
 	}
 	return pruned
 }
@@ -199,12 +240,35 @@ func (c *CooldownSet) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.last = nil
+	c.idx.clear()
 }
 
 // FirstSeenLedger tracks when each key was first observed — the
 // persistence window behind "condition held for >Nm" signatures.
 type FirstSeenLedger struct {
-	seen map[string]time.Time
+	seen       map[string]time.Time
+	idx        timeIndex
+	maxEntries int
+}
+
+// SetMaxEntries sets the entry ceiling for l (n < 0 means unlimited;
+// n == 0 restores DefaultMaxEntries). If l currently holds more than
+// the new limit, the oldest entries are evicted immediately.
+func (l *FirstSeenLedger) SetMaxEntries(n int) {
+	l.maxEntries = normalizeMaxEntries(n)
+	if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
+		for len(l.seen) > limit {
+			if k, _, ok := l.idx.popOldest(); ok {
+				delete(l.seen, k)
+			} else {
+				break
+			}
+		}
+		if len(l.seen) == 0 {
+			l.seen = nil
+			l.idx.clear()
+		}
+	}
 }
 
 // Observe returns key's first-seen time, stamping now on first
@@ -222,11 +286,22 @@ func (l *FirstSeenLedger) Observe(key string, now time.Time) (first time.Time, s
 	if t, ok := l.seen[key]; ok {
 		if now.Sub(t) < -cooldownFutureSkew {
 			l.seen[key] = now
+			l.idx.upsert(key, now)
 			return now, false
 		}
 		return t, true
 	}
+	if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
+		for len(l.seen) >= limit {
+			if k, _, ok := l.idx.popOldest(); ok {
+				delete(l.seen, k)
+			} else {
+				break
+			}
+		}
+	}
 	l.seen[key] = now
+	l.idx.upsert(key, now)
 	return now, false
 }
 
@@ -245,8 +320,24 @@ func (l *FirstSeenLedger) Seed(key string, first time.Time) {
 	if l.seen == nil {
 		l.seen = map[string]time.Time{}
 	}
-	if t, ok := l.seen[key]; !ok || first.Before(t) {
+	t, ok := l.seen[key]
+	if !ok {
+		if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
+			for len(l.seen) >= limit {
+				if k, _, popped := l.idx.popOldest(); popped {
+					delete(l.seen, k)
+				} else {
+					break
+				}
+			}
+		}
 		l.seen[key] = first
+		l.idx.upsert(key, first)
+		return
+	}
+	if first.Before(t) {
+		l.seen[key] = first
+		l.idx.upsert(key, first)
 	}
 }
 
@@ -269,8 +360,10 @@ func (l *FirstSeenLedger) Seen(key string, now time.Time) (time.Duration, bool) 
 // Forget drops key's entry — the next Observe re-arms the window.
 func (l *FirstSeenLedger) Forget(key string) {
 	delete(l.seen, key)
+	l.idx.remove(key)
 	if len(l.seen) == 0 {
 		l.seen = nil
+		l.idx.clear()
 	}
 }
 
@@ -282,6 +375,7 @@ func (l *FirstSeenLedger) Len() int {
 // Clear drops every tracked first-seen entry.
 func (l *FirstSeenLedger) Clear() {
 	l.seen = nil
+	l.idx.clear()
 }
 
 // PruneExpired evicts every entry older than maxAge (or further in the
@@ -291,11 +385,13 @@ func (l *FirstSeenLedger) PruneExpired(now time.Time, maxAge time.Duration) int 
 	for k, first := range l.seen {
 		if delta := now.Sub(first); delta > maxAge || delta < -cooldownFutureSkew {
 			delete(l.seen, k)
+			l.idx.remove(k)
 			pruned++
 		}
 	}
 	if len(l.seen) == 0 {
 		l.seen = nil
+		l.idx.clear()
 	}
 	return pruned
 }
@@ -311,11 +407,13 @@ func (l *FirstSeenLedger) Prune(keep func(key string) bool) int {
 	for k := range l.seen {
 		if !keep(k) {
 			delete(l.seen, k)
+			l.idx.remove(k)
 			pruned++
 		}
 	}
 	if len(l.seen) == 0 {
 		l.seen = nil
+		l.idx.clear()
 	}
 	return pruned
 }
@@ -324,7 +422,29 @@ func (l *FirstSeenLedger) Prune(keep func(key string) bool) int {
 // "warn/report once per key" bookkeeping modules hand-roll as
 // map[string]struct{} plus a prune loop.
 type SeenSet struct {
-	set map[string]struct{}
+	set        map[string]struct{}
+	order      fifoOrder[string]
+	maxEntries int
+}
+
+// SetMaxEntries sets the entry ceiling for s (n < 0 means unlimited;
+// n == 0 restores DefaultMaxEntries). If s currently holds more than
+// the new limit, the oldest entries are evicted immediately.
+func (s *SeenSet) SetMaxEntries(n int) {
+	s.maxEntries = normalizeMaxEntries(n)
+	if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
+		for len(s.set) > limit {
+			if k, ok := s.order.popOldest(); ok {
+				delete(s.set, k)
+			} else {
+				break
+			}
+		}
+		if len(s.set) == 0 {
+			s.set = nil
+			s.order.clear()
+		}
+	}
 }
 
 // Add records key, reporting whether it was new — callers fire the
@@ -336,7 +456,17 @@ func (s *SeenSet) Add(key string) bool {
 	if _, ok := s.set[key]; ok {
 		return false
 	}
+	if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
+		for len(s.set) >= limit {
+			if k, ok := s.order.popOldest(); ok {
+				delete(s.set, k)
+			} else {
+				break
+			}
+		}
+	}
 	s.set[key] = struct{}{}
+	s.order.push(key)
 	return true
 }
 
@@ -354,13 +484,16 @@ func (s *SeenSet) Len() int {
 // Clear drops every tracked key.
 func (s *SeenSet) Clear() {
 	s.set = nil
+	s.order.clear()
 }
 
 // Forget drops key — a re-added key reads as new again.
 func (s *SeenSet) Forget(key string) {
 	delete(s.set, key)
+	s.order.remove(key)
 	if len(s.set) == 0 {
 		s.set = nil
+		s.order.clear()
 	}
 }
 
@@ -374,11 +507,13 @@ func (s *SeenSet) Prune(live func(key string) bool) int {
 	for k := range s.set {
 		if !live(k) {
 			delete(s.set, k)
+			s.order.remove(k)
 			pruned++
 		}
 	}
 	if len(s.set) == 0 {
 		s.set = nil
+		s.order.clear()
 	}
 	return pruned
 }
@@ -395,7 +530,29 @@ func (s *SeenSet) Prune(live func(key string) bool) int {
 // first Hit/Set) and nothing locks — sweeps are single-goroutine or
 // the caller serializes.
 type StreakLedger struct {
-	streaks map[string]int
+	streaks    map[string]int
+	order      fifoOrder[string]
+	maxEntries int
+}
+
+// SetMaxEntries sets the entry ceiling for s (n < 0 means unlimited;
+// n == 0 restores DefaultMaxEntries). If s currently holds more than
+// the new limit, the oldest entries are evicted immediately.
+func (s *StreakLedger) SetMaxEntries(n int) {
+	s.maxEntries = normalizeMaxEntries(n)
+	if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
+		for len(s.streaks) > limit {
+			if k, ok := s.order.popOldest(); ok {
+				delete(s.streaks, k)
+			} else {
+				break
+			}
+		}
+		if len(s.streaks) == 0 {
+			s.streaks = nil
+			s.order.clear()
+		}
+	}
 }
 
 // Hit increments key's streak and returns the new count, creating
@@ -404,6 +561,18 @@ type StreakLedger struct {
 func (s *StreakLedger) Hit(key string) int {
 	if s.streaks == nil {
 		s.streaks = map[string]int{}
+	}
+	if _, exists := s.streaks[key]; !exists {
+		if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
+			for len(s.streaks) >= limit {
+				if k, ok := s.order.popOldest(); ok {
+					delete(s.streaks, k)
+				} else {
+					break
+				}
+			}
+		}
+		s.order.push(key)
 	}
 	s.streaks[key]++
 	return s.streaks[key]
@@ -418,13 +587,27 @@ func (s *StreakLedger) Hit(key string) int {
 func (s *StreakLedger) Set(key string, n int) {
 	if n <= 0 {
 		delete(s.streaks, key)
+		s.order.remove(key)
 		if len(s.streaks) == 0 {
 			s.streaks = nil
+			s.order.clear()
 		}
 		return
 	}
 	if s.streaks == nil {
 		s.streaks = map[string]int{}
+	}
+	if _, exists := s.streaks[key]; !exists {
+		if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
+			for len(s.streaks) >= limit {
+				if k, ok := s.order.popOldest(); ok {
+					delete(s.streaks, k)
+				} else {
+					break
+				}
+			}
+		}
+		s.order.push(key)
 	}
 	s.streaks[key] = n
 }
@@ -448,8 +631,10 @@ func (s *StreakLedger) Len() int {
 // inheriting the streak.
 func (s *StreakLedger) Reset(key string) {
 	delete(s.streaks, key)
+	s.order.remove(key)
 	if len(s.streaks) == 0 {
 		s.streaks = nil
+		s.order.clear()
 	}
 }
 
@@ -457,6 +642,7 @@ func (s *StreakLedger) Reset(key string) {
 // reset the map-literal `= map[string]int{}` sites used to express.
 func (s *StreakLedger) Clear() {
 	s.streaks = nil
+	s.order.clear()
 }
 
 // Max returns the highest tracked streak — 0 when empty. The
@@ -485,11 +671,13 @@ func (s *StreakLedger) Prune(keep func(key string) bool) int {
 	for k := range s.streaks {
 		if !keep(k) {
 			delete(s.streaks, k)
+			s.order.remove(k)
 			pruned++
 		}
 	}
 	if len(s.streaks) == 0 {
 		s.streaks = nil
+		s.order.clear()
 	}
 	return pruned
 }

@@ -452,6 +452,7 @@ func TestE2ETier2_EmptyMapDrainInvariants(t *testing.T) {
 	// Heap reclamation verification across 60,000 ephemeral keys in CooldownSet.
 	const churnKeys = 60_000
 	var memLedger ledger.CooldownSet
+	memLedger.SetMaxEntries(-1)
 	for i := range churnKeys {
 		memLedger.Stamp(fmt.Sprintf("ephemeral-heap-%d", i), t0)
 	}
