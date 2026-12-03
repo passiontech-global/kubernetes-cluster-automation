@@ -1415,3 +1415,25 @@ func TestHairpinNetlinkRouteGetAndFallback(t *testing.T) {
 		t.Fatalf("fallback hairpin route del = %v, want 1", got)
 	}
 }
+
+func TestNebulaRoutingNeverFlushesKernelReservedTables(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
+	// Simulate kernel dumping connected routes on dev=neb1 in main(254) /
+	// local(255) alongside owned tables (100/101) and one foreign overlay table (188).
+	nl.RouteTablesForDev = func(string) ([]int, error) {
+		return []int{0, 100, 101, 188, 252, 253, 254, 255}, nil
+	}
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").nebulaRouting()
+	if len(st.flushed) != 1 || st.flushed[0] != 188 {
+		t.Fatalf("flushed tables = %v, want ONLY [188] (must never flush 254/main or 255/local)", st.flushed)
+	}
+}

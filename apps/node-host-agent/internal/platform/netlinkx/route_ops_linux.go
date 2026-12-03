@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -75,6 +76,9 @@ func RouteDelHost(pid int, dst net.IP, table int) error {
 
 // RouteReplaceDefault replaces the IPv4 default route in table via dev with src.
 func RouteReplaceDefault(pid int, dev string, src net.IP, table int) error {
+	if IsReservedRouteTable(table) {
+		return fmt.Errorf("route replace default: refusing to write kernel reserved table %d", table)
+	}
 	ip4 := src.To4()
 	if ip4 == nil {
 		return fmt.Errorf("route replace default: invalid IPv4 src %v", src)
@@ -95,6 +99,9 @@ func RouteReplaceDefault(pid int, dev string, src net.IP, table int) error {
 
 // RouteFlushTable deletes all IPv4 routes in table from pid's netns.
 func RouteFlushTable(pid int, table int) error {
+	if IsReservedRouteTable(table) {
+		return fmt.Errorf("route flush table: refusing to flush kernel reserved table %d", table)
+	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
 			&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
@@ -113,8 +120,10 @@ func RouteFlushTable(pid int, table int) error {
 	})
 }
 
-// RouteTablesForDev returns the sorted unique IPv4 routing table IDs
-// containing routes out of dev in pid's netns.
+// RouteTablesForDev returns the sorted unique non-reserved IPv4 routing
+// table IDs containing routes out of dev in pid's netns. Kernel reserved
+// tables (0/unspec, 252/compat, 253/default, 254/main, 255/local) are
+// excluded so foreign-table cleanup never matches main or local.
 func RouteTablesForDev(pid int, dev string) ([]int, error) {
 	var tables []int
 	err := withRouteHandle(pid, func(h *netlink.Handle) error {
@@ -137,11 +146,14 @@ func RouteTablesForDev(pid int, dev string) ([]int, error) {
 		}
 		seen := map[int]bool{}
 		for i := range routes {
-			if !seen[routes[i].Table] {
-				seen[routes[i].Table] = true
-				tables = append(tables, routes[i].Table)
+			tbl := routes[i].Table
+			if IsReservedRouteTable(tbl) || seen[tbl] {
+				continue
 			}
+			seen[tbl] = true
+			tables = append(tables, tbl)
 		}
+		slices.Sort(tables)
 		return nil
 	})
 	return tables, err

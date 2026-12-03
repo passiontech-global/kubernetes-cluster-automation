@@ -235,7 +235,7 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 	if nl.RouteTablesForDev != nil && nl.RouteFlushTable != nil {
 		if tables, err := nl.RouteTablesForDev(dev); err == nil {
 			for _, tbl := range tables {
-				if tbl != pubID && tbl != markID {
+				if tbl != pubID && tbl != markID && !netlinkx.IsReservedRouteTable(tbl) {
 					_ = nl.RouteFlushTable(tbl)
 				}
 			}
@@ -365,7 +365,7 @@ func linkExists(nl *NebulaNetlink, name string) bool {
 
 func parseRouteTableID(s string) (int, bool) {
 	v, err := strconv.Atoi(s)
-	return v, err == nil && v > 0
+	return v, err == nil && !netlinkx.IsReservedRouteTable(v)
 }
 
 func newIPv4Rule(prio, table int) netlinkx.Rule {
