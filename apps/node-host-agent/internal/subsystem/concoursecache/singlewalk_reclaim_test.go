@@ -55,6 +55,10 @@ func TestSharedCacheBytesSingleWalkMatchesDiskUsageAndReclaimsSlab(t *testing.T)
 	ccFile(t, filepath.Join(sc, "pr", "nx", "dead", "old"), 32, 10*24*time.Hour)
 	ccFile(t, filepath.Join(sc, "pr", "ci-tool", "bin"), 1024, 60*24*time.Hour)
 
+	turboDirFi, err := os.Lstat(filepath.Join(sc, "turbo"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	midFi, err := os.Lstat(turboMid)
 	if err != nil {
 		t.Fatal(err)
@@ -63,8 +67,9 @@ func TestSharedCacheBytesSingleWalkMatchesDiskUsageAndReclaimsSlab(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Set caps right below surviving pairs so build evicts k-old and turbo evicts mid.tar.zst.
-	turboKeepSz := int64(entryBlocks(newFi))
+	// Set caps to turbo dir + new.tar.zst blocks so ext4 (non-zero dir blocks)
+	// and tmpfs (zero dir blocks) both trim exactly mid.tar.zst and keep new.tar.zst.
+	turboKeepSz := int64(entryBlocks(turboDirFi)) + int64(entryBlocks(newFi))
 
 	var reclaims atomic.Int64
 	p := ccPruner(t, func(c *Config) {
