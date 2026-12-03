@@ -1,52 +1,52 @@
-// slice5a_fixes_test.go — targeted regression tests for Slice 5A fixes:
-// unary +/- vs | filter precedence and unary + type check, type-validated
-// receiver method tables and YAML []any mutation errors, |first/|last
-// maxSeqElems bounds, for...if slice cloning, %c width/alignment,
-// digit path segments in map/selectattr, and stringify key-length bounds.
+// methods_attr_test.go — receiver method tables, attribute/index access, and OMap/mapping helpers.
 package jinja
 
 import (
-	"fmt"
+	"reflect"
 	"strings"
-	"sync"
 	"testing"
 )
 
-func TestUnaryVsFilterPrecedenceAndUnaryPlusTypeCheck(t *testing.T) {
-	cases := []struct {
-		tpl  string
-		want string
-	}{
-		{`{{ -1 | string }}`, "-1"},
-		{`{{ -1 | bool }}`, "True"},
-		{`{{ -5 | int }}`, "-5"},
-		{`{{ -(1 | int) }}`, "-1"},
-		{`{{ 1 + -2 | int }}`, "-1"},
-		{`{{ +1 | string }}`, "1"},
-		{`{{ +true }}`, "1"},
-		{`{{ +false }}`, "0"},
-		{`{{ +3.5 }}`, "3.5"},
+// Del must remove a key while preserving the order of the rest, and
+// a miss must be a no-op (no phantom key, no reordering).
+func TestOMapDel(t *testing.T) {
+	m := NewOMap()
+	m.Set("a", 1)
+	m.Set("b", 2)
+	m.Set("c", 3)
+
+	m.Del("b")
+	if got := m.Keys(); !reflect.DeepEqual(got, []string{"a", "c"}) {
+		t.Fatalf("Keys after Del = %v want [a c]", got)
 	}
-	for _, tc := range cases {
-		got, err := renderBounded(t, tc.tpl, nil)
-		if err != nil {
-			t.Fatalf("render %q: %v", tc.tpl, err)
-		}
-		if got != tc.want {
-			t.Fatalf("render %q = %q, want %q", tc.tpl, got, tc.want)
-		}
+	if _, ok := m.Get("b"); ok {
+		t.Fatalf("deleted key still present")
+	}
+	if m.Len() != 2 {
+		t.Fatalf("Len = %d want 2", m.Len())
 	}
 
-	for _, bad := range []string{
-		`{{ +"abc" }}`,
-		`{{ +[] }}`,
-		`{{ +none }}`,
-		`{{ +{} }}`,
-		`{{ 1 + -2 | string }}`,
-	} {
-		if _, err := renderBounded(t, bad, nil); err == nil {
-			t.Fatalf("render %q succeeded — want unary + type error", bad)
-		}
+	m.Del("zz")
+	if got := m.Keys(); !reflect.DeepEqual(got, []string{"a", "c"}) {
+		t.Fatalf("Del of absent key mutated keys: %v", got)
+	}
+
+	m.Del("a")
+	m.Del("c")
+	if m.Len() != 0 {
+		t.Fatalf("Len = %d want 0", m.Len())
+	}
+}
+
+// String indexing counts runes, matching iteration and Python semantics.
+func TestStringIndexRune(t *testing.T) {
+	tpl := `{{ s[1] }}|{{ s[-4] }}`
+	got, err := Render(tpl, map[string]any{"s": "héllo"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "é|é"; got != want {
+		t.Fatalf("index = %q want %q", got, want)
 	}
 }
 
@@ -131,55 +131,6 @@ func TestTypeValidatedMethodTablesAndYAMLSliceMethods(t *testing.T) {
 	}
 }
 
-func TestFirstLastBoundedByMaxSeqElems(t *testing.T) {
-	oversize := make([]any, maxSeqElems+1)
-	oversize[0] = "head"
-	oversize[len(oversize)-1] = "tail"
-	ctx := map[string]any{"xs": oversize}
-	for _, tpl := range []string{`{{ xs | first }}`, `{{ xs | last }}`} {
-		if _, err := renderBounded(t, tpl, ctx); err == nil {
-			t.Fatalf("render %q on len=%d succeeded — want maxSeqElems error", tpl, len(oversize))
-		}
-	}
-}
-
-func TestForIfClonesSliceBeforeFilterPass(t *testing.T) {
-	ctx := map[string]any{
-		"l": &List{V: []any{"a", "b", "c"}},
-	}
-	got, err := renderBounded(t,
-		`{% for x in l if (l.pop(0) or true) %}{{ x }}{% endfor %}|{{ l | length }}`,
-		ctx)
-	if err != nil {
-		t.Fatalf("for...if mutating list: %v", err)
-	}
-	if got != "abc|0" {
-		t.Fatalf("for...if mutating list = %q, want abc|0", got)
-	}
-}
-
-func TestFormatCharWidthAndAlignment(t *testing.T) {
-	cases := map[string]string{
-		`{{ '%5c' | format('a') }}`:  "    a",
-		`{{ '%-5c' | format('a') }}`: "a    ",
-		`{{ '%5c' | format(65) }}`:   "    A",
-		`{{ '%-5c' | format(65) }}`:  "A    ",
-		`{{ '%4c' | format('é') }}`:  "   é",
-		`{{ '%-4c' | format('é') }}`: "é   ",
-		`{{ '%-s' | format('hi') }}`: "hi",
-		`{{ '%-c' | format('a') }}`:  "a",
-	}
-	for tpl, want := range cases {
-		got, err := renderBounded(t, tpl, nil)
-		if err != nil {
-			t.Fatalf("render %q: %v", tpl, err)
-		}
-		if got != want {
-			t.Fatalf("render %q = %q, want %q", tpl, got, want)
-		}
-	}
-}
-
 func TestSelectAttrDigitPathSegment(t *testing.T) {
 	ctx := map[string]any{
 		"pairs": []any{
@@ -214,52 +165,49 @@ func TestSelectAttrDigitPathSegment(t *testing.T) {
 	}
 }
 
-func TestStringifyRespectsMaxStringBytesOnMapKeys(t *testing.T) {
-	hugeKey := strings.Repeat("k", maxStringBytes)
+func TestMappingLenAndStringifyMap(t *testing.T) {
 	om := NewOMap()
-	om.Set(hugeKey, "v")
-	if got := Stringify(om); got != "{[...]}" {
-		t.Fatalf("OMap huge key len=%d, got=%q want {[...]}", len(got), got)
+	om.Set("z", 1)
+	om.Set("a", 2)
+
+	if n, ok := mappingLen(om); !ok || n != 2 {
+		t.Fatalf("OMap len = (%d,%v), want (2,true)", n, ok)
+	}
+	if n, ok := mappingLen(map[string]any{"k": 1}); !ok || n != 1 {
+		t.Fatalf("map[string]any len = (%d,%v), want (1,true)", n, ok)
+	}
+	if n, ok := mappingLen(map[string]string{"a": "1", "b": "2", "c": "3"}); !ok || n != 3 {
+		t.Fatalf("map[string]string len = (%d,%v), want (3,true)", n, ok)
+	}
+	if _, ok := mappingLen(123); ok {
+		t.Fatal("non-mapping reported ok")
 	}
 
-	plain := map[string]any{hugeKey: "v"}
-	if got := Stringify(plain); got != "{[...]}" {
-		t.Fatalf("map[string]any huge key len=%d, got=%q want {[...]}", len(got), got)
+	got, err := Render(`{{ m }}|{{ m | length }}|{{ s }}|{{ s | length }}`, map[string]any{
+		"m": map[string]any{"b": 2, "a": 1},
+		"s": map[string]string{"y": "2", "x": "1"},
+	}, &Env{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
 	}
-
-	smap := map[string]string{hugeKey: "v"}
-	if got := Stringify(smap); got != "{[...]}" {
-		t.Fatalf("map[string]string huge key len=%d, got=%q want {[...]}", len(got), got)
+	want := `{'a': 1, 'b': 2}|2|{'x': 1, 'y': 2}|2`
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
-func TestUnaryPlusCacheConcurrent(t *testing.T) {
-	const tpl = `{{ -x | string }}|{{ +x | string }}`
-	var wg sync.WaitGroup
-	errs := make(chan error, 16)
-	for g := range 4 {
-		wg.Add(1)
-		go func(id int64) {
-			defer wg.Done()
-			for range 25 {
-				out, err := Render(tpl, map[string]any{"x": id + 1}, nil)
-				if err != nil {
-					errs <- err
-					return
-				}
-				want := "-" + string(rune('1'+id)) + "|" + string(rune('1'+id))
-				if out != want {
-					errs <- fmt.Errorf("got %q, want %q", out, want)
-					return
-				}
-			}
-		}(int64(g))
+func TestOMapStrConcreteSliceStepBudget(t *testing.T) {
+	s := make([]int, walkMaxSteps+100)
+	for i := range s {
+		s[i] = 1
 	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
+	m := NewOMap()
+	m.Set("nums", s)
+	got := m.Str("nums")
+	if strings.HasSuffix(got, ",") {
+		t.Fatalf("expected no trailing comma from exhausted step budget, got suffix %q", got[max(0, len(got)-10):])
+	}
+	if strings.Contains(got, ",,") {
+		t.Fatalf("expected no empty comma-separated elements from exhausted step budget")
 	}
 }

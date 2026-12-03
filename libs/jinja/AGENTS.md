@@ -106,7 +106,7 @@ function (`RenderScoped`), never inside the engine.
 ## Adding a test
 
 - One table-driven suite per behavior contract; subtests for variants.
-  Reuse `renderBounded` (audit_fixes_test.go) for anything that could
+  Reuse `renderBounded` (`test_helpers_test.go`) for anything that could
   hang — it turns a regression into a deadline failure instead of a
   stalled suite.
 - Pin jinja2-parity expectations against real jinja2 (see the header
