@@ -1,0 +1,194 @@
+package pvc
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+)
+
+func seedCSIVolumeAttachments(t *testing.T, cs *fake.Clientset, node, attacher string, count int) {
+	t.Helper()
+	for i := range count {
+		_, err := cs.StorageV1().VolumeAttachments().Create(ctx, &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("va-%s-%d", attacher, i)},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: attacher,
+				NodeName: node,
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPVCLifecycleCSINodeHysteresisTaintAndAutoUntaint(t *testing.T) {
+	now := time.Now()
+	t.Cleanup(func() {
+		csiVolumePressureGauge.Reset()
+	})
+
+	scDefault := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "fast", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}},
+		Provisioner: "ebs.csi.aws.com",
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-csi-hyst"}}
+	csiNode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-csi-hyst"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{{
+				Name:        "ebs.csi.aws.com",
+				NodeID:      "i-hyst",
+				Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))},
+			}},
+		},
+	}
+	cs := fake.NewSimpleClientset(scDefault, node, csiNode)
+
+	// 8/10 (80% in [80%, 90%) band) on untainted node: must NOT taint.
+	seedCSIVolumeAttachments(t, cs, "worker-csi-hyst", "ebs.csi.aws.com", 8)
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "worker-csi-hyst", metav1.GetOptions{})
+	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("80% must not taint an untainted node")
+	}
+
+	// 9/10 (>=90%): default-on taints node PreferNoSchedule.
+	_, err := cs.StorageV1().VolumeAttachments().Create(ctx, &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-ebs.csi.aws.com-8"},
+		Spec: storagev1.VolumeAttachmentSpec{
+			Attacher: "ebs.csi.aws.com",
+			NodeName: "worker-csi-hyst",
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-hyst", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected >=90% to apply CSI pressure taint by default")
+	}
+
+	// Drop to 8/10 ([80%, 90%) hysteresis band): tainted node MUST stay tainted.
+	_ = cs.StorageV1().VolumeAttachments().Delete(ctx, "va-ebs.csi.aws.com-8", metav1.DeleteOptions{})
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-hyst", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected [80%, 90%) hysteresis band to retain CSI pressure taint")
+	}
+
+	// Drop to 7/10 (<80%) even with NODE_AUTOMATION_CSINODE_TAINT_ENABLED="false":
+	// recovery auto-untaint still runs.
+	_ = cs.StorageV1().VolumeAttachments().Delete(ctx, "va-ebs.csi.aws.com-7", metav1.DeleteOptions{})
+	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "false")
+	pDisabled := testProber(cs)
+	probetest.FreezeNow(pDisabled.Deps, now.Add(time.Minute))
+	chkDisabled := probetest.MustCheck[*pvcLifecycleGuardCheck](t, pDisabled)
+	_ = chkDisabled.Run(probetest.SweepCtx(ctx, chkDisabled.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-hyst", metav1.GetOptions{})
+	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatalf("expected <80%% recovery to untaint even when taint gate is false, got %v", gotNode.Spec.Taints)
+	}
+}
+
+func TestPVCLifecycleCSINodeMultiDriverAndUntaintGuards(t *testing.T) {
+	now := time.Now()
+	t.Cleanup(func() {
+		csiVolumePressureGauge.Reset()
+	})
+
+	scDefault := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "fast", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}},
+		Provisioner: "ebs.csi.aws.com",
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-csi-multi"},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    csiVolumePressureTaint,
+				Value:  "true",
+				Effect: corev1.TaintEffectPreferNoSchedule,
+			}},
+		},
+	}
+	csiNode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-csi-multi"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{
+				{
+					Name:        "ebs.csi.aws.com",
+					NodeID:      "i-multi-1",
+					Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))},
+				},
+				{
+					Name:        "efs.csi.aws.com",
+					NodeID:      "i-multi-2",
+					Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))},
+				},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(scDefault, node, csiNode)
+	// ebs is <80% (5/10), efs is in [80%, 90%) (8/10) -> must NOT untaint.
+	seedCSIVolumeAttachments(t, cs, "worker-csi-multi", "ebs.csi.aws.com", 5)
+	seedCSIVolumeAttachments(t, cs, "worker-csi-multi", "efs.csi.aws.com", 8)
+
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "worker-csi-multi", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("must not untaint while another CSI driver on node is >=80%")
+	}
+
+	// Self-heal dry-run annotation suppresses untaint even when all drivers <80%.
+	_ = cs.StorageV1().VolumeAttachments().Delete(ctx, "va-efs.csi.aws.com-7", metav1.DeleteOptions{})
+	gotNode.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+	_, _ = cs.CoreV1().Nodes().Update(ctx, gotNode, metav1.UpdateOptions{})
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-multi", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected self-heal=disabled annotation to suppress untaint via heal.PatchObject")
+	}
+
+	// Clear self-heal=false -> untaints and stamps untaint cooldown.
+	delete(gotNode.Annotations, kube.AnnoSelfHeal)
+	_, _ = cs.CoreV1().Nodes().Update(ctx, gotNode, metav1.UpdateOptions{})
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-multi", metav1.GetOptions{})
+	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected untaint when all drivers <80% and dry-run cleared")
+	}
+
+	// Re-apply taint externally: cooldown blocks immediate re-untaint until >=30m.
+	gotNode.Spec.Taints = []corev1.Taint{{Key: csiVolumePressureTaint, Value: "true", Effect: corev1.TaintEffectPreferNoSchedule}}
+	_, _ = cs.CoreV1().Nodes().Update(ctx, gotNode, metav1.UpdateOptions{})
+	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-multi", metav1.GetOptions{})
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected untaint cooldown to defer repeat untaint within 30m")
+	}
+
+	probetest.FreezeNow(p.Deps, now.Add(csiTaintCooldown+time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi-multi", metav1.GetOptions{})
+	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("expected untaint to succeed once 30m cooldown elapsed")
+	}
+}

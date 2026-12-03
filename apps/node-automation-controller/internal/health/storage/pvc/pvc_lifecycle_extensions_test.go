@@ -205,7 +205,7 @@ func TestPVCLifecycleCSINodeVolumePressureAndOptInTaint(t *testing.T) {
 		}
 	}
 
-	// Default: detect-only, no taint.
+	// Default (unset): taint enabled, adds PreferNoSchedule taint.
 	p := testProber(cs)
 	probetest.FreezeNow(p.Deps, now)
 	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
@@ -219,19 +219,21 @@ func TestPVCLifecycleCSINodeVolumePressureAndOptInTaint(t *testing.T) {
 		t.Fatalf("csinode_volume_pressure = (%v, %v), want (1, true)", v, ok)
 	}
 	gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "worker-csi", metav1.GetOptions{})
-	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
-		t.Fatal("default detect-only must not taint node")
+	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatalf("expected PreferNoSchedule taint %s by default when unset, got %v", csiVolumePressureTaint, gotNode.Spec.Taints)
 	}
 
-	// Opt-in taint enabled: adds PreferNoSchedule taint.
-	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "true")
+	// Explicit "false" opt-out: detect-only, no taint.
+	gotNode.Spec.Taints = nil
+	_, _ = cs.CoreV1().Nodes().Update(ctx, gotNode, metav1.UpdateOptions{})
+	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "false")
 	p2 := testProber(cs)
 	probetest.FreezeNow(p2.Deps, now)
 	chk2 := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p2)
 	_ = chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
 	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi", metav1.GetOptions{})
-	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
-		t.Fatalf("expected PreferNoSchedule taint %s when opt-in enabled, got %v", csiVolumePressureTaint, gotNode.Spec.Taints)
+	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("explicit NODE_AUTOMATION_CSINODE_TAINT_ENABLED=false must not taint node")
 	}
 }
 

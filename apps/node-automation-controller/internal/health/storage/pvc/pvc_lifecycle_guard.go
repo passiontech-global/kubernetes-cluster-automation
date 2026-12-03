@@ -158,7 +158,7 @@ func NewPVCLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 		Deps:                  d,
 		pvReleasedMaxAge:      envx.GetenvDuration("NODE_AUTOMATION_PV_RELEASED_MAX_AGE", pvcLifecycleDefaultReleasedMaxAge),
 		rwoHealEnabled:        envx.Gate("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", false),
-		csiTaintEnabled:       envx.Gate("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", false),
+		csiTaintEnabled:       envx.Gate("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", true),
 		orphanSTSPVCGCEnabled: envx.Gate("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", false),
 	}
 }

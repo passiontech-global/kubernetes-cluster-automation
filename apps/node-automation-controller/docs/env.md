@@ -242,7 +242,7 @@ knobs (always-on, no gates).
 | Env var | Module | Default | Notes |
 |---|---|---|---|
 | `NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED` | cluster-health-probes (storage/pvc) | off unless `"true"` | Sub-feature gate — enables opt-in UID-preconditioned deletion of the older live-node Pod holding a `ReadWriteOnce`/`ReadWriteOncePod` PVC during a `Deployment` `RollingUpdate` Multi-Attach deadlock `>=10m` (`HealAllowed` + 15m cooldown). Resolved at check construction. |
-| `NODE_AUTOMATION_CSINODE_TAINT_ENABLED` | cluster-health-probes (storage/pvc) | off unless `"true"` | Sub-feature gate — enables opt-in `passiontech.dev/csi-volume-pressure=true:PreferNoSchedule` node tainting when `CSINode` driver volume attachments reach `>=90%` of `allocatable.count` (`HealAllowed` + 30m cooldown). Resolved at check construction. |
+| `NODE_AUTOMATION_CSINODE_TAINT_ENABLED` | cluster-health-probes (storage/pvc) | on unless `"false"` | Sub-feature gate — enables default-on `passiontech.dev/csi-volume-pressure=true:PreferNoSchedule` node tainting when `CSINode` driver volume attachments reach `>=90%` of `allocatable.count` (`HealAllowed` + 30m cooldown); auto-untaints below `80%` across all drivers on the node even when `"false"`. Resolved at check construction. |
 | `CERTMANAGER_REAPER_ISSUER_BRAKE_ENABLED` | certmanager-reaper | on unless `"false"` | Sub-feature gate — default-ON safety brake pausing `Order`/`CertificateRequest` reaps when the owning `Issuer`/`ClusterIssuer` is not `Ready=True` or any `Order`/`Challenge`/`Issuer` signals ACME `429`/`rateLimited`. Resolved at boot. |
 
 ## CLI flags (`cmd/manager/main.go`)
