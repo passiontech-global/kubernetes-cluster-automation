@@ -78,6 +78,7 @@ const (
 	checkNebTCP     = nebula.CheckNebTCP
 	checkNLDNoTrack = "nodelocaldns-notrack"
 	checkCNIReclaim = "cni-interface-reclaimed"
+	checkCNIPMTU    = "cni-pmtu-guard"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -119,6 +120,7 @@ type NetHealth struct {
 	// W10-6: systemd-networkd MainPID + cilium_net IP presence tracking.
 	networkdPrevPID        uint32
 	ciliumNetHadRoutableIP bool
+	cniPMTU                *cniPMTUState
 
 	// neb is the nebula subpackage's deps bundle (see
 	// nebula_bridge.go) — the nebula checks' counters and prober
@@ -134,8 +136,9 @@ type NetHealth struct {
 	f2bLastKnown         bool
 	f2bBannedUnsupported bool
 
-	cycles  *prometheus.CounterVec // check, result
-	actions *prometheus.CounterVec // check, action
+	cycles           *prometheus.CounterVec // check, result
+	actions          *prometheus.CounterVec // check, action
+	cniPMTUBlackhole prometheus.Gauge
 
 	// groups is the ordered per-Cycle dispatch table — initChecks
 	// fills it; the order + the uptime-gated first group preserve
@@ -174,7 +177,11 @@ func New(cfg Config, reg prometheus.Registerer) (*NetHealth, error) {
 			"(ok|abort|gated|disabled|uptime_gate|open_error|restore_error).",
 		"Net-health remediation actions by check and action "+
 			"(pin|unpin|restart|rule_add|rule_del|kill|restored).")
-	if err := subframe.RegisterAll(reg, n.cycles, n.actions); err != nil {
+	n.cniPMTUBlackhole = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_cni_pmtu_blackhole",
+		Help: "1 when non-Nebula CNI overlay PMTUD blackhole or tunnel/veth MTU exceeding uplink-encap is detected (detect-only).",
+	})
+	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole); err != nil {
 		return nil, fmt.Errorf("register nethealth metrics: %w", err)
 	}
 	n.neb = newNebulaDeps(n)
@@ -247,6 +254,11 @@ func (n *NetHealth) initChecks() {
 			GateOK: n.cniReclaimUptimeOK,
 			Entries: []subframe.Entry{
 				{Name: checkCNIReclaim, Run: n.checkCNIInterfaceReclaimed},
+			},
+		},
+		{
+			Entries: []subframe.Entry{
+				{Name: checkCNIPMTU, Run: n.checkCNIPMTUGuard},
 			},
 		},
 	}

@@ -20,9 +20,10 @@ import (
 // promotion.
 type EnvDeps struct {
 	hostctx.Deps
-	Coord  *nodecoord.Coord
-	Client kubernetes.Interface
-	Census *kubeutil.ClusterCensus
+	Coord    *nodecoord.Coord
+	Client   kubernetes.Interface
+	Census   *kubeutil.ClusterCensus
+	NodeName string
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob nethealth reads
@@ -39,6 +40,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Coord:       d.Coord,
 		Client:      d.Client,
 		Census:      d.Census,
+		NodeName:    d.NodeName,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{
@@ -66,6 +68,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.BoolKnob(envnames.EnvConntrackDeadPodUDPFlush,
 			&cfg.ConntrackDeadPodUDPFlush, true),
 		envx.ListKnob(envnames.EnvConntrackPodCIDRs, &cfg.ConntrackPodCIDRs),
+		{Name: envnames.EnvCNIPMTUGuardEnabled, Resolve: func(name string) {
+			cfg.CNIPMTUGuardMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.DurationKnob(envnames.EnvCNIPMTUProbeInterval,
+			&cfg.CNIPMTUProbeInterval, defaultCNIPMTUProbeInterval),
+		envx.IntKnob(envnames.EnvCNIPMTUConsecFails,
+			&cfg.CNIPMTUConsecFails, defaultCNIPMTUConsecFails),
 	})
 	return cfg
 }

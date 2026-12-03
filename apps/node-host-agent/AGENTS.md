@@ -44,10 +44,9 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   rendered-condition order. The NodeCondition surface is 97 name
   constants in `libs/hostkit/nodecond` (90 in the latch-backed
   declaration block + 5 monitor/kubelet-owned + `SpotTerminationPending`
-  + the nodes/status `CondLocalRemediation`), of which 90 are latch-backed — 88
+  + the nodes/status `CondLocalRemediation`), of which 90 are latch-backed — 89
   `CondDefs` rows plus the `WatchdogStale` probe entry in
-  `nodereporter`'s 89-entry `conditionOrder` (plus `CondDaemonFDPressure`
-  reserved in `nodecond` ahead of Wave 15);
+  `nodereporter`'s 90-entry `conditionOrder`;
   `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 90
   (plus `ReadonlyFilesystem`, 91 in `HeartbeatSweptNames`).
   `Stdlib+nodecond`-only; both the platform leaf (`hoststate` imports it for

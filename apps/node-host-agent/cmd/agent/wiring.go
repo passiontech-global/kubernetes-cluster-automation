@@ -333,7 +333,7 @@ func (w *wiring) descriptors() []Descriptor {
 					}
 				}
 				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs,
-					Census: w.censusOnce(cs)},
+					Census: w.censusOnce(cs), NodeName: w.NodeName},
 					nethealth.ConfigFromEnv, nethealth.New)
 			},
 		},

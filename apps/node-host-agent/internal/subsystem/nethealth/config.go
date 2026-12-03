@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -126,6 +128,14 @@ type Config struct {
 	// ConntrackPodCIDRs supplements Node.Spec.PodCIDRs when identifying
 	// dead pod IPs no longer present in the apiserver Pod list.
 	ConntrackPodCIDRs []string
+
+	// P2-2: Generic cross-node CNI overlay PMTUD blackhole guard (non-Nebula, detect-only).
+	CNIPMTUGuardMode     envx.Mode
+	CNIPMTUProbeInterval time.Duration
+	CNIPMTUConsecFails   int
+	CNIPMTUPeersFn       func(ctx context.Context) []string
+	NodeName             string
+	RouteFile            string
 
 	// Seams — nil gets production defaults.
 	// runHostCmd executes a host binary (ip, ping): hostexec NSNet —
@@ -384,6 +394,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.procRoot == "" {
 		c.procRoot = defaultProcRoot
+	}
+	if c.CNIPMTUGuardMode == envx.ModeAuto {
+		c.CNIPMTUGuardMode = envx.ModeOn
+	}
+	if c.CNIPMTUProbeInterval <= 0 {
+		c.CNIPMTUProbeInterval = defaultCNIPMTUProbeInterval
+	}
+	if c.CNIPMTUConsecFails <= 0 {
+		c.CNIPMTUConsecFails = defaultCNIPMTUConsecFails
+	}
+	if c.RouteFile == "" {
+		c.RouteFile = filepath.Join(c.procRoot, "1", "net", "route")
 	}
 	if c.killFn == nil {
 		c.killFn = syscall.Kill
