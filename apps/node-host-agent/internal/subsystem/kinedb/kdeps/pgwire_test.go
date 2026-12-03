@@ -680,7 +680,10 @@ func TestPGPoolEvictsAndClosesOnPasswordRotationAndDirectNonTxTimeout(t *testing
 	}
 	deadline := time.Now().Add(time.Second)
 	for {
-		_, aerr := p1.Acquire(ctx)
+		c, aerr := p1.Acquire(ctx)
+		if c != nil {
+			c.Release()
+		}
 		if errors.Is(aerr, puddle.ErrClosedPool) {
 			break
 		}
