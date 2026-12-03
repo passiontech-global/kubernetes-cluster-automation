@@ -1,0 +1,588 @@
+// census.go — lightweight minimal-projection shared reflector cache for
+// Pods, Nodes, and EndpointSlices (OPT-1). Replaces periodic cluster-wide
+// paginated LISTs in nethealth and workerhygiene/runtime_udp_stale with a
+// single shared watch-maintained projection store safe inside a 512Mi pod.
+package kubeutil
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
+)
+
+const (
+	censusListPageLimit    = 500
+	censusForbiddenBackoff = 15 * time.Minute
+	censusInitialWait      = 5 * time.Second
+	censusMinRetryWait     = 1 * time.Second
+	censusMaxRetryWait     = 30 * time.Second
+)
+
+// CensusPod retains only the Pod fields needed for dead-pod IP classification.
+type CensusPod struct {
+	Namespace   string
+	Name        string
+	Phase       corev1.PodPhase
+	HostNetwork bool
+	PodIP       string
+	PodIPs      []string
+}
+
+// CensusNode retains only the Node fields needed for PodCIDR, node IP, and
+// Cilium health/host endpoint exemptions.
+type CensusNode struct {
+	Name        string
+	Addresses   []string
+	PodCIDR     string
+	PodCIDRs    []string
+	Annotations map[string]string
+}
+
+// CensusEndpoint retains only the EndpointSlice endpoint addresses and readiness.
+type CensusEndpoint struct {
+	Addresses []string
+	Serving   *bool
+	Ready     *bool
+}
+
+// CensusEndpointSlice retains only the EndpointSlice ports and projected endpoints.
+type CensusEndpointSlice struct {
+	Namespace string
+	Name      string
+	Ports     []discoveryv1.EndpointPort
+	Endpoints []CensusEndpoint
+}
+
+var retainedNodeAnnotations = []string{
+	"io.cilium.network.ipv4-health-ip",
+	"io.cilium.network.ipv6-health-ip",
+	"io.cilium.network.ipv4-cilium-host",
+	"io.cilium.network.ipv6-cilium-host",
+}
+
+func projectPod(p *corev1.Pod) (string, CensusPod) {
+	ips := make([]string, 0, len(p.Status.PodIPs))
+	for _, pip := range p.Status.PodIPs {
+		if pip.IP != "" {
+			ips = append(ips, pip.IP)
+		}
+	}
+	return p.Namespace + "/" + p.Name, CensusPod{
+		Namespace:   p.Namespace,
+		Name:        p.Name,
+		Phase:       p.Status.Phase,
+		HostNetwork: p.Spec.HostNetwork,
+		PodIP:       p.Status.PodIP,
+		PodIPs:      ips,
+	}
+}
+
+func projectNode(n *corev1.Node) (string, CensusNode) {
+	addrs := make([]string, 0, len(n.Status.Addresses))
+	for _, a := range n.Status.Addresses {
+		if a.Address != "" {
+			addrs = append(addrs, a.Address)
+		}
+	}
+	var annos map[string]string
+	for _, k := range retainedNodeAnnotations {
+		if v := n.Annotations[k]; v != "" {
+			if annos == nil {
+				annos = make(map[string]string, 4)
+			}
+			annos[k] = v
+		}
+	}
+	return n.Name, CensusNode{
+		Name:        n.Name,
+		Addresses:   addrs,
+		PodCIDR:     n.Spec.PodCIDR,
+		PodCIDRs:    slices.Clone(n.Spec.PodCIDRs),
+		Annotations: annos,
+	}
+}
+
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+func projectEndpointSlice(sl *discoveryv1.EndpointSlice) (string, CensusEndpointSlice) {
+	ports := make([]discoveryv1.EndpointPort, len(sl.Ports))
+	for i, p := range sl.Ports {
+		ports[i] = p
+		if p.Name != nil {
+			s := *p.Name
+			ports[i].Name = &s
+		}
+		if p.Port != nil {
+			v := *p.Port
+			ports[i].Port = &v
+		}
+		if p.Protocol != nil {
+			pr := *p.Protocol
+			ports[i].Protocol = &pr
+		}
+		if p.AppProtocol != nil {
+			ap := *p.AppProtocol
+			ports[i].AppProtocol = &ap
+		}
+	}
+	eps := make([]CensusEndpoint, len(sl.Endpoints))
+	for i, ep := range sl.Endpoints {
+		eps[i] = CensusEndpoint{
+			Addresses: slices.Clone(ep.Addresses),
+			Serving:   cloneBoolPtr(ep.Conditions.Serving),
+			Ready:     cloneBoolPtr(ep.Conditions.Ready),
+		}
+	}
+	return sl.Namespace + "/" + sl.Name, CensusEndpointSlice{
+		Namespace: sl.Namespace,
+		Name:      sl.Name,
+		Ports:     ports,
+		Endpoints: eps,
+	}
+}
+
+type censusStore[T any] struct {
+	mu             sync.RWMutex
+	items          map[string]T
+	synced         bool
+	healthy        bool
+	forbiddenUntil time.Time
+	settledOnce    sync.Once
+	settled        chan struct{}
+	now            func() time.Time
+}
+
+func newCensusStore[T any](now func() time.Time) *censusStore[T] {
+	if now == nil {
+		now = time.Now
+	}
+	return &censusStore[T]{
+		items:   make(map[string]T),
+		settled: make(chan struct{}),
+		now:     now,
+	}
+}
+
+func (s *censusStore[T]) settle() {
+	s.settledOnce.Do(func() { close(s.settled) })
+}
+
+func (s *censusStore[T]) replace(next map[string]T) {
+	s.mu.Lock()
+	s.items = next
+	s.synced = true
+	s.healthy = true
+	s.forbiddenUntil = time.Time{}
+	s.mu.Unlock()
+	s.settle()
+}
+
+func (s *censusStore[T]) upsert(key string, val T) {
+	s.mu.Lock()
+	s.items[key] = val
+	s.healthy = true
+	s.mu.Unlock()
+}
+
+func (s *censusStore[T]) remove(key string) {
+	s.mu.Lock()
+	delete(s.items, key)
+	s.healthy = true
+	s.mu.Unlock()
+}
+
+func (s *censusStore[T]) recordError(err error) {
+	now := s.now()
+	s.mu.Lock()
+	s.healthy = false
+	if apierrors.IsForbidden(err) {
+		s.forbiddenUntil = now.Add(censusForbiddenBackoff)
+	}
+	s.mu.Unlock()
+	s.settle()
+}
+
+func (s *censusStore[T]) isForbiddenBackedOff() (time.Duration, bool) {
+	now := s.now()
+	s.mu.RLock()
+	until := s.forbiddenUntil
+	s.mu.RUnlock()
+	if !until.IsZero() && now.Before(until) {
+		rem := until.Sub(now)
+		if rem <= censusForbiddenBackoff {
+			return rem, true
+		}
+	}
+	return 0, false
+}
+
+func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool) {
+	if !started {
+		return nil, false
+	}
+	select {
+	case <-s.settled:
+	default:
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, censusInitialWait)
+		select {
+		case <-s.settled:
+		case <-waitCtx.Done():
+		}
+		cancel()
+	}
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.synced || !s.healthy {
+		return nil, false
+	}
+	if !s.forbiddenUntil.IsZero() && now.Before(s.forbiddenUntil) && s.forbiddenUntil.Sub(now) <= censusForbiddenBackoff {
+		return nil, false
+	}
+	out := make([]T, 0, len(s.items))
+	for _, v := range s.items {
+		out = append(out, v)
+	}
+	return out, true
+}
+
+// ClusterCensus maintains shared, minimal-projection reflector stores for
+// Pods, Nodes, and EndpointSlices.
+type ClusterCensus struct {
+	cs      kubernetes.Interface
+	now     func() time.Time
+	started atomic.Bool
+
+	pods   *censusStore[CensusPod]
+	nodes  *censusStore[CensusNode]
+	slices *censusStore[CensusEndpointSlice]
+}
+
+// NewClusterCensus creates a shared minimal-projection ClusterCensus backed by cs.
+func NewClusterCensus(cs kubernetes.Interface, now func() time.Time) *ClusterCensus {
+	if now == nil {
+		now = time.Now
+	}
+	return &ClusterCensus{
+		cs:     cs,
+		now:    now,
+		pods:   newCensusStore[CensusPod](now),
+		nodes:  newCensusStore[CensusNode](now),
+		slices: newCensusStore[CensusEndpointSlice](now),
+	}
+}
+
+// Start launches the three reflector loops until ctx is cancelled. Safe to call multiple times.
+func (c *ClusterCensus) Start(ctx context.Context) {
+	if c == nil || c.cs == nil || !c.started.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	go runReflector(ctx, c.pods, c.listPods,
+		func(ctx context.Context, rv string) (watch.Interface, error) {
+			return c.cs.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
+				ResourceVersion:     rv,
+				AllowWatchBookmarks: true,
+			})
+		},
+		func(obj runtime.Object) (string, CensusPod, bool) {
+			p, ok := obj.(*corev1.Pod)
+			if !ok || p == nil {
+				return "", CensusPod{}, false
+			}
+			k, v := projectPod(p)
+			return k, v, true
+		})
+
+	go runReflector(ctx, c.nodes, c.listNodes,
+		func(ctx context.Context, rv string) (watch.Interface, error) {
+			return c.cs.CoreV1().Nodes().Watch(ctx, metav1.ListOptions{
+				ResourceVersion:     rv,
+				AllowWatchBookmarks: true,
+			})
+		},
+		func(obj runtime.Object) (string, CensusNode, bool) {
+			n, ok := obj.(*corev1.Node)
+			if !ok || n == nil {
+				return "", CensusNode{}, false
+			}
+			k, v := projectNode(n)
+			return k, v, true
+		})
+
+	go runReflector(ctx, c.slices, c.listSlices,
+		func(ctx context.Context, rv string) (watch.Interface, error) {
+			return c.cs.DiscoveryV1().EndpointSlices("").Watch(ctx, metav1.ListOptions{
+				ResourceVersion:     rv,
+				AllowWatchBookmarks: true,
+			})
+		},
+		func(obj runtime.Object) (string, CensusEndpointSlice, bool) {
+			sl, ok := obj.(*discoveryv1.EndpointSlice)
+			if !ok || sl == nil {
+				return "", CensusEndpointSlice{}, false
+			}
+			k, v := projectEndpointSlice(sl)
+			return k, v, true
+		})
+}
+
+func (c *ClusterCensus) listPods(ctx context.Context) (map[string]CensusPod, string, error) {
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: censusListPageLimit}
+	out := make(map[string]CensusPod)
+	var rv string
+	for {
+		page, err := c.cs.CoreV1().Pods("").List(ctx, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		rv = page.ResourceVersion
+		for i := range page.Items {
+			k, v := projectPod(&page.Items[i])
+			out[k] = v
+		}
+		if page.Continue == "" {
+			break
+		}
+		opts.Continue = page.Continue
+		opts.ResourceVersion = ""
+	}
+	return out, rv, nil
+}
+
+func (c *ClusterCensus) listNodes(ctx context.Context) (map[string]CensusNode, string, error) {
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: censusListPageLimit}
+	out := make(map[string]CensusNode)
+	var rv string
+	for {
+		page, err := c.cs.CoreV1().Nodes().List(ctx, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		rv = page.ResourceVersion
+		for i := range page.Items {
+			k, v := projectNode(&page.Items[i])
+			out[k] = v
+		}
+		if page.Continue == "" {
+			break
+		}
+		opts.Continue = page.Continue
+		opts.ResourceVersion = ""
+	}
+	return out, rv, nil
+}
+
+func (c *ClusterCensus) listSlices(ctx context.Context) (map[string]CensusEndpointSlice, string, error) {
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: censusListPageLimit}
+	out := make(map[string]CensusEndpointSlice)
+	var rv string
+	for {
+		page, err := c.cs.DiscoveryV1().EndpointSlices("").List(ctx, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		rv = page.ResourceVersion
+		for i := range page.Items {
+			k, v := projectEndpointSlice(&page.Items[i])
+			out[k] = v
+		}
+		if page.Continue == "" {
+			break
+		}
+		opts.Continue = page.Continue
+		opts.ResourceVersion = ""
+	}
+	return out, rv, nil
+}
+
+func runReflector[T any](
+	ctx context.Context,
+	store *censusStore[T],
+	listFn func(context.Context) (map[string]T, string, error),
+	watchFn func(context.Context, string) (watch.Interface, error),
+	projectFn func(runtime.Object) (string, T, bool),
+) {
+	retryWait := censusMinRetryWait
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if rem, backedOff := store.isForbiddenBackedOff(); backedOff {
+			if !sleepCtx(ctx, rem) {
+				return
+			}
+		}
+
+		items, rv, err := listFn(ctx)
+		if err != nil {
+			store.recordError(err)
+			if rem, backedOff := store.isForbiddenBackedOff(); backedOff {
+				if !sleepCtx(ctx, rem) {
+					return
+				}
+				continue
+			}
+			if !sleepCtx(ctx, retryWait) {
+				return
+			}
+			retryWait = min(retryWait*2, censusMaxRetryWait)
+			continue
+		}
+
+		retryWait = censusMinRetryWait
+		store.replace(items)
+
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			w, err := watchFn(ctx, rv)
+			if err != nil {
+				store.recordError(err)
+				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
+					break
+				}
+				if !sleepCtx(ctx, retryWait) {
+					return
+				}
+				retryWait = min(retryWait*2, censusMaxRetryWait)
+				if apierrors.IsForbidden(err) {
+					break
+				}
+				continue
+			}
+			retryWait = censusMinRetryWait
+			relist := consumeWatch(ctx, store, w, &rv, projectFn)
+			w.Stop()
+			if relist {
+				break
+			}
+		}
+	}
+}
+
+func consumeWatch[T any](
+	ctx context.Context,
+	store *censusStore[T],
+	w watch.Interface,
+	rv *string,
+	projectFn func(runtime.Object) (string, T, bool),
+) (relist bool) {
+	ch := w.ResultChan()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case ev, ok := <-ch:
+			if !ok {
+				return false
+			}
+			switch ev.Type {
+			case watch.Error:
+				if st, ok := ev.Object.(*metav1.Status); ok {
+					if st.Code == http.StatusGone {
+						return true
+					}
+					store.recordError(fmt.Errorf("watch status %d: %s", st.Code, st.Message))
+				}
+				return true
+			case watch.Bookmark:
+				if metaObj, ok := ev.Object.(metav1.Object); ok {
+					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
+						*rv = nextRV
+					}
+				}
+			case watch.Added, watch.Modified:
+				if metaObj, ok := ev.Object.(metav1.Object); ok {
+					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
+						*rv = nextRV
+					}
+				}
+				if k, v, ok := projectFn(ev.Object); ok {
+					store.upsert(k, v)
+				}
+			case watch.Deleted:
+				if metaObj, ok := ev.Object.(metav1.Object); ok {
+					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
+						*rv = nextRV
+					}
+				}
+				if k, _, ok := projectFn(ev.Object); ok {
+					store.remove(k)
+				}
+			}
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// Pods returns the projected Pod snapshot and true when synced and healthy.
+func (c *ClusterCensus) Pods(ctx context.Context) ([]CensusPod, bool) {
+	if c == nil {
+		return nil, false
+	}
+	return c.pods.snapshot(ctx, c.started.Load())
+}
+
+// Nodes returns the projected Node snapshot and true when synced and healthy.
+func (c *ClusterCensus) Nodes(ctx context.Context) ([]CensusNode, bool) {
+	if c == nil {
+		return nil, false
+	}
+	return c.nodes.snapshot(ctx, c.started.Load())
+}
+
+// EndpointSlices returns the projected EndpointSlice snapshot and true when synced and healthy.
+func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSlice, bool) {
+	if c == nil {
+		return nil, false
+	}
+	return c.slices.snapshot(ctx, c.started.Load())
+}
+
+// CopyRetainedNodeAnnotations copies only the Cilium health/host annotations.
+func CopyRetainedNodeAnnotations(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	return maps.Clone(src)
+}

@@ -340,7 +340,10 @@ func destroyUDPSocketWithFD(fd int, buf []byte, seq uint32, family uint8, id [48
 			}
 			return true, err
 		}
-		destroyed = done
+		if !done {
+			return false, nil
+		}
+		destroyed = true
 		return true, nil
 	}); err != nil {
 		return false, err

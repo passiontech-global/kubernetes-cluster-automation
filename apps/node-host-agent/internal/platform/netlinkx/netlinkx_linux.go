@@ -46,11 +46,29 @@ func netNSPath(pid int) string {
 	return fmt.Sprintf("/proc/%d/ns/net", pid)
 }
 
+func statThreadSelfNetNS() (os.FileInfo, error) {
+	if st, err := os.Stat("/proc/thread-self/ns/net"); err == nil {
+		return st, nil
+	}
+	return os.Stat(fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid()))
+}
+
+func openThreadSelfNetNS() (*os.File, error) {
+	if f, err := os.Open("/proc/thread-self/ns/net"); err == nil {
+		return f, nil
+	}
+	return os.Open(fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid()))
+}
+
 // SameNetNS reports whether the process's network namespace is the
 // same inode as pid's — hostNetwork pods share it (direct netlink
 // calls cost nothing extra); regular pods must bind into it first.
+// Locks the calling OS thread and reads /proc/thread-self/ns/net so
+// a concurrent InNetNS call on M0 never corrupts the verdict.
 func SameNetNS(pid int) (bool, error) {
-	self, err := os.Stat("/proc/self/ns/net")
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	self, err := statThreadSelfNetNS()
 	if err != nil {
 		return false, fmt.Errorf("stat self netns: %w", err)
 	}
@@ -117,7 +135,7 @@ func InNetNS(pid int, fn func() error) error {
 			}
 		}()
 
-		self, err := os.Open("/proc/self/ns/net")
+		self, err := openThreadSelfNetNS()
 		if err != nil {
 			done <- outcome{err: fmt.Errorf("open self netns: %w", err)}
 			return

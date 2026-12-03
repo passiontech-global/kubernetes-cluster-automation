@@ -1,0 +1,136 @@
+package kubeutil
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+func TestClusterCensusProjectsAndWatches(t *testing.T) {
+	port := int32(53)
+	proto := corev1.ProtocolUDP
+	serving := true
+
+	cs := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "p1",
+				Namespace:   "default",
+				Labels:      map[string]string{"huge": "label"},
+				Annotations: map[string]string{"huge": "anno"},
+			},
+			Spec: corev1.PodSpec{
+				HostNetwork: true,
+				Containers:  []corev1.Container{{Name: "c", Image: "img"}},
+			},
+			Status: corev1.PodStatus{
+				Phase:  corev1.PodRunning,
+				PodIP:  "10.244.1.10",
+				PodIPs: []corev1.PodIP{{IP: "10.244.1.10"}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "node-a",
+				Annotations: map[string]string{
+					"io.cilium.network.ipv4-health-ip": "10.244.1.2",
+					"unrelated.annotation/blob":        "discarded",
+				},
+			},
+			Spec: corev1.NodeSpec{
+				PodCIDR:  "10.244.1.0/24",
+				PodCIDRs: []string{"10.244.1.0/24"},
+			},
+			Status: corev1.NodeStatus{
+				Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.168.1.10"}},
+			},
+		},
+		&discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: "dns-1", Namespace: "kube-system"},
+			Ports:      []discoveryv1.EndpointPort{{Port: &port, Protocol: &proto}},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.244.1.10"},
+				Conditions: discoveryv1.EndpointConditions{Serving: &serving},
+			}},
+		},
+	)
+
+	var podLists atomic.Int32
+	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		podLists.Add(1)
+		return false, nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	census := NewClusterCensus(cs, nil)
+	census.Start(ctx)
+
+	pods, ok := census.Pods(ctx)
+	if !ok || len(pods) != 1 {
+		t.Fatalf("Pods = (%+v, %v), want 1 pod", pods, ok)
+	}
+	if pods[0].PodIP != "10.244.1.10" || !pods[0].HostNetwork || pods[0].Phase != corev1.PodRunning {
+		t.Fatalf("unexpected projected pod: %+v", pods[0])
+	}
+
+	nodes, ok := census.Nodes(ctx)
+	if !ok || len(nodes) != 1 {
+		t.Fatalf("Nodes = (%+v, %v), want 1 node", nodes, ok)
+	}
+	if nodes[0].Annotations["io.cilium.network.ipv4-health-ip"] != "10.244.1.2" {
+		t.Fatalf("cilium annotation missing: %+v", nodes[0].Annotations)
+	}
+	if _, kept := nodes[0].Annotations["unrelated.annotation/blob"]; kept {
+		t.Fatalf("unrelated annotation was not stripped: %+v", nodes[0].Annotations)
+	}
+
+	slices, ok := census.EndpointSlices(ctx)
+	if !ok || len(slices) != 1 || len(slices[0].Endpoints) != 1 {
+		t.Fatalf("EndpointSlices = (%+v, %v)", slices, ok)
+	}
+
+	// Multiple subsequent reads must NOT re-list pods.
+	for range 5 {
+		if _, ok := census.Pods(ctx); !ok {
+			t.Fatal("expected synced pods on subsequent read")
+		}
+	}
+	if got := podLists.Load(); got != 1 {
+		t.Fatalf("pod list count = %d, want 1 (reflector should serve reads without re-listing)", got)
+	}
+}
+
+func TestClusterCensus403ForbiddenFailsClosed(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Resource: "pods"}, "", errors.New("forbidden"))
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	census := NewClusterCensus(cs, func() time.Time { return now })
+	census.Start(ctx)
+
+	if pods, ok := census.Pods(ctx); ok || pods != nil {
+		t.Fatalf("expected fail-closed on 403 pods, got (%+v, %v)", pods, ok)
+	}
+	if _, backedOff := census.pods.isForbiddenBackedOff(); !backedOff {
+		t.Fatal("expected 403 forbidden backoff to be armed")
+	}
+}

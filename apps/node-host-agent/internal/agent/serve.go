@@ -158,6 +158,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var wg sync.WaitGroup
+	if a.cfg.OnStart != nil {
+		wg.Go(func() {
+			a.cfg.OnStart(sctx)
+		})
+	}
 	a.supervise(sctx, &wg)
 
 	errCh := make(chan error, 3)

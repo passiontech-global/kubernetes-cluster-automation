@@ -352,3 +352,41 @@ func TestDiagAckStepMultiPacket(t *testing.T) {
 		t.Fatalf("step(ENOENT) = (%v, %v, destroyed=%v), want (true, nil, false)", done, err, destroyed)
 	}
 }
+
+func TestCollectPortConnectedExcludesListen(t *testing.T) {
+	const sport = 6443
+	batch := make([]byte, 0)
+	// TCP_LISTEN on sport 6443 must NEVER be matched (would return EOPNOTSUPP).
+	batch = append(batch, inetDiagMsg(unix.AF_INET, tcpStateListen, sport, 0)...)
+	// Connected states on sport 6443 must all be matched.
+	connectedStates := []uint8{
+		tcpStateEstablished,
+		tcpStateCloseWait,
+		tcpStateFinWait1,
+		tcpStateFinWait2,
+		tcpStateClosing,
+		tcpStateLastAck,
+	}
+	for _, st := range connectedStates {
+		batch = append(batch, inetDiagMsg(unix.AF_INET, st, sport, 50000)...)
+	}
+	// Connected socket on a different sport must be ignored.
+	batch = append(batch, inetDiagMsg(unix.AF_INET, tcpStateEstablished, 443, 50001)...)
+	// Connected socket where dport==6443 but sport!=6443 must be ignored.
+	batch = append(batch, inetDiagMsg(unix.AF_INET, tcpStateEstablished, 51234, sport)...)
+
+	doneMsg := make([]byte, 16)
+	binary.LittleEndian.PutUint32(doneMsg[0:], 16)
+	binary.LittleEndian.PutUint16(doneMsg[4:], nlmsgDone)
+	batch = append(batch, doneMsg...)
+
+	var matches []sockMatch
+	done, err := collectPortConnected(batch, unix.AF_INET, sport, &matches)
+	if err != nil || !done {
+		t.Fatalf("collectPortConnected = (%v, %v), want (true, nil)", done, err)
+	}
+	if len(matches) != len(connectedStates) {
+		t.Fatalf("matches = %d, want %d (must exclude TCP_LISTEN and other ports)",
+			len(matches), len(connectedStates))
+	}
+}

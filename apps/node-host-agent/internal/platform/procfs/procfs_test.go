@@ -61,6 +61,21 @@ func TestPIDsListsNumericDirsInFilenameOrder(t *testing.T) {
 	}
 }
 
+func TestIsGone(t *testing.T) {
+	if !IsGone(os.ErrNotExist) {
+		t.Fatal("IsGone(os.ErrNotExist) = false, want true")
+	}
+	if !IsGone(syscall.ESRCH) {
+		t.Fatal("IsGone(syscall.ESRCH) = false, want true")
+	}
+	if IsGone(syscall.EPERM) {
+		t.Fatal("IsGone(syscall.EPERM) = true, want false")
+	}
+	if IsGone(nil) {
+		t.Fatal("IsGone(nil) = true, want false")
+	}
+}
+
 func TestPIDsMissingRootErrors(t *testing.T) {
 	pids, err := New(filepath.Join(t.TempDir(), "gone")).PIDs()
 	if err == nil {

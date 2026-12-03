@@ -35,6 +35,12 @@ func New(root string) FS {
 	return FS{root: root}
 }
 
+// IsGone reports whether err represents a disappeared process or file
+// (ENOENT or ESRCH) so callers handle /proc races uniformly.
+func IsGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
 // KillFn delivers a signal to a pid — signal 0 is the kill -0
 // liveness probe. Injectable so tests never signal real processes
 // (the subsystems' killFn seams plug in directly).

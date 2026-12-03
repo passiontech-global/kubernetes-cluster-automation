@@ -2,7 +2,11 @@
 // raw vishvananda/netlink dependency.
 package netlinkx
 
-import "github.com/vishvananda/netlink"
+import (
+	"net"
+
+	"github.com/vishvananda/netlink"
+)
 
 // Linux kernel reserved IPv4 routing table IDs (uapi/linux/rtnetlink.h)
 // and built-in policy-rule priorities:
@@ -24,6 +28,14 @@ func IsReservedRouteTable(table int) bool {
 	return table <= 0 || (table >= rtTableCompat && table <= rtTableLocal)
 }
 
+func isWildcardNet(n *net.IPNet) bool {
+	if n == nil {
+		return true
+	}
+	ones, _ := n.Mask.Size()
+	return ones == 0
+}
+
 // IsProtectedKernelRule reports whether rule matches one of Linux's
 // built-in catch-all policy routing rules (pref 0 lookup local, pref
 // 32766 lookup main, pref 32767 lookup default), targets table local
@@ -38,8 +50,8 @@ func IsProtectedKernelRule(rule Rule) bool {
 	if rule.Table == rtTableLocal {
 		return true
 	}
-	unqualified := rule.Dst == nil &&
-		rule.Src == nil &&
+	unqualified := isWildcardNet(rule.Dst) &&
+		isWildcardNet(rule.Src) &&
 		rule.Mark == 0 &&
 		rule.IPProto == 0 &&
 		rule.Dport == nil &&

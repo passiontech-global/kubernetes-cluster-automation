@@ -220,3 +220,39 @@ func TestRouteGetViaAndFlushNeighbors(t *testing.T) {
 		t.Fatalf("FlushNeighbors(failed): unexpected err = %v", err)
 	}
 }
+
+func TestThreadSelfNetNSAndConcurrentSameNetNS(t *testing.T) {
+	// Verify thread-self netns helpers work and concurrent SameNetNS + InNetNS
+	// calls succeed without locking the test goroutine OS thread (H1).
+	st, err := statThreadSelfNetNS()
+	if err != nil || st == nil {
+		t.Fatalf("statThreadSelfNetNS = (%v, %v)", st, err)
+	}
+	f, err := openThreadSelfNetNS()
+	if err != nil {
+		t.Fatalf("openThreadSelfNetNS: %v", err)
+	}
+	_ = f.Close()
+
+	pid := os.Getpid()
+	errs := make(chan error, 16)
+	for range 8 {
+		go func() {
+			same, err := SameNetNS(pid)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !same {
+				errs <- errors.New("SameNetNS(self) = false")
+				return
+			}
+			errs <- InNetNS(pid, func() error { return nil })
+		}()
+	}
+	for range 8 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent netns call failed: %v", err)
+		}
+	}
+}

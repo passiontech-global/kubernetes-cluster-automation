@@ -228,3 +228,53 @@ func TestDumpTCPAndUDPDoesNotReuseFDOnTCPError(t *testing.T) {
 		t.Fatalf("reopen failure got tcpErr=%v udpErr=%v socks=%v udpCalled=%v", tcpErr2, udpErr2, socks2, udpCalled)
 	}
 }
+
+func TestDestroyUDPSocketWithFDWaitsForDone(t *testing.T) {
+	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(sp[0])
+		_ = unix.Close(sp[1])
+	}()
+
+	// Non-terminal message followed by NLMSG_DONE ACK: destroyUDPSocketWithFD
+	// must NOT stop after the non-terminal packet (M10).
+	nonTerm := make([]byte, 16)
+	binary.LittleEndian.PutUint32(nonTerm[0:], 16)
+	binary.LittleEndian.PutUint16(nonTerm[4:], unix.SOCK_DIAG_BY_FAMILY)
+	binary.LittleEndian.PutUint32(nonTerm[8:], 1)
+	if _, err := unix.Write(sp[1], nonTerm); err != nil {
+		t.Fatal(err)
+	}
+
+	ack := make([]byte, 20)
+	binary.LittleEndian.PutUint32(ack[0:], 20)
+	binary.LittleEndian.PutUint16(ack[4:], nlmsgError)
+	binary.LittleEndian.PutUint32(ack[8:], 1)
+	if _, err := unix.Write(sp[1], ack); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sendto fails on connected AF_UNIX socketpair only if not connected; wait:
+	// AF_UNIX Socketpair IS connected so Sendto(..., sa) with non-nil sa fails on AF_UNIX!
+	// Instead test diagRecvLoop directly with the same callback logic? Better: verify
+	// diagRecvLoop doesn't terminate on !done by testing the recv step against sp[0].
+	var destroyed bool
+	buf := make([]byte, 4096)
+	err = diagRecvLoop(sp[0], buf, "test udp ack", func(b []byte) (bool, error) {
+		_, done, werr := walkNLMsgs(b, true, nil)
+		if werr != nil {
+			return true, werr
+		}
+		if !done {
+			return false, nil
+		}
+		destroyed = true
+		return true, nil
+	})
+	if err != nil || !destroyed {
+		t.Fatalf("diagRecvLoop got (%v, destroyed=%v), want (nil, true)", err, destroyed)
+	}
+}

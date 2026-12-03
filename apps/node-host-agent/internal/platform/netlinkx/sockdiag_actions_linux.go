@@ -26,9 +26,23 @@ import (
 // for listeners) at sockid+2.
 
 const (
-	tcpStateListen  = 10 // TCP_LISTEN in include/net/tcp_states.h
-	tcpStateSynSent = 2  // TCP_SYN_SENT — the stuck-connect state P0.3 reaps
-	sockidLen       = 48 // sizeof(struct inet_diag_sockid)
+	tcpStateSynSent   = 2  // TCP_SYN_SENT — the stuck-connect state P0.3 reaps
+	tcpStateFinWait1  = 4  // TCP_FIN_WAIT1
+	tcpStateFinWait2  = 5  // TCP_FIN_WAIT2
+	tcpStateCloseWait = 8  // TCP_CLOSE_WAIT
+	tcpStateLastAck   = 9  // TCP_LAST_ACK
+	tcpStateListen    = 10 // TCP_LISTEN in include/net/tcp_states.h
+	tcpStateClosing   = 11 // TCP_CLOSING
+	sockidLen         = 48 // sizeof(struct inet_diag_sockid)
+
+	// connectedTCPStateMask covers connected TCP socket states while
+	// explicitly excluding TCP_LISTEN (which rejects SOCK_DESTROY with EOPNOTSUPP).
+	connectedTCPStateMask = (1 << tcpStateEstablished) |
+		(1 << tcpStateFinWait1) |
+		(1 << tcpStateFinWait2) |
+		(1 << tcpStateCloseWait) |
+		(1 << tcpStateClosing) |
+		(1 << tcpStateLastAck)
 )
 
 // sockMatch is one socket the destroy phase will kill: the address
@@ -42,15 +56,27 @@ type sockMatch struct {
 }
 
 // DestroyListenersOnPort kills every TCP LISTEN socket bound to
-// port in pid's netns — the in-process `ss -K sport = :<port>`
-// replacement (no ss binary, no fork). Returns the number of
-// sockets destroyed; a socket that vanished between dump and
-// destroy is not an error (the kernel simply matches nothing).
+// port in pid's netns — the in-process `ss -K` listener helper.
+// Returns the number of sockets destroyed; a socket that vanished between
+// dump and destroy is not an error (the kernel simply matches nothing).
 func DestroyListenersOnPort(pid int, port uint16) (int, error) {
 	var killed int
 	err := InNetNS(pid, func() error {
 		var err error
 		killed, err = destroyListeners(port)
+		return err
+	})
+	return killed, err
+}
+
+// DestroyConnectedBySport kills connected TCP sockets (ESTABLISHED,
+// CLOSE_WAIT, FIN_WAIT1, FIN_WAIT2, CLOSING, LAST_ACK — explicitly excluding
+// TCP_LISTEN) with source port sport in pid's netns, matching `ss -K sport = :<port>`.
+func DestroyConnectedBySport(pid int, sport uint16) (int, error) {
+	var killed int
+	err := InNetNS(pid, func() error {
+		var err error
+		killed, err = destroyConnectedBySport(sport)
 		return err
 	})
 	return killed, err
@@ -175,6 +201,18 @@ func collectStateSockets(buf []byte, family uint8, state uint8,
 // destroyListeners runs the dump+destroy sequence inside the
 // caller's (already-scoped) netns.
 func destroyListeners(port uint16) (int, error) {
+	return destroyPortSockets(1<<tcpStateListen, func(b []byte, family uint8, matches *[]sockMatch) (bool, error) {
+		return collectPortListeners(b, family, port, matches)
+	})
+}
+
+func destroyConnectedBySport(sport uint16) (int, error) {
+	return destroyPortSockets(connectedTCPStateMask, func(b []byte, family uint8, matches *[]sockMatch) (bool, error) {
+		return collectPortConnected(b, family, sport, matches)
+	})
+}
+
+func destroyPortSockets(stateMask uint32, collect func([]byte, uint8, *[]sockMatch) (bool, error)) (int, error) {
 	fd, err := diagSock()
 	if err != nil {
 		return 0, err
@@ -188,13 +226,13 @@ func destroyListeners(port uint16) (int, error) {
 
 	var matches []sockMatch
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		if err := unix.Sendto(fd, diagRequest(1, family, 1<<tcpStateListen, nil,
+		if err := unix.Sendto(fd, diagRequest(1, family, stateMask, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return 0, fmt.Errorf("sock_diag send %d: %w", family, err)
 		}
 		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return collectPortListeners(b, family, port, &matches)
+			return collect(b, family, &matches)
 		}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — nothing v6 to kill
@@ -221,15 +259,15 @@ func destroyListeners(port uint16) (int, error) {
 	return killed, nil
 }
 
-// collectPortListeners folds one recv batch of the dump into
-// matches — LISTEN-state TCP sockets whose idiag_sport equals port.
-// Returns done=true on NLMSG_DONE (same contract as parseDiagMsgs).
-func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sockMatch) (bool, error) {
+// collectPortSockets folds one recv batch of the dump into matches
+// for sockets whose idiag_state passes stateMask and idiag_sport equals port.
+func collectPortSockets(buf []byte, family uint8, stateMask uint32, port uint16, matches *[]sockMatch) (bool, error) {
 	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
 		if len(payload) < 4+sockidLen {
 			return
 		}
-		if payload[0] == family && payload[1] == tcpStateListen &&
+		state := payload[1]
+		if payload[0] == family && state < 32 && (stateMask&(1<<state)) != 0 &&
 			binary.BigEndian.Uint16(payload[4:6]) == port {
 			var m sockMatch
 			m.family = payload[0]
@@ -238,6 +276,19 @@ func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sock
 		}
 	})
 	return done, err
+}
+
+// collectPortListeners folds one recv batch of the dump into
+// matches — LISTEN-state TCP sockets whose idiag_sport equals port.
+// Returns done=true on NLMSG_DONE (same contract as parseDiagMsgs).
+func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sockMatch) (bool, error) {
+	return collectPortSockets(buf, family, 1<<tcpStateListen, port, matches)
+}
+
+// collectPortConnected folds one recv batch of the dump into matches —
+// connected TCP sockets (excluding TCP_LISTEN) whose idiag_sport equals sport.
+func collectPortConnected(buf []byte, family uint8, sport uint16, matches *[]sockMatch) (bool, error) {
+	return collectPortSockets(buf, family, connectedTCPStateMask, sport, matches)
 }
 
 // diagAckStep builds a diagRecvLoop callback that continues until an

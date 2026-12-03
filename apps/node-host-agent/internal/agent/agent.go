@@ -57,6 +57,10 @@ type Config struct {
 	Registry *prometheus.Registry
 	// Subsystems are started as goroutines when Run is called.
 	Subsystems []Subsystem
+	// OnStart is an optional daemon-lifetime background hook started with
+	// Run's cancellable context (e.g. shared read-only informer/reflector
+	// caches) so individual subsystem restarts never tear it down.
+	OnStart func(context.Context)
 }
 
 // Agent serves the metrics and probe endpoints.

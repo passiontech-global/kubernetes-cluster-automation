@@ -87,6 +87,12 @@ func TestProtectedKernelRulesRefused(t *testing.T) {
 		}()},
 		{"unqualified lookup main", mkRule(1400, unix.RT_TABLE_MAIN)},
 		{"unqualified lookup unspec", mkRule(1400, unix.RT_TABLE_UNSPEC)},
+		{"zero-mask src/dst lookup main", func() Rule {
+			r := mkRule(-1, unix.RT_TABLE_MAIN)
+			r.Src = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+			r.Dst = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+			return r
+		}()},
 	}
 	for _, tc := range protected {
 		if !IsProtectedKernelRule(tc.rule) {
