@@ -478,6 +478,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 			if delivered {
 				deliveredN++
 				nodeDelivered++
+				s.e.census.MarkPodDeleted(p.UID)
 			}
 			evicted++ // every real attempt (or non-404/409 error) counts against the cap
 		}
@@ -527,17 +528,11 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		}
 		stopSweep, abortRun := evictNode(name, pods)
 		if abortRun {
-			if deliveredN > 0 {
-				s.e.census.InvalidatePods()
-			}
 			return
 		}
 		if stopSweep {
 			break
 		}
-	}
-	if deliveredN > 0 {
-		s.e.census.InvalidatePods()
 	}
 	// The sweep grant bought no heal when NOTHING was delivered and
 	// no actuation even errored — every attempt PDB/hold/reservation-

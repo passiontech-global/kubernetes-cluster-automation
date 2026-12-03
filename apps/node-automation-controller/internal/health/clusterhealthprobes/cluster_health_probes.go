@@ -146,6 +146,10 @@ type clusterHealthProber struct {
 	// parallelism bounds the sweep's worker pool (resolved from
 	// HEALTH_CHECK_PARALLELISM, clamped to [1, 16], default 8).
 	parallelism int
+
+	// releasePlan maps ordered roster indices to heavy sweepSnapshot
+	// slices ready for release once that index and all earlier checks finish.
+	releasePlan *probefw.SweepReleasePlan
 }
 
 // newClusterHealthProber wires the sweep runner from the module's
@@ -168,6 +172,7 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 	// path (AllReplicaSets and the metadata-only censuses) — nil
 	// keeps the CS/Dyn fallback the test Deps shape relies on.
 	deps.Meta = d.Meta
+	deps.Census = d.Census
 	p := &clusterHealthProber{
 		Deps:        deps,
 		boot:        deps.Now(),
@@ -175,6 +180,11 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 		parallelism: defaultCheckParallelism,
 	}
 	p.appendCheckRegs(d.CheckRegs)
+	checkNames := make([]string, len(p.checks))
+	for i, c := range p.checks {
+		checkNames[i] = c.name
+	}
+	p.releasePlan = probefw.NewSweepReleasePlan(checkNames, checkSliceConsumers)
 	return p, nil
 }
 
@@ -198,6 +208,11 @@ func Setup(d shared.Deps) error {
 		p, err := newClusterHealthProber(d, cfg.probes)
 		if err != nil {
 			return err
+		}
+		// Only share the process-wide SharedCensus when the sweep interval is at
+		// least the census TTL so back-to-back fast sweeps never reuse stale data.
+		if p.Census != nil && cfg.interval < p.Census.EffectiveTTL() {
+			p.Census = nil
 		}
 		p.parallelism = cfg.parallelism
 		waves := max(1, (len(p.checks)+p.parallelism-1)/p.parallelism)
@@ -368,8 +383,10 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 					remaining = 0
 					break
 				}
+				completedIdx := next
 				o := outcomes[next]
 				next++
+				probefw.ReleaseAfterCheck(ctx, p.releasePlan, completedIdx)
 				if !o.ran {
 					continue // unreachable post-Wait without cancellation
 				}

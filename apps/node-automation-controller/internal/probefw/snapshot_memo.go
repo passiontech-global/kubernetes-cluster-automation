@@ -204,10 +204,16 @@ func (m *memo[T]) isSet() bool {
 // loaded flag, fetchedAt AND any armed forceCS or active flight.
 func (m *memo[T]) reset() {
 	m.mu.Lock()
-	var zero T
-	m.items, m.err, m.set, m.forceCS, m.inflight = zero, nil, false, false, nil
-	m.fetchedAt = time.Time{}
-	m.verifyHash = ""
+	m.resetLocked(false)
+	m.mu.Unlock()
+}
+
+// verifyAndReset checks the load-time fingerprint under m.mu before releasing
+// the memoized payload so mid-sweep slice release preserves mutation checks.
+func (m *memo[T]) verifyAndReset() {
+	m.mu.Lock()
+	m.verifyLocked()
+	m.resetLocked(false)
 	m.mu.Unlock()
 }
 
@@ -215,12 +221,15 @@ func (m *memo[T]) reset() {
 // post-invalidate nodes read bypasses the informer cache.
 func (m *memo[T]) resetForced() {
 	m.mu.Lock()
+	m.resetLocked(true)
+	m.mu.Unlock()
+}
+
+func (m *memo[T]) resetLocked(forceCS bool) {
 	var zero T
-	m.items, m.err, m.set, m.inflight = zero, nil, false, nil
+	m.items, m.err, m.set, m.forceCS, m.inflight = zero, nil, false, forceCS, nil
 	m.fetchedAt = time.Time{}
 	m.verifyHash = ""
-	m.forceCS = true
-	m.mu.Unlock()
 }
 
 type memoMember interface {

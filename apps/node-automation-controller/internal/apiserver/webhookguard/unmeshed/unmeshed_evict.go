@@ -197,7 +197,7 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 		}
 		metrics.UnmeshedPodsRecreatedTotal.WithLabelValues(p.Namespace).Inc()
 		deleted++
-		g.Census.InvalidatePods()
+		g.Census.MarkPodDeleted(p.UID)
 		if wlKey != "" {
 			a.evictCooldown.Stamp(wlKey, now)
 		}

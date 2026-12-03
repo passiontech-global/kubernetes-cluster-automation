@@ -196,6 +196,6 @@ func (b *Breaker) deleteBouncePod(ctx context.Context, snap *guardstate.Snapshot
 		log.Error(err, "webhook pod bounce eviction failed",
 			"pod", target.Namespace+"/"+target.Name, "service", svcKey)
 	default:
-		g.Census.InvalidatePods()
+		g.Census.MarkPodDeleted(target.UID)
 	}
 }

@@ -28,6 +28,9 @@ func (d *Deps) AllPods(ctx context.Context) ([]corev1.Pod, error) {
 	pods, err := s.pods.get(ctx, func(bool) ([]corev1.Pod, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
+		if d.Census != nil {
+			return d.Census.Pods(lctx, d.CS)
+		}
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.Pods(d.CS, metav1.NamespaceAll))

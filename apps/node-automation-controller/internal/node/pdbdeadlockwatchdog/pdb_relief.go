@@ -108,7 +108,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		heal.RefundGrant(now)
 		return
 	}
-	w.census.InvalidatePods()
+	w.census.MarkPodDeleted(pod.UID)
 	log.Info("ACTION: deleted wedged pod to unblock cordoned drain",
 		"pdb", pdb.Namespace+"/"+pdb.Name,
 		"pod", pod.Namespace+"/"+pod.Name)

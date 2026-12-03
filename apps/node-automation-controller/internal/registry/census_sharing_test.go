@@ -63,8 +63,16 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 	)
 
 	var podLists, svcLists, sliceLists atomic.Int32
-	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+	var podFieldSelectors []string
+	cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
 		podLists.Add(1)
+		if la, ok := a.(ktesting.ListAction); ok {
+			fs := ""
+			if la.GetListRestrictions().Fields != nil {
+				fs = la.GetListRestrictions().Fields.String()
+			}
+			podFieldSelectors = append(podFieldSelectors, fs)
+		}
 		return false, nil, nil
 	})
 	cs.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -117,13 +125,43 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 		}
 	}
 
-	if got := podLists.Load(); got != 1 {
-		t.Fatalf("shared census pod LISTs across 8 modules = %d, want 1", got)
+	// Pass 1 (cold census): filtered modules (admission-webhook-guard status.phase=Running,
+	// evicted-pod-janitor status.phase=Failed) honor their server-side FieldSelector;
+	// zombie-sidecar-reaper warms SharedCensus for the remaining 5 unfiltered modules (3 pod LISTs total).
+	if got := podLists.Load(); got != 3 {
+		t.Fatalf("cold shared census pod LISTs across 8 modules = %d, want 3 (selectors=%v)", got, podFieldSelectors)
+	}
+	if len(podFieldSelectors) != 3 ||
+		podFieldSelectors[0] != "status.phase=Running" ||
+		podFieldSelectors[1] != "status.phase=Failed" ||
+		podFieldSelectors[2] != "" {
+		t.Fatalf("cold pod FieldSelectors = %v, want [status.phase=Running status.phase=Failed \"\"]", podFieldSelectors)
 	}
 	if got := sliceLists.Load(); got != 1 {
 		t.Fatalf("shared census endpointslice LISTs across 8 modules = %d, want 1", got)
 	}
 	if got := svcLists.Load(); got != 1 {
 		t.Fatalf("shared census service LISTs across 8 modules = %d, want 1", got)
+	}
+
+	// Pass 2 (warm census within TTL): all 8 modules including filtered ones reuse
+	// the warm SharedCensus with 0 extra LISTs.
+	for _, r := range mgr.Added {
+		p, ok := r.(*shared.Periodic)
+		if !ok {
+			continue
+		}
+		if err := p.Fn(ctx); err != nil {
+			t.Fatalf("module %q warm run: %v", p.Name, err)
+		}
+	}
+	if got := podLists.Load(); got != 3 {
+		t.Fatalf("warm shared census pod LISTs = %d, want 3 (0 additional)", got)
+	}
+	if got := sliceLists.Load(); got != 1 {
+		t.Fatalf("warm shared census endpointslice LISTs = %d, want 1 (0 additional)", got)
+	}
+	if got := svcLists.Load(); got != 1 {
+		t.Fatalf("warm shared census service LISTs = %d, want 1 (0 additional)", got)
 	}
 }

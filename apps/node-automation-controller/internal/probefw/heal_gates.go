@@ -182,7 +182,11 @@ func (d *Deps) EvictPodV(ctx context.Context, log logr.Logger,
 	heals *state.CooldownSet, key string, cooldown time.Duration,
 	pod *corev1.Pod, now time.Time) (proceed, unverifiable, evicted, refused bool, err error) {
 	ctx, v := d.sweepHealGate(ctx)
-	return heal.EvictPodV(ctx, log, v, d.CS, d.Dyn, heals, key, cooldown, pod, now)
+	proceed, unverifiable, evicted, refused, err = heal.EvictPodV(ctx, log, v, d.CS, d.Dyn, heals, key, cooldown, pod, now)
+	if evicted && pod != nil {
+		d.Census.MarkPodDeleted(pod.UID)
+	}
+	return proceed, unverifiable, evicted, refused, err
 }
 
 // DeletePodHeal is the pod-delete heal shape the self-healing checks
@@ -243,6 +247,7 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
 	// O(1) UID tombstone on the sweep overlay (AllPods filters it on
 	// every later read), the InvalidatePods cluster-wide re-LIST
 	// this used to pay per heal is gone.
+	d.Census.MarkPodDeleted(pod.UID)
 	metrics.ControlPlanePodHealsTotal.WithLabelValues(checkName).Inc()
 	log.Info("DELETE: pod heal — forcing pod restart",
 		"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
@@ -282,6 +287,7 @@ func (d *Deps) DeletePodHealOnNode(ctx context.Context, log logr.Logger,
 			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
 		return false
 	}
+	d.Census.MarkPodDeleted(pod.UID)
 	metrics.ControlPlanePodHealsTotal.WithLabelValues(checkName).Inc()
 	log.Info("DELETE: pod heal — forcing pod restart",
 		"check", checkName, "pod", pod.Namespace+"/"+pod.Name)

@@ -18,6 +18,7 @@ import (
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -368,5 +369,56 @@ func TestEvictedPodJanitorResourceVersionZero(t *testing.T) {
 	}
 	if testutil.PodExistsStrict(t, fakeCS, "a", "old-evicted") {
 		t.Fatal("old evicted pod not deleted")
+	}
+}
+
+func TestEvictedPodJanitorSharedCensusColdVsWarm(t *testing.T) {
+	evicted1 := epjPod("a", "old-evicted-1", corev1.PodFailed, "Evicted", 2*time.Hour)
+	evicted1.UID = "uid-evicted-1"
+	evicted2 := epjPod("a", "old-evicted-2", corev1.PodFailed, "Evicted", 2*time.Hour)
+	evicted2.UID = "uid-evicted-2"
+	fakeCS := fake.NewSimpleClientset(evicted1, evicted2)
+	rec := &epjRecordingCS{Interface: fakeCS}
+
+	census := kube.NewSharedCensus(time.Minute)
+	j := &evictedPodJanitor{cs: rec, census: census}
+
+	// Cold census: must honor FieldSelector=status.phase=Failed and NOT warm census.
+	if err := j.run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.listOpts) != 1 {
+		t.Fatalf("cold census pod list calls = %d, want 1", len(rec.listOpts))
+	}
+	if want := "status.phase=" + string(corev1.PodFailed); rec.listOpts[0].FieldSelector != want {
+		t.Fatalf("cold census field selector = %q, want %q", rec.listOpts[0].FieldSelector, want)
+	}
+	if _, warm := census.WarmPods(); warm {
+		t.Fatal("cold filtered janitor run must not warm unfiltered SharedCensus")
+	}
+
+	// Warm census: create a fresh evicted pod, warm census, delete one via janitor ->
+	// janitor reuses warm census (0 new LISTs) and tombstones the deleted UID in O(1).
+	evicted3 := epjPod("a", "old-evicted-3", corev1.PodFailed, "Evicted", 2*time.Hour)
+	evicted3.UID = "uid-evicted-3"
+	if _, err := fakeCS.CoreV1().Pods("a").Create(t.Context(), evicted3, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := census.Pods(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+	beforeWarmCalls := len(rec.listOpts)
+	if err := j.run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.listOpts) != beforeWarmCalls {
+		t.Fatalf("warm census janitor run issued %d extra pod LISTs, want 0", len(rec.listOpts)-beforeWarmCalls)
+	}
+	warmPods, warm := census.WarmPods()
+	if !warm {
+		t.Fatal("expected SharedCensus to remain warm after UID tombstone delete")
+	}
+	if len(warmPods) != 0 {
+		t.Fatalf("expected tombstoned pod hidden from WarmPods, got %d pods", len(warmPods))
 	}
 }

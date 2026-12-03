@@ -102,6 +102,7 @@ func (d *Deps) InvalidatePods(ctx context.Context) {
 		s.pods.reset()
 		s.podNodes.reset()
 	}
+	d.Census.InvalidatePods()
 }
 
 // InvalidateNodes drops only the node census — the post-remediation
@@ -136,6 +137,7 @@ func (d *Deps) InvalidateEndpointSlices(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.slices.reset()
 	}
+	d.Census.InvalidateEndpointSlices()
 }
 
 // InvalidateServices drops the Service census AND its ns/name index —
@@ -147,6 +149,7 @@ func (d *Deps) InvalidateServices(ctx context.Context) {
 		s.services.reset()
 		s.serviceIndex.reset()
 	}
+	d.Census.InvalidateServices()
 }
 
 // InvalidateLeases drops the Lease census AND its ns/name index —
@@ -264,6 +267,9 @@ func (d *Deps) InvalidateSweep(ctx context.Context) {
 		// reset memo: it only re-asserts set=false + forceCS=true).
 		s.nodes.resetForced()
 	}
+	d.Census.InvalidatePods()
+	d.Census.InvalidateServices()
+	d.Census.InvalidateEndpointSlices()
 }
 
 // verifyUnmutated re-checks EVERY loaded memo's load-time

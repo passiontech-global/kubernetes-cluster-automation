@@ -276,6 +276,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 			}
 			delete(r.poked, t.key)
 			metrics.ZombieSidecarPodsReapedTotal.WithLabelValues(t.pod.Namespace).Inc()
+			r.census.MarkPodDeleted(t.pod.UID)
 			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pod", func(t zombieTarget) string { return t.pod.Namespace + "/" + t.pod.Name },
@@ -289,9 +290,6 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		if !seen[k] {
 			delete(r.poked, k)
 		}
-	}
-	if deleted > 0 {
-		r.census.InvalidatePods()
 	}
 	if shutdownSkipped > 0 {
 		log.Info("SKIP: shutdown attempt cap reached — zombies deferred to next cycle",

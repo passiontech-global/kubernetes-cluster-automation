@@ -155,20 +155,11 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		}
 		return nil
 	}
-	var err error
-	if j.census != nil {
-		var pods []corev1.Pod
-		pods, err = j.census.Pods(ctx, j.cs)
-		if err == nil {
-			_ = collectFailed(pods)
-		}
-	} else {
-		err = kube.ListEach(ctx, metav1.ListOptions{
-			FieldSelector:   "status.phase=" + string(corev1.PodFailed),
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		}, kube.Pods(j.cs, metav1.NamespaceAll), collectFailed)
-	}
+	err := kube.ListPodsOrCensus(ctx, j.census, j.cs, metav1.ListOptions{
+		FieldSelector:   "status.phase=" + string(corev1.PodFailed),
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+	}, collectFailed)
 	if err != nil {
 		return fmt.Errorf("list failed pods: %w", err) // periodic wrapper IncErrors j.queue
 	}
@@ -200,14 +191,12 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 			if !executed {
 				return reap.ErrSuppressed
 			}
+			j.census.MarkPodDeleted(t.uid)
 			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),
 	})
-	if deleted > 0 {
-		j.census.InvalidatePods()
-	}
 	if capped {
 		log.Info("SKIP rest: cap reached", "cap", evictedPodCap)
 	}
@@ -274,19 +263,11 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 		}
 		return nil
 	}
-	if j.census != nil {
-		var pods []corev1.Pod
-		pods, err = j.census.Pods(ctx, j.cs)
-		if err == nil {
-			_ = collectUnknown(pods)
-		}
-	} else {
-		err = kube.ListEach(ctx, metav1.ListOptions{
-			FieldSelector:   "status.phase!=Running,status.phase!=Succeeded,status.phase!=Pending",
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		}, kube.Pods(j.cs, metav1.NamespaceAll), collectUnknown)
-	}
+	err = kube.ListPodsOrCensus(ctx, j.census, j.cs, metav1.ListOptions{
+		FieldSelector:   "status.phase!=Running,status.phase!=Succeeded,status.phase!=Pending",
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+	}, collectUnknown)
 	if err != nil {
 		return fmt.Errorf("list unknown pods: %w", err)
 	}
@@ -331,14 +312,12 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 			if !executed {
 				return reap.ErrSuppressed
 			}
+			j.census.MarkPodDeleted(t.uid)
 			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),
 	})
-	if deleted > 0 {
-		j.census.InvalidatePods()
-	}
 	if capped {
 		log.Info("SKIP rest unknown-pods: cap reached", "cap", unknownPodCap)
 	}

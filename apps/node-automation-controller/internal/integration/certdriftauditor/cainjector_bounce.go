@@ -111,7 +111,7 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 		return
 	}
 	if evicted {
-		a.census.InvalidatePods()
+		a.census.MarkPodDeleted(target.UID)
 		metrics.CertDriftCAInjectorBouncesTotal.Inc()
 		log.Info("ACTION: evicted cert-manager-cainjector pod due to sustained inject-ca-from CA drift",
 			"pod", target.Namespace+"/"+target.Name, "driftedTargets", confirmed)

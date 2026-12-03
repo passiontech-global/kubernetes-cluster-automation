@@ -31,6 +31,9 @@ func (d *Deps) AllEndpointSlices(ctx context.Context) ([]discoveryv1.EndpointSli
 	return s.slices.get(ctx, func(bool) ([]discoveryv1.EndpointSlice, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
+		if d.Census != nil {
+			return d.Census.EndpointSlices(lctx, d.CS)
+		}
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.EndpointSlices(d.CS, metav1.NamespaceAll))
@@ -63,6 +66,9 @@ func (d *Deps) AllServices(ctx context.Context) ([]corev1.Service, error) {
 	return s.services.get(ctx, func(bool) ([]corev1.Service, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
+		if d.Census != nil {
+			return d.Census.Services(lctx, d.CS)
+		}
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.Services(d.CS, metav1.NamespaceAll))

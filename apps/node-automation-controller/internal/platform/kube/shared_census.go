@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -79,6 +80,11 @@ func (c *SharedCensus) ttl() time.Duration {
 	return DefaultSharedCensusTTL
 }
 
+// EffectiveTTL returns the resolved cache freshness window for c.
+func (c *SharedCensus) EffectiveTTL() time.Duration {
+	return c.ttl()
+}
+
 func (c *SharedCensus) shutdownContext() context.Context {
 	if c == nil {
 		return nil
@@ -118,6 +124,14 @@ type censusSlot[T any] struct {
 	items     []T
 	fetchedAt time.Time
 	gen       uint64
+
+	// Optional UID tombstone overlay (used by the Pods slot so single-pod
+	// deletes hide the dead UID without dropping the cached slice).
+	tombstones   map[types.UID]uint64
+	tombstoneGen uint64
+	viewGen      uint64
+	viewSrc      []T
+	viewFiltered []T
 }
 
 func (s *censusSlot[T]) invalidate() {
@@ -125,8 +139,36 @@ func (s *censusSlot[T]) invalidate() {
 	s.items = nil
 	s.fetchedAt = time.Time{}
 	s.gen++
+	s.tombstones = nil
+	s.tombstoneGen++
+	s.viewSrc = nil
+	s.viewFiltered = nil
 	s.sf.Forget("list")
 	s.mu.Unlock()
+}
+
+func (s *censusSlot[T]) markDeleted(uids ...types.UID) bool {
+	if len(uids) == 0 {
+		return true
+	}
+	for _, uid := range uids {
+		if uid == "" {
+			// UID-less test fixture: fall back to full invalidation so
+			// subsequent reads do not serve a stale deleted object.
+			s.invalidate()
+			return false
+		}
+	}
+	s.mu.Lock()
+	if s.tombstones == nil {
+		s.tombstones = make(map[types.UID]uint64, len(uids))
+	}
+	s.tombstoneGen++
+	for _, uid := range uids {
+		s.tombstones[uid] = s.tombstoneGen
+	}
+	s.mu.Unlock()
+	return true
 }
 
 func (s *censusSlot[T]) get(ctx context.Context, ttl time.Duration, nowFn func() time.Time, fetch func(context.Context) ([]T, error)) ([]T, error) {
@@ -152,6 +194,7 @@ func (s *censusSlot[T]) getWithShutdown(ctx, shutdownCtx context.Context, ttl ti
 		}
 	}
 	startGen := s.gen
+	startTombstoneGen := s.tombstoneGen
 	s.mu.Unlock()
 
 	// DoChan decouples individual waiter cancellation from the shared LIST
@@ -177,6 +220,13 @@ func (s *censusSlot[T]) getWithShutdown(ctx, shutdownCtx context.Context, ttl ti
 		if s.gen == startGen {
 			s.items = items
 			s.fetchedAt = nowFn()
+			s.viewSrc = nil
+			s.viewFiltered = nil
+			for uid, tGen := range s.tombstones {
+				if tGen <= startTombstoneGen {
+					delete(s.tombstones, uid)
+				}
+			}
 		}
 		s.mu.Unlock()
 		return items, nil
@@ -193,8 +243,68 @@ func (s *censusSlot[T]) getWithShutdown(ctx, shutdownCtx context.Context, ttl ti
 	}
 }
 
-// Pods returns a cached read-only cluster-wide Pod slice (ResourceVersion="0").
-// Callers must NOT mutate the returned slice or its Pod elements in place.
+func (c *SharedCensus) filterPodTombstones(items []corev1.Pod) []corev1.Pod {
+	if c == nil {
+		return items
+	}
+	c.pods.mu.Lock()
+	defer c.pods.mu.Unlock()
+	return c.filterPodTombstonesLocked(items)
+}
+
+func (c *SharedCensus) filterPodTombstonesLocked(items []corev1.Pod) []corev1.Pod {
+	if len(c.pods.tombstones) == 0 {
+		return items
+	}
+	if c.pods.viewFiltered != nil &&
+		c.pods.viewGen == c.pods.tombstoneGen &&
+		samePodSliceBacking(c.pods.viewSrc, items) {
+		return c.pods.viewFiltered
+	}
+	out := make([]corev1.Pod, 0, len(items))
+	for i := range items {
+		if _, dead := c.pods.tombstones[items[i].UID]; !dead {
+			out = append(out, items[i])
+		}
+	}
+	c.pods.viewGen = c.pods.tombstoneGen
+	c.pods.viewSrc = items
+	c.pods.viewFiltered = out
+	return out
+}
+
+func samePodSliceBacking(a, b []corev1.Pod) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return a != nil && b != nil
+	}
+	return &a[0] == &b[0]
+}
+
+// WarmPods returns the cached Pod slice (minus any UID tombstones) ONLY if c
+// is non-nil and already holds a non-expired warm entry. Returns (nil, false)
+// when cold or nil so filtered callers can fall back to server-side selectors
+// without triggering an unfiltered cluster-wide LIST.
+func (c *SharedCensus) WarmPods() ([]corev1.Pod, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.pods.mu.Lock()
+	defer c.pods.mu.Unlock()
+	if c.pods.items == nil {
+		return nil, false
+	}
+	if age := c.now().Sub(c.pods.fetchedAt); age < 0 || age >= c.ttl() {
+		return nil, false
+	}
+	return c.filterPodTombstonesLocked(c.pods.items), true
+}
+
+// Pods returns a cached read-only cluster-wide Pod slice (ResourceVersion="0")
+// minus any tombstoned UIDs. Callers must NOT mutate the returned slice or
+// its Pod elements in place.
 func (c *SharedCensus) Pods(ctx context.Context, cs kubernetes.Interface) ([]corev1.Pod, error) {
 	fetch := func(lctx context.Context) ([]corev1.Pod, error) {
 		return ListAll(lctx, metav1.ListOptions{
@@ -205,27 +315,54 @@ func (c *SharedCensus) Pods(ctx context.Context, cs kubernetes.Interface) ([]cor
 	if c == nil {
 		return fetch(ctx)
 	}
-	return c.pods.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
+	items, err := c.pods.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
+	if err != nil {
+		return nil, err
+	}
+	return c.filterPodTombstones(items), nil
 }
 
-// ListPodsOrCensus visits cluster-wide Pods from census when non-nil,
-// or streams pages via ListEach(ctx, opts, Pods(cs, metav1.NamespaceAll),
-// visit) when census is nil. Callers passing FieldSelector/LabelSelector
-// in opts must still apply equivalent filtering inside visit because
-// SharedCensus caches unfiltered Pods.
+// ListPodsOrCensus visits cluster-wide Pods from census when appropriate:
+//   - For unfiltered requests (empty FieldSelector and LabelSelector), non-nil
+//     census is populated via census.Pods if cold and reused while warm.
+//   - For filtered requests (non-empty FieldSelector or LabelSelector), census
+//     is reused ONLY when it already holds a warm entry; when cold (or nil),
+//     it streams pages via ListEach(ctx, opts, Pods(cs, metav1.NamespaceAll),
+//     visit) so the server-side selector is honored without paying an
+//     unfiltered cluster-wide LIST.
+//
+// Callers passing FieldSelector/LabelSelector in opts must still apply
+// equivalent filtering inside visit because warm SharedCensus caches
+// unfiltered Pods.
 func ListPodsOrCensus(ctx context.Context, census *SharedCensus, cs kubernetes.Interface,
 	opts metav1.ListOptions, visit func([]corev1.Pod) error) error {
 	if census != nil {
-		items, err := census.Pods(ctx, cs)
-		if err != nil {
-			return err
+		if opts.FieldSelector == "" && opts.LabelSelector == "" {
+			items, err := census.Pods(ctx, cs)
+			if err != nil {
+				return err
+			}
+			return visit(items)
 		}
-		return visit(items)
+		if items, warm := census.WarmPods(); warm {
+			return visit(items)
+		}
 	}
 	if opts.Limit <= 0 {
 		opts.Limit = DefaultListPageSize
 	}
 	return ListEach(ctx, opts, Pods(cs, metav1.NamespaceAll), visit)
+}
+
+// MarkPodDeleted records one or more deleted pod UIDs in the SharedCensus
+// tombstone overlay so subsequent Pods() / WarmPods() reads hide them in O(1)
+// without dropping the cached Pod slice. Safe to call on a nil *SharedCensus.
+// An empty UID triggers InvalidatePods() so UID-less test fixtures stay honest.
+func (c *SharedCensus) MarkPodDeleted(uids ...types.UID) {
+	if c == nil {
+		return
+	}
+	c.pods.markDeleted(uids...)
 }
 
 // Services returns a cached read-only cluster-wide Service slice (ResourceVersion="0").

@@ -122,6 +122,12 @@ type Deps struct {
 	// (nil in tests falls back to kube.CRDSizeIndex).
 	CRDSize *kube.CRDSizeTable
 
+	// Census is the optional process-wide short-TTL SharedCensus shared
+	// with non-sweep periodic modules when the sweep interval is at
+	// least Census.EffectiveTTL(). Nil (tests or fast intervals) lists
+	// directly per sweep.
+	Census *kube.SharedCensus
+
 	// Maintenance is the shared maintenance-mutex verdict every heal
 	// gate in the sweep memoizes on — wired from
 	// shared.Deps.Maintenance by the sweep module so ALL checks pay

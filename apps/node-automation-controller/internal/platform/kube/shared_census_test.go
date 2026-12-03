@@ -353,3 +353,77 @@ func TestSharedCensusClockRollbackRefreshes(t *testing.T) {
 		t.Fatalf("expected re-list after clock rollback, calls = %d, want 2", got)
 	}
 }
+
+func TestSharedCensusMarkPodDeletedAndFilteredColdFallback(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p1 := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "p1", UID: "uid-1"}}
+	p2 := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "p2", UID: "uid-2"}}
+	var listCalls atomic.Int32
+	var seenFieldSelectors []string
+	cs := fake.NewSimpleClientset(p1, p2)
+	cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		if la, ok := a.(ktesting.ListAction); ok {
+			fs := ""
+			if la.GetListRestrictions().Fields != nil {
+				fs = la.GetListRestrictions().Fields.String()
+			}
+			seenFieldSelectors = append(seenFieldSelectors, fs)
+		}
+		return false, nil, nil
+	})
+
+	census := NewSharedCensus(20 * time.Second)
+	census.Now = func() time.Time { return now }
+
+	// Filtered ListPodsOrCensus when census is cold must honor FieldSelector
+	// and MUST NOT warm the unfiltered census.
+	if err := ListPodsOrCensus(t.Context(), census, cs, metav1.ListOptions{
+		FieldSelector: "status.phase=Failed",
+	}, func([]corev1.Pod) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, warm := census.WarmPods(); warm {
+		t.Fatal("filtered cold ListPodsOrCensus must not warm SharedCensus")
+	}
+	if len(seenFieldSelectors) != 1 || seenFieldSelectors[0] != "status.phase=Failed" {
+		t.Fatalf("cold filtered selectors = %v, want [status.phase=Failed]", seenFieldSelectors)
+	}
+
+	// Warm census via Pods(), then filtered ListPodsOrCensus reuses warm entry (0 extra LISTs).
+	pods, err := census.Pods(t.Context(), cs)
+	if err != nil || len(pods) != 2 {
+		t.Fatalf("Pods = (%d, %v), want 2", len(pods), err)
+	}
+	var visited int
+	if err := ListPodsOrCensus(t.Context(), census, cs, metav1.ListOptions{
+		FieldSelector: "status.phase=Failed",
+	}, func(page []corev1.Pod) error {
+		visited += len(page)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if visited != 2 || listCalls.Load() != 2 {
+		t.Fatalf("warm filtered ListPodsOrCensus visited=%d listCalls=%d, want (2, 2)", visited, listCalls.Load())
+	}
+
+	// MarkPodDeleted tombstones UID without dropping the cached Pod slice (0 extra LISTs).
+	census.MarkPodDeleted("uid-1")
+	pods, err = census.Pods(t.Context(), cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pods) != 1 || pods[0].Name != "p2" {
+		t.Fatalf("after MarkPodDeleted(uid-1) pods = %v, want [p2]", pods)
+	}
+	if listCalls.Load() != 2 {
+		t.Fatalf("MarkPodDeleted must not trigger re-LIST, listCalls=%d", listCalls.Load())
+	}
+
+	// Empty UID falls back to full invalidation so UID-less fixtures stay safe.
+	census.MarkPodDeleted("")
+	if _, warm := census.WarmPods(); warm {
+		t.Fatal("MarkPodDeleted(\"\") must invalidate warm cache")
+	}
+}
