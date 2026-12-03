@@ -46,6 +46,9 @@ func TestCondDefsTypesUnique(t *testing.T) {
 		if cd.Type == "" {
 			t.Errorf("CondDefs[%q].Type is empty", name)
 		}
+		if cd.AutoExitEvent && cd.DefaultReason == "" {
+			t.Errorf("CondDefs[%q] sets AutoExitEvent with empty DefaultReason", name)
+		}
 		if prev, dup := seen[cd.Type]; dup {
 			t.Errorf("condition type %q claimed by both %q and %q — share via Alts on one primary instead", cd.Type, prev, name)
 		}
