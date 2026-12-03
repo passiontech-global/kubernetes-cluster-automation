@@ -711,6 +711,14 @@
     {
       "name": "ingress-health-guard",
       "group": "health"
+    },
+    {
+      "name": "k0smotron-hcp-guardian",
+      "group": "health"
+    },
+    {
+      "name": "kine-cnpg-maint",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -858,7 +866,9 @@
     "cloud-cni-nat-guard",
     "kubelet-posture-guard",
     "gatekeeper-health-guard",
-    "ingress-health-guard"
+    "ingress-health-guard",
+    "k0smotron-hcp-guardian",
+    "kine-cnpg-maint"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -1010,6 +1020,10 @@
     "node_automation_init_container_wedged",
     "node_automation_istio_envoy_issue",
     "node_automation_job_tracking_wedge",
+    "node_automation_k0smotron_hcp_pki_cert_expiry_seconds",
+    "node_automation_k0smotron_hcp_pod_heals_total",
+    "node_automation_k0smotron_hcp_rv_gap",
+    "node_automation_k0smotron_hcp_unhealthy",
     "node_automation_k8s_upgrade_gang_issue",
     "node_automation_k8s_version_skew",
     "node_automation_kafka_connect_degraded",
@@ -1020,6 +1034,13 @@
     "node_automation_karpenter_nodepool_limit_saturated",
     "node_automation_kcm_workqueue_frozen",
     "node_automation_keda_scaledobject_unhealthy",
+    "node_automation_kine_cnpg_active_locks",
+    "node_automation_kine_cnpg_compaction_runs_total",
+    "node_automation_kine_cnpg_dead_tuple_ratio",
+    "node_automation_kine_cnpg_invalid_indexes",
+    "node_automation_kine_cnpg_reindex_runs_total",
+    "node_automation_kine_cnpg_revision_horizon",
+    "node_automation_kine_cnpg_table_bytes",
     "node_automation_kine_large_object_bytes",
     "node_automation_kms_secret_canary_unhealthy",
     "node_automation_kms_secret_migration_progress",

@@ -97,9 +97,9 @@ import (
 )
 
 const (
-	endpointGuardNS   = "default"
-	endpointGuardName = "kubernetes"
-	endpointGuardPort = "6443"
+	endpointGuardNS          = "default"
+	endpointGuardName        = "kubernetes"
+	defaultEndpointGuardPort = "6443"
 	// endpointGuardAnno records the comma-separated IPs the guard pulled
 	// out of default/kubernetes — the wedge evidence survives pod
 	// restarts and is human-readable in `kubectl describe ep kubernetes`.
@@ -234,6 +234,12 @@ type apiServerEndpointGuard struct {
 	// a decommissioned backend's address cannot justify re-adding an
 	// IP later reused by a worker (ssotPeerIPs).
 	peerNodeIPs map[string]bool
+	// backendPorts and defaultPort record the per-backend port and fallback
+	// port extracted from default/kubernetes Endpoints or EndpointSlices on
+	// the current sweep (defaulting to defaultEndpointGuardPort "6443").
+	// Written before evaluateBackends runs and read-only during concurrent probes.
+	backendPorts map[string]string
+	defaultPort  string
 }
 
 // Setup registers the 30s wedge sweep. Gated through

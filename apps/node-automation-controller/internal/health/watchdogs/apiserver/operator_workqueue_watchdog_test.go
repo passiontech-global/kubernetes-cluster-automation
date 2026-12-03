@@ -5,6 +5,7 @@ package apiserver
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,8 +48,8 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 		}
 		seen[op.name] = true
 	}
-	if len(operatorTargets) != 30 {
-		t.Fatalf("operatorTargets = %d, want 30", len(operatorTargets))
+	if len(operatorTargets) != 32 {
+		t.Fatalf("operatorTargets = %d, want 32", len(operatorTargets))
 	}
 	for _, want := range []string{
 		"source-controller", "cert-manager",
@@ -66,6 +67,8 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 		// cp-observability-metrics operator-watchdog additions.
 		"cloudnative-pg", "velero", "fence-agents-remediation-operator",
 		"liqo-controller-manager",
+		// k0smotron + CAPI phase-0 additions.
+		"capi-controller-manager", "k0smotron-controller-manager",
 	} {
 		if !seen[want] {
 			t.Fatalf("missing operator target %q", want)
@@ -506,5 +509,59 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 	if after.GetAnnotations()[kube.AnnoFirstSeenOperatorWorkqueue] != "" {
 		t.Fatalf("expected first-seen annotation cleared after full resolution, got %q",
 			after.GetAnnotations()[kube.AnnoFirstSeenOperatorWorkqueue])
+	}
+}
+
+func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "capi-controller-manager", kcmReasonStaleGen)
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "k0smotron-controller-manager", opReasonNoConditions)
+	base := time.Now()
+	cs := fake.NewSimpleClientset(
+		shLease("capi-system", "controller-leader-election-capi", "capi-pod_1", 2*time.Second, base),
+		shLease("k0smotron", "k0smotron-operator-leader", "k0smotron-pod_1", 2*time.Second, base),
+	)
+	stuckCluster := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta2", "Cluster", "kmc-nonprod", "child-a", 3, 1)
+	stuckKCP := probetest.UnstructuredObj("controlplane.cluster.x-k8s.io/v1beta2", "K0smotronControlPlane", "kmc-nonprod", "child-a-cp", 1, 0)
+	// Also put a v1beta1 Cluster mirror to verify dual-version deduplication skips v1beta1 when v1beta2 exists.
+	dupClusterV1B1 := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta1", "Cluster", "kmc-nonprod", "child-a", 3, 1)
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuckCluster, stuckKCP, dupClusterV1B1))
+	probetest.FreezeNow(p, base)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+
+	var capiTarget, k0sTarget operatorTarget
+	for _, op := range operatorTargets {
+		switch op.name {
+		case "capi-controller-manager":
+			capiTarget = op
+		case "k0smotron-controller-manager":
+			k0sTarget = op
+		}
+	}
+	sctx := probetest.SweepCtx(t.Context(), p)
+	var rep probefw.SweepReport
+	capiScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), capiTarget, base, &rep)
+	if !capiScan.liveObjs["capi-controller-manager/clusters/kmc-nonprod/child-a"] {
+		t.Fatalf("expected stuck Cluster in capiScan.liveObjs: %v", capiScan.liveObjs)
+	}
+	for k := range capiScan.live {
+		if strings.Contains(k, "clusters/kmc-nonprod/child-a") && strings.Count(k, kcmReasonStaleGen) > 1 {
+			t.Fatalf("unexpected duplicate key %q", k)
+		}
+	}
+	// Only one stale_observed_generation key for Cluster should be recorded across v1beta2+v1beta1.
+	clusterKeys := 0
+	for k := range capiScan.live {
+		if strings.HasPrefix(k, "capi-controller-manager/clusters/kmc-nonprod/child-a/") &&
+			strings.HasSuffix(k, "/"+kcmReasonStaleGen) {
+			clusterKeys++
+		}
+	}
+	if clusterKeys != 1 {
+		t.Fatalf("cluster stale_observed_generation keys = %d, want 1 (live=%v)", clusterKeys, capiScan.live)
+	}
+
+	k0sScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), k0sTarget, base, &rep)
+	if !k0sScan.live["k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/child-a-cp/"+opReasonNoConditions] {
+		t.Fatalf("expected stuck K0smotronControlPlane in k0sScan.live: %v", k0sScan.live)
 	}
 }

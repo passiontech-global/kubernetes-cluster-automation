@@ -20,10 +20,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -681,6 +689,134 @@ func TestFetchJSONBounds(t *testing.T) {
 		}
 		if body.N != endpointGuardMaxDrainBytes {
 			t.Fatalf("drained %d bytes on 500 response, want %d", body.N, endpointGuardMaxDrainBytes)
+		}
+	})
+}
+
+func TestDynamicEndpointGuardPorts(t *testing.T) {
+	t.Run("Endpoints dynamic https port and multi-subset fallback", func(t *testing.T) {
+		ep := testutil.Unstructured(
+			schema.GroupVersionKind{Version: "v1", Kind: "Endpoints"},
+			endpointGuardNS, endpointGuardName,
+			map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}},
+						"ports": []any{
+							map[string]any{"name": "metrics", "port": int64(8080), "protocol": "TCP"},
+							map[string]any{"name": "https", "port": int64(8443), "protocol": "TCP"},
+						},
+					},
+					map[string]any{
+						"notReadyAddresses": []any{map[string]any{"ip": "10.0.0.2"}},
+						"ports": []any{
+							map[string]any{"port": int64(7443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		)
+		var mu sync.Mutex
+		dialed := map[string]bool{}
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host] = true
+			mu.Unlock()
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+		}}
+		cs := fake.NewSimpleClientset()
+		dyn := testutil.NewDynWithCRDs(ep)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: dyn, queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 32, nil },
+		}
+		g.probeFn = g.probe
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		wantDialed := map[string]bool{"10.0.0.1:8443": true, "10.0.0.2:7443": true}
+		for host := range dialed {
+			if !wantDialed[host] {
+				t.Fatalf("unexpected dialed host %q (dialed=%v)", host, dialed)
+			}
+		}
+		for want := range wantDialed {
+			if !dialed[want] {
+				t.Fatalf("missing expected dialed host %q (dialed=%v)", want, dialed)
+			}
+		}
+	})
+
+	t.Run("EndpointSlice dynamic https port with quarantined IP fallback and 6443 default", func(t *testing.T) {
+		eps := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "kubernetes",
+				Namespace:   endpointGuardNS,
+				Labels:      map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+				Annotations: map[string]string{endpointGuardAnno: "10.0.0.9"},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses: []string{"10.0.0.1"},
+			}},
+			Ports: []discoveryv1.EndpointPort{
+				{Name: ptr.To("alt"), Port: ptr.To(int32(9090)), Protocol: ptr.To(corev1.ProtocolTCP)},
+				{Name: ptr.To("https"), Port: ptr.To(int32(443)), Protocol: ptr.To(corev1.ProtocolTCP)},
+			},
+		}
+		var mu sync.Mutex
+		dialed := map[string]bool{}
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host] = true
+			mu.Unlock()
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+		}}
+		cs := fake.NewSimpleClientset(eps)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: testutil.NewDynWithCRDs(), queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 33, nil },
+		}
+		g.probeFn = g.probe
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if !dialed["10.0.0.1:443"] || !dialed["10.0.0.9:443"] {
+			t.Fatalf("expected 10.0.0.1:443 and quarantined fallback 10.0.0.9:443, got %v", dialed)
+		}
+
+		// Empty ports falls back to 6443.
+		if port := g.backendPort("10.0.0.2"); port != "443" {
+			t.Fatalf("fallback port = %q, want 443", port)
+		}
+		empty := &apiServerEndpointGuard{}
+		if got := empty.backendPort("10.0.0.1"); got != "6443" {
+			t.Fatalf("default fallback port = %q, want 6443", got)
+		}
+	})
+
+	t.Run("extracts https port ignoring UDP and invalid port numbers", func(t *testing.T) {
+		ep := &unstructured.Unstructured{
+			Object: map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}},
+						"ports": []any{
+							map[string]any{"name": "https", "port": int64(6443), "protocol": "UDP"},
+							map[string]any{"name": "bad", "port": int64(-1), "protocol": "TCP"},
+							map[string]any{"name": "https", "port": int64(16443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		}
+		perIP, def := endpointsBackendPorts(ep)
+		if perIP["10.0.0.1"] != "16443" || def != "16443" {
+			t.Fatalf("endpointsBackendPorts = (%v, %q), want 16443", perIP, def)
 		}
 	})
 }

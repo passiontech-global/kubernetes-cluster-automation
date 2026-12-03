@@ -6,6 +6,7 @@ package guardstate
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,62 @@ import (
 // backend or parameter resource dies.
 var CriticalSelfHealingNamespaces = []string{
 	"kube-system", "kube-node-lease", "node-ops", "medik8s", "operators",
+	"k0smotron", "capi-system",
+}
+
+// ParseExtraCriticalNamespaces parses a comma-separated list of
+// extra critical namespaces (e.g. from CRITICAL_SELF_HEALING_NAMESPACES_EXTRA),
+// trimming whitespace and dropping empty or duplicate entries already in
+// CriticalSelfHealingNamespaces.
+func ParseExtraCriticalNamespaces(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]bool, len(CriticalSelfHealingNamespaces))
+	for _, ns := range CriticalSelfHealingNamespaces {
+		seen[ns] = true
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		ns := strings.TrimSpace(part)
+		if ns == "" || seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		out = append(out, ns)
+	}
+	return out
+}
+
+// EffectiveCriticalNamespaces merges CriticalSelfHealingNamespaces with any
+// extra namespaces, preserving order and deduplicating.
+func EffectiveCriticalNamespaces(extra ...string) []string {
+	out := slices.Clone(CriticalSelfHealingNamespaces)
+	if len(extra) == 0 {
+		return out
+	}
+	seen := make(map[string]bool, len(out)+len(extra))
+	for _, ns := range out {
+		seen[ns] = true
+	}
+	for _, ns := range extra {
+		ns = strings.TrimSpace(ns)
+		if ns == "" || seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		out = append(out, ns)
+	}
+	return out
+}
+
+// CriticalNamespaces returns the merged base + Guard.ExtraCriticalSelfHealingNamespaces
+// list for this snapshot.
+func (s *Snapshot) CriticalNamespaces() []string {
+	if s == nil || s.G == nil || len(s.G.ExtraCriticalSelfHealingNamespaces) == 0 {
+		return slices.Clone(CriticalSelfHealingNamespaces)
+	}
+	return EffectiveCriticalNamespaces(s.G.ExtraCriticalSelfHealingNamespaces...)
 }
 
 // WebhookHeartbeatResources is the rule-resource set on the node/pod
@@ -139,8 +196,9 @@ func MatchedCriticalNamespaces(snap *Snapshot) (matched func(*metav1.LabelSelect
 	if snap == nil || snap.NSErr != nil {
 		return nil, false
 	}
-	critLabels := make(map[string]labels.Set, len(CriticalSelfHealingNamespaces))
-	for _, ns := range CriticalSelfHealingNamespaces {
+	critNamespaces := snap.CriticalNamespaces()
+	critLabels := make(map[string]labels.Set, len(critNamespaces))
+	for _, ns := range critNamespaces {
 		critLabels[ns] = labels.Set{"kubernetes.io/metadata.name": ns}
 	}
 	if snap.NS != nil {
@@ -157,14 +215,14 @@ func MatchedCriticalNamespaces(snap *Snapshot) (matched func(*metav1.LabelSelect
 	}
 	return func(ls *metav1.LabelSelector) []string {
 		if ls == nil {
-			return slices.Clone(CriticalSelfHealingNamespaces)
+			return slices.Clone(critNamespaces)
 		}
 		sel, err := metav1.LabelSelectorAsSelector(ls)
 		if err != nil {
-			return slices.Clone(CriticalSelfHealingNamespaces)
+			return slices.Clone(critNamespaces)
 		}
 		var out []string
-		for _, ns := range CriticalSelfHealingNamespaces {
+		for _, ns := range critNamespaces {
 			if sel.Matches(critLabels[ns]) {
 				out = append(out, ns)
 			}
@@ -187,10 +245,11 @@ func CriticalNSMatcher(snap *Snapshot) (matches func(*metav1.LabelSelector) bool
 }
 
 // MergeCriticalNSExclusion builds a namespaceSelector map merging the
-// kubernetes.io/metadata.name NotIn CriticalSelfHealingNamespaces
-// exclusion into sel while preserving existing MatchLabels and
-// MatchExpressions.
-func MergeCriticalNSExclusion(sel *metav1.LabelSelector) map[string]any {
+// kubernetes.io/metadata.name NotIn CriticalSelfHealingNamespaces (plus any
+// extra configured namespaces) exclusion into sel while preserving existing
+// MatchLabels and MatchExpressions.
+func MergeCriticalNSExclusion(sel *metav1.LabelSelector, extra ...string) map[string]any {
+	critNamespaces := EffectiveCriticalNamespaces(extra...)
 	var cur metav1.LabelSelector
 	if sel != nil {
 		cur = *sel
@@ -207,7 +266,7 @@ func MergeCriticalNSExclusion(sel *metav1.LabelSelector) map[string]any {
 	for _, e := range cur.MatchExpressions {
 		vals := slices.Clone(e.Values)
 		if e.Key == nameKey && e.Operator == metav1.LabelSelectorOpNotIn {
-			for _, ns := range CriticalSelfHealingNamespaces {
+			for _, ns := range critNamespaces {
 				if !slices.Contains(vals, ns) {
 					vals = append(vals, ns)
 				}
@@ -226,7 +285,7 @@ func MergeCriticalNSExclusion(sel *metav1.LabelSelector) map[string]any {
 		exprs = append(exprs, map[string]any{
 			"key":      nameKey,
 			"operator": string(metav1.LabelSelectorOpNotIn),
-			"values":   slices.Clone(CriticalSelfHealingNamespaces),
+			"values":   slices.Clone(critNamespaces),
 		})
 	}
 	patch["matchExpressions"] = exprs

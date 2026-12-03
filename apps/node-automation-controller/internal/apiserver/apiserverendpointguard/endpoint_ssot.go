@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -194,6 +195,131 @@ func sliceIdxForIP(list []*discoveryv1.EndpointSlice, ip string) int {
 		}
 	}
 	return -1
+}
+
+type namedEndpointPort struct {
+	name     string
+	port     int64
+	protocol string
+}
+
+func selectEndpointPort(ports []namedEndpointPort) string {
+	firstTCP := ""
+	for _, p := range ports {
+		if p.port <= 0 || p.port > 65535 {
+			continue
+		}
+		if p.protocol != "" && !strings.EqualFold(p.protocol, "TCP") {
+			continue
+		}
+		portStr := strconv.FormatInt(p.port, 10)
+		if p.name == "https" {
+			return portStr
+		}
+		if firstTCP == "" {
+			firstTCP = portStr
+		}
+	}
+	return firstTCP
+}
+
+// sliceBackendPorts extracts the target port per backend IP and a fallback
+// port from resolved EndpointSlices, preferring ports named "https".
+func sliceBackendPorts(list []*discoveryv1.EndpointSlice) (map[string]string, string) {
+	perIP := map[string]string{}
+	fallback := ""
+	for _, s := range list {
+		ports := make([]namedEndpointPort, 0, len(s.Ports))
+		for _, p := range s.Ports {
+			if p.Port == nil {
+				continue
+			}
+			var name, proto string
+			if p.Name != nil {
+				name = *p.Name
+			}
+			if p.Protocol != nil {
+				proto = string(*p.Protocol)
+			}
+			ports = append(ports, namedEndpointPort{
+				name:     name,
+				port:     int64(*p.Port),
+				protocol: proto,
+			})
+		}
+		port := selectEndpointPort(ports)
+		if port == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = port
+		}
+		for _, ep := range s.Endpoints {
+			for _, addr := range ep.Addresses {
+				if addr != "" && perIP[addr] == "" {
+					perIP[addr] = port
+				}
+			}
+		}
+	}
+	return perIP, fallback
+}
+
+// endpointsBackendPorts extracts the target port per backend IP and a fallback
+// port from a corev1 Endpoints unstructured object, preferring "https".
+func endpointsBackendPorts(ep *unstructured.Unstructured) (map[string]string, string) {
+	if ep == nil {
+		return nil, ""
+	}
+	perIP := map[string]string{}
+	fallback := ""
+	for _, sub := range endpointSubsets(ep) {
+		rawPorts := nestedMaps(sub, "ports")
+		ports := make([]namedEndpointPort, 0, len(rawPorts))
+		for _, pm := range rawPorts {
+			portVal, ok := endpointPortInt64(pm["port"])
+			if !ok {
+				continue
+			}
+			name, _ := pm["name"].(string)
+			proto, _ := pm["protocol"].(string)
+			ports = append(ports, namedEndpointPort{
+				name:     name,
+				port:     portVal,
+				protocol: proto,
+			})
+		}
+		port := selectEndpointPort(ports)
+		if port == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = port
+		}
+		for _, field := range []string{"addresses", "notReadyAddresses"} {
+			for _, a := range nestedMaps(sub, field) {
+				if ip, _ := a["ip"].(string); ip != "" && perIP[ip] == "" {
+					perIP[ip] = port
+				}
+			}
+		}
+	}
+	return perIP, fallback
+}
+
+func endpointPortInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 // ---------------------------------------------------------------------------

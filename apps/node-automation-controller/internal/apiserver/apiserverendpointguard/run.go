@@ -59,15 +59,31 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	var activeIPs []string
 	var routableIPs map[string]bool
 	var quarantinedIPs map[string]bool
+	var backendPorts map[string]string
+	var defaultPort string
 	if useSlice {
 		activeIPs = slicesIPs(epsList)
 		routableIPs = routableSliceIPs(epsList)
 		quarantinedIPs = parseSliceQuarantineAnnotations(epsList)
+		backendPorts, defaultPort = sliceBackendPorts(epsList)
 	} else {
 		activeIPs = endpointIPs(ep)
 		routableIPs = routableEndpointIPs(ep)
 		quarantinedIPs = parseQuarantineAnnotation(ep)
+		backendPorts, defaultPort = endpointsBackendPorts(ep)
+		if defaultPort == "" && len(epsList) > 0 {
+			slicePorts, sliceDefault := sliceBackendPorts(epsList)
+			if len(backendPorts) == 0 {
+				backendPorts = slicePorts
+			}
+			defaultPort = sliceDefault
+		}
 	}
+	if defaultPort == "" {
+		defaultPort = defaultEndpointGuardPort
+	}
+	g.backendPorts = backendPorts
+	g.defaultPort = defaultPort
 	if g.peerHighWater == nil {
 		g.peerHighWater = map[string]bool{}
 	}

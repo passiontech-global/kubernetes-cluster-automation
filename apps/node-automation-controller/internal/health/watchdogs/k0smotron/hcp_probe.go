@@ -1,0 +1,466 @@
+// hcp_probe.go — in-memory kubeconfig loading, raw Pod-IP live_rv vs cache_rv
+// watch-cache wedge detection + safe UID-delete (hard last-healthy fence),
+// container OOM/restart checks, and bounded log-tail signature scanning.
+package k0smotron
+
+import (
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+)
+
+const hcpTLSServerName = "kubernetes.default.svc"
+
+type podProbeOutcome struct {
+	pod     *corev1.Pod
+	probed  bool
+	healthy bool
+	wedged  bool
+	res     podRVProbeResult
+}
+
+func (c *HCPGuardianCheck) loadClusterKubeconfig(ctx context.Context, ns, clusterName, kcpName string) (*rest.Config, error) {
+	if c.CS == nil {
+		return nil, errors.New("nil clientset")
+	}
+	candidates := []string{clusterName + "-kubeconfig"}
+	if kcpName != "" && kcpName != clusterName {
+		candidates = append(candidates, kcpName+"-kubeconfig")
+	}
+	candidates = append(candidates, "kmc-"+clusterName+"-kubeconfig")
+	var lastErr error
+	for _, secName := range candidates {
+		sec, err := c.CS.CoreV1().Secrets(ns).Get(ctx, secName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			lastErr = err
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get secret %s/%s: %w", ns, secName, err)
+		}
+		var raw []byte
+		for _, key := range []string{"value", "kubeconfig", "admin.conf"} {
+			if b := sec.Data[key]; len(b) > 0 {
+				raw = b
+				break
+			}
+		}
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("kubeconfig secret %s/%s has empty value/kubeconfig", ns, secName)
+		}
+		cfg, err := clientcmd.RESTConfigFromKubeConfig(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse kubeconfig %s/%s: %w", ns, secName, err)
+		}
+		// Tag ServerName so direct Pod-IP TLS verification succeeds against apiserver serving certs.
+		if cfg.TLSClientConfig.ServerName == "" {
+			cfg.TLSClientConfig.ServerName = hcpTLSServerName
+		}
+		// Cache-keying tag via BearerToken/ResourceVersion check stays in caller.
+		cfg.UserAgent = CheckNameHCPGuardian + "/rv=" + sec.ResourceVersion
+		return cfg, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no kubeconfig secret candidates")
+	}
+	return nil, lastErr
+}
+
+func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Config) (*http.Client, error) {
+	if cfg == nil {
+		return nil, errors.New("nil kubeconfig")
+	}
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+	if c.clusterClient == nil {
+		c.clusterClient = map[string]cachedClusterClient{}
+	}
+	if existing, ok := c.clusterClient[clusterKey]; ok && existing.secretRV == cfg.UserAgent {
+		return existing.client, nil
+	}
+	cfgCopy := *cfg
+	cfgCopy.TLSClientConfig.Insecure = false
+	if cfgCopy.TLSClientConfig.ServerName == "" {
+		cfgCopy.TLSClientConfig.ServerName = hcpTLSServerName
+	}
+	rt, err := rest.TransportFor(&cfgCopy)
+	if err != nil {
+		return nil, err
+	}
+	cli := &http.Client{Transport: rt, Timeout: hcpProbeTimeout}
+	c.clusterClient[clusterKey] = cachedClusterClient{secretRV: cfg.UserAgent, client: cli}
+	return cli, nil
+}
+
+func (c *HCPGuardianCheck) probePodRV(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config, clusterKey string) podRVProbeResult {
+	if c.podProbeFn != nil {
+		return c.podProbeFn(ctx, pod, port, cfg)
+	}
+	if pod.Status.PodIP == "" {
+		return podRVProbeResult{err: errors.New("pod has no PodIP")}
+	}
+	client, err := c.httpClientForCluster(clusterKey, cfg)
+	if err != nil {
+		return podRVProbeResult{err: err}
+	}
+	liveRV, err := fetchHCPListRV(ctx, client, pod.Status.PodIP, port, "/apis/coordination.k8s.io/v1/leases?limit=1")
+	if err != nil {
+		return podRVProbeResult{err: fmt.Errorf("live rv: %w", err)}
+	}
+	cacheRV, err := fetchHCPListRV(ctx, client, pod.Status.PodIP, port, "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases?limit=1&resourceVersion=0")
+	if err != nil {
+		return podRVProbeResult{err: fmt.Errorf("cache rv: %w", err)}
+	}
+	return podRVProbeResult{liveRV: liveRV, cacheRV: cacheRV}
+}
+
+func fetchHCPListRV(ctx context.Context, client *http.Client, ip, port, path string) (int64, error) {
+	if port == "" {
+		port = defaultHCPPort
+	}
+	rawURL := "https://" + net.JoinHostPort(ip, port) + path
+	var body struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	_, err := httpx.Get(ctx, client, rawURL, 0, func(resp *http.Response) (struct{}, error) {
+		if resp.StatusCode != http.StatusOK {
+			return struct{}{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		br := httpx.NewBoundedReader(resp.Body, hcpMaxBodyBytes)
+		if err := json.UnmarshalRead(br, &body); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, br.Err()
+	}, func(req *http.Request) {
+		req.Header.Set("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
+	})
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(body.Metadata.ResourceVersion, 10, 64)
+}
+
+func podContainerPort(pod *corev1.Pod, fallback string) string {
+	for _, ctr := range pod.Spec.Containers {
+		for _, cp := range ctr.Ports {
+			if (cp.Name == "https" || cp.Name == "api" || cp.ContainerPort == 6443) && cp.ContainerPort > 0 {
+				return strconv.Itoa(int(cp.ContainerPort))
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return defaultHCPPort
+}
+
+func (c *HCPGuardianCheck) probeClusterPods(
+	ctx context.Context,
+	log logr.Logger,
+	clusterKey string,
+	pods []*corev1.Pod,
+	defaultPort string,
+	restCfg *rest.Config,
+	activeKeys map[string]bool,
+	rvGapRep *probefw.SweepReport,
+) []podProbeOutcome {
+	outcomes := make([]podProbeOutcome, len(pods))
+	for i, pod := range pods {
+		key := clusterKey + "/" + pod.Name
+		activeKeys[key] = true
+		outcomes[i].pod = pod
+		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil || pod.Status.PodIP == "" {
+			continue
+		}
+		if restCfg == nil && c.podProbeFn == nil {
+			continue
+		}
+		st := c.probeStates[key]
+		if st == nil || st.uid != pod.UID {
+			st = &hcpPodProbeState{uid: pod.UID}
+			c.probeStates[key] = st
+		}
+		port := podContainerPort(pod, defaultPort)
+		res := c.probePodRV(ctx, pod, port, restCfg, clusterKey)
+		outcomes[i].probed = true
+		outcomes[i].res = res
+		if res.err != nil {
+			log.V(1).Info("k0smotron HCP pod probe failed", "cluster", clusterKey, "pod", pod.Name, "error", res.err)
+			rvGapRep.Set(hcpRVGapGauge, -1, key, []string{clusterKey, pod.Name})
+			st.frozenStreak = 0
+			st.haveLast = false
+			continue
+		}
+		gap := float64(res.liveRV - res.cacheRV)
+		rvGapRep.Set(hcpRVGapGauge, gap, key, []string{clusterKey, pod.Name})
+
+		if st.haveLast && res.cacheRV == st.lastCacheRV && res.liveRV > st.lastLiveRV {
+			st.frozenStreak++
+		} else if res.cacheRV == st.lastCacheRV && res.liveRV > res.cacheRV {
+			// Still lagging the quorum RV — keep existing streak rather than clearing prematurely.
+		} else {
+			st.frozenStreak = 0
+		}
+		st.lastLiveRV, st.lastCacheRV, st.haveLast = res.liveRV, res.cacheRV, true
+		outcomes[i].wedged = st.frozenStreak >= c.wedgeCycles
+		outcomes[i].healthy = !outcomes[i].wedged && kube.PodReadyCond(pod)
+	}
+	return outcomes
+}
+
+func (c *HCPGuardianCheck) reconcileWedgeHeals(
+	ctx context.Context,
+	log logr.Logger,
+	clusterKey string,
+	pods []*corev1.Pod,
+	outcomes []podProbeOutcome,
+	now time.Time,
+	unhealthyRep *probefw.SweepReport,
+	emitter *k8sevents.EventEmitter,
+) {
+	for i := range outcomes {
+		o := &outcomes[i]
+		if !o.wedged {
+			continue
+		}
+		pod := o.pod
+		key := clusterKey + "/" + pod.Name + "/" + reasonWatchCacheWedged
+		detail := fmt.Sprintf("pod %s/%s watch-cache wedged >=%d cycles (live_rv=%d, cache_rv=%d)",
+			pod.Namespace, pod.Name, c.wedgeCycles, o.res.liveRV, o.res.cacheRV)
+		unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{clusterKey, pod.Name, reasonWatchCacheWedged}, detail)
+
+		emitter.Emit(ctx, key, k8sevents.WarningEvent{
+			Namespace: pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  pod.Namespace,
+				Name:       pod.Name,
+				UID:        pod.UID,
+			},
+			Reason: eventReasonUnhealthy,
+			Note:   detail,
+		})
+
+		// Hard fence: NEVER delete a wedged pod unless >=1 distinct sibling pod
+		// for this cluster is Running, Ready, non-terminating, and healthy.
+		healthySiblings := 0
+		for j := range outcomes {
+			if i == j {
+				continue
+			}
+			sib := outcomes[j].pod
+			if sib.DeletionTimestamp != nil || sib.Status.Phase != corev1.PodRunning || !kube.PodReadyCond(sib) {
+				continue
+			}
+			if outcomes[j].probed && !outcomes[j].healthy {
+				continue
+			}
+			if !outcomes[j].probed && c.probeStates[clusterKey+"/"+sib.Name] != nil &&
+				c.probeStates[clusterKey+"/"+sib.Name].frozenStreak >= c.wedgeCycles {
+				continue
+			}
+			healthySiblings++
+		}
+		if healthySiblings < 1 {
+			log.Info("skip k0smotron HCP heal: hard fence forbids deleting last healthy replica",
+				"cluster", clusterKey, "pod", pod.Name, "replicas", len(pods))
+			continue
+		}
+		if metav1.GetControllerOf(pod) == nil {
+			log.Info("skip k0smotron HCP heal: pod has no controller ownerReference",
+				"cluster", clusterKey, "pod", pod.Name)
+			continue
+		}
+		if deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+			Check:     CheckNameHCPGuardian,
+			TargetKey: clusterKey,
+			Pod:       pod,
+			Cooldown:  c.healCooldown,
+			Now:       now,
+			Scope:     heal.ScopeAny,
+		}); deleted {
+			hcpPodHealsTotal.WithLabelValues(clusterKey, reasonWatchCacheWedged).Inc()
+			emitter.Emit(ctx, key+"/healed", k8sevents.WarningEvent{
+				Namespace: pod.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  pod.Namespace,
+					Name:       pod.Name,
+					UID:        pod.UID,
+				},
+				Reason: eventReasonWatchCacheHeal,
+				Note:   fmt.Sprintf("UID-deleted wedged pod %s/%s (%d healthy sibling(s) active)", pod.Namespace, pod.Name, healthySiblings),
+			})
+		}
+	}
+}
+
+func inspectPodContainers(pod *corev1.Pod, now time.Time) (oom, crashLoop bool, detail string) {
+	allStatuses := make([]corev1.ContainerStatus, 0, len(pod.Status.InitContainerStatuses)+len(pod.Status.ContainerStatuses))
+	allStatuses = append(allStatuses, pod.Status.InitContainerStatuses...)
+	allStatuses = append(allStatuses, pod.Status.ContainerStatuses...)
+	for _, cs := range allStatuses {
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
+			return true, false, fmt.Sprintf("container %s currently OOMKilled", cs.Name)
+		}
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+			fin := cs.LastTerminationState.Terminated.FinishedAt.Time
+			if fin.IsZero() || now.Sub(fin) <= restartStormWindow || (cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff") {
+				return true, false, fmt.Sprintf("container %s OOMKilled (restarts=%d)", cs.Name, cs.RestartCount)
+			}
+		}
+		if cs.RestartCount >= restartStormMinCount {
+			if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
+				return false, true, fmt.Sprintf("container %s CrashLoopBackOff (restarts=%d)", cs.Name, cs.RestartCount)
+			}
+			if cs.LastTerminationState.Terminated != nil {
+				fin := cs.LastTerminationState.Terminated.FinishedAt.Time
+				if !fin.IsZero() && now.Sub(fin) <= restartStormWindow {
+					return false, true, fmt.Sprintf("container %s restart storm (restarts=%d)", cs.Name, cs.RestartCount)
+				}
+			}
+		}
+	}
+	return false, false, ""
+}
+
+type logScanTarget struct {
+	clusterKey string
+	pod        *corev1.Pod
+}
+
+type logScanResult struct {
+	matchedReason string
+	matchedLine   string
+	newest        time.Time
+	streamNewest  time.Time
+}
+
+func (c *HCPGuardianCheck) scanHCPLogs(
+	ctx context.Context,
+	log logr.Logger,
+	targets []logScanTarget,
+	now time.Time,
+	unhealthyRep *probefw.SweepReport,
+	emitter *k8sevents.EventEmitter,
+) {
+	pods := make([]*corev1.Pod, len(targets))
+	for i, t := range targets {
+		pods[i] = t.pod
+	}
+	scans := kube.ScanPodLogs(ctx, pods, defaultLogTailWorkers, func(lctx context.Context, pod *corev1.Pod) (logScanResult, error) {
+		var out logScanResult
+		opts := kube.PodLogOpts{
+			TailLines:    probefw.DefaultTailLines,
+			SinceSeconds: defaultLogSinceSeconds,
+			MaxBytes:     probefw.LogMaxBytes,
+			Timeout:      probefw.LogTimeout,
+			Timestamps:   true,
+		}
+		matchFn := func(line string) bool {
+			r := matchHCPLogLine(line)
+			if r != "" && out.matchedReason == "" {
+				out.matchedReason = r
+				out.matchedLine = line
+			}
+			return r != ""
+		}
+		var (
+			matched      bool
+			newest       time.Time
+			streamNewest time.Time
+			err          error
+		)
+		if c.podLogFn != nil {
+			matched, newest, streamNewest, err = c.podLogFn(lctx, pod, opts, matchFn)
+		} else {
+			matched, newest, streamNewest, err = kube.ReadPodLogTailTimed(lctx, c.CS, pod, opts, matchFn)
+		}
+		if err != nil {
+			return out, err
+		}
+		if !matched {
+			out.matchedReason = ""
+		}
+		out.newest = newest
+		out.streamNewest = streamNewest
+		return out, nil
+	})
+
+	for i, scan := range scans {
+		tgt := targets[i]
+		if scan.Err != nil {
+			log.V(1).Info("k0smotron HCP log scan inconclusive", "cluster", tgt.clusterKey, "pod", tgt.pod.Name, "error", scan.Err)
+			continue
+		}
+		res := scan.Value
+		prevCursor := c.logCursor[tgt.pod.UID]
+		if !res.streamNewest.IsZero() && res.streamNewest.After(prevCursor) {
+			c.logCursor[tgt.pod.UID] = res.streamNewest
+		} else if res.streamNewest.IsZero() && now.After(prevCursor) {
+			c.logCursor[tgt.pod.UID] = now
+		}
+		if res.matchedReason == "" {
+			continue
+		}
+		// Freshness gate: skip stale errors logged at or before our previous stream cursor.
+		if !prevCursor.IsZero() && !res.newest.IsZero() && !res.newest.After(prevCursor) {
+			continue
+		}
+		key := tgt.clusterKey + "/" + tgt.pod.Name + "/" + res.matchedReason
+		detail := fmt.Sprintf("pod %s/%s log signature %s: %s",
+			tgt.pod.Namespace, tgt.pod.Name, res.matchedReason, res.matchedLine)
+		unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{tgt.clusterKey, tgt.pod.Name, res.matchedReason}, detail)
+		emitter.Emit(ctx, key, k8sevents.WarningEvent{
+			Namespace: tgt.pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  tgt.pod.Namespace,
+				Name:       tgt.pod.Name,
+				UID:        tgt.pod.UID,
+			},
+			Reason: eventReasonUnhealthy,
+			Note:   detail,
+		})
+	}
+}
+
+func matchHCPLogLine(line string) string {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.Contains(lower, "ccm-lease-loss"),
+		strings.Contains(lower, "lost leader election") && strings.Contains(lower, "cloud-controller"),
+		strings.Contains(lower, "failed to renew lease kube-system/cloud-controller-manager"):
+		return reasonCCMLeaseLoss
+	case strings.Contains(lower, "kine ttl"),
+		strings.Contains(lower, "kine_ttl"),
+		strings.Contains(lower, "required revision has been compacted"):
+		return reasonKineTTL
+	default:
+		return ""
+	}
+}

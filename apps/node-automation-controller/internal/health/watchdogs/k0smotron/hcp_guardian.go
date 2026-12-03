@@ -1,0 +1,548 @@
+// Package k0smotron implements cluster-health watchdogs for k0smotron
+// hosted control planes and CAPI RemoteMachine workloads.
+package k0smotron
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+)
+
+const (
+	// CheckNameHCPGuardian is the registry check name for k0smotron-hcp-guardian.
+	CheckNameHCPGuardian = "k0smotron-hcp-guardian"
+
+	defaultKMCNamespacePrefix = "kmc-"
+	defaultWedgeCycles        = 3
+	defaultHealCooldown       = 30 * time.Minute
+	defaultPKIWarnDays        = 30
+	defaultStallMinAge        = 15 * time.Minute
+	defaultHCPPort            = "6443"
+	defaultLogTailWorkers     = 4
+	defaultLogSinceSeconds    = int64(600)
+	restartStormWindow        = 30 * time.Minute
+	restartStormMinCount      = int32(5)
+	hcpProbeTimeout           = 8 * time.Second
+	hcpMaxBodyBytes           = 4 << 20
+	hcpEventCooldown          = 30 * time.Minute
+	hcpMaxEventsSweep         = 20
+
+	reasonWatchCacheWedged    = "watch_cache_wedged"
+	reasonOOMKilled           = "oom_killed"
+	reasonRestartStorm        = "restart_storm"
+	reasonCCMLeaseLoss        = "ccm_lease_loss"
+	reasonKineTTL             = "kine_ttl"
+	reasonPKICertExpiring     = "pki_cert_expiring"
+	reasonPKICertExpired      = "pki_cert_expired"
+	reasonPKISecretMissing    = "pki_secret_missing"
+	reasonKCPNotReady         = "kcp_not_ready"
+	reasonRemoteMachineStall  = "remote_machine_not_ready"
+	eventReasonUnhealthy      = "K0smotronHCPUnhealthy"
+	eventReasonWatchCacheHeal = "K0smotronWatchCacheHealed"
+	eventReasonCertExpiring   = "K0smotronPKICertExpiring"
+)
+
+var (
+	hcpUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_k0smotron_hcp_unhealthy",
+		Help: "1 while a k0smotron hosted control plane pod, certificate, or CAPI control-plane/machine resource is unhealthy.",
+	}, []string{"cluster", "pod", "reason"})
+
+	hcpRVGapGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_k0smotron_hcp_rv_gap",
+		Help: "Per-hosted-control-plane-pod live_rv - cache_rv (-1 on probe failure).",
+	}, []string{"cluster", "pod"})
+
+	hcpPKICertExpirySecondsGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_k0smotron_hcp_pki_cert_expiry_seconds",
+		Help: "Seconds remaining until earliest NotAfter in a K0smotronControlPlane certificateRefs Secret (negative when expired).",
+	}, []string{"cluster", "secret"})
+
+	hcpPodHealsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_automation_k0smotron_hcp_pod_heals_total",
+		Help: "Hosted control-plane pods UID-deleted to recover a wedged apiserver watch cache.",
+	}, []string{"cluster", "reason"})
+)
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(
+		hcpUnhealthyGauge,
+		hcpRVGapGauge,
+		hcpPKICertExpirySecondsGauge,
+		hcpPodHealsTotal,
+	)
+}
+
+type hcpPodProbeState struct {
+	uid          types.UID
+	frozenStreak int
+	lastLiveRV   int64
+	lastCacheRV  int64
+	haveLast     bool
+}
+
+type podRVProbeResult struct {
+	liveRV  int64
+	cacheRV int64
+	err     error
+}
+
+type cachedClusterClient struct {
+	secretRV string
+	client   *http.Client
+}
+
+// HCPGuardianCheck monitors k0smotron hosted control planes and CAPI resources.
+type HCPGuardianCheck struct {
+	*probefw.Deps
+
+	targetNamespaces map[string]bool
+	logTailEnabled   bool
+	wedgeCycles      int
+	healCooldown     time.Duration
+	pkiWarnWindow    time.Duration
+	stallMinAge      time.Duration
+
+	probeStates   map[string]*hcpPodProbeState
+	logCursor     map[types.UID]time.Time
+	clientMu      sync.Mutex
+	clusterClient map[string]cachedClusterClient
+
+	firstSeen        state.FirstSeenLedger
+	unhealthyEmitted state.GaugeLedger[string]
+	rvGapEmitted     state.GaugeLedger[string]
+	pkiExpiryEmitted state.GaugeLedger[string]
+	eventCooldown    state.CooldownSet
+
+	// Test seams (nil in production -> standard implementations).
+	podProbeFn func(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config) podRVProbeResult
+	podLogFn   func(ctx context.Context, pod *corev1.Pod, o kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error)
+}
+
+// NewHCPGuardianCheck constructs the k0smotron-hcp-guardian check and resolves
+// all NODE_AUTOMATION_K0SMOTRON_HCP_* env knobs once.
+func NewHCPGuardianCheck(d *probefw.Deps) probefw.Check {
+	nsCSV := envx.Getenv("NODE_AUTOMATION_K0SMOTRON_HCP_NAMESPACES", "")
+	nsSet := parseCommaNamespaceSet(nsCSV)
+	logEnabled := envx.Gate("NODE_AUTOMATION_K0SMOTRON_HCP_LOG_TAIL_ENABLED", true)
+	wedgeCycles := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_WEDGE_CYCLES", defaultWedgeCycles, 1)
+	healCooldown := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_HEAL_COOLDOWN", defaultHealCooldown)
+	pkiDays := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_PKI_WARN_DAYS", defaultPKIWarnDays, 1)
+	stallMinAge := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_STALL_MIN_AGE", defaultStallMinAge)
+
+	return &HCPGuardianCheck{
+		Deps:             d,
+		targetNamespaces: nsSet,
+		logTailEnabled:   logEnabled,
+		wedgeCycles:      wedgeCycles,
+		healCooldown:     healCooldown,
+		pkiWarnWindow:    time.Duration(pkiDays) * 24 * time.Hour,
+		stallMinAge:      stallMinAge,
+		probeStates:      map[string]*hcpPodProbeState{},
+		logCursor:        map[types.UID]time.Time{},
+		clusterClient:    map[string]cachedClusterClient{},
+	}
+}
+
+func parseCommaNamespaceSet(raw string) map[string]bool {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	set := map[string]bool{}
+	for part := range strings.SplitSeq(raw, ",") {
+		ns := strings.TrimSpace(part)
+		if ns != "" {
+			set[ns] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func (c *HCPGuardianCheck) matchesNamespace(ns string) bool {
+	if len(c.targetNamespaces) > 0 {
+		return c.targetNamespaces[ns]
+	}
+	return strings.HasPrefix(ns, defaultKMCNamespacePrefix)
+}
+
+// Run executes one sweep of k0smotron HCP watch-cache probing, container/log
+// fault detection, PKI certificate audit, and CAPI readiness checks.
+func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
+	if r := c.RequireDyn("k0smotron control planes unverifiable"); r != nil {
+		return *r
+	}
+	log := logf.FromContext(ctx)
+	now := c.Now()
+
+	kcps, kcpErr := c.listFirstNonEmptyGVR(ctx, k8smeta.K0smotronControlPlaneGVRs)
+	var unhealthyRep, rvGapRep, pkiRep probefw.SweepReport
+	closeSideReports := func() {
+		rvGapRep.Close(&c.rvGapEmitted, hcpRVGapGauge.DeleteLabelValues)
+		pkiRep.Close(&c.pkiExpiryEmitted, hcpPKICertExpirySecondsGauge.DeleteLabelValues)
+	}
+	if kube.IsCRDAbsent(kcpErr) {
+		c.firstSeen.Clear()
+		c.pruneClients(nil)
+		closeSideReports()
+		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+	}
+	if kcpErr != nil {
+		unhealthyRep.CarryLedger(&c.unhealthyEmitted, CheckNameHCPGuardian)
+		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
+		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
+		closeSideReports()
+		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
+		return probefw.Result{Infra: fmt.Errorf("list K0smotronControlPlanes: %w", kcpErr)}
+	}
+
+	filteredKCPs := make([]*unstructured.Unstructured, 0, len(kcps))
+	for i := range kcps {
+		if c.matchesNamespace(kcps[i].GetNamespace()) {
+			filteredKCPs = append(filteredKCPs, &kcps[i])
+		}
+	}
+
+	remoteMachines, rmAvail, rmBlocked := c.ListOptionalCRD(ctx, log, k8smeta.RemoteMachineGVRs[0], probefw.OptionalCRDOpts{
+		Kind:   "RemoteMachine",
+		Rep:    &unhealthyRep,
+		Ledger: &c.unhealthyEmitted,
+	})
+	if (!rmAvail || len(remoteMachines) == 0) && !rmBlocked {
+		// Fall back to v1beta1 if v1beta2 is absent or empty.
+		if fb, ok, blocked := c.ListOptionalCRD(ctx, log, k8smeta.RemoteMachineGVRs[1], probefw.OptionalCRDOpts{
+			Kind:   "RemoteMachine",
+			Rep:    &unhealthyRep,
+			Ledger: &c.unhealthyEmitted,
+		}); blocked {
+			rmBlocked = true
+		} else if ok && len(fb) > 0 {
+			remoteMachines = fb
+			rmAvail = true
+		}
+	}
+	if rmBlocked {
+		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
+		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
+		closeSideReports()
+		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
+		return unhealthyRep.Verdict(CheckNameHCPGuardian+": ", "; ")
+	}
+
+	var filteredRMs []*unstructured.Unstructured
+	if rmAvail {
+		for i := range remoteMachines {
+			if c.matchesNamespace(remoteMachines[i].GetNamespace()) {
+				filteredRMs = append(filteredRMs, &remoteMachines[i])
+			}
+		}
+	}
+
+	if len(filteredKCPs) == 0 && len(filteredRMs) == 0 {
+		c.firstSeen.Clear()
+		c.pruneClients(nil)
+		closeSideReports()
+		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+	}
+
+	allPods, err := c.AllPods(ctx)
+	if err != nil {
+		unhealthyRep.CarryLedger(&c.unhealthyEmitted, CheckNameHCPGuardian)
+		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
+		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
+		closeSideReports()
+		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
+		return probefw.Result{Infra: fmt.Errorf("list pods for k0smotron HCP audit: %w", err)}
+	}
+
+	podsByNS := map[string][]*corev1.Pod{}
+	activePodUIDs := map[types.UID]bool{}
+	for i := range allPods {
+		p := &allPods[i]
+		if c.matchesNamespace(p.Namespace) {
+			podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
+			activePodUIDs[p.UID] = true
+		}
+	}
+	for uid := range c.logCursor {
+		if !activePodUIDs[uid] {
+			delete(c.logCursor, uid)
+		}
+	}
+
+	emitter := k8sevents.NewEventEmitter(
+		c.CS, log, &c.eventCooldown, hcpEventCooldown, hcpMaxEventsSweep, CheckNameHCPGuardian, now)
+	liveKeys := map[string]bool{}
+	activeProbeKeys := map[string]bool{}
+	activeClusters := map[string]bool{}
+	podsToLogScan := make([]logScanTarget, 0)
+
+	for _, kcp := range filteredKCPs {
+		ns := kcp.GetNamespace()
+		clusterName := kcpClusterName(kcp)
+		clusterKey := ns + "/" + clusterName
+		activeClusters[clusterKey] = true
+		emitIssue := func(targetName, reason, detail, evReason, evNote string, kind string, obj *unstructured.Unstructured, pod *corev1.Pod) {
+			key := clusterKey + "/" + targetName + "/" + reason
+			unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{clusterKey, targetName, reason}, detail)
+			if pod != nil {
+				emitter.Emit(ctx, key, k8sevents.WarningEvent{
+					Namespace: pod.Namespace,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Pod",
+						Namespace:  pod.Namespace,
+						Name:       pod.Name,
+						UID:        pod.UID,
+					},
+					Reason: evReason,
+					Note:   evNote,
+				})
+				return
+			}
+			if obj != nil {
+				emitter.Emit(ctx, key, k8sevents.WarningEvent{
+					Namespace: obj.GetNamespace(),
+					Regarding: corev1.ObjectReference{
+						APIVersion: obj.GetAPIVersion(),
+						Kind:       kind,
+						Namespace:  obj.GetNamespace(),
+						Name:       obj.GetName(),
+						UID:        obj.GetUID(),
+					},
+					Reason: evReason,
+					Note:   evNote,
+				})
+			}
+		}
+
+		// 1. KCP Readiness stall persistence check.
+		if !kcpReady(kcp) {
+			seenKey := "kcp/" + ns + "/" + kcp.GetName()
+			liveKeys[seenKey] = true
+			if first, _ := c.firstSeen.Observe(seenKey, now); now.Sub(first) >= c.stallMinAge {
+				msg := fmt.Sprintf("K0smotronControlPlane %s/%s not Ready >=%s", ns, kcp.GetName(), c.stallMinAge)
+				emitIssue(kcp.GetName(), reasonKCPNotReady, msg, eventReasonUnhealthy, msg, "K0smotronControlPlane", kcp, nil)
+			}
+		}
+
+		// 2. PKI certificateRefs expiry audit (<30d warning).
+		c.auditCertificateRefs(ctx, log, kcp, clusterKey, now, &unhealthyRep, &pkiRep, emitter, liveKeys)
+
+		// 3. Per-pod watch-cache RV probe, container status & bounded log scan.
+		hcpPods := selectHCPPods(kcp, clusterName, podsByNS[ns])
+		if len(hcpPods) == 0 {
+			continue
+		}
+		restCfg, cfgErr := c.loadClusterKubeconfig(ctx, ns, clusterName, kcp.GetName())
+		if cfgErr != nil {
+			log.V(1).Info("k0smotron kubeconfig unavailable — skipping RV probe",
+				"cluster", clusterKey, "error", cfgErr)
+		}
+		port := kcpAPIPort(kcp)
+
+		outcomes := c.probeClusterPods(ctx, log, clusterKey, hcpPods, port, restCfg, activeProbeKeys, &rvGapRep)
+		c.reconcileWedgeHeals(ctx, log, clusterKey, hcpPods, outcomes, now, &unhealthyRep, emitter)
+
+		for _, pod := range hcpPods {
+			if oom, crashLoop, desc := inspectPodContainers(pod, now); oom || crashLoop {
+				reason := reasonRestartStorm
+				if oom {
+					reason = reasonOOMKilled
+				}
+				detail := fmt.Sprintf("pod %s/%s %s: %s", pod.Namespace, pod.Name, reason, desc)
+				emitIssue(pod.Name, reason, detail, eventReasonUnhealthy, detail, "", nil, pod)
+			}
+			if c.logTailEnabled && pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
+				podsToLogScan = append(podsToLogScan, logScanTarget{
+					clusterKey: clusterKey,
+					pod:        pod,
+				})
+			}
+		}
+	}
+
+	// Prune gone pods from probeStates.
+	for key := range c.probeStates {
+		if !activeProbeKeys[key] {
+			delete(c.probeStates, key)
+		}
+	}
+
+	// 4. Bounded parallel log-tail signature scan for ccm-lease-loss & kine TTL.
+	if len(podsToLogScan) > 0 {
+		c.scanHCPLogs(ctx, log, podsToLogScan, now, &unhealthyRep, emitter)
+	}
+
+	// 5. RemoteMachine readiness stall persistence check.
+	for _, rm := range filteredRMs {
+		ns := rm.GetNamespace()
+		clusterName := remoteMachineClusterName(rm)
+		clusterKey := ns + "/" + clusterName
+		if !remoteMachineReady(rm) {
+			seenKey := "rm/" + ns + "/" + rm.GetName()
+			liveKeys[seenKey] = true
+			if first, _ := c.firstSeen.Observe(seenKey, now); now.Sub(first) >= c.stallMinAge {
+				msg := fmt.Sprintf("RemoteMachine %s/%s not Ready >=%s", ns, rm.GetName(), c.stallMinAge)
+				key := clusterKey + "/" + rm.GetName() + "/" + reasonRemoteMachineStall
+				unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{clusterKey, rm.GetName(), reasonRemoteMachineStall}, msg)
+				emitter.Emit(ctx, key, k8sevents.WarningEvent{
+					Namespace: ns,
+					Regarding: corev1.ObjectReference{
+						APIVersion: rm.GetAPIVersion(),
+						Kind:       "RemoteMachine",
+						Namespace:  ns,
+						Name:       rm.GetName(),
+						UID:        rm.GetUID(),
+					},
+					Reason: eventReasonUnhealthy,
+					Note:   msg,
+				})
+			}
+		}
+	}
+
+	c.firstSeen.Prune(func(k string) bool { return liveKeys[k] })
+	c.pruneClients(activeClusters)
+	closeSideReports()
+	return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+}
+
+func (c *HCPGuardianCheck) pruneClients(active map[string]bool) {
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+	for k, entry := range c.clusterClient {
+		if active != nil && active[k] {
+			continue
+		}
+		if entry.client != nil {
+			entry.client.CloseIdleConnections()
+		}
+		delete(c.clusterClient, k)
+	}
+}
+
+func kcpClusterName(kcp *unstructured.Unstructured) string {
+	if c := kcp.GetLabels()["cluster.x-k8s.io/cluster-name"]; c != "" {
+		return c
+	}
+	return kcp.GetName()
+}
+
+func (c *HCPGuardianCheck) listFirstNonEmptyGVR(ctx context.Context, gvrs []schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
+	var (
+		anyAvail bool
+		firstErr error
+	)
+	for _, gvr := range gvrs {
+		items, err := c.SafeAllUnstructured(ctx, gvr)
+		if err == nil {
+			anyAvail = true
+			if len(items) > 0 {
+				return items, nil
+			}
+			continue
+		}
+		if kube.IsCRDAbsent(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		return nil, err
+	}
+	if anyAvail {
+		return nil, nil
+	}
+	return nil, firstErr
+}
+
+func remoteMachineClusterName(rm *unstructured.Unstructured) string {
+	if c := rm.GetLabels()["cluster.x-k8s.io/cluster-name"]; c != "" {
+		return c
+	}
+	return rm.GetNamespace()
+}
+
+func kcpAPIPort(kcp *unstructured.Unstructured) string {
+	if p, ok := k8smeta.NestedInt64(kcp.Object, "spec", "service", "apiPort"); ok && p > 0 && p <= 65535 {
+		return strconv.FormatInt(p, 10)
+	}
+	return defaultHCPPort
+}
+
+func kcpReady(kcp *unstructured.Unstructured) bool {
+	if r, ok := k8smeta.NestedBool(kcp.Object, "status", "ready"); ok && r {
+		return true
+	}
+	if cond, ok := k8smeta.ConditionOf(kcp.Object, "Ready"); ok && cond.Status == "True" {
+		return true
+	}
+	return false
+}
+
+func remoteMachineReady(rm *unstructured.Unstructured) bool {
+	if r, ok := k8smeta.NestedBool(rm.Object, "status", "ready"); ok && r {
+		return true
+	}
+	if p, ok := k8smeta.NestedBool(rm.Object, "status", "initialization", "provisioned"); ok && p {
+		return true
+	}
+	if cond, ok := k8smeta.ConditionOf(rm.Object, "Ready"); ok && cond.Status == "True" {
+		return true
+	}
+	return false
+}
+
+func selectHCPPods(kcp *unstructured.Unstructured, clusterName string, nsPods []*corev1.Pod) []*corev1.Pod {
+	kcpName := kcp.GetName()
+	kmcName := "kmc-" + clusterName
+	var out []*corev1.Pod
+	for _, pod := range nsPods {
+		if pod.Labels["cnpg.io/cluster"] != "" {
+			continue
+		}
+		matched := false
+		if pod.Labels["app"] == "k0smotron" &&
+			(pod.Labels["cluster"] == kcpName || pod.Labels["cluster"] == clusterName ||
+				pod.Labels["cluster"] == kmcName ||
+				pod.Labels["cluster.x-k8s.io/cluster-name"] == clusterName) {
+			matched = true
+		} else if strings.HasPrefix(pod.Name, kmcName+"-") ||
+			strings.HasPrefix(pod.Name, "kmc-"+kcpName+"-") {
+			matched = true
+		} else if pod.Labels["cluster.x-k8s.io/cluster-name"] == clusterName && strings.HasPrefix(pod.Name, "kmc-") {
+			matched = true
+		}
+		if matched {
+			out = append(out, pod)
+		}
+	}
+	slices.SortFunc(out, func(a, b *corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}

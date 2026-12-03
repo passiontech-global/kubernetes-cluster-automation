@@ -85,4 +85,5 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"workflow-compute-guard":             {probefw.SliceUnstructReads},
 	"gatekeeper-health-guard":            {probefw.SliceUnstructReads},
 	"ingress-health-guard":               {probefw.SliceUnstructReads},
+	"k0smotron-hcp-guardian":             {probefw.SliceUnstructReads},
 }

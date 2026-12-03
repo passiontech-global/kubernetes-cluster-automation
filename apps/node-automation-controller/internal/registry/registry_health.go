@@ -10,6 +10,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/dragonfly"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/kafka"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/kinecnpg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/nats"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/percona"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/postgres"
@@ -36,6 +37,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/apiserver"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/cronjob"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/k0smotron"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/leases"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/resources"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/rollout"
@@ -242,4 +244,8 @@ var healthRows = []shared.Module{
 	{Name: "kubelet-posture-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KUBELET_POSTURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: lifecycle.CheckNameKubeletPostureGuard, New: lifecycle.NewKubeletPostureGuardCheck}},
 	{Name: "gatekeeper-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_GATEKEEPER_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameGatekeeperHealthGuard, New: security.NewGatekeeperHealthGuardCheck}},
 	{Name: "ingress-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INGRESS_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gateway.CheckNameIngressHealthGuard, New: gateway.NewIngressHealthGuardCheck}},
+	// Phase 0 k0smotron + CNPG Kine standalone checks — appended at end so
+	// existing check execution ordering stays byte-identical.
+	{Name: "k0smotron-hcp-guardian", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: k0smotron.CheckNameHCPGuardian, New: k0smotron.NewHCPGuardianCheck}},
+	{Name: "kine-cnpg-maint", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KINE_CNPG_MAINT_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: kinecnpg.CheckNameKineCNPGMaint, New: kinecnpg.NewKineCNPGMaintCheck}},
 }
