@@ -24,12 +24,14 @@ func ReplicaDrifted(d *appsv1.Deployment, wantReplicas int32) bool {
 		(d.Spec.Replicas == nil || *d.Spec.Replicas != wantReplicas)
 }
 
-// ProbeTimeoutsDrifted reports whether the container's liveness and
-// readiness probes are missing or unpinned — both must exist with the
-// pinned 5s TimeoutSeconds (the value both Deployment patchers pin).
+// ProbeTimeoutsDrifted reports whether any present liveness/readiness
+// probe has drifted from its pinned 5s TimeoutSeconds. Nil probes are
+// skipped because merging timeoutSeconds into a nil probe without a
+// handler (httpGet/tcpSocket/exec/grpc) is rejected by the API server
+// with 422 Invalid.
 func ProbeTimeoutsDrifted(c *corev1.Container) bool {
-	return c.LivenessProbe == nil || c.LivenessProbe.TimeoutSeconds != 5 ||
-		c.ReadinessProbe == nil || c.ReadinessProbe.TimeoutSeconds != 5
+	return (c.LivenessProbe != nil && c.LivenessProbe.TimeoutSeconds != 5) ||
+		(c.ReadinessProbe != nil && c.ReadinessProbe.TimeoutSeconds != 5)
 }
 
 // ResourcesDrifted reports whether the container's requests/limits

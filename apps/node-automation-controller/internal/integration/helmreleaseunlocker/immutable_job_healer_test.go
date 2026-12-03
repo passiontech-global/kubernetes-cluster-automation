@@ -221,3 +221,33 @@ func TestImmutableJobHealSkipsActiveParallelJobs(t *testing.T) {
 		})
 	}
 }
+
+func TestM23HealImmutableJobsMultiErrorDoesNotOverwriteJobName(t *testing.T) {
+	now := time.Now()
+	msg := `Job/other/first-job dry-run failed: unauthorized; Job.batch "target-ns/second-job" is invalid: spec.template: field is immutable`
+	ks := testutil.Unstructured(fluxKustomizationGVR.GroupVersion().WithKind("Kustomization"), "apps", "web", map[string]any{
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":               "Ready",
+				"status":             "False",
+				"message":            msg,
+				"lastTransitionTime": now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+			}},
+		},
+	})
+	firstJob := plainFailedJob("other", "first-job")
+	secondJob := plainFailedJob("target-ns", "second-job")
+	cs := kfake.NewSimpleClientset(firstJob, secondJob)
+	dyn := newDynFake(ks)
+
+	u := newUnlocker(cs, dyn, 0, "")
+	if err := u.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !jobExists(t, cs, "other", "first-job") {
+		t.Fatal("unrelated first-job was deleted due to fluxJobRefRe overwrite")
+	}
+	if jobExists(t, cs, "target-ns", "second-job") {
+		t.Fatal("immutable second-job was not deleted")
+	}
+}

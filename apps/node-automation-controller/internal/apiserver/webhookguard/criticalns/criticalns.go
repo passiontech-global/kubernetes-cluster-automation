@@ -119,15 +119,8 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 		// SSA ping-pong defense: the exclusion write fights Flux when
 		// the config is Git-owned (a HelmRelease-applied webhook with
 		// driftDetection re-asserts the Git selector every reconcile).
-		// Past the Heal-Revert-Loop threshold the patch SKIPS — the
-		// missing-exclusion series stays live (onFail) and the
-		// conflict counter fires, so the drift gets fixed in Git.
-		if !heal.FluxPatchGate(cfg.Kind, cfg.Object, "criticalns/"+cfg.Kind+"/"+cfg.Name, g.Now.Now()) {
-			log.Info("skip heal: Flux Heal-Revert Loop detected — exclusion patch deferred",
-				"kind", cfg.Kind, "config", cfg.Name)
-			onFail()
-			return
-		}
+		// FluxKind/FluxKey run inside PatchObject after dry-run checks
+		// so dry-run never poisons Flux conflict history (H1).
 		payload, err := json.Marshal(map[string]any{"webhooks": merges})
 		if err != nil {
 			// Absorbed sub-failure: the audit logs and continues —
@@ -143,14 +136,13 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 				names = append(names, name)
 			}
 		}
-		log.Info("PATCH: injecting critical-ns NotIn exclusion into fail-closed webhook(s)",
-			"kind", cfg.Kind, "config", cfg.Name, "webhooks", names,
-			"namespaces", criticalSelfHealingNamespaces)
 		executed, err := heal.PatchObject(snap.Ctx, heal.MutationOpts{
-			CS:     g.CS,
-			Obj:    cfg.Object,
-			Action: "patch-critical-ns-exclusion",
-			Now:    g.Now.Now(),
+			CS:       g.CS,
+			Obj:      cfg.Object,
+			Action:   "patch-critical-ns-exclusion",
+			Now:      g.Now.Now(),
+			FluxKind: cfg.Kind,
+			FluxKey:  "criticalns/" + cfg.Kind + "/" + cfg.Name,
 		}, func(ctx context.Context) error {
 			return cfg.Patch(ctx, types.StrategicMergePatchType, payload)
 		})
@@ -161,6 +153,10 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 			onFail()
 		} else if !executed {
 			onFail()
+		} else {
+			log.Info("PATCH: injecting critical-ns NotIn exclusion into fail-closed webhook(s)",
+				"kind", cfg.Kind, "config", cfg.Name, "webhooks", names,
+				"namespaces", criticalSelfHealingNamespaces)
 		}
 	}
 

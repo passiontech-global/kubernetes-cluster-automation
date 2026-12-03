@@ -22,14 +22,19 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
 
+type identitySummary struct {
+	created  time.Time
+	uid      types.UID
+	selfHeal string
+}
+
 // gcOrphans is the v2 delete path: only orphans that satisfy BOTH the
 // grace-period (orphaned across ≥2 sweeps) and min-age (object itself
 // old enough to have had a fair chance at an endpoint) gates are
 // eligible, and even then deletion only proceeds while every node is
 // Ready — capped at ciliumGCMaxDelete per sweep.
 func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
-	orphans []string, idCreated map[string]time.Time,
-	idObjs map[string]*metav1.PartialObjectMetadata, now time.Time) error {
+	orphans []string, idMeta map[string]identitySummary, now time.Time) error {
 	log := logf.FromContext(ctx)
 
 	var eligible []string
@@ -38,7 +43,7 @@ func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 		if orphanedFor < ciliumOrphanGracePeriod {
 			continue // first seen this sweep or still inside grace
 		}
-		if created, ok := idCreated[name]; !ok || now.Sub(created) < ciliumOrphanMinAge {
+		if entry, ok := idMeta[name]; !ok || now.Sub(entry.created) < ciliumOrphanMinAge {
 			continue // too young — endpoint may not exist yet
 		}
 		eligible = append(eligible, name)
@@ -108,25 +113,36 @@ func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 				// and this Delete is not the orphan this sweep vetted
 				// — the apiserver rejects it with a Conflict, reported
 				// through OnError like the NotFound race below.
-				obj := idObjs[name]
-				var uid types.UID
-				if obj != nil {
-					uid = obj.UID
+				entry, ok := idMeta[name]
+				var obj *metav1.PartialObjectMetadata
+				if ok {
+					var annos map[string]string
+					if entry.selfHeal != "" {
+						annos = map[string]string{kube.AnnoSelfHeal: entry.selfHeal}
+					}
+					obj = &metav1.PartialObjectMetadata{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: ciliumIdentityGVR.GroupVersion().String(),
+							Kind:       "CiliumIdentity",
+						},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              name,
+							UID:               entry.uid,
+							CreationTimestamp: metav1.NewTime(entry.created),
+							Annotations:       annos,
+						},
+					}
 				}
-				executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				if err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 					CS:     a.cs,
 					Obj:    obj,
 					Action: "delete-orphan-cilium-identity",
 					Now:    now,
 				}, func(ctx context.Context) error {
 					return a.dyn.Resource(ciliumIdentityGVR).
-						Delete(ctx, name, kube.UIDDeleteOptions(uid, ""))
-				})
-				if err != nil {
+						Delete(ctx, name, kube.UIDDeleteOptions(entry.uid, ""))
+				}); err != nil {
 					return err
-				}
-				if !executed {
-					return reap.ErrSuppressed
 				}
 				metrics.CiliumIdentitiesCollectedTotal.Inc()
 				return nil

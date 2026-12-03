@@ -138,12 +138,14 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 
 	// Also audit apiregistration.k8s.io/v1 APIService spec.caBundle expiry
 	// and empty service-backed caBundles (same expiry/fail-closed posture).
+	a.liveRunAPISvcRefs = map[string]int32{}
 	if a.dyn != nil {
-		if err := kube.ListEach(ctx,
+		err := kube.ListEach(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
+					collectAPIServiceRef(&page[i], a.liveRunAPISvcRefs)
 					entry, ok := apiServiceCAEntry(&page[i])
 					if !ok {
 						continue
@@ -152,9 +154,17 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 						page[i].GetName(), page[i].GetAnnotations(), []webhookEntry{entry})
 				}
 				return nil
-			}); err != nil && !apierrors.IsForbidden(err) && !kube.IsCRDAbsent(err) {
+			})
+		switch {
+		case err == nil:
+			a.liveRunAPISvcRefsSet = true
+		case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
+			a.liveRunAPISvcRefsSet = true
+		default:
 			return fmt.Errorf("list apiservices: %w", err)
 		}
+	} else {
+		a.liveRunAPISvcRefsSet = true
 	}
 
 	// Prune series for entries no longer covered — a webhook entry
@@ -311,6 +321,9 @@ func (a *certDriftAuditor) certSecretName(ctx context.Context, ns, certName stri
 }
 
 func (a *certDriftAuditor) certSecretNameUncached(ctx context.Context, ns, certName string) (string, bool) {
+	if a.dyn == nil {
+		return "", false
+	}
 	cert, err := a.dyn.Resource(certificateGVR).Namespace(ns).
 		Get(ctx, certName, metav1.GetOptions{})
 	if err != nil {

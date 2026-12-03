@@ -136,7 +136,14 @@ func checkMissingParamRef(ctx context.Context, g *guardstate.Guard,
 				unverifiable = true
 			}
 		case b.ParamRef.Selector != nil:
-			sel := metav1.FormatLabelSelector(b.ParamRef.Selector)
+			parsedSel, selErr := metav1.LabelSelectorAsSelector(b.ParamRef.Selector)
+			if selErr != nil {
+				log.V(1).Info("malformed paramRef.selector — skipping (fail closed)",
+					"kind", p.Kind, "policy", p.Name, "error", selErr)
+				unverifiable = true
+				continue
+			}
+			sel := parsedSel.String()
 			ri := g.Dyn.Resource(gvr)
 			var listErr error
 			var count int

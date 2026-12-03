@@ -1,0 +1,447 @@
+package certdriftauditor
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func TestH1CertDriftDryRunDoesNotPoisonFluxPatchGate(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("live_socket_rollout_dryrun_leaves_flux_gate_clean", func(t *testing.T) {
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "web-dry",
+				Labels:    map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps"},
+				Annotations: map[string]string{
+					kube.AnnoSelfHeal: "audit",
+				},
+			},
+		}
+		rs := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "web-dry-rs",
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "Deployment",
+					Name:       "web-dry",
+					Controller: new(true),
+				}},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "web-dry-pod",
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "ReplicaSet",
+					Name:       "web-dry-rs",
+					Controller: new(true),
+				}},
+			},
+		}
+		cs := fake.NewSimpleClientset(dep, rs, pod)
+		dyn := cdaDyn()
+		a := &certDriftAuditor{
+			cs:    cs,
+			dyn:   dyn,
+			now:   shared.NewClock(func() time.Time { return now }),
+			queue: "cert-drift-auditor",
+		}
+		target := &liveProbeTarget{
+			svc:    corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-dry-svc"}},
+			pod:    pod,
+			secret: tlsSecretMeta{name: "web-dry-tls"},
+		}
+		beforeConflict := promtestutil.ToFloat64(metrics.HealGitOpsConflictTotal.WithLabelValues("deployment"))
+		for i := range 4 {
+			a.maybeRolloutWorkload(ctx, logr.Discard(), target, map[string]bool{}, now.Add(time.Duration(i)*time.Minute))
+		}
+		if got := promtestutil.ToFloat64(metrics.HealGitOpsConflictTotal.WithLabelValues("deployment")) - beforeConflict; got != 0 {
+			t.Fatalf("dry-run rollout incremented HealGitOpsConflictTotal by %v, want 0", got)
+		}
+		if !heal.FluxPatchGate("deployment", dep, "live-socket-audit:apps/Deployment/web-dry", now.Add(5*time.Minute)) {
+			t.Fatal("FluxPatchGate was poisoned during dry-run maybeRolloutWorkload")
+		}
+	})
+
+	t.Run("linkerd_identity_rollout_dryrun_leaves_flux_gate_clean", func(t *testing.T) {
+		_, _, leafPEM := chainCA(t, "linkerd-issuer", []byte{4, 5, 6})
+		deploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: kube.LinkerdNS,
+				Name:      kube.LinkerdIdentityName,
+				Labels:    map[string]string{"kustomize.toolkit.fluxcd.io/name": "linkerd"},
+				Annotations: map[string]string{
+					kube.AnnoSelfHeal: "audit",
+				},
+			},
+		}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdIssuerSecret},
+			Data:       map[string][]byte{"tls.crt": leafPEM},
+		}
+		cs := fake.NewSimpleClientset(deploy)
+		dyn := cdaDyn()
+		curNow := now
+		a := &certDriftAuditor{
+			cs:                   cs,
+			dyn:                  dyn,
+			now:                  shared.NewClock(func() time.Time { return curNow }),
+			queue:                "cert-drift-auditor",
+			linkerdIssuerTracked: true,
+			linkerdIssuerSerial:  "previous-serial",
+		}
+		wKey := kube.LinkerdNS + "/Deployment/" + kube.LinkerdIdentityName
+		beforeConflict := promtestutil.ToFloat64(metrics.HealGitOpsConflictTotal.WithLabelValues("deployment"))
+		for i := range 4 {
+			curNow = now.Add(time.Duration(i) * time.Minute)
+			a.auditLinkerdIssuer(ctx, sec)
+		}
+		if got := promtestutil.ToFloat64(metrics.HealGitOpsConflictTotal.WithLabelValues("deployment")) - beforeConflict; got != 0 {
+			t.Fatalf("dry-run rollout incremented HealGitOpsConflictTotal by %v, want 0", got)
+		}
+		if !heal.FluxPatchGate("deployment", deploy, "tls-secret-audit:"+wKey, now.Add(5*time.Minute)) {
+			t.Fatal("FluxPatchGate was poisoned during dry-run auditLinkerdIssuer")
+		}
+	})
+}
+
+func TestH19AuditTrustBundlesPrefersTLSCrtOverCACrt(t *testing.T) {
+	t.Cleanup(func() { metrics.LinkerdTrustAnchorSkew.Set(0) })
+
+	_, _, rootPEM := chainCA(t, "root-anchor", []byte{1, 2, 3})
+	_, _, roguePEM := chainCA(t, "rogue-ca", []byte{9, 9, 9})
+
+	// Real cert-manager Secret has matching root in ca.crt, but rogue leaf/issuer
+	// in tls.crt. Preferring tls.crt over ca.crt must detect chain skew = 1.
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdTrustRootsCM},
+		Data:       map[string]string{"ca-bundle.crt": string(rootPEM)},
+	}
+	issuerSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: kube.LinkerdNS, Name: linkerdIssuerSecret},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			"ca.crt":  rootPEM,
+			"tls.crt": roguePEM,
+		},
+	}
+	cs := fake.NewSimpleClientset(cm, issuerSec)
+	now := time.Now()
+	a := &certDriftAuditor{cs: cs, now: shared.NewClock(func() time.Time { return now })}
+	if err := a.auditTrustBundles(ctx); err != nil {
+		t.Fatalf("auditTrustBundles: %v", err)
+	}
+	if v := promtestutil.ToFloat64(metrics.LinkerdTrustAnchorSkew); v != 1 {
+		t.Fatalf("LinkerdTrustAnchorSkew = %v, want 1 when tls.crt does not chain to trust roots even if ca.crt does", v)
+	}
+}
+
+func TestM4RunProbePoolPanicRecoversSafely(t *testing.T) {
+	targets := []liveProbeTarget{
+		{svc: corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "panic-svc"}}, ip: "10.0.0.1", port: 443},
+		{svc: corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "ok-svc"}}, ip: "10.0.0.2", port: 443},
+	}
+	prober := func(_ context.Context, addr, _ string) (*x509.Certificate, error) {
+		if strings.HasPrefix(addr, "10.0.0.1:") {
+			panic("boom inside tls probe")
+		}
+		return &x509.Certificate{}, nil
+	}
+	runProbePool(ctx, prober, targets)
+	if targets[0].probeErr == nil || !strings.Contains(targets[0].probeErr.Error(), "panic") {
+		t.Fatalf("panicking probe target err = %v, want panic error", targets[0].probeErr)
+	}
+	if targets[1].probeErr != nil || targets[1].servedCert == nil {
+		t.Fatalf("healthy sibling target failed after worker panic: cert=%v err=%v", targets[1].servedCert, targets[1].probeErr)
+	}
+}
+
+func TestM20NebulaInRAMStampOnPersistedFailAnd403FailClosed(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	exp10d := now.Add(10 * 24 * time.Hour).Unix()
+
+	t.Run("patch_stamp_failure_still_stamps_in_ram_cooldown", func(t *testing.T) {
+		cm := nebulaStatusCM("1", fmt.Sprintf(`{"worker-1":%d}`, exp10d))
+		cj := nebulaCronJob(nil, false)
+		cs := fake.NewSimpleClientset(cm, cj)
+		cs.PrependReactor("patch", "cronjobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver transient patch error")
+		})
+		curNow := now
+		a := &certDriftAuditor{
+			cs:    cs,
+			dyn:   cdaDyn(),
+			now:   shared.NewClock(func() time.Time { return curNow }),
+			queue: "cert-drift-auditor",
+		}
+		if err := a.auditNebulaPKI(ctx); err != nil {
+			t.Fatalf("sweep 1: %v", err)
+		}
+		jobs1, _ := cs.BatchV1().Jobs(nebulaPKINamespace).List(ctx, metav1.ListOptions{})
+		if len(jobs1.Items) != 1 {
+			t.Fatalf("jobs after sweep 1 = %d, want 1", len(jobs1.Items))
+		}
+		// Sweep 2 15m later: even though StampPersisted failed, in-RAM cooldown must suppress duplicate Job.
+		curNow = now.Add(15 * time.Minute)
+		if err := a.auditNebulaPKI(ctx); err != nil {
+			t.Fatalf("sweep 2: %v", err)
+		}
+		jobs2, _ := cs.BatchV1().Jobs(nebulaPKINamespace).List(ctx, metav1.ListOptions{})
+		if len(jobs2.Items) != 1 {
+			t.Fatalf("jobs after sweep 2 = %d, want 1 (in-RAM cooldown must hold)", len(jobs2.Items))
+		}
+	})
+
+	t.Run("forbidden_job_list_fails_closed", func(t *testing.T) {
+		cm := nebulaStatusCM("1", fmt.Sprintf(`{"worker-1":%d}`, exp10d))
+		cj := nebulaCronJob(nil, false)
+		cs := fake.NewSimpleClientset(cm, cj)
+		cs.PrependReactor("list", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "", errors.New("rbac"))
+		})
+		a := &certDriftAuditor{
+			cs:    cs,
+			dyn:   cdaDyn(),
+			now:   shared.NewClock(func() time.Time { return now }),
+			queue: "cert-drift-auditor",
+		}
+		if err := a.auditNebulaPKI(ctx); err != nil {
+			t.Fatalf("auditNebulaPKI: %v", err)
+		}
+		created := 0
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "create" && act.GetResource().Resource == "jobs" {
+				created++
+			}
+		}
+		if created != 0 {
+			t.Fatalf("created %d jobs when Job list was 403 Forbidden, want 0 (fail closed)", created)
+		}
+	})
+}
+
+func TestM20IssuerFirstSeenNotPrunedOnPartialListError(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ci := testutil.Unstructured(k8smeta.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "letsencrypt", map[string]any{
+		"status": map[string]any{
+			"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
+		},
+	})
+	dyn := cdaDyn(ci)
+	curNow := now
+	a := &certDriftAuditor{dyn: dyn, now: shared.NewClock(func() time.Time { return curNow })}
+
+	if err := a.auditIssuers(ctx); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if _, seen := a.issuerFirstSeen.Seen("ClusterIssuer//letsencrypt", now); !seen {
+		t.Fatal("ClusterIssuer should be recorded in issuerFirstSeen on sweep 1")
+	}
+
+	// Sweep 2: ClusterIssuer list fails with transient error while Issuer list succeeds ->
+	// ClusterIssuer firstSeen entry must survive.
+	dyn.PrependReactor("list", "clusterissuers", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("clusterissuers transient error")
+	})
+	curNow = now.Add(5 * time.Minute)
+	if err := a.auditIssuers(ctx); err == nil {
+		t.Fatal("expected error from partial issuer list failure")
+	}
+	if _, seen := a.issuerFirstSeen.Seen("ClusterIssuer//letsencrypt", curNow); !seen {
+		t.Fatal("ClusterIssuer entry was wrongly pruned from issuerFirstSeen during ClusterIssuer list failure")
+	}
+}
+
+func TestM20WildcardSANDoesNotOverwriteServiceSNI(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "api-0",
+			Labels:    map[string]string{"app": "api"},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         "tls",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "api-tls"}},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.5",
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	svc := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "api"},
+			Ports:    []corev1.ServicePort{{Name: "https", Port: 443, TargetPort: intstr.FromInt32(8443)}},
+		},
+	}
+	secrets := map[secretMetricKey]tlsSecretMeta{
+		{namespace: "apps", name: "api-tls"}: {
+			name:    "api-tls",
+			dnsName: "*.example.com",
+		},
+	}
+	targets := buildProbeTargets(
+		&svc,
+		map[string]int32{},
+		secrets,
+		map[string]*corev1.Pod{"apps/api-0": pod},
+		map[string][]*corev1.Pod{"apps": {pod}},
+		map[string][]endpointAddr{"apps/api": {{podName: "api-0", ip: "10.0.0.5"}}},
+	)
+	if len(targets) != 1 {
+		t.Fatalf("targets = %d, want 1", len(targets))
+	}
+	if targets[0].serverName != "api.apps.svc" {
+		t.Fatalf("serverName = %q, want concrete Service SNI api.apps.svc (must not overwrite with wildcard *.example.com)", targets[0].serverName)
+	}
+}
+
+func TestR2bAndR14CertDriftSharedAPIServiceAndMetadataSecretCache(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	_, _, caPEM := chainCA(t, "test-ca", []byte{7, 7, 7})
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "cached-tls",
+			UID:             types.UID("uid-sec-cached"),
+			ResourceVersion: "101",
+		},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{"tls.crt": caPEM},
+	}
+	apiSvc := testutil.Unstructured(k8smeta.GVRAPIService.GroupVersion().WithKind("APIService"), "", "v1.demo.io", map[string]any{
+		"spec": map[string]any{
+			"service": map[string]any{"namespace": "apps", "name": "demo-api", "port": int64(443)},
+		},
+	})
+	cs := fake.NewSimpleClientset(sec)
+	dyn := cdaDyn(apiSvc)
+	metaClient := testutil.NewMetaClient(&metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "cached-tls",
+			UID:             types.UID("uid-sec-cached"),
+			ResourceVersion: "101",
+		},
+	})
+	a := &certDriftAuditor{
+		cs:   cs,
+		dyn:  dyn,
+		meta: metaClient,
+		now:  shared.NewClock(func() time.Time { return now }),
+	}
+
+	// Sweep 1 populates tlsMetaCache + liveRunAPISvcRefs.
+	a.beginLiveRun()
+	if err := a.auditWebhookCABundles(ctx); err != nil {
+		t.Fatalf("auditWebhookCABundles: %v", err)
+	}
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("auditTLSSecrets sweep 1: %v", err)
+	}
+	refs, err := a.collectReferencedTLSServices(ctx)
+	if err != nil {
+		t.Fatalf("collectReferencedTLSServices: %v", err)
+	}
+	if refs["apps/demo-api"] != 443 {
+		t.Fatalf("apps/demo-api ref port = %d, want 443", refs["apps/demo-api"])
+	}
+	apiListCount := 0
+	for _, act := range dyn.Actions() {
+		if act.GetVerb() == "list" && act.GetResource().Resource == "apiservices" {
+			apiListCount++
+		}
+	}
+	if apiListCount != 1 {
+		t.Fatalf("apiservices list calls = %d, want 1 (reused from auditWebhookCABundles)", apiListCount)
+	}
+
+	// Sweep 2: unchanged (UID, RV) secret must issue 0 Secrets().Get calls during auditTLSSecrets.
+	cs.ClearActions()
+	a.beginLiveRun()
+	if err := a.auditTLSSecrets(ctx); err != nil {
+		t.Fatalf("auditTLSSecrets sweep 2: %v", err)
+	}
+	secretGets := 0
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "get" && act.GetResource().Resource == "secrets" {
+			secretGets++
+		}
+	}
+	if secretGets != 0 {
+		t.Fatalf("auditTLSSecrets sweep 2 issued %d Secrets().Get calls for cached unchanged Secret, want 0", secretGets)
+	}
+}
+
+func TestL11DistinctLiveDriftEventNamesPerSecretAndCancelledContext(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset()
+	a := &certDriftAuditor{cs: cs, queue: "cert-drift-auditor"}
+
+	for _, secName := range []string{"sec-alpha", "sec-beta"} {
+		target := &liveProbeTarget{
+			svc: corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "multi-svc", UID: "svc-uid"}},
+			secret: tlsSecretMeta{
+				name:      secName,
+				serialHex: "1111",
+				notAfter:  now.Add(10 * 24 * time.Hour),
+			},
+			servedCert: &x509.Certificate{NotAfter: now.Add(24 * time.Hour)},
+		}
+		a.emitLiveDriftEvent(ctx, target, "2222", now)
+	}
+	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 2 {
+		t.Fatalf("events = %d, want 2 distinct events for different secrets on same Service", len(evs.Items))
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	called := false
+	runProbePool(cancelCtx, func(_ context.Context, _, _ string) (*x509.Certificate, error) {
+		called = true
+		return nil, nil
+	}, []liveProbeTarget{{ip: "10.0.0.1", port: 443}})
+	if called {
+		t.Fatal("runProbePool must not invoke prober after ctx cancellation")
+	}
+}

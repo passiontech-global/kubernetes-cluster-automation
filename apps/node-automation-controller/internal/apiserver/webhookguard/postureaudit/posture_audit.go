@@ -142,6 +142,9 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 				if err != nil {
 					if !apierrors.IsNotFound(err) {
 						svcErrNS[h.svcNS] = true
+						// Ensure namespaces whose sole webhook Service failed
+						// Get still enter nsList and carry their series forward (M17).
+						targetNS[h.svcNS] = true
 						if !apierrors.IsForbidden(err) {
 							errs = append(errs, fmt.Errorf("get webhook service %s: %w", sk, err))
 						}

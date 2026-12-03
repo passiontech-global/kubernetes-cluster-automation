@@ -274,8 +274,10 @@ func podsOwnedBy(pods []corev1.Pod, rs *appsv1.ReplicaSet) []*corev1.Pod {
 	var out []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil {
-			continue // dying pods block nothing and stall nothing
+		if p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodSucceeded ||
+			p.Status.Phase == corev1.PodFailed {
+			continue // dying or terminal pods block nothing and stall nothing (H16)
 		}
 		if ref := metav1.GetControllerOf(p); ref != nil &&
 			ref.Kind == "ReplicaSet" && ref.Name == rs.Name {

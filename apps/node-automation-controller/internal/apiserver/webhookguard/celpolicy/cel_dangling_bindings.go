@@ -26,7 +26,7 @@ import (
 const danglingEventCooldown = time.Hour
 
 func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstate.Snapshot,
-	censuses []*kindCensus, errPolicies, eventErrPolicies map[string]bool, promErrs map[string]error) {
+	censuses []*kindCensus, errPolicies, eventErrPolicies map[string]bool, promErrs map[string]error, evErrUnverifiable bool) {
 
 	g := snap.G
 	log := logf.FromContext(ctx)
@@ -95,6 +95,9 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 		if kindPromErr {
 			s.carryCELExprErrKind(c.kind, "promql")
 		}
+		if evErrUnverifiable {
+			s.carryCELExprErrKind(c.kind, "cost_budget_events")
+		}
 
 		for i := range c.policies {
 			p := &c.policies[i]
@@ -116,7 +119,7 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 				s.emitCELExprWarning(ctx, g, p, "cost_budget_status",
 					fmt.Sprintf("%s %q status reports CEL cost-budget/evaluation error: %s", policyObjectKind(c.kind), p.Name, p.StatusCostDetail), now)
 			}
-			if eventErrPolicies[p.key()] {
+			if !evErrUnverifiable && eventErrPolicies[p.key()] {
 				seriesKey := p.key() + "/cost_budget_events"
 				s.celExprErrEmitted.Set(metrics.CELPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_events")
 				s.emitCELExprWarning(ctx, g, p, "cost_budget_events",

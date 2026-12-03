@@ -154,3 +154,27 @@ func TestCRDSweepEvalCRDsCountsSharedServicesErrOnce(t *testing.T) {
 		t.Fatalf("ServicesErr incremented queue error %v times across 3 CRDs, want 1", delta)
 	}
 }
+
+func TestM18PartialServiceGetErrDoesNotBlindSiblingCRDs(t *testing.T) {
+	snap := &guardstate.Snapshot{
+		Services:    []corev1.Service{{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "good"}}},
+		ServicesErr: errors.New("bad service error"),
+		ServiceGetErrs: map[string]error{
+			"apps/bad": errors.New("bad service error"),
+		},
+	}
+	s, gets := crdSweepFixture(snap)
+
+	if missing, exists, err := s.svcExists("apps/good", "apps", "good"); err != nil || missing || !exists {
+		t.Fatalf("good service = (%v,%v,%v), want (false,true,nil)", missing, exists, err)
+	}
+	if missing, exists, err := s.svcExists("apps/missing", "apps", "missing"); err != nil || !missing || exists {
+		t.Fatalf("404 missing service = (%v,%v,%v), want (true,false,nil)", missing, exists, err)
+	}
+	if missing, exists, err := s.svcExists("apps/bad", "apps", "bad"); err == nil || missing || exists {
+		t.Fatalf("errored service = (%v,%v,%v), want error", missing, exists, err)
+	}
+	if *gets != 0 {
+		t.Fatalf("svcExists issued %d Service GETs, want 0", *gets)
+	}
+}

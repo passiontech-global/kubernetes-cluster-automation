@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -234,24 +236,35 @@ func (g *Guard) readyEndpointCounts(ctx context.Context, snap *Snapshot) (Endpoi
 	workers := min(probeWorkers, len(probeKeys))
 	jobs := make(chan string)
 	results := make(chan probeVerdict, len(probeKeys))
+	log := logf.FromContext(ctx)
+	probeOne := func(key string) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error(fmt.Errorf("panic: %v", r),
+					"webhook endpoint brownout probe worker panicked",
+					"service", key, "stack", string(debug.Stack()))
+			}
+		}()
+		ok := false
+		for _, ip := range ready.ProbeIPs[key] {
+			if prober(ctx, ip, ready.ProbePort[key]) {
+				ok = true
+				break
+			}
+		}
+		// The run's budget expired mid-probe: leave the
+		// service unrecorded — an aborted dial is not
+		// evidence of a hung webhook.
+		if ctx.Err() != nil {
+			return
+		}
+		results <- probeVerdict{key: key, responsive: ok}
+	}
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
 			for key := range jobs {
-				ok := false
-				for _, ip := range ready.ProbeIPs[key] {
-					if prober(ctx, ip, ready.ProbePort[key]) {
-						ok = true
-						break
-					}
-				}
-				// The run's budget expired mid-probe: leave the
-				// service unrecorded — an aborted dial is not
-				// evidence of a hung webhook.
-				if ctx.Err() != nil {
-					continue
-				}
-				results <- probeVerdict{key: key, responsive: ok}
+				probeOne(key)
 			}
 		})
 	}

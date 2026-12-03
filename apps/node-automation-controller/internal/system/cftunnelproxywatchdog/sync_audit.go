@@ -57,12 +57,21 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 		return
 	}
 	w.syncHealCooldown.PruneExpired(now, cfTunnelSyncErrHealCooldown)
+	livePods := make(map[string]bool, len(pods))
+	for i := range pods {
+		livePods[pods[i].Namespace+"/"+pods[i].Name] = true
+	}
+	for k := range w.syncLogLastScanTS {
+		if !livePods[k] {
+			delete(w.syncLogLastScanTS, k)
+		}
+	}
 	errSeen := false
 	var erroredPod *corev1.Pod
 	readOK := false
 	readFailed := false
 	for i := range pods {
-		logs, rerr := w.controllerLogTail(ctx, &pods[i])
+		matched, hasContent, rerr := w.controllerLogTailTimed(ctx, &pods[i])
 		if rerr != nil {
 			// A failed read leaves that replica's evidence
 			// unverifiable — with 2 replicas a clean read on the
@@ -73,13 +82,13 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 				"pod", pods[i].Name, "error", rerr.Error())
 			continue
 		}
-		if strings.TrimSpace(logs) == "" {
+		if !hasContent {
 			// Empty tail (fresh pod, quiet window) is inconclusive —
 			// no clean evidence, so it never clears either.
 			continue
 		}
 		readOK = true
-		if controllerSyncErrors(logs) {
+		if matched {
 			errSeen = true
 			erroredPod = &pods[i]
 			break
@@ -95,6 +104,12 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 			w.healSustainedSyncError(ctx, log, pods, erroredPod, now)
 		}
 		return
+	}
+	if (readOK || len(pods) == 0) && !readFailed {
+		// Reset streak on every verified clean sweep (even inside the 5m
+		// gauge-clear cooldown) so jittered 4m50s sweeps cannot bridge two
+		// isolated transient errors into streak=2.
+		w.syncErrStreak.Reset(w.namespace)
 	}
 	if _, stamped := w.syncErrLast.Last(w.namespace); stamped && (readOK || len(pods) == 0) && !readFailed &&
 		!w.syncErrLast.CooledDown(w.namespace, cfTunnelSyncErrClearAfter, now) {
@@ -173,6 +188,12 @@ func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
 		return
 	}
 
+	pol := heal.ResolvePolicy(ctx, nil)
+	if heal.ObjectSelfHealMode(ctx, dep) != "" {
+		pol.CheckDryRunAt(ctx, w.cs, dep, "evict-gateway-controller-pod", now)
+		return
+	}
+
 	target := pickSyncHealPod(pods, erroredPod)
 	if target == nil {
 		return
@@ -239,16 +260,46 @@ func pickSyncHealPod(pods []corev1.Pod, preferred *corev1.Pod) *corev1.Pod {
 	return nil
 }
 
-// controllerLogTail is the bounded GetLogs tail of one controller
-// pod: SinceSeconds=300, TailLines=200, byte-capped.
-func (w *cfTunnelProxyWatchdog) controllerLogTail(ctx context.Context,
-	p *corev1.Pod) (string, error) {
-	return kube.ReadPodLogText(ctx, w.cs, p, kube.PodLogOpts{
+// controllerLogTailTimed scans the bounded GetLogs tail of one controller
+// pod with Timestamps=true and a per-pod scan watermark so transient errors
+// inside the 300s window are never double-counted across jittered 5m sweeps.
+func (w *cfTunnelProxyWatchdog) controllerLogTailTimed(ctx context.Context,
+	p *corev1.Pod) (matched bool, hasContent bool, err error) {
+	matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, w.cs, p, kube.PodLogOpts{
+		Timestamps:   true,
 		TailLines:    cfTunnelSyncErrTailLines,
 		SinceSeconds: cfTunnelSyncErrSinceSeconds,
 		MaxBytes:     cfTunnelSyncErrLogMaxBytes,
 		Timeout:      cfTunnelSyncErrLogTimeout,
+	}, func(line string) bool {
+		if strings.TrimSpace(line) != "" {
+			hasContent = true
+		}
+		return controllerSyncErrors(line)
 	})
+	if err != nil {
+		return false, false, err
+	}
+	podKey := p.Namespace + "/" + p.Name
+	prev := w.syncLogLastScanTS[podKey]
+	if !streamNewest.IsZero() && streamNewest.After(prev) {
+		if w.syncLogLastScanTS == nil {
+			w.syncLogLastScanTS = map[string]time.Time{}
+		}
+		w.syncLogLastScanTS[podKey] = streamNewest
+	}
+	if matched && !newest.IsZero() && !prev.IsZero() && !newest.After(prev) {
+		matched = false
+	}
+	if matched && !newest.IsZero() && newest.After(prev) {
+		if w.syncLogLastScanTS == nil {
+			w.syncLogLastScanTS = map[string]time.Time{}
+		}
+		if newest.After(w.syncLogLastScanTS[podKey]) {
+			w.syncLogLastScanTS[podKey] = newest
+		}
+	}
+	return matched, hasContent, nil
 }
 
 // controllerSyncErrors matches the observed Cloudflare API sync

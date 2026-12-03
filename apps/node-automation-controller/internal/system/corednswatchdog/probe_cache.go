@@ -29,23 +29,29 @@ func (w *coreDNSWatchdog) probeFQDNState(ctx context.Context) (string, map[strin
 	fqdn, want, at := w.cachedFQDN, w.cachedWant, w.cachedAt
 	ns, name, fresh := w.cachedNS, w.cachedName, w.cachedFresh
 	w.fqdnMu.Unlock()
-	if fqdn != "" {
-		if age := w.now.Now().Sub(at); age >= 0 && age < corednsFQDNCacheTTL {
-			return fqdn, want, true
-		}
+	expired := true
+	if !at.IsZero() {
+		age := w.now.Now().Sub(at)
+		expired = age < 0 || age >= corednsFQDNCacheTTL
+	}
+	if fqdn != "" && !expired {
+		return fqdn, want, true
 	}
 	// TTL expired (or the entry was invalidated mid-cycle): refresh
 	// the SAME target's want-set through targeted reads when either the
 	// <10m freshness window (fresh=true) still holds or a headless
-	// fallback was invalidated mid-cycle (fresh=false, invalidated).
-	// On TTL expiry a fresh=false target must fall through to the full
-	// pick so a newer <10m Service or EndpointIP target can supersede
-	// it; ClusterIP fallbacks are always rejected by refreshProbeTarget.
+	// fallback was invalidated inside its unexpired 10m TTL. Preserving
+	// cachedAt on mid-cycle non-fresh refreshes prevents invalidation from
+	// extending a stale fallback's TTL indefinitely.
 	invalidated := fqdn == ""
-	if ns != "" && (fresh || invalidated) {
+	if ns != "" && (fresh || (invalidated && !expired)) {
 		if fqdn, want, ok := w.refreshProbeTarget(ctx, ns, name, fresh); ok {
+			nextAt := at
+			if fresh || expired {
+				nextAt = w.now.Now()
+			}
 			w.fqdnMu.Lock()
-			w.cachedFQDN, w.cachedWant, w.cachedAt = fqdn, want, w.now.Now()
+			w.cachedFQDN, w.cachedWant, w.cachedAt = fqdn, want, nextAt
 			w.fqdnMu.Unlock()
 			return fqdn, want, false
 		}
@@ -76,13 +82,13 @@ func (w *coreDNSWatchdog) probeFQDNState(ctx context.Context) (string, map[strin
 // verdict lands.
 func (w *coreDNSWatchdog) invalidateFQDNCache() {
 	w.fqdnMu.Lock()
-	// The want-set is what's distrusted — the target's identity is
-	// not. Keeping ns/name/fresh lets the next probeFQDNState
-	// refresh a fresh=true or headless fallback target's want-set
-	// through targeted reads instead of paying a cluster-wide re-pick;
-	// a ClusterIP fallback or aged-out target falls through to the
-	// full pick.
-	w.cachedFQDN, w.cachedWant, w.cachedAt = "", nil, time.Time{}
+	// The want-set is what's distrusted — the target's identity and
+	// pick timestamp (cachedAt) are not. Keeping ns/name/fresh/cachedAt
+	// lets the next probeFQDNState refresh a fresh=true or unexpired
+	// headless fallback target's want-set through targeted reads instead
+	// of paying a cluster-wide re-pick or resetting the fallback TTL; a
+	// ClusterIP fallback or aged-out target falls through to the full pick.
+	w.cachedFQDN, w.cachedWant = "", nil
 	w.fqdnMu.Unlock()
 }
 

@@ -79,9 +79,13 @@ func (r *corednsPatcher) reconcileCorefile(ctx context.Context, now time.Time) e
 	if !changed {
 		return nil
 	}
-	payload, err := json.Marshal(map[string]any{
+	doc := map[string]any{
 		"data": map[string]any{corednsCorefile: rewritten},
-	})
+	}
+	if cm.ResourceVersion != "" {
+		doc["metadata"] = map[string]any{"resourceVersion": cm.ResourceVersion}
+	}
+	payload, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("marshal coredns corefile patch: %w", err)
 	}
@@ -455,7 +459,7 @@ func splitCorefileInlineDirectives(inner string, known map[string]bool) []string
 	var out []string
 	var cur []string
 	for _, f := range fields {
-		if len(cur) > 0 && known[f] {
+		if len(cur) > 0 && known[f] && !(len(cur) == 1 && cur[0] == "disable") {
 			out = append(out, strings.Join(cur, " "))
 			cur = cur[:0]
 		}

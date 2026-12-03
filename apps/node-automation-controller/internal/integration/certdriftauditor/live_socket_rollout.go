@@ -114,10 +114,6 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		}
 		return
 	}
-	if !heal.FluxPatchGate(fluxKind, obj, "live-socket-audit:"+wKey, now) {
-		heal.RefundGrant(now)
-		return
-	}
 	if !kube.TryReserveWorkloadKey(ctx, wKey) {
 		heal.RefundGrant(now)
 		return
@@ -129,6 +125,8 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		Action:        "restart-live-tls-drift-workload",
 		Now:           now,
 		BudgetGranted: true,
+		FluxKind:      fluxKind,
+		FluxKey:       "live-socket-audit:" + wKey,
 	}, func(c context.Context) error {
 		switch kind {
 		case "Deployment":

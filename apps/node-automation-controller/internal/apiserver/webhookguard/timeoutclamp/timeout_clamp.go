@@ -94,8 +94,12 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		var merges []map[string]any
 		var excessive []timeoutKey
 		for _, h := range cfg.Hooks {
-			if !guardstate.FailClosed(h.FailurePolicy) || h.TimeoutSeconds == nil ||
-				*h.TimeoutSeconds <= maxTimeout || !touchesCoreResource(h.Rules) {
+			effectiveTimeout := defaultMaxTimeoutSeconds
+			if h.TimeoutSeconds != nil {
+				effectiveTimeout = *h.TimeoutSeconds
+			}
+			if !guardstate.FailClosed(h.FailurePolicy) ||
+				effectiveTimeout <= maxTimeout || !touchesCoreResource(h.Rules) {
 				continue
 			}
 			excessive = append(excessive, timeoutKey{kind: cfg.Kind, config: cfg.Name, webhook: h.Name})
@@ -115,35 +119,32 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 			// failurePolicy flips on the same config ride a different
 			// duty — sharing a key let a policy ping-pong block the
 			// timeout clamp (and vice versa) for the whole window.
-			if !heal.FluxPatchGate("webhook-timeout-clamp", cfg.Object,
-				"timeoutclamp/"+cfg.Kind+"/"+cfg.Name, now) {
-				log.Info("skip heal: Flux Heal-Revert Loop detected — webhook timeout clamp deferred",
-					"kind", cfg.Kind, "config", cfg.Name)
-			} else {
-				payload, err := json.Marshal(map[string]any{"webhooks": merges})
-				if err != nil {
-					metrics.IncError(g.Queue)
-					log.Error(err, "marshal webhook timeout clamp patch", "config", cfg.Name)
-				} else if executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-					CS:     g.CS,
-					Obj:    cfg.Object,
-					Action: "clamp-webhook-timeout",
-					Now:    now,
-				}, func(ctx context.Context) error {
-					return cfg.Patch(ctx, types.StrategicMergePatchType, payload)
-				}); perr != nil {
-					if apierrors.IsNotFound(perr) {
-						return // config deleted mid-sweep — nothing left to audit
-					}
-					log.Error(perr, "webhook timeout clamp patch failed",
-						"kind", cfg.Kind, "config", cfg.Name)
-					failed = append(failed, cfg.Kind+"/"+cfg.Name)
-				} else if executed {
-					clamped = true
-					log.Info("CLAMP-TIMEOUT: lowered excessive fail-closed webhook timeoutSeconds",
-						"kind", cfg.Kind, "config", cfg.Name, "entries", len(merges),
-						"timeoutSeconds", target)
+			// FluxKind/FluxKey run inside PatchObject after dry-run checks.
+			payload, err := json.Marshal(map[string]any{"webhooks": merges})
+			if err != nil {
+				metrics.IncError(g.Queue)
+				log.Error(err, "marshal webhook timeout clamp patch", "config", cfg.Name)
+			} else if executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:       g.CS,
+				Obj:      cfg.Object,
+				Action:   "clamp-webhook-timeout",
+				Now:      now,
+				FluxKind: "webhook-timeout-clamp",
+				FluxKey:  "timeoutclamp/" + cfg.Kind + "/" + cfg.Name,
+			}, func(ctx context.Context) error {
+				return cfg.Patch(ctx, types.StrategicMergePatchType, payload)
+			}); perr != nil {
+				if apierrors.IsNotFound(perr) {
+					return // config deleted mid-sweep — nothing left to audit
 				}
+				log.Error(perr, "webhook timeout clamp patch failed",
+					"kind", cfg.Kind, "config", cfg.Name)
+				failed = append(failed, cfg.Kind+"/"+cfg.Name)
+			} else if executed {
+				clamped = true
+				log.Info("CLAMP-TIMEOUT: lowered excessive fail-closed webhook timeoutSeconds",
+					"kind", cfg.Kind, "config", cfg.Name, "entries", len(merges),
+					"timeoutSeconds", target)
 			}
 		}
 		// The gauge is a DEBT signal: hold it only while the timeout is

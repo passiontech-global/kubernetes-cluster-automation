@@ -152,9 +152,9 @@ func TestMetricsServerNeedsPatch(t *testing.T) {
 			d.Spec.Template.Spec.Containers[0].Args = append(
 				d.Spec.Template.Spec.Containers[0].Args, "--v=4")
 		}), 0, true},
-		{"nil liveness probe", mutate(func(d *appsv1.Deployment) {
+		{"nil liveness probe ignored to avoid 422 handlerless SMP", mutate(func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].LivenessProbe = nil
-		}), 0, true},
+		}), 0, false},
 		{"request memory drifted", mutate(func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] =
 				resource.MustParse("64Mi")

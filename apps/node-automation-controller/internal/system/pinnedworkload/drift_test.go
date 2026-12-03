@@ -59,13 +59,13 @@ func TestProbeTimeoutsDrifted(t *testing.T) {
 	}
 	c = probeContainer()
 	c.ReadinessProbe = nil
-	if !ProbeTimeoutsDrifted(c) {
-		t.Fatal("missing readiness probe not reported")
+	if ProbeTimeoutsDrifted(c) {
+		t.Fatal("nil readiness probe must not be reported as drifted")
 	}
 	c = probeContainer()
 	c.LivenessProbe = nil
-	if !ProbeTimeoutsDrifted(c) {
-		t.Fatal("missing liveness probe not reported")
+	if ProbeTimeoutsDrifted(c) {
+		t.Fatal("nil liveness probe must not be reported as drifted")
 	}
 }
 

@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -164,11 +165,12 @@ type cfTunnelProxyWatchdog struct {
 	// state.CooldownSet is the shared last-stamp ledger — the
 	// hand-rolled map it replaced did exactly its Stamp/CooledDown/
 	// Forget job.
-	syncErrLast      state.CooldownSet
-	syncErrStreak    state.StreakLedger
-	syncHealCooldown state.CooldownSet
-	syncHealEnabled  bool
-	syncHealMode     string
+	syncErrLast       state.CooldownSet
+	syncErrStreak     state.StreakLedger
+	syncHealCooldown  state.CooldownSet
+	syncLogLastScanTS map[string]time.Time
+	syncHealEnabled   bool
+	syncHealMode      string
 	// podCensus memoizes the per-sweep pod lists — the three duties
 	// (resync, wedge scan, sync-error audit) each used to LIST the
 	// same namespaces under different selectors; one unfiltered
@@ -211,14 +213,23 @@ func (w *cfTunnelProxyWatchdog) podsInNS(ctx context.Context,
 	return pods, err
 }
 
+var selectorCache sync.Map // string -> labels.Selector
+
 // matchPodSelector filters a census pod list by a label-selector
 // string — the census reads pods unfiltered so every duty shares
 // the one apiserver List per namespace per sweep; the match the
 // server-side LabelSelector used to do moves client-side.
 func matchPodSelector(pods []corev1.Pod, selStr string) ([]corev1.Pod, error) {
-	sel, err := labels.Parse(selStr)
-	if err != nil {
-		return nil, fmt.Errorf("parse pod selector %q: %w", selStr, err)
+	var sel labels.Selector
+	if cached, ok := selectorCache.Load(selStr); ok {
+		sel = cached.(labels.Selector)
+	} else {
+		var err error
+		sel, err = labels.Parse(selStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse pod selector %q: %w", selStr, err)
+		}
+		selectorCache.Store(selStr, sel)
 	}
 	var out []corev1.Pod
 	for i := range pods {
@@ -329,7 +340,8 @@ func (w *cfTunnelProxyWatchdog) resyncUnreadyProxies(ctx context.Context) (int, 
 	}
 	var unready []string
 	for i := range pods {
-		if pods[i].Status.Phase == corev1.PodRunning &&
+		if pods[i].DeletionTimestamp == nil &&
+			pods[i].Status.Phase == corev1.PodRunning &&
 			!kube.PodReadyCond(&pods[i]) {
 			unready = append(unready, pods[i].Name)
 		}
@@ -432,19 +444,26 @@ func (w *cfTunnelProxyWatchdog) clearStaleStall(ctx context.Context) (bool, erro
 	if idx < 0 {
 		return false, nil
 	}
-	// Only clear the stall marker once the rollout actually
-	// recovered: a deployment still short of its desired ready
-	// replicas IS legitimately ProgressDeadlineExceeded — removing
-	// the condition would let helm start an upgrade on top of a
-	// still-dead fleet and mask the real stall from every alert.
+	// Only clear the stall marker once the rollout has fully converged:
+	// a deployment with in-progress surge pods or stale generation IS
+	// legitimately Progressing/stalled even if old pods keep ReadyReplicas
+	// at desired — removing ProgressDeadlineExceeded mid-rollout would mask
+	// the stall and unblock Helm upgrades over a broken rollout.
 	desired := int32(1)
 	if d.Spec.Replicas != nil {
 		desired = *d.Spec.Replicas
 	}
-	if d.Status.ReadyReplicas < desired {
-		log.Info("stale-stall clear skipped — deployment still short of ready replicas",
+	if d.Status.ObservedGeneration != d.Generation ||
+		d.Status.Replicas != desired ||
+		d.Status.UpdatedReplicas != desired ||
+		d.Status.ReadyReplicas != desired ||
+		d.Status.AvailableReplicas != desired {
+		log.Info("stale-stall clear skipped — rollout not yet converged",
 			"deployment", w.namespace+"/"+cfTunnelProxyDeployName,
-			"ready", d.Status.ReadyReplicas, "desired", desired)
+			"generation", d.Generation, "observed", d.Status.ObservedGeneration,
+			"replicas", d.Status.Replicas, "updated", d.Status.UpdatedReplicas,
+			"ready", d.Status.ReadyReplicas, "available", d.Status.AvailableReplicas,
+			"desired", desired)
 		return false, nil
 	}
 	// TOCTOU: the deployment controller rewrites .status.conditions

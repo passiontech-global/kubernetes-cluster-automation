@@ -6,7 +6,13 @@
 // in one deterministic sequential pass afterwards.
 package corednswatchdog
 
-import "sync"
+import (
+	"fmt"
+	"runtime/debug"
+	"sync"
+
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+)
 
 // boundedForEach runs visit(i) for every index in [0, len(n)) with at
 // most probePoolSize goroutines in flight, blocking until all of them
@@ -22,7 +28,15 @@ func boundedForEach(n []string, visit func(i int)) {
 	for i := range n {
 		sem <- struct{}{} // blocks while probePoolSize probes are in flight
 		wg.Go(func() {
-			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					logf.Log.WithName("coredns-stale-watchdog").Error(
+						fmt.Errorf("worker panic: %v", r),
+						"corednswatchdog probe worker panicked",
+						"index", i, "stack", string(debug.Stack()))
+				}
+				<-sem
+			}()
 			visit(i)
 		})
 	}

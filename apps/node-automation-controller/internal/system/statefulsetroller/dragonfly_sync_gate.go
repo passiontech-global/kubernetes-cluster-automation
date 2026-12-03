@@ -146,7 +146,7 @@ func (r *statefulSetOnDeleteRoller) dragonflyReplicasSynced(ctx context.Context,
 		members[p.Name] = true
 	}
 	for _, s := range series {
-		name := s.Label("pod", "pod_name")
+		name := s.Label("pod", "exported_pod", "pod_name")
 		if !members[name] {
 			continue // other workloads sharing the namespace
 		}

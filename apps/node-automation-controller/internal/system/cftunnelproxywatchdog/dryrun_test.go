@@ -29,12 +29,17 @@ func TestCFTunnelProxyWatchdogDryRun(t *testing.T) {
 	slice := proxySlice("proxy-slice-0")
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: cfWatchdogTestNS,
-			Name:      cfTunnelProxyDeployName,
+			Namespace:  cfWatchdogTestNS,
+			Name:       cfTunnelProxyDeployName,
+			Generation: 1,
 		},
 		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
 		Status: appsv1.DeploymentStatus{
-			ReadyReplicas: 1,
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
 			Conditions: []appsv1.DeploymentCondition{{
 				Type:   appsv1.DeploymentProgressing,
 				Status: corev1.ConditionFalse,

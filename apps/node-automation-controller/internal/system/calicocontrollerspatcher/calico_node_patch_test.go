@@ -132,8 +132,8 @@ func TestCalicoControllersPatcherDeploymentErrorStillReconcilesDS(t *testing.T) 
 	if !strings.Contains(dsPatch, calicoIPAutoEnvWant) {
 		t.Fatalf("calico-node DaemonSet was skipped when Deployment errored; patch=%q", dsPatch)
 	}
-	if res.RequeueAfter == 0 {
-		t.Fatal("expected non-zero RequeueAfter preserved from DaemonSet reconcile")
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected zero RequeueAfter when error returned, got %s", res.RequeueAfter)
 	}
 }
 

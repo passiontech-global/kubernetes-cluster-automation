@@ -1737,3 +1737,86 @@ func TestListCELErrorEventsSinglePass(t *testing.T) {
 		t.Fatalf("out = %v, want only VAP/vap-bad and MAP/map-bad", out)
 	}
 }
+
+func TestM17PSADriftLevelChangeAndCostEventCarry(t *testing.T) {
+	metrics.PSADriftViolations.Reset()
+	metrics.CELPolicyExpressionError.Reset()
+	t.Cleanup(func() {
+		metrics.PSADriftViolations.Reset()
+		metrics.CELPolicyExpressionError.Reset()
+	})
+
+	// 1. PSA level change baseline -> restricted must prune old (ns, "baseline") tuple.
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "psa-ns",
+			Labels: map[string]string{psaEnforceLabel: psaLevelBaseline},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "psa-ns", Name: "priv-pod"},
+		Spec: corev1.PodSpec{
+			HostNetwork: true,
+			Containers:  []corev1.Container{{Name: "c", Image: "img"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(ns, pod)
+	s, g, _ := newTestSweeperAndGuard(t, cs)
+	snap := makeSnap(ctx, g)
+	snap.NS.Items = append(snap.NS.Items, *ns)
+	if err := s.Sweep(ctx, snap); err != nil {
+		t.Fatalf("Sweep baseline: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.PSADriftViolations.WithLabelValues("psa-ns", psaLevelBaseline)); v != 1 {
+		t.Fatalf("baseline gauge = %v, want 1", v)
+	}
+
+	ns.Labels[psaEnforceLabel] = psaLevelRestrict
+	snap2 := makeSnap(ctx, g)
+	snap2.NS.Items = append(snap2.NS.Items, *ns)
+	if err := s.Sweep(ctx, snap2); err != nil {
+		t.Fatalf("Sweep restricted: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.PSADriftViolations.WithLabelValues("psa-ns", psaLevelBaseline)); v != 0 {
+		t.Fatalf("stale baseline gauge = %v, want 0 (pruned)", v)
+	}
+	if v := ptestutil.ToFloat64(metrics.PSADriftViolations.WithLabelValues("psa-ns", psaLevelRestrict)); v != 1 {
+		t.Fatalf("restricted gauge = %v, want 1", v)
+	}
+
+	// 2. cost_budget_events must carry forward when listCELErrorEvents transiently fails.
+	nowTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	vap := testVAP("vap-ev-carry", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-vap-cost"},
+		InvolvedObject: corev1.ObjectReference{Kind: "ValidatingAdmissionPolicy", Name: "vap-ev-carry"},
+		Reason:         "EvaluationError",
+		Message:        "CEL evaluation error: runtime cost budget exceeded",
+		LastTimestamp:  metav1.NewTime(nowTime),
+	}
+	cs2 := fake.NewSimpleClientset(vap, ev)
+	var failEvents bool
+	cs2.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failEvents {
+			return true, nil, errors.New("events list error")
+		}
+		return false, nil, nil
+	})
+	s2, g2, now2 := newTestSweeperAndGuard(t, cs2)
+	*now2 = nowTime.Add(time.Minute)
+	if err := s2.Sweep(ctx, makeSnap(ctx, g2)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-ev-carry", "cost_budget_events")); v != 1 {
+		t.Fatalf("expected cost_budget_events=1, got %v", v)
+	}
+	failEvents = true
+	*now2 = now2.Add(time.Minute)
+	if err := s2.Sweep(ctx, makeSnap(ctx, g2)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-ev-carry", "cost_budget_events")); v != 1 {
+		t.Fatalf("expected cost_budget_events carried=1 on Events list error, got %v", v)
+	}
+}

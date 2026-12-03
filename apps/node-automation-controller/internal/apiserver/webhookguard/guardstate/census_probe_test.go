@@ -594,3 +594,58 @@ func TestBackendSliceSelectorBound(t *testing.T) {
 		t.Fatal("unparseable key produced a selector")
 	}
 }
+
+func TestM4ProbePoolPanicDoesNotCrashOrDeadlock(t *testing.T) {
+	ready := true
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc"},
+		Webhooks: []admissionv1.MutatingWebhook{
+			{
+				Name: "a.example.com",
+				ClientConfig: admissionv1.WebhookClientConfig{
+					Service: &admissionv1.ServiceReference{Namespace: "ns1", Name: "svc-a"},
+				},
+			},
+			{
+				Name: "b.example.com",
+				ClientConfig: admissionv1.WebhookClientConfig{
+					Service: &admissionv1.ServiceReference{Namespace: "ns2", Name: "svc-b"},
+				},
+			},
+		},
+	}
+	mkSlice := func(ns, svc, ip string) *discoveryv1.EndpointSlice {
+		return &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns, Name: svc + "-slice",
+				Labels: map[string]string{discoveryv1.LabelServiceName: svc},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{ip},
+				Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+			}},
+		}
+	}
+	cs := fake.NewSimpleClientset(mwc, mkSlice("ns1", "svc-a", "10.0.0.1"), mkSlice("ns2", "svc-b", "10.0.0.2"))
+	g := &Guard{
+		CS: cs,
+		EndpointProber: func(_ context.Context, ip string, _ int32) bool {
+			if ip == "10.0.0.1" {
+				panic("simulated prober panic")
+			}
+			return true
+		},
+	}
+	snap := g.TakeSnapshot(t.Context())
+	census, err := g.readyEndpointCounts(t.Context(), snap)
+	if err != nil {
+		t.Fatalf("readyEndpointCounts: %v", err)
+	}
+	if census.Probed["ns1/svc-a"] {
+		t.Fatal("panicked service should remain unrecorded (fail closed)")
+	}
+	if !census.Probed["ns2/svc-b"] || !census.Responsive["ns2/svc-b"] {
+		t.Fatalf("healthy sibling service not probed/responsive: %+v", census)
+	}
+}

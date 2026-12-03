@@ -48,8 +48,10 @@ type dbBackupAudit struct {
 	// always reads DatabaseClusterBackups.
 	listBackups func(primaryCount int) bool
 	// ownerPath locates the owning cluster on a backup object
-	// (spec.dbClusterName / spec.clusterName) for the "ns/name" index.
-	ownerPath []string
+	// (spec.dbClusterName / spec.cluster.name) for the "ns/name" index;
+	// altOwnerPath is an optional fallback for legacy schemas.
+	ownerPath    []string
+	altOwnerPath []string
 	// identity resolves one primary object to the audited cluster
 	// identity (namespace, cluster) plus the skip predicate — an
 	// opt-in/pause gate for everest, the bound-cluster/suspend gate
@@ -106,6 +108,9 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 				for i := range page {
 					b := &page[i]
 					owner, _ := k8smeta.NestedString(b.Object, cfg.ownerPath...)
+					if owner == "" && len(cfg.altOwnerPath) > 0 {
+						owner, _ = k8smeta.NestedString(b.Object, cfg.altOwnerPath...)
+					}
 					if owner == "" {
 						continue
 					}

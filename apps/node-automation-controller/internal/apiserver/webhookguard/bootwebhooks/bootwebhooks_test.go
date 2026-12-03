@@ -341,3 +341,34 @@ func TestPatchFailureDoesNotCount(t *testing.T) {
 		t.Errorf("failopen counter = %v after failed patch, want 0", got)
 	}
 }
+
+func TestBootWebhookRejectsMixedAndWildcardAPIGroups(t *testing.T) {
+	fpf := func(p admissionv1.FailurePolicyType) *admissionv1.FailurePolicyType { return &p }
+	cases := []struct {
+		name   string
+		groups []string
+		res    []string
+		want   bool
+	}{
+		{"wildcard mixed with boot group", []string{"self-node-remediation.medik8s.io", "*"}, []string{"selfnoderemediationconfigs"}, false},
+		{"foreign group mixed with boot group", []string{"self-node-remediation.medik8s.io", "other.example.io"}, []string{"selfnoderemediationconfigs"}, false},
+		{"empty apiGroups", []string{}, []string{"selfnoderemediationconfigs"}, false},
+		{"two boot groups with non-shared resource", []string{"self-node-remediation.medik8s.io", "remediation.medik8s.io"}, []string{"selfnoderemediationconfigs"}, false},
+		{"single valid boot group", []string{"self-node-remediation.medik8s.io"}, []string{"selfnoderemediationconfigs"}, true},
+	}
+	for _, tc := range cases {
+		w := admissionv1.ValidatingWebhook{
+			Name:          tc.name,
+			FailurePolicy: fpf(admissionv1.Fail),
+			Rules: []admissionv1.RuleWithOperations{{
+				Rule: admissionv1.Rule{
+					APIGroups: tc.groups,
+					Resources: tc.res,
+				},
+			}},
+		}
+		if got := bootWebhook(w); got != tc.want {
+			t.Errorf("%s: bootWebhook = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

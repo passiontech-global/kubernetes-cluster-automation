@@ -38,11 +38,12 @@ var corednsLoopRE = regexp.MustCompile(`plugin/loop:\s*Loop\b`)
 func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 	log := logf.FromContext(ctx)
 	var hit string
-	_, err := kube.ReadPodLogTail(ctx, w.cs,
+	matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, w.cs,
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Namespace: corednsNS, Name: pod}},
 		kube.PodLogOpts{
 			Container:    "coredns",
+			Timestamps:   true,
 			SinceSeconds: corednsLogSinceS,
 			MaxBytes:     corednsMaxLogBytes,
 			Timeout:      8 * time.Second,
@@ -56,6 +57,33 @@ func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 	if err != nil {
 		log.Info("log: cannot stream pod logs — layer 1 inconclusive", "pod", pod, "error", err)
 		return ""
+	}
+	w.logScanMu.Lock()
+	prev := w.lastLogScanTS[pod]
+	if !streamNewest.IsZero() && streamNewest.After(prev) {
+		if w.lastLogScanTS == nil {
+			w.lastLogScanTS = map[string]time.Time{}
+		}
+		w.lastLogScanTS[pod] = streamNewest
+	}
+	w.logScanMu.Unlock()
+	if !matched {
+		return ""
+	}
+	// When timestamps are present, ignore old lines already scanned in a
+	// previous sweep so a 600s overlapping tail cannot double-count one blip.
+	if !newest.IsZero() && !prev.IsZero() && !newest.After(prev) {
+		return ""
+	}
+	if !newest.IsZero() && newest.After(prev) {
+		w.logScanMu.Lock()
+		if w.lastLogScanTS == nil {
+			w.lastLogScanTS = map[string]time.Time{}
+		}
+		if newest.After(w.lastLogScanTS[pod]) {
+			w.lastLogScanTS[pod] = newest
+		}
+		w.logScanMu.Unlock()
 	}
 	return hit
 }

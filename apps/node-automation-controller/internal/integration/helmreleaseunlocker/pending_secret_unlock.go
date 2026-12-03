@@ -245,9 +245,10 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 			kube.UIDDeleteOptions(pending.UID, ""))
 	})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			// Raced with helm-controller's own cleanup (or a prior
-			// unlock) — the object this sweep vetted is already gone.
+			// unlock) — the object this sweep vetted is already gone
+			// or recreated with a new UID.
 			// A benign race is a skip, not an error, and not an
 			// unlock: no cooldown stamp, the next sweep re-evaluates.
 			// No mutation executed, so the gate grant goes back.
@@ -262,6 +263,10 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	if !executed {
 		return false, nil
 	}
+	// Stamp the in-RAM 24h cooldown as soon as the pending secret delete
+	// succeeds so a transient failure on the HR annotation patch below
+	// cannot re-delete newly created pending secrets on the next sweep (M23).
+	u.pending.unlocked.Stamp(key, nowT)
 	// reconcile.fluxcd.io/requestedAt is flux's "reconcile now" hint —
 	// only the value changing matters; RFC3339 is the convention. The
 	// same patch persists passiontech.dev/last-helm-unlock so the 24h
@@ -291,11 +296,6 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		u.cleanFailedHookJobs(ctx, jobCache, hrReleaseNS(hr), hrReleaseName(hr))
 		return false, fmt.Errorf("annotate helmrelease %s: %w", key, err)
 	}
-	// HR patch landed — the 24h cooldown may stamp now (the
-	// persisted half rode the same merge patch; the RAM half
-	// stamps only on success so a failed patch re-evaluates next
-	// sweep instead of hiding an unlock that did not happen).
-	u.pending.unlocked.Stamp(key, u.now.Now())
 	log.Info("ACTION: requested HR reconcile", "hr", key)
 
 	// C3a: failed helm-hook Jobs in the RELEASE namespace are the second
@@ -341,12 +341,13 @@ func (u *helmReleaseUnlocker) helmUpgradeInProgress(ctx context.Context,
 		if cache != nil && cache.deleted[ns+"/"+j.Name] {
 			continue
 		}
-		// Only helm's own hook Jobs are reconcile evidence — a plain
-		// batch Job running in the namespace is just a workload, and
-		// a hook Job labeled for ANOTHER release says nothing about
-		// this one's progress.
-		if _, ok := j.Annotations["helm.sh/hook"]; !ok ||
-			j.Labels[helmReleaseNameLabel] != release {
+		if _, ok := j.Annotations["helm.sh/hook"]; !ok {
+			continue
+		}
+		// Helm 3 stamps meta.helm.sh/release-name in metadata.annotations;
+		// fail closed on unattributed active hook Jobs in the namespace (H15).
+		matched, attributed := jobMatchesHelmRelease(j, release)
+		if attributed && !matched {
 			continue
 		}
 		if hookJobInProgress(j, now) {

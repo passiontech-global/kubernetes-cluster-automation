@@ -106,29 +106,18 @@ func Enabled() bool {
 func bootWebhook(w admissionv1.ValidatingWebhook) bool {
 	onBoot := false
 	for _, r := range w.Rules {
-		if len(r.Resources) == 0 {
-			return false // empty resources = wildcard — never in scope
+		if len(r.APIGroups) == 0 || len(r.Resources) == 0 {
+			return false // empty group or resources = wildcard — never in scope
 		}
-		// allowed is the union of the boot CR kinds across the rule's
-		// boot groups; a rule with no boot group at all disqualifies
-		// the entry (the old "any non-medik8s rule" guard, generalized).
-		var allowed map[string]bool
 		for _, g := range r.APIGroups {
-			if res, ok := bootScope[g]; ok {
-				if allowed == nil {
-					allowed = map[string]bool{}
-				}
-				for resName := range res {
-					allowed[resName] = true
-				}
+			res, ok := bootScope[g]
+			if !ok {
+				return false // non-boot or wildcard "*" group disqualifies rule
 			}
-		}
-		if allowed == nil {
-			return false
-		}
-		for _, res := range r.Resources {
-			if !allowed[res] {
-				return false // out-of-scope resource — never flip the entry
+			for _, resName := range r.Resources {
+				if !res[resName] {
+					return false // out-of-scope resource — never flip the entry
+				}
 			}
 		}
 		onBoot = true

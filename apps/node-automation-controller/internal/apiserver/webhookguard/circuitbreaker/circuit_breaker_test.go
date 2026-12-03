@@ -5,13 +5,20 @@
 package circuitbreaker
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -231,4 +238,77 @@ func TestCircuitSweepFluxGateIsolationAndDirection(t *testing.T) {
 			t.Fatalf("annotation-only dropStale bypassed FluxPatchGate: %v", gotStale.Annotations)
 		}
 	})
+}
+
+// H13: evalRecover must mark recoverSeen[key]=true even at streak == RecoverConfirmSweeps
+// so a transient restore-patch failure does not wipe earned recovery progress on Prune.
+func TestH13EvalRecoverPreservesStreakOnFailedRestorePatch(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	ep := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "wh-slice",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "wh"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "rec-mwc",
+			Annotations: map[string]string{guardstate.CircuitBrokenAnno: "h.example.com"},
+		},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:          "h.example.com",
+			FailurePolicy: ptr.To(admissionv1.Ignore),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "wh"},
+			},
+		}},
+	}
+	cs := fake.NewSimpleClientset(ep, mwc)
+	var failPatch atomic.Bool
+	failPatch.Store(true)
+	cs.PrependReactor("patch", "mutatingwebhookconfigurations", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failPatch.Load() {
+			return true, nil, errors.New("transient apiserver 503")
+		}
+		return false, nil, nil
+	})
+	g := &guardstate.Guard{
+		CS:             cs,
+		Queue:          "admission-webhook-guard",
+		Now:            func() time.Time { return now },
+		EndpointProber: func(context.Context, string, int32) bool { return true },
+	}
+	var b Breaker
+	key := guardstate.KindMutating + "/rec-mwc/h.example.com"
+
+	// Sweep 1..RecoverConfirmSweeps: last sweep fails patch transiently.
+	for i := range RecoverConfirmSweeps {
+		err := b.Sweep(ctx, g.TakeSnapshot(ctx))
+		if i < RecoverConfirmSweeps-1 && err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+		if i == RecoverConfirmSweeps-1 && err == nil {
+			t.Fatal("expected error on transient patch failure")
+		}
+	}
+	if got := b.recoverStreak.Count(key); got < RecoverConfirmSweeps {
+		t.Fatalf("recoverStreak wiped after failed restore patch: got %d, want >= %d", got, RecoverConfirmSweeps)
+	}
+
+	// Next sweep succeeds immediately without re-accumulating RecoverConfirmSweeps.
+	failPatch.Store(false)
+	if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("recovery sweep after transient failure: %v", err)
+	}
+	got, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "rec-mwc", metav1.GetOptions{})
+	if *got.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected FailurePolicy restored to Fail, got %v", *got.Webhooks[0].FailurePolicy)
+	}
 }

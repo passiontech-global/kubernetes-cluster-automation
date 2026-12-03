@@ -45,7 +45,21 @@ var everestDBBackupAudit = dbBackupAudit{
 		ns, name := dc.GetNamespace(), dc.GetName()
 		// Only clusters that opted into backups AND are not paused —
 		// a paused cluster's stale backups are deliberate, not rot.
+		// Check spec.backup.enabled first, then spec.backup.schedules[].enabled
+		// (modern Everest stores per-schedule enablement).
 		enabled, _ := k8smeta.NestedBool(dc.Object, "spec", "backup", "enabled")
+		if !enabled {
+			if scheds, ok := k8smeta.NestedSlice(dc.Object, "spec", "backup", "schedules"); ok {
+				for _, item := range scheds {
+					if m, ok := item.(map[string]any); ok {
+						if se, _ := k8smeta.NestedBool(m, "enabled"); se {
+							enabled = true
+							break
+						}
+					}
+				}
+			}
+		}
 		paused, _ := k8smeta.NestedBool(dc.Object, "spec", "paused")
 		return ns, name, !enabled || paused
 	},

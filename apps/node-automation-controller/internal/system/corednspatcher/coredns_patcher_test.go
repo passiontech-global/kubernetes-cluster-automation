@@ -157,9 +157,9 @@ func TestCorednsNeedsPatch(t *testing.T) {
 		{"missing coredns container", mutate(func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers = nil
 		}), "DoNotSchedule", 2, 0, true},
-		{"nil probes", mutate(func(d *appsv1.Deployment) {
+		{"nil probes ignored to avoid 422 handlerless SMP", mutate(func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].LivenessProbe = nil
-		}), "DoNotSchedule", 2, 0, true},
+		}), "DoNotSchedule", 2, 0, false},
 		{"probe timeout drifted", mutate(func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].ReadinessProbe.TimeoutSeconds = 1
 		}), "DoNotSchedule", 2, 0, true},

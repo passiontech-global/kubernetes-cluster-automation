@@ -913,3 +913,82 @@ func TestCiliumIdentityAuditorPaginatedListEach(t *testing.T) {
 
 // Package-wide test context shared by this package's _test files.
 var ctx = context.Background()
+
+func TestC1UpstreamCESPathsAndFailClosed(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+
+	idInt := ciliumIdentityAged("5001", old)
+	idStr := ciliumIdentityAged("5002", old)
+	idOrphan := ciliumIdentityAged("5003", old)
+
+	// Upstream v2alpha1 CiliumEndpointSlice is cluster-scoped and stores
+	// endpoints[].id at top level (supporting int64 and string).
+	ces := testutil.Unstructured(
+		ciliumEndpointSliceGVR.GroupVersion().WithKind("CiliumEndpointSlice"),
+		"", "ces-upstream", map[string]any{
+			"endpoints": []any{
+				map[string]any{"name": "cep-a", "id": int64(5001)},
+				map[string]any{"name": "cep-b", "id": "5002"},
+			},
+		})
+
+	cs := fake.NewSimpleClientset(readyNode("node-1"))
+	dyn := testutil.NewDynamicClient(idInt, idStr, idOrphan, ces)
+	var cesListNamespaces []string
+	dyn.PrependReactor("list", "ciliumendpointslices", func(act clienttesting.Action) (bool, runtime.Object, error) {
+		cesListNamespaces = append(cesListNamespaces, act.GetNamespace())
+		return false, nil, nil
+	})
+
+	a := newGCAuditor(cs, dyn, now)
+	if err := a.run(ctx); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if len(cesListNamespaces) != 1 || cesListNamespaces[0] != "" {
+		t.Fatalf("cluster-scoped CES list namespace = %v, want [\"\"]", cesListNamespaces)
+	}
+	a.now = func() time.Time { return now.Add(ciliumOrphanGracePeriod + time.Minute) }
+	if err := a.run(ctx); err != nil {
+		t.Fatalf("sweep 2: %v", err)
+	}
+	if _, err := dyn.Resource(ciliumIdentityGVR).Get(ctx, "5001", metav1.GetOptions{}); err != nil {
+		t.Fatalf("live CES int64 identity 5001 was deleted: %v", err)
+	}
+	if _, err := dyn.Resource(ciliumIdentityGVR).Get(ctx, "5002", metav1.GetOptions{}); err != nil {
+		t.Fatalf("live CES string identity 5002 was deleted: %v", err)
+	}
+	if _, err := dyn.Resource(ciliumIdentityGVR).Get(ctx, "5003", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("orphaned identity 5003 should be deleted, got err=%v", err)
+	}
+
+	// Fail-closed: if CES lists non-empty endpoints but 0 IDs are extracted, abort run().
+	badCES := testutil.Unstructured(
+		ciliumEndpointSliceGVR.GroupVersion().WithKind("CiliumEndpointSlice"),
+		"", "ces-unreadable", map[string]any{
+			"endpoints": []any{map[string]any{"name": "cep-bad"}},
+		})
+	dynBad := testutil.NewDynamicClient(ciliumIdentityAged("5004", old), badCES)
+	aBad := newGCAuditor(cs, dynBad, now)
+	if err := aBad.run(ctx); err == nil {
+		t.Fatal("expected fail-closed error when CES endpoints yield 0 identity IDs")
+	}
+}
+
+func TestH18TopLevelSecurityLabels(t *testing.T) {
+	idReserved := ciliumIdentity("9001")
+	_ = unstructured.SetNestedStringMap(idReserved.Object, map[string]string{"reserved:world": ""}, "security-labels")
+	if !reservedIdentity(idReserved) {
+		t.Fatal("expected top-level security-labels reserved:world to be treated as reserved")
+	}
+
+	idA := ciliumIdentity("9002")
+	_ = unstructured.SetNestedStringMap(idA.Object, map[string]string{"k8s:app": "api", "k8s:pod": "p1"}, "security-labels")
+	idB := ciliumIdentity("9003")
+	_ = unstructured.SetNestedStringMap(idB.Object, map[string]string{"k8s:app": "api", "k8s:pod": "p2"}, "security-labels")
+
+	top := topSecurityLabelKeys([]unstructured.Unstructured{*idA, *idB}, 2)
+	if len(top) == 0 || top[0] != "k8s:pod(2)" {
+		t.Fatalf("topSecurityLabelKeys = %v, want k8s:pod(2) first", top)
+	}
+}

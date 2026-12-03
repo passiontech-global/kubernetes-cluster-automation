@@ -279,13 +279,15 @@ type certDriftAuditor struct {
 	// flags distinguish "populated this sweep" from "nil because a
 	// unit test drives one duty in isolation" — the live audit falls
 	// back to its own reads in that case.
-	liveRunSecretMeta  map[secretMetricKey]tlsSecretMeta
-	liveRunSecretSet   bool
-	liveRunMWC         []admissionv1.MutatingWebhookConfiguration
-	liveRunVWC         []admissionv1.ValidatingWebhookConfiguration
-	liveRunWebhooksSet bool
-	liveRunCRDRefs     map[string]int32
-	liveRunCRDRefsSet  bool
+	liveRunSecretMeta    map[secretMetricKey]tlsSecretMeta
+	liveRunSecretSet     bool
+	liveRunMWC           []admissionv1.MutatingWebhookConfiguration
+	liveRunVWC           []admissionv1.ValidatingWebhookConfiguration
+	liveRunWebhooksSet   bool
+	liveRunCRDRefs       map[string]int32
+	liveRunCRDRefsSet    bool
+	liveRunAPISvcRefs    map[string]int32
+	liveRunAPISvcRefsSet bool
 
 	// Shared short-TTL cluster census across periodic modules (nil falls
 	// back to direct ListAll/ListEach).
@@ -304,8 +306,10 @@ func (a *certDriftAuditor) cachedWebhookConfigs() (
 	return a.liveRunMWC, a.liveRunVWC, a.liveRunWebhooksSet
 }
 
-func (a *certDriftAuditor) cachedCRDRefs() map[string]int32 { return a.liveRunCRDRefs }
-func (a *certDriftAuditor) crdRefsCached() bool             { return a.liveRunCRDRefsSet }
+func (a *certDriftAuditor) cachedCRDRefs() map[string]int32        { return a.liveRunCRDRefs }
+func (a *certDriftAuditor) crdRefsCached() bool                    { return a.liveRunCRDRefsSet }
+func (a *certDriftAuditor) cachedAPIServiceRefs() map[string]int32 { return a.liveRunAPISvcRefs }
+func (a *certDriftAuditor) apiSvcRefsCached() bool                 { return a.liveRunAPISvcRefsSet }
 
 // beginLiveRun clears the per-run read-sharing cache. Called once at
 // the top of run() so a failed sweep cannot leak a previous sweep's
@@ -318,6 +322,8 @@ func (a *certDriftAuditor) beginLiveRun() {
 	a.liveRunWebhooksSet = false
 	a.liveRunCRDRefs = nil
 	a.liveRunCRDRefsSet = false
+	a.liveRunAPISvcRefs = nil
+	a.liveRunAPISvcRefsSet = false
 }
 
 // certSecretMemo caches one certSecretName resolution.

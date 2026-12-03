@@ -114,21 +114,19 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 		// annotations never leaves a healthy webhook stranded fail-open).
 		// Annotation-only payloads (such as dropStale) and undecodable
 		// payloads stay gated under the duty-prefixed circuit_sweep/
-		// keyspace.
-		if !emergencyPatch(payload) &&
-			!recoveryPatch(payload) &&
-			!heal.FluxPatchGate(job.Kind, job.Object,
-				"circuit_sweep/"+job.Kind+"/"+job.Name, s.now) {
-			s.b.carryBrokenForward(job.Kind, job.Name, job.Hooks)
-			s.log.Info("skip heal: Flux Heal-Revert Loop detected — circuit patch deferred",
-				"kind", job.Kind, "config", job.Name)
-			continue
+		// keyspace inside PatchObject (after dry-run checks).
+		var fluxKind, fluxKey string
+		if !emergencyPatch(payload) && !recoveryPatch(payload) {
+			fluxKind = job.Kind
+			fluxKey = "circuit_sweep/" + job.Kind + "/" + job.Name
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     s.g.CS,
-			Obj:    job.Object,
-			Action: "circuit-breaker-patch",
-			Now:    s.now,
+			CS:       s.g.CS,
+			Obj:      job.Object,
+			Action:   "circuit-breaker-patch",
+			Now:      s.now,
+			FluxKind: fluxKind,
+			FluxKey:  fluxKey,
 		}, func(ctx context.Context) error {
 			return job.Patch(ctx, types.StrategicMergePatchType, payload)
 		})

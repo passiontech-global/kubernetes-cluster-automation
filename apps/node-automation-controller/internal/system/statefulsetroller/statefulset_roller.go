@@ -422,6 +422,11 @@ func (r *statefulSetOnDeleteRoller) rollOne(ctx context.Context,
 	// Unverifiable fails closed: a defer, not a returned run error,
 	// so IncError the queue here (same shape as every other
 	// unverifiable-mutex skip — never evict blind).
+	pol := heal.ResolvePolicy(ctx, nil)
+	if heal.ObjectSelfHealMode(ctx, sts) != "" {
+		pol.CheckDryRunAt(ctx, r.cs, sts, "roll-ondelete-statefulset", now)
+		return false, nil
+	}
 	proceed, unverifiable := heal.Gate(ctx, log, r.verdict,
 		r.cs, r.dyn, sts.Namespace+"/"+sts.Name, now)
 	if unverifiable {
@@ -457,13 +462,13 @@ func (r *statefulSetOnDeleteRoller) rollOne(ctx context.Context,
 		// The pod is already gone — another actor finished the roll,
 		// the goal state — but OUR eviction never executed, so the
 		// gate's grant goes back (refund-on-skip).
-		heal.RefundGrant(now)
+		pol.RefundGrant(now)
 		log.Info("SKIP: candidate pod already gone — roll objective met",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)
 		return false, nil
 	} else if refused {
-		heal.RefundGrant(now)
+		pol.RefundGrant(now)
 		log.Info("DEFER: eviction deferred (PDB/UID conflict/hold) — roll retries next sweep",
 			"statefulset", sts.Namespace+"/"+sts.Name,
 			"pod", candidate.Name)

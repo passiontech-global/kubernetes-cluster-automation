@@ -157,6 +157,7 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 			return res, nil
 		}
 		hash = liveHash
+		sec = live
 	}
 
 	// The DaemonSet read stays on the direct clientset: the manager's
@@ -249,6 +250,12 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 	// One timestamp for the whole gate chain: RefundGrant matches the
 	// grant by its recorded `now`, so a second Now() call would never
 	// Equal it on a real clock and every refund would leak the grant.
+	// Check passiontech.dev/self-heal on secret sec too before restarting DaemonSet.
+	pol := heal.ResolvePolicy(ctx, nil)
+	if heal.ObjectSelfHealMode(ctx, sec) != "" {
+		pol.CheckDryRunAt(ctx, r.cs, sec, "restart-fluentbit-daemonset", r.now.Now())
+		return res, nil
+	}
 	gateNow := r.now.Now()
 	proceed, unverifiable := heal.Gate(ctx, log, r.verdict,
 		r.cs, r.dyn, "fluent-system/fluent-bit", gateNow)
@@ -269,18 +276,8 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 	// double-book it. Denial defers to the next reconcile; the
 	// grant goes back since no mutation executed.
 	if !kube.TryReserveWorkloadKey(ctx, "fluent-system/DaemonSet/fluent-bit") {
-		heal.RefundGrant(gateNow)
+		pol.RefundGrant(gateNow)
 		log.Info("SKIP roll: workload disruption slot already spent this sweep",
-			"daemonset", "fluent-system/fluent-bit")
-		return res, nil
-	}
-	// SSA ping-pong defense: a GitOps-managed DaemonSet belongs to
-	// Flux — patching it fights the reconciler. Gate denial refunds
-	// the heal grant (no mutation executed).
-	if !heal.FluxPatchGate("daemonset", ds,
-		"fluent-system/fluent-bit", gateNow) {
-		heal.RefundGrant(gateNow)
-		log.Info("SKIP roll: Flux patch gate — GitOps owns this object",
 			"daemonset", "fluent-system/fluent-bit")
 		return res, nil
 	}
@@ -292,6 +289,8 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 		Action:        "restart-fluentbit-daemonset",
 		Now:           gateNow,
 		BudgetGranted: true,
+		FluxKind:      "daemonset",
+		FluxKey:       "fluent-system/fluent-bit",
 	}, func(ctx context.Context) error {
 		_, perr := r.cs.AppsV1().DaemonSets("fluent-system").Patch(ctx, "fluent-bit",
 			types.StrategicMergePatchType, restartPatch, metav1.PatchOptions{})

@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -43,74 +44,98 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	var replicated []replicatedSecretRef
 	var replicateToSources []replicateToSourceRef
 	presentTLS := map[secretMetricKey]bool{}
-	// Server-side type filter + continue-token pagination: the
-	// all-namespaces secret read is the biggest this module makes —
-	// page it at kube.DefaultListPageSize so no single response dominates.
-	err := kube.ListEach(ctx, metav1.ListOptions{
+	secretMeta := map[secretMetricKey]tlsSecretMeta{}
+	opts := metav1.ListOptions{
 		FieldSelector:   "type=kubernetes.io/tls",
 		Limit:           kube.DefaultListPageSize,
 		ResourceVersion: "0",
-	}, kube.Secrets(a.cs, metav1.NamespaceAll),
-		func(items []corev1.Secret) error {
+	}
+
+	recordSecret := func(s *corev1.Secret, src string, targets []string) {
+		if s.Type != corev1.SecretTypeTLS {
+			return
+		}
+		key := secretMetricKey{s.Namespace, s.Name}
+		presentTLS[key] = true
+		if src != "" {
+			replicated = append(replicated, replicatedSecretRef{
+				namespace: s.Namespace, name: s.Name,
+				source: src, dest: s.Data["tls.crt"],
+				obj: &corev1.Secret{ObjectMeta: *s.ObjectMeta.DeepCopy()},
+			})
+		}
+		if len(targets) > 0 {
+			replicateToSources = append(replicateToSources, replicateToSourceRef{
+				namespace: s.Namespace,
+				name:      s.Name,
+				targets:   targets,
+			})
+		}
+		meta, ok := a.extractTLSSecretMeta(log, s)
+		if !ok {
+			return
+		}
+		a.recordTLSSecretMeta(secretMeta, key, meta)
+	}
+
+	var err error
+	if a.meta != nil {
+		// Metadata-first path: avoid pulling Secret bodies across the wire whenever
+		// (UID, ResourceVersion) is cached and the Secret is not a replicator copy.
+		var items []metav1.PartialObjectMetadata
+		items, err = k8smeta.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
+			corev1.SchemeGroupVersion.WithResource("secrets"),
+			metav1.NamespaceAll, opts)
+		if err == nil {
 			for i := range items {
-				s := &items[i]
-				// Belt-and-suspenders: the type field selector is applied
-				// server-side on a real apiserver, but fake clientsets
-				// ignore it — an in-code check keeps both honest (same
-				// rule as the pod-phase filter in cilium_identity_auditor).
-				if s.Type != corev1.SecretTypeTLS {
+				m := &items[i]
+				key := secretMetricKey{m.Namespace, m.Name}
+				src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
+				targets := parseLiteralReplicateTo(m.Namespace, m.Annotations[replicateToAnno])
+				if src == "" {
+					if cached, ok := a.lookupTLSSecretCache(key, m.UID, m.ResourceVersion); ok {
+						presentTLS[key] = true
+						if len(targets) > 0 {
+							replicateToSources = append(replicateToSources, replicateToSourceRef{
+								namespace: m.Namespace,
+								name:      m.Name,
+								targets:   targets,
+							})
+						}
+						a.recordTLSSecretMeta(secretMeta, key, cached)
+						continue
+					}
+				}
+				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
+				if getErr != nil {
+					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
+						metrics.IncError(a.queue)
+						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
+					}
 					continue
 				}
-				key := secretMetricKey{s.Namespace, s.Name}
-				presentTLS[key] = true
-				if src := strings.TrimSpace(s.Annotations[replicatedFromAnno]); src != "" {
-					replicated = append(replicated, replicatedSecretRef{
-						namespace: s.Namespace, name: s.Name,
-						source: src, dest: s.Data["tls.crt"],
-						obj: &corev1.Secret{ObjectMeta: *s.ObjectMeta.DeepCopy()},
-					})
-				}
-				if targets := parseLiteralReplicateTo(s.Namespace, s.Annotations[replicateToAnno]); len(targets) > 0 {
-					replicateToSources = append(replicateToSources, replicateToSourceRef{
-						namespace: s.Namespace,
-						name:      s.Name,
-						targets:   targets,
-					})
-				}
-				meta, ok := a.extractTLSSecretMeta(log, s)
-				if !ok {
-					continue
-				}
-				// Reuse this same paged read for the live-socket audit:
-				// it needs serial/SAN/creation metadata, which is free
-				// here but would otherwise cost a second cluster-wide
-				// TLS-Secret list at the end of every sweep.
-				if a.liveRunSecretMeta == nil {
-					a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
-				}
-				a.liveRunSecretMeta[key] = meta
-				// Days, not seconds — the alert budget this feeds ("fires
-				// <30d, pages <7d") thinks in days; negatives mean expired.
-				untilExpiry := meta.notAfter.Sub(a.now.Now())
-				// Cardinality gate: only Secrets inside the alert window
-				// (or already expired) emit — every far-future cert would
-				// otherwise open one series per TLS Secret cluster-wide.
-				// A Secret rotated back out of the window is simply not
-				// re-asserted here, so the Prune below deletes its stale
-				// series; the metric name, labels and <30d alert budget
-				// are unchanged.
-				if untilExpiry > tlsExpiryEmitWindow {
-					continue
-				}
-				a.seenSecrets.Set(metrics.TLSSecretDaysToExpiry,
-					untilExpiry.Hours()/24,
-					key, s.Namespace, s.Name)
+				recordSecret(s, src, targets)
 			}
-			return nil
-		})
+		}
+	} else {
+		// Server-side type filter + continue-token pagination: the
+		// all-namespaces secret read is the biggest this module makes —
+		// page it at kube.DefaultListPageSize so no single response dominates.
+		err = kube.ListEach(ctx, opts, kube.Secrets(a.cs, metav1.NamespaceAll),
+			func(items []corev1.Secret) error {
+				for i := range items {
+					s := &items[i]
+					recordSecret(s,
+						strings.TrimSpace(s.Annotations[replicatedFromAnno]),
+						parseLiteralReplicateTo(s.Namespace, s.Annotations[replicateToAnno]))
+				}
+				return nil
+			})
+	}
 	if err != nil {
 		return fmt.Errorf("list tls secrets: %w", err)
 	}
+	a.liveRunSecretMeta = secretMeta
 	a.pruneTLSSecretMetaCache(presentTLS)
 	// The census is complete (possibly empty) — publish it for the
 	// live-socket duty even when no cert parsed.
@@ -128,6 +153,18 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	// namespaces.
 	a.auditReplicatedSecrets(ctx, replicated, replicateToSources, presentTLS)
 	return nil
+}
+
+func (a *certDriftAuditor) recordTLSSecretMeta(out map[secretMetricKey]tlsSecretMeta,
+	key secretMetricKey, meta tlsSecretMeta) {
+	out[key] = meta
+	untilExpiry := meta.notAfter.Sub(a.now.Now())
+	if untilExpiry > tlsExpiryEmitWindow {
+		return
+	}
+	a.seenSecrets.Set(metrics.TLSSecretDaysToExpiry,
+		untilExpiry.Hours()/24,
+		key, key.namespace, key.name)
 }
 
 // auditLinkerdIssuer tracks the linkerd-identity-issuer Secret's
@@ -225,10 +262,6 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	// pod-delete check from double-booking linkerd-identity this sweep —
 	// either denial refunds the heal grant (no mutation executed).
 	wKey := kube.LinkerdNS + "/Deployment/" + kube.LinkerdIdentityName
-	if !heal.FluxPatchGate("deployment", deploy, "tls-secret-audit:"+wKey, now) {
-		heal.RefundGrant(now)
-		return
-	}
 	if !kube.TryReserveWorkloadKey(ctx, wKey) {
 		heal.RefundGrant(now)
 		return
@@ -237,13 +270,16 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	// builder — the same spec.template.metadata.annotations restartedAt
 	// document every restart-by-annotation module patches with
 	// (Strategy merge; containers merge by name, the template
-	// annotation triggers the rollout).
+	// annotation triggers the rollout). FluxPatchGate runs inside
+	// PatchObject after CheckDryRunAt so suppressed sweeps never poison it.
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            a.cs,
 		Obj:           deploy,
 		Action:        "rollout-linkerd-identity",
 		Now:           now,
 		BudgetGranted: true,
+		FluxKind:      "deployment",
+		FluxKey:       "tls-secret-audit:" + wKey,
 	}, func(ctx context.Context) error {
 		_, perr := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx, kube.LinkerdIdentityName,
 			types.StrategicMergePatchType, kube.RestartTemplatePatch(now),

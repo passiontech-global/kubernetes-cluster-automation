@@ -160,12 +160,12 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	censuses := []*kindCensus{&valCensus, &mutCensus}
-	errPolicies, eventErrPolicies, promErrs, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
+	errPolicies, eventErrPolicies, promErrs, evErrUnverifiable, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
 	if breakerErr != nil {
 		errs = append(errs, breakerErr)
 	}
 	s.sweepCriticalNS(ctx, snap, censuses)
-	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, eventErrPolicies, promErrs)
+	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, eventErrPolicies, promErrs, evErrUnverifiable)
 	if psaErr := s.sweepPSADrift(ctx, snap); psaErr != nil {
 		errs = append(errs, psaErr)
 	}

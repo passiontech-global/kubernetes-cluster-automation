@@ -89,6 +89,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -369,6 +370,11 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 		return perr
 	})
 	if err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			log.Info("skip: ReplicaSet raced (404/409) during stall unwedge — retries next sweep",
+				"hr", key, "rs", dep.Namespace+"/"+plan.target.Name, "error", err)
+			return false, nil
+		}
 		return false, fmt.Errorf("scale down replicaset %s/%s: %w",
 			dep.Namespace, plan.target.Name, err)
 	}

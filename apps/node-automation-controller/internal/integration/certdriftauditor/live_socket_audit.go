@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -313,6 +314,7 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
 				if getErr != nil {
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
+						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
 					}
 					continue
@@ -431,23 +433,40 @@ func (a *certDriftAuditor) cachedTLSSecretMeta() map[secretMetricKey]tlsSecretMe
 func runProbePool(ctx context.Context, prober liveCertProber, targets []liveProbeTarget) {
 	var next atomic.Int64
 	workers := min(liveProbeWorkers, len(targets))
+	log := logf.FromContext(ctx)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
 			for {
+				if ctx.Err() != nil {
+					return
+				}
 				idx := int(next.Add(1) - 1)
 				if idx >= len(targets) {
 					return
 				}
-				t := &targets[idx]
-				addr := net.JoinHostPort(t.ip, strconv.Itoa(int(t.port)))
-				t.servedCert, t.probeErr = prober(ctx, addr, t.serverName)
+				probeTargetSafe(ctx, log, prober, &targets[idx])
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+func probeTargetSafe(ctx context.Context, log logr.Logger, prober liveCertProber, t *liveProbeTarget) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("live TLS probe panic: %v", r)
+			log.Error(err, "live TLS probe worker panicked",
+				"service", t.svc.Namespace+"/"+t.svc.Name,
+				"ip", t.ip, "port", t.port,
+				"stack", string(debug.Stack()))
+			t.probeErr = err
+		}
+	}()
+	addr := net.JoinHostPort(t.ip, strconv.Itoa(int(t.port)))
+	t.servedCert, t.probeErr = prober(ctx, addr, t.serverName)
 }
 
 func (a *certDriftAuditor) emitLiveDriftEvent(ctx context.Context, t *liveProbeTarget, servedSerial string, now time.Time) {
@@ -461,7 +480,7 @@ func (a *certDriftAuditor) emitLiveDriftEvent(ctx context.Context, t *liveProbeT
 		t.svc.Namespace, t.secret.name, t.secret.serialHex, t.secret.notAfter.Format(time.RFC3339))
 	if err := k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
 		Namespace: t.svc.Namespace,
-		Name:      fmt.Sprintf("%s.live-tls-drift.%d", t.svc.Name, now.Unix()),
+		Name:      k8sevents.TruncatedEventName(t.svc.Name+".live-tls-drift", key, now),
 		Reason:    "TLSLiveSocketDrift",
 		Note:      note,
 		Regarding: corev1.ObjectReference{

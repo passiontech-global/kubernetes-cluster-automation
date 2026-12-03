@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -33,7 +34,7 @@ const (
 	celEventLookback = 15 * time.Minute
 )
 
-func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) (map[string]bool, map[string]bool, map[string]error, error) {
+func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) (map[string]bool, map[string]bool, map[string]error, bool, error) {
 	s.brokenEmitted.Begin()
 	g := snap.G
 	log := logf.FromContext(ctx)
@@ -221,7 +222,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 		s.paramMissingStreak.Prune(func(string) bool { return false })
 		s.celErrorSince.Prune(func(string) bool { return false })
 	}
-	return errPolicies, eventErrPolicies, promErrs, errors.Join(patchErrs...)
+	return errPolicies, eventErrPolicies, promErrs, evErrUnverifiable, errors.Join(patchErrs...)
 }
 
 func hasAnyPolicy(censuses []*kindCensus) bool {
@@ -244,34 +245,38 @@ func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time)
 		ResourceVersion: "0",
 		Limit:           kube.DefaultListPageSize,
 	}
-	events, err := kube.ListAll(ctx, opts, kube.Events(g.CS, metav1.NamespaceAll))
+	out := map[string]bool{}
+	// VAP and MAP are cluster-scoped, so Kubernetes emits their Events in the
+	// default namespace; stream page-by-page via ListEach to bound heap (R2a).
+	err := kube.ListEach(ctx, opts, kube.Events(g.CS, metav1.NamespaceDefault), func(page []corev1.Event) error {
+		for i := range page {
+			ev := &page[i]
+			if ev.InvolvedObject.Name == "" {
+				continue
+			}
+			var kind string
+			switch ev.InvolvedObject.Kind {
+			case "ValidatingAdmissionPolicy":
+				kind = KindValidatingPolicy
+			case "MutatingAdmissionPolicy":
+				kind = KindMutatingPolicy
+			default:
+				continue
+			}
+			if d := now.Sub(k8sevents.EventTime(ev)); d < -time.Minute || d > celEventLookback {
+				continue
+			}
+			if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {
+				out[kind+"/"+ev.InvolvedObject.Name] = true
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			return map[string]bool{}, false, nil
 		}
 		return nil, true, fmt.Errorf("list events for CEL policy errors: %w", err)
-	}
-	out := map[string]bool{}
-	for i := range events {
-		ev := &events[i]
-		if ev.InvolvedObject.Name == "" {
-			continue
-		}
-		var kind string
-		switch ev.InvolvedObject.Kind {
-		case "ValidatingAdmissionPolicy":
-			kind = KindValidatingPolicy
-		case "MutatingAdmissionPolicy":
-			kind = KindMutatingPolicy
-		default:
-			continue
-		}
-		if d := now.Sub(k8sevents.EventTime(ev)); d < -time.Minute || d > celEventLookback {
-			continue
-		}
-		if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {
-			out[kind+"/"+ev.InvolvedObject.Name] = true
-		}
 	}
 	return out, false, nil
 }

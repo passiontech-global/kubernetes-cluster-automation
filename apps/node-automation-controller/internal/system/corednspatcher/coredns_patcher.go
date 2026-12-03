@@ -67,6 +67,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -153,7 +154,9 @@ func Setup(d shared.Deps) error {
 			"minReplicas", cfg.minReplicas, "nodesPerReplica", cfg.nodesPerReplica)
 		b := ctrl.NewControllerManagedBy(d.Mgr).
 			Named(d.Name).
-			For(&appsv1.Deployment{}, builder.WithPredicates(onlyCoreDNSDeployment))
+			Watches(&appsv1.Deployment{},
+				handler.EnqueueRequestsFromMapFunc(shared.SweepRequests("coredns-patcher-sweep")),
+				builder.WithPredicates(onlyCoreDNSDeployment))
 		// Node add/remove changes the proportional replica total; the
 		// watch is registered only while the pin is enabled — see
 		// pinnedworkload.ReplicaPin.WatchNodes.
@@ -220,7 +223,8 @@ func configFromEnv() corednsPatcherConfig {
 func corednsMaxConcurrent(raw string) string {
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n <= 0 {
-		envx.Warnf("COREDNS_FORWARD_MAX_CONCURRENT=%q is not a positive integer — using 2000", raw)
+		envx.Warnf("COREDNS_FORWARD_MAX_CONCURRENT is not a positive integer — using default",
+			"value", raw, "default", 2000)
 		return "2000"
 	}
 	return strconv.Itoa(n)
@@ -259,9 +263,14 @@ func corednsServeStale(raw string) string {
 	case "", "0", "off", "false", "no", "disabled":
 		return ""
 	}
-	if d, err := time.ParseDuration(v); err != nil || d <= 0 {
-		envx.Warnf("COREDNS_SERVE_STALE_DURATION=%q is not a positive duration — using 1h", raw)
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		envx.Warnf("COREDNS_SERVE_STALE_DURATION is not a non-negative duration — using default",
+			"value", raw, "default", "1h")
 		return "1h"
+	}
+	if d == 0 {
+		return ""
 	}
 	return v
 }
@@ -287,6 +296,7 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 	// captured so the final result can requeue exactly at expiry
 	// instead of waiting for the fixed 15m safety net.
 	var boostUntil time.Time
+	hasLiveness, hasReadiness := false, false
 	now := r.now.Now()
 	res, err := pinnedworkload.DeploymentSpec{
 		CS:         r.cs,
@@ -302,6 +312,14 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 		NoDriftLog: "probes/resources/topology/replicas already pinned - nothing to do",
 		Drifted: func(d *appsv1.Deployment, wantReplicas int32) bool {
 			boostUntil = time.Time{}
+			hasLiveness, hasReadiness = false, false
+			for i := range d.Spec.Template.Spec.Containers {
+				if c := &d.Spec.Template.Spec.Containers[i]; c.Name == "coredns" {
+					hasLiveness = c.LivenessProbe != nil
+					hasReadiness = c.ReadinessProbe != nil
+					break
+				}
+			}
 			boostedReplicas = corednsEffectiveReplicas(wantReplicas,
 				int32(r.boostReplicas), d, now)
 			if until, ok := kube.AnnoTime(d, kube.AnnoCoreDNSBoostUntil); ok &&
@@ -314,11 +332,11 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 			if boostedReplicas <= 0 {
 				boostedReplicas = wantReplicas
 			}
-			return corednsPatchBody(r.zoneWhen, r.minDomains, boostedReplicas)
+			return corednsPatchBody(r.zoneWhen, r.minDomains, boostedReplicas, hasLiveness, hasReadiness)
 		},
 	}.Reconcile(ctx)
 	if err != nil {
-		return res, err
+		return ctrl.Result{}, err
 	}
 	// The stamp pair outlives the boost window. Clear BOTH keys once
 	// it lapses: the until stamp alone gates the replica surge, while
@@ -326,7 +344,7 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 	// stale base would compound a new boost on top of a manually
 	// resized replica count.
 	if err := r.clearExpiredBoost(ctx, now); err != nil {
-		return res, err
+		return ctrl.Result{}, err
 	}
 	// While a boost is live, requeue at the EARLIER of the stamp's
 	// expiry and the fixed 15m safety net. Replacing a 15m timer with

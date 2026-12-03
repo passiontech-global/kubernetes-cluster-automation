@@ -45,29 +45,33 @@ func (w *coreDNSWatchdog) probeFQDNUncached(ctx context.Context) (string, map[st
 	// needs a seconds-fresh view of the endpoint set, not a quorum
 	// read — and the watch cache rejects Limit entirely, so no page
 	// bound is set here at all.
-	svcItems, err := kube.ListAll(ctx,
-		metav1.ListOptions{ResourceVersion: "0"},
-		kube.Services(w.cs, metav1.NamespaceAll))
+	var svcItems []corev1.Service
+	var err error
+	if w.census != nil {
+		svcItems, err = w.census.Services(ctx, w.cs)
+	} else {
+		svcItems, err = kube.ListAll(ctx,
+			metav1.ListOptions{ResourceVersion: "0"},
+			kube.Services(w.cs, metav1.NamespaceAll))
+	}
 	if err != nil {
 		log.Info("dns: cannot list services — layer 2 inconclusive", "error", err)
 		return "", nil, "", "", false
 	}
-	slices.SortFunc(svcItems, func(a, b corev1.Service) int {
-		return -a.CreationTimestamp.Compare(b.CreationTimestamp.Time)
-	})
 	type svcCand struct {
 		ns, name        string
 		created         time.Time
 		headless        bool
 		publishNotReady bool
 	}
-	n := len(svcItems)
-	if n > 8 { // bash: top-8 newest BEFORE the age filter
-		n = 8
-	}
-	cands := make([]svcCand, 0, n)
-	for i := range svcItems[:n] {
+	// Project lightweight candidates and build a lookup map before sorting
+	// so we never swap/copy full corev1.Service structs and fallback skips
+	// redundant per-Service GETs.
+	cands := make([]svcCand, 0, len(svcItems))
+	svcByKey := make(map[svcProbeKey]*corev1.Service, len(svcItems))
+	for i := range svcItems {
 		s := &svcItems[i]
+		svcByKey[svcProbeKey{s.Namespace, s.Name}] = s
 		cands = append(cands, svcCand{
 			ns:      s.Namespace,
 			name:    s.Name,
@@ -84,6 +88,12 @@ func (w *coreDNSWatchdog) probeFQDNUncached(ctx context.Context) (string, map[st
 			// them or every healthy answer reads stale.
 			publishNotReady: s.Spec.PublishNotReadyAddresses,
 		})
+	}
+	slices.SortFunc(cands, func(a, b svcCand) int {
+		return -a.created.Compare(b.created)
+	})
+	if len(cands) > 8 { // bash: top-8 newest BEFORE the age filter
+		cands = cands[:8]
 	}
 	// Headless candidates win over ClusterIP ones (P0-11): a
 	// ClusterIP answer is blind to a frozen watch — the IP is
@@ -130,9 +140,10 @@ func (w *coreDNSWatchdog) probeFQDNUncached(ctx context.Context) (string, map[st
 				".svc.cluster.local", nil, clusterIPPick.ns,
 			clusterIPPick.name, true
 	}
-	svcItems = nil
-	return w.probeFQDNFromSlices(ctx)
+	return w.probeFQDNFromSlicesWithSvcs(ctx, svcByKey)
 }
+
+type svcProbeKey struct{ ns, svc string }
 
 // probeFQDNFromSlices is the coredns-probe-fallback fallback target: the
 // most-recently-changed EndpointSlice (highest resourceVersion —
@@ -151,18 +162,21 @@ func (w *coreDNSWatchdog) probeFQDNUncached(ctx context.Context) (string, map[st
 // only as the last resort — strictly better than nothing, still no
 // worse than the old single-pick behavior.
 func (w *coreDNSWatchdog) probeFQDNFromSlices(ctx context.Context) (string, map[string]bool, string, string, bool) {
+	return w.probeFQDNFromSlicesWithSvcs(ctx, nil)
+}
+
+func (w *coreDNSWatchdog) probeFQDNFromSlicesWithSvcs(ctx context.Context, svcByKey map[svcProbeKey]*corev1.Service) (string, map[string]bool, string, string, bool) {
 	log := logf.FromContext(ctx)
 	type cand struct {
 		ns, svc string
 		rv      int64
 	}
-	type svcKey struct{ ns, svc string }
 	type svcAddrs struct {
 		ready    []string
 		notReady []string
 	}
-	var cands []cand
-	addrsBySvc := map[svcKey]*svcAddrs{}
+	maxRVBySvc := map[svcProbeKey]int64{}
+	addrsBySvc := map[svcProbeKey]*svcAddrs{}
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{ResourceVersion: "0"},
 		kube.EndpointSlices(w.cs, metav1.NamespaceAll),
@@ -173,7 +187,7 @@ func (w *coreDNSWatchdog) probeFQDNFromSlices(ctx context.Context) (string, map[
 				if svcName == "" {
 					continue
 				}
-				key := svcKey{es.Namespace, svcName}
+				key := svcProbeKey{es.Namespace, svcName}
 				sa := addrsBySvc[key]
 				ready := false
 				for _, ep := range es.Endpoints {
@@ -200,7 +214,9 @@ func (w *coreDNSWatchdog) probeFQDNFromSlices(ctx context.Context) (string, map[
 				if err != nil {
 					continue
 				}
-				cands = append(cands, cand{es.Namespace, svcName, rv})
+				if prev, ok := maxRVBySvc[key]; !ok || rv > prev {
+					maxRVBySvc[key] = rv
+				}
 			}
 			return nil
 		})
@@ -208,8 +224,12 @@ func (w *coreDNSWatchdog) probeFQDNFromSlices(ctx context.Context) (string, map[
 		log.Info("dns: cannot list endpointslices — fallback inconclusive", "error", err)
 		return "", nil, "", "", false
 	}
-	if len(cands) == 0 {
+	if len(maxRVBySvc) == 0 {
 		return "", nil, "", "", false
+	}
+	cands := make([]cand, 0, len(maxRVBySvc))
+	for key, rv := range maxRVBySvc {
+		cands = append(cands, cand{key.ns, key.svc, rv})
 	}
 	slices.SortFunc(cands, func(a, b cand) int { return cmp.Compare(b.rv, a.rv) })
 	if len(cands) > 8 {
@@ -220,12 +240,16 @@ func (w *coreDNSWatchdog) probeFQDNFromSlices(ctx context.Context) (string, map[
 	var clusterIPFallback *corev1.Service
 	var clusterIPRef cand
 	for _, c := range cands {
-		svc, err := w.cs.CoreV1().Services(c.ns).Get(ctx, c.svc, metav1.GetOptions{})
-		if err != nil {
-			continue // service gone or unreadable — try the next slice
+		svc := svcByKey[svcProbeKey{c.ns, c.svc}]
+		if svc == nil {
+			var err error
+			svc, err = w.cs.CoreV1().Services(c.ns).Get(ctx, c.svc, metav1.GetOptions{})
+			if err != nil {
+				continue // service gone or unreadable — try the next slice
+			}
 		}
 		if svc.Spec.ClusterIP == corev1.ClusterIPNone {
-			sa := addrsBySvc[svcKey{c.ns, c.svc}]
+			sa := addrsBySvc[svcProbeKey{c.ns, c.svc}]
 			var want map[string]bool
 			if sa != nil {
 				want = make(map[string]bool, len(sa.ready))

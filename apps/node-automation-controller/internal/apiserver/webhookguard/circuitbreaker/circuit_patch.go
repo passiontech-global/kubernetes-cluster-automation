@@ -218,8 +218,10 @@ func (e *circuitEval) evalHook(h guardstate.WebhookView) {
 // only gates WHEN the recover patch fires.
 func (e *circuitEval) evalRecover(h guardstate.WebhookView, key, svc string) {
 	streak := e.b.markHealthyStreak(key)
+	// Always mark recoverSeen so a transient restore-patch failure or
+	// dry-run suppression never lets sweep-end Prune wipe earned progress.
+	e.recoverSeen[key] = true
 	if streak < RecoverConfirmSweeps {
-		e.recoverSeen[key] = true
 		// Not confirmed yet — the entry stays broken. The live
 		// policy is NEVER downgraded Fail -> Ignore in this window:
 		// a webhook already serving Fail (externally restored, or

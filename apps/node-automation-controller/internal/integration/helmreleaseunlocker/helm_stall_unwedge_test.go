@@ -820,3 +820,17 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 		}
 	})
 }
+
+func TestH16PodsOwnedBySkipsTerminalPods(t *testing.T) {
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "rs-old"}}
+	owner := []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs-old", Controller: ptr.To(true)}}
+	pods := []corev1.Pod{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "run-1", OwnerReferences: owner}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "fail-1", OwnerReferences: owner}, Status: corev1.PodStatus{Phase: corev1.PodFailed}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "succ-1", OwnerReferences: owner}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}},
+	}
+	got := podsOwnedBy(pods, rs)
+	if len(got) != 1 || got[0].Name != "run-1" {
+		t.Fatalf("podsOwnedBy returned %d pods, want only [run-1]", len(got))
+	}
+}

@@ -209,7 +209,7 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 		log.Error(err, "challenge list failed", "cert", key)
 		return false
 	}
-	if r.issuerBrakeEnabled() && anyACMERateLimited(chals.Items) {
+	if r.issuerBrakeEnabled() && anyACMERateLimited(filterChallengesForCert(cert, orders, chals.Items)) {
 		r.markIssuerRateLimited(cert, "ACME 429/rateLimited on Challenge")
 		log.Info("PAUSE: ACME rate-limit (429) on Challenge — skipping Order reap to preserve quota",
 			"cert", key)
@@ -242,7 +242,7 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 				if heal.ObjectSelfHealMode(ctx, cert) != "" && heal.ObjectSelfHealMode(ctx, o) == "" {
 					targetObj = cert
 				}
-				executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+				if derr := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 					CS:     r.cs,
 					Obj:    targetObj,
 					Action: "delete-stuck-acme-order",
@@ -250,12 +250,8 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 				}, func(ctx context.Context) error {
 					return r.dyn.Resource(orderGVR).Namespace(ns).
 						Delete(ctx, o.GetName(), kube.UIDDeleteOptions(o.GetUID(), ""))
-				})
-				if derr != nil {
+				}); derr != nil {
 					return derr
-				}
-				if !executed {
-					return reap.ErrSuppressed
 				}
 				orderDeleted = true
 				return nil

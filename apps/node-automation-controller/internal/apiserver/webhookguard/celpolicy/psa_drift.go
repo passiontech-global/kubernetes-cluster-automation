@@ -151,7 +151,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 		}
 		ns := enforced[nsName]
 		lvl := ns.Labels[psaEnforceLabel]
-		s.psaDriftEmitted.Set(metrics.PSADriftViolations, float64(sum.count), nsName, nsName, lvl)
+		s.psaDriftEmitted.Set(metrics.PSADriftViolations, float64(sum.count), nsName+"/"+lvl, nsName, lvl)
 
 		cdKey := "psadrift/" + nsName + "/" + lvl
 		if s.psaEventCooldown.CooledDown(cdKey, psaEventCooldown, now) {
@@ -219,7 +219,7 @@ func (s *Sweeper) carryPSADriftAll() {
 
 func (s *Sweeper) carryPSADriftNamespace(ns string) {
 	for k, lv := range s.psaDriftEmitted.Last() {
-		if k == ns {
+		if len(lv) >= 1 && lv[0] == ns {
 			s.psaDriftEmitted.Emit(k, lv...)
 		}
 	}

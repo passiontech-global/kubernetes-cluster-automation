@@ -55,13 +55,13 @@ func corednsNeedsPatch(d *appsv1.Deployment, zoneWhen string, minDomains int, wa
 }
 
 // corednsLivenessThresholdDrifted requires the pinned
-// livenessProbe.failureThreshold=5 — at the default 10s period a
-// single slow /ready sync while the apiserver is loaded must not
-// restart the pod (5 misses ≈ 50s of tolerance before kubelet acts).
-// The readiness probe keeps its default threshold: unready is the
-// correct signal there, only liveness needs the wider fuse.
+// livenessProbe.failureThreshold=5 when a livenessProbe is defined — at the
+// default 10s period a single slow /ready sync while the apiserver is loaded
+// must not restart the pod (5 misses ≈ 50s of tolerance before kubelet acts).
+// A nil livenessProbe is skipped so strategic merge never emits a handler-less
+// probe (422 Invalid).
 func corednsLivenessThresholdDrifted(c *corev1.Container) bool {
-	return c.LivenessProbe == nil || c.LivenessProbe.FailureThreshold != 5
+	return c.LivenessProbe != nil && c.LivenessProbe.FailureThreshold != 5
 }
 
 // corednsStrategyDrifted requires the pinned
@@ -131,7 +131,7 @@ func corednsTopologyOK(tscs []corev1.TopologySpreadConstraint, zoneWhen string, 
 // spec.replicas is only sent when wantReplicas>0 — an omitted key
 // keeps the Deployment's current replica count under strategic
 // merge, so disabled scaling never fights an external autoscaler.
-func corednsPatchBody(zoneWhen string, minDomains int, wantReplicas int32) ([]byte, error) {
+func corednsPatchBody(zoneWhen string, minDomains int, wantReplicas int32, hasLiveness, hasReadiness bool) ([]byte, error) {
 	zone := map[string]any{
 		"maxSkew":            1,
 		"topologyKey":        "topology.kubernetes.io/zone",
@@ -145,6 +145,19 @@ func corednsPatchBody(zoneWhen string, minDomains int, wantReplicas int32) ([]by
 	} else {
 		zone["minDomains"] = nil // explicit null — deletes a stale value
 	}
+	container := map[string]any{
+		"name": "coredns",
+		"resources": map[string]any{
+			"requests": map[string]any{"cpu": "25m", "memory": "64Mi"},
+			"limits":   map[string]any{"cpu": "1000m", "memory": "256Mi"},
+		},
+	}
+	if hasLiveness {
+		container["livenessProbe"] = map[string]any{"timeoutSeconds": 5, "failureThreshold": 5}
+	}
+	if hasReadiness {
+		container["readinessProbe"] = map[string]any{"timeoutSeconds": 5}
+	}
 	spec := map[string]any{
 		// The strategy pin merges field-wise: maxUnavailable=1 lands
 		// while an existing maxSurge survives; "type" is pinned so a
@@ -156,17 +169,8 @@ func corednsPatchBody(zoneWhen string, minDomains int, wantReplicas int32) ([]by
 		},
 		"template": map[string]any{
 			"spec": map[string]any{
-				"affinity": nil,
-				"containers": []any{map[string]any{
-					"name": "coredns",
-					"livenessProbe": map[string]any{
-						"timeoutSeconds": 5, "failureThreshold": 5},
-					"readinessProbe": map[string]any{"timeoutSeconds": 5},
-					"resources": map[string]any{
-						"requests": map[string]any{"cpu": "25m", "memory": "64Mi"},
-						"limits":   map[string]any{"cpu": "1000m", "memory": "256Mi"},
-					},
-				}},
+				"affinity":   nil,
+				"containers": []any{container},
 				"topologySpreadConstraints": []any{
 					zone,
 					map[string]any{

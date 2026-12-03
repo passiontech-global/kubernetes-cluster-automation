@@ -341,6 +341,11 @@ func (a *certDriftAuditor) patchReplicatedSecret(ctx context.Context,
 		return perr
 	})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Info("skip "+action+": replicated secret vanished mid-patch",
+				"secret", targetKey, "source", d.source)
+			return false
+		}
 		metrics.IncError(a.queue)
 		log.Error(err, action+" failed",
 			"secret", targetKey, "source", d.source)

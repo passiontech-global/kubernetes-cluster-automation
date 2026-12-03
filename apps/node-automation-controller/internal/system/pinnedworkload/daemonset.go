@@ -93,6 +93,16 @@ func (s DaemonSetSpec) Reconcile(ctx context.Context) (ctrl.Result, error) {
 		log.Info(s.NoDriftLog, "daemonset", ref)
 		return res, nil
 	}
+	if s.Settled != nil && !s.Settled(ds) {
+		log.Info("SKIP: drifted but rollout in progress",
+			"daemonset", ref,
+			"generation", ds.Generation,
+			"observedGeneration", ds.Status.ObservedGeneration,
+			"updated", ds.Status.UpdatedNumberScheduled,
+			"ready", ds.Status.NumberReady,
+			"desired", ds.Status.DesiredNumberScheduled)
+		return res, nil
+	}
 	// Confirm the cache-served drift verdict on the direct clientset
 	// before the patch — same contract as DeploymentSpec.Reader.
 	if s.Reader != nil {

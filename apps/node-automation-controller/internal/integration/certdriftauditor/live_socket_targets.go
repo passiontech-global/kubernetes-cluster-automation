@@ -126,8 +126,15 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 			return nil, listErr
 		}
 	}
-	if a.dyn != nil {
-		// APIService objects are tiny — reading them here is cheap.
+	if a.apiSvcRefsCached() {
+		for key, port := range a.cachedAPIServiceRefs() {
+			ns, name, ok := strings.Cut(key, "/")
+			if !ok {
+				continue
+			}
+			putRef(refs, ns, name, port)
+		}
+	} else if a.dyn != nil {
 		listErr := kube.ListEach(ctx, opts,
 			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
@@ -376,7 +383,7 @@ func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 		if isKnownRef && !nameMatched {
 			secret = mounted[0]
 		}
-		if secret.dnsName != "" {
+		if secret.dnsName != "" && !strings.HasPrefix(secret.dnsName, "*.") {
 			serverName = secret.dnsName
 		}
 		targets = append(targets, liveProbeTarget{

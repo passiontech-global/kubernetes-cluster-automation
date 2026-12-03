@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -179,11 +180,14 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		}
 		// Persisted cooldown — survives restarts: a force-sync /
 		// last-es-nudge stamp younger than the cooldown means the
-		// poke is already in flight.
-		if last, ok := esNudgeStamp(es); ok && now.Sub(last) < esNudgeCooldown {
-			log.Info("skip: persisted nudge stamp inside cooldown",
-				"es", key, "ago", now.Sub(last).Truncate(time.Minute))
-			continue
+		// poke is already in flight. Bound future clock skew at -1m so
+		// corrupted future timestamps never freeze nudging forever.
+		if last, ok := esNudgeStamp(es); ok {
+			if age := now.Sub(last); age >= -time.Minute && age < esNudgeCooldown {
+				log.Info("skip: persisted nudge stamp inside cooldown",
+					"es", key, "ago", age.Truncate(time.Minute))
+				continue
+			}
 		}
 		// Maintenance gate — the nudge is annotation-only, so it
 		// defers solely on a cluster-wide hold (AllowedUpgradeOnly:
@@ -436,14 +440,33 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	if !v.skeleton {
 		return // carries data or not ESO-owned — not the empty-skeleton shape
 	}
-	targetObj := metav1.Object(&corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: target, UID: v.skeletonUID},
-	})
-	if sec, rerr := n.readTargetSecret(ctx, ns, target); rerr == nil && sec != nil {
-		targetObj = sec
+	// Live uncached Get before delete: secretVerdict may have come from a
+	// stale RV="0" index or per-pass secretReads, and ESO may have populated
+	// .Data in place while preserving UID.
+	liveSec, rerr := n.cs.CoreV1().Secrets(ns).Get(ctx, target, metav1.GetOptions{})
+	if rerr != nil {
+		if apierrors.IsNotFound(rerr) {
+			return
+		}
+		metrics.IncError(n.queue)
+		log.Error(rerr, "live skeleton secret confirm failed — kept (fail closed)",
+			"es", ns+"/"+name, "secret", target)
+		return
 	}
+	if !skeletonOwnedByES(liveSec, es) {
+		delete(n.secretVerdicts, ns+"/"+name)
+		log.Info("skip: target secret no longer an empty ESO skeleton",
+			"es", ns+"/"+name, "secret", target, "keys", len(liveSec.Data))
+		return
+	}
+	targetObj := metav1.Object(liveSec)
 	if heal.ObjectSelfHealMode(ctx, es) != "" && heal.ObjectSelfHealMode(ctx, targetObj) == "" {
 		targetObj = es
+	}
+	delOpts := kube.UIDDeleteOptions(liveSec.UID, metav1.DeletePropagationBackground)
+	if liveSec.ResourceVersion != "" {
+		rv := liveSec.ResourceVersion
+		delOpts.Preconditions.ResourceVersion = &rv
 	}
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:     n.cs,
@@ -451,10 +474,14 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 		Action: "delete-empty-skeleton-secret",
 		Now:    now,
 	}, func(ctx context.Context) error {
-		return n.cs.CoreV1().Secrets(ns).Delete(ctx, target,
-			kube.UIDDeleteOptions(v.skeletonUID, metav1.DeletePropagationBackground))
+		return n.cs.CoreV1().Secrets(ns).Delete(ctx, target, delOpts)
 	})
 	if err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			log.Info("skip: empty skeleton secret changed concurrently",
+				"es", ns+"/"+name, "secret", target, "error", err)
+			return
+		}
 		metrics.IncError(n.queue)
 		log.Error(err, "empty skeleton secret delete failed",
 			"es", ns+"/"+name, "secret", target)

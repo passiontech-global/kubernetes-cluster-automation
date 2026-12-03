@@ -205,3 +205,32 @@ func TestOrphanACMESolverGCFailsClosedAndToleratesIngress403AndCapsAt20(t *testi
 		t.Fatalf("orphan solver deleted despite CERTMANAGER_REAPER_SOLVER_GC_ENABLED=false (dyn schemes: %v)", schema.GroupVersionResource{})
 	}
 }
+
+func TestH14SolverGCBypassStaleCacheConfirmLiveAndMinAge(t *testing.T) {
+	now := time.Now()
+	young := solverPod("ns-a", "cm-acme-http-solver-young", "gone-ch", "uid-gone")
+	young.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Minute))
+
+	aged := solverPod("ns-a", "cm-acme-http-solver-aged", "live-ch", "uid-live")
+	aged.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
+
+	cs := fake.NewSimpleClientset(young, aged)
+	liveCh := acmeChallengeObj("ns-a", "live-ch", "uid-live", "pending", 5*time.Minute)
+	dyn := testutil.NewDynWithCRDs(liveCh)
+
+	// Pre-populate stale r.challengeCache[ns-a] missing live-ch (simulating post-reap creation).
+	r := &certManagerReaper{
+		cs:    cs,
+		dyn:   dyn,
+		queue: "certmanager-reaper",
+		challengeCache: map[string]crListResult{
+			"ns-a": {list: &unstructured.UnstructuredList{}},
+		},
+	}
+	r.sweepOrphanACMESolvers(context.Background(), now)
+
+	pods, _ := cs.CoreV1().Pods("ns-a").List(context.Background(), metav1.ListOptions{})
+	if len(pods.Items) != 2 {
+		t.Fatalf("remaining pods = %d, want 2 (young <10m and live Challenge bypassing stale cache)", len(pods.Items))
+	}
+}

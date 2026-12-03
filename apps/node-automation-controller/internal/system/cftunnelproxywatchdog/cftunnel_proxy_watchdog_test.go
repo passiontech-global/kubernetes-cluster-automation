@@ -71,13 +71,20 @@ func proxyDeploy(conds []appsv1.DeploymentCondition) *appsv1.Deployment {
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: cfTunnelProxyDeployName, Namespace: cfWatchdogTestNS,
+			Generation: 1,
 		},
-		// Recovered-rollout shape: desired 1, ready 1 — the stale
-		// ProgressDeadlineExceeded marker is what clearStaleStall
-		// exists to remove. Tests needing the still-stalled shape
-		// (ready < desired) override Status.ReadyReplicas.
-		Spec:   appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
-		Status: appsv1.DeploymentStatus{Conditions: conds, ReadyReplicas: 1},
+		// Converged-rollout shape: desired 1, observedGen 1, replicas 1,
+		// updated 1, ready 1, available 1 — the stale ProgressDeadlineExceeded
+		// marker is what clearStaleStall exists to remove.
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
+		Status: appsv1.DeploymentStatus{
+			Conditions:         conds,
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
 	}
 }
 

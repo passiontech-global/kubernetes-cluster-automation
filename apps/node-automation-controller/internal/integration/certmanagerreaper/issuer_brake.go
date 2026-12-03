@@ -158,3 +158,42 @@ func anyACMERateLimited(objs []unstructured.Unstructured) bool {
 	}
 	return false
 }
+
+// filterChallengesForCert scopes namespace-wide Challenge objects to those
+// attributable to cert (linked to one of cert's Orders or sharing cert's
+// issuerRef) so a 429 on one Issuer never poisons unrelated Issuers in the
+// same namespace (M22).
+func filterChallengesForCert(cert *unstructured.Unstructured,
+	orders, chals []unstructured.Unstructured) []unstructured.Unstructured {
+	certIssKind, _, certIssName, _, hasCertIss := certIssuerKey(cert)
+	out := make([]unstructured.Unstructured, 0, len(chals))
+	for i := range chals {
+		ch := &chals[i]
+		linked := false
+		for j := range orders {
+			if challengeLinkedToOrder(ch, &orders[j]) {
+				linked = true
+				break
+			}
+		}
+		if linked {
+			out = append(out, chals[i])
+			continue
+		}
+		if !hasCertIss {
+			continue
+		}
+		chIssName, _ := k8smeta.NestedString(ch.Object, "spec", "issuerRef", "name")
+		if chIssName == "" || chIssName != certIssName {
+			continue
+		}
+		chIssKind, _ := k8smeta.NestedString(ch.Object, "spec", "issuerRef", "kind")
+		if chIssKind == "" {
+			chIssKind = "Issuer"
+		}
+		if chIssKind == certIssKind {
+			out = append(out, chals[i])
+		}
+	}
+	return out
+}

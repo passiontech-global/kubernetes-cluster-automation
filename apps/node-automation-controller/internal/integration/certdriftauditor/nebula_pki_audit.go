@@ -120,6 +120,9 @@ func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 	if !executed {
 		return nil
 	}
+	// Stamp the in-RAM cooldown immediately after Job creation so a transient
+	// failure in StampPersisted cannot spawn duplicate rotator Jobs every sweep.
+	a.nebulaRotatorHeals.Stamp(ledgerKey, now)
 
 	if err := heal.StampPersisted(ctx, liveCJ,
 		func(ctx context.Context, data []byte) error {
@@ -166,7 +169,9 @@ func (a *certDriftAuditor) hasActiveNebulaRotatorJob(ctx context.Context, cj *ba
 		kube.Jobs(a.cs, nebulaPKINamespace))
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			return false, nil
+			logf.FromContext(ctx).Info("skip nebula-cert-rotator trigger: list jobs forbidden — fail closed",
+				"namespace", nebulaPKINamespace)
+			return true, nil
 		}
 		return false, fmt.Errorf("list jobs in %s: %w", nebulaPKINamespace, err)
 	}

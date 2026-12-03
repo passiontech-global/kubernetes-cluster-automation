@@ -312,7 +312,9 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 	case err == nil && !executed:
 		return false, false
 	case apierrors.IsNotFound(err):
-		// Already deleted between list and heal — no mutation delivered here.
+		// Already deleted between list and heal — heal.DeleteObject already
+		// refunded the budget grant, so do not bounce node-agent unbudgeted.
+		return false, false
 	case err != nil:
 		log.Error(err, "wedged transfer delete failed",
 			"kind", kind, "object", ns+"/"+name)
@@ -326,7 +328,6 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 			"agentPod", agentPodName(agent))
 	}
 	objDeleted := executed && err == nil
-	transferNotFound := apierrors.IsNotFound(err)
 
 	// Bounce the node-agent pod ONLY when it is not already a fresh
 	// incarnation. pvbAgentWedged proves the wedge through evidence
@@ -379,9 +380,7 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 		}
 	}
 	if !objDeleted && !podBounced {
-		if !transferNotFound {
-			heal.RefundGrant(now)
-		}
+		heal.RefundGrant(now)
 		return false, false
 	}
 	return true, podBounced

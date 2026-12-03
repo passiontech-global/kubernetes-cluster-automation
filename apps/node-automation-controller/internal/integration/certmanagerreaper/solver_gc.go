@@ -10,6 +10,7 @@ package certmanagerreaper
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"time"
 
@@ -33,19 +34,26 @@ const (
 	acmeSolverLabelSelector        = "acme.cert-manager.io/http01-solver=true"
 	acmeSolverChallengeNameKey     = "acme.cert-manager.io/challenge-name"
 	acmeSolverChallengeFinishedAge = time.Hour
+	acmeSolverMinAge               = 10 * time.Minute
 	acmeSolverGCCap                = 20
 )
 
+type confirmErr struct{ err error }
+
+func (e confirmErr) Error() string { return e.err.Error() }
+func (e confirmErr) Unwrap() error { return e.err }
+
 type solverCandidate struct {
-	kind   string
-	ns     string
-	name   string
-	uid    types.UID
-	reason string
-	owners []metav1.OwnerReference
-	labels map[string]string
-	annos  map[string]string
-	obj    metav1.Object
+	kind    string
+	ns      string
+	name    string
+	uid     types.UID
+	created time.Time
+	reason  string
+	owners  []metav1.OwnerReference
+	labels  map[string]string
+	annos   map[string]string
+	obj     metav1.Object
 }
 
 type nsChallengeState struct {
@@ -74,7 +82,8 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Pod", ns: p.Namespace, name: p.Name, uid: p.UID,
-				owners: p.OwnerReferences, labels: p.Labels, annos: p.Annotations, obj: p,
+				created: p.CreationTimestamp.Time,
+				owners:  p.OwnerReferences, labels: p.Labels, annos: p.Annotations, obj: p,
 			})
 		}
 		return nil
@@ -90,7 +99,8 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Service", ns: s.Namespace, name: s.Name, uid: s.UID,
-				owners: s.OwnerReferences, labels: s.Labels, annos: s.Annotations, obj: s,
+				created: s.CreationTimestamp.Time,
+				owners:  s.OwnerReferences, labels: s.Labels, annos: s.Annotations, obj: s,
 			})
 		}
 		return nil
@@ -106,7 +116,8 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Ingress", ns: ing.Namespace, name: ing.Name, uid: ing.UID,
-				owners: ing.OwnerReferences, labels: ing.Labels, annos: ing.Annotations, obj: ing,
+				created: ing.CreationTimestamp.Time,
+				owners:  ing.OwnerReferences, labels: ing.Labels, annos: ing.Annotations, obj: ing,
 			})
 		}
 		return nil
@@ -121,6 +132,9 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 	states := make(map[string]nsChallengeState)
 	var orphans []solverCandidate
 	for _, c := range raw {
+		if !c.created.IsZero() && now.Sub(c.created) < acmeSolverMinAge {
+			continue // brand-new solver — avoid racing fresh Challenge creation (H14)
+		}
 		st, ok := states[c.ns]
 		if !ok {
 			st = r.loadNSChallenges(ctx, c.ns, now)
@@ -148,26 +162,35 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		return orphans[i].name < orphans[j].name
 	})
 
+	confirmErrHandler := reap.ConfirmErrorHandler("acme-challenge", func() { metrics.IncError(r.queue) })
+	deleteErrHandler := reap.DeleteErrorHandler("acme-solver",
+		func(t solverCandidate) string { return t.kind + " " + t.ns + "/" + t.name },
+		func() { metrics.IncError(r.queue) })
+
 	deleted, failed, capped := reap.Sweep(ctx, log, orphans, reap.Options[solverCandidate]{
 		Cap: acmeSolverGCCap,
+		Confirm: func(ctx context.Context, t solverCandidate) (bool, error) {
+			return r.confirmSolverOrphan(ctx, t, now)
+		},
 		LogTarget: func(log logr.Logger, t solverCandidate) {
 			log.Info("DELETE: orphan ACME http01 solver",
 				"kind", t.kind, "target", t.ns+"/"+t.name, "reason", t.reason)
 		},
 		Delete: func(ctx context.Context, t solverCandidate) error {
-			executed, err := r.deleteSolverResource(ctx, t, now)
-			if err != nil {
+			if err := r.deleteSolverResource(ctx, t, now); err != nil {
 				return err
-			}
-			if !executed {
-				return reap.ErrSuppressed
 			}
 			metrics.ACMESolversCollectedTotal.WithLabelValues(t.kind).Inc()
 			return nil
 		},
-		OnError: reap.DeleteErrorHandler("acme-solver",
-			func(t solverCandidate) string { return t.kind + " " + t.ns + "/" + t.name },
-			func() { metrics.IncError(r.queue) }),
+		OnError: func(log logr.Logger, t solverCandidate, err error) {
+			var ce confirmErr
+			if errors.As(err, &ce) {
+				confirmErrHandler(log, t.kind+" "+t.ns+"/"+t.name, ce.err)
+				return
+			}
+			deleteErrHandler(log, t, err)
+		},
 	})
 	if capped {
 		log.Info("SKIP rest: ACME solver GC cap reached", "cap", acmeSolverGCCap)
@@ -186,9 +209,15 @@ func (r *certManagerReaper) recordSolverListErr(log logr.Logger, kind string, er
 	log.Error(err, "list ACME solver resources failed", "kind", kind)
 }
 
+// loadNSChallenges lists live Challenges in ns directly (bypassing r.challengeCache)
+// AFTER solver resources were listed so a Challenge created after reapCert/reapStuckCR
+// is never missed (H14).
 func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now time.Time) nsChallengeState {
-	list, err := r.listChallenges(ctx, ns)
+	list, err := kube.ListAllUnstructured(ctx,
+		r.dyn.Resource(challengeGVR).Namespace(ns),
+		metav1.ListOptions{Limit: kube.DefaultListPageSize})
 	if err != nil {
+		metrics.IncError(r.queue)
 		return nsChallengeState{err: err}
 	}
 	byName := make(map[string]*unstructured.Unstructured, len(list.Items))
@@ -201,6 +230,40 @@ func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now
 		}
 	}
 	return nsChallengeState{byName: byName, hasActive: hasActive}
+}
+
+func (r *certManagerReaper) confirmSolverOrphan(ctx context.Context, c solverCandidate, now time.Time) (bool, error) {
+	for _, ref := range c.owners {
+		if ref.Kind != "Challenge" {
+			continue
+		}
+		ch, err := r.dyn.Resource(challengeGVR).Namespace(c.ns).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, confirmErr{err: err}
+		}
+		if ref.UID != "" && ch.GetUID() != "" && ref.UID != ch.GetUID() {
+			return true, nil
+		}
+		return challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge), nil
+	}
+	if name := solverLinkedChallengeName(c); name != "" {
+		ch, err := r.dyn.Resource(challengeGVR).Namespace(c.ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, confirmErr{err: err}
+		}
+		return challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge), nil
+	}
+	st := r.loadNSChallenges(ctx, c.ns, now)
+	if st.err != nil {
+		return false, confirmErr{err: st.err}
+	}
+	return !st.hasActive, nil
 }
 
 func classifySolverOrphan(c solverCandidate, st nsChallengeState, now time.Time) (string, bool) {
@@ -259,9 +322,9 @@ func challengeFinishedPast(ch *unstructured.Unstructured, now time.Time, minAge 
 	return now.Sub(since) > minAge
 }
 
-func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCandidate, now time.Time) (bool, error) {
+func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCandidate, now time.Time) error {
 	opts := kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground)
-	return heal.DeleteObject(ctx, heal.MutationOpts{
+	return reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 		CS:     r.cs,
 		Obj:    t.obj,
 		Action: "delete-orphan-acme-solver",

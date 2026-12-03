@@ -251,7 +251,12 @@ func (u *helmReleaseUnlocker) run(ctx context.Context) error {
 
 	list, gvr, err := u.listHelmReleases(ctx)
 	if err != nil {
-		return err
+		if !kube.IsCRDAbsent(err) {
+			return err
+		}
+		// HelmRelease CRDs absent on cluster — continue so always-on
+		// superseded-secret pruning and Kustomization healers still run (L12).
+		list = &unstructured.UnstructuredList{}
 	}
 
 	now := u.now.Now()

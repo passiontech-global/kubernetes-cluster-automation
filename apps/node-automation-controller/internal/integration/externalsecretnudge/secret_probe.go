@@ -188,6 +188,22 @@ func (n *externalSecretNudge) secretVerdict(ctx context.Context,
 	return v, probeOK, nil
 }
 
+// skeletonOwnedByES reports whether secret is an empty (len(Data)==0)
+// Secret carrying an OwnerReference pointing to THIS ExternalSecret
+// (matching Kind, Name, and UID).
+func skeletonOwnedByES(secret *corev1.Secret, es *unstructured.Unstructured) bool {
+	if secret == nil || len(secret.Data) != 0 {
+		return false
+	}
+	for _, or := range secret.OwnerReferences {
+		if or.Kind == "ExternalSecret" && or.Name == es.GetName() &&
+			or.UID == es.GetUID() {
+			return true
+		}
+	}
+	return false
+}
+
 // buildSecretVerdict computes both consumer verdicts from one live
 // Secret read — the empty-key audit set and the empty-skeleton
 // eligibility — so a single Get serves auditEmptySecretKeys and
@@ -201,19 +217,9 @@ func (n *externalSecretNudge) buildSecretVerdict(es *unstructured.Unstructured,
 		secretUID:  secret.UID,
 		secretRV:   secret.ResourceVersion,
 	}
-	// Skeleton eligibility — the deleteEmptySkeletonSecret contract:
-	// len(Data)==0 AND a controller ownerRef proving THIS ExternalSecret
-	// (same name AND UID — a recreated ES never inherits the old
-	// Secret's skeleton verdict).
-	if len(secret.Data) == 0 {
-		for _, or := range secret.OwnerReferences {
-			if or.Kind == "ExternalSecret" && or.Name == es.GetName() &&
-				or.UID == es.GetUID() {
-				v.skeleton = true
-				v.skeletonUID = secret.UID
-				break
-			}
-		}
+	if skeletonOwnedByES(secret, es) {
+		v.skeleton = true
+		v.skeletonUID = secret.UID
 	}
 	// Empty-key audit verdict — declared keys absent from Data plus
 	// present-but-blank keys; the data pass runs second so its reason

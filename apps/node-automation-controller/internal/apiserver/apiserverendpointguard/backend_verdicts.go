@@ -9,7 +9,9 @@ package apiserverendpointguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"sync"
 
@@ -207,6 +209,14 @@ func (g *apiServerEndpointGuard) evaluateBackends(ctx context.Context,
 	var wg sync.WaitGroup
 	for i, ip := range allIPs {
 		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error(fmt.Errorf("panic: %v", r),
+						"backend probe worker panicked — treating probe as failed",
+						"ip", ip, "stack", string(debug.Stack()))
+					probed[i] = apiProbeResult{err: fmt.Errorf("probe panic: %v", r)}
+				}
+			}()
 			probeCtx, cancel := context.WithTimeout(ctx, endpointGuardProbeBudget)
 			defer cancel()
 			probed[i] = g.probeFn(probeCtx, ip)

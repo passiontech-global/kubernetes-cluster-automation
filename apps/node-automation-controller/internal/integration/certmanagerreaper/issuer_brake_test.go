@@ -19,8 +19,10 @@ func makeBrakeDyn(objs ...runtime.Object) *certManagerReaper {
 	kinds[k8smeta.GVRClusterIssuer] = "ClusterIssuerList"
 	dyn := testutil.NewFakeDyn(kinds, objs...)
 	return &certManagerReaper{
-		dyn:   dyn,
-		queue: "certmanager-reaper-brake-test",
+		dyn:        dyn,
+		queue:      "certmanager-reaper-brake-test",
+		crCache:    map[string]crListResult{},
+		orderCache: map[string]*orderIndex{},
 	}
 }
 
@@ -102,6 +104,37 @@ func TestCertManagerReaperSafetyBrakeNotReadyIssuerAndACME429(t *testing.T) {
 		}
 		if _, err := r.dyn.Resource(orderGVR).Namespace("apps").Get(ctx, "ord-3", metav1.GetOptions{}); err == nil {
 			t.Fatal("expected Order deletion when brake explicitly disabled")
+		}
+	})
+
+	t.Run("M22_unrelated_issuer_challenge_429_does_not_poison_and_reapStuckCR_checks_challenge_429", func(t *testing.T) {
+		issA := testutil.Unstructured(k8smeta.GVRIssuer.GroupVersion().WithKind("Issuer"), "apps", "iss-a", map[string]any{
+			"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+		})
+		certA, crA, ordA, chA := wedgedCertOrderChallenge("apps", "cert-a", "ord-a", "Issuer", "iss-a", "", "")
+		// Unrelated Challenge on iss-b carrying 429 in the same namespace.
+		chOther429 := testutil.Unstructured(challengeGVR.GroupVersion().WithKind("Challenge"), "apps", "other-ch", map[string]any{
+			"spec":   map[string]any{"issuerRef": map[string]any{"kind": "Issuer", "name": "iss-b"}},
+			"status": map[string]any{"reason": "429 urn:ietf:params:acme:error:rateLimited"},
+		})
+
+		r := makeBrakeDyn(issA, certA, crA, ordA, chA, chOther429)
+		if err := r.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if _, err := r.dyn.Resource(orderGVR).Namespace("apps").Get(ctx, "ord-a", metav1.GetOptions{}); err == nil {
+			t.Fatal("unrelated issuer iss-b Challenge 429 poisoned iss-a cert reap")
+		}
+
+		// Stuck CertificateRequest owning a pending Order whose Challenge has 429 must pause.
+		certCR, crCR, ordCR, chCR := wedgedCertOrderChallenge("apps", "cert-cr", "ord-cr", "Issuer", "iss-a", "", "429 too many requests")
+		crCR.SetCreationTimestamp(metav1.NewTime(time.Now().Add(-2 * time.Hour)))
+		rCR := makeBrakeDyn(issA, certCR, crCR, ordCR, chCR)
+		if rCR.reapStuckCR(ctx, certCR, time.Now()) {
+			t.Fatal("reapStuckCR must pause on Challenge-level ACME 429")
+		}
+		if _, err := rCR.dyn.Resource(certificateRequestGVR).Namespace("apps").Get(ctx, "cert-cr-cr", metav1.GetOptions{}); err != nil {
+			t.Fatalf("CR should not be deleted on Challenge 429: %v", err)
 		}
 	})
 }

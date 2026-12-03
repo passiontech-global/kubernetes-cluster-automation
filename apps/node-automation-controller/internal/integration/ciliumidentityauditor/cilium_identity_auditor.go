@@ -63,7 +63,6 @@ package ciliumidentityauditor
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -180,13 +179,12 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	now := a.now.Now()
 
 	// Stream CiliumIdentity pages via ListEach: only totalIDs, the
-	// streaming security-label profiler, and name -> (creationTimestamp, UID)
-	// for non-reserved identities are retained, avoiding materializing a
-	// multi-10k Unstructured slice in memory.
+	// streaming security-label profiler, and flat (created, uid, selfHeal)
+	// metadata for non-reserved identities are retained, avoiding
+	// PartialObjectMetadata / map clones for up to 65k identities (R7b).
 	var totalIDs int
 	var profiler securityLabelProfiler
-	idCreated := map[string]time.Time{}
-	idObjs := map[string]*metav1.PartialObjectMetadata{}
+	idMeta := map[string]identitySummary{}
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
 		kube.DynamicPage(a.dyn.Resource(ciliumIdentityGVR)),
@@ -198,18 +196,10 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 				if reservedIdentity(id) {
 					continue
 				}
-				idCreated[id.GetName()] = id.GetCreationTimestamp().Time
-				idObjs[id.GetName()] = &metav1.PartialObjectMetadata{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: id.GetAPIVersion(),
-						Kind:       id.GetKind(),
-					},
-					ObjectMeta: metav1.ObjectMeta{
-						Name:              id.GetName(),
-						UID:               id.GetUID(),
-						CreationTimestamp: id.GetCreationTimestamp(),
-						Annotations:       maps.Clone(id.GetAnnotations()),
-					},
+				idMeta[id.GetName()] = identitySummary{
+					created:  id.GetCreationTimestamp().Time,
+					uid:      id.GetUID(),
+					selfHeal: id.GetAnnotations()[kube.AnnoSelfHeal],
 				}
 			}
 			return nil
@@ -312,23 +302,19 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 		return fmt.Errorf("list ciliumendpoints: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
 
-	// CiliumEndpointSlice is the SECOND identity-usage source: on
-	// CES-enabled clusters the agent stops writing CiliumEndpoints
-	// and records usage in .spec.endpoints[].identity.id instead —
-	// without this read every live identity would read orphaned and
-	// the GC path would reap them. A missing CRD means the cluster
-	// simply does not run CES (fine); any other failure makes usage
-	// indeterminate — fail closed like the CEP/pod lists (a returned
-	// error aborts the run, so the GC path below is never reached on
-	// partial data). Streamed pages like the CEP read above.
+	// CiliumEndpointSlice is cluster-scoped in upstream cilium.io/v2alpha1:
+	// list without .Namespace(...) and read top-level endpoints[].id (C1).
+	var cesTotalEndpoints, cesReferenced int
 	err = kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
-		kube.DynamicPage(a.dyn.Resource(ciliumEndpointSliceGVR).
-			Namespace(metav1.NamespaceAll)),
+		kube.DynamicPage(a.dyn.Resource(ciliumEndpointSliceGVR)),
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
-				for _, id := range sliceIdentityIDs(&page[i]) {
+				ids, epCount := sliceIdentityIDsWithCount(&page[i])
+				cesTotalEndpoints += epCount
+				for _, id := range ids {
 					used[id] = struct{}{}
+					cesReferenced++
 				}
 			}
 			return nil
@@ -341,6 +327,9 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	default:
 		return fmt.Errorf("list ciliumendpointslices: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
+	if cesTotalEndpoints > 0 && cesReferenced == 0 {
+		return fmt.Errorf("ciliumendpointslices unreadable: extracted 0 identity IDs across %d endpoints", cesTotalEndpoints)
+	}
 
 	// orphanSet doubles as the prune filter: entries whose identity is
 	// referenced again (an endpoint/pod reappeared) or whose object
@@ -349,7 +338,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	// grace window from scratch.
 	orphanSet := map[string]bool{}
 	var orphans []string
-	for name := range idCreated {
+	for name := range idMeta {
 		if _, ok := used[name]; ok {
 			continue
 		}
@@ -360,7 +349,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	a.orphanFirstSeen.Prune(func(name string) bool { return orphanSet[name] })
 
 	if len(orphans) == 0 {
-		log.Info("sweep done: identities clean", "total", len(idCreated))
+		log.Info("sweep done: identities clean", "total", len(idMeta))
 		return nil
 	}
 	slices.Sort(orphans)
@@ -373,12 +362,12 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 		metrics.IncError(a.queue)
 		log.Info("ORPHANED cilium identities above threshold — identity "+
 			"leak, 65k range exhaustion risk",
-			"orphans", len(orphans), "total", len(idCreated),
+			"orphans", len(orphans), "total", len(idMeta),
 			"threshold", ciliumOrphanMax, "sample", sample,
 			"gcEnabled", a.gcEnabled)
 	} else {
 		log.Info("orphaned cilium identities detected — below threshold",
-			"orphans", len(orphans), "total", len(idCreated),
+			"orphans", len(orphans), "total", len(idMeta),
 			"sample", sample, "gcEnabled", a.gcEnabled)
 	}
 
@@ -390,5 +379,5 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 		// behavior (they have been orphaned for days, not seconds).
 		return nil
 	}
-	return a.gcOrphans(ctx, orphans, idCreated, idObjs, now)
+	return a.gcOrphans(ctx, orphans, idMeta, now)
 }

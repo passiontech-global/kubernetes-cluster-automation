@@ -48,10 +48,14 @@ var cnpgDBBackupAudit = dbBackupAudit{
 		// No schedules — skip the Backup read entirely.
 		return primaryCount > 0
 	},
-	ownerPath: []string{"spec", "clusterName"},
+	ownerPath:    []string{"spec", "cluster", "name"},
+	altOwnerPath: []string{"spec", "clusterName"},
 	identity: func(sb *unstructured.Unstructured) (string, string, bool) {
 		ns := sb.GetNamespace()
-		cluster, _ := k8smeta.NestedString(sb.Object, "spec", "clusterName")
+		cluster, _ := k8smeta.NestedString(sb.Object, "spec", "cluster", "name")
+		if cluster == "" {
+			cluster, _ = k8smeta.NestedString(sb.Object, "spec", "clusterName")
+		}
 		if cluster == "" {
 			return ns, "", true // schedule not bound to a cluster — nothing to judge
 		}

@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -39,12 +40,28 @@ func dnsAnswerFresh(ips []string, want map[string]bool) bool {
 // protocol so each listener is judged on its own. Bounded the same as
 // the original UDP-only probe: 3s dial plus a 4s whole-lookup budget
 // (nslookup's default is ~5s).
+func dnsRootedFQDN(fqdn string) string {
+	if !strings.HasSuffix(fqdn, ".") {
+		return fqdn + "."
+	}
+	return fqdn
+}
+
+func dnsPickProto(configuredNet, dialNet string) string {
+	// Honor Go's automatic TCP retry when UDP receives TC=1 truncation.
+	if configuredNet == "udp" && strings.HasPrefix(dialNet, "tcp") {
+		return dialNet
+	}
+	return configuredNet
+}
+
 func dnsExchange(ctx context.Context, network, podIP, fqdn string) ([]string, error) {
+	fqdn = dnsRootedFQDN(fqdn)
 	r := &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		Dial: func(ctx context.Context, dialNet, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 3 * time.Second}
-			return d.DialContext(ctx, network, net.JoinHostPort(podIP, "53"))
+			return d.DialContext(ctx, dnsPickProto(network, dialNet), net.JoinHostPort(podIP, "53"))
 		},
 	}
 	// Bound the whole lookup (dial timeout alone does not cover the

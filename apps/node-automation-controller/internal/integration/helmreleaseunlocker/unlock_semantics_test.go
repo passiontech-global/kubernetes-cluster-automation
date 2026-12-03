@@ -90,10 +90,9 @@ func TestHelmReleaseUnlockerUnlockFailureIncError(t *testing.T) {
 }
 
 // A failing requestedAt patch on the HR surfaces as an unlock error —
-// the secret is already gone but the reconcile hint + persisted stamp
-// never landed, so the 24h cooldown must NOT be stamped: the next
-// sweep re-evaluates the HR instead of hiding an unlock whose retry
-// token never persisted.
+// the secret is already gone, so the in-RAM 24h cooldown MUST be stamped
+// to prevent re-deleting new pending secrets every 10m if the HR patch keeps
+// failing, while the persisted annotation remains absent (M23).
 func TestHelmReleaseUnlockerAnnotateError(t *testing.T) {
 	dyn, secrets := stuckHRFixture()
 	dyn.PrependReactor("patch", "helmreleases",
@@ -108,8 +107,11 @@ func TestHelmReleaseUnlockerAnnotateError(t *testing.T) {
 	if secretExists(t, cs, "apps", "sh.helm.release.v1.myapp.v2") {
 		t.Fatal("pending secret kept although its delete succeeded")
 	}
-	if _, ok := u.pending.unlocked.Entries()["apps/myapp"]; ok {
-		t.Fatal("HR patch failed but the 24h cooldown was stamped — the retry token never persisted, next sweep must re-evaluate")
+	if _, ok := u.pending.unlocked.Entries()["apps/myapp"]; !ok {
+		t.Fatal("M23: pending secret deleted, in-RAM 24h cooldown must be stamped even when HR patch fails")
+	}
+	if got := hrAnnotation(t, dyn, helmReleaseGVRs[0], "apps", "myapp", helmLastUnlockAnno); got != "" {
+		t.Fatalf("persisted unlock stamp unexpectedly written on failed HR patch: %q", got)
 	}
 }
 

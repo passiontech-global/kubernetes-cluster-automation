@@ -12,7 +12,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var metricsScanBufPool = sync.Pool{
+	New: func() any {
+		return make([]byte, 0, 64*1024)
+	},
+}
 
 // metricsScanCap caps the /metrics document the panic-counter scan
 // reads — the same bound the connection drain below applies, so a
@@ -52,7 +59,13 @@ func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bo
 	// Metric lines are short, but one absurdly long line must not
 	// silently truncate the scan (ErrTooLong reads as a failed
 	// scrape below, which is the honest verdict anyway).
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	buf := metricsScanBufPool.Get().([]byte)
+	sc.Buffer(buf[:0], 1024*1024)
+	defer func() {
+		if cap(buf) <= 1024*1024 {
+			metricsScanBufPool.Put(buf[:0]) //nolint:staticcheck // SA6002: []byte slice header alloc is negligible vs 64KiB buffer reuse
+		}
+	}()
 	var sum float64
 	for sc.Scan() {
 		line := sc.Text()

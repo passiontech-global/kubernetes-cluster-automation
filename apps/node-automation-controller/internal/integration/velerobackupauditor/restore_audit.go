@@ -115,6 +115,9 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 
 	if stuckCount > 0 && a.cs != nil {
 		a.bounceWedgedVeleroServer(ctx, log, earliestStart, stuckCount, now)
+	} else if stuckCount == 0 && a.restoreTargetKey != "" {
+		heal.RecordTargetHealthy(a.queue, a.restoreTargetKey)
+		a.restoreTargetKey = ""
 	}
 	return nil
 }
@@ -131,14 +134,30 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 			"namespace", a.veleroInstallNS(), "stuckRestores", stuckCount)
 		return
 	}
-	target := pickWedgedVeleroServerPod(pods, earliestStart, now)
+	target := pickWedgedVeleroServerPod(pods, earliestStart)
 	if target == nil {
+		if a.restoreTargetKey != "" {
+			heal.RecordTargetHealthy(a.queue, a.restoreTargetKey)
+			a.restoreTargetKey = ""
+		}
 		return
 	}
 	key := "velero-server/" + kube.PodControllerKey(target)
+	if a.restoreHealed.CooledDown(key, veleroRestoreHealCooldown, now) {
+		return
+	}
+	if allowed, reason := heal.TryAcquireTarget(a.queue, key, now); !allowed {
+		log.Info("DEFER: velero server target breaker open",
+			"key", key, "reason", reason)
+		return
+	}
+	a.restoreTargetKey = key
 	proceed, unverifiable, evicted, refused, err := heal.EvictPodV(
 		ctx, log, a.verdict, a.cs, a.dyn, &a.restoreHealed, key,
 		veleroRestoreHealCooldown, target, now)
+	if !proceed || refused || err != nil || !evicted {
+		heal.RefundTarget(a.queue, key, now)
+	}
 	if !proceed {
 		if unverifiable {
 			metrics.IncError(a.queue)
@@ -182,7 +201,7 @@ func isVeleroServerPod(p *corev1.Pod) bool {
 		strings.HasPrefix(p.Name, "velero-")
 }
 
-func veleroServerPodWedged(earliestStuckStart time.Time, p *corev1.Pod, now time.Time) bool {
+func veleroServerPodWedged(earliestStuckStart time.Time, p *corev1.Pod) bool {
 	if !kube.PodReadyCond(p) {
 		return true
 	}
@@ -193,14 +212,14 @@ func veleroServerPodWedged(earliestStuckStart time.Time, p *corev1.Pod, now time
 	if podStart.IsZero() {
 		return false
 	}
-	return !podStart.After(earliestStuckStart) || now.Sub(podStart) > veleroStuckMaxAge
+	return !podStart.After(earliestStuckStart)
 }
 
-func pickWedgedVeleroServerPod(pods []corev1.Pod, earliestStuckStart, now time.Time) *corev1.Pod {
+func pickWedgedVeleroServerPod(pods []corev1.Pod, earliestStuckStart time.Time) *corev1.Pod {
 	var oldest *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if !isVeleroServerPod(p) || !veleroServerPodWedged(earliestStuckStart, p, now) {
+		if !isVeleroServerPod(p) || !veleroServerPodWedged(earliestStuckStart, p) {
 			continue
 		}
 		if oldest == nil || p.CreationTimestamp.Before(&oldest.CreationTimestamp) ||

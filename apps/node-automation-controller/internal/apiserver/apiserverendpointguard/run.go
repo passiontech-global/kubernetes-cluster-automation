@@ -124,18 +124,18 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 		return nil
 	}
 
-	var executed bool
+	var suppressed bool
 	if useSlice {
-		executed, err = g.applySliceQuarantine(ctx, log, epsList, toRemove, toAdd,
+		suppressed, err = g.applySliceQuarantine(ctx, log, epsList, toRemove, toAdd,
 			quarantinedIPs, healthyActive)
 	} else {
-		executed, err = g.applyEndpointsQuarantine(ctx, log, ep, toRemove, toAdd,
+		suppressed, err = g.applyEndpointsQuarantine(ctx, log, ep, toRemove, toAdd,
 			quarantinedIPs, healthyActive, sliceCopies, sliceDirty)
 	}
 	if err != nil {
 		return err
 	}
-	if !executed {
+	if suppressed {
 		log.Info("sweep done", "backends", len(allIPs), "healthyActive", healthyActive,
 			"quarantined", len(quarantinedIPs))
 		return nil

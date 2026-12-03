@@ -52,7 +52,7 @@ var calicoControllersPatch = []byte(`{"spec":{"template":{"spec":{"containers":[
 // Strategic-merge patch targeting container "calico-node" by name to pin
 // IP_AUTODETECTION_METHOD=kubernetes-internal-ip so Calico binds the node's
 // declared InternalIP instead of auto-detecting neb1 (2026-11-27 cicd incident).
-var calicoNodePatch = []byte(`{"spec":{"template":{"spec":{"containers":[{"name":"calico-node","env":[{"name":"IP_AUTODETECTION_METHOD","value":"kubernetes-internal-ip"}]}]}}}}`)
+var calicoNodePatch = []byte(`{"spec":{"template":{"spec":{"containers":[{"name":"calico-node","env":[{"name":"IP_AUTODETECTION_METHOD","value":"kubernetes-internal-ip","valueFrom":null}]}]}}}}`)
 
 // onlyCalicoControllersDeployment pins the For() watch to
 // kube-system/calico-kube-controllers — the informer sees every kube-system
@@ -124,7 +124,10 @@ func (r *calicoControllersPatcher) Reconcile(ctx context.Context, _ reconcile.Re
 		Drifted:    calicoNodeNeedsPatch,
 		Patch:      calicoNodePatch,
 	}.Reconcile(ctx)
-	return mergeReconcileResults(depRes, dsRes), errors.Join(depErr, dsErr)
+	if err := errors.Join(depErr, dsErr); err != nil {
+		return ctrl.Result{}, err
+	}
+	return mergeReconcileResults(depRes, dsRes), nil
 }
 
 func mergeReconcileResults(a, b ctrl.Result) ctrl.Result {
@@ -150,7 +153,7 @@ func calicoNodeNeedsPatch(ds *appsv1.DaemonSet) bool {
 		}
 		for _, env := range c.Env {
 			if env.Name == calicoIPAutoEnvName {
-				return env.Value != calicoIPAutoEnvWant
+				return env.ValueFrom != nil || env.Value != calicoIPAutoEnvWant
 			}
 		}
 		return true

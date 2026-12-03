@@ -79,13 +79,16 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 		// The captured ref is "name" or "ns/name" — split it so the
 		// namespace the apiserver rejected is used verbatim.
 		jobRefNS, jobName := "", m[1]
-		if i := strings.LastIndex(jobName, "/"); i >= 0 {
-			jobRefNS, jobName = jobName[:i], jobName[i+1:]
+		if idx := strings.LastIndex(jobName, "/"); idx >= 0 {
+			jobRefNS, jobName = jobName[:idx], jobName[idx+1:]
 		}
-		if fm := fluxJobRefRe.FindStringSubmatch(c.Message); fm != nil {
-			// Flux's `Job/<ns>/<name>` ref is authoritative when
-			// present — it names the object the apply targeted.
-			jobRefNS, jobName = fm[1], fm[2]
+		// Only match a Flux Job/<ns>/<name> ref targeting the SAME jobName
+		// (never overwrite jobName with an earlier Job in a multi-error message, M23).
+		for _, fm := range fluxJobRefRe.FindAllStringSubmatch(c.Message, -1) {
+			if fm[2] == jobName && (jobRefNS == "" || fm[1] == jobRefNS) {
+				jobRefNS = fm[1]
+				break
+			}
 		}
 		since := c.LastTransitionTime
 		if since.IsZero() {

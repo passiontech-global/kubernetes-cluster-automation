@@ -114,6 +114,22 @@ func (s *crdConversionSweep) svcExists(svcKey, ns, name string) (missing, exists
 	if s.svcMissing[svcKey] {
 		return true, false, nil
 	}
+	if s.snap.ServiceGetErrs != nil {
+		// Check resolved Services first so a Get failure on one Service
+		// never blinds CRDs whose own backend Service resolved (M18).
+		for i := range s.snap.Services {
+			if s.snap.Services[i].Namespace == ns &&
+				s.snap.Services[i].Name == name {
+				s.svcVerdicts[svcKey] = true
+				return false, true, nil
+			}
+		}
+		if gerr := s.snap.ServiceGetErrs[svcKey]; gerr != nil {
+			return false, false, gerr
+		}
+		s.svcMissing[svcKey] = true
+		return true, false, nil
+	}
 	if s.snap.ServicesErr != nil {
 		return false, false, s.snap.ServicesErr
 	}
@@ -159,10 +175,12 @@ func (s *crdConversionSweep) evalCRDs() {
 			// Can't verify — carry this CRD's last verdict forward
 			// rather than flap; absorbed sub-failure, sweep
 			// continues. ServicesErr is one shared census failure,
-			// so meter it at most once per sweep.
+			// so meter it at most once across the snapshot (M18).
 			if !servicesErrCounted {
-				metrics.IncError(s.g.Queue)
 				servicesErrCounted = true
+				if s.snap.CountServicesErrOnce() {
+					metrics.IncError(s.g.Queue)
+				}
 			}
 			s.log.Error(err, "conversion webhook backend Service get failed",
 				"crd", crd.GetName(), "service", svcKey)

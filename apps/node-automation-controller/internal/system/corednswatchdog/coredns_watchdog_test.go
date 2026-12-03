@@ -55,10 +55,16 @@ func cdnsDeployment(replicas, ready int32, annos map[string]string) *appsv1.Depl
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "coredns",
 			Namespace:   corednsNS,
+			Generation:  1,
 			Annotations: annos,
 		},
-		Spec:   appsv1.DeploymentSpec{Replicas: &replicas},
-		Status: appsv1.DeploymentStatus{Replicas: replicas, ReadyReplicas: ready},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           replicas,
+			UpdatedReplicas:    replicas,
+			ReadyReplicas:      ready,
+		},
 	}
 }
 

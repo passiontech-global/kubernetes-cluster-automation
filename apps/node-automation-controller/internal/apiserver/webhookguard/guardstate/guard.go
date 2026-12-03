@@ -124,8 +124,13 @@ type Snapshot struct {
 	// the per-backend Services(ns).Get fan-out. A list failure is
 	// recorded like every other snapshot input: consumers degrade
 	// to their no-data verdicts.
-	Services    []corev1.Service
-	ServicesErr error
+	Services       []corev1.Service
+	ServicesErr    error
+	ServiceGetErrs map[string]error
+
+	// servicesErrCounted ensures shared ServicesErr increments the module's
+	// error counter at most once across duties sharing this Snapshot (M18).
+	servicesErrCounted bool
 
 	// readyOnce/ready/readyErr lazily cache the EndpointSlice ready
 	// census — the circuit breaker and the injector-health check
@@ -220,6 +225,7 @@ func (g *Guard) TakeSnapshot(ctx context.Context) *Snapshot {
 	// misses degrade exactly like the old absent-from-census path
 	// (name matching alone); the first GET error is recorded on
 	// ServicesErr for observability while the rest still resolve.
+	s.ServiceGetErrs = map[string]error{}
 	for key := range webhookBackendServices(s) {
 		ns, name, ok := strings.Cut(key, "/")
 		if !ok {
@@ -233,14 +239,27 @@ func (g *Guard) TakeSnapshot(ctx context.Context) *Snapshot {
 			// deleted Service. Recording it on ServicesErr would
 			// IncError every sweep and blind the missing-Service
 			// warning for every other backend.
-			if !apierrors.IsNotFound(err) && s.ServicesErr == nil {
-				s.ServicesErr = err
+			if !apierrors.IsNotFound(err) {
+				s.ServiceGetErrs[key] = err
+				if s.ServicesErr == nil {
+					s.ServicesErr = err
+				}
 			}
 			continue
 		}
 		s.Services = append(s.Services, *svc)
 	}
 	return s
+}
+
+// CountServicesErrOnce marks the shared ServicesErr as counted for error
+// metrics and returns true on the first call for this Snapshot.
+func (s *Snapshot) CountServicesErrOnce() bool {
+	if s == nil || s.servicesErrCounted {
+		return false
+	}
+	s.servicesErrCounted = true
+	return true
 }
 
 // cachedCRDs reads the CRD census from the manager's informer cache

@@ -5,6 +5,7 @@ package helmreleaseunlocker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -589,5 +590,70 @@ func TestHelmReleaseUnlockerListOptionsEconomy(t *testing.T) {
 		if rec.rv != "" || rec.limit != kube.DefaultListPageSize {
 			t.Fatalf("%s ListOptions = %+v, want quorum rv='' limit=%d", res, rec, kube.DefaultListPageSize)
 		}
+	}
+}
+
+func TestH15Helm3AnnotationAttributionAndFailClosedActiveHook(t *testing.T) {
+	// Helm 3 writes meta.helm.sh/release-name into metadata.annotations (no label).
+	dyn, secrets := stuckHRFixture()
+	annoRunning := hookJobStarted("apps", "myapp-anno-running", "myapp", time.Hour, 1)
+	annoRunning.Labels = nil
+	annoRunning.Annotations[helmReleaseNameLabel] = "myapp"
+
+	cs := kfake.NewSimpleClientset(append(secrets, annoRunning)...)
+	u := newUnlocker(cs, dyn, time.Hour, "apps/myapp")
+	if err := u.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !secretExists(t, cs, "apps", "sh.helm.release.v1.myapp.v2") {
+		t.Fatal("H15: active Helm 3 annotation-attributed hook Job did not block pending-secret delete")
+	}
+
+	// Unattributed active hook Job must also fail closed in helmUpgradeInProgress.
+	dyn2, secrets2 := stuckHRFixture()
+	unattrRunning := hookJobStarted("apps", "myapp-unattr-running", "myapp", time.Hour, 1)
+	unattrRunning.Labels = nil
+	cs2 := kfake.NewSimpleClientset(append(secrets2, unattrRunning)...)
+	u2 := newUnlocker(cs2, dyn2, time.Hour, "apps/myapp")
+	if err := u2.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !secretExists(t, cs2, "apps", "sh.helm.release.v1.myapp.v2") {
+		t.Fatal("H15: unattributed active hook Job did not fail closed")
+	}
+
+	// Failed hook Job attributed solely via metadata.annotations must be reaped.
+	dyn3, secrets3 := stuckHRFixture()
+	annoFailed := hookJob("apps", "myapp-anno-failed", "myapp", true)
+	annoFailed.Labels = nil
+	annoFailed.Annotations[helmReleaseNameLabel] = "myapp"
+	cs3 := kfake.NewSimpleClientset(append(secrets3, annoFailed)...)
+	u3 := newUnlocker(cs3, dyn3, time.Hour, "apps/myapp")
+	if err := u3.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if jobExists(t, cs3, "apps", "myapp-anno-failed") {
+		t.Fatal("H15: failed Helm 3 annotation-attributed hook Job was not reaped")
+	}
+}
+
+func TestL12SupersededSecretPruneRunsWhenHelmReleaseCRDAbsent(t *testing.T) {
+	cs := kfake.NewSimpleClientset()
+	for rev := 1; rev <= 15; rev++ {
+		_, _ = cs.CoreV1().Secrets("apps").Create(ctx,
+			helmRelSecret("apps", fmt.Sprintf("sh.helm.release.v1.app.v%d", rev), "app", rev, "superseded"),
+			metav1.CreateOptions{})
+	}
+	dyn := newDynFake()
+	dyn.PrependReactor("list", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, "")
+	})
+	u := newUnlocker(cs, dyn, 0, "")
+	if err := u.run(ctx); err != nil {
+		t.Fatalf("run with absent HelmRelease CRD must not error: %v", err)
+	}
+	secs, _ := cs.CoreV1().Secrets("apps").List(ctx, metav1.ListOptions{})
+	if len(secs.Items) >= 15 {
+		t.Fatalf("expected superseded secrets pruned despite absent HelmRelease CRD, got %d remaining", len(secs.Items))
 	}
 }

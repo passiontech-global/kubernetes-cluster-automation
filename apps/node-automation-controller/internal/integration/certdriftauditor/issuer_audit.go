@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +31,7 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 	now := a.now.Now()
 	var errs []error
 	keepSeen := map[string]bool{}
+	kindReadable := map[string]bool{}
 
 	for _, src := range []struct {
 		gvr  schema.GroupVersionResource
@@ -43,7 +45,11 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 			kube.DynamicPage(a.dyn.Resource(src.gvr)))
 		switch {
 		case err == nil:
-		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
+			kindReadable[src.kind] = true
+		case kube.IsCRDAbsent(err):
+			kindReadable[src.kind] = true
+			continue
+		case apierrors.IsForbidden(err):
 			continue
 		default:
 			errs = append(errs, fmt.Errorf("list %s: %w", src.gvr.Resource, err))
@@ -85,7 +91,10 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 		}
 	}
 
-	a.issuerFirstSeen.Prune(func(k string) bool { return keepSeen[k] })
+	a.issuerFirstSeen.Prune(func(k string) bool {
+		kind, _, _ := strings.Cut(k, "/")
+		return keepSeen[k] || !kindReadable[kind]
+	})
 	if len(errs) == 0 {
 		a.seenIssuers.Prune(metrics.CertManagerIssuerUnhealthy.DeleteLabelValues)
 	}

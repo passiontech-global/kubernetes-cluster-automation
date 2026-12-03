@@ -40,6 +40,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -112,7 +113,9 @@ func Setup(d shared.Deps) error {
 			"minReplicas", cfg.minReplicas, "nodesPerReplica", cfg.nodesPerReplica)
 		b := ctrl.NewControllerManagedBy(d.Mgr).
 			Named(d.Name).
-			For(&appsv1.Deployment{}, builder.WithPredicates(onlyMetricsServerDeployment))
+			Watches(&appsv1.Deployment{},
+				handler.EnqueueRequestsFromMapFunc(shared.SweepRequests("metrics-server-patcher-sweep")),
+				builder.WithPredicates(onlyMetricsServerDeployment))
 		// Node add/remove changes the proportional replica total; the
 		// watch is registered only while the pin is enabled — see
 		// pinnedworkload.ReplicaPin.WatchNodes.
@@ -152,6 +155,7 @@ func configFromEnv() metricsServerPatcherConfig {
 // this module only supplies the kube-system/metrics-server identity,
 // the drift check and the patch body.
 func (r *metricsServerPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.Result, error) {
+	hasLiveness, hasReadiness := false, false
 	return pinnedworkload.DeploymentSpec{
 		CS:         r.cs,
 		Reader:     r.reader,
@@ -164,17 +168,29 @@ func (r *metricsServerPatcher) Reconcile(ctx context.Context, _ reconcile.Reques
 			NodesPerReplica: r.nodesPerReplica,
 		},
 		NoDriftLog: "args/probes/resources/topology/tolerations/replicas already pinned - nothing to do",
-		Drifted:    metricsServerNeedsPatch,
-		PatchBody:  metricsServerPatchBody,
+		Drifted: func(d *appsv1.Deployment, wantReplicas int32) bool {
+			hasLiveness, hasReadiness = false, false
+			for i := range d.Spec.Template.Spec.Containers {
+				if c := &d.Spec.Template.Spec.Containers[i]; c.Name == "metrics-server" {
+					hasLiveness = c.LivenessProbe != nil
+					hasReadiness = c.ReadinessProbe != nil
+					break
+				}
+			}
+			return metricsServerNeedsPatch(d, wantReplicas)
+		},
+		PatchBody: func(wantReplicas int32) ([]byte, error) {
+			return metricsServerPatchBody(wantReplicas, hasLiveness, hasReadiness)
+		},
 	}.Reconcile(ctx)
 }
 
 // metricsServerPatchBody renders the pinned CronJob patch plus the
-// proportional .spec.replicas entry. wantReplicas<=0 returns the body
-// untouched — strategic merge then leaves the Deployment's replica
-// count alone, so disabled scaling never fights a re-enabled CPA.
-func metricsServerPatchBody(wantReplicas int32) ([]byte, error) {
-	if wantReplicas <= 0 {
+// proportional .spec.replicas entry, omitting livenessProbe/readinessProbe when
+// nil on the live container so strategic merge never creates handlerless probes
+// (422 Invalid). wantReplicas<=0 leaves spec.replicas out of the patch body.
+func metricsServerPatchBody(wantReplicas int32, hasLiveness, hasReadiness bool) ([]byte, error) {
+	if wantReplicas <= 0 && hasLiveness && hasReadiness {
 		return metricsServerPatch, nil
 	}
 	var body map[string]any
@@ -185,7 +201,24 @@ func metricsServerPatchBody(wantReplicas int32) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("metricsServerPatch missing spec object")
 	}
-	spec["replicas"] = wantReplicas
+	if wantReplicas > 0 {
+		spec["replicas"] = wantReplicas
+	}
+	if !hasLiveness || !hasReadiness {
+		tpl, _ := spec["template"].(map[string]any)
+		podSpec, _ := tpl["spec"].(map[string]any)
+		containers, _ := podSpec["containers"].([]any)
+		if len(containers) > 0 {
+			if c, ok := containers[0].(map[string]any); ok {
+				if !hasLiveness {
+					delete(c, "livenessProbe")
+				}
+				if !hasReadiness {
+					delete(c, "readinessProbe")
+				}
+			}
+		}
+	}
 	return json.Marshal(body)
 }
 

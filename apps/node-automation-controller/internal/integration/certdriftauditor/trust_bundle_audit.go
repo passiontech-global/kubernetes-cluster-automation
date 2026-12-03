@@ -74,7 +74,7 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 			// key it differently. Detected BEFORE the bundle-empty
 			// skip below: an issuer carrying only tls.crt still
 			// counts as "seen" for the skew audit.
-			for _, key := range []string{"crt.pem", "ca.crt", "tls.crt"} {
+			for _, key := range []string{"crt.pem", "tls.crt", "ca.crt"} {
 				if len(s.Data[key]) > 0 {
 					issuerPEM = s.Data[key]
 					break

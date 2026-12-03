@@ -177,19 +177,23 @@ func slicesIPs(list []*discoveryv1.EndpointSlice) []string {
 }
 
 // sliceIdxForIP picks the slice whose AddressType matches ip's family
-// (re-adds must land in the same-family slice on dual-stack clusters);
-// 0 falls back to the primary. -1 on an empty list.
+// (re-adds must land in the same-family slice on dual-stack clusters).
+// Returns -1 when list is empty or no slice matches ip's address family
+// so an IPv6 address is never appended to an IPv4 slice (or vice versa).
 func sliceIdxForIP(list []*discoveryv1.EndpointSlice, ip string) int {
 	if len(list) == 0 {
 		return -1
 	}
-	v6 := strings.Contains(ip, ":")
+	want := discoveryv1.AddressTypeIPv4
+	if strings.Contains(ip, ":") {
+		want = discoveryv1.AddressTypeIPv6
+	}
 	for i, s := range list {
-		if (s.AddressType == discoveryv1.AddressTypeIPv6) == v6 {
+		if s.AddressType == want {
 			return i
 		}
 	}
-	return 0
+	return -1
 }
 
 // ---------------------------------------------------------------------------

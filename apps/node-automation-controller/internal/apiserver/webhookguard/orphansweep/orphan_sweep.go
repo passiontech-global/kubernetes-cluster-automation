@@ -60,7 +60,9 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	haveSvc := true
 	services := map[string]bool{}
 	if snap.ServicesErr != nil {
-		metrics.IncError(g.Queue)
+		if snap.CountServicesErrOnce() {
+			metrics.IncError(g.Queue)
+		}
 		log.Info("WARN: cannot list services — skipping service check (namespace check still runs)", "error", snap.ServicesErr)
 		haveSvc = false
 	} else {
@@ -146,36 +148,38 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	failed := false
+	patched := 0
 	for _, p := range patches {
 		// SSA ping-pong defense: a Git-owned config re-asserts its
 		// webhook list every reconcile — dropping entries past the
 		// Heal-Revert-Loop threshold fights Flux (the orphans are
-		// IN Git). Skip + report; fix the source in Git.
-		if !heal.FluxPatchGate(p.cfg.Kind, p.cfg.Object, "orphansweep/"+p.cfg.Kind+"/"+p.cfg.Name, g.Now.Now()) {
-			log.Info("skip heal: Flux Heal-Revert Loop detected — orphan-entry patch deferred",
-				"kind", p.cfg.Kind, "config", p.cfg.Name)
-			continue
-		}
-		log.Info("PATCH: drop orphan entries by merge key",
-			"kind", p.cfg.Kind, "config", p.cfg.Name)
-		if _, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     g.CS,
-			Obj:    p.cfg.Object,
-			Action: "drop-orphan-webhook",
-			Now:    g.Now.Now(),
+		// IN Git). FluxKind/FluxKey run inside PatchObject after
+		// dry-run suppression so dry-run never poisons Flux history.
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:       g.CS,
+			Obj:      p.cfg.Object,
+			Action:   "drop-orphan-webhook",
+			Now:      g.Now.Now(),
+			FluxKind: p.cfg.Kind,
+			FluxKey:  "orphansweep/" + p.cfg.Kind + "/" + p.cfg.Name,
 		}, func(ctx context.Context) error {
 			return p.cfg.Patch(ctx, types.StrategicMergePatchType, p.payload)
-		}); err != nil {
+		})
+		if err != nil {
 			log.Error(err, "webhook config patch failed",
 				"kind", p.cfg.Kind, "config", p.cfg.Name)
 			failed = true
+		} else if executed {
+			patched++
+			log.Info("PATCH: drop orphan entries by merge key",
+				"kind", p.cfg.Kind, "config", p.cfg.Name)
 		}
 	}
 	if failed {
 		return errors.New("some webhook config patches failed — orphan webhooks may remain")
 	}
 	log.Info("sweep done: removed orphan webhook entries (namespace deleted)",
-		"configsPatched", len(patches))
+		"configsPatched", patched)
 	return nil
 }
 

@@ -85,9 +85,10 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 		if _, ok := j.Annotations["helm.sh/hook"]; !ok {
 			continue // not a helm hook — never ours to reap
 		}
-		if j.Labels[helmReleaseNameLabel] != release {
+		if matched, attributed := jobMatchesHelmRelease(j, release); !attributed || !matched {
 			log.Info("SKIP: helm-hook Job carries no attribution for this release — left alone",
 				"ns", ns, "job", j.Name,
+				"annoRelease", j.Annotations[helmReleaseNameLabel],
 				"labeledRelease", j.Labels[helmReleaseNameLabel], "release", release)
 			continue
 		}
@@ -102,7 +103,7 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 				"ns", ns, "job", j.Name)
 		},
 		Delete: func(ctx context.Context, j *batchv1.Job) error {
-			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
 				CS:     u.cs,
 				Obj:    j,
 				Action: "delete-failed-helm-hook-job",
@@ -117,9 +118,6 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 				}
 				return err
 			}
-			if !executed {
-				return reap.ErrSuppressed
-			}
 			if cache != nil {
 				cache.deleted[ns+"/"+j.Name] = true
 			}
@@ -132,4 +130,20 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 		OnError: reap.DeleteErrorHandler("helm-hook job",
 			func(j *batchv1.Job) string { return ns + "/" + j.Name }, nil),
 	})
+}
+
+// jobMatchesHelmRelease checks Helm 3's metadata.annotations["meta.helm.sh/release-name"]
+// first, falling back to Labels["meta.helm.sh/release-name"] and
+// Labels["app.kubernetes.io/instance"] (H15).
+func jobMatchesHelmRelease(j *batchv1.Job, release string) (matched, attributed bool) {
+	if v := j.Annotations[helmReleaseNameLabel]; v != "" {
+		return v == release, true
+	}
+	if v := j.Labels[helmReleaseNameLabel]; v != "" {
+		return v == release, true
+	}
+	if v := j.Labels["app.kubernetes.io/instance"]; v != "" {
+		return v == release, true
+	}
+	return false, false
 }

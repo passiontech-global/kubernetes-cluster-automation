@@ -57,7 +57,7 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	// accepts the new RFC3339 stamps AND the legacy unix ones still
 	// live on older objects.
 	if last, ok := kube.AnnoTime(deploy, corednsTSAnno); ok {
-		if ago := w.now.Now().Sub(last); ago < corednsCooldownS*time.Second {
+		if ago := w.now.Now().Sub(last); ago >= -time.Minute && ago < corednsCooldownS*time.Second {
 			// Legitimate skip — the cooldown IS the pacing doing its
 			// job, not a failure; no IncError (a 30m cooldown wrongly
 			// counted as a run error would page on every recovery).
@@ -65,6 +65,11 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 				"pods", suspects, "agoS", int64(ago.Seconds()), "cooldownS", corednsCooldownS)
 			return nil
 		}
+	}
+	pol := heal.ResolvePolicy(ctx, nil)
+	if heal.ObjectSelfHealMode(ctx, deploy) != "" {
+		pol.CheckDryRunAt(ctx, w.cs, deploy, "recover-stale-coredns", w.now.Now())
+		return nil
 	}
 	// Storm-gate: never evict while nodes are NotReady — eviction
 	// only slows recovery during a cluster storm.
@@ -101,12 +106,20 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	// Fleet not fully ready = a rollout is already recreating pods —
 	// check BEFORE the maintenance mutex/budget so a mid-rollout
 	// sweep never spends a heal token on a skip it already knows.
-	if deploy.Status.ReadyReplicas < deploy.Status.Replicas {
+	desired := int32(1)
+	if deploy.Spec.Replicas != nil {
+		desired = *deploy.Spec.Replicas
+	}
+	if deploy.Generation != deploy.Status.ObservedGeneration ||
+		deploy.Status.UpdatedReplicas < desired ||
+		deploy.Status.ReadyReplicas < deploy.Status.Replicas {
 		// Legitimate skip — recovery would stack on the in-flight
 		// rollout it is waiting for.
 		log.Info("SKIP recovery: coredns not fully ready",
 			"pods", suspects,
-			"ready", deploy.Status.ReadyReplicas, "replicas", deploy.Status.Replicas)
+			"generation", deploy.Generation, "observed", deploy.Status.ObservedGeneration,
+			"updated", deploy.Status.UpdatedReplicas, "ready", deploy.Status.ReadyReplicas,
+			"replicas", deploy.Status.Replicas)
 		return nil
 	}
 	// Maintenance mutex — a SECOND, different storm signal alongside
@@ -132,22 +145,19 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	if !proceed {
 		return nil
 	}
-	// Quorum guard: the rollout restart spends coredns's one
-	// per-sweep disruption slot — a sibling check deleting a
-	// coredns pod later in the sweep must defer instead of
-	// double-booking the workload mid-rollout. Denial refunds
-	// the grant (no mutation executed).
-	if !kube.TryReserveWorkloadKey(ctx,
-		corednsNS+"/Deployment/coredns") {
-		heal.RefundGrant(gateNow)
-		log.Info("SKIP restart: workload disruption slot already spent this sweep")
-		return nil
-	}
-
 	// New stamps are always RFC3339 — the unix branch of
 	// ParseAnnoTime is read-compat only.
 	stamp := gateNow.UTC().Format(time.RFC3339)
 	if nPods == 0 || len(suspects) >= nPods {
+		// Quorum guard: reserve the Deployment disruption slot ONLY on the
+		// whole-fleet rollout path; partial pod eviction below delegates slot
+		// reservation per pod inside heal.EvictPodNotFound -> EvictPod.
+		deployKey := corednsNS + "/Deployment/coredns"
+		if !kube.TryReserveWorkloadKey(ctx, deployKey) {
+			pol.RefundGrant(gateNow)
+			log.Info("SKIP restart: workload disruption slot already spent this sweep")
+			return nil
+		}
 		// Whole fleet stale (or empty pod list) — restart the
 		// Deployment once; a short outage beats stale answers. Both
 		// stamps land in ONE merge doc on the same object: the
@@ -163,6 +173,8 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		// (metadata-only — it does not roll pods).
 		var doc map[string]any
 		if err := json.Unmarshal(kube.RestartTemplatePatch(gateNow), &doc); err != nil {
+			kube.ReleaseWorkloadKey(ctx, deployKey)
+			pol.RefundGrant(gateNow)
 			return fmt.Errorf("render restart patch: %w", err)
 		}
 		doc["metadata"] = map[string]any{
@@ -170,6 +182,8 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		}
 		patch, err := json.Marshal(doc)
 		if err != nil {
+			kube.ReleaseWorkloadKey(ctx, deployKey)
+			pol.RefundGrant(gateNow)
 			return err
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -184,9 +198,11 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 			return perr
 		})
 		if err != nil {
+			kube.ReleaseWorkloadKey(ctx, deployKey)
 			return fmt.Errorf("rollout-restart patch deployment %s/coredns: %w", corednsNS, err)
 		}
 		if !executed {
+			kube.ReleaseWorkloadKey(ctx, deployKey)
 			return nil
 		}
 	} else {
@@ -287,10 +303,10 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		// still evaluate the stamp before returning the error so a
 		// fully-delivered pass is cooled down.
 		if deleted == 0 {
+			pol.RefundGrant(gateNow)
 			if evictErr != nil {
 				return evictErr
 			}
-			heal.RefundGrant(gateNow)
 			log.Info("sweep done: no stale pod deleted (all already gone)", "pods", suspects)
 			return nil
 		}
@@ -326,12 +342,19 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	return nil
 }
 
-// loopNodeRemediationHold reports whether the pod's node is inside a
-// node-host-agent L1 self-heal window. recoverLoopCrashPods uses a raw
-// UID-delete (the pause sandbox must go, which an Eviction cannot
-// guarantee), so it must perform the L1↔L3 yield itself — the hold
-// check inside heal.EvictPod is not on this path.
-func (w *coreDNSWatchdog) loopNodeRemediationHold(ctx context.Context, nodeName string) (bool, error) {
+// loopPodRemediationHold reports whether the pod or its node is inside a
+// node-host-agent L1 self-heal window (Signal-1 pod annotation + node
+// annotation/condition). recoverLoopCrashPods uses a raw UID-delete (the
+// pause sandbox must go, which an Eviction cannot guarantee), so it must
+// perform the L1↔L3 yield itself — the hold check inside heal.EvictPod is not
+// on this path.
+func (w *coreDNSWatchdog) loopPodRemediationHold(ctx context.Context, pod *corev1.Pod, nodeName string, now time.Time) (bool, error) {
+	if pod != nil {
+		if t, ok := kube.AnnoTime(pod, nodecond.AnnoLastPodHealedAt); ok &&
+			now.Sub(t) >= -time.Minute && now.Sub(t) < nodecond.LocalRemediationLease {
+			return true, nil
+		}
+	}
 	if nodeName == "" {
 		return false, nil // unscheduled — no agent to race
 	}
@@ -342,7 +365,6 @@ func (w *coreDNSWatchdog) loopNodeRemediationHold(ctx context.Context, nodeName 
 	if err != nil {
 		return false, err // "cannot verify" fails closed
 	}
-	now := w.now.Now()
 	if until, ok := kube.ParseAnnoTime(
 		node.Annotations[nodecond.AnnoLocalRemediationUntil]); ok && until.After(now) {
 		return true, nil
@@ -379,6 +401,11 @@ func (w *coreDNSWatchdog) recoverLoopCrashPodsWithPods(ctx context.Context, loop
 	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get deployment %s/coredns: %w", corednsNS, err)
+	}
+	pol := heal.ResolvePolicy(ctx, nil)
+	if heal.ObjectSelfHealMode(ctx, deploy) != "" {
+		pol.CheckDryRunAt(ctx, w.cs, deploy, "delete-loop-coredns-pod", w.now.Now())
+		return nil
 	}
 	desired := int32(1)
 	if deploy.Spec.Replicas != nil {
@@ -439,6 +466,13 @@ loopPods:
 				"cap", evictCap, "deleted", deleted, "remaining", len(loopPods)-deleted)
 			break
 		}
+		pod := podMap[name]
+		if pod == nil {
+			pod = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: corednsNS, UID: podUID[name]},
+				Spec:       corev1.PodSpec{NodeName: loopNode[name]},
+			}
+		}
 		// Node-keyed, NOT UID-keyed: a delete recreates the pod with
 		// a new UID, so a UID stamp could never pace the next crash.
 		nodeName := loopNode[name]
@@ -446,7 +480,7 @@ loopPods:
 		if w.podHeals.CooledDown(coolKey, corednsCooldownS*time.Second, gateNow) {
 			continue
 		}
-		held, holdErr := w.loopNodeRemediationHold(ctx, nodeName)
+		held, holdErr := w.loopPodRemediationHold(ctx, pod, nodeName, gateNow)
 		if holdErr != nil {
 			delErr = fmt.Errorf("check L1 local remediation on node %s: %w", nodeName, holdErr)
 			break
@@ -456,18 +490,15 @@ loopPods:
 				"pod", corednsNS+"/"+name, "node", nodeName)
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(w.queue, coolKey, gateNow); !allowed {
+		if allowed, reason := pol.TryAcquireTarget(w.queue, coolKey, gateNow); !allowed {
 			log.Info("DEFER: loop heal target circuit open — pod delete skipped",
 				"pod", corednsNS+"/"+name, "node", nodeName, "reason", reason)
 			continue
 		}
-		pod := podMap[name]
-		if pod == nil {
-			pod = &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: corednsNS, UID: podUID[name]},
-				Spec:       corev1.PodSpec{NodeName: nodeName},
-			}
+		if w.loopHealedKeys == nil {
+			w.loopHealedKeys = map[string]bool{}
 		}
+		w.loopHealedKeys[coolKey] = true
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 			CS:     w.cs,
 			Obj:    pod,
@@ -479,7 +510,7 @@ loopPods:
 		})
 		switch {
 		case err == nil && !executed:
-			heal.RefundTarget(w.queue, coolKey, gateNow)
+			pol.RefundTarget(w.queue, coolKey, gateNow)
 			continue
 		case apierrors.IsNotFound(err), apierrors.IsConflict(err):
 			// Already gone, or a concurrent controller changed the
@@ -487,7 +518,7 @@ loopPods:
 			// delete. Both are benign races, not heal failures —
 			// refund the per-target circuit strike so races cannot
 			// prematurely trip the breaker.
-			heal.RefundTarget(w.queue, coolKey, gateNow)
+			pol.RefundTarget(w.queue, coolKey, gateNow)
 			continue
 		case err != nil:
 			delErr = fmt.Errorf("delete loop-crashing coredns pod %s/%s: %w", corednsNS, name, err)
@@ -498,10 +529,10 @@ loopPods:
 		log.Info("ACTION: deleted CrashLoopBackOff plugin/loop coredns pod", "pod", corednsNS+"/"+name)
 	}
 	if deleted == 0 {
+		pol.RefundGrant(gateNow)
 		if delErr != nil {
 			return delErr
 		}
-		heal.RefundGrant(gateNow)
 	}
 	return delErr
 }

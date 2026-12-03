@@ -44,6 +44,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -131,6 +133,13 @@ type coreDNSWatchdog struct {
 	// keyed by UID (a recreated pod arrives under a new UID and is
 	// judged on fresh evidence, not this stamp).
 	podHeals state.CooldownSet
+	// logScanMu guards lastLogScanTS across boundedForEach log probes.
+	logScanMu     sync.Mutex
+	lastLogScanTS map[string]time.Time
+	// loopHealedKeys tracks loop-node/* keys acquired on the TargetBreaker so
+	// recovery resets them via RecordTargetHealthy once pods stabilize.
+	loopHealedKeys map[string]bool
+	census         *kube.SharedCensus
 	// fqdnMu guards the layer-2 probe-target cache below — runs are
 	// serialized by the periodic loop, but the probe seams make a
 	// concurrent caller possible and the guard is one mutex.
@@ -180,6 +189,7 @@ func newCoreDNSWatchdog(d shared.Deps) *coreDNSWatchdog {
 		http:    &http.Client{Timeout: 5 * time.Second, Transport: hosthttpx.PooledTransport(16, nil)},
 		queue:   d.Name,
 		now:     shared.SystemClock,
+		census:  d.Census,
 	}
 	w.nodeReader = d.CachedClient()
 	if kube.KubeSystemPodInformerEnabled() {
@@ -213,8 +223,9 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	podItems, err := kube.ListPodsCached(ctx, w.podReader, w.cs,
 		corednsNS, corednsPodLabelSelector)
 	if err != nil {
-		// Inconclusive — the next minute's run re-evaluates; returning
-		// nil avoids an error/retry hot loop on API flaps.
+		// Inconclusive — record an error metric on the queue while still
+		// returning nil so the next minute's periodic sweep re-evaluates cleanly.
+		metrics.IncError(w.queue)
 		log.Info("ABORT: cannot list coredns pods (API flap) — inconclusive", "error", err)
 		return nil
 	}
@@ -311,6 +322,13 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 			slices.Sort(loopSuspects)
 			loopErr = w.recoverLoopCrashPodsWithPods(ctx, loopSuspects, loopUID, loopNode, loopPodMap, totalPods)
 		}
+		activeLoopKeys := map[string]bool{}
+		for _, name := range loopSuspects {
+			activeLoopKeys["loop-node/"+loopNode[name]] = true
+		}
+		w.resetHealthyLoopTargets(ctx, activeLoopKeys)
+	} else {
+		w.resetHealthyLoopTargets(ctx, nil)
 	}
 	crashLoopPods = nil
 	// Prune streaks of pods that vanished (recreates change names).
@@ -322,6 +340,13 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		_, ok := podIP[name]
 		return ok
 	})
+	w.logScanMu.Lock()
+	for name := range w.lastLogScanTS {
+		if _, ok := podIP[name]; !ok {
+			delete(w.lastLogScanTS, name)
+		}
+	}
+	w.logScanMu.Unlock()
 	// podHeals entries older than the cooldown can never gate a
 	// delete again — prune them so the map only tracks live keys.
 	w.podHeals.PruneExpired(w.now.Now(), corednsCooldownS*time.Second)
@@ -475,4 +500,17 @@ func podInCrashLoopBackOff(p *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+func (w *coreDNSWatchdog) resetHealthyLoopTargets(ctx context.Context, active map[string]bool) {
+	if len(w.loopHealedKeys) == 0 {
+		return
+	}
+	pol := heal.ResolvePolicy(ctx, nil)
+	for k := range w.loopHealedKeys {
+		if !active[k] {
+			pol.RecordTargetHealthy(w.queue, k)
+			delete(w.loopHealedKeys, k)
+		}
+	}
 }

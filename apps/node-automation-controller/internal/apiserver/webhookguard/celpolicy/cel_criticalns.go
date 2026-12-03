@@ -85,14 +85,6 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 				emitExposed()
 				continue
 			}
-			if !heal.FluxPatchGate(p.Kind, p.Object, gateKey, now) {
-				heal.RefundGrant(now)
-				log.Info("skip heal: Flux Heal-Revert Loop detected — CEL critical-NS exclusion patch deferred",
-					"kind", p.Kind, "policy", p.Name)
-				emitExposed()
-				continue
-			}
-
 			payload, err := json.Marshal(map[string]any{
 				"spec": map[string]any{
 					"matchConstraints": map[string]any{
@@ -117,6 +109,8 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 				Action:        "patch-cel-critical-ns",
 				Now:           now,
 				BudgetGranted: true,
+				FluxKind:      p.Kind,
+				FluxKey:       gateKey,
 			}, func(ctx context.Context) error {
 				var perr error
 				patched, perr = p.patchFn(ctx, payload)

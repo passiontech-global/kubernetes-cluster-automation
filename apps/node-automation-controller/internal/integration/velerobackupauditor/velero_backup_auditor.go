@@ -296,6 +296,7 @@ type veleroBackupAuditor struct {
 	seenStuckRestore state.GaugeLedger[pausedKey]
 	restoreEventSent state.CooldownSet
 	restoreHealed    state.CooldownSet
+	restoreTargetKey string
 	// pvbHealed: "<ns>/<name>" -> last wedged-PVB cleanup time —
 	// the per-object cooldown that stops a still-broken node-agent
 	// from being delete-looped every sweep.

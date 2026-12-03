@@ -49,7 +49,10 @@ func hashLabelValue(s string) uint64 {
 }
 
 func (p *securityLabelProfiler) observe(id *unstructured.Unstructured) {
-	sec, _ := k8smeta.NestedStringMap(id.Object, "spec", "security-labels")
+	sec, found := k8smeta.NestedStringMap(id.Object, "security-labels")
+	if !found {
+		sec, _ = k8smeta.NestedStringMap(id.Object, "spec", "security-labels")
+	}
 	if len(sec) == 0 {
 		return
 	}

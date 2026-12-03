@@ -329,7 +329,9 @@ func corpusHasToken(corpus, token string) bool {
 			return false
 		}
 		idx := start + rel
-		if idx == 0 || isTokenBoundary(corpus[idx-1]) {
+		end := idx + len(token)
+		if (idx == 0 || isTokenBoundary(corpus[idx-1])) &&
+			(end == len(corpus) || isTokenTrailBoundary(corpus[end])) {
 			return true
 		}
 		start = idx + 1
@@ -343,4 +345,9 @@ func corpusHasToken(corpus, token string) bool {
 // "<group>") keep their quotes after lowercasing.
 func isTokenBoundary(b byte) bool {
 	return b == ' ' || b == '\n' || b == '"'
+}
+
+func isTokenTrailBoundary(b byte) bool {
+	return b == ' ' || b == '\n' || b == '\t' || b == '"' || b == '\'' ||
+		b == ':' || b == ',' || b == ';' || b == ')' || b == ']'
 }

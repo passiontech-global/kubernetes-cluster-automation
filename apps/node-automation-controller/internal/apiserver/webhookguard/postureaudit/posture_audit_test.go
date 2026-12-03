@@ -399,3 +399,63 @@ func TestPostureAuditMWCVWCSameWebhookNameNoCollision(t *testing.T) {
 		t.Fatalf("expected VWC v-hook series intact, got %v", v)
 	}
 }
+
+func TestM17PostureAuditSoleServiceGetErrorCarriesNamespace(t *testing.T) {
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "sole-vwc"},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:          "sole.example.com",
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "sole-ns", Name: "sole-svc"},
+			},
+		}},
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sole-ns", Name: "sole-svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "sole"}},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sole-ns", Name: "sole-dep"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "sole"}},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "sole"}}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(vwc, svc, dep)
+	var failSvcGet bool
+	cs.PrependReactor("get", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failSvcGet {
+			return true, nil, errors.New("transient service get error")
+		}
+		return false, nil, nil
+	})
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		"sole.example.com", "sole-ns", "Deployment/sole-dep", reasonReplicasLT2)); v != 1 {
+		t.Fatalf("Sweep 1 expected risk=1, got %v", v)
+	}
+
+	// Sweep 2: the sole webhook Service in sole-ns fails Get; series must carry forward.
+	failSvcGet = true
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err == nil {
+		t.Fatal("expected error when sole Service Get fails")
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		"sole.example.com", "sole-ns", "Deployment/sole-dep", reasonReplicasLT2)); v != 1 {
+		t.Fatalf("expected sole-ns series carried on sole Service Get error, got %v", v)
+	}
+}
