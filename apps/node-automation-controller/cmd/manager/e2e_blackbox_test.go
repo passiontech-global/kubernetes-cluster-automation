@@ -44,17 +44,49 @@ const (
 	e2eLeaseName      = "node-automation-controller.passiontech.dev"
 )
 
-func TestE2EManager(t *testing.T) {
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go toolchain not found in PATH")
-	}
+var (
+	sharedManagerOnce sync.Once
+	sharedManagerPath string
+	sharedManagerSkip string
+	sharedManagerErr  error
+)
 
-	binPath := filepath.Join(t.TempDir(), "manager")
-	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, ".")
-	buildCmd.Env = os.Environ()
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("compile manager binary: %v\n%s", err, out)
+// sharedManagerBinary compiles ./cmd/manager once per test binary invocation so
+// TestE2EManager and TestE2ERequirements share the same compiled executable.
+func sharedManagerBinary(t *testing.T) string {
+	t.Helper()
+	sharedManagerOnce.Do(func() {
+		if _, err := exec.LookPath("go"); err != nil {
+			sharedManagerSkip = "go toolchain not found in PATH"
+			return
+		}
+		dir, err := os.MkdirTemp("", "nac-e2e-manager-*")
+		if err != nil {
+			sharedManagerErr = fmt.Errorf("create temp dir for manager binary: %w", err)
+			return
+		}
+		binPath := filepath.Join(dir, "manager")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, ".")
+		buildCmd.Env = os.Environ()
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			sharedManagerErr = fmt.Errorf("compile manager binary: %w\n%s", err, out)
+			return
+		}
+		sharedManagerPath = binPath
+	})
+	if sharedManagerSkip != "" {
+		t.Skip(sharedManagerSkip)
 	}
+	if sharedManagerErr != nil {
+		t.Fatalf("%v", sharedManagerErr)
+	}
+	return sharedManagerPath
+}
+
+func TestE2EManager(t *testing.T) {
+	binPath := sharedManagerBinary(t)
 
 	t.Run("CLI/Version", func(t *testing.T) {
 		stdout, stderr, code := runManagerOnce(t, binPath, 10*time.Second, nil, "-version")

@@ -21,8 +21,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strconv"
@@ -55,14 +53,9 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 )
 
-// TestE2ERequirements compiles ./cmd/manager once and runs all four E2E tiers.
+// TestE2ERequirements reuses the shared compiled ./cmd/manager binary and runs all four E2E tiers.
 func TestE2ERequirements(t *testing.T) {
-	binPath := filepath.Join(t.TempDir(), "manager")
-	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, ".")
-	buildCmd.Env = os.Environ()
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("compile manager binary: %v\n%s", err, out)
-	}
+	binPath := sharedManagerBinary(t)
 
 	sem := make(chan struct{}, min(max(goruntime.GOMAXPROCS(0), 2), 8))
 

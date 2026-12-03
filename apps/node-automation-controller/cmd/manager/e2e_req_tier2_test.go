@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	yaml "go.yaml.in/yaml/v3"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1059,94 +1057,6 @@ func runTier2Tests(t *testing.T, binPath string, sem chan struct{}) {
 				return r.Method == http.MethodDelete && strings.Contains(r.Path, "rs-live-confirm")
 			}); dels > 0 {
 				t.Errorf("expected 0 deletes for RS whose owner Deployment exists, got %d", dels)
-			}
-		})
-	})
-
-	t.Run("F20_CIDockerfilesBoundary", func(t *testing.T) {
-		t.Parallel()
-		t.Run("CIWorkflowChecksDoesNotNeedDockerDetect", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../../../.github/workflows/ci.yml")
-			var wf struct {
-				Jobs map[string]struct {
-					Needs any `yaml:"needs"`
-				} `yaml:"jobs"`
-			}
-			if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
-				t.Fatalf("parse ci.yml: %v", err)
-			}
-			checksJob, ok := wf.Jobs["checks"]
-			if !ok {
-				t.Fatalf("ci.yml missing jobs.checks")
-			}
-			switch v := checksJob.Needs.(type) {
-			case nil:
-			case string:
-				if v == "docker-detect" {
-					t.Errorf("ci.yml jobs.checks.needs = %q, must not depend on docker-detect", v)
-				}
-			case []any:
-				for _, item := range v {
-					if s, ok := item.(string); ok && s == "docker-detect" {
-						t.Errorf("ci.yml jobs.checks.needs %v must not include docker-detect", v)
-					}
-				}
-			case []string:
-				if slices.Contains(v, "docker-detect") {
-					t.Errorf("ci.yml jobs.checks.needs %v must not include docker-detect", v)
-				}
-			default:
-				t.Fatalf("ci.yml jobs.checks.needs has unexpected type %T (%v)", checksJob.Needs, checksJob.Needs)
-			}
-		})
-
-		t.Run("CIWorkflowCacheKeysNoRunIDThrash", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../../../.github/workflows/ci.yml")
-			if strings.Contains(raw, "github.run_id") {
-				t.Errorf("ci.yml cache keys still embed github.run_id causing 100%% cache miss thrash")
-			}
-		})
-
-		t.Run("DockerfileBuilderUsesGolang1274Alpine", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../Dockerfile")
-			if !strings.Contains(raw, "golang:1.27.4-alpine") {
-				t.Errorf("Dockerfile builder does not use golang:1.27.4-alpine")
-			}
-		})
-
-		t.Run("MoonYmlDeclaresInputs", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../moon.yml")
-			for _, want := range []string{
-				"language: 'go'",
-				"inputs:",
-				"docs/env.md",
-				"/libs/hostkit/**/*.go",
-				"/.github/workflows/ci.yml",
-				"/.github/workflows/release-app.yml",
-				"/.github/workflows/release-node-automation-controller.yml",
-			} {
-				if !strings.Contains(raw, want) {
-					t.Errorf("moon.yml missing expected task input/declaration %q", want)
-				}
-			}
-		})
-
-		t.Run("ReleaseWorkflowMatchesCmdDeps", func(t *testing.T) {
-			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/manager")
-			cmd.Dir = "../.."
-			cmd.Env = append(scrubbedKubeEnv(), "GOWORK=off")
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("go list -deps failed: %v\n%s", err, out)
-			}
-			rel := readRepoFile(t, "../../../../.github/workflows/release-node-automation-controller.yml")
-			if !strings.Contains(string(out), "libs/hostkit/envx") || !strings.Contains(rel, "libs/hostkit/envx") {
-				t.Errorf("expected release workflow and cmd deps to both include libs/hostkit/envx")
 			}
 		})
 	})

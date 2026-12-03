@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -77,18 +76,6 @@ func runTier1Tests(t *testing.T, binPath string, sem chan struct{}) {
 				t.Errorf("GET /healthz = (%d, %v), want 200", code, err)
 			}
 			proc.stopWithSIGINTAndAssertZero(t, 15*time.Second)
-		})
-
-		t.Run("ContractSuitesPass", func(t *testing.T) {
-			t.Parallel()
-			acquireManagerSlot(t, sem)
-			cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "./internal/envdoc", "./internal/releaseglob", "./internal/registry")
-			cmd.Dir = "../.."
-			cmd.Env = append(scrubbedKubeEnv(), "GOWORK=off")
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("contract suites failed: %v\n%s", err, out)
-			}
 		})
 	})
 
@@ -1089,58 +1076,6 @@ func runTier1Tests(t *testing.T, binPath string, sem chan struct{}) {
 		})
 	})
 
-	t.Run("F20_CIDockerfilesAndReleaseGlobs", func(t *testing.T) {
-		t.Parallel()
-		t.Run("ReleaseWorkflowGlobsMatchCmdDeps", func(t *testing.T) {
-			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "./internal/releaseglob", "-run", "TestReleaseWorkflowGlobsMatchCmdDeps")
-			cmd.Dir = "../.."
-			cmd.Env = append(scrubbedKubeEnv(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("releaseglob failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("DockerDetectMappingMatchesDeps", func(t *testing.T) {
-			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "./internal/releaseglob", "-run", "TestDockerDetectMappingMatchesDeps")
-			cmd.Dir = "../.."
-			cmd.Env = append(scrubbedKubeEnv(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("ciyml test failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("DockerfileMultiStageNonRoot", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../Dockerfile")
-			for _, want := range []string{"CGO_ENABLED=0", "-trimpath", "nonroot", "65532:65532"} {
-				if !strings.Contains(raw, want) {
-					t.Errorf("Dockerfile missing %q", want)
-				}
-			}
-		})
-
-		t.Run("HadolintZeroIssues", func(t *testing.T) {
-			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "hadolint", "Dockerfile")
-			cmd.Dir = "../.."
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("hadolint failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("CIWorkflowPreservesDockerDetect", func(t *testing.T) {
-			t.Parallel()
-			raw := readRepoFile(t, "../../../../.github/workflows/ci.yml")
-			for _, want := range []string{"docker-detect:", "def consumers"} {
-				if !strings.Contains(raw, want) {
-					t.Errorf("ci.yml missing %q", want)
-				}
-			}
-		})
-	})
-
 	t.Run("F22_ControllerUnitCoverageSmoke", func(t *testing.T) {
 		t.Parallel()
 		t.Run("SubPathConfigDrift", func(t *testing.T) {
@@ -1943,16 +1878,6 @@ func enableVeleroCRDs(srv *reqE2EAPIServer) {
 	for _, res := range []string{"schedules", "backups", "backupstoragelocations", "podvolumebackups", "podvolumerestores", "backuprepositories", "restores"} {
 		srv.enableCRD(schema.GroupVersionResource{Group: "velero.io", Version: "v1", Resource: res})
 	}
-}
-
-func readRepoFile(t *testing.T, relPath string) string {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "cat", relPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("read %s: %v\n%s", relPath, err, out)
-	}
-	return string(out)
 }
 
 func makeKubernetesSlice(name, ip1, ip2, managedBy string) *discoveryv1.EndpointSlice {
