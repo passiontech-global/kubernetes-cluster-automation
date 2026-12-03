@@ -50,7 +50,10 @@ type Config struct {
 	Password     string
 	WebhookToken string // CI_WEBHOOK_TOKEN, sent as webhook_token=…
 
-	// HTTP is the client used for ATC calls; nil -> default 15s-timeout client.
+	// HTTP is the client used for ATC calls; nil -> default 15s-timeout
+	// same-origin client. When CheckRedirect is nil, NewClient shallow-copies
+	// it with httpx.SameOriginRedirectPolicy so tokens/auth cannot replay
+	// cross-origin.
 	HTTP *http.Client
 
 	// IndexTTL bounds how long the resource index is served from
@@ -80,7 +83,8 @@ type Config struct {
 // its configuration is immutable after construction, isolated from the
 // runtime cache and synchronization state below.
 type Client struct {
-	cfg Config
+	cfg  Config
+	http *http.Client
 
 	// Precomputed URL prefixes derived from cfg in NewClient so
 	// CheckWebhook and getJSON never re-parse BaseURL or re-escape
@@ -180,8 +184,21 @@ func NewClient(cfg Config) (*Client, error) {
 
 	cfg.BaseURL = base
 	safe := stripBaseURLUserinfo(base)
+	baseURL := *u
+	baseURL.User = nil
+	var hc *http.Client
+	if cfg.HTTP == nil {
+		hc = httpx.NewSameOriginClient(&baseURL, 15*time.Second, 32)
+	} else if cfg.HTTP.CheckRedirect == nil {
+		cloned := *cfg.HTTP
+		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(&baseURL)
+		hc = &cloned
+	} else {
+		hc = cfg.HTTP
+	}
 	return &Client{
 		cfg:               cfg,
+		http:              hc,
 		cachedSafeBaseURL: safe,
 		cachedTrimmedBase: strings.TrimRight(safe, "/"),
 		cachedTeamPrefix:  "/api/v1/teams/" + url.PathEscape(cfg.Team) + "/",
@@ -232,10 +249,10 @@ func (c *Client) Team() string {
 // CloseIdleConnections closes idle connections on the client's
 // configured HTTP transport, if any.
 func (c *Client) CloseIdleConnections() {
-	if c == nil || c.cfg.HTTP == nil {
+	if c == nil || c.http == nil {
 		return
 	}
-	c.cfg.HTTP.CloseIdleConnections()
+	c.http.CloseIdleConnections()
 }
 
 func (c *Client) safeBaseURL() string { return c.SafeBaseURL() }
@@ -259,15 +276,11 @@ func SameOriginRedirectPolicy(base string) func(*http.Request, []*http.Request) 
 	return httpx.SameOriginRedirectPolicy(bu)
 }
 
-var defaultHTTPClient = &http.Client{
-	Timeout: 15 * time.Second,
-}
-
 func (c *Client) httpClient() *http.Client {
-	if c.cfg.HTTP != nil {
-		return c.cfg.HTTP
+	if c.http != nil {
+		return c.http
 	}
-	return defaultHTTPClient
+	return c.cfg.HTTP
 }
 
 func (c *Client) ttl() time.Duration {

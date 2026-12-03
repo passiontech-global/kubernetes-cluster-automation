@@ -332,14 +332,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Signature verified, payload parsed and actionable — deduplicate
-	// strictly post-HMAC and before accept() touches the index or spawns
-	// fan-out.
-	if h.isDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
+	// Signature verified, payload parsed and actionable — fast-path
+	// already-accepted duplicates (read-only HasFresh) before touching
+	// the index. Marking rawGUID happens inside accept() only after
+	// EnsureIndex succeeds so a 502 on cold-start/ATC outage does not
+	// drop GitHub's retry as a duplicate.
+	if h.isKnownDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
 		return
 	}
 
 	// Signature verified, payload parsed and actionable — hand the
 	// delivery to the index/match/fan-out half (dispatch.go).
-	h.accept(w, r, delivery, event, eventMetric, wantType, p)
+	h.accept(w, r, delivery, rawGUID, event, eventMetric, wantType, p)
 }

@@ -131,15 +131,35 @@ func writeSkipped(w http.ResponseWriter, reason string) {
 	}, json.Deterministic(true))
 }
 
-// isDuplicateDelivery runs post-HMAC delivery deduplication when
-// configured. It returns true (and writes an idempotent 200 response
-// plus metrics/log) when rawGUID has already been seen within TTL.
+// isDuplicateDelivery runs post-HMAC delivery deduplication and records
+// rawGUID when unseen. It returns true (and writes an idempotent 200
+// response plus metrics/log) when rawGUID has already been seen within TTL.
 func (h *Handler) isDuplicateDelivery(w http.ResponseWriter, r *http.Request,
 	delivery, rawGUID, event, eventMetric string) bool {
+	return h.checkDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric, true)
+}
+
+// isKnownDuplicateDelivery performs a read-only TTL check without
+// recording rawGUID, letting already-accepted duplicates fast-path
+// before EnsureIndex while avoiding poisoning dedup on 502 retries.
+func (h *Handler) isKnownDuplicateDelivery(w http.ResponseWriter, r *http.Request,
+	delivery, rawGUID, event, eventMetric string) bool {
+	return h.checkDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric, false)
+}
+
+func (h *Handler) checkDuplicateDelivery(w http.ResponseWriter, r *http.Request,
+	delivery, rawGUID, event, eventMetric string, mark bool) bool {
 	if h.deduper == nil || rawGUID == "" {
 		return false
 	}
-	if !h.deduper.SeenOrMark(rawGUID, h.now()) {
+	now := h.now()
+	var seen bool
+	if mark {
+		seen = h.deduper.SeenOrMark(rawGUID, now)
+	} else {
+		seen = h.deduper.HasFresh(rawGUID, now)
+	}
+	if !seen {
 		return false
 	}
 	deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()

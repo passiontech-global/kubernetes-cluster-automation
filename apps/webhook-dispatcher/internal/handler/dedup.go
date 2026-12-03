@@ -3,7 +3,6 @@
 package handler
 
 import (
-	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -12,15 +11,15 @@ import (
 // DeliveryDeduper checks and records authenticated GitHub delivery GUIDs
 // within a TTL window. SeenOrMark returns true if guid was already
 // observed (duplicate) and false if guid is new (and now marked).
+// HasFresh performs a read-only check without recording guid.
 type DeliveryDeduper interface {
 	SeenOrMark(guid string, now time.Time) bool
+	HasFresh(guid string, now time.Time) bool
 }
 
 type ttlDeliveryDeduper struct {
-	mu        sync.Mutex
-	ttl       time.Duration
-	lastPrune time.Time
-	set       ledger.TimedSeenSet
+	ttl time.Duration
+	set ledger.TimedSeenSet
 }
 
 // NewDeliveryDeduper returns a bounded TTL DeliveryDeduper when ttl > 0,
@@ -45,19 +44,18 @@ func (d *ttlDeliveryDeduper) SeenOrMark(guid string, now time.Time) bool {
 	if d == nil || guid == "" {
 		return false
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.lastPrune.IsZero() {
-		d.lastPrune = now
-	} else if now.Sub(d.lastPrune) >= d.ttl || d.lastPrune.Sub(now) > time.Minute {
-		d.set.PruneExpired(now, d.ttl)
-		d.lastPrune = now
+	return !d.set.AddWithPrune(guid, now)
+}
+
+// HasFresh reports whether guid was already seen within the configured
+// TTL without recording guid if absent. Empty GUIDs always return false.
+func (d *ttlDeliveryDeduper) HasFresh(guid string, now time.Time) bool {
+	if d == nil || guid == "" || d.ttl <= 0 {
+		return false
 	}
-	return !d.set.Add(guid, now)
+	return d.set.HasFresh(guid, now, d.ttl)
 }
 
 func (d *ttlDeliveryDeduper) len() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	return d.set.Len()
 }

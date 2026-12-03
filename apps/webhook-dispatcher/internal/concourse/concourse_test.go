@@ -588,4 +588,76 @@ func TestClientHTTPClientFallbackHasNonZeroTimeout(t *testing.T) {
 	if hc.Timeout <= 0 {
 		t.Fatalf("httpClient().Timeout = %v, want > 0", hc.Timeout)
 	}
+	if hc.CheckRedirect == nil {
+		t.Fatalf("httpClient().CheckRedirect = nil, want same-origin policy")
+	}
+}
+
+func TestClientEnforcesSameOriginRedirectWithoutExplicitPolicy(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+			t.Parallel()
+			evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				t.Errorf("cross-origin %d redirect followed to %s (query=%q auth=%q body=%q)",
+					code, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), string(body))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer evil.Close()
+
+			atc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target := evil.URL + "/captured"
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				http.Redirect(w, r, target, code)
+			}))
+			defer atc.Close()
+
+			// 1. Default HTTP client (Config.HTTP == nil).
+			cDefault := mustNewClient(t, Config{
+				BaseURL:      atc.URL,
+				Team:         "main",
+				User:         "admin",
+				Password:     "supersecret-pass",
+				WebhookToken: "whtok-secret",
+			})
+			if st, err := cDefault.CheckWebhook(t.Context(), Resource{Pipeline: "p", Name: "r"}); st != 0 || err == nil {
+				t.Fatalf("CheckWebhook(default HTTP) = (%d, %v), want error", st, err)
+			} else if strings.Contains(err.Error(), "whtok-secret") {
+				t.Fatalf("CheckWebhook error leaked token: %v", err)
+			}
+			var out []any
+			if err := cDefault.getJSON(t.Context(), "/api/v1/teams/main/pipelines", &out); err == nil {
+				t.Fatal("getJSON(default HTTP) followed cross-origin redirect")
+			} else if strings.Contains(err.Error(), "supersecret-pass") {
+				t.Fatalf("getJSON error leaked password: %v", err)
+			}
+
+			// 2. Caller-provided *http.Client with CheckRedirect == nil (must not mutate caller's client).
+			callerHC := &http.Client{Timeout: 5 * time.Second}
+			cCaller := mustNewClient(t, Config{
+				BaseURL:      atc.URL,
+				Team:         "main",
+				User:         "admin",
+				Password:     "supersecret-pass",
+				WebhookToken: "whtok-secret",
+				HTTP:         callerHC,
+			})
+			if callerHC.CheckRedirect != nil {
+				t.Fatal("NewClient mutated caller's *http.Client.CheckRedirect")
+			}
+			if st, err := cCaller.CheckWebhook(t.Context(), Resource{Pipeline: "p", Name: "r"}); st != 0 || err == nil {
+				t.Fatalf("CheckWebhook(caller HTTP) = (%d, %v), want error", st, err)
+			}
+			if err := cCaller.getJSON(t.Context(), "/api/v1/teams/main/pipelines", &out); err == nil {
+				t.Fatal("getJSON(caller HTTP) followed cross-origin redirect")
+			}
+		})
+	}
 }

@@ -85,7 +85,7 @@ func run(ctx context.Context, args []string) error {
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
-	cfg, err := loadConfig(nil)
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}

@@ -13,3 +13,7 @@ import (
 func TestReleaseWorkflowGlobsMatchCmdDeps(t *testing.T) {
 	hkreleaseglob.CheckReleaseWorkflowGlobs(t, "webhook-dispatcher")
 }
+
+func TestDockerfileHostkitCopiesMatchCmdDeps(t *testing.T) {
+	hkreleaseglob.CheckDockerfileHostkitCopies(t, "webhook-dispatcher")
+}

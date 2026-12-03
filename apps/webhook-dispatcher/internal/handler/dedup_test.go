@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +33,13 @@ func (s *spyDeduper) SeenOrMark(guid string, now time.Time) bool {
 	return false
 }
 
+func (s *spyDeduper) HasFresh(guid string, now time.Time) bool {
+	if s.inner != nil {
+		return s.inner.HasFresh(guid, now)
+	}
+	return false
+}
+
 func (s *spyDeduper) callCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -47,6 +56,9 @@ func TestNewDeliveryDeduperDisabled(t *testing.T) {
 	if nilConcrete.SeenOrMark("guid-1", time.Now()) {
 		t.Fatal("nil *ttlDeliveryDeduper.SeenOrMark returned true, want false")
 	}
+	if nilConcrete.HasFresh("guid-1", time.Now()) {
+		t.Fatal("nil *ttlDeliveryDeduper.HasFresh returned true, want false")
+	}
 }
 
 func TestTTLDeliveryDeduperExpiryBoundsAndConcurrency(t *testing.T) {
@@ -60,11 +72,20 @@ func TestTTLDeliveryDeduperExpiryBoundsAndConcurrency(t *testing.T) {
 	}
 
 	// First delivery marks; duplicate within TTL suppresses.
+	if d.HasFresh("g1", t0) {
+		t.Fatal("HasFresh before mark returned true, want false")
+	}
 	if d.SeenOrMark("g1", t0) {
 		t.Fatal("first g1 returned true (duplicate), want false")
 	}
+	if !d.HasFresh("g1", t0.Add(time.Minute)) {
+		t.Fatal("HasFresh within TTL returned false, want true")
+	}
 	if !d.SeenOrMark("g1", t0.Add(time.Minute)) {
 		t.Fatal("second g1 within TTL returned false, want true")
+	}
+	if d.HasFresh("g1", t0.Add(ttl+time.Second)) {
+		t.Fatal("HasFresh past TTL returned true, want false")
 	}
 
 	// Distinct GUIDs do not collide; cap bounds to maxEntries.
@@ -301,5 +322,103 @@ func TestHandlerConcurrentDuplicateDeliveriesRaceFree(t *testing.T) {
 	}
 	if calls := len(b.checkList()); calls != 2 {
 		t.Fatalf("CheckWebhook calls = %d, want 2 (1 accepted delivery * 2 git targets)", calls)
+	}
+}
+
+func TestHandlerDedupDoesNotPoisonOn502(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	curNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	spy := &spyDeduper{inner: NewDeliveryDeduper(5 * time.Minute)}
+	var errMu sync.Mutex
+	indexErr := errors.New("atc down")
+	b := &fakeBackend{
+		resources: testIndex(),
+		status:    http.StatusOK,
+		ensureFn: func(context.Context) error {
+			errMu.Lock()
+			defer errMu.Unlock()
+			return indexErr
+		},
+	}
+	h := NewWithOptions(testSecret, b, Options{Deduper: spy})
+	h.now = curNow
+
+	dedupBefore := testutil.ToFloat64(deliveriesDeduplicatedTotal)
+	const retryGUID = "50250250-2502-5025-0250-250250250250"
+
+	// 1. Cold start / ATC outage -> 502 Bad Gateway; GUID must NOT be marked.
+	req1 := signedRequest(t, "push", pushBody)
+	req1.Header.Set("X-GitHub-Delivery", retryGUID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req1)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("first status = %d, want 502", rec.Code)
+	}
+	if calls := spy.callCount(); calls != 0 {
+		t.Fatalf("SeenOrMark called %d times on 502, want 0", calls)
+	}
+
+	// 2. Second retry while ATC is still down also returns 502 (not 200 duplicate).
+	advance(5 * time.Second)
+	req2 := signedRequest(t, "push", pushBody)
+	req2.Header.Set("X-GitHub-Delivery", retryGUID)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req2)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("second status during outage = %d, want 502", rec.Code)
+	}
+	if got := testutil.ToFloat64(deliveriesDeduplicatedTotal); got != dedupBefore {
+		t.Fatalf("deduplicated metric changed during 502 retries: got %v, want %v", got, dedupBefore)
+	}
+
+	// 3. ATC recovers -> redelivery with same GUID inside TTL succeeds (202) and fans out.
+	errMu.Lock()
+	indexErr = nil
+	errMu.Unlock()
+	advance(10 * time.Second)
+	req3 := signedRequest(t, "push", pushBody)
+	req3.Header.Set("X-GitHub-Delivery", retryGUID)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req3)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("redelivery after recovery status = %d, want 202", rec.Code)
+	}
+	if calls := spy.callCount(); calls != 1 {
+		t.Fatalf("SeenOrMark calls = %d, want 1", calls)
+	}
+
+	// 4. Subsequent redelivery within TTL is deduplicated (200) via HasFresh
+	//    without touching EnsureIndex even if ATC goes down again.
+	errMu.Lock()
+	indexErr = errors.New("atc down again")
+	errMu.Unlock()
+	advance(10 * time.Second)
+	req4 := signedRequest(t, "push", pushBody)
+	req4.Header.Set("X-GitHub-Delivery", retryGUID)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req4)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"skipped":"duplicate"`) {
+		t.Fatalf("post-accept duplicate = (%d, %q), want 200 skipped:duplicate", rec.Code, rec.Body.String())
+	}
+
+	if got := h.Wait(t.Context()); got != 0 {
+		t.Fatalf("Wait dropped = %d", got)
+	}
+	if checks := len(b.checkList()); checks != 2 {
+		t.Fatalf("CheckWebhook calls = %d, want 2 (1 accepted delivery * 2 targets)", checks)
+	}
+	if got := testutil.ToFloat64(deliveriesDeduplicatedTotal); got != dedupBefore+1 {
+		t.Fatalf("deduplicated metric = %v, want %v", got, dedupBefore+1)
 	}
 }

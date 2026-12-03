@@ -86,7 +86,7 @@ func (h *Handler) Wait(ctx context.Context) int {
 // (plus the zero-match forced refresh retry) and the 202 response —
 // spawning the detached fan-out when anything matched.
 func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
-	delivery, event, eventMetric, wantType string, p payload) {
+	delivery, rawGUID, event, eventMetric, wantType string, p payload) {
 	// The event's repo identities — resources reference the same repo
 	// via ssh or https indifferently, so every URL form the payload
 	// carries is a match candidate.
@@ -142,6 +142,13 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 			"delivery", delivery, "event", event, "error", err,
 			"status", http.StatusBadGateway)
 		http.Error(w, "resource index unavailable", http.StatusBadGateway)
+		return
+	}
+
+	// Mark the delivery GUID only after EnsureIndex succeeds so a 502
+	// response never poisons dedup against GitHub's retry, while
+	// concurrent first-time duplicates converge atomically here.
+	if h.isDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
 		return
 	}
 

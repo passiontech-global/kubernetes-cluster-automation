@@ -6,7 +6,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -49,24 +48,16 @@ type dispatcherConfig struct {
 	DedupTTL          time.Duration
 }
 
-// loadConfig reads and validates the dispatcher's boot environment.
-// When getenv is nil it reads the process environment via os.Getenv
-// and libs/hostkit/envx so envdoc AST coverage remains intact; tests
-// may supply a non-nil getenv function for hermetic config checks.
-func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
+// loadConfig reads and validates the dispatcher's boot environment via
+// os.Getenv and libs/hostkit/envx so envdoc AST coverage stays intact.
+func loadConfig() (dispatcherConfig, error) {
 	// Required env — fail fast instead of booting into guaranteed
 	// 401s (missing webhook secret/token) or 502s (missing ATC creds).
 	var missing []string
 	for _, key := range []string{
 		envGitHubWebhookSecret, envCIWebhookToken, envLocalUsers,
 	} {
-		var val string
-		if getenv == nil {
-			val = os.Getenv(key)
-		} else {
-			val = getenv(key)
-		}
-		if val == "" {
+		if os.Getenv(key) == "" {
 			missing = append(missing, key)
 		}
 	}
@@ -75,59 +66,19 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 		return dispatcherConfig{}, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
 	}
 
-	var (
-		webhookSecret     string
-		webhookToken      string
-		localUsersRaw     string
-		concourseURLRaw   string
-		concourseTeam     string
-		listenAddr        string
-		metricsAddr       string
-		pprofAddr         string
-		trustedProxiesRaw string
-		maxPreAuthPerIP   int
-		dedupTTL          time.Duration
-	)
-	if getenv == nil {
-		webhookSecret = os.Getenv(envGitHubWebhookSecret)
-		webhookToken = os.Getenv(envCIWebhookToken)
-		localUsersRaw = os.Getenv(envLocalUsers)
-		concourseURLRaw = envx.String(envConcourseURL, "http://concourse-web:8080")
-		concourseTeam = envx.String(envConcourseTeam, "main")
-		listenAddr = envx.String(envListenAddr, ":8080")
-		metricsAddr = envx.String(envMetricsAddr, ":9115")
-		pprofAddr = envx.String(envPprofAddr, "127.0.0.1:9116")
-		trustedProxiesRaw = envx.String(envTrustedProxyCIDRs, "")
-		maxPreAuthPerIP = envx.GetenvIntMin(envWebhookMaxPreAuthIP, handler.DefaultMaxPreAuthPerIP, 1)
-		dedupTTL = envx.Duration(envWebhookDedupTTL, 0)
-	} else {
-		strOr := func(key, def string) string {
-			if v := getenv(key); v != "" {
-				return v
-			}
-			return def
-		}
-		webhookSecret = getenv(envGitHubWebhookSecret)
-		webhookToken = getenv(envCIWebhookToken)
-		localUsersRaw = getenv(envLocalUsers)
-		concourseURLRaw = strOr(envConcourseURL, "http://concourse-web:8080")
-		concourseTeam = strOr(envConcourseTeam, "main")
-		listenAddr = strOr(envListenAddr, ":8080")
-		metricsAddr = strOr(envMetricsAddr, ":9115")
-		pprofAddr = strOr(envPprofAddr, "127.0.0.1:9116")
-		trustedProxiesRaw = strOr(envTrustedProxyCIDRs, "")
-		maxPreAuthPerIP = handler.DefaultMaxPreAuthPerIP
-		if v := getenv(envWebhookMaxPreAuthIP); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
-				maxPreAuthPerIP = n
-			} else {
-				logger().Warn("invalid integer env value, using default",
-					"key", envWebhookMaxPreAuthIP, "value", v,
-					"default", handler.DefaultMaxPreAuthPerIP, "min", 1)
-			}
-		}
-		dedupTTL = parseDedupTTL(getenv(envWebhookDedupTTL))
-	}
+	webhookSecret := os.Getenv(envGitHubWebhookSecret)
+	webhookToken := os.Getenv(envCIWebhookToken)
+	localUsersRaw := os.Getenv(envLocalUsers)
+	concourseURLRaw := envx.String(envConcourseURL, "http://concourse-web:8080")
+	concourseTeam := envx.String(envConcourseTeam, "main")
+	listenAddr := envx.String(envListenAddr, ":8080")
+	metricsAddr := envx.String(envMetricsAddr, ":9115")
+	// LookupString preserves explicit PPROF_ADDR="" so operators can
+	// disable the diagnostic listener (unset still defaults to loopback).
+	pprofAddr := envx.LookupString(envPprofAddr, "127.0.0.1:9116")
+	trustedProxiesRaw := envx.String(envTrustedProxyCIDRs, "")
+	maxPreAuthPerIP := envx.GetenvIntMin(envWebhookMaxPreAuthIP, handler.DefaultMaxPreAuthPerIP, 1)
+	dedupTTL := envx.Duration(envWebhookDedupTTL, 0)
 
 	// LOCAL_USERS carries Concourse basic auth as "user:password" —
 	// the Concourse web node also accepts a comma-separated user list;
@@ -174,35 +125,6 @@ func loadConfig(getenv func(string) string) (dispatcherConfig, error) {
 		MaxPreAuthPerIP:   maxPreAuthPerIP,
 		DedupTTL:          dedupTTL,
 	}, nil
-}
-
-func parseDedupTTL(raw string) time.Duration {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return 0
-	}
-	var d time.Duration
-	if parsed, err := time.ParseDuration(v); err == nil {
-		d = parsed
-	} else if n, err := strconv.Atoi(v); err == nil {
-		const maxSecs = math.MaxInt64 / int64(time.Second)
-		if int64(n) > maxSecs || int64(n) < -maxSecs {
-			logger().Warn("env duration overflows int64 — using default",
-				"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
-			return 0
-		}
-		d = time.Duration(n) * time.Second
-	} else {
-		logger().Warn("unparseable env duration ignored — using default",
-			"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
-		return 0
-	}
-	if d <= 0 {
-		logger().Warn("non-positive env duration ignored — using default",
-			"env", envWebhookDedupTTL, "value", v, "default", time.Duration(0))
-		return 0
-	}
-	return d
 }
 
 func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {

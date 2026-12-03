@@ -448,11 +448,95 @@ func TestRunGracefulShutdown(t *testing.T) {
 	t.Run("pprof_disabled_when_empty", func(t *testing.T) {
 		setValidRunEnv(t)
 		t.Setenv("PPROF_ADDR", "")
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if err := run(ctx, nil); err != nil {
-			t.Fatalf("run(PPROF_ADDR='') = %v, want nil", err)
+
+		// Occupy the default pprof port if available: if PPROF_ADDR="" ever
+		// regresses to falling back to 127.0.0.1:9116, run() will fail to bind.
+		if ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:9116"); err == nil {
+			defer func() { _ = ln.Close() }()
 		}
+
+		origStdout := os.Stdout
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = pw
+		t.Cleanup(func() {
+			os.Stdout = origStdout
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+
+		type startInfo struct {
+			pub   string
+			pprof string
+		}
+		startCh := make(chan startInfo, 1)
+		scanDone := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			sc := bufio.NewScanner(pr)
+			sent := false
+			for sc.Scan() {
+				if sent {
+					continue
+				}
+				var rec struct {
+					Msg       string `json:"msg"`
+					Addr      string `json:"addr"`
+					PprofAddr string `json:"pprof_addr"`
+				}
+				if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.Msg == "starting webhook-dispatcher" {
+					startCh <- startInfo{pub: rec.Addr, pprof: rec.PprofAddr}
+					sent = true
+				}
+			}
+		}()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- run(ctx, nil)
+		}()
+
+		var started startInfo
+		select {
+		case started = <-startCh:
+		case err := <-runDone:
+			t.Fatalf("run exited early before serving: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for starting log line")
+		}
+		if started.pprof != "" {
+			t.Fatalf("pprof_addr = %q, want empty string when PPROF_ADDR=''", started.pprof)
+		}
+
+		client := &http.Client{Timeout: 2 * time.Second}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+started.pub+"/readyz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /readyz: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("/readyz status = %d, want 200", resp.StatusCode)
+		}
+
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("run(PPROF_ADDR='') = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run did not shut down within 5s after context cancel")
+		}
+		_ = pw.Close()
+		<-scanDone
 	})
 }
 
@@ -618,21 +702,43 @@ func TestInternalAndPprofServerReadTimeouts(t *testing.T) {
 	}
 }
 
-func TestLoadConfigCustomGetenv(t *testing.T) {
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	if orig, ok := os.LookupEnv(key); ok {
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Setenv(key, orig) })
+	}
+}
+
+func setRequiredConfigEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "wh-sec")
+	t.Setenv("CI_WEBHOOK_TOKEN", "ci-tok")
+	t.Setenv("LOCAL_USERS", "ops:pw")
+	for _, k := range []string{
+		"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
+		"PPROF_ADDR", "TRUSTED_PROXY_CIDRS", "WEBHOOK_MAX_PREAUTH_PER_IP",
+		"WEBHOOK_DEDUP_TTL",
+	} {
+		unsetEnvForTest(t, k)
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
 	saveSlogDefault(t)
 
 	t.Run("defaults_and_overrides", func(t *testing.T) {
-		env := map[string]string{
-			"GITHUB_WEBHOOK_SECRET":      "wh-sec",
-			"CI_WEBHOOK_TOKEN":           "ci-tok",
-			"LOCAL_USERS":                "ops:pa:ss",
-			"CONCOURSE_URL":              "https://ci.example.com/",
-			"CONCOURSE_TEAM":             "platform",
-			"TRUSTED_PROXY_CIDRS":        "10.0.0.0/8",
-			"WEBHOOK_MAX_PREAUTH_PER_IP": "32",
-			"WEBHOOK_DEDUP_TTL":          "5m",
-		}
-		cfg, err := loadConfig(func(k string) string { return env[k] })
+		setRequiredConfigEnv(t)
+		t.Setenv("LOCAL_USERS", "ops:pa:ss")
+		t.Setenv("CONCOURSE_URL", "https://ci.example.com/")
+		t.Setenv("CONCOURSE_TEAM", "platform")
+		t.Setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+		t.Setenv("WEBHOOK_MAX_PREAUTH_PER_IP", "32")
+		t.Setenv("WEBHOOK_DEDUP_TTL", "5m")
+
+		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
@@ -643,6 +749,26 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 			cfg.DedupTTL != 5*time.Minute ||
 			len(cfg.TrustedProxyCIDRs) != 1 {
 			t.Fatalf("unexpected cfg: %+v", cfg)
+		}
+	})
+
+	t.Run("pprof_addr_empty_disables_while_unset_defaults", func(t *testing.T) {
+		setRequiredConfigEnv(t)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig(unset PPROF_ADDR) failed: %v", err)
+		}
+		if cfg.PprofAddr != "127.0.0.1:9116" {
+			t.Fatalf("unset PPROF_ADDR = %q, want 127.0.0.1:9116", cfg.PprofAddr)
+		}
+
+		t.Setenv("PPROF_ADDR", "")
+		cfg, err = loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig(empty PPROF_ADDR) failed: %v", err)
+		}
+		if cfg.PprofAddr != "" {
+			t.Fatalf("empty PPROF_ADDR = %q, want empty string", cfg.PprofAddr)
 		}
 	})
 
@@ -659,13 +785,9 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 			{raw: "30", want: 30 * time.Second},
 			{raw: "250ms", want: 250 * time.Millisecond},
 		} {
-			env := map[string]string{
-				"GITHUB_WEBHOOK_SECRET": "wh-sec",
-				"CI_WEBHOOK_TOKEN":      "ci-tok",
-				"LOCAL_USERS":           "ops:pw",
-				"WEBHOOK_DEDUP_TTL":     tc.raw,
-			}
-			cfg, err := loadConfig(func(k string) string { return env[k] })
+			setRequiredConfigEnv(t)
+			t.Setenv("WEBHOOK_DEDUP_TTL", tc.raw)
+			cfg, err := loadConfig()
 			if err != nil {
 				t.Fatalf("loadConfig(%q) failed: %v", tc.raw, err)
 			}
@@ -676,13 +798,9 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 	})
 
 	t.Run("invalid_max_preauth_falls_back_to_default", func(t *testing.T) {
-		env := map[string]string{
-			"GITHUB_WEBHOOK_SECRET":      "wh-sec",
-			"CI_WEBHOOK_TOKEN":           "ci-tok",
-			"LOCAL_USERS":                "ops:pw",
-			"WEBHOOK_MAX_PREAUTH_PER_IP": "0",
-		}
-		cfg, err := loadConfig(func(k string) string { return env[k] })
+		setRequiredConfigEnv(t)
+		t.Setenv("WEBHOOK_MAX_PREAUTH_PER_IP", "0")
+		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
@@ -692,13 +810,9 @@ func TestLoadConfigCustomGetenv(t *testing.T) {
 	})
 
 	t.Run("invalid_concourse_url_errors", func(t *testing.T) {
-		env := map[string]string{
-			"GITHUB_WEBHOOK_SECRET": "wh-sec",
-			"CI_WEBHOOK_TOKEN":      "ci-tok",
-			"LOCAL_USERS":           "ops:pw",
-			"CONCOURSE_URL":         "ftp://bad",
-		}
-		if _, err := loadConfig(func(k string) string { return env[k] }); err == nil {
+		setRequiredConfigEnv(t)
+		t.Setenv("CONCOURSE_URL", "ftp://bad")
+		if _, err := loadConfig(); err == nil {
 			t.Fatal("expected error for invalid CONCOURSE_URL")
 		}
 	})

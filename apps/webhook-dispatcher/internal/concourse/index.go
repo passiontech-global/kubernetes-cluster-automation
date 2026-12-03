@@ -229,7 +229,7 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 				// if another fetch started meanwhile, into a
 				// NEW flight) instead of surfacing the failure
 				// the caller waited on.
-				if index == nil && f.err != nil {
+				if f.err != nil {
 					return nil, f.err
 				}
 				c.mu.RLock()
@@ -238,11 +238,7 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 				if index != nil {
 					return serveIndex(index, clone), nil
 				}
-				// Cold start, fetch failed — loop into the
-				// negative-cache check, which hands back the
-				// flight's shared error within NegCacheTTL
-				// instead of serializing doomed rebuilds.
-				continue
+				continue // unreachable — re-decide defensively
 			case <-ctx.Done():
 				// Same rule as waitRefreshFlight and the starter
 				// wait below: cancellation reports itself; only a
