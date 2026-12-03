@@ -30,6 +30,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -680,4 +681,141 @@ func TestListRVNon200DrainsBodyBounded(t *testing.T) {
 	if len(reused) != 2 || reused[0] || !reused[1] {
 		t.Fatalf("expected keep-alive reuse on 2nd 503 request, GotConn reused=%v", reused)
 	}
+}
+
+// TestListRVTLSServerName verifies TLS SNI (ServerName) delivery over raw IP
+// targets for both InsecureTLS:true (production DaemonSet default) and CA-backed
+// verification, as well as live updates from node-watchdog.conf reloads.
+func TestListRVTLSServerName(t *testing.T) {
+	const sniHost = "k8s-nonprod.passiontech.dev"
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: sniHost},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		DNSNames:              []string{sniHost},
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	testutil.WriteFile(t, caFile, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})))
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	testutil.WriteFile(t, tokenFile, "tok\n")
+
+	var gotSNIs []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"metadata":{"resourceVersion":"77"}}`)
+	}))
+	srv.TLS = &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			gotSNIs = append(gotSNIs, hello.ServerName)
+			return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "https://") // raw 127.0.0.1:<port>
+
+	t.Run("InsecureTLS sends ServerName", func(t *testing.T) {
+		gotSNIs = nil
+		p, err := New(Config{
+			InsecureTLS:   true,
+			TLSServerName: sniHost,
+			TokenFile:     tokenFile,
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rv, fc, err := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1")
+		if err != nil || fc != failNone || rv != 77 {
+			t.Fatalf("listRV = (%d, %v, %v) want (77, failNone, nil)", rv, fc, err)
+		}
+		if len(gotSNIs) != 1 || gotSNIs[0] != sniHost {
+			t.Fatalf("ClientHello ServerName = %v want [%s]", gotSNIs, sniHost)
+		}
+	})
+
+	t.Run("CA-verified TLS verifies SAN against ServerName on raw IP", func(t *testing.T) {
+		gotSNIs = nil
+		p, err := New(Config{
+			InsecureTLS:   false,
+			CAFile:        caFile,
+			TLSServerName: sniHost,
+			TokenFile:     tokenFile,
+		}, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rv, fc, err := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1")
+		if err != nil || fc != failNone || rv != 77 {
+			t.Fatalf("listRV = (%d, %v, %v) want (77, failNone, nil)", rv, fc, err)
+		}
+		if len(gotSNIs) != 1 || gotSNIs[0] != sniHost {
+			t.Fatalf("ClientHello ServerName = %v want [%s]", gotSNIs, sniHost)
+		}
+	})
+
+	t.Run("WatchdogSrc reload updates InsecureTLS client SNI", func(t *testing.T) {
+		gotSNIs = nil
+		wdPath := filepath.Join(t.TempDir(), "node-watchdog.conf")
+		testutil.WriteFile(t, wdPath, "")
+		cfg := Config{
+			InsecureTLS: true,
+			TokenFile:   tokenFile,
+		}
+		cfg.WatchdogSrc = watchdogconf.NewReloader(wdPath, nil)
+		p, err := New(cfg, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, fc, err := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1"); err != nil || fc != failNone {
+			t.Fatalf("initial listRV failed: fc=%v err=%v", fc, err)
+		}
+		testutil.WriteFile(t, wdPath, "API_PROBER_TLS_SERVER_NAME="+sniHost+"\n")
+		p.refreshGuard()
+		if _, fc, err := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1"); err != nil || fc != failNone {
+			t.Fatalf("reloaded listRV failed: fc=%v err=%v", fc, err)
+		}
+		if len(gotSNIs) != 2 || gotSNIs[0] != "" || gotSNIs[1] != sniHost {
+			t.Fatalf("ClientHello ServerNames = %q want [\"\", %q]", gotSNIs, sniHost)
+		}
+	})
+
+	t.Run("WatchdogSrc reload updates CA-verified client SNI without CA rotation", func(t *testing.T) {
+		gotSNIs = nil
+		wdPath := filepath.Join(t.TempDir(), "node-watchdog.conf")
+		testutil.WriteFile(t, wdPath, "")
+		cfg := Config{
+			InsecureTLS: false,
+			CAFile:      caFile,
+			TokenFile:   tokenFile,
+		}
+		cfg.WatchdogSrc = watchdogconf.NewReloader(wdPath, nil)
+		p, err := New(cfg, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Without SNI against a DNS-only SAN cert on raw IP 127.0.0.1 -> x509 error (failTLS).
+		if _, fc, _ := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1"); fc != failTLS {
+			t.Fatalf("expected failTLS without SNI, got %v", fc)
+		}
+		// Writing API_PROBER_TLS_SERVER_NAME without touching caFile rebuilds client -> succeeds!
+		testutil.WriteFile(t, wdPath, "API_PROBER_TLS_SERVER_NAME="+sniHost+"\n")
+		p.refreshGuard()
+		rv, fc, err := p.listRV(context.Background(), addr, "/api/v1/nodes?limit=1")
+		if err != nil || fc != failNone || rv != 77 {
+			t.Fatalf("reloaded CA-verified listRV = (%d, %v, %v) want (77, failNone, nil)", rv, fc, err)
+		}
+	})
 }

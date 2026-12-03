@@ -1720,3 +1720,44 @@ func TestNebulaRoutingPrunesStalePref1500Targets(t *testing.T) {
 		t.Fatalf("stale pref-1500 target rule not pruned: deleted=%+v", st.deleted)
 	}
 }
+
+// TestNebulaRoutingWorkerLighthousePreservesPublicNodeIP verifies that a worker
+// lighthouse with public --node-ip (e.g. cicd) is not overridden to its marker
+// IP in either nodeIP() or nebula-up.sh.
+func TestNebulaRoutingWorkerLighthousePreservesPublicNodeIP(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
+	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service",
+		"[Service]\nExecStart=/usr/bin/k0s worker --node-ip=10.0.1.10\n")
+	c := loadCyc(t, r, vars, "node-a")
+	if !c.t.AmLighthouse {
+		t.Fatal("expected AmLighthouse=true")
+	}
+	if got := nodeIP(c); got != "10.0.1.10" {
+		t.Fatalf("nodeIP=%q want 10.0.1.10 from k0sworker.service", got)
+	}
+	c.nebulaRouting()
+	dropped := false
+	for _, ru := range st.deleted {
+		if ru.Priority == 1490 && ru.Table == 101 && ru.Dst != nil && ru.Dst.String() == "172.29.0.0/24" {
+			dropped = true
+		}
+	}
+	if !dropped {
+		t.Fatalf("marker subnet rule not dropped for public --node-ip worker lighthouse: deleted=%v", st.deleted)
+	}
+
+	rendered, err := r.render("nebula-up.sh.j2", c.tplCtx())
+	if err != nil {
+		t.Fatalf("render nebula-up.sh.j2: %v", err)
+	}
+	if !strings.Contains(string(rendered), "if [ -z \"$NODE_IP\" ]; then") {
+		t.Fatalf("nebula-up.sh.j2 unconditionally overrides NODE_IP on hub:\n%s", rendered)
+	}
+}

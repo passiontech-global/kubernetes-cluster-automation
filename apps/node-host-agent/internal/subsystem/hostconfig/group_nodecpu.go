@@ -9,7 +9,7 @@ import "fmt"
 
 func (c *cyc) groupNodeCPU() {
 	r, ctx := c.r, c.ctx
-	if c.worker() && !c.t.AmLighthouse {
+	if c.worker() && c.vb("interdc_nebula_enabled") {
 		// dev renders inside an ExecStartPre sh -c single-quote pair,
 		// so shToken gates out shell metacharacters; net renders inside
 		// unit names and .d paths, where cfgScalar keeps a quote,

@@ -23,13 +23,14 @@ type EnvDeps struct {
 // ported verbatim from cmd/agent's resolveProberInputs so the
 // precedence chain stays assertable without standing a prober up.
 type proberInputs struct {
-	socket     string
-	backend    string
-	companions []string
-	static     []StaticBackend
-	mode       string
-	tokenFile  string
-	caFile     string
+	socket        string
+	backend       string
+	companions    []string
+	static        []StaticBackend
+	mode          string
+	tokenFile     string
+	caFile        string
+	tlsServerName string
 }
 
 // resolveProberInputs resolves the env → guard.conf → compiled-
@@ -49,6 +50,10 @@ func resolveProberInputs(wd *watchdogconf.Config,
 					StaticBackend{Name: b.Name, Addr: b.Addr})
 			}
 		}
+	}
+	wdTLSServerName := ""
+	if wd != nil {
+		wdTLSServerName = wd.APIProberTLSServerName
 	}
 	pi := proberInputs{static: static}
 	// The env → guard.conf → compiled-default surface, one row per
@@ -72,6 +77,8 @@ func resolveProberInputs(wd *watchdogconf.Config,
 			g.TokenFile, defaultTokenFile),
 		envx.StrOrKnob(envnames.EnvApiproberCaFile, &pi.caFile,
 			g.CAFile, defaultCAFile),
+		envx.StrOrKnob(envnames.EnvApiproberTLSServerName, &pi.tlsServerName,
+			firstNonEmpty(g.TLSServerName, wdTLSServerName), ""),
 	})
 	return pi
 }
@@ -98,11 +105,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 	}
 	pi := resolveProberInputs(d.Watchdog, guardConf)
 	var watchdogStatics []StaticBackend
+	wdTLSServerName := ""
 	if d.Watchdog != nil {
 		for _, b := range d.Watchdog.APIBackends {
 			watchdogStatics = append(watchdogStatics,
 				StaticBackend{Name: b.Name, Addr: b.Addr})
 		}
+		wdTLSServerName = d.Watchdog.APIProberTLSServerName
 	}
 	cfg := Config{
 		GuardConfPath:     guardPath,
@@ -113,12 +122,14 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Mode:              pi.mode,
 		TokenFile:         pi.tokenFile,
 		CAFile:            pi.caFile,
+		TLSServerName:     pi.tlsServerName,
 		// Same env/dir hostmetrics uses — one shared watchdog
 		// state dir mount for the whole pod.
-		Base:                subframe.FromDeps(d.Deps),
-		fromEnv:             true,
-		staticsFromWatchdog: len(guardConf.StaticBackends) == 0,
-		watchdogStatics:     watchdogStatics,
+		Base:                  subframe.FromDeps(d.Deps),
+		fromEnv:               true,
+		staticsFromWatchdog:   len(guardConf.StaticBackends) == 0,
+		watchdogStatics:       watchdogStatics,
+		watchdogTLSServerName: wdTLSServerName,
 	}
 	// The env surface beyond the guard.conf chain, one row per knob
 	// in declaration order.
@@ -143,16 +154,17 @@ func ConfigFromEnv(d EnvDeps) Config {
 	// (env > guard.conf > default; the overlay used to shadow env
 	// outright). Same "empty == unset" semantics as the envx knobs.
 	cfg.envSet = guardEnvSet{
-		socket:     envx.IsSet(envnames.EnvApiproberSocket),
-		backend:    envx.IsSet(envnames.EnvApiproberBackend),
-		companions: envx.IsSet(envnames.EnvApiproberCompanionBackends),
-		mode:       envx.IsSet(envnames.EnvApiproberMode),
-		tokenFile:  envx.IsSet(envnames.EnvApiproberTokenFile),
-		caFile:     envx.IsSet(envnames.EnvApiproberCaFile),
-		gapMin:     envx.IsSet(envnames.EnvApiproberGapMin),
-		failCycles: envx.IsSet(envnames.EnvApiproberFailCycles),
-		frozen:     envx.IsSet(envnames.EnvApiproberFrozenCycles),
-		recoverC:   envx.IsSet(envnames.EnvApiproberRecoverCycles),
+		socket:        envx.IsSet(envnames.EnvApiproberSocket),
+		backend:       envx.IsSet(envnames.EnvApiproberBackend),
+		companions:    envx.IsSet(envnames.EnvApiproberCompanionBackends),
+		mode:          envx.IsSet(envnames.EnvApiproberMode),
+		tokenFile:     envx.IsSet(envnames.EnvApiproberTokenFile),
+		caFile:        envx.IsSet(envnames.EnvApiproberCaFile),
+		tlsServerName: envx.IsSet(envnames.EnvApiproberTLSServerName),
+		gapMin:        envx.IsSet(envnames.EnvApiproberGapMin),
+		failCycles:    envx.IsSet(envnames.EnvApiproberFailCycles),
+		frozen:        envx.IsSet(envnames.EnvApiproberFrozenCycles),
+		recoverC:      envx.IsSet(envnames.EnvApiproberRecoverCycles),
 	}
 	return cfg
 }

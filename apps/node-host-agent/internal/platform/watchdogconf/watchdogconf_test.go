@@ -386,3 +386,16 @@ func TestAPIBackendIPsHostShapes(t *testing.T) {
 		t.Fatalf("ips=%v want %v", got, want)
 	}
 }
+
+func TestParseAPIProberTLSServerName(t *testing.T) {
+	c, err := Parse([]byte(`
+API_BACKENDS="kmc1=103.186.100.157:443 kmc2=103.186.100.158:443"
+API_PROBER_TLS_SERVER_NAME="k8s-nonprod.passiontech.dev"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.APIProberTLSServerName != "k8s-nonprod.passiontech.dev" {
+		t.Fatalf("APIProberTLSServerName=%q want k8s-nonprod.passiontech.dev", c.APIProberTLSServerName)
+	}
+}

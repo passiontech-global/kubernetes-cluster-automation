@@ -298,7 +298,10 @@ func (c *cyc) apiLBExtraLaneList() *jinja.List {
 // apiLBBackendList is the validated api_lb_backends list for
 // tplCtx: entries whose name is not a haproxy-safe identifier or
 // whose addr is not a single safe token are dropped — the template
-// renders both verbatim into `server <name> <addr>` lines.
+// renders both verbatim into `server <name> <addr>` lines. Optional
+// per-lane overrides under `lanes: {<lane>: <addr>}` are filtered with
+// the same identifier/addr safety checks so unsafe tokens can never
+// smuggle HAProxy directives.
 func (c *cyc) apiLBBackendList() *jinja.List {
 	var out []any
 	for _, it := range c.vl("api_lb_backends") {
@@ -311,9 +314,45 @@ func (c *cyc) apiLBBackendList() *jinja.List {
 				"name", m.Str("name"), "addr", m.Str("addr"))
 			continue
 		}
+		if lv, hasLanes := m.Get("lanes"); hasLanes && lv != nil {
+			clean := cloneOMapWithout(m, "lanes")
+			if lm, ok := lv.(*jinja.OMap); ok {
+				cleanLanes := jinja.NewOMap()
+				for _, lk := range lm.Keys() {
+					lval, _ := lm.Get(lk)
+					laddr, okStr := lval.(string)
+					if !apilbIdentOK(lk) || !okStr || !apilbAddrOK(laddr) {
+						logger().Warn("T12: api_lb_backends lane override skipped — unsafe key/addr",
+							"name", m.Str("name"), "lane", lk, "addr", fmt.Sprint(lval))
+						continue
+					}
+					cleanLanes.Set(lk, laddr)
+				}
+				if cleanLanes.Len() > 0 {
+					clean.Set("lanes", cleanLanes)
+				}
+			} else {
+				logger().Warn("T12: api_lb_backends lanes skipped — expected map",
+					"name", m.Str("name"))
+			}
+			out = append(out, clean)
+			continue
+		}
 		out = append(out, m)
 	}
 	return &jinja.List{V: out}
+}
+
+func cloneOMapWithout(m *jinja.OMap, skipKey string) *jinja.OMap {
+	out := jinja.NewOMap()
+	for _, k := range m.Keys() {
+		if k == skipKey {
+			continue
+		}
+		v, _ := m.Get(k)
+		out.Set(k, v)
+	}
+	return out
 }
 
 // apiLBDnatPorts — the VIP dports redirected to 127.0.0.1: the main

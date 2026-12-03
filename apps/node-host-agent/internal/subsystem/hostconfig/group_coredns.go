@@ -338,11 +338,21 @@ func readResolvConfExtras(path, hostRoot string) string {
 
 // pinZoneRecords — hub_converge blockinfile parity: full zone records
 // + node.<zone> records pinned into /etc/hosts so the hub's own
-// services (kine etc.) resolve even when coredns is down.
+// services (kine etc.) resolve even when coredns is down. On a worker
+// lighthouse with api_lb_enabled, omit cp_endpoint so this block
+// (written earlier in the cycle than apilb) cannot shadow 127.0.0.1.
 func (c *cyc) pinZoneRecords(zone string) {
+	skipCP := ""
+	if c.worker() && c.vb("api_lb_enabled") {
+		skipCP = c.v("cp_endpoint")
+	}
 	var blk strings.Builder
 	c.eachZoneRecord(func(name, ip string) {
-		fmt.Fprintf(&blk, "\n%s %s.%s", ip, name, zone)
+		fqdn := name + "." + zone
+		if skipCP != "" && fqdn == skipCP {
+			return
+		}
+		fmt.Fprintf(&blk, "\n%s %s", ip, fqdn)
 	})
 	blk.WriteString("\n")
 	if c.zoneNodeRecords() {

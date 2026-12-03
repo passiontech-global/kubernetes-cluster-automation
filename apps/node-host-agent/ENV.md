@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (264 knobs
+source location of every reference in that package (265 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -77,21 +77,22 @@ subsystem has no env gate.
 
 ### `internal/subsystem/apiprober`
 
-- `NODE_HOST_AGENT_APIPROBER_BACKEND` — `config_env.go:59`
-- `NODE_HOST_AGENT_APIPROBER_CACHE_PATH` — `config_env.go:139`
-- `NODE_HOST_AGENT_APIPROBER_CA_FILE` — `config_env.go:73`
-- `NODE_HOST_AGENT_APIPROBER_COMPANION_BACKENDS` — `config_env.go:62`
-- `NODE_HOST_AGENT_APIPROBER_FAIL_CYCLES` — `config_env.go:128`
-- `NODE_HOST_AGENT_APIPROBER_FROZEN_CYCLES` — `config_env.go:129`
-- `NODE_HOST_AGENT_APIPROBER_GAP_MIN` — `config_env.go:127`
-- `NODE_HOST_AGENT_APIPROBER_INSECURE_TLS` — `config_env.go:133`
-- `NODE_HOST_AGENT_APIPROBER_INTERVAL` — `config_env.go:126`
-- `NODE_HOST_AGENT_APIPROBER_LIVE_PATH` — `config_env.go:138`
-- `NODE_HOST_AGENT_APIPROBER_MODE` — `config_env.go:69`
-- `NODE_HOST_AGENT_APIPROBER_RECOVER_CYCLES` — `config_env.go:130`
-- `NODE_HOST_AGENT_APIPROBER_SOCKET` — `config_env.go:57`
-- `NODE_HOST_AGENT_APIPROBER_TOKEN_FILE` — `config_env.go:71`
-- `NODE_HOST_AGENT_API_GUARD_CONF` — `config_env.go:91`
+- `NODE_HOST_AGENT_APIPROBER_BACKEND` — `config_env.go:64`
+- `NODE_HOST_AGENT_APIPROBER_CACHE_PATH` — `config_env.go:150`
+- `NODE_HOST_AGENT_APIPROBER_CA_FILE` — `config_env.go:78`
+- `NODE_HOST_AGENT_APIPROBER_COMPANION_BACKENDS` — `config_env.go:67`
+- `NODE_HOST_AGENT_APIPROBER_FAIL_CYCLES` — `config_env.go:139`
+- `NODE_HOST_AGENT_APIPROBER_FROZEN_CYCLES` — `config_env.go:140`
+- `NODE_HOST_AGENT_APIPROBER_GAP_MIN` — `config_env.go:138`
+- `NODE_HOST_AGENT_APIPROBER_INSECURE_TLS` — `config_env.go:144`
+- `NODE_HOST_AGENT_APIPROBER_INTERVAL` — `config_env.go:137`
+- `NODE_HOST_AGENT_APIPROBER_LIVE_PATH` — `config_env.go:149`
+- `NODE_HOST_AGENT_APIPROBER_MODE` — `config_env.go:74`
+- `NODE_HOST_AGENT_APIPROBER_RECOVER_CYCLES` — `config_env.go:141`
+- `NODE_HOST_AGENT_APIPROBER_SOCKET` — `config_env.go:62`
+- `NODE_HOST_AGENT_APIPROBER_TLS_SERVER_NAME` — `config_env.go:80`
+- `NODE_HOST_AGENT_APIPROBER_TOKEN_FILE` — `config_env.go:76`
+- `NODE_HOST_AGENT_API_GUARD_CONF` — `config_env.go:98`
 
 ### `internal/subsystem/concoursecache`
 

@@ -7,6 +7,7 @@
 package apiprober
 
 import (
+	"crypto/tls"
 	"net/http"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
@@ -54,6 +55,18 @@ func (p *Prober) refreshGuard() {
 	e.mode = str(s.mode, p.cfg.Mode, g.Mode)
 	e.tokenFile = str(s.tokenFile, p.cfg.TokenFile, g.TokenFile)
 	e.caFile = str(s.caFile, p.cfg.CAFile, g.CAFile)
+	wdSN := p.cfg.watchdogTLSServerName
+	if p.cfg.WatchdogSrc != nil {
+		wdSN = p.cfg.WatchdogSrc.Get().APIProberTLSServerName
+	}
+	e.tlsServerName = p.cfg.TLSServerName
+	if !s.tlsServerName {
+		if g.TLSServerName != "" {
+			e.tlsServerName = g.TLSServerName
+		} else if wdSN != "" {
+			e.tlsServerName = wdSN
+		}
+	}
 	if s.companions {
 		e.companions = filterCompanions(p.cfg.CompanionBackends, e.backend)
 	} else if len(g.CompanionBackends) > 0 {
@@ -74,13 +87,28 @@ func (p *Prober) refreshGuard() {
 	p.refreshClient()
 }
 
-// refreshClient rebuilds the TLS client when the effective CA
-// changed (conf edit or bundle rotation). Skipped entirely for an
-// injected HTTPClient or InsecureTLS — the -sk client never consults
-// the CA. An unreadable/invalid CA keeps the last-good client and
-// retries next cycle.
+// refreshClient rebuilds the TLS client when the effective CA or
+// TLS SNI ServerName changed (conf edit or bundle rotation). Skipped
+// entirely for an injected HTTPClient. For InsecureTLS, ServerName is
+// still applied so Cilium Envoy TLSRoute Passthrough receives SNI. An
+// unreadable/invalid CA keeps the last-good client and retries next
+// cycle.
 func (p *Prober) refreshClient() {
-	if p.cfg.HTTPClient != nil || p.cfg.InsecureTLS {
+	if p.cfg.HTTPClient != nil {
+		return
+	}
+	snChanged := p.eff.tlsServerName != p.tlsServerName
+	if p.cfg.InsecureTLS {
+		if p.client == nil || snChanged {
+			if p.client != nil {
+				p.client.CloseIdleConnections()
+			}
+			p.client = &http.Client{Transport: baseTransport(&tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         p.eff.tlsServerName,
+			})}
+			p.tlsServerName = p.eff.tlsServerName
+		}
 		return
 	}
 	var statKey string
@@ -88,7 +116,7 @@ func (p *Prober) refreshClient() {
 		// System CA roots do not rotate per cycle; once initialized, keep
 		// the existing *http.Client/*http.Transport instead of allocating a
 		// fresh connection pool every 15s cycle.
-		if p.client != nil && p.caKey == "" {
+		if p.client != nil && p.caKey == "" && !snChanged {
 			return
 		}
 	} else {
@@ -100,12 +128,12 @@ func (p *Prober) refreshClient() {
 		// keeps the last-good client (unchanged contract).
 		if sk, err := fsx.FileStatKey(p.eff.caFile); err == nil {
 			statKey = sk
-			if sk == p.caStat {
+			if sk == p.caStat && !snChanged {
 				return
 			}
 		}
 	}
-	cl, key, err := caClient(p.eff.caFile)
+	cl, key, err := caClient(p.eff.caFile, p.eff.tlsServerName)
 	if err != nil {
 		if p.client == nil {
 			// Lazy build still failing — the CA has not landed yet
@@ -121,13 +149,13 @@ func (p *Prober) refreshClient() {
 		return
 	}
 	p.caStat = statKey
-	if p.client == nil || key != p.caKey {
+	if p.client == nil || key != p.caKey || snChanged {
 		if p.client != nil {
 			p.client.CloseIdleConnections() // drop the rotated client's pool
 		}
-		p.client, p.caKey = cl, key
+		p.client, p.caKey, p.tlsServerName = cl, key, p.eff.tlsServerName
 		logger().Info("apiprober: built TLS client — effective CA loaded",
-			"ca", p.eff.caFile)
+			"ca", p.eff.caFile, "serverName", p.eff.tlsServerName)
 	}
 }
 
@@ -141,16 +169,16 @@ func (p *Prober) probeClient() (*http.Client, error) {
 	if p.client != nil {
 		return p.client, nil
 	}
-	cl, key, err := caClient(p.eff.caFile)
+	cl, key, err := caClient(p.eff.caFile, p.eff.tlsServerName)
 	if err != nil {
 		return nil, err
 	}
-	p.client, p.caKey = cl, key
+	p.client, p.caKey, p.tlsServerName = cl, key, p.eff.tlsServerName
 	if statKey, serr := fsx.FileStatKey(p.eff.caFile); serr == nil {
 		p.caStat = statKey
 	}
 	logger().Info("apiprober: TLS client built on first probe — CA landed",
-		"ca", p.eff.caFile)
+		"ca", p.eff.caFile, "serverName", p.eff.tlsServerName)
 	return p.client, nil
 }
 

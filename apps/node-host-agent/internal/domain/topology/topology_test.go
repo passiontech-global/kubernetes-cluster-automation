@@ -19,6 +19,7 @@ func writeVars(t *testing.T) string {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
 node-b:
   name: b
@@ -141,6 +142,7 @@ func TestMarkerDupAssert(t *testing.T) {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
   marker_octet: 7
 node-b:
@@ -284,6 +286,7 @@ func TestRegistryValuesResolveJinja(t *testing.T) {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
 node-b:
   name: b
@@ -322,6 +325,7 @@ func TestCertSubnetsSkipsEmptyIP(t *testing.T) {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
 node-b:
   name: b
@@ -365,6 +369,7 @@ func TestRelayEmptyIPNoSlash32(t *testing.T) {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
   relay:
     - ip: 203.0.113.5
@@ -400,6 +405,7 @@ node-b:
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
   relay:
     - mode: always
@@ -441,6 +447,7 @@ func TestDeriveGoldenShape(t *testing.T) {
   name: h1
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
   relay_mode: always
   relay_sites: [s2]
@@ -461,6 +468,7 @@ hub2:
   name: h2
   ip: 10.0.3.30
   site: s1
+  agent: false
   hub: true
 peer1:
   name: p1
@@ -691,6 +699,7 @@ func TestDeriveNebulaRelays(t *testing.T) {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
   nebula_am_relay: true
 node-b:
@@ -790,5 +799,146 @@ node-c:
 	}
 	if !found {
 		t.Fatalf("non-am_relay target not recorded: %v", spoke.Errors)
+	}
+}
+
+// TestDeriveWorkerLighthouseDecoupledDNS verifies that non-controller worker
+// lighthouses (hub: true without agent: false / controller: true) remain in
+// DNSResolvers/Lighthouses/AmLighthouse, NEVER leak into DNSFallbackMap,
+// and api_lb_backends / api_lb_vip_ip / apiHost drive API fallback entries.
+func TestDeriveWorkerLighthouseDecoupledDNS(t *testing.T) {
+	dir := writeVars(t)
+	nodes := `worker-lh-1:
+  name: wlh1
+  ip: 10.0.1.21
+  site: s1
+  hub: true
+worker-lh-2:
+  name: wlh2
+  ip: 10.0.2.22
+  site: s2
+  agent: true
+  hub: true
+worker-lh-3:
+  name: wlh3
+  ip: 10.0.1.23
+  site: s1
+  controller: false
+  hub: true
+worker-lh-4:
+  name: wlh4
+  ip: 10.0.2.24
+  site: s2
+  role: worker
+  hub: true
+worker-plain:
+  name: wp
+  ip: 10.0.1.30
+  site: s1
+`
+	cluster := `api_lb_vip_ip: 103.186.100.157
+api_lb_backends:
+  - name: kmc_w1
+    addr: "103.186.100.157:443"
+  - name: kmc_w2
+    addr: "103.186.100.158:443"
+apiHost: k8s-nonprod.passiontech.dev
+`
+	if err := os.WriteFile(filepath.Join(dir, "interdc_nodes.yaml"), []byte(nodes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(cluster), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	topo, err := Load(Config{VarsDir: dir, NodeName: "worker-lh-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !topo.AmLighthouse {
+		t.Fatal("worker-lh-1 expected AmLighthouse=true")
+	}
+	// All 4 worker lighthouses still serve Hub CoreDNS resolvers.
+	wantResolvers := "172.29.0.21,172.29.0.22,172.29.0.23,172.29.0.24"
+	if got := strings.Join(topo.DNSResolvers, ","); got != wantResolvers {
+		t.Fatalf("DNSResolvers=%q want %q", got, wantResolvers)
+	}
+	for _, workerIP := range []string{"10.0.1.21", "172.29.0.21", "10.0.2.22", "172.29.0.22", "10.0.1.23", "172.29.0.23", "10.0.2.24", "172.29.0.24"} {
+		if strings.Contains(topo.DNSFallbackMap, workerIP) {
+			t.Fatalf("non-controller worker lighthouse IP %q leaked into DNSFallbackMap=%q", workerIP, topo.DNSFallbackMap)
+		}
+	}
+	wantFB := "api.example.internal:6443=103.186.100.157,103.186.100.158 api2.example.internal:6443=103.186.100.157,103.186.100.158 k8s-nonprod.passiontech.dev:443=103.186.100.157,103.186.100.158"
+	if topo.DNSFallbackMap != wantFB {
+		t.Fatalf("DNSFallbackMap=%q want %q", topo.DNSFallbackMap, wantFB)
+	}
+
+	// Empty API sources with only worker lighthouses yields empty DNSFallbackMap.
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	topoNoAPI, err := Load(Config{VarsDir: dir, NodeName: "worker-lh-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topoNoAPI.DNSFallbackMap != "" {
+		t.Fatalf("DNSFallbackMap=%q want empty when cluster has only non-controller hubs", topoNoAPI.DNSFallbackMap)
+	}
+}
+
+// TestDeriveSelfHostedControllerRegression checks controller: true,
+// role: controller, and agent:false+hub:true variants alongside
+// api_lb_vip_ip and api_host override precedence.
+func TestDeriveSelfHostedControllerRegression(t *testing.T) {
+	dir := writeVars(t)
+	nodes := `ctrl-1:
+  name: c1
+  ip: 10.0.1.10
+  site: s1
+  agent: false
+  hub: true
+ctrl-2:
+  name: c2
+  ip: 10.0.2.11
+  site: s2
+  controller: true
+  hub: false
+ctrl-3:
+  name: c3
+  ip: 10.0.1.12
+  site: s1
+  role: controller
+worker-lh:
+  name: wlh
+  ip: 10.0.1.50
+  site: s1
+  hub: true
+`
+	cluster := `api_lb_vip_ip: 203.0.113.14
+api_host: k8s-custom.passiontech.dev
+apiHost: ignored.example.dev
+api_fallback_ips:
+  - 198.51.100.9:6443
+`
+	if err := os.WriteFile(filepath.Join(dir, "interdc_nodes.yaml"), []byte(nodes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(cluster), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	topo, err := Load(Config{VarsDir: dir, NodeName: "worker-lh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(topo.DNSFallbackMap, "10.0.1.50") || strings.Contains(topo.DNSFallbackMap, "172.29.0.50") {
+		t.Fatalf("worker lighthouse leaked into DNSFallbackMap=%q", topo.DNSFallbackMap)
+	}
+	wantIPs := "10.0.1.10,10.0.1.12,10.0.2.11,172.29.0.10,172.29.0.11,172.29.0.12,198.51.100.9,203.0.113.14"
+	wantFB := "api.example.internal:6443=" + wantIPs + " api2.example.internal:6443=" + wantIPs + " k8s-custom.passiontech.dev:443=" + wantIPs
+	if topo.DNSFallbackMap != wantFB {
+		t.Fatalf("DNSFallbackMap=%q\nwant=%q", topo.DNSFallbackMap, wantFB)
+	}
+	if got := strings.Join(topo.DNSResolvers, ","); got != "172.29.0.10,172.29.0.50" {
+		t.Fatalf("DNSResolvers=%q want 172.29.0.10,172.29.0.50", got)
 	}
 }

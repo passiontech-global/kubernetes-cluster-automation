@@ -154,3 +154,35 @@ func TestResolveProberInputsConfStaticsWin(t *testing.T) {
 		t.Fatalf("no-source statics = %+v want empty", pi.static)
 	}
 }
+
+func TestConfigFromEnvTLSServerNamePrecedence(t *testing.T) {
+	guardPath := filepath.Join(t.TempDir(), "guard.conf")
+	t.Setenv(envnames.EnvAPIGuardConf, guardPath)
+	wd := &watchdogconf.Config{APIProberTLSServerName: "k8s-wd.passiontech.dev"}
+
+	// Fallback to watchdogconf when guard.conf and env omit it.
+	cfg := ConfigFromEnv(EnvDeps{})
+	if cfg.TLSServerName != "" {
+		t.Fatalf("empty TLSServerName=%q want empty", cfg.TLSServerName)
+	}
+	wdDeps := EnvDeps{}
+	wdDeps.Watchdog = wd
+	cfg = ConfigFromEnv(wdDeps)
+	if cfg.TLSServerName != "k8s-wd.passiontech.dev" {
+		t.Fatalf("watchdog fallback TLSServerName=%q want k8s-wd.passiontech.dev", cfg.TLSServerName)
+	}
+
+	// guard.conf overrides watchdogconf.
+	testutil.WriteFile(t, guardPath, "API_PROBER_TLS_SERVER_NAME=k8s-guard.passiontech.dev\n")
+	cfg = ConfigFromEnv(wdDeps)
+	if cfg.TLSServerName != "k8s-guard.passiontech.dev" {
+		t.Fatalf("guard.conf TLSServerName=%q want k8s-guard.passiontech.dev", cfg.TLSServerName)
+	}
+
+	// Env overrides both guard.conf and watchdogconf.
+	t.Setenv(envnames.EnvApiproberTLSServerName, "k8s-env.passiontech.dev")
+	cfg = ConfigFromEnv(wdDeps)
+	if cfg.TLSServerName != "k8s-env.passiontech.dev" {
+		t.Fatalf("env TLSServerName=%q want k8s-env.passiontech.dev", cfg.TLSServerName)
+	}
+}

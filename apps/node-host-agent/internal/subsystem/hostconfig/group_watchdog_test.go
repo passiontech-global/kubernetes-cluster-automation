@@ -270,11 +270,13 @@ const twoHubNodes = `node-a:
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
 node-b:
   name: b
   ip: 10.0.2.20
   site: s2
+  agent: false
   hub: true
 node-c:
   name: c
@@ -302,6 +304,7 @@ func TestWatchdogConfHubLighthouseLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service", "[Service]\n")
 	c := loadCyc(t, r, vars, "node-a")
 	c.groupWatchdog()
 	conf := hostRead(t, r, "/etc/node-watchdog.conf")
@@ -583,6 +586,7 @@ func TestWatchdogCCMLeaseLossKnobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service", "[Service]\n")
 	c := loadCyc(t, r, vars, "node-a")
 	c.groupWatchdog()
 	conf := hostRead(t, r, "/etc/node-watchdog.conf")
@@ -663,5 +667,107 @@ func TestHostconfigCycleTimeoutBoundsCycleWithErrors(t *testing.T) {
 	time.Sleep(2 * time.Millisecond)
 	if errs := r.CycleWithErrors(context.Background()); errs == 0 {
 		t.Fatal("expected CycleWithErrors > 0 when CycleTimeout already expired")
+	}
+}
+
+// TestWatchdogConfWorkerLighthouseOmitsControllerBlock proves that a
+// worker node acting as a Nebula Lighthouse (hub: true -> AmLighthouse: true,
+// k0sworker.service present, no k0scontroller.service) does NOT emit the
+// controller-only API_SELF/API_PEER/SIG13/KINE/OOM/CCM_LEASE_LOSS block.
+func TestWatchdogConfWorkerLighthouseOmitsControllerBlock(t *testing.T) {
+	vars := writeVarsDir(t, "ccm_lease_loss_enabled: true\nsig13_autofix: enforce\n")
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `node-w:
+  name: w
+  ip: 10.0.1.20
+  site: s1
+  hub: true
+node-peer:
+  name: p
+  ip: 10.0.2.21
+  site: s2
+  hub: true
+`)
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-w", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service", "[Service]\nExecStart=/usr/bin/k0s worker\n")
+	c := loadCyc(t, r, vars, "node-w")
+	if !c.t.AmLighthouse {
+		t.Fatal("worker lighthouse expected AmLighthouse=true")
+	}
+	c.groupWatchdog()
+	conf := hostRead(t, r, "/etc/node-watchdog.conf")
+	for _, forbidden := range []string{
+		"API_SELF=", "API_PEER=", "SIG13_AUTOFIX=", "KINE_DB_PROBE=",
+		"KINE_POOL_AUTOFIX=", "KINE_TTL_AUTOFIX=", "K0S_OOMLOOP_AUTOFIX=", "CCM_LEASE_LOSS_",
+	} {
+		if strings.Contains(conf, forbidden) {
+			t.Fatalf("worker lighthouse watchdog conf unexpectedly contains %q:\n%s", forbidden, conf)
+		}
+	}
+	if c.errs != 0 {
+		t.Fatalf("worker lighthouse watchdog render counted errors: %d", c.errs)
+	}
+}
+
+// TestWatchdogConfAPIPeerSkipsWorkerLighthouses verifies that when a cluster
+// contains both controller lighthouses and worker lighthouses (48h soak),
+// a controller's API_PEER skips worker lighthouses and selects the peer controller.
+func TestWatchdogConfAPIPeerSkipsWorkerLighthouses(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `worker-lh:
+  name: a_worker
+  ip: 10.0.1.99
+  site: s1
+  hub: true
+ctrl-1:
+  name: c1
+  ip: 10.0.1.10
+  site: s1
+  agent: false
+  hub: true
+ctrl-2:
+  name: z_ctrl
+  ip: 10.0.2.20
+  site: s2
+  agent: false
+  hub: true
+`)
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "ctrl-1", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service", "[Service]\n")
+	c := loadCyc(t, r, vars, "ctrl-1")
+	c.groupWatchdog()
+	conf := hostRead(t, r, "/etc/node-watchdog.conf")
+	if !strings.Contains(conf, `API_PEER="10.0.2.20:6443"`) {
+		t.Fatalf("controller API_PEER picked wrong peer (expected 10.0.2.20:6443):\n%s", conf)
+	}
+}
+
+// TestWatchdogConfAPIProberTLSServerName checks that api_prober_tls_server_name
+// is rendered into API_PROBER_TLS_SERVER_NAME in /etc/node-watchdog.conf.
+func TestWatchdogConfAPIProberTLSServerName(t *testing.T) {
+	vars := writeVarsDir(t, "api_prober_tls_server_name: k8s-nonprod.passiontech.dev\n")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupWatchdog()
+	conf := hostRead(t, r, "/etc/node-watchdog.conf")
+	if !strings.Contains(conf, `API_PROBER_TLS_SERVER_NAME="k8s-nonprod.passiontech.dev"`) {
+		t.Fatalf("watchdog conf missing API_PROBER_TLS_SERVER_NAME:\n%s", conf)
 	}
 }

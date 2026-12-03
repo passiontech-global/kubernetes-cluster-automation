@@ -828,3 +828,63 @@ func TestAPILBSkipsDisableNowWhenLegacyUnitsAbsent(t *testing.T) {
 		t.Fatalf("unexpected DisableNow for absent api-lb-dnat.service: %v", sr.CallsMatching("systemctl"))
 	}
 }
+
+// TestAPILBPerLaneBackendOverrides verifies per-backend `lanes: {<lane>: <addr>}`
+// overrides, fallback to regex_replace when a backend or lane is absent, and
+// safe rejection of unsafe lane override values.
+func TestAPILBPerLaneBackendOverrides(t *testing.T) {
+	vars := writeVarsDir(t, `api_lb_extra_lanes:
+  - name: konnectivity
+    port: "8132"
+  - name: k0s_join
+    port: "9443"
+api_lb_backends:
+  - name: api_kmc_1
+    addr: "103.186.100.157:443"
+    lanes:
+      konnectivity: "103.186.100.157:443"
+      k0s_join: "103.186.100.157:443"
+  - name: api_kmc_2
+    addr: "103.186.100.158:443"
+    backup: true
+    lanes:
+      konnectivity: "103.186.100.158:443"
+      bad_inject: "103.186.100.158:443\nexec evil"
+      "bad lane": "103.186.100.158:443"
+  - name: api_legacy
+    addr: "10.0.1.10:6443"
+    lanes:
+      konnectivity: "10.0.1.99:443"
+  - name: api_plain
+    addr: "10.0.2.20:6443"
+`)
+	sr := lbRunner()
+	r := newLBHost(t, vars, sr)
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupAPILB()
+	cfg := hostRead(t, r, "/etc/haproxy/api-local-lb.cfg")
+
+	for _, want := range []string{
+		"server api_kmc_1 103.186.100.157:443 check inter 5s fall 2 rise 2\n",
+		"server api_kmc_2 103.186.100.158:443 check inter 5s fall 2 rise 2 backup\n",
+		"backend konnectivity_local_back",
+		"server api_kmc_1 103.186.100.157:443 check inter 5s fall 2 rise 2\n",
+		"server api_kmc_2 103.186.100.158:443 check inter 5s fall 2 rise 2 backup\n",
+		"server api_legacy 10.0.1.99:443 check inter 5s fall 2 rise 2\n",
+		"server api_plain 10.0.2.20:8132 check inter 5s fall 2 rise 2\n",
+		"backend k0s_join_local_back",
+		// k0s_join uses override on api_kmc_1, fallback on api_legacy/api_plain
+		"server api_legacy 10.0.1.10:9443 check inter 5s fall 2 rise 2\n",
+		"server api_plain 10.0.2.20:9443 check inter 5s fall 2 rise 2\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("haproxy.cfg missing %q:\n%s", want, cfg)
+		}
+	}
+	if strings.Contains(cfg, "exec evil") {
+		t.Fatalf("unsafe lane override smuggled into haproxy.cfg:\n%s", cfg)
+	}
+	if c.errs != 0 {
+		t.Fatalf("per-lane override converge counted errors: %d", c.errs)
+	}
+}

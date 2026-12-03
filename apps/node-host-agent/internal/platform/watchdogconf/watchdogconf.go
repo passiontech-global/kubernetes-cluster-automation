@@ -65,6 +65,7 @@ type Config struct {
 	APILBServers           []APIBackend      // API_LB_SERVERS (name=ip:port for local HAProxy servers)
 	APILBSocket            string            // API_LB_SOCKET
 	APILBBackend           string            // API_LB_BACKEND
+	APIProberTLSServerName string            // API_PROBER_TLS_SERVER_NAME (optional TLS SNI ServerName)
 	NebulaNet              string            // NEBULA_NET (default interdc)
 	NebulaDev              string            // NEBULA_DEV (default neb1)
 	NebulaPort             int               // NEBULA_PORT (default 45670)
@@ -264,6 +265,7 @@ func parseBackendsBlock(vars map[string]string, c *Config) {
 	}
 	c.APILBSocket = vars["API_LB_SOCKET"]
 	c.APILBBackend = vars["API_LB_BACKEND"]
+	c.APIProberTLSServerName = strings.TrimSpace(vars["API_PROBER_TLS_SERVER_NAME"])
 }
 
 // parseNebulaBlock fills the NEBULA_* fields (net name, tun device,

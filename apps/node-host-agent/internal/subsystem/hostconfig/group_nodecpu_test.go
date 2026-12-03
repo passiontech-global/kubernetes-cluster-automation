@@ -52,27 +52,62 @@ interdc_nebula_cpu_quota: 180%
 	}
 }
 
-// TestNodeCPULighthouseSkipsWaitDropin — a lighthouse worker binds no
-// --node-ip from neb1: the wait drop-in must NOT exist, the CPU
-// weight still applies.
-func TestNodeCPULighthouseSkipsWaitDropin(t *testing.T) {
+// TestNodeCPULighthouseWorkerGetsWaitDropin — a worker that is also a
+// Nebula lighthouse (hub: true) still waits for neb1 before k0sworker
+// binds --node-ip when interdc_nebula_enabled is true.
+func TestNodeCPULighthouseWorkerGetsWaitDropin(t *testing.T) {
 	vars := writeVarsDir(t, "")
-	patchVarsFile(t, vars, "interdc_nodes.yaml", twoHubNodes)
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `worker-lh:
+  name: wl
+  ip: 10.0.1.10
+  site: s1
+  hub: true
+`)
 	sr := newScripted(nil, nil)
-	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+	r, err := New(Config{NodeName: "worker-lh", HostRoot: t.TempDir(),
 		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hostWrite(t, r, "/etc/systemd/system/k0sworker.service",
 		"[Service]\nExecStart=/usr/bin/k0s worker\n")
-	c := loadCyc(t, r, vars, "node-a")
+	c := loadCyc(t, r, vars, "worker-lh")
+	if !c.t.AmLighthouse {
+		t.Fatal("worker-lh expected AmLighthouse=true")
+	}
 	c.groupNodeCPU()
-	if hostExists(r, "/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf") {
-		t.Fatal("wait-nodeip drop-in written on a lighthouse")
+	wait := hostRead(t, r, "/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf")
+	if !strings.Contains(wait, "After=nebula@interdc.service") ||
+		!strings.Contains(wait, "ip addr show dev neb1") {
+		t.Fatalf("wait-nodeip drop-in missing/wrong on lighthouse worker:\n%s", wait)
 	}
 	if !hostExists(r, "/etc/systemd/system/k0sworker.service.d/30-cpu-weight.conf") {
 		t.Fatal("CPU weight drop-in missing on a lighthouse worker")
+	}
+	if c.errs != 0 {
+		t.Fatalf("lighthouse worker nodecpu counted errors: %d", c.errs)
+	}
+}
+
+// TestNodeCPUNebulaDisabledSkipsWaitDropin — when interdc_nebula_enabled
+// is false (e.g. passiontech-k0smotron), workers do not wait on neb1.
+func TestNodeCPUNebulaDisabledSkipsWaitDropin(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_nebula_enabled: false\n")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service",
+		"[Service]\nExecStart=/usr/bin/k0s worker\n")
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupNodeCPU()
+	if hostExists(r, "/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf") {
+		t.Fatal("wait-nodeip drop-in written despite interdc_nebula_enabled: false")
+	}
+	if !hostExists(r, "/etc/systemd/system/k0sworker.service.d/30-cpu-weight.conf") {
+		t.Fatal("CPU weight drop-in missing when nebula disabled")
 	}
 }
 

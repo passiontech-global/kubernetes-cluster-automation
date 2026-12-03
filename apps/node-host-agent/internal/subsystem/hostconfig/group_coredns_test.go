@@ -725,3 +725,51 @@ func TestCoreDNSAcceptsIPv6ResolversAndReadsResolvConfDirectly(t *testing.T) {
 		t.Fatalf("resolv.conf extras not preserved:\n%s", rc)
 	}
 }
+
+// TestCoreDNSWorkerLighthouseOmitsCPEndpointZonePin ensures Hub CoreDNS on a
+// worker lighthouse with api_lb_enabled does not pin cp_endpoint in
+// interdc-zone-pins (which runs earlier in the cycle than apilb and would
+// shadow 127.0.0.1 <cp_endpoint>), while a controller keeps all zone pins.
+func TestCoreDNSWorkerLighthouseOmitsCPEndpointZonePin(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	patchVarsFile(t, vars, "interdc_dns_zone.yaml", `zone: test.internal
+ttl: 60
+records:
+  api:
+    ip: 10.0.1.10
+  registry:
+    ip: 208.87.132.131
+node_records: true
+`)
+	// Worker lighthouse: omits api.test.internal, keeps registry.test.internal + node pins.
+	sr := newScripted(nil, nil)
+	rW, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, DNSProbe: dnsProbeAnyOK()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, rW, "/etc/systemd/system/k0sworker.service", "[Service]\n")
+	cW := loadCyc(t, rW, vars, "node-a")
+	cW.pinZoneRecords(cW.zoneName())
+	hostsW := hostRead(t, rW, "/etc/hosts")
+	if strings.Contains(hostsW, "api.test.internal") {
+		t.Fatalf("worker lighthouse interdc-zone-pins shadowed cp_endpoint:\n%s", hostsW)
+	}
+	if !strings.Contains(hostsW, "208.87.132.131 registry.test.internal") ||
+		!strings.Contains(hostsW, "172.29.0.10 a.node.test.internal") {
+		t.Fatalf("worker lighthouse missing non-cp_endpoint zone pins:\n%s", hostsW)
+	}
+
+	// Controller hub: keeps api.test.internal in interdc-zone-pins.
+	rC, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, DNSProbe: dnsProbeAnyOK()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cC := loadCyc(t, rC, vars, "node-a")
+	cC.pinZoneRecords(cC.zoneName())
+	hostsC := hostRead(t, rC, "/etc/hosts")
+	if !strings.Contains(hostsC, "10.0.1.10 api.test.internal") {
+		t.Fatalf("controller hub lost api.test.internal zone pin:\n%s", hostsC)
+	}
+}
