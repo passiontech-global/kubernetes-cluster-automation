@@ -171,7 +171,8 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 	scanOK := true
 	for _, pid := range pids {
 		comm := ""
-		if st, found := stats[pid]; found && st.Comm != "" {
+		st, hasStat := stats[pid]
+		if hasStat && st.Comm != "" {
 			comm = st.Comm
 		} else if raw, err := os.ReadFile(c.d.Proc.File(pid, "comm")); err == nil {
 			comm = strings.TrimSpace(string(raw))
@@ -179,7 +180,7 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 			scanOK = false
 			continue
 		}
-		daemon := c.matchWatchedDaemon(pid, comm)
+		daemon := c.matchWatchedDaemon(pid, comm, st, hasStat)
 		if daemon == "" {
 			continue
 		}
@@ -208,7 +209,7 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 	return worst, scanOK
 }
 
-func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string) string {
+func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st procfs.Stat, hasStat bool) string {
 	for _, d := range watchedFDsDaemons {
 		if comm != d.comm {
 			continue
@@ -216,7 +217,10 @@ func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string) string 
 		if d.cmdlineArg == "" {
 			return d.name
 		}
-		argv := c.d.Proc.Cmdline(pid)
+		if !hasStat {
+			st, hasStat = c.d.Proc.Stat(pid)
+		}
+		argv := c.d.Proc.CmdlineIfUnblocked(pid, st, hasStat)
 		if len(argv) > 1 && argv[1] == d.cmdlineArg {
 			return d.name
 		}

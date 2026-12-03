@@ -70,11 +70,25 @@ func systemdUnitWithOptions(t Target, remoteBinary, remoteVarsDir, remoteCertsDi
 	name := fsx.ShellQuote(strings.ReplaceAll(t.Name, "%", "%%"))
 	rollbackBlock := ""
 	if rollback {
+		runtimeDir := strings.TrimSuffix(svc, ".service")
+		if runtimeDir == "" || strings.ContainsAny(runtimeDir, "/ \t\r\n\x00") {
+			runtimeDir = "node-host-agent"
+		}
 		escBin := systemdEsc(remoteBinary)
-		escSvc := systemdEsc(svc)
-		rollbackBlock = fmt.Sprintf(`TimeoutStartSec=90s
-ExecStartPost=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do if curl -sf http://127.0.0.1:9117/readyz >/dev/null 2>&1 || curl -sf http://127.0.0.1:8091/readyz >/dev/null 2>&1; then exit 0; fi; sleep 1; i=$((i+1)); done; bin="$1"; svc="$2"; prev="${bin}.prev"; if [ -x "$prev" ] && ! cmp -s "$bin" "$prev"; then cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin" && systemctl restart --no-block "$svc"; fi; exit 1' _ "%s" "%s"
-`, escBin, escSvc)
+		escRunDir := systemdEsc(runtimeDir)
+		// Type=simple runs ExecStart and ExecStartPost concurrently:
+		// ExecStartPre clears the runtime readiness stamp; ExecStartPost
+		// polls loopback :9117/readyz with --max-time 2 and creates the stamp
+		// only on HTTP 200. If ExecStart crashes immediately or /readyz fails
+		// to become ready, ExecStopPost sees SERVICE_RESULT != "success" and
+		// no stamp, atomically restores .prev (when present and different from
+		// $bin), and exits 0 so Restart=always restarts cleanly once into .prev.
+		rollbackBlock = fmt.Sprintf(`RuntimeDirectory=%s
+ExecStartPre=/bin/sh -c 'rm -f "${HUBSYNC_READY_STAMP:-/run/${1}/ready}"' _ "%s"
+TimeoutStartSec=150s
+ExecStartPost=/bin/sh -c 'stamp="${HUBSYNC_READY_STAMP:-/run/${1}/ready}"; i=0; while [ "$i" -lt 45 ]; do if curl -sf --max-time 2 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then : > "$stamp" && exit 0; fi; sleep 1; i=$((i+1)); done; exit 1' _ "%s"
+ExecStopPost=/bin/sh -c 'bin="$1"; stamp="${HUBSYNC_READY_STAMP:-/run/${2}/ready}"; prev="${bin}.prev"; if [ "${SERVICE_RESULT:-}" != "success" ] && [ ! -f "$stamp" ] && [ -x "$prev" ] && ! cmp -s "$bin" "$prev"; then cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin"; fi' _ "%s" "%s"
+`, escRunDir, escRunDir, escRunDir, escBin, escRunDir)
 	}
 	return fmt.Sprintf(`[Unit]
 Description=node-host-agent (standalone host converge agent)

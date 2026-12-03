@@ -174,6 +174,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		return
 	}
 	cycle.Heartbeat(ctx)
+	interDCSoaked := false
 	if canary.APILB && !guardOK {
 		s.cfg.Log.Error("hubsync: api-lb canary target skipped — guard credentials unavailable",
 			"target", canary.Name, "ip", canary.IP)
@@ -182,8 +183,8 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		skipped++
 	} else {
 		outcome, cerr := s.syncTargetWithOutcome(ctx, canary, token, ca, localSum)
-		drifted := outcome.binaryDrifted || outcome.varsDrifted || varsFPChanged ||
-			(s.lastConvergedSum != "" && s.lastConvergedSum != localSum) || s.lastConvergedSum == ""
+		drifted := outcome.binaryDrifted || outcome.varsDrifted || outcome.unitDrifted || varsFPChanged ||
+			(s.lastConvergedSum != "" && s.lastConvergedSum != localSum)
 		if cerr != nil {
 			s.cfg.Log.Error("hubsync: canary target converge failed",
 				"target", canary.Name, "ip", canary.IP, "error", cerr)
@@ -202,7 +203,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 				return
 			}
 		} else {
-			if outcome.binaryUpdated || outcome.varsUpdated || varsFPChanged {
+			if outcome.binaryUpdated || outcome.varsUpdated || outcome.unitUpdated || outcome.restarted || varsFPChanged {
 				if verr := s.verifyCanary(ctx, canary, outcome.hostconfigEnabled); verr != nil {
 					s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
 						"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
@@ -219,6 +220,11 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 					return
 				}
 			}
+			if canary.InterDC {
+				interDCSoaked = true
+			}
+			s.lastConvergedSum = localSum
+			s.lastVarsFP = varsFP
 			s.cycles.WithLabelValues(canary.Name, "ok").Inc()
 			s.lastSuccess.WithLabelValues(canary.Name).SetToCurrentTime()
 			s.targetUp.WithLabelValues(canary.Name).Set(1)
@@ -227,15 +233,71 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		}
 	}
 
-	c2, s2, f2, comp2 := s.convergeTargetsSerial(ctx, ordered[1:], token, ca, localSum, guardOK)
+	c2, s2, f2, comp2 := s.convergeVerifiedTail(ctx, ordered[1:], token, ca, localSum, guardOK, varsFPChanged, interDCSoaked)
 	converged += c2
 	skipped += s2
 	failed += f2
 	complete = comp2
-	if complete && failed == 0 && skipped == 0 {
-		s.lastConvergedSum = localSum
-		s.lastVarsFP = varsFP
+	return
+}
+
+func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
+	token, ca []byte, localSum string, guardOK, varsFPChanged, interDCSoaked bool) (converged, skipped, failed int, complete bool) {
+	for i, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		if !s.leaseHeld() {
+			s.cfg.Log.Warn("hubsync: lease lost or lapsed mid-cycle — "+
+				"aborting converge", "done", i+1, "remaining",
+				len(targets)-i)
+			return
+		}
+		cycle.Heartbeat(ctx)
+		if t.APILB && !guardOK {
+			s.cfg.Log.Error("hubsync: api-lb target skipped — guard credentials unavailable",
+				"target", t.Name, "ip", t.IP)
+			s.cycles.WithLabelValues(t.Name, "secret_error").Inc()
+			s.targetUp.WithLabelValues(t.Name).Set(0)
+			skipped++
+			continue
+		}
+		out, cerr := s.syncAndVerifyTargetWithOutcome(ctx, t, token, ca, localSum, true)
+		if cerr == nil && t.InterDC && !interDCSoaked && (out.certsUpdated || out.varsUpdated || varsFPChanged) {
+			if verr := s.verifyCanary(ctx, t, out.hostconfigEnabled); verr != nil {
+				cerr = verr
+			} else {
+				interDCSoaked = true
+			}
+		}
+		if cerr != nil {
+			s.cfg.Log.Error("hubsync: target converge failed",
+				"target", t.Name, "ip", t.IP, "error", cerr)
+			s.cycles.WithLabelValues(t.Name, "error").Inc()
+			s.targetUp.WithLabelValues(t.Name).Set(0)
+			failed++
+			updatedOrDrifted := out.binaryUpdated || out.varsUpdated || out.unitUpdated || out.restarted ||
+				out.binaryDrifted || out.varsDrifted || out.unitDrifted
+			if updatedOrDrifted {
+				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+					s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
+						"sha256", localSum, "error", berr)
+				}
+				s.cfg.Log.Error("hubsync: CRITICAL target verification/update failed — halting remaining targets",
+					"target", t.Name, "ip", t.IP, "sha256", localSum, "halted_targets", len(targets)-i-1)
+				s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+				complete = true
+				return
+			}
+			continue
+		}
+		s.cycles.WithLabelValues(t.Name, "ok").Inc()
+		s.lastSuccess.WithLabelValues(t.Name).SetToCurrentTime()
+		s.targetUp.WithLabelValues(t.Name).Set(1)
+		s.cfg.Log.Info("hubsync: target converged", "target", t.Name, "ip", t.IP)
+		converged++
 	}
+	complete = true
 	return
 }
 

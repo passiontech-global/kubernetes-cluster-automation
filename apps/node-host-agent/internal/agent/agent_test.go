@@ -814,3 +814,54 @@ func TestRunRejectsNonLoopbackPprofAddr(t *testing.T) {
 		}
 	}
 }
+
+type onStartCheckSubsystem struct {
+	started atomic.Bool
+	onRun   func(onStartAlreadyRan bool)
+}
+
+func (s *onStartCheckSubsystem) Name() string { return "onstart-check" }
+func (s *onStartCheckSubsystem) Run(ctx context.Context) {
+	s.onRun(s.started.Load())
+	<-ctx.Done()
+}
+
+func TestAgentRunsOnStartSynchronouslyBeforeSubsystems(t *testing.T) {
+	var onStartDone atomic.Bool
+	subDone := make(chan bool, 1)
+	sub := &onStartCheckSubsystem{
+		onRun: func(bool) {
+			select {
+			case subDone <- onStartDone.Load():
+			default:
+			}
+		},
+	}
+	a := New(Config{
+		MetricsAddr: "127.0.0.1:0",
+		ProbeAddr:   "127.0.0.1:0",
+		Subsystems:  []Subsystem{sub},
+		OnStart: func(context.Context) {
+			// Simulate brief synchronous setup (like ClusterCensus.Start).
+			time.Sleep(20 * time.Millisecond)
+			onStartDone.Store(true)
+		},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- a.Run(ctx) }()
+
+	select {
+	case sawOnStart := <-subDone:
+		if !sawOnStart {
+			t.Fatal("subsystem Run started before OnStart completed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("subsystem did not run")
+	}
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}

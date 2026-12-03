@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,4 +204,103 @@ func countLogLines(t *testing.T, e *env, needle string) int {
 		}
 	}
 	return n
+}
+
+func TestHygieneFeederWaitGroupSurvivesCyclePanicRestart(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Interval = 10 * time.Millisecond
+	e.H.Cfg.Feeder.Enabled = true
+	e.H.Cfg.Feeder.Interval = time.Millisecond
+	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
+	e.SetActive("k0scontroller.service", "active")
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+
+	feederInNotify := make(chan struct{}, 1)
+	releaseNotify := make(chan struct{})
+	var notifyCalls atomic.Int32
+	e.H.Cfg.NotifyFn = func(string) error {
+		if notifyCalls.Add(1) == 1 {
+			select {
+			case feederInNotify <- struct{}{}:
+			default:
+			}
+		}
+		<-releaseNotify
+		return nil
+	}
+
+	var cycleCalls atomic.Int32
+	cleanCycleRan := make(chan struct{}, 1)
+	e.H.Cfg.EvpurgeRunFn = func(context.Context, eventpurge.Config, time.Time, io.Writer) error { return nil }
+	e.H.Cfg.EtcdRescueFn = func(context.Context, etcdmaint.Config, io.Writer) error { return nil }
+	e.H.Cfg.EtcdctlFn = func(context.Context, ...string) ([]byte, error) {
+		if cycleCalls.Add(1) == 1 {
+			panic("simulated cycle panic")
+		}
+		select {
+		case cleanCycleRan <- struct{}{}:
+		default:
+		}
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() {
+			panicked <- recover()
+		}()
+		e.H.Run(ctx)
+	}()
+
+	select {
+	case <-feederInNotify:
+	case <-time.After(5 * time.Second):
+		t.Fatal("feeder never started")
+	}
+	select {
+	case r := <-panicked:
+		if r == nil {
+			t.Fatal("expected first Run to panic")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Run did not panic")
+	}
+	if !e.H.feederRunning.Load() {
+		t.Fatal("feederRunning should stay true while feeder outlives cycle panic")
+	}
+
+	// Restart Run #2 on the same Hygiene (supervisor restart simulation).
+	run2Done := make(chan struct{})
+	go func() {
+		defer close(run2Done)
+		e.H.Run(ctx)
+	}()
+
+	select {
+	case <-cleanCycleRan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Run did not execute clean cycle")
+	}
+
+	// Cancel ctx while feeder is still blocked inside NotifyFn; Run #2 must
+	// wait on h.feederWG until feeder finishes and resets feederRunning.
+	cancel()
+	select {
+	case <-run2Done:
+		t.Fatal("Run #2 returned before feeder from Run #1 exited")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseNotify)
+	select {
+	case <-run2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run #2 did not return after feeder exited")
+	}
+	if e.H.feederRunning.Load() {
+		t.Fatal("feederRunning remained true after Run #2 waited and exited")
+	}
 }

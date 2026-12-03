@@ -128,23 +128,29 @@ func (s *Syncer) syncDir(ctx context.Context, c Conn, localDir, remoteDir, mode 
 // see nonce-suffixed tmps nor age-gate them, so orphans accumulated
 // forever. Real (non-tmp) stale files still delete immediately.
 func (s *Syncer) pruneRemoteDir(ctx context.Context, c Conn, remoteDir string, names []string) error {
+	_, err := s.pruneRemoteDirChanged(ctx, c, remoteDir, names)
+	return err
+}
+
+func (s *Syncer) pruneRemoteDirChanged(ctx context.Context, c Conn, remoteDir string, names []string) (bool, error) {
 	if len(names) == 0 {
-		return fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
+		return false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
 			remoteDir)
 	}
 	out, err := c.Run(ctx, "ls -1pA "+fsx.ShellQuote(remoteDir))
 	if err != nil {
-		return fmt.Errorf("ls %s: %w", remoteDir, err)
+		return false, fmt.Errorf("ls %s: %w", remoteDir, err)
 	}
-	if err := s.removeStaleEntries(ctx, c, remoteDir, names, strings.Split(out, "\n")); err != nil {
-		return err
+	removed, err := s.removeStaleEntriesChanged(ctx, c, remoteDir, names, strings.Split(out, "\n"))
+	if err != nil {
+		return removed, err
 	}
-	return s.sweepTmpOrphans(ctx, c, remoteDir)
+	return removed, s.sweepTmpOrphans(ctx, c, remoteDir)
 }
 
 const rmBatchSize = 64
 
-func (s *Syncer) removeStaleEntries(ctx context.Context, c Conn, remoteDir string, names, entries []string) error {
+func (s *Syncer) removeStaleEntriesChanged(ctx context.Context, c Conn, remoteDir string, names, entries []string) (bool, error) {
 	local := make(map[string]bool, len(names))
 	for _, n := range names {
 		local[n] = true
@@ -158,20 +164,22 @@ func (s *Syncer) removeStaleEntries(ctx context.Context, c Conn, remoteDir strin
 		}
 		targets = append(targets, path.Join(remoteDir, rname))
 	}
+	removed := false
 	for start := 0; start < len(targets); start += rmBatchSize {
 		end := min(start+rmBatchSize, len(targets))
 		batch := targets[start:end]
 		if _, err := c.Run(ctx, buildBatchRmCmd(batch)); err != nil {
 			if len(batch) == 1 {
-				return fmt.Errorf("rm stale %s: %w", batch[0], err)
+				return removed, fmt.Errorf("rm stale %s: %w", batch[0], err)
 			}
-			return fmt.Errorf("rm stale %s (+%d more): %w", batch[0], len(batch)-1, err)
+			return removed, fmt.Errorf("rm stale %s (+%d more): %w", batch[0], len(batch)-1, err)
 		}
+		removed = true
 		for _, p := range batch {
 			s.cfg.Log.Info("hubsync: removed stale remote file", "path", p)
 		}
 	}
-	return nil
+	return removed, nil
 }
 
 func (s *Syncer) removeOrphanEntries(ctx context.Context, c Conn, dir string, entries []string) {

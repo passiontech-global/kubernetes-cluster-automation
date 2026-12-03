@@ -596,3 +596,33 @@ func TestGuardReReadsCompactRevInsideMaintLock(t *testing.T) {
 		t.Fatalf("compact script ran even though compact_rev already advanced past target:\n%s", fr.Joined())
 	}
 }
+
+func TestGuardAbortsWhenMaintLockReReadFails(t *testing.T) {
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+	})
+	k.d.Cfg.MaxStepRevisions = 100000
+	var statsCalls int
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(stdin, "COALESCE(MIN(id),0)") {
+			statsCalls++
+			if statsCalls == 1 {
+				return "600000|100|700000|1\n", nil // triggers compact before lock
+			}
+			// Re-read inside WithMaintLock fails transiently.
+			return "", errors.New("connection reset under lock")
+		}
+		return origRun(ctx, env, argv, stdin)
+	}
+	res := k.Cycle(context.Background())
+	if res.ok {
+		t.Fatalf("expected res.ok=false when re-read under maint lock fails: %+v", res)
+	}
+	if !containsGuardNote(res.notes, "re-read state under maint lock") {
+		t.Fatalf("expected re-read error note, got %v", res.notes)
+	}
+	if strings.Contains(fr.Joined(), "pg_try_advisory_lock") {
+		t.Fatalf("compact script ran with unclamped pre-lock target despite re-read failure:\n%s", fr.Joined())
+	}
+}

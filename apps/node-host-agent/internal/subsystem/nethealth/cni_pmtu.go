@@ -279,7 +279,7 @@ func (n *NetHealth) runCNIPMTUDFProbe(ctx context.Context, st *cniPMTUState, tun
 	target := peers[st.peerIdx%len(peers)]
 	st.peerIdx = (st.peerIdx + 1) % len(peers)
 
-	probeSize := cniDFPayloadSize(tunnels)
+	probeSize := cniDFPayloadSize(tunnels, target)
 	_, err := n.cfg.runHostCmd(ctx, []string{
 		"ping", "-c", "1", "-W", "2", "-M", "do", "-s", strconv.Itoa(probeSize), target,
 	})
@@ -338,19 +338,24 @@ func (n *NetHealth) runCNIPMTUDFProbe(ctx context.Context, st *cniPMTUState, tun
 	}
 }
 
-func cniDFPayloadSize(tunnels []cniTunnelDev) int {
+func cniDFPayloadSize(tunnels []cniTunnelDev, target string) int {
+	overhead := 28 // 20B IPv4 + 8B ICMP
+	if ip := net.ParseIP(target); ip != nil && ip.To4() == nil {
+		overhead = 48 // 40B IPv6 + 8B ICMPv6
+	}
 	minMTU := 0
 	for _, t := range tunnels {
 		if t.mtu > 0 && (minMTU == 0 || t.mtu < minMTU) {
 			minMTU = t.mtu
 		}
 	}
-	if minMTU <= 28 {
-		return 1372 // 1400 - 28 default safe overlay payload
+	if minMTU <= 0 {
+		return max(1400-overhead, 0)
 	}
-	payload := minMTU - 28
-	if payload > 8972 {
-		payload = 8972
+	payload := max(minMTU-overhead, 0)
+	maxPayload := 9000 - overhead
+	if payload > maxPayload {
+		payload = maxPayload
 	}
 	return payload
 }
@@ -374,7 +379,7 @@ func (n *NetHealth) cniPMTUPeerIPs(ctx context.Context) []string {
 	if n.cfg.Census != nil {
 		if nodes, ok := n.cfg.Census.Nodes(ctx); ok {
 			for _, nd := range nodes {
-				for _, a := range nd.Addresses {
+				for _, a := range nd.InternalIPs {
 					add(nd.Name, a)
 				}
 			}

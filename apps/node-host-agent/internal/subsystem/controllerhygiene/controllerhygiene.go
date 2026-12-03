@@ -115,7 +115,9 @@ type Hygiene struct {
 
 	// feederRunning keeps the feeder single-flight while running, but resets
 	// on exit/panic so a restarted Run respawns the feeder goroutine.
+	// feederWG tracks the live feeder across cycle.Every panic restarts.
 	feederRunning atomic.Bool
+	feederWG      sync.WaitGroup
 
 	// checks is the ordered check list initChecks fills — Check
 	// walks it for the domain test packages (cdepstest.Check is
@@ -320,9 +322,8 @@ func (h *Hygiene) feederActive() bool {
 // Run starts the feeder goroutine (when active), checks immediately,
 // then cycles every Interval until ctx is cancelled.
 func (h *Hygiene) Run(ctx context.Context) {
-	var feederWG sync.WaitGroup
-	if h.feederActive() && h.feederRunning.CompareAndSwap(false, true) {
-		feederWG.Add(1)
+	if ctx.Err() == nil && h.feederActive() && h.feederRunning.CompareAndSwap(false, true) {
+		h.feederWG.Add(1)
 		// Spawn's stop is DELIBERATELY never called: the
 		// feeder runs on the supervisor ctx and must outlive
 		// a single Run — tying its lifetime to Run would let
@@ -334,7 +335,7 @@ func (h *Hygiene) Run(ctx context.Context) {
 		// ctx is cancelled.
 		cycle.Spawn(ctx, "controllerhygiene watchdog feeder",
 			func(fctx context.Context) {
-				defer feederWG.Done()
+				defer h.feederWG.Done()
 				defer h.feederRunning.Store(false)
 				// Keep the panic in the watchdog tail —
 				// every other feeder line lands there —
@@ -358,7 +359,7 @@ func (h *Hygiene) Run(ctx context.Context) {
 			})
 	}
 	cycle.Every("controllerhygiene", h.Cfg.Interval, h.runCycle).Run(ctx)
-	feederWG.Wait()
+	h.feederWG.Wait()
 }
 
 // runCycle executes one Cycle under the per-cycle deadline

@@ -13,3 +13,7 @@ import (
 func TestReleaseWorkflowGlobsMatchCmdDeps(t *testing.T) {
 	hkreleaseglob.CheckReleaseWorkflowGlobs(t, "node-host-agent")
 }
+
+func TestDockerfileHostkitCopiesMatchCmdDeps(t *testing.T) {
+	hkreleaseglob.CheckDockerfileHostkitCopies(t, "node-host-agent")
+}

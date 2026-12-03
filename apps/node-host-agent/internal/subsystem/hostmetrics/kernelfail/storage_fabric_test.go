@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -413,6 +414,49 @@ func TestDMMultipathDegradedAndOrphanRBD(t *testing.T) {
 		f.r.updateOrphanRBD()
 		if snap := f.r.LatestOrphanRBD(); snap.Count != 1 {
 			t.Fatalf("at t=31m got Count=%d want 1", snap.Count)
+		}
+	})
+
+	t.Run("multipath_merges_0_slaves_when_maps_present", func(t *testing.T) {
+		f := kfixture(t)
+		dm0 := filepath.Join(f.r.deps.SysBlockDir, "dm-0")
+		if err := os.MkdirAll(filepath.Join(dm0, "dm"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dm0, "slaves"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dm0, "dm", "uuid"), []byte("mpath-36000000000000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// dmsetup status reports an active map, yet dm-0 has 0 slaves in sysfs.
+		f.r.deps.DMSetupStatusFn = func(context.Context) (string, error) {
+			return "mpatha: 0 20971520 multipath 3 queue_if_no_path pg_init_retries 50 0 1 1 A 0 2 0 8:16 A 0 8:32 A 0\n", nil
+		}
+		total, issues, ok := f.r.scanDMMultipath(context.Background())
+		if !ok || total != 1 {
+			t.Fatalf("scanDMMultipath=(%d, %v, %v) want total=1 ok=true", total, issues, ok)
+		}
+		if !slices.Contains(issues, "multipath:dm-0=0_slaves") {
+			t.Fatalf("expected multipath:dm-0=0_slaves merged into issues, got %v", issues)
+		}
+	})
+
+	t.Run("rbd_vol_data_boundary_does_not_match_rbd10_for_rbd1", func(t *testing.T) {
+		f := kfixture(t)
+		volDir := filepath.Join(f.r.deps.KubeletPodsDir, "pod-1", "volumes", "kubernetes.io~csi", "pvc-10")
+		if err := os.MkdirAll(volDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(volDir, "vol_data.json"), []byte(`{"devicePath":"/dev/rbd10"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ref := f.r.collectReferencedRBDDevices([]string{"1", "10"})
+		if ref["1"] {
+			t.Fatal("rbd1 falsely matched /dev/rbd10 in vol_data.json")
+		}
+		if !ref["10"] {
+			t.Fatal("rbd10 should match /dev/rbd10 in vol_data.json")
 		}
 	})
 }

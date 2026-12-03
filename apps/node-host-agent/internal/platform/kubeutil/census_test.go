@@ -3,6 +3,7 @@ package kubeutil
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -53,7 +55,10 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 				PodCIDRs: []string{"10.244.1.0/24"},
 			},
 			Status: corev1.NodeStatus{
-				Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.168.1.10"}},
+				Addresses: []corev1.NodeAddress{
+					{Type: corev1.NodeInternalIP, Address: "192.168.1.10"},
+					{Type: corev1.NodeExternalIP, Address: "203.0.113.10"},
+				},
 			},
 		},
 		&discoveryv1.EndpointSlice{
@@ -96,6 +101,12 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 	if _, kept := nodes[0].Annotations["unrelated.annotation/blob"]; kept {
 		t.Fatalf("unrelated annotation was not stripped: %+v", nodes[0].Annotations)
 	}
+	if !slices.Equal(nodes[0].InternalIPs, []string{"192.168.1.10"}) {
+		t.Fatalf("InternalIPs=%v want [192.168.1.10]", nodes[0].InternalIPs)
+	}
+	if !slices.Equal(nodes[0].Addresses, []string{"192.168.1.10", "203.0.113.10"}) {
+		t.Fatalf("Addresses=%v want both InternalIP and ExternalIP preserved", nodes[0].Addresses)
+	}
 
 	slices, ok := census.EndpointSlices(ctx)
 	if !ok || len(slices) != 1 || len(slices[0].Endpoints) != 1 {
@@ -132,5 +143,58 @@ func TestClusterCensus403ForbiddenFailsClosed(t *testing.T) {
 	}
 	if _, backedOff := census.pods.isForbiddenBackedOff(); !backedOff {
 		t.Fatal("expected 403 forbidden backoff to be armed")
+	}
+}
+
+func TestClusterCensusRestoresHealthyOnQuietWatchReconnect(t *testing.T) {
+	cs := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}},
+		},
+	})
+	var failWatch atomic.Bool
+	failWatch.Store(true)
+	watchOpened := make(chan struct{}, 4)
+
+	cs.PrependWatchReactor("nodes", func(k8stesting.Action) (bool, watch.Interface, error) {
+		if failWatch.Load() {
+			return true, nil, errors.New("transient watch error")
+		}
+		select {
+		case watchOpened <- struct{}{}:
+		default:
+		}
+		// Quiet cluster: watch stays open with zero mutating events.
+		return true, watch.NewFake(), nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	census := NewClusterCensus(cs, nil)
+	census.Start(ctx)
+
+	// Trigger initial List (succeeds) + first Watch (fails -> healthy=false).
+	if nodes, ok := census.Nodes(ctx); ok || nodes != nil {
+		t.Fatalf("expected unhealthy census after initial watch error, got (%+v, %v)", nodes, ok)
+	}
+
+	// Allow next watch reconnect to succeed without emitting any watch event.
+	failWatch.Store(false)
+	select {
+	case <-watchOpened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch never reconnected")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if nodes, ok := census.Nodes(ctx); ok && len(nodes) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("census stayed healthy=false on quiet watch reconnect")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

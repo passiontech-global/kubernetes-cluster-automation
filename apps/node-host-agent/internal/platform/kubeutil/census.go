@@ -6,6 +6,7 @@ package kubeutil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -46,6 +47,7 @@ type CensusPod struct {
 type CensusNode struct {
 	Name        string
 	Addresses   []string
+	InternalIPs []string
 	PodCIDR     string
 	PodCIDRs    []string
 	Annotations map[string]string
@@ -92,9 +94,13 @@ func projectPod(p *corev1.Pod) (string, CensusPod) {
 
 func projectNode(n *corev1.Node) (string, CensusNode) {
 	addrs := make([]string, 0, len(n.Status.Addresses))
+	var internalIPs []string
 	for _, a := range n.Status.Addresses {
 		if a.Address != "" {
 			addrs = append(addrs, a.Address)
+			if a.Type == corev1.NodeInternalIP {
+				internalIPs = append(internalIPs, a.Address)
+			}
 		}
 	}
 	var annos map[string]string
@@ -109,6 +115,7 @@ func projectNode(n *corev1.Node) (string, CensusNode) {
 	return n.Name, CensusNode{
 		Name:        n.Name,
 		Addresses:   addrs,
+		InternalIPs: internalIPs,
 		PodCIDR:     n.Spec.PodCIDR,
 		PodCIDRs:    slices.Clone(n.Spec.PodCIDRs),
 		Annotations: annos,
@@ -207,6 +214,14 @@ func (s *censusStore[T]) remove(key string) {
 	s.mu.Lock()
 	delete(s.items, key)
 	s.healthy = true
+	s.mu.Unlock()
+}
+
+func (s *censusStore[T]) markHealthy() {
+	s.mu.Lock()
+	if s.synced {
+		s.healthy = true
+	}
 	s.mu.Unlock()
 }
 
@@ -501,7 +516,10 @@ func runReflector[T any](
 				return
 			}
 			w, err := watchFn(ctx, rv)
-			if err != nil {
+			if err != nil || w == nil {
+				if err == nil {
+					err = errors.New("watch returned nil interface")
+				}
 				store.recordError(err)
 				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 					break
@@ -516,6 +534,7 @@ func runReflector[T any](
 				continue
 			}
 			retryWait = censusMinRetryWait
+			store.markHealthy()
 			startedAt := time.Now()
 			relist := consumeWatch(ctx, store, w, &rv, projectFn)
 			w.Stop()
@@ -559,6 +578,7 @@ func consumeWatch[T any](
 				}
 				return true
 			case watch.Bookmark:
+				store.markHealthy()
 				if metaObj, ok := ev.Object.(metav1.Object); ok {
 					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
 						*rv = nextRV

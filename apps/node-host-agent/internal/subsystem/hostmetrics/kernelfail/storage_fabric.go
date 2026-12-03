@@ -385,7 +385,29 @@ func (r *Runner) scanDMMultipath(ctx context.Context) (count int, issues []strin
 				m.name, m.active, m.failed, m.total))
 		}
 	}
+	issues = mergeUniqueIssues(issues, slaveIssues)
 	return max(len(mpathDevs), len(maps)), issues, true
+}
+
+func mergeUniqueIssues(primary, extra []string) []string {
+	if len(extra) == 0 && len(primary) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(primary)+len(extra))
+	out := make([]string, 0, len(primary)+len(extra))
+	for _, s := range primary {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range extra {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func parseDMMultipathStatus(raw string) []multipathMapStatus {
@@ -656,7 +678,7 @@ func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
 						if data, rerr := os.ReadFile(filepath.Join(vPath, "vol_data.json")); rerr == nil {
 							s := string(data)
 							for _, id := range devIDs {
-								if strings.Contains(s, "/dev/rbd"+id) {
+								if containsRBDDevicePath(s, id) {
 									ref[id] = true
 								}
 							}
@@ -667,4 +689,25 @@ func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
 		}
 	}
 	return ref
+}
+
+// containsRBDDevicePath checks for "/dev/rbd<id>" at a non-digit boundary so
+// id="1" never falsely matches "/dev/rbd10".
+func containsRBDDevicePath(s, id string) bool {
+	if id == "" {
+		return false
+	}
+	needle := "/dev/rbd" + id
+	for offset := 0; offset <= len(s)-len(needle); {
+		idx := strings.Index(s[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		after := offset + idx + len(needle)
+		if after == len(s) || s[after] < '0' || s[after] > '9' {
+			return true
+		}
+		offset += idx + len(needle)
+	}
+	return false
 }

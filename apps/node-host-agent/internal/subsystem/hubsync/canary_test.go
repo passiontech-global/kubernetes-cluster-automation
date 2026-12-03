@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -357,16 +359,600 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"TimeoutStartSec=90s",
+		"RuntimeDirectory=node-host-agent",
+		"ExecStartPre=/bin/sh -c",
+		"TimeoutStartSec=150s",
 		"ExecStartPost=/bin/sh -c",
+		"ExecStopPost=/bin/sh -c",
+		"--max-time 2",
 		"http://127.0.0.1:9117/readyz",
-		"http://127.0.0.1:8091/readyz",
+		"SERVICE_RESULT",
 		`prev="${bin}.prev"`,
-		"systemctl restart --no-block",
+		`cmp -s "$bin" "$prev"`,
 	} {
 		if !strings.Contains(u, want) {
 			t.Fatalf("rendered unit missing self-rollback fragment %q:\n%s", want, u)
 		}
+	}
+	for _, forbidden := range []string{
+		"8091",
+		"systemctl restart --no-block",
+	} {
+		if strings.Contains(u, forbidden) {
+			t.Fatalf("rendered unit must not contain %q:\n%s", forbidden, u)
+		}
+	}
+	if strings.Contains(readyzProbeScript, "8091") {
+		t.Fatalf("readyzProbeScript must not fall back to :8091: %s", readyzProbeScript)
+	}
+}
+
+func extractUnitExecCmd(t *testing.T, unit, key string) string {
+	t.Helper()
+	prefix := key + "="
+	for line := range strings.SplitSeq(unit, "\n") {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			return rest
+		}
+	}
+	t.Fatalf("unit missing %s:\n%s", key, unit)
+	return ""
+}
+
+func runExtractedUnitHook(t *testing.T, hookLine, pathEnv, stampPath, serviceResult string) error {
+	t.Helper()
+	// Strip "/bin/sh " prefix and run via `sh -c '...' _ arg...` through sh -c eval
+	// using a wrapper shell so quoting in systemdExec line is preserved faithfully.
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", hookLine)
+	cmd.Env = []string{
+		"PATH=" + pathEnv,
+		"HUBSYNC_READY_STAMP=" + stampPath,
+		"SERVICE_RESULT=" + serviceResult,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return errors.New(err.Error() + ": " + string(out))
+	}
+	return nil
+}
+
+func TestSystemdUnitRollbackScriptsExecution(t *testing.T) {
+	setupFakeBin := func(t *testing.T, curlScript string) (binDir, fakeBin, prevBin, stamp string) {
+		t.Helper()
+		dir := t.TempDir()
+		binDir = filepath.Join(dir, "tools")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		curlBody := strings.ReplaceAll(curlScript, "__DIR__", dir)
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte("#!/bin/sh\n"+curlBody+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin = filepath.Join(dir, "node-host-agent")
+		prevBin = fakeBin + ".prev"
+		stamp = filepath.Join(dir, "ready")
+		return binDir, fakeBin, prevBin, stamp
+	}
+
+	t.Run("healthy_start_stamps_ready_and_does_not_rollback", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
+for arg in "$@"; do
+  case "$arg" in
+    *8091*) echo "unexpected 8091 probe" >&2; exit 9 ;;
+  esac
+done
+case " $* " in
+  *" --max-time 2 "*) ;;
+  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+esac
+count_file="__DIR__/curl_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$count_file"
+if [ "$n" -lt 3 ]; then exit 7; fi
+exit 0`)
+		if err := os.WriteFile(fakeBin, []byte("new-healthy-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-existing stale stamp must be cleared by ExecStartPre.
+		if err := os.WriteFile(stamp, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPre"), pathEnv, stamp, ""); err != nil {
+			t.Fatalf("ExecStartPre failed: %v", err)
+		}
+		if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+			t.Fatal("ExecStartPre did not remove stale stamp")
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err != nil {
+			t.Fatalf("ExecStartPost failed on healthy start: %v", err)
+		}
+		if _, err := os.Stat(stamp); err != nil {
+			t.Fatalf("ExecStartPost did not create readiness stamp: %v", err)
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "success"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "new-healthy-bin" {
+			t.Fatalf("binary rolled back on healthy start: %q", string(got))
+		}
+	})
+
+	t.Run("immediate_startup_crash_restores_prev_once_no_loop", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, "exit 7")
+		if err := os.WriteFile(fakeBin, []byte("broken-crash-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPre"), pathEnv, stamp, ""); err != nil {
+			t.Fatalf("ExecStartPre failed: %v", err)
+		}
+		// Simulate immediate ExecStart crash before ExecStartPost ever stamps ready.
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "old-good-bin" {
+			t.Fatalf("immediate startup crash did not restore .prev: got %q", string(got))
+		}
+		// Re-running ExecStopPost when bin == prev must be a no-op (no infinite loop).
+		if err := os.WriteFile(fakeBin+".sentinel", []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("second ExecStopPost failed: %v", err)
+		}
+	})
+
+	t.Run("hung_readyz_times_out_curl_and_restores_prev", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, `
+case " $* " in
+  *" --max-time 2 "*) exit 28 ;;
+  *) echo "missing --max-time 2: $*" >&2; exit 8 ;;
+esac`)
+		if err := os.WriteFile(fakeBin, []byte("hung-readyz-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPre"), pathEnv, stamp, ""); err != nil {
+			t.Fatalf("ExecStartPre failed: %v", err)
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStartPost"), pathEnv, stamp, ""); err == nil {
+			t.Fatal("expected ExecStartPost to exit non-zero on hung /readyz")
+		}
+		if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+			t.Fatal("hung /readyz must not create readiness stamp")
+		}
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "old-good-bin" {
+			t.Fatalf("hung /readyz did not restore .prev: got %q", string(got))
+		}
+	})
+
+	t.Run("prev_absent_guard_is_clean_noop", func(t *testing.T) {
+		binDir, fakeBin, _, stamp := setupFakeBin(t, "exit 7")
+		if err := os.WriteFile(fakeBin, []byte("only-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed when .prev absent: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "only-bin" {
+			t.Fatalf("binary modified when .prev absent: %q", string(got))
+		}
+	})
+
+	t.Run("post_healthy_crash_does_not_rollback", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, "exit 0")
+		if err := os.WriteFile(fakeBin, []byte("healthy-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("old-v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stamp, []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "healthy-v2" {
+			t.Fatalf("post-healthy crash unexpectedly rolled back to .prev: %q", string(got))
+		}
+	})
+}
+
+func TestCanaryNoFalseBreakerOnPodRestartTransientError(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	dialer := newFakeDialer()
+	dialer.err = map[string]error{"10.0.1.1": errors.New("ssh dial timeout")}
+	for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+
+	cs := newClientsetWithSecret()
+	binBytes := []byte("steady-bin")
+	localSum := sha256Hex(binBytes)
+	cfg := testConfig(t, cs, dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+
+	reg := prometheus.NewRegistry()
+	s, err := New(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	// Fresh Syncer (lastConvergedSum == "") + transient SSH error on canary must NOT trip breaker.
+	s.Cycle(context.Background())
+
+	halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+	if halted[labelKey("sha256", localSum)] != 0 {
+		t.Fatalf("transient SSH error on fresh pod falsely tripped breaker: %v", halted)
+	}
+	leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	if err == nil && leaseObj.Annotations[breakerAnnotationKey] != "" {
+		t.Fatalf("breaker annotation unexpectedly set: %v", leaseObj.Annotations)
+	}
+}
+
+func TestCanaryRecordsConvergedSumDespiteUnreachableTail(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin"))
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+	dialer.err = map[string]error{"10.0.1.3": errors.New("connection timed out")}
+
+	cs := newClientsetWithSecret()
+	binBytes := []byte("good-bin-v2")
+	cfg := testConfig(t, cs, dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	if s.lastConvergedSum != sha256Hex(binBytes) {
+		t.Fatalf("lastConvergedSum=%q want %q even when tail target unreachable", s.lastConvergedSum, sha256Hex(binBytes))
+	}
+	if s.lastVarsFP == "" {
+		t.Fatal("lastVarsFP remained empty when tail target unreachable")
+	}
+}
+
+func TestCanarySkipsPrevOverwriteWhenTargetUnhealthyAndHaltsBadTail(t *testing.T) {
+	t.Run("unhealthy_target_preserves_existing_prev", func(t *testing.T) {
+		varsDir := makeCanaryVarsDir(t, false)
+		dialer := newFakeDialer()
+		fc1 := newFakeConn()
+		fc1.seedFile("/usr/local/bin/node-host-agent", []byte("broken-v2"))
+		fc1.seedFile("/usr/local/bin/node-host-agent.prev", []byte("known-good-v1"))
+		// Before upgrade, existing service is NOT healthy (readyz=503); after upgrade, verifyCanary
+		// sees 200 (simulated by tracking mv).
+		var upgraded atomic.Bool
+		fc1.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "systemctl is-active"):
+				if upgraded.Load() {
+					return "active\n", nil
+				}
+				return "failed\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				if upgraded.Load() {
+					return "200\n", nil
+				}
+				return "503\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				return `msg="hostconfig: cycle done" errors=0`, nil
+			default:
+				if strings.Contains(cmd, "mv '/usr/local/bin/.node-host-agent.tmp' '/usr/local/bin/node-host-agent'") {
+					upgraded.Store(true)
+				}
+				fc1.mu.Unlock()
+				defer fc1.mu.Lock()
+				saved := fc1.runHook
+				fc1.runHook = nil
+				out, err := fc1.Run(context.Background(), cmd)
+				fc1.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.1.1"] = fc1
+		for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+			fc := newFakeConn()
+			installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+			dialer.conns[ip] = fc
+		}
+
+		cfg := testConfig(t, newClientsetWithSecret(), dialer, []byte("fixed-v3"))
+		cfg.VarsDir = varsDir
+		cfg.CanaryMode = envx.ModeOn
+		cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+		s, err := New(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		s.Cycle(context.Background())
+
+		prev, _ := fc1.fileContent("/usr/local/bin/node-host-agent.prev")
+		if string(prev) != "known-good-v1" {
+			t.Fatalf(".prev overwritten while target was unhealthy: got %q want known-good-v1", string(prev))
+		}
+	})
+
+	t.Run("tail_target_verification_failure_trips_breaker_and_halts_remaining", func(t *testing.T) {
+		varsDir := makeCanaryVarsDir(t, false)
+		dialer := newFakeDialer()
+		fc1 := newFakeConn()
+		fc1.seedFile("/usr/local/bin/node-host-agent", []byte("old-v1"))
+		installCanaryVerifyHook(fc1, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns["10.0.1.1"] = fc1
+
+		fc2 := newFakeConn()
+		fc2.seedFile("/usr/local/bin/node-host-agent", []byte("old-v1"))
+		// Target 2 starts out healthy before update, then fails /readyz after update.
+		var fc2Updated atomic.Bool
+		fc2.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				if fc2Updated.Load() {
+					return "503\n", nil
+				}
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				return "", nil
+			default:
+				if strings.Contains(cmd, "mv '/usr/local/bin/.node-host-agent.tmp' '/usr/local/bin/node-host-agent'") {
+					fc2Updated.Store(true)
+				}
+				fc2.mu.Unlock()
+				defer fc2.mu.Lock()
+				saved := fc2.runHook
+				fc2.runHook = nil
+				out, err := fc2.Run(context.Background(), cmd)
+				fc2.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.1.2"] = fc2
+
+		fc3 := newFakeConn()
+		dialer.conns["10.0.1.3"] = fc3
+
+		cs := newClientsetWithSecret()
+		binBytes := []byte("bad-tail-v2")
+		cfg := testConfig(t, cs, dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.CanaryMode = envx.ModeOn
+		cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+		reg := prometheus.NewRegistry()
+		s, err := New(cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		s.Cycle(context.Background())
+
+		for _, ip := range dialer.dials() {
+			if ip == "10.0.1.3" {
+				t.Fatalf("target 3 was dialed despite target 2 verification failure: %v", dialer.dials())
+			}
+		}
+		halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+		if halted[labelKey("sha256", sha256Hex(binBytes))] != 1 {
+			t.Fatalf("expected rollout_halted=1 on target 2 verification failure, got %v", halted)
+		}
+	})
+}
+
+func TestCanarySelectionPrefersInterDCAndSoaksNebulaCerts(t *testing.T) {
+	t.Run("orderTargetsForCanary_prefers_InterDC_unless_explicit_canary", func(t *testing.T) {
+		targets := []Target{
+			{Name: "api-lb", IP: "10.0.0.1", APILB: true},
+			{Name: "ctrl-01", IP: "10.0.0.2", InterDC: true},
+			{Name: "db-vm", IP: "10.0.0.3"},
+		}
+		got := orderTargetsForCanary(targets)
+		if got[0].Name != "ctrl-01" {
+			t.Fatalf("first canary=%q want ctrl-01 (InterDC)", got[0].Name)
+		}
+		targets[2].Canary = true
+		gotExplicit := orderTargetsForCanary(targets)
+		if gotExplicit[0].Name != "db-vm" {
+			t.Fatalf("explicit canary=%q want db-vm", gotExplicit[0].Name)
+		}
+	})
+
+	t.Run("first_cycle_nebula_certs_drift_triggers_canary_soak", func(t *testing.T) {
+		varsDir := t.TempDir()
+		certsDir := t.TempDir()
+		for k, v := range map[string]string{
+			"defaults.yaml":      "interdc_ssh_default_user: root\n",
+			"cluster.yaml":       "node_exporter_extra_hosts:\n  - name: db-vm\n    ip: \"10.0.2.1\"\napi_lb_guard_vms: []\n",
+			"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.2.2\"\n  agent: false\n",
+		} {
+			if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("new-ca-pem"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		binBytes := []byte("steady-bin")
+		dialer := newFakeDialer()
+		for _, ip := range []string{"10.0.2.1", "10.0.2.2"} {
+			fc := newFakeConn()
+			tg := Target{Name: "db-vm", IP: ip}
+			if ip == "10.0.2.2" {
+				tg = Target{Name: "ctrl-01", IP: ip, InterDC: true}
+				fc.seedFile("/etc/node-host-agent/nebula-certs/nebula-ca.crt", []byte("old-ca-pem"))
+			}
+			u, _ := systemdUnitWithOptions(tg, "/usr/local/bin/node-host-agent", "/etc/node-host-agent/vars", "/etc/node-host-agent/nebula-certs", "node-host-agent.service", true)
+			fc.seedFile("/usr/local/bin/node-host-agent", binBytes)
+			fc.seedFile("/etc/systemd/system/node-host-agent.service", []byte(u))
+			for _, f := range []string{"defaults.yaml", "cluster.yaml", "interdc_nodes.yaml"} {
+				b, _ := os.ReadFile(filepath.Join(varsDir, f))
+				fc.seedFile("/etc/node-host-agent/vars/"+f, b)
+			}
+			installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+			dialer.conns[ip] = fc
+		}
+
+		cfg := testConfig(t, newClientsetWithSecret(), dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.NebulaCertsDir = certsDir
+		cfg.CanaryMode = envx.ModeOn
+		var slept time.Duration
+		cfg.SleepFn = func(_ context.Context, d time.Duration) error {
+			slept = d
+			return nil
+		}
+		s, err := New(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		// First cycle (lastVarsFP == "") with ONLY NebulaCertsDir drifted must soak ctrl-01.
+		s.Cycle(context.Background())
+
+		if slept != 45*time.Second {
+			t.Fatalf("expected 45s canary soak on NebulaCertsDir drift, slept=%v", slept)
+		}
+		wantDials := []string{"10.0.2.2", "10.0.2.2", "10.0.2.1"}
+		if got := dialer.dials(); !slices.Equal(got, wantDials) {
+			t.Fatalf("dials=%v want %v", got, wantDials)
+		}
+	})
+}
+
+func TestCanaryUnitOnlyUpdateAndHostconfigJournalGate(t *testing.T) {
+	if strings.Contains(journalProbeScript("node-host-agent.service"), "-n 200") {
+		t.Fatalf("journalProbeScript must not truncate with -n 200: %s", journalProbeScript("node-host-agent.service"))
+	}
+	if planHasHostconfig([]string{"defaults.yaml"}, `Environment="NODE_HOST_AGENT_ENABLE_HOSTCONFIG=false"`) {
+		t.Fatal("planHasHostconfig returned true when NODE_HOST_AGENT_ENABLE_HOSTCONFIG=false")
+	}
+	if !planHasHostconfig([]string{"defaults.yaml"}, "") {
+		t.Fatal("planHasHostconfig should default to true when defaults.yaml present and env unset")
+	}
+
+	// Unit-only update on existing host must trigger verifyCanary, and remote
+	// hostconfig=false via systemd Environment must not require "hostconfig: cycle done".
+	varsDir := makeCanaryVarsDir(t, false)
+	binBytes := []byte("steady-bin")
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		fc.seedFile("/usr/local/bin/node-host-agent", binBytes)
+		fc.seedFile("/etc/systemd/system/node-host-agent.service", []byte("old-unit-file-content"))
+		for _, f := range []string{"defaults.yaml", "cluster.yaml", "interdc_nodes.yaml"} {
+			b, _ := os.ReadFile(filepath.Join(varsDir, f))
+			fc.seedFile("/etc/node-host-agent/vars/"+f, b)
+		}
+		fc.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "systemctl show -p Environment"):
+				return "NODE_HOST_AGENT_ENABLE_HOSTCONFIG=false\n", nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				return "", nil // no hostconfig: cycle done because hostconfig is disabled
+			default:
+				fc.mu.Unlock()
+				defer fc.mu.Lock()
+				saved := fc.runHook
+				fc.runHook = nil
+				out, err := fc.Run(context.Background(), cmd)
+				fc.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns[ip] = fc
+	}
+
+	cfg := testConfig(t, newClientsetWithSecret(), dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	var slept time.Duration
+	cfg.SleepFn = func(_ context.Context, d time.Duration) error {
+		slept = d
+		return nil
+	}
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	if slept != 45*time.Second {
+		t.Fatalf("unit-only update did not trigger canary soak: slept=%v", slept)
+	}
+	wantDials := []string{"10.0.1.1", "10.0.1.1", "10.0.1.2", "10.0.1.3"}
+	if got := dialer.dials(); !slices.Equal(got, wantDials) {
+		t.Fatalf("dials=%v want %v", got, wantDials)
 	}
 }
 

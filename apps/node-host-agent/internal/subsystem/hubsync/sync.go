@@ -52,15 +52,21 @@ type syncArtifactsResult struct {
 	remoteUnitSum string
 	binaryUpdated bool
 	varsUpdated   bool
+	certsUpdated  bool
 	binaryDrifted bool
 	varsDrifted   bool
+	certsDrifted  bool
 }
 
 type syncOutcome struct {
 	binaryUpdated     bool
 	varsUpdated       bool
+	certsUpdated      bool
+	unitUpdated       bool
 	binaryDrifted     bool
 	varsDrifted       bool
+	certsDrifted      bool
+	unitDrifted       bool
 	restarted         bool
 	hostconfigEnabled bool
 }
@@ -134,6 +140,10 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 }
 
 func (s *Syncer) syncTargetWithOutcome(ctx context.Context, t Target, token, ca []byte, localSum string) (syncOutcome, error) {
+	return s.syncAndVerifyTargetWithOutcome(ctx, t, token, ca, localSum, false)
+}
+
+func (s *Syncer) syncAndVerifyTargetWithOutcome(ctx context.Context, t Target, token, ca []byte, localSum string, verifyAfterUpdate bool) (syncOutcome, error) {
 	cfg := s.cfg
 	tctx, cancel := context.WithTimeout(ctx, cfg.TargetTimeout)
 	defer cancel()
@@ -146,8 +156,12 @@ func (s *Syncer) syncTargetWithOutcome(ctx context.Context, t Target, token, ca 
 
 	bp, useProber := conn.(BatchProber)
 	plan := planTargetSync(cfg, t, token, useProber)
+	unitText, unitErr := systemdUnitWithOptions(t, cfg.RemoteBinary, cfg.RemoteVarsDir, cfg.RemoteCertsDir, plan.svc, cfg.rollbackEnabled())
 	out := syncOutcome{
-		hostconfigEnabled: planHasHostconfig(plan.varsNames),
+		hostconfigEnabled: planHasHostconfig(plan.varsNames, unitText),
+	}
+	if unitErr != nil {
+		return out, unitErr
 	}
 
 	if err := prepareHost(tctx, conn, cfg, t, plan.prof); err != nil {
@@ -156,18 +170,52 @@ func (s *Syncer) syncTargetWithOutcome(ctx context.Context, t Target, token, ca 
 	art, err := s.syncArtifacts(tctx, conn, t, plan, token, ca, localSum, useProber)
 	out.binaryUpdated = art.binaryUpdated
 	out.varsUpdated = art.varsUpdated
+	out.certsUpdated = art.certsUpdated
 	out.binaryDrifted = art.binaryDrifted
 	out.varsDrifted = art.varsDrifted
+	out.certsDrifted = art.certsDrifted
 	if err != nil {
 		return out, err
 	}
-	staleRunning, staleChecked, err := s.pruneRemoteMirrors(tctx, conn, bp, plan)
+	staleRunning, staleChecked, varsRemoved, certsRemoved, err := s.pruneRemoteMirrors(tctx, conn, bp, plan)
+	if varsRemoved {
+		out.varsUpdated = true
+		out.varsDrifted = true
+	}
+	if certsRemoved {
+		out.varsUpdated = true
+		out.varsDrifted = true
+		out.certsUpdated = true
+		out.certsDrifted = true
+	}
 	if err != nil {
 		return out, err
 	}
-	restarted, err := s.reconcileServiceWithOutcome(tctx, conn, t, plan.svc, art.remoteUnitSum, art.binaryUpdated, staleRunning, staleChecked)
+	restarted, unitUpdated, err := s.reconcileServiceWithOutcome(tctx, conn, t, plan.svc, unitText, art.remoteUnitSum, art.binaryUpdated, staleRunning, staleChecked)
 	out.restarted = restarted
-	return out, err
+	out.unitUpdated = unitUpdated
+	out.unitDrifted = unitUpdated
+	if err != nil {
+		return out, err
+	}
+	if verifyAfterUpdate && (out.binaryUpdated || out.varsUpdated || out.unitUpdated || out.restarted) {
+		if verr := verifyTargetOnConn(tctx, conn, plan.svc, out.hostconfigEnabled, false); verr != nil {
+			return out, verr
+		}
+	}
+	return out, nil
+}
+
+func (s *Syncer) isRemoteServiceHealthy(ctx context.Context, conn Conn, svc string) bool {
+	activeOut, err := conn.Run(ctx, "systemctl is-active "+fsx.ShellQuote(svc))
+	if err != nil || strings.TrimSpace(activeOut) != "active" {
+		return false
+	}
+	readyOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(readyzProbeScript))
+	if err != nil || strings.TrimSpace(readyOut) != "200" {
+		return false
+	}
+	return true
 }
 
 // syncArtifacts probes remote SHA-256 digests in one session and uploads
@@ -198,9 +246,14 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 	if remoteSums[cfg.RemoteBinary] != localSum {
 		res.binaryDrifted = true
 		if cfg.rollbackEnabled() && remoteSums[cfg.RemoteBinary] != "" {
-			prevPath := cfg.RemoteBinary + ".prev"
-			if _, err := conn.Run(ctx, "cp -pf "+fsx.ShellQuote(cfg.RemoteBinary)+" "+fsx.ShellQuote(prevPath)); err != nil {
-				return res, fmt.Errorf("backup previous binary %s: %w", prevPath, err)
+			if s.isRemoteServiceHealthy(ctx, conn, plan.svc) {
+				prevPath := cfg.RemoteBinary + ".prev"
+				if _, err := conn.Run(ctx, "cp -pf "+fsx.ShellQuote(cfg.RemoteBinary)+" "+fsx.ShellQuote(prevPath)); err != nil {
+					return res, fmt.Errorf("backup previous binary %s: %w", prevPath, err)
+				}
+			} else {
+				cfg.Log.Warn("hubsync: skipping .prev promotion — existing remote service not verified healthy",
+					"target", t.Name, "unit", plan.svc)
 			}
 		}
 		f, err := os.Open(cfg.LocalBinary)
@@ -235,20 +288,39 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 		return res, err
 	}
 	if !useProber {
-		if err := s.pruneRemoteDir(ctx, conn, cfg.RemoteVarsDir, plan.varsNames); err != nil {
-			return syncArtifactsResult{}, err
+		removed, perr := s.pruneRemoteDirChanged(ctx, conn, cfg.RemoteVarsDir, plan.varsNames)
+		if removed {
+			res.varsDrifted = true
+			res.varsUpdated = true
+		}
+		if perr != nil {
+			return res, perr
 		}
 	}
 	for _, mp := range plan.mPlans {
 		if mp.err != nil {
-			return syncArtifactsResult{}, mp.err
+			return res, mp.err
 		}
-		if err := syncMirrorFiles(ctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums); err != nil {
-			return syncArtifactsResult{}, err
+		mChanged, merr := syncMirrorFilesChanged(ctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums)
+		if mChanged {
+			res.varsDrifted = true
+			res.varsUpdated = true
+			res.certsDrifted = true
+			res.certsUpdated = true
+		}
+		if merr != nil {
+			return res, merr
 		}
 		if !useProber {
-			if err := s.pruneRemoteDir(ctx, conn, mp.remote, mp.names); err != nil {
-				return syncArtifactsResult{}, err
+			removed, perr := s.pruneRemoteDirChanged(ctx, conn, mp.remote, mp.names)
+			if removed {
+				res.varsDrifted = true
+				res.varsUpdated = true
+				res.certsDrifted = true
+				res.certsUpdated = true
+			}
+			if perr != nil {
+				return res, perr
 			}
 		}
 	}
@@ -256,10 +328,10 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 	// c. api-lb guard credentials.
 	if plan.prof.guard && len(token) > 0 {
 		if err := putIfChangedWithSum(ctx, conn, path.Join(cfg.GuardDir, "token"), token, "0600", remoteSums[path.Join(cfg.GuardDir, "token")]); err != nil {
-			return syncArtifactsResult{}, err
+			return res, err
 		}
 		if err := putIfChangedWithSum(ctx, conn, path.Join(cfg.GuardDir, "ca.crt"), ca, "0600", remoteSums[path.Join(cfg.GuardDir, "ca.crt")]); err != nil {
-			return syncArtifactsResult{}, err
+			return res, err
 		}
 	}
 	return res, nil
@@ -269,72 +341,75 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 // orphan-tmp find, and service staleness probe in one session) and
 // removes stale mirror files and aged orphan staging files. When bp is
 // nil, per-dir pruning already ran inside syncArtifacts.
-func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProber, plan targetSyncPlan) (staleRunning, staleChecked bool, err error) {
+func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProber, plan targetSyncPlan) (staleRunning, staleChecked, varsRemoved, certsRemoved bool, err error) {
 	if bp == nil {
-		return false, false, nil
+		return false, false, false, false, nil
 	}
 	cfg := s.cfg
 	if len(plan.varsNames) == 0 {
-		return false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
+		return false, false, false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
 			cfg.RemoteVarsDir)
 	}
 	lsDirs := make([]string, 0, 1+len(plan.mPlans))
 	lsDirs = append(lsDirs, cfg.RemoteVarsDir)
 	for _, mp := range plan.mPlans {
 		if len(mp.names) == 0 {
-			return false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
+			return false, false, false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
 				mp.remote)
 		}
 		lsDirs = append(lsDirs, mp.remote)
 	}
 	lsMap, orphanMap, staleRunning, err := bp.ProbeHost(ctx, lsDirs, plan.orphanDirs, plan.svc, cfg.RemoteBinary, cfg.UnitPath)
 	if err != nil {
-		return false, false, err
+		return false, false, false, false, err
 	}
-	if err := s.removeStaleEntries(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, lsMap[cfg.RemoteVarsDir]); err != nil {
-		return false, false, err
+	vRem, err := s.removeStaleEntriesChanged(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, lsMap[cfg.RemoteVarsDir])
+	if err != nil {
+		return false, false, vRem, false, err
 	}
+	cRem := false
 	for _, mp := range plan.mPlans {
-		if err := s.removeStaleEntries(ctx, conn, mp.remote, mp.names, lsMap[mp.remote]); err != nil {
-			return false, false, err
+		r, err := s.removeStaleEntriesChanged(ctx, conn, mp.remote, mp.names, lsMap[mp.remote])
+		if r {
+			cRem = true
+		}
+		if err != nil {
+			return false, false, vRem, cRem, err
 		}
 	}
 	for _, dir := range plan.orphanDirs {
 		s.removeOrphanEntries(ctx, conn, dir, orphanMap[dir])
 	}
-	return staleRunning, true, nil
+	return staleRunning, true, vRem, cRem, nil
 }
 
 // reconcileServiceWithOutcome writes the systemd unit on drift, runs daemon-reload,
 // checks for a stale running process when not already probed, applies
-// enable+restart or enable --now, and reports whether a restart occurred.
-func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t Target, svc, remoteUnitSum string, binaryUpdated, staleRunning, staleChecked bool) (bool, error) {
+// enable+restart or enable --now, and reports whether a restart or unit update occurred.
+func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t Target, svc, unit, remoteUnitSum string, binaryUpdated, staleRunning, staleChecked bool) (restarted, unitUpdated bool, err error) {
 	cfg := s.cfg
-	unit, err := systemdUnitWithOptions(t, cfg.RemoteBinary, cfg.RemoteVarsDir, cfg.RemoteCertsDir, svc, cfg.rollbackEnabled())
-	if err != nil {
-		return false, err
-	}
 	freshUnit := remoteUnitSum == ""
 	unitSum := sha256.Sum256([]byte(unit))
 	unitChanged := remoteUnitSum != hex.EncodeToString(unitSum[:])
 	if unitChanged {
 		if err := putAtomic(ctx, conn, cfg.UnitPath,
 			bytes.NewReader([]byte(unit)), "0644"); err != nil {
-			return false, err
+			return false, false, err
 		}
 		cfg.Log.Info("hubsync: systemd unit updated",
 			"target", t.Name, "path", cfg.UnitPath)
 		if _, err := conn.Run(ctx, "systemctl daemon-reload"); err != nil {
-			return false, err
+			return false, !freshUnit, err
 		}
 	}
 	if !binaryUpdated && !unitChanged && !staleChecked {
 		staleRunning, err = isRunningProcessStale(ctx, conn, svc, cfg.RemoteBinary, cfg.UnitPath)
 		if err != nil {
-			return false, err
+			return false, unitChanged && !freshUnit, err
 		}
 	}
-	realUpdate := binaryUpdated || (unitChanged && !freshUnit)
+	unitUpdated = unitChanged && !freshUnit
+	realUpdate := binaryUpdated || unitUpdated
 	doRestart := realUpdate
 	if !doRestart && staleRunning {
 		if s.staleRestartCooling(t.Name) {
@@ -346,10 +421,10 @@ func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t T
 	}
 	if doRestart {
 		if _, err := conn.Run(ctx, "systemctl enable "+fsx.ShellQuote(svc)); err != nil {
-			return false, err
+			return false, unitUpdated, err
 		}
 		if _, err := conn.Run(ctx, "systemctl restart "+fsx.ShellQuote(svc)); err != nil {
-			return false, err
+			return false, unitUpdated, err
 		}
 		if staleRunning && !realUpdate {
 			s.stampStaleRestart(t.Name)
@@ -358,12 +433,12 @@ func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t T
 		}
 		cfg.Log.Info("hubsync: service restarted after update",
 			"target", t.Name, "unit", svc, "stale_running", staleRunning)
-		return true, nil
+		return true, unitUpdated, nil
 	}
 	if _, err := conn.Run(ctx, "systemctl enable --now "+fsx.ShellQuote(svc)); err != nil {
-		return false, err
+		return false, unitUpdated, err
 	}
-	return false, nil
+	return false, unitUpdated, nil
 }
 
 func (s *Syncer) staleRestartCooling(target string) bool {

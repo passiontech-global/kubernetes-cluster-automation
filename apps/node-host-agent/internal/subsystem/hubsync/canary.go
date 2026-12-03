@@ -27,6 +27,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -36,37 +38,75 @@ const (
 	breakerResetAnnotationKey  = "hubsync.node-ops.io/rollout-breaker-reset"
 )
 
-const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); ` +
-	`if [ "$code" = "000" ] || [ -z "$code" ]; then ` +
-	`code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8091/readyz 2>/dev/null || true); ` +
-	`fi; printf '%s\n' "$code"`
+const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); printf '%s\n' "$code"`
 
 func journalProbeScript(svc string) string {
 	qSvc := fsx.ShellQuote(svc)
 	return fmt.Sprintf(
 		`since=$(systemctl show -p ActiveEnterTimestamp --value %s 2>/dev/null || true); `+
-			`if [ -n "$since" ]; then journalctl -u %s --since "$since" --no-pager -n 200; `+
-			`else journalctl -u %s --since '2 minutes ago' --no-pager -n 200; fi`,
+			`{ if [ -n "$since" ]; then journalctl -u %s --since "$since" --no-pager; `+
+			`else journalctl -u %s --since '2 minutes ago' --no-pager; fi; } | `+
+			`grep -E 'panic:|fatal error:|level=FATAL|"level":"FATAL"|status=1/FAILURE|level=ERROR|"level":"ERROR"| ERROR |hostconfig: cycle done|starting node-host-agent' || true`,
 		qSvc, qSvc, qSvc)
 }
 
-func planHasHostconfig(varsNames []string) bool {
-	return slices.Contains(varsNames, "defaults.yaml")
+func parseHostconfigMode(val string) envx.Mode {
+	switch strings.ToLower(strings.Trim(strings.TrimSpace(val), `"'`)) {
+	case "1", "true", "yes", "on":
+		return envx.ModeOn
+	case "0", "false", "no", "off":
+		return envx.ModeOff
+	default:
+		return envx.ModeAuto
+	}
+}
+
+func planHasHostconfig(varsNames []string, unitOrEnv string) bool {
+	prefix := envnames.EnvEnableHostconfig + "="
+	mode := envx.ModeAuto
+	for tok := range strings.FieldsSeq(unitOrEnv) {
+		// Handle both raw systemd `Environment="KEY=VAL"` and `systemctl show -p Environment --value` output.
+		cleaned := strings.TrimPrefix(tok, `Environment=`)
+		cleaned = strings.Trim(cleaned, `"'`)
+		if val, ok := strings.CutPrefix(cleaned, prefix); ok {
+			mode = parseHostconfigMode(val)
+		}
+	}
+	switch mode {
+	case envx.ModeOn:
+		return true
+	case envx.ModeOff:
+		return false
+	default:
+		return slices.Contains(varsNames, "defaults.yaml")
+	}
 }
 
 // orderTargetsForCanary returns a copy of targets with the designated
-// canary target first (first target carrying hubsync_canary: true, else
-// targets[0]), preserving relative order of all remaining targets.
+// canary target first: explicit hubsync_canary: true target if present,
+// else first controller/InterDC target, else targets[0], preserving
+// relative order of all remaining targets.
 func orderTargetsForCanary(targets []Target) []Target {
 	if len(targets) <= 1 {
 		return slices.Clone(targets)
 	}
-	canaryIdx := 0
+	canaryIdx := -1
 	for i, t := range targets {
 		if t.Canary {
 			canaryIdx = i
 			break
 		}
+	}
+	if canaryIdx < 0 {
+		for i, t := range targets {
+			if t.InterDC {
+				canaryIdx = i
+				break
+			}
+		}
+	}
+	if canaryIdx < 0 {
+		canaryIdx = 0
 	}
 	out := make([]Target, 0, len(targets))
 	out = append(out, targets[canaryIdx])
@@ -130,7 +170,38 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled b
 	defer func() { _ = conn.Close() }()
 
 	svc := unitName(s.cfg.UnitPath)
-	activeOut, err := conn.Run(vctx, "systemctl is-active "+fsx.ShellQuote(svc))
+	if envOut, envErr := conn.Run(vctx, "systemctl show -p Environment --value "+fsx.ShellQuote(svc)); envErr == nil && strings.TrimSpace(envOut) != "" {
+		hostconfigEnabled = resolveHostconfigFromEnv(hostconfigEnabled, envOut)
+	}
+	return verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true)
+}
+
+func resolveHostconfigFromEnv(fallback bool, envOut string) bool {
+	prefix := envnames.EnvEnableHostconfig + "="
+	mode := envx.ModeAuto
+	seen := false
+	for tok := range strings.FieldsSeq(envOut) {
+		cleaned := strings.Trim(tok, `"'`)
+		if val, ok := strings.CutPrefix(cleaned, prefix); ok {
+			mode = parseHostconfigMode(val)
+			seen = true
+		}
+	}
+	if !seen {
+		return fallback
+	}
+	switch mode {
+	case envx.ModeOn:
+		return true
+	case envx.ModeOff:
+		return false
+	default:
+		return fallback
+	}
+}
+
+func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEnabled, requireHostconfigCycle bool) error {
+	activeOut, err := conn.Run(ctx, "systemctl is-active "+fsx.ShellQuote(svc))
 	if err != nil {
 		return fmt.Errorf("canary systemctl is-active failed: %w (%s)", err, strings.TrimSpace(activeOut))
 	}
@@ -138,7 +209,7 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled b
 		return fmt.Errorf("canary service state=%q, want active", got)
 	}
 
-	readyOut, err := conn.Run(vctx, "sh -c "+fsx.ShellQuote(readyzProbeScript))
+	readyOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(readyzProbeScript))
 	if err != nil {
 		return fmt.Errorf("canary readyz probe failed: %w", err)
 	}
@@ -146,14 +217,31 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled b
 		return fmt.Errorf("canary /readyz HTTP %q, want 200", code)
 	}
 
-	journalOut, err := conn.Run(vctx, "sh -c "+fsx.ShellQuote(journalProbeScript(svc)))
+	journalOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(journalProbeScript(svc)))
 	if err != nil {
 		return fmt.Errorf("canary journal probe failed: %w", err)
 	}
-	if err := verifyCanaryJournal(journalOut, hostconfigEnabled); err != nil {
+	if err := verifyCanaryJournal(journalOut, hostconfigEnabled && requireHostconfigCycle); err != nil {
 		return err
 	}
 	return nil
+}
+
+func journalShowsHostconfigOff(trimmed string) bool {
+	if !strings.Contains(trimmed, "starting node-host-agent") {
+		return false
+	}
+	for _, marker := range []string{`"off":[`, `off=[`} {
+		_, rest, ok := strings.Cut(trimmed, marker)
+		if !ok {
+			continue
+		}
+		seg, _, ok := strings.Cut(rest, "]")
+		if ok && strings.Contains(seg, "hostconfig") {
+			return true
+		}
+	}
+	return false
 }
 
 func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
@@ -163,6 +251,9 @@ func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
+		}
+		if journalShowsHostconfigOff(trimmed) {
+			hostconfigEnabled = false
 		}
 		if strings.Contains(trimmed, "panic:") ||
 			strings.Contains(trimmed, "fatal error:") ||

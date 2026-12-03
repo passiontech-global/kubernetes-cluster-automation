@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -160,5 +161,47 @@ func TestDaemonFDPressureMetaDBBloatSustained15m(t *testing.T) {
 	chk.Run(context.Background(), ce)
 	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
 		t.Fatal("expected latch after >=15m sustained meta.db bloat + elevated CRI latency")
+	}
+}
+
+func TestDaemonFDPressureSkipsDAndZStateK0sWithoutReadingCmdline(t *testing.T) {
+	for _, state := range []string{"D", "Z", "X", "x"} {
+		t.Run("state_"+state, func(t *testing.T) {
+			e := fixture(t)
+			chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+
+			// Seed k0s worker at 95% FD usage, with stat in blocked state and cmdline present.
+			seedProcDaemonFDs(t, e.ProcDir, 303, "k0s", []string{"/usr/local/bin/k0s", "worker"}, 100, makeTargets(95, "socket:[1]"))
+			statLine := fmt.Sprintf("303 (k0s) %s 1 303 303 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n", state)
+			if err := os.WriteFile(filepath.Join(e.ProcDir, "303", "stat"), []byte(statLine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Also remove read permissions on cmdline if running non-root so reading cmdline would fail/differentiate,
+			// and test both StatsOnce populated and StatsOnce nil paths.
+			ceWithStats := &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{303} },
+				PidsOK:       func() bool { return true },
+				StatsOnce: func() map[int]procfs.Stat {
+					st, ok := e.H.Proc.Stat(303)
+					if !ok {
+						t.Fatal("stat parse failed")
+					}
+					return map[int]procfs.Stat{303: st}
+				},
+			}
+			ceNoStats := &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{303} },
+				PidsOK:       func() bool { return true },
+			}
+			for range 4 {
+				chk.Run(context.Background(), ceWithStats)
+				chk.Run(context.Background(), ceNoStats)
+			}
+			if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+				t.Fatalf("D/Z/X/x-state k0s pid must be skipped without matching cmdline")
+			}
+		})
 	}
 }

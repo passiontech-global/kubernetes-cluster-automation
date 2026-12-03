@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	nhTestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -150,4 +152,84 @@ func TestCNIPMTUGuardDefaultOnAndEnvDisable(t *testing.T) {
 		t.Fatalf("CNIPMTUGuardMode=%v want ModeOff", cfgOff.CNIPMTUGuardMode)
 	}
 	_ = os.ErrNotExist
+}
+
+func TestCNIPMTUGuardCensusExcludesExternalIPAndHandlesIPv6Overhead(t *testing.T) {
+	t.Run("census_only_probes_NodeInternalIP", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+				Status: corev1.NodeStatus{
+					Addresses: []corev1.NodeAddress{
+						{Type: corev1.NodeInternalIP, Address: "10.0.0.1"},
+						{Type: corev1.NodeExternalIP, Address: "198.51.100.1"},
+					},
+				},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "worker-2"},
+				Status: corev1.NodeStatus{
+					Addresses: []corev1.NodeAddress{
+						{Type: corev1.NodeInternalIP, Address: "10.0.0.2"},
+						{Type: corev1.NodeExternalIP, Address: "203.0.113.2"},
+						{Type: corev1.NodeHostName, Address: "worker-2"},
+					},
+				},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "worker-3"},
+				Status: corev1.NodeStatus{
+					Addresses: []corev1.NodeAddress{
+						{Type: corev1.NodeInternalIP, Address: "fd00::3"},
+						{Type: corev1.NodeExternalIP, Address: "2001:db8::3"},
+					},
+				},
+			},
+		)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		census := kubeutil.NewClusterCensus(cs, nil)
+		census.Start(ctx)
+
+		e := fixture(t, nil)
+		e.n.cfg.NodeName = "worker-1"
+		e.n.cfg.Census = census
+		peers := e.n.cniPMTUPeerIPs(ctx)
+		if len(peers) != 2 || peers[0] != "10.0.0.2" || peers[1] != "fd00::3" {
+			t.Fatalf("peers=%v want [10.0.0.2 fd00::3] (ExternalIP must be excluded)", peers)
+		}
+	})
+
+	t.Run("cniDFPayloadSize_ipv4_ipv6_and_clamp", func(t *testing.T) {
+		tunnels := []cniTunnelDev{{name: "cilium_vxlan", mtu: 1450, overhead: 50}}
+		if got := cniDFPayloadSize(tunnels, "10.0.0.2"); got != 1422 {
+			t.Fatalf("IPv4 payload=%d want 1422 (1450-28)", got)
+		}
+		if got := cniDFPayloadSize(tunnels, "fd00::2"); got != 1402 {
+			t.Fatalf("IPv6 payload=%d want 1402 (1450-48)", got)
+		}
+		tiny := []cniTunnelDev{{name: "cilium_vxlan", mtu: 30, overhead: 50}}
+		if got := cniDFPayloadSize(tiny, "fd00::2"); got != 0 {
+			t.Fatalf("clamped IPv6 payload=%d want 0", got)
+		}
+	})
+
+	t.Run("df_probe_uses_48B_overhead_for_ipv6_peer", func(t *testing.T) {
+		e := fixture(t, nil)
+		e.n.cfg.NodeName = "worker-1"
+		e.n.cfg.CNIPMTUPeersFn = func(context.Context) []string {
+			return []string{"fd00::2"}
+		}
+		nhTestutil.WriteFile(t, filepath.Join(e.n.cfg.sysClassNet, "cilium_vxlan", "mtu"), "1450\n")
+		var gotArgs []string
+		e.n.cfg.runHostCmd = func(_ context.Context, argv []string) (string, error) {
+			gotArgs = argv
+			return "", nil
+		}
+		e.n.checkCNIPMTUGuard(context.Background())
+		joined := strings.Join(gotArgs, " ")
+		if !strings.Contains(joined, "-s 1402 fd00::2") {
+			t.Fatalf("expected IPv6 DF ping payload 1402, got %v", gotArgs)
+		}
+	})
 }
