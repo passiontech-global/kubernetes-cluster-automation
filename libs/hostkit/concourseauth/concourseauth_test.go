@@ -607,6 +607,9 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 	t.Run("nil_request_and_url_error_stripped", func(t *testing.T) {
 		t.Parallel()
 		ts := NewTokenSource(Config{BaseURL: "http://user:secret@127.0.0.1:1", User: "u", Password: "p"})
+		if strings.Contains(ts.baseURL, "secret") || strings.Contains(ts.safeBaseURL, "secret") {
+			t.Fatalf("NewTokenSource retained userinfo in baseURL=%q safeBaseURL=%q", ts.baseURL, ts.safeBaseURL)
+		}
 		if _, err := ts.Authorize(t.Context(), nil); err == nil {
 			t.Fatal("Authorize(nil) succeeded, want error")
 		}
@@ -618,6 +621,86 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 		var ue *url.Error
 		if errors.As(err, &ue) {
 			t.Fatalf("error still wraps *url.Error: %v", ue)
+		}
+	})
+
+	t.Run("cross_origin_redirect_refused_without_credential_replay", func(t *testing.T) {
+		t.Parallel()
+		var evilHits atomic.Int32
+		evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evil.Close()
+
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusFound} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, evil.URL+"/steal", code)
+			}))
+
+			// Both nil HTTPClient and caller HTTPClient with nil CheckRedirect must block.
+			callerClient := &http.Client{Timeout: 5 * time.Second}
+			for _, hc := range []*http.Client{nil, callerClient} {
+				ts := NewTokenSource(Config{
+					BaseURL:    srv.URL,
+					User:       "ci-user",
+					Password:   "super-secret-password",
+					HTTPClient: hc,
+				})
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/v1/info", nil)
+				_, err := ts.Authorize(t.Context(), req)
+				if err == nil {
+					srv.Close()
+					t.Fatalf("status %d cross-origin redirect succeeded, want error", code)
+				}
+			}
+			if callerClient.CheckRedirect != nil {
+				srv.Close()
+				t.Fatal("NewTokenSource mutated caller HTTPClient.CheckRedirect")
+			}
+			srv.Close()
+		}
+		if evilHits.Load() != 0 {
+			t.Fatalf("evil server received %d redirected requests, want 0", evilHits.Load())
+		}
+	})
+
+	t.Run("same_origin_redirect_allowed_and_custom_policy_preserved", func(t *testing.T) {
+		t.Parallel()
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sky/issuer/token":
+				http.Redirect(w, r, srvURL+"/sky/issuer/v2/token", http.StatusTemporaryRedirect)
+			case "/sky/issuer/v2/token":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"redirected-tok","expires_in":3600}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		ts := NewTokenSource(Config{BaseURL: srv.URL, User: "u", Password: "p"})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/v1/info", nil)
+		tok, err := ts.Authorize(t.Context(), req)
+		if err != nil || tok != "redirected-tok" {
+			t.Fatalf("same-origin 307 Authorize = (%q, %v), want redirected-tok", tok, err)
+		}
+
+		customCalled := false
+		customClient := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				customCalled = true
+				return http.ErrUseLastResponse
+			},
+		}
+		tsCustom := NewTokenSource(Config{BaseURL: srv.URL, User: "u", Password: "p", HTTPClient: customClient})
+		req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/v1/info", nil)
+		_, _ = tsCustom.Authorize(t.Context(), req2)
+		if !customCalled {
+			t.Fatal("expected custom HTTPClient.CheckRedirect to be preserved")
 		}
 	})
 }

@@ -12,15 +12,18 @@ const (
 	defaultProbeTimeout  = 30 * time.Second
 )
 
+// defaultProbeClient omits http.Client.Timeout so caller-supplied timeouts
+// larger than defaultProbeTimeout are not silently clamped; Get enforces
+// defaultProbeTimeout via context when client == nil and timeout <= 0.
 var defaultProbeClient = &http.Client{
 	Transport: PooledTransport(4, nil),
-	Timeout:   defaultProbeTimeout,
 }
 
 // Get issues a GET request to rawURL using client (defaulting to a
 // bounded-timeout pooled client when nil), applies an optional per-call
-// timeout when timeout > 0, runs any optional request mutators, and
-// invokes verdict with the response before draining and closing the body.
+// timeout when timeout > 0 (or 30s default when client == nil and
+// timeout <= 0), runs any optional request mutators, and invokes verdict
+// with the response before draining and closing the body.
 func Get[V any](ctx context.Context, client *http.Client, rawURL string, timeout time.Duration, verdict func(*http.Response) (V, error), reqMutators ...func(*http.Request)) (V, error) {
 	var zero V
 	if verdict == nil {
@@ -29,13 +32,16 @@ func Get[V any](ctx context.Context, client *http.Client, rawURL string, timeout
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if client == nil {
+		client = defaultProbeClient
+		if timeout <= 0 {
+			timeout = defaultProbeTimeout
+		}
+	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
-	}
-	if client == nil {
-		client = defaultProbeClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {

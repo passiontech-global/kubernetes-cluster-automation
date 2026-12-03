@@ -484,8 +484,8 @@ func splitYAMLInlineItems(s string, line int) ([]string, error) {
 
 func parseYAMLScalar(s string, line int) (string, error) {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' {
-		if s[len(s)-1] != '"' {
+	if len(s) >= 1 && s[0] == '"' {
+		if len(s) < 2 || s[len(s)-1] != '"' {
 			return "", fmt.Errorf("line %d: unterminated double-quoted string %q", line, s)
 		}
 		unquoted, err := strconv.Unquote(s)
@@ -494,8 +494,8 @@ func parseYAMLScalar(s string, line int) (string, error) {
 		}
 		return unquoted, nil
 	}
-	if len(s) >= 2 && s[0] == '\'' {
-		if s[len(s)-1] != '\'' {
+	if len(s) >= 1 && s[0] == '\'' {
+		if len(s) < 2 || s[len(s)-1] != '\'' {
 			return "", fmt.Errorf("line %d: unterminated single-quoted string %q", line, s)
 		}
 		return strings.ReplaceAll(s[1:len(s)-1], "''", "'"), nil

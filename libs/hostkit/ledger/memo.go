@@ -7,10 +7,13 @@ import (
 )
 
 type flightCall[T any] struct {
-	done  chan struct{}
-	epoch uint64
-	val   T
-	err   error
+	done     chan struct{}
+	epoch    uint64
+	val      T
+	err      error
+	waiters  int
+	detached bool
+	cancel   context.CancelFunc
 }
 
 // Singleflight coalesces concurrent calls to Do into a single in-flight
@@ -26,9 +29,10 @@ type Singleflight[T any] struct {
 }
 
 // Do invokes fn once for all concurrent callers sharing the active
-// flight and returns its (val, err). The fn receives
-// context.WithoutCancel(ctx) so one caller cancelling does not poison
-// sibling waiters.
+// flight and returns its (val, err). The fn receives a derived context
+// detached from individual waiter cancellation as long as at least one
+// waiter remains active; if all waiters cancel, the derived context is
+// cancelled and the flight is detached.
 func (s *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
 	if err := ctx.Err(); err != nil {
 		var zero T
@@ -37,15 +41,29 @@ func (s *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, e
 
 	s.mu.Lock()
 	if f := s.flight; f != nil {
+		f.waiters++
 		s.mu.Unlock()
-		return awaitFlight(ctx, f)
+		return awaitFlight(ctx, &s.mu, f, func() {
+			if s.flight == f {
+				s.flight = nil
+			}
+		})
 	}
-	f := &flightCall[T]{done: make(chan struct{})}
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	f := &flightCall[T]{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  cancel,
+	}
 	s.flight = f
 	s.mu.Unlock()
 
-	go s.run(context.WithoutCancel(ctx), f, fn)
-	return awaitFlight(ctx, f)
+	go s.run(flightCtx, f, fn)
+	return awaitFlight(ctx, &s.mu, f, func() {
+		if s.flight == f {
+			s.flight = nil
+		}
+	})
 }
 
 func (s *Singleflight[T]) run(ctx context.Context, f *flightCall[T], fn func(context.Context) (T, error)) {
@@ -57,6 +75,7 @@ func (s *Singleflight[T]) run(ctx context.Context, f *flightCall[T], fn func(con
 		if r := recover(); r != nil {
 			err = fmt.Errorf("ledger: singleflight panic: %v", r)
 		}
+		f.cancel()
 		s.mu.Lock()
 		f.val = val
 		f.err = err
@@ -69,11 +88,25 @@ func (s *Singleflight[T]) run(ctx context.Context, f *flightCall[T], fn func(con
 	val, err = fn(ctx)
 }
 
-func awaitFlight[T any](ctx context.Context, f *flightCall[T]) (T, error) {
+func awaitFlight[T any](ctx context.Context, mu *sync.Mutex, f *flightCall[T], detachIfActive func()) (T, error) {
 	select {
 	case <-f.done:
 		return f.val, f.err
 	case <-ctx.Done():
+		mu.Lock()
+		f.waiters--
+		var cancel context.CancelFunc
+		if f.waiters == 0 {
+			f.detached = true
+			cancel = f.cancel
+			if detachIfActive != nil {
+				detachIfActive()
+			}
+		}
+		mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		var zero T
 		return zero, ctx.Err()
 	}
@@ -134,18 +167,30 @@ func (m *SweepMemo[T]) get(ctx context.Context, cacheErr bool, load func(context
 		return val, err
 	}
 	if f := m.flight; f != nil {
+		f.waiters++
 		m.mu.Unlock()
-		return awaitFlight(ctx, f)
+		return awaitFlight(ctx, &m.mu, f, func() {
+			if m.flight == f {
+				m.flight = nil
+			}
+		})
 	}
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &flightCall[T]{
-		done:  make(chan struct{}),
-		epoch: m.epoch,
+		done:    make(chan struct{}),
+		epoch:   m.epoch,
+		waiters: 1,
+		cancel:  cancel,
 	}
 	m.flight = f
 	m.mu.Unlock()
 
-	go m.runFlight(context.WithoutCancel(ctx), f, cacheErr, load)
-	return awaitFlight(ctx, f)
+	go m.runFlight(flightCtx, f, cacheErr, load)
+	return awaitFlight(ctx, &m.mu, f, func() {
+		if m.flight == f {
+			m.flight = nil
+		}
+	})
 }
 
 func (m *SweepMemo[T]) runFlight(ctx context.Context, f *flightCall[T], cacheErr bool, load func(context.Context) (T, error)) {
@@ -159,13 +204,14 @@ func (m *SweepMemo[T]) runFlight(ctx context.Context, f *flightCall[T], cacheErr
 			panicked = true
 			err = fmt.Errorf("ledger: sweep memo panic: %v", r)
 		}
+		f.cancel()
 		m.mu.Lock()
 		f.val = val
 		f.err = err
 		if m.flight == f {
 			m.flight = nil
 		}
-		if !panicked && m.epoch == f.epoch && (err == nil || cacheErr) {
+		if !panicked && !f.detached && m.epoch == f.epoch && (err == nil || cacheErr) {
 			m.val = val
 			m.err = err
 			m.loaded = true
@@ -176,15 +222,23 @@ func (m *SweepMemo[T]) runFlight(ctx context.Context, f *flightCall[T], cacheErr
 	val, err = load(ctx)
 }
 
-// Reset clears any memoized result and detaches any in-flight load so
-// subsequent callers start fresh without inheriting stale state.
+// Reset clears any memoized result and detaches/cancels any in-flight
+// load so subsequent callers start fresh without inheriting stale state.
 func (m *SweepMemo[T]) Reset() {
 	m.mu.Lock()
 	var zero T
 	m.val, m.err, m.loaded = zero, nil, false
 	m.epoch++
-	m.flight = nil
+	var cancel context.CancelFunc
+	if f := m.flight; f != nil {
+		f.detached = true
+		cancel = f.cancel
+		m.flight = nil
+	}
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 type keyedMemoEntry[T any] struct {
@@ -260,21 +314,39 @@ func (m *KeyedMemo[K, T]) get(ctx context.Context, key K, cacheErr bool, load fu
 		return e.val, e.err
 	}
 	if f := m.inflight[key]; f != nil {
+		f.waiters++
 		m.mu.Unlock()
-		return awaitFlight(ctx, f)
+		return awaitFlight(ctx, &m.mu, f, func() {
+			if m.inflight[key] == f {
+				delete(m.inflight, key)
+				if len(m.inflight) == 0 {
+					m.inflight = nil
+				}
+			}
+		})
 	}
 	if m.inflight == nil {
 		m.inflight = map[K]*flightCall[T]{}
 	}
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &flightCall[T]{
-		done:  make(chan struct{}),
-		epoch: m.epoch,
+		done:    make(chan struct{}),
+		epoch:   m.epoch,
+		waiters: 1,
+		cancel:  cancel,
 	}
 	m.inflight[key] = f
 	m.mu.Unlock()
 
-	go m.runFlight(context.WithoutCancel(ctx), key, f, cacheErr, load)
-	return awaitFlight(ctx, f)
+	go m.runFlight(flightCtx, key, f, cacheErr, load)
+	return awaitFlight(ctx, &m.mu, f, func() {
+		if m.inflight[key] == f {
+			delete(m.inflight, key)
+			if len(m.inflight) == 0 {
+				m.inflight = nil
+			}
+		}
+	})
 }
 
 func (m *KeyedMemo[K, T]) runFlight(ctx context.Context, key K, f *flightCall[T], cacheErr bool, load func(context.Context) (T, error)) {
@@ -288,6 +360,7 @@ func (m *KeyedMemo[K, T]) runFlight(ctx context.Context, key K, f *flightCall[T]
 			panicked = true
 			err = fmt.Errorf("ledger: keyed memo panic: %v", r)
 		}
+		f.cancel()
 		m.mu.Lock()
 		f.val = val
 		f.err = err
@@ -298,7 +371,7 @@ func (m *KeyedMemo[K, T]) runFlight(ctx context.Context, key K, f *flightCall[T]
 				m.inflight = nil
 			}
 		}
-		if !panicked && stillActive && m.epoch == f.epoch && (err == nil || cacheErr) {
+		if !panicked && !f.detached && stillActive && m.epoch == f.epoch && (err == nil || cacheErr) {
 			if m.entries == nil {
 				m.entries = map[K]keyedMemoEntry[T]{}
 			}
@@ -322,8 +395,8 @@ func (m *KeyedMemo[K, T]) runFlight(ctx context.Context, key K, f *flightCall[T]
 	val, err = load(ctx)
 }
 
-// Forget removes key's cached entry and detaches any in-flight call for
-// key so a stale flight will not repopulate the cache.
+// Forget removes key's cached entry and detaches/cancels any in-flight
+// call for key so a stale flight will not repopulate the cache.
 func (m *KeyedMemo[K, T]) Forget(key K) {
 	m.mu.Lock()
 	delete(m.entries, key)
@@ -332,11 +405,19 @@ func (m *KeyedMemo[K, T]) Forget(key K) {
 		m.entries = nil
 		m.order.clear()
 	}
-	delete(m.inflight, key)
-	if len(m.inflight) == 0 {
-		m.inflight = nil
+	var cancel context.CancelFunc
+	if f := m.inflight[key]; f != nil {
+		f.detached = true
+		cancel = f.cancel
+		delete(m.inflight, key)
+		if len(m.inflight) == 0 {
+			m.inflight = nil
+		}
 	}
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Len reports how many cached entries m currently holds.
@@ -346,12 +427,22 @@ func (m *KeyedMemo[K, T]) Len() int {
 	return len(m.entries)
 }
 
-// Reset drops all cached entries and detaches any in-flight loads.
+// Reset drops all cached entries and detaches/cancels any in-flight loads.
 func (m *KeyedMemo[K, T]) Reset() {
 	m.mu.Lock()
 	m.entries = nil
 	m.order.clear()
+	var cancels []context.CancelFunc
+	for _, f := range m.inflight {
+		f.detached = true
+		if f.cancel != nil {
+			cancels = append(cancels, f.cancel)
+		}
+	}
 	m.inflight = nil
 	m.epoch++
 	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }

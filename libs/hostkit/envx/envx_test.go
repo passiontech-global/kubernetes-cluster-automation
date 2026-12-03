@@ -21,6 +21,21 @@ func TestString(t *testing.T) {
 	}
 }
 
+func TestLookupString(t *testing.T) {
+	const key = "ENVX_TEST_LOOKUP_STRING"
+	if got := LookupString(key, "def"); got != "def" {
+		t.Fatalf("unset: got %q want def", got)
+	}
+	t.Setenv(key, "")
+	if got := LookupString(key, "def"); got != "" {
+		t.Fatalf("explicit empty: got %q want \"\"", got)
+	}
+	t.Setenv(key, "value")
+	if got := LookupString(key, "def"); got != "value" {
+		t.Fatalf("set: got %q want value", got)
+	}
+}
+
 func TestBool(t *testing.T) {
 	const key = "ENVX_TEST_BOOL"
 	for _, v := range []string{"1", "true", "yes", "on"} {

@@ -13,6 +13,8 @@ type TimedSeenSet struct {
 	mu         sync.RWMutex
 	seen       map[string]time.Time
 	idx        timeIndex
+	maxAt      time.Time
+	lastPrune  time.Time
 	maxEntries int
 	ttl        time.Duration
 }
@@ -35,6 +37,7 @@ func (s *TimedSeenSet) SetMaxEntries(n int) {
 		if len(s.seen) == 0 {
 			s.seen = nil
 			s.idx.clear()
+			s.maxAt = time.Time{}
 		}
 	}
 }
@@ -54,6 +57,28 @@ func (s *TimedSeenSet) SetTTL(ttl time.Duration) {
 func (s *TimedSeenSet) Add(key string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addLocked(key, now)
+}
+
+// AddWithPrune periodically prunes expired entries (at most once per
+// configured TTL, or on backward clock jumps > cooldownFutureSkew) and
+// then records key at timestamp now, reporting whether key was new (or
+// had expired). When ttl <= 0, it behaves identically to Add.
+func (s *TimedSeenSet) AddWithPrune(key string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ttl > 0 {
+		if s.lastPrune.IsZero() {
+			s.lastPrune = now
+		} else if now.Sub(s.lastPrune) >= s.ttl || s.lastPrune.Sub(now) > cooldownFutureSkew {
+			s.pruneExpiredLocked(now, s.ttl)
+			s.lastPrune = now
+		}
+	}
+	return s.addLocked(key, now)
+}
+
+func (s *TimedSeenSet) addLocked(key string, now time.Time) bool {
 	if s.seen == nil {
 		s.seen = map[string]time.Time{}
 	}
@@ -67,6 +92,9 @@ func (s *TimedSeenSet) Add(key string, now time.Time) bool {
 		}
 		s.seen[key] = now
 		s.idx.upsert(key, now)
+		if wall := now.Round(0); s.maxAt.IsZero() || wall.After(s.maxAt) {
+			s.maxAt = wall
+		}
 		return true
 	}
 
@@ -75,6 +103,9 @@ func (s *TimedSeenSet) Add(key string, now time.Time) bool {
 	}
 	s.seen[key] = now
 	s.idx.upsert(key, now)
+	if wall := now.Round(0); s.maxAt.IsZero() || wall.After(s.maxAt) {
+		s.maxAt = wall
+	}
 	return true
 }
 
@@ -93,17 +124,22 @@ func (s *TimedSeenSet) evictForInsertLocked(now time.Time, limit int) {
 			}
 			break
 		}
-		// If still full, evict any future-skewed entries before live oldest ones.
-		if len(s.seen) >= limit {
+		// Only scan for future-skewed entries when the maxAt watermark
+		// indicates at least one stored entry may exceed now + cooldownFutureSkew.
+		if len(s.seen) >= limit && !s.maxAt.IsZero() && now.Sub(s.maxAt) < -cooldownFutureSkew {
+			var newMax time.Time
 			for k, at := range s.seen {
 				if now.Sub(at) < -cooldownFutureSkew {
 					delete(s.seen, k)
 					s.idx.remove(k)
-					if len(s.seen) < limit {
-						return
-					}
+					continue
+				}
+				wall := at.Round(0)
+				if newMax.IsZero() || wall.After(newMax) {
+					newMax = wall
 				}
 			}
+			s.maxAt = newMax
 		}
 	}
 	for len(s.seen) >= limit {
@@ -112,6 +148,11 @@ func (s *TimedSeenSet) evictForInsertLocked(now time.Time, limit int) {
 			break
 		}
 		delete(s.seen, k)
+	}
+	if len(s.seen) == 0 {
+		s.seen = nil
+		s.idx.clear()
+		s.maxAt = time.Time{}
 	}
 }
 
@@ -160,6 +201,7 @@ func (s *TimedSeenSet) Forget(key string) {
 	if len(s.seen) == 0 {
 		s.seen = nil
 		s.idx.clear()
+		s.maxAt = time.Time{}
 	}
 }
 
@@ -169,6 +211,8 @@ func (s *TimedSeenSet) Clear() {
 	defer s.mu.Unlock()
 	s.seen = nil
 	s.idx.clear()
+	s.maxAt = time.Time{}
+	s.lastPrune = time.Time{}
 }
 
 // Prune deletes every key for which live returns false and returns the
@@ -187,6 +231,7 @@ func (s *TimedSeenSet) Prune(live func(key string) bool) int {
 	if len(s.seen) == 0 {
 		s.seen = nil
 		s.idx.clear()
+		s.maxAt = time.Time{}
 	}
 	return pruned
 }
@@ -196,17 +241,44 @@ func (s *TimedSeenSet) Prune(live func(key string) bool) int {
 func (s *TimedSeenSet) PruneExpired(now time.Time, maxAge time.Duration) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.pruneExpiredLocked(now, maxAge)
+}
+
+func (s *TimedSeenSet) pruneExpiredLocked(now time.Time, maxAge time.Duration) int {
 	pruned := 0
-	for k, at := range s.seen {
-		if delta := now.Sub(at); delta > maxAge || delta < -cooldownFutureSkew {
-			delete(s.seen, k)
-			s.idx.remove(k)
-			pruned++
+	for {
+		k, at, ok := s.idx.peekOldest()
+		if !ok {
+			break
 		}
+		if now.Sub(at) > maxAge {
+			s.idx.popOldest()
+			delete(s.seen, k)
+			pruned++
+			continue
+		}
+		break
+	}
+	if !s.maxAt.IsZero() && now.Sub(s.maxAt) < -cooldownFutureSkew {
+		var newMax time.Time
+		for k, at := range s.seen {
+			if delta := now.Sub(at); delta > maxAge || delta < -cooldownFutureSkew {
+				delete(s.seen, k)
+				s.idx.remove(k)
+				pruned++
+				continue
+			}
+			wall := at.Round(0)
+			if newMax.IsZero() || wall.After(newMax) {
+				newMax = wall
+			}
+		}
+		s.maxAt = newMax
 	}
 	if len(s.seen) == 0 {
 		s.seen = nil
 		s.idx.clear()
+		s.maxAt = time.Time{}
 	}
 	return pruned
 }

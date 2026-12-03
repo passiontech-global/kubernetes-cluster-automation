@@ -76,14 +76,17 @@ func openDirectWrite(path string) (*os.File, bool, error) {
 func openDirectWriteWithRemove(path string, remove func(string) error) (*os.File, bool, error) {
 	const attempts = 3
 	for range attempts {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+		// Create new files owner-only (0o600) so restrictive callers (e.g. Mode: 0o600)
+		// never expose a world-readable inode before f.Chmod(mode) runs; writeFileDirectWith
+		// promotes default (Mode: 0) creations to 0o644 afterwards.
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 		if err == nil {
 			return f, true, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, false, err
 		}
-		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 		if err == nil {
 			return f, false, nil
 		}

@@ -617,3 +617,72 @@ func TestCooldownSetLenAndClear(t *testing.T) {
 		t.Fatalf("CooldownSet failed to re-arm after Clear: len=%d cooled=%v", got, c.CooledDown("c", time.Minute, now))
 	}
 }
+
+func TestTimeIndexStripsMonotonicClockForHeapOrder(t *testing.T) {
+	tMono := time.Now()
+	tWallEarlier := tMono.Round(0).Add(-5 * time.Second)
+	tWallLater := tMono.Round(0).Add(5 * time.Second)
+
+	var h timeIndex
+	h.upsert("mono", tMono)
+	h.upsert("wall-later", tWallLater)
+	h.upsert("wall-earlier", tWallEarlier)
+
+	for _, n := range h.nodes {
+		if n.at.Round(0) != n.at {
+			t.Fatalf("timeIndex stored monotonic reading on %q: %v", n.key, n.at)
+		}
+		// Ensure Go's monotonic-reading bit is actually absent by comparing against wall-only copy.
+		if fmt.Sprint(n.at) != fmt.Sprint(n.at.Round(0)) {
+			t.Fatalf("node %q kept monotonic suffix: %q", n.key, fmt.Sprint(n.at))
+		}
+	}
+	for i := 1; i < len(h.nodes); i++ {
+		if h.less(i, (i-1)/2) {
+			t.Fatalf("heap invariant violated at %d", i)
+		}
+	}
+
+	var got []string
+	for {
+		k, _, ok := h.popOldest()
+		if !ok {
+			break
+		}
+		got = append(got, k)
+	}
+	want := []string{"wall-earlier", "mono", "wall-later"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("popOldest order = %v, want %v", got, want)
+	}
+}
+
+func TestTimedSeenSetMaxAtWatermarkTracksAndResets(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	var s TimedSeenSet
+	s.SetMaxEntries(3)
+	s.SetTTL(10 * time.Minute)
+
+	s.Add("a", t0)
+	s.Add("b", t0.Add(time.Minute))
+	s.Add("future", t0.Add(5*time.Minute))
+	if !s.maxAt.Equal(t0.Add(5 * time.Minute)) {
+		t.Fatalf("maxAt = %v, want t0+5m", s.maxAt)
+	}
+	// Inserting at t0+2m sees maxAt = t0+5m (> 1m skew), evicts "future",
+	// and recomputes maxAt to t0+2m without touching "a" or "b".
+	s.Add("c", t0.Add(2*time.Minute))
+	if s.Has("future") {
+		t.Fatal("future-skewed entry should have been evicted")
+	}
+	if !s.Has("a") || !s.Has("b") || !s.Has("c") {
+		t.Fatal("non-skewed entries should remain")
+	}
+	if !s.maxAt.Equal(t0.Add(2 * time.Minute)) {
+		t.Fatalf("recomputed maxAt = %v, want t0+2m", s.maxAt)
+	}
+	s.Clear()
+	if !s.maxAt.IsZero() {
+		t.Fatalf("maxAt after Clear = %v, want zero", s.maxAt)
+	}
+}

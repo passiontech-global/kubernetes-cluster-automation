@@ -629,3 +629,50 @@ func TestOpenDirectWriteSymlinkRemoveErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenDirectWriteCreatesOwnerOnlyBeforeChmod(t *testing.T) {
+	resetBindMountMemoForTest(t)
+	dir := t.TempDir()
+
+	// Permissive umask (0000) proves openDirectWrite itself creates 0o600
+	// rather than relying on umask to mask off group/other bits.
+	oldUmask := syscall.Umask(0o000)
+	t.Cleanup(func() { syscall.Umask(oldUmask) })
+
+	p := filepath.Join(dir, "secret.conf")
+	f, created, err := openDirectWrite(p)
+	if err != nil {
+		t.Fatalf("openDirectWrite: %v", err)
+	}
+	if !created {
+		_ = f.Close()
+		t.Fatal("created = false, want true")
+	}
+	fi, err := f.Stat()
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("initial created mode = %#o, want 0o600 before f.Chmod", got)
+	}
+
+	// End-to-end EXDEV fallback with Mode: 0o600 and Mode: 0 (default 0o644).
+	t.Cleanup(SetRenameFile(func(string, string) error { return syscall.EXDEV }))
+
+	pSecret := filepath.Join(dir, "exdev-secret.conf")
+	if err := WriteFileAtomicWith(pSecret, []byte("token=abc\n"), AtomicOpts{Mode: 0o600}); err != nil {
+		t.Fatalf("WriteFileAtomicWith(0o600): %v", err)
+	}
+	if fi, err := os.Stat(pSecret); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("pSecret stat = (%v, %v), want 0o600", fi.Mode().Perm(), err)
+	}
+
+	pDefault := filepath.Join(dir, "exdev-default.conf")
+	if err := WriteFileAtomicWith(pDefault, []byte("ok\n"), AtomicOpts{}); err != nil {
+		t.Fatalf("WriteFileAtomicWith(default): %v", err)
+	}
+	if fi, err := os.Stat(pDefault); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("pDefault stat = (%v, %v), want 0o644", fi.Mode().Perm(), err)
+	}
+}

@@ -141,6 +141,10 @@ func (h *timeIndex) siftDown(i int) {
 }
 
 func (h *timeIndex) upsert(key string, at time.Time) {
+	// Strip monotonic clock reading so mixed monotonic (e.g. time.Now())
+	// and wall-clock-only (e.g. Seed) timestamps maintain a strict weak
+	// order across NTP wall-clock steps.
+	at = at.Round(0)
 	if h.pos == nil {
 		h.pos = map[string]int{}
 	}

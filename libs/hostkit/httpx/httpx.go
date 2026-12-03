@@ -357,15 +357,18 @@ func Timeout(h http.Handler, dt time.Duration, msg string) http.Handler {
 
 // StripURLError unwraps *url.Error — it embeds the full request URL,
 // which can leak basic-auth userinfo or credential-bearing query
-// parameters into error logs. Non-*url.Error errors pass through
-// unchanged.
+// parameters into error logs. Multi-layer wrapped *url.Error values are
+// unwrapped iteratively. Non-*url.Error errors pass through unchanged.
 func StripURLError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		if ue.Err != nil {
-			return ue.Err
+	for range 16 {
+		var ue *url.Error
+		if !errors.As(err, &ue) {
+			break
 		}
-		return errors.New("http request failed")
+		if ue.Err == nil {
+			return errors.New("http request failed")
+		}
+		err = ue.Err
 	}
 	return err
 }
@@ -418,6 +421,18 @@ func SameOriginRedirectPolicy(base *url.URL) func(*http.Request, []*http.Request
 			return fmt.Errorf("refusing cross-origin redirect from %s to %s", fromHost, req.URL.Host)
 		}
 		return nil
+	}
+}
+
+// NewSameOriginClient returns an *http.Client configured with a pooled
+// transport (maxIdlePerHost connections per host), the given timeout, and
+// SameOriginRedirectPolicy(base) so credentials or tokens are never
+// replayed across origins on HTTP redirects.
+func NewSameOriginClient(base *url.URL, timeout time.Duration, maxIdlePerHost int) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     PooledTransport(maxIdlePerHost, nil),
+		CheckRedirect: SameOriginRedirectPolicy(base),
 	}
 }
 

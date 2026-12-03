@@ -35,6 +35,15 @@ func String(key, def string) string {
 	return def
 }
 
+// LookupString returns the env value when key is set (preserving an
+// explicit empty value ""), or def only when key is unset.
+func LookupString(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return def
+}
+
 // parseBoolToken classifies v against the lenient boolean vocabulary
 // shared by Bool and ModeEnv: 1/true/yes/on → true, 0/false/no/off →
 // false, anything else → ok=false so the caller applies its default.

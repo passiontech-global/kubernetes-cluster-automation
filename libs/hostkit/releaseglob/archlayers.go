@@ -439,7 +439,10 @@ func decodeLinters(root *yamlNode) (LintersConfig, error) {
 		if err != nil {
 			return out, err
 		}
-		textVal, _ := optString(item, "text")
+		textVal, err := optString(item, "text")
+		if err != nil {
+			return out, err
+		}
 		out.Exclusions = append(out.Exclusions, ExclusionRule{
 			Linters: lintersList,
 			Path:    pathVal,

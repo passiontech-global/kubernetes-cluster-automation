@@ -114,3 +114,40 @@ func TestProbeHelpers(t *testing.T) {
 		t.Fatalf("Get with cancelled ctx = %v, want context.Canceled", err)
 	}
 }
+
+func TestGetTimeoutNotClampedWhenClientNil(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var longDeadline time.Time
+	var longHasDeadline bool
+	code, err := httpx.Get(context.Background(), nil, srv.URL+"/ok", 60*time.Second, func(resp *http.Response) (int, error) {
+		return resp.StatusCode, nil
+	}, func(req *http.Request) {
+		longDeadline, longHasDeadline = req.Context().Deadline()
+	})
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("Get(60s) = (%d, %v), want (200, nil)", code, err)
+	}
+	if !longHasDeadline || time.Until(longDeadline) <= 45*time.Second {
+		t.Fatalf("60s timeout was clamped: hasDeadline=%v remaining=%v", longHasDeadline, time.Until(longDeadline))
+	}
+
+	var defDeadline time.Time
+	var defHasDeadline bool
+	code, err = httpx.Get(context.Background(), nil, srv.URL+"/ok", 0, func(resp *http.Response) (int, error) {
+		return resp.StatusCode, nil
+	}, func(req *http.Request) {
+		defDeadline, defHasDeadline = req.Context().Deadline()
+	})
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("Get(0) = (%d, %v), want (200, nil)", code, err)
+	}
+	rem := time.Until(defDeadline)
+	if !defHasDeadline || rem < 20*time.Second || rem > 31*time.Second {
+		t.Fatalf("default timeout out of range: hasDeadline=%v remaining=%v", defHasDeadline, rem)
+	}
+}

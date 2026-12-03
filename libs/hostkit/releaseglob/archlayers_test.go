@@ -225,6 +225,44 @@ depguard:
       deny_matrices: [missing]
 `,
 		},
+		{
+			name: "non-scalar exclusion text",
+			src: `
+version: "2"
+module_prefix: "m"
+run:
+  allow_parallel_runners: true
+linters:
+  default: standard
+  enable: [depguard]
+  staticcheck_checks: [all]
+  exclusions:
+    - linters: [staticcheck]
+      path: '_test\.go$'
+      text: ["SA1019"]
+issues:
+  max_issues_per_linter: 0
+  max_same_issues: 0
+formatters:
+  enable: [gofmt]
+  gci_sections: [standard]
+depguard:
+  matrices: []
+  rules: []
+`,
+		},
+		{
+			name: "lone double quote scalar",
+			src: `
+version: "
+`,
+		},
+		{
+			name: "lone single quote scalar",
+			src: `
+version: '
+`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

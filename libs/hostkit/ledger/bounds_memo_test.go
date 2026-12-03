@@ -375,3 +375,331 @@ func TestSweepMemoAndKeyedMemoGetLiveAndReset(t *testing.T) {
 		}
 	})
 }
+
+func TestTimedSeenSetAddWithPruneAndSaturatedStress(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	var s ledger.TimedSeenSet
+	s.SetTTL(10 * time.Minute)
+	s.SetMaxEntries(ledger.DefaultMaxEntries)
+
+	if !s.AddWithPrune("old", t0) {
+		t.Fatal("expected old to be new")
+	}
+	if s.AddWithPrune("old", t0.Add(5*time.Minute)) {
+		t.Fatal("expected old to be duplicate within TTL")
+	}
+	// After TTL elapses, AddWithPrune periodically prunes expired entries.
+	if !s.AddWithPrune("fresh", t0.Add(11*time.Minute)) {
+		t.Fatal("expected fresh to be new")
+	}
+	if s.Has("old") {
+		t.Fatal("expected expired entry old to be pruned by AddWithPrune")
+	}
+
+	s.Clear()
+	// Stress saturated inserts under TTL: 20,000 unique inserts at cap=10,000
+	// within 10m TTL must run in O(N log N) without O(N^2) map scans.
+	const total = ledger.DefaultMaxEntries * 2
+	for i := range total {
+		k := fmt.Sprintf("sat-%05d", i)
+		if !s.Add(k, t0.Add(time.Duration(i)*time.Millisecond)) {
+			t.Fatalf("saturated Add(%s) = false", k)
+		}
+	}
+	if s.Len() != ledger.DefaultMaxEntries {
+		t.Fatalf("Len() = %d, want %d", s.Len(), ledger.DefaultMaxEntries)
+	}
+	if s.Has("sat-00000") || !s.Has(fmt.Sprintf("sat-%05d", total-1)) {
+		t.Fatal("saturated eviction did not keep newest entries")
+	}
+}
+
+func BenchmarkTimedSeenSetSaturatedAdd(b *testing.B) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	var s ledger.TimedSeenSet
+	s.SetTTL(time.Hour)
+	s.SetMaxEntries(ledger.DefaultMaxEntries)
+	for i := range ledger.DefaultMaxEntries {
+		s.Add(fmt.Sprintf("seed-%05d", i), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	b.ResetTimer()
+	for i := range b.N {
+		s.Add(fmt.Sprintf("bench-%d", i), t0.Add(time.Duration(ledger.DefaultMaxEntries+i)*time.Millisecond))
+	}
+}
+
+func TestMemoAllWaitersCancelAndResetForgetCancellation(t *testing.T) {
+	t.Run("Singleflight_all_waiters_cancelled_cancels_flight_and_detaches", func(t *testing.T) {
+		var sf ledger.Singleflight[string]
+		started := make(chan struct{})
+		flightCancelled := make(chan struct{})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		err1 := make(chan error, 1)
+		err2 := make(chan error, 1)
+
+		go func() {
+			_, err := sf.Do(ctx1, func(flightCtx context.Context) (string, error) {
+				close(started)
+				<-flightCtx.Done()
+				close(flightCancelled)
+				return "", flightCtx.Err()
+			})
+			err1 <- err
+		}()
+		<-started
+
+		go func() {
+			_, err := sf.Do(ctx2, func(context.Context) (string, error) {
+				return "unexpected", nil
+			})
+			err2 <- err
+		}()
+		time.Sleep(10 * time.Millisecond)
+
+		// Cancel 1 of 2 waiters: flight must stay alive.
+		cancel1()
+		if err := <-err1; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter1 err = %v, want Canceled", err)
+		}
+		select {
+		case <-flightCancelled:
+			t.Fatal("flight cancelled while second waiter still active")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Cancel last waiter: flightCtx must be cancelled and flight detached.
+		cancel2()
+		if err := <-err2; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter2 err = %v, want Canceled", err)
+		}
+		select {
+		case <-flightCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("flightCtx was not cancelled after all waiters cancelled")
+		}
+
+		// Fresh caller immediately starts a new uncancelled flight.
+		v, err := sf.Do(context.Background(), func(flightCtx context.Context) (string, error) {
+			if flightCtx.Err() != nil {
+				return "", flightCtx.Err()
+			}
+			return "fresh", nil
+		})
+		if err != nil || v != "fresh" {
+			t.Fatalf("fresh Do = (%q, %v), want (fresh, nil)", v, err)
+		}
+	})
+
+	t.Run("SweepMemo_all_waiters_cancel_and_Reset_cancels_flight", func(t *testing.T) {
+		var m ledger.SweepMemo[string]
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := m.GetCtx(ctx, func(flightCtx context.Context) (string, error) {
+				close(started)
+				<-flightCtx.Done()
+				close(cancelled)
+				return "", flightCtx.Err()
+			})
+			errCh <- err
+		}()
+		<-started
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("GetCtx err = %v, want Canceled", err)
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(time.Second):
+			t.Fatal("SweepMemo flightCtx not cancelled on all-waiters cancel")
+		}
+
+		// Next GetCtx must NOT serve cached context.Canceled error.
+		started2 := make(chan struct{})
+		cancelled2 := make(chan struct{})
+		done2 := make(chan error, 1)
+		go func() {
+			_, err := m.GetCtx(context.Background(), func(flightCtx context.Context) (string, error) {
+				close(started2)
+				<-flightCtx.Done()
+				close(cancelled2)
+				return "", flightCtx.Err()
+			})
+			done2 <- err
+		}()
+		<-started2
+		m.Reset()
+		select {
+		case <-cancelled2:
+		case <-time.After(time.Second):
+			t.Fatal("SweepMemo.Reset did not cancel in-flight ctx")
+		}
+		<-done2
+
+		v, err := m.GetCtx(context.Background(), func(context.Context) (string, error) {
+			return "ok", nil
+		})
+		if err != nil || v != "ok" {
+			t.Fatalf("post-Reset GetCtx = (%q, %v), want (ok, nil)", v, err)
+		}
+	})
+
+	t.Run("KeyedMemo_Forget_Reset_and_all_waiters_cancel", func(t *testing.T) {
+		var km ledger.KeyedMemo[string, string]
+		startedA := make(chan struct{})
+		cancelledA := make(chan struct{})
+		startedB := make(chan struct{})
+		cancelledB := make(chan struct{})
+		releaseB := make(chan struct{})
+
+		doneA := make(chan error, 1)
+		go func() {
+			_, err := km.GetCtx(context.Background(), "A", func(flightCtx context.Context) (string, error) {
+				close(startedA)
+				<-flightCtx.Done()
+				close(cancelledA)
+				return "", flightCtx.Err()
+			})
+			doneA <- err
+		}()
+		doneB := make(chan string, 1)
+		go func() {
+			v, _ := km.GetCtx(context.Background(), "B", func(flightCtx context.Context) (string, error) {
+				close(startedB)
+				select {
+				case <-flightCtx.Done():
+					close(cancelledB)
+					return "", flightCtx.Err()
+				case <-releaseB:
+					return "val-B", nil
+				}
+			})
+			doneB <- v
+		}()
+		<-startedA
+		<-startedB
+
+		// Forget("A") cancels only A's flightCtx, leaving B untouched.
+		km.Forget("A")
+		select {
+		case <-cancelledA:
+		case <-time.After(time.Second):
+			t.Fatal("Forget(A) did not cancel A's flightCtx")
+		}
+		<-doneA
+		select {
+		case <-cancelledB:
+			t.Fatal("Forget(A) cancelled unrelated key B")
+		case <-time.After(15 * time.Millisecond):
+		}
+		close(releaseB)
+		if gotB := <-doneB; gotB != "val-B" {
+			t.Fatalf("key B = %q, want val-B", gotB)
+		}
+
+		// All waiters cancelling on key C cancels C's flightCtx and does not cache Canceled.
+		ctxC, cancelC := context.WithCancel(context.Background())
+		startedC := make(chan struct{})
+		cancelledC := make(chan struct{})
+		doneC := make(chan error, 1)
+		go func() {
+			_, err := km.GetCtx(ctxC, "C", func(flightCtx context.Context) (string, error) {
+				close(startedC)
+				<-flightCtx.Done()
+				close(cancelledC)
+				return "", flightCtx.Err()
+			})
+			doneC <- err
+		}()
+		<-startedC
+		cancelC()
+		<-doneC
+		select {
+		case <-cancelledC:
+		case <-time.After(time.Second):
+			t.Fatal("all-waiters cancel on key C did not cancel flightCtx")
+		}
+
+		// Reset cancels all remaining in-flight keys.
+		startedD := make(chan struct{})
+		cancelledD := make(chan struct{})
+		doneD := make(chan error, 1)
+		go func() {
+			_, err := km.GetLive(context.Background(), "D", func(flightCtx context.Context) (string, error) {
+				close(startedD)
+				<-flightCtx.Done()
+				close(cancelledD)
+				return "", flightCtx.Err()
+			})
+			doneD <- err
+		}()
+		<-startedD
+		km.Reset()
+		select {
+		case <-cancelledD:
+		case <-time.After(time.Second):
+			t.Fatal("Reset did not cancel in-flight key D")
+		}
+		<-doneD
+
+		vC, err := km.GetCtx(context.Background(), "C", func(context.Context) (string, error) {
+			return "fresh-C", nil
+		})
+		if err != nil || vC != "fresh-C" {
+			t.Fatalf("post-cancel GetCtx(C) = (%q, %v), want (fresh-C, nil)", vC, err)
+		}
+	})
+
+	t.Run("concurrent_memo_cancel_forget_reset_race", func(t *testing.T) {
+		var sf ledger.Singleflight[int]
+		var sm ledger.SweepMemo[int]
+		var km ledger.KeyedMemo[int, int]
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range 50 {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Duration((i%3)+1)*time.Millisecond)
+					_, _ = sf.Do(ctx, func(fctx context.Context) (int, error) {
+						select {
+						case <-fctx.Done():
+							return 0, fctx.Err()
+						case <-time.After(2 * time.Millisecond):
+							return i, nil
+						}
+					})
+					_, _ = sm.GetLive(ctx, func(fctx context.Context) (int, error) {
+						select {
+						case <-fctx.Done():
+							return 0, fctx.Err()
+						case <-time.After(2 * time.Millisecond):
+							return i, nil
+						}
+					})
+					_, _ = km.GetCtx(ctx, (id+i)%5, func(fctx context.Context) (int, error) {
+						select {
+						case <-fctx.Done():
+							return 0, fctx.Err()
+						case <-time.After(2 * time.Millisecond):
+							return i, nil
+						}
+					})
+					cancel()
+					if i%10 == 0 {
+						sm.Reset()
+						km.Forget((id + i) % 5)
+					}
+					if i%25 == 0 {
+						km.Reset()
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}

@@ -45,7 +45,9 @@ func openDirectWrite(path string) (*os.File, bool, error) {
 				return nil, false, rerr
 			}
 		}
-		f, err := root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		// Create new files owner-only (0o600) to avoid a permission TOCTOU window
+		// before writeFileDirectWith applies the target mode via f.Chmod.
+		f, err := root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
 			return f, true, nil
 		}
@@ -55,7 +57,7 @@ func openDirectWrite(path string) (*os.File, bool, error) {
 		if fi, lerr := root.Lstat(base); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		f, err = root.OpenFile(base, os.O_WRONLY|os.O_TRUNC, 0o644)
+		f, err = root.OpenFile(base, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err == nil {
 			return f, false, nil
 		}

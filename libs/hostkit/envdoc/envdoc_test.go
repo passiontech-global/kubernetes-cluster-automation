@@ -613,3 +613,33 @@ func shadowOS(os fakeOS) {
 		t.Fatalf("Unresolved = %v (count=%d), want 9", res.Unresolved, len(res.Unresolved))
 	}
 }
+
+func TestEnvxHelpersDiscoversRealLookupString(t *testing.T) {
+	helpers, err := EnvxHelpers(filepath.Join("..", "envx"))
+	if err != nil {
+		t.Fatalf("EnvxHelpers: %v", err)
+	}
+	if !helpers["LookupString"] {
+		t.Fatalf("EnvxHelpers missing LookupString: %v", helpers)
+	}
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "cmd", "app", "main.go"), `package main
+
+import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+
+func main() {
+	_ = envx.LookupString("PPROF_ADDR", "127.0.0.1:9116")
+}
+`)
+	res, err := ScanTree(Options{
+		Root:    root,
+		EnvxDir: filepath.Join("..", "envx"),
+	})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	if _, ok := res.Referenced["PPROF_ADDR"]; !ok {
+		t.Fatalf("ScanTree missed PPROF_ADDR via envx.LookupString: %v", res.Referenced)
+	}
+}

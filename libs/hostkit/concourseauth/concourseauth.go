@@ -66,11 +66,6 @@ const (
 	defaultHTTPClientTimeout = 30 * time.Second
 )
 
-var defaultTokenHTTPClient = &http.Client{
-	Transport: httpx.PooledTransport(4, nil),
-	Timeout:   defaultHTTPClientTimeout,
-}
-
 // Mode selects how TokenSource credentials an ATC request.
 type Mode int
 
@@ -139,24 +134,33 @@ type TokenSource struct {
 }
 
 // NewTokenSource constructs a TokenSource for cfg. If HTTPClient is nil,
-// a bounded-timeout client backed by httpx.PooledTransport(4, nil) is used.
-// If Now is nil, time.Now is used. If Logger is nil, slog.Default() is
-// used at log time.
+// a bounded-timeout same-origin client backed by httpx.PooledTransport(4, nil)
+// is used. If HTTPClient has a nil CheckRedirect, a shallow copy with
+// httpx.SameOriginRedirectPolicy is used so POST credentials cannot be
+// replayed cross-origin on 307/308 redirects. If Now is nil, time.Now is
+// used. If Logger is nil, slog.Default() is used at log time.
 func NewTokenSource(cfg Config) *TokenSource {
 	base := strings.TrimRight(cfg.BaseURL, "/")
-	safe := base
-	if u, err := url.Parse(base); err == nil && u.User != nil {
-		u.User = nil
-		safe = u.String()
+	var parsedBase *url.URL
+	if u, err := url.Parse(base); err == nil {
+		if u.User != nil {
+			u.User = nil
+			base = u.String()
+		}
+		parsedBase = u
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = defaultTokenHTTPClient
+		hc = httpx.NewSameOriginClient(parsedBase, defaultHTTPClientTimeout, 4)
+	} else if hc.CheckRedirect == nil {
+		cloned := *hc
+		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(parsedBase)
+		hc = &cloned
 	}
 	return &TokenSource{
 		client:      hc,
 		baseURL:     base,
-		safeBaseURL: safe,
+		safeBaseURL: base,
 		user:        cfg.User,
 		pass:        cfg.Password,
 		now:         cfg.Now,

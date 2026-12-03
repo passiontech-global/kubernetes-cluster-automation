@@ -161,6 +161,9 @@ const (
 	NodeRebootRequired            = "NodeRebootRequired"            // /var/run/reboot-required aged >=7d (node-reboot-required latch)
 	SwapThrashing                 = "SwapThrashing"                 // sustained swap thrash >=2000 pages/s & SwapFree <50% >=3 ticks (swap-thrashing latch)
 	WorkloadIdentityProxyDegraded = "WorkloadIdentityProxyDegraded" // local WI metadata proxy failing >=3 ticks (workload-identity-proxy-degraded latch)
+
+	// Wave-15 (P0-5) self-healing additions.
+	CondDaemonFDPressure = "DaemonFDPressure" // daemon open-FD ratio >=85%/75% or containerd meta.db >1GiB >=15m (daemon-fd-pressure latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -228,8 +231,8 @@ const (
 // element ordering.
 var (
 	// HeartbeatSweptNames is every NodeCondition the nodereporter owns
-	// and re-stamps LastHeartbeatTime on each cycle while alive: all 89
-	// latch-backed conditions plus ReadonlyFilesystem (90 total; the NPD
+	// and re-stamps LastHeartbeatTime on each cycle while alive: all 90
+	// latch-backed conditions plus ReadonlyFilesystem (91 total; the NPD
 	// mount monitor rides the same heartbeat patch). InodePressure is in since
 	// inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 	// kubelet itself never emits a condition of this type, so a frozen
@@ -427,6 +430,7 @@ var condCatalog = []condSpec{
 	{name: NodeRebootRequired, heartbeatSwept: true},
 	{name: SwapThrashing, heartbeatSwept: true, stormOrder: 82},
 	{name: WorkloadIdentityProxyDegraded, heartbeatSwept: true},
+	{name: CondDaemonFDPressure, heartbeatSwept: true, hangOrder: 34, stormOrder: 83},
 	{name: KernelDeadlock, hangOrder: 4, stormOrder: 43},
 	{name: ClusterNetworkProblems, stormOrder: 6, partitionOrder: 2},
 	{name: HostNetworkProblem, stormOrder: 7, partitionOrder: 3},

@@ -599,6 +599,34 @@ func TestStripURLError(t *testing.T) {
 	if gotNil := StripURLError(nilInner); gotNil == nil || strings.Contains(gotNil.Error(), "secret") {
 		t.Fatalf("StripURLError(nil inner) = %v", gotNil)
 	}
+
+	nested := &url.Error{
+		Op:  "Post",
+		URL: "https://outer:secret1@atc.internal/hook",
+		Err: fmt.Errorf("proxy connect: %w", &url.Error{
+			Op:  "CONNECT",
+			URL: "https://proxy:secret2@proxy.internal:8080/?token=secret3",
+			Err: inner,
+		}),
+	}
+	gotNested := StripURLError(nested)
+	if !errors.Is(gotNested, inner) {
+		t.Fatalf("StripURLError(nested) = %v, want %v", gotNested, inner)
+	}
+	for _, leak := range []string{"secret1", "secret2", "secret3", "proxy.internal", "atc.internal"} {
+		if strings.Contains(gotNested.Error(), leak) {
+			t.Fatalf("StripURLError(nested) leaked %q: %v", leak, gotNested)
+		}
+	}
+
+	nestedNil := &url.Error{
+		Op:  "Get",
+		URL: "https://user:secret@atc.internal/",
+		Err: &url.Error{Op: "Get", URL: "https://user:secret2@evil.internal/"},
+	}
+	if gotNestedNil := StripURLError(nestedNil); gotNestedNil == nil || strings.Contains(gotNestedNil.Error(), "secret") {
+		t.Fatalf("StripURLError(nestedNil) = %v", gotNestedNil)
+	}
 }
 
 func TestSameOriginRedirectPolicy(t *testing.T) {
@@ -645,5 +673,73 @@ func TestSameOriginRedirectPolicy(t *testing.T) {
 				t.Fatalf("redirect error leaked query token: %v", err)
 			}
 		})
+	}
+}
+
+func TestNewSameOriginClientAndDefaultProbeClient(t *testing.T) {
+	if defaultProbeClient.Timeout != 0 {
+		t.Fatalf("defaultProbeClient.Timeout = %v, want 0 (unclamped)", defaultProbeClient.Timeout)
+	}
+
+	var evilHits atomic.Int32
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, srvURL+"/ok", http.StatusTemporaryRedirect)
+		case "/ok":
+			w.WriteHeader(http.StatusOK)
+		case "/cross":
+			http.Redirect(w, r, evil.URL+"/steal", http.StatusTemporaryRedirect)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	base, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewSameOriginClient(base, 5*time.Second, 8)
+	if client.Timeout != 5*time.Second {
+		t.Fatalf("Timeout = %v, want 5s", client.Timeout)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.MaxIdleConnsPerHost != 8 {
+		t.Fatalf("Transport = %T (MaxIdleConnsPerHost), want 8", client.Transport)
+	}
+
+	reqSame, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/same", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(reqSame)
+	if err != nil {
+		t.Fatalf("same-origin redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("same-origin status = %d, want 200", resp.StatusCode)
+	}
+
+	reqCross, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/cross", strings.NewReader("secret-body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Do(reqCross)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("cross-origin 307 redirect succeeded, want error")
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("cross-origin target received %d hits, want 0", evilHits.Load())
 	}
 }

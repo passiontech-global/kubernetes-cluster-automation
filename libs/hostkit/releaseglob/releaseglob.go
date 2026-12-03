@@ -158,6 +158,99 @@ func CheckReleaseWorkflowGlobs(t *testing.T, app string) {
 	}
 }
 
+// CheckDockerfileHostkitCopies asserts that apps/<app>/Dockerfile copies
+// libs/hostkit/go.* (not explicit go.sum which breaks if the empty file is
+// tidied away) plus explicit per-subpackage COPY lines matching exactly the
+// libs/hostkit/<pkg> roots imported by apps/<app>/./cmd/... (never copying
+// all of libs/hostkit/ wholesale).
+func CheckDockerfileHostkitCopies(t *testing.T, app string) {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("go toolchain not in PATH: %v", err)
+	}
+	root := RepoRoot(t)
+	dfRel := filepath.Join("apps", app, "Dockerfile")
+	raw, err := os.ReadFile(filepath.Join(root, dfRel))
+	if err != nil {
+		t.Fatalf("read %s: %v", dfRel, err)
+	}
+	imported := appLibImports(t, root, app)
+	if err := checkDockerfileHostkitCopies(string(raw), imported); err != nil {
+		t.Fatalf("%s: %v", dfRel, err)
+	}
+}
+
+func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]bool) error {
+	expected := map[string]bool{}
+	for k := range imported {
+		if strings.HasPrefix(k, "libs/hostkit/") {
+			expected[k] = true
+		}
+	}
+	if len(expected) == 0 {
+		return errors.New("expected at least one libs/hostkit/* import")
+	}
+
+	declared := map[string]bool{}
+	hasGoGlob := false
+	hasExplicitGoModSum := false
+
+	for rawLine := range strings.SplitSeq(dockerfileContent, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 || !strings.EqualFold(fields[0], "COPY") {
+			continue
+		}
+		var args []string
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "--") && len(args) == 0 {
+				continue
+			}
+			args = append(args, f)
+		}
+		if len(args) < 2 {
+			continue
+		}
+		srcs := args[:len(args)-1]
+		for _, src := range srcs {
+			if src == "libs/hostkit" || src == "libs/hostkit/" {
+				return fmt.Errorf("wholesale COPY %s copies unrelated hostkit packages; copy libs/hostkit/go.* and per-subpackage dirs instead", src)
+			}
+			if !strings.HasPrefix(src, "libs/hostkit/") {
+				continue
+			}
+			rest := strings.TrimPrefix(src, "libs/hostkit/")
+			switch {
+			case rest == "go.*":
+				hasGoGlob = true
+			case rest == "go.mod" || rest == "go.sum":
+				hasExplicitGoModSum = true
+			default:
+				pkg, _, _ := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
+				if pkg == "" {
+					return fmt.Errorf("unexpected COPY source %q", src)
+				}
+				declared["libs/hostkit/"+pkg] = true
+			}
+		}
+	}
+
+	if !hasGoGlob {
+		if hasExplicitGoModSum {
+			return errors.New("COPY libs/hostkit/go.mod libs/hostkit/go.sum should use COPY libs/hostkit/go.*")
+		}
+		return errors.New("missing COPY libs/hostkit/go.* libs/hostkit/ line")
+	}
+	missing, stale := diffSets(expected, declared)
+	if len(missing) > 0 || len(stale) > 0 {
+		return fmt.Errorf("hostkit COPY lines out of sync with go list -deps ./cmd/...\n  missing: %v\n  stale:   %v", missing, stale)
+	}
+	return nil
+}
+
 func diffSets(want, got map[string]bool) (missing, stale []string) {
 	for k := range want {
 		if !got[k] {
