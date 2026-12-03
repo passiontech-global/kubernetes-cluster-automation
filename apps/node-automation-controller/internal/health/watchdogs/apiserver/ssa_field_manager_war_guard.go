@@ -33,6 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -137,6 +138,15 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 		rep.InfraErr(fmt.Errorf("list statefulsets: %w", stsErr))
 	}
 
+	rollouts, rolloutAvail, rolloutBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
+		Kind:   "Rollout",
+		Rep:    &rep,
+		Ledger: &c.emitted,
+		CarryPred: func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] == "Rollout"
+		},
+	})
+
 	var workloads []ssaWarWorkload
 	liveKeys := map[string]bool{}
 	if depErr == nil {
@@ -161,8 +171,19 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 			liveKeys[ssaWarObjKey(w.kind, w.ns, w.name)] = true
 		}
 	}
+	if rolloutAvail {
+		for i := range rollouts {
+			r := &rollouts[i]
+			if r.GetDeletionTimestamp() != nil {
+				continue
+			}
+			w := ssaWarWorkload{kind: "Rollout", ns: r.GetNamespace(), name: r.GetName(), uid: r.GetUID(), obj: r}
+			workloads = append(workloads, w)
+			liveKeys[ssaWarObjKey(w.kind, w.ns, w.name)] = true
+		}
+	}
 
-	c.pruneAbsent(liveKeys, depErr == nil, stsErr == nil)
+	c.pruneAbsent(liveKeys, depErr == nil, stsErr == nil, !rolloutBlocked)
 
 	if len(workloads) == 0 {
 		return rep.Result(&c.emitted, ssaWarGauge.DeleteLabelValues,
@@ -202,7 +223,7 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 		"ssa field-manager war: ", ", ")
 }
 
-func (c *ssaWarCheck) pruneAbsent(liveKeys map[string]bool, depsOK, stsOK bool) {
+func (c *ssaWarCheck) pruneAbsent(liveKeys map[string]bool, depsOK, stsOK, rolloutsOK bool) {
 	shouldKeep := func(k string) bool {
 		if liveKeys[k] {
 			return true
@@ -211,6 +232,9 @@ func (c *ssaWarCheck) pruneAbsent(liveKeys map[string]bool, depsOK, stsOK bool) 
 			return true
 		}
 		if !stsOK && strings.HasPrefix(k, "StatefulSet/") {
+			return true
+		}
+		if !rolloutsOK && strings.HasPrefix(k, "Rollout/") {
 			return true
 		}
 		return false

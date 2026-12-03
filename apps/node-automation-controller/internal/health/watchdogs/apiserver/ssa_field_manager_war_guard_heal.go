@@ -16,6 +16,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -29,10 +30,14 @@ func (c *ssaWarCheck) emitWarning(
 	cdKey := "ssawar." + w.ns + "." + w.kind + "." + w.name
 	note := fmt.Sprintf("SSA field-manager war on %s %s/%s (managers=%s): %s",
 		w.kind, w.ns, w.name, f.managers, f.detail)
+	apiVer := "apps/v1"
+	if w.kind == "Rollout" {
+		apiVer = "argoproj.io/v1alpha1"
+	}
 	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
-			APIVersion: "apps/v1",
+			APIVersion: apiVer,
 			Kind:       w.kind,
 			Namespace:  w.ns,
 			Name:       w.name,
@@ -117,7 +122,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 		return
 	}
 
-	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+	executed, perr := c.patchWorkloadMerge(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           w.obj,
 		Action:        "ssa-war-flux-pause",
@@ -125,9 +130,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 		BudgetGranted: true,
 		TargetModule:  CheckNameSSAFieldManagerWarGuard,
 		TargetKey:     targetKey,
-	}, func(pctx context.Context) error {
-		return probefw.PatchTypedWorkload(pctx, c.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
-	})
+	}, w, payload)
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 			c.IncError(ctx)
@@ -189,14 +192,12 @@ func (c *ssaWarCheck) clearExpiredPauses(
 			continue
 		}
 
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := c.patchWorkloadMerge(ctx, heal.MutationOpts{
 			CS:     c.CS,
 			Obj:    w.obj,
 			Action: "ssa-war-flux-pause-clear",
 			Now:    now,
-		}, func(pctx context.Context) error {
-			return probefw.PatchTypedWorkload(pctx, c.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
-		})
+		}, w, payload)
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				c.IncError(ctx)
@@ -212,12 +213,28 @@ func (c *ssaWarCheck) clearExpiredPauses(
 	}
 }
 
+func (c *ssaWarCheck) patchWorkloadMerge(ctx context.Context, opts heal.MutationOpts, w ssaWarWorkload, payload []byte) (bool, error) {
+	return heal.PatchObject(ctx, opts, func(pctx context.Context) error {
+		if w.kind == "Rollout" {
+			if c.Dyn == nil {
+				return nil
+			}
+			_, err := c.Dyn.Resource(k8smeta.GVRArgoRollout).Namespace(w.ns).Patch(
+				pctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		}
+		return probefw.PatchTypedWorkload(pctx, c.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
+	})
+}
+
 func (c *ssaWarCheck) invalidateWorkloadKind(ctx context.Context, kind string) {
 	switch kind {
 	case "Deployment":
 		c.InvalidateDeployments(ctx)
 	case "StatefulSet":
 		c.InvalidateStatefulSets(ctx)
+	case "Rollout":
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoRollout)
 	}
 }
 

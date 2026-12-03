@@ -459,3 +459,126 @@ func TestM17PostureAuditSoleServiceGetErrorCarriesNamespace(t *testing.T) {
 		t.Fatalf("expected sole-ns series carried on sole Service Get error, got %v", v)
 	}
 }
+
+func TestPostureAuditReinvocationIfNeededOverlap(t *testing.T) {
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	ifNeeded := admissionv1.IfNeededReinvocationPolicy
+	never := admissionv1.NeverReinvocationPolicy
+
+	mwcA := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-a", UID: "uid-mwc-a"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "mutate-a.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"env": "prod"},
+			},
+			Rules: []admissionv1.RuleWithOperations{{
+				Operations: []admissionv1.OperationType{admissionv1.Create, admissionv1.Update},
+				Rule: admissionv1.Rule{
+					APIGroups: []string{""},
+					Resources: []string{"pods"},
+				},
+			}},
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-a"},
+			},
+		}},
+	}
+	mwcB := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-b", UID: "uid-mwc-b"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "mutate-b.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key:      "env",
+					Operator: metav1.LabelSelectorOpIn,
+					Values:   []string{"prod", "canary"},
+				}},
+			},
+			Rules: []admissionv1.RuleWithOperations{{
+				Operations: []admissionv1.OperationType{admissionv1.Create},
+				Rule: admissionv1.Rule{
+					APIGroups: []string{"*"},
+					Resources: []string{"pods/*"},
+				},
+			}},
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-b"},
+			},
+		}},
+	}
+	// Disjoint namespaceSelector (env=staging) and Never policy must NOT be flagged.
+	mwcDisjoint := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-staging", UID: "uid-mwc-staging"},
+		Webhooks: []admissionv1.MutatingWebhook{
+			{
+				Name:               "staging-only.example.com",
+				FailurePolicy:      ptr.To(admissionv1.Ignore),
+				ReinvocationPolicy: &ifNeeded,
+				NamespaceSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "staging"}},
+				Rules: []admissionv1.RuleWithOperations{{
+					Operations: []admissionv1.OperationType{admissionv1.Create},
+					Rule:       admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}},
+				}},
+			},
+			{
+				Name:               "never-reinvoke.example.com",
+				FailurePolicy:      ptr.To(admissionv1.Ignore),
+				ReinvocationPolicy: &never,
+				Rules: []admissionv1.RuleWithOperations{{
+					Operations: []admissionv1.OperationType{admissionv1.Create},
+					Rule:       admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}},
+				}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(mwcA, mwcB, mwcDisjoint)
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		"mutate-a.example.com", "webhook-ns", "MutatingWebhookConfiguration/mwc-a", reasonReinvocationIfNeededOverlap)); v != 1 {
+		t.Fatalf("expected overlap gauge=1 for mutate-a, got %v", v)
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		"mutate-b.example.com", "webhook-ns", "MutatingWebhookConfiguration/mwc-b", reasonReinvocationIfNeededOverlap)); v != 1 {
+		t.Fatalf("expected overlap gauge=1 for mutate-b, got %v", v)
+	}
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 2 {
+		t.Fatalf("expected exactly 2 overlap gauge series, got %d", n)
+	}
+	evs, _ := cs.EventsV1().Events("webhook-ns").List(ctx, metav1.ListOptions{})
+	if len(evs.Items) != 2 || evs.Items[0].Reason != reinvocationOverlapEventReason {
+		t.Fatalf("expected 2 WebhookReinvocationOverlap events, got %+v", evs.Items)
+	}
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "patch" || act.GetVerb() == "update" || act.GetVerb() == "delete" {
+			t.Fatalf("reinvocation overlap audit must be detect-only, saw %s on %s", act.GetVerb(), act.GetResource())
+		}
+	}
+
+	// Flip mwcB to Never -> overlap resolves and gauges prune cleanly.
+	mwcB.Webhooks[0].ReinvocationPolicy = &never
+	if _, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, mwcB, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 0 {
+		t.Fatalf("expected 0 gauges after overlap resolved, got %d", n)
+	}
+}

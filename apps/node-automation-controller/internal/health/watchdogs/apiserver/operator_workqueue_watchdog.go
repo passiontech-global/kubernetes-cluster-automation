@@ -54,6 +54,10 @@ type operatorWorkqueueCheck struct {
 	opFrozen    state.GaugeLedger[string]
 	opHealed    state.CooldownSet
 
+	csiZeroProg      map[string]csiZeroProgTrack
+	csiObjFirstSeen  state.FirstSeenLedger
+	csiEventCooldown state.CooldownSet
+
 	// gwClassCtlr caches GatewayClass name → spec.controllerName for
 	// ~a minute so the gateway-API ownership filter doesn't LIST the
 	// class set once per stuck object (serial sweep — unguarded).
@@ -169,6 +173,8 @@ func (p *operatorWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 			p.healOperatorLeader(ctx, log, op, lease, reasons, now)
 		}
 	}
+
+	p.scanCSISidecarLeases(ctx, log, now, &rep)
 
 	// Sweep-end gauge hygiene: every "operator/reason" tuple held at
 	// 1 last sweep that no operator re-emitted this sweep flips back

@@ -2,10 +2,13 @@ package resources
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -16,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -363,5 +367,285 @@ func TestAutoscalerQuotaPostureGuardScopesAndKEDAMemUtil(t *testing.T) {
 	}
 	if !strings.Contains(res.Why, "VPA keda-ns/vpa-mem + ScaledObject so-mem on Deployment/mem-worker (memory)") {
 		t.Fatalf("missing memory-utilization conflict in Why: %s", res.Why)
+	}
+}
+
+func TestAutoscalerQuotaPostureGuardGitOpsReplicaConflictAndClamping(t *testing.T) {
+	autoscalerPostureGitOpsConflictGauge.Reset()
+	t.Cleanup(autoscalerPostureGitOpsConflictGauge.Reset)
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	// 1. ArgoCD selfHeal=true missing ignoreDifferences vs HPA on Deployment (with active clamping).
+	depClamped := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web", UID: "dep-web"},
+		Status:     appsv1.DeploymentStatus{Replicas: 2},
+	}
+	hpaClamped := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-hpa", UID: "hpa-web"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+			MinReplicas:    ptr.To(int32(2)),
+			MaxReplicas:    10,
+		},
+		Status: autoscalingv2.HorizontalPodAutoscalerStatus{
+			CurrentReplicas: 2,
+			DesiredReplicas: 6,
+		},
+	}
+	argoAppMissing := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"namespace": "argocd", "name": "web-app"},
+		"spec": map[string]any{
+			"destination": map[string]any{"namespace": "prod"},
+			"syncPolicy":  map[string]any{"automated": map[string]any{"selfHeal": true}},
+		},
+		"status": map[string]any{
+			"operationState": map[string]any{"finishedAt": base.Add(-2 * time.Minute).UTC().Format(time.RFC3339)},
+			"resources": []any{
+				map[string]any{"group": "apps", "kind": "Deployment", "namespace": "prod", "name": "web"},
+				map[string]any{"group": "argoproj.io", "kind": "Rollout", "namespace": "prod", "name": "canary"},
+			},
+		},
+	}}
+	// Rollout targeted by KEDA ScaledObject, also managed by argoAppMissing.
+	roCanary := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Rollout",
+		"metadata":   map[string]any{"namespace": "prod", "name": "canary", "uid": "ro-canary"},
+		"status":     map[string]any{"replicas": int64(1)},
+	}}
+	soCanary := autoscalerPostureTestScaledObj("prod", "canary-so", "Rollout", "canary", "prometheus")
+
+	// 2. ArgoCD selfHeal=true WITH ignoreDifferences for /spec/replicas -> clean!
+	depIgnored := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "safe-web", UID: "dep-safe"},
+		Status:     appsv1.DeploymentStatus{Replicas: 4},
+	}
+	hpaSafe := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "safe-hpa", UID: "hpa-safe"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "safe-web"},
+			MinReplicas:    ptr.To(int32(2)),
+			MaxReplicas:    10,
+		},
+		Status: autoscalingv2.HorizontalPodAutoscalerStatus{CurrentReplicas: 4, DesiredReplicas: 4},
+	}
+	argoAppIgnored := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"namespace": "argocd", "name": "safe-app"},
+		"spec": map[string]any{
+			"destination": map[string]any{"namespace": "prod"},
+			"syncPolicy":  map[string]any{"automated": map[string]any{"selfHeal": true}},
+			"ignoreDifferences": []any{
+				map[string]any{
+					"group":        "apps",
+					"kind":         "Deployment",
+					"jsonPointers": []any{"/spec/replicas"},
+				},
+			},
+		},
+		"status": map[string]any{
+			"resources": []any{
+				map[string]any{"group": "apps", "kind": "Deployment", "namespace": "prod", "name": "safe-web"},
+			},
+		},
+	}}
+
+	// 3. Workload with managedFields dual ownership (kustomize-controller + kube-controller-manager on spec.replicas).
+	stsDual := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "prod",
+			Name:      "worker-sts",
+			UID:       "sts-worker",
+			ManagedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:    "kustomize-controller",
+					Time:       &metav1.Time{Time: base.Add(-1 * time.Minute)},
+					FieldsType: "FieldsV1",
+					FieldsV1:   metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+				{
+					Manager:     "kube-controller-manager",
+					Subresource: "scale",
+					Time:        &metav1.Time{Time: base.Add(-30 * time.Second)},
+					FieldsType:  "FieldsV1",
+					FieldsV1:    metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+			},
+		},
+		Status: appsv1.StatefulSetStatus{Replicas: 3},
+	}
+	hpaSts := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "sts-hpa", UID: "hpa-sts"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "StatefulSet", Name: "worker-sts"},
+			MinReplicas:    ptr.To(int32(1)),
+			MaxReplicas:    5,
+		},
+		Status: autoscalingv2.HorizontalPodAutoscalerStatus{CurrentReplicas: 3, DesiredReplicas: 3},
+	}
+
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), argoAppMissing, argoAppIgnored, roCanary, soCanary)
+	cs := fake.NewSimpleClientset(depClamped, hpaClamped, depIgnored, hpaSafe, stsDual, hpaSts)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+
+	// Sweep 1: static conflicts flagged, active_clamping not yet >=10m.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatal("expected FAIL on GitOps/autoscaler conflicts")
+	}
+	if strings.Contains(res1.Why, "safe-web") {
+		t.Fatalf("safe-web with ignoreDifferences must not be flagged: %s", res1.Why)
+	}
+	if strings.Contains(res1.Why, "active_clamping") {
+		t.Fatalf("active_clamping must require >=10m persistence: %s", res1.Why)
+	}
+	for _, want := range []map[string]string{
+		{"namespace": "prod", "workload": "web", "kind": "Deployment", "gitops": "argocd", "autoscaler": "HPA/web-hpa"},
+		{"namespace": "prod", "workload": "canary", "kind": "Rollout", "gitops": "argocd", "autoscaler": "ScaledObject/canary-so"},
+		{"namespace": "prod", "workload": "worker-sts", "kind": "StatefulSet", "gitops": "kustomize-controller", "autoscaler": "HPA/sts-hpa"},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_gitops_autoscaler_conflict", want); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected gitops conflict gauge=1 for %v, got %v", want, m)
+		}
+	}
+
+	// Sweep 2 at +11m with fresh ArgoCD sync -> escalates active_clamping.
+	t2 := base.Add(11 * time.Minute)
+	argoAppUpdated := argoAppMissing.DeepCopy()
+	_ = unstructured.SetNestedField(argoAppUpdated.Object, t2.Add(-1*time.Minute).UTC().Format(time.RFC3339), "status", "operationState", "finishedAt")
+	_, _ = dyn.Resource(argoAppMissing.GroupVersionKind().GroupVersion().WithResource("applications")).Namespace("argocd").Update(t.Context(), argoAppUpdated, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, t2)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || !strings.Contains(res2.Why, `reason="active_clamping"`) {
+		t.Fatalf("expected active_clamping escalation at +11m, got %+v", res2)
+	}
+
+	evs, _ := cs.EventsV1().Events("prod").List(t.Context(), metav1.ListOptions{})
+	hasClampEv := false
+	for _, ev := range evs.Items {
+		if ev.Reason == autoscalerGitOpsEventReason && strings.Contains(ev.Note, `reason="active_clamping"`) {
+			hasClampEv = true
+		}
+	}
+	if !hasClampEv {
+		t.Fatalf("expected GitOpsAutoscalerReplicaConflict event with active_clamping, got %+v", evs.Items)
+	}
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "patch" || act.GetVerb() == "delete" || act.GetVerb() == "update" {
+			t.Fatalf("autoscaler guard must be detect-only, saw %s on %s", act.GetVerb(), act.GetResource())
+		}
+	}
+}
+
+func TestAutoscalerQuotaPostureGuardVPAUnschedulableAndThrash(t *testing.T) {
+	autoscalerPostureVPAUnschedGauge.Reset()
+	t.Cleanup(autoscalerPostureVPAUnschedGauge.Reset)
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	// Control-plane & virtual nodes have huge capacity and MUST be skipped.
+	cpNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "cp-1", Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("64"), corev1.ResourceMemory: resource.MustParse("256Gi")},
+		},
+	}
+	virtualNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "vk-1", Labels: map[string]string{"virtual-kubelet.io/provider": "fargate"}},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("128"), corev1.ResourceMemory: resource.MustParse("512Gi")},
+		},
+	}
+	// Ready worker node has 4 CPU / 16Gi allocatable; notReady worker has 32 CPU (must be skipped).
+	workerReady := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-1"},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("16Gi")},
+		},
+	}
+	workerNotReady := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-2"},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourceMemory: resource.MustParse("128Gi")},
+		},
+	}
+
+	vpaBig := autoscalerPostureTestVPA("ml", "vpa-big", "Auto", "Deployment", "trainer", nil)
+	vpaBig.Object["metadata"].(map[string]any)["uid"] = "vpa-big-uid"
+	vpaBig.Object["status"] = map[string]any{
+		"recommendation": map[string]any{
+			"containerRecommendations": []any{
+				map[string]any{
+					"containerName": "trainer",
+					"target":        map[string]any{"cpu": "6", "memory": "24Gi"},
+				},
+			},
+		},
+	}
+	vpaThrash := autoscalerPostureTestVPA("ml", "vpa-thrash", "Auto", "Deployment", "api", nil)
+	vpaThrash.Object["metadata"].(map[string]any)["uid"] = "vpa-thrash-uid"
+
+	// 5 recent EvictedByVPA events in trailing 1h for deleted pods of Deployment/api, plus 1 stale >2h event on another VPA.
+	objs := []runtime.Object{cpNode, virtualNode, workerReady, workerNotReady}
+	for i := range 5 {
+		objs = append(objs, &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: fmt.Sprintf("ev-vpa-%d", i)},
+			Reason:         "EvictedByVPA",
+			EventTime:      metav1.MicroTime{Time: base.Add(-time.Duration(i*5) * time.Minute)},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "ml", Name: fmt.Sprintf("api-7d9c-%d", i)},
+		})
+	}
+	for i := range 4 {
+		objs = append(objs, &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: fmt.Sprintf("ev-old-%d", i)},
+			Reason:         "EvictedByVPA",
+			EventTime:      metav1.MicroTime{Time: base.Add(-2 * time.Hour)},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "ml", Name: fmt.Sprintf("trainer-7d9c-%d", i)},
+		})
+	}
+
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), vpaBig, vpaThrash)
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL for VPA unschedulable recommendation & eviction thrash")
+	}
+	for _, want := range []map[string]string{
+		{"namespace": "ml", "vpa": "vpa-big", "reason": vpaReasonCPUExceedsAlloc},
+		{"namespace": "ml", "vpa": "vpa-big", "reason": vpaReasonMemExceedsAlloc},
+		{"namespace": "ml", "vpa": "vpa-thrash", "reason": vpaReasonEvictionThrash},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", want); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected vpa_unschedulable_recommendation=1 for %v, got %v", want, m)
+		}
+	}
+	if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", map[string]string{
+		"namespace": "ml", "vpa": "vpa-big", "reason": vpaReasonEvictionThrash,
+	}); m != nil {
+		t.Fatalf("stale >1h EvictedByVPA events must not trigger eviction_thrash: %v", m)
+	}
+
+	evs, _ := cs.EventsV1().Events("ml").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) != 3 {
+		t.Fatalf("expected 3 VPAUnschedulableRecommendation events, got %d", len(evs.Items))
+	}
+	// 2nd sweep inside 6h cooldown must dedup Warning Events.
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs2, _ := cs.EventsV1().Events("ml").List(t.Context(), metav1.ListOptions{})
+	if len(evs2.Items) != 3 {
+		t.Fatalf("expected 6h Warning Event dedup, got %d events", len(evs2.Items))
 	}
 }

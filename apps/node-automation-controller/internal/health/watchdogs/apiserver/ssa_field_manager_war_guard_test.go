@@ -9,16 +9,22 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func ssaWarMakeDeployment(ns, name, rv string, gen int64, labels, annos map[string]string, mfs ...metav1.ManagedFieldsEntry) *appsv1.Deployment {
@@ -504,4 +510,134 @@ func TestSSAWarGuardResetsRecentManagersOnIdleCycle(t *testing.T) {
 	if len(tr.recentManagers) != 0 {
 		t.Fatalf("expected recentManagers cleared on idle reset, got %v", tr.recentManagers)
 	}
+}
+
+func ssaWarMakeRollout(ns, name, rv string, gen int64, labels, annos map[string]string, mfs ...metav1.ManagedFieldsEntry) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata": map[string]any{
+				"namespace":       ns,
+				"name":            name,
+				"uid":             "ro-" + ns + "-" + name,
+				"resourceVersion": rv,
+				"generation":      gen,
+			},
+		},
+	}
+	if labels != nil {
+		u.SetLabels(labels)
+	}
+	if annos != nil {
+		u.SetAnnotations(annos)
+	}
+	u.SetManagedFields(mfs)
+	return u
+}
+
+func TestSSAWarGuardArgoRolloutPresenceAndWar(t *testing.T) {
+	ssaWarGauge.Reset()
+	t.Cleanup(ssaWarGauge.Reset)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("presence-gated when Rollout CRD absent", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		// Empty scheme without Rollout registered -> SafeAllUnstructured maps panic to NotFound -> clean Pass.
+		dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, base)
+		chk := NewSSAFieldManagerWarGuardCheck(d)
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected clean Pass when Rollout CRD absent, got %+v", res)
+		}
+	})
+
+	t.Run("detects ping-pong on Rollout and pauses Flux when enabled", func(t *testing.T) {
+		ssaWarGauge.Reset()
+		ro := ssaWarMakeRollout("apps", "checkout", "10", 1,
+			map[string]string{ssaWarLabelKustomize: "apps"}, nil,
+			ssaWarMF("kustomize-controller", "", base.Add(-2*time.Minute), `{"f:spec":{"f:replicas":{}}}`),
+			ssaWarMF("hpa-controller", "", base.Add(-3*time.Minute), `{"f:spec":{"f:replicas":{}}}`),
+		)
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), ro)
+		cs := fake.NewSimpleClientset()
+		t.Setenv(ssaWarPauseEnv, "true")
+		d := probetest.NewDeps(cs, dyn)
+		chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+
+		// Sweep 1: baseline.
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("sweep 1 expected pass, got %+v", res)
+		}
+
+		updateRollout := func(rv string, gen int64, mfIdx int, at time.Time) {
+			cur, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "checkout", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur.SetResourceVersion(rv)
+			cur.SetGeneration(gen)
+			mfs := cur.GetManagedFields()
+			mfs[mfIdx].Time = &metav1.Time{Time: at}
+			cur.SetManagedFields(mfs)
+			if _, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Update(t.Context(), cur, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Sweep 2: 1st flagged sweep.
+		t2 := base.Add(5 * time.Minute)
+		updateRollout("13", 3, 1, t2)
+		probetest.FreezeNow(d, t2)
+		res2 := probetest.Drive(t, t.Context(), d, chk)
+		if res2.Pass || !strings.Contains(res2.Why, "Rollout apps/checkout") {
+			t.Fatalf("sweep 2 expected Rollout failure, got %+v", res2)
+		}
+		if m := probetest.FindMetric(t, "node_automation_ssa_field_manager_war", map[string]string{
+			"namespace": "apps", "kind": "Rollout", "name": "checkout", "managers": "hpa-controller,kustomize-controller",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected Rollout ssa war gauge=1, got %v", m)
+		}
+		evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+		if len(evs.Items) != 1 || evs.Items[0].Regarding.APIVersion != "argoproj.io/v1alpha1" || evs.Items[0].Regarding.Kind != "Rollout" {
+			t.Fatalf("unexpected Rollout Warning Event: %+v", evs.Items)
+		}
+
+		// Sweep 3: 2nd sustained sweep -> patches Rollout pause annotations via dynamic client.
+		t3 := base.Add(10 * time.Minute)
+		updateRollout("16", 5, 0, t3)
+		probetest.FreezeNow(d, t3)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		gotRO, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "checkout", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		annos := gotRO.GetAnnotations()
+		if annos[ssaWarAnnoKustomize] != "disabled" || annos[ssaWarAnnoPausedBy] != CheckNameSSAFieldManagerWarGuard {
+			t.Fatalf("expected Flux pause annotations on Rollout, got %+v", annos)
+		}
+
+		// Sweep 4: past TTL -> auto-clears pause annotations.
+		t4 := t3.Add(ssaWarPauseTTL + time.Minute)
+		probetest.FreezeNow(d, t4)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		gotRO, _ = dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").Get(t.Context(), "checkout", metav1.GetOptions{})
+		annos = gotRO.GetAnnotations()
+		if annos[ssaWarAnnoKustomize] != "" || annos[ssaWarAnnoPausedBy] != "" {
+			t.Fatalf("expected expired pause annotations cleared on Rollout, got %+v", annos)
+		}
+
+		// Sweep 5: 403 on Rollout list skips cleanly without infra error.
+		dyn.PrependReactor("list", "rollouts", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "argoproj.io", Resource: "rollouts"}, "", fmt.Errorf("forbidden"))
+		})
+		probetest.FreezeNow(d, t4.Add(5*time.Minute))
+		res5 := probetest.Drive(t, t.Context(), d, chk)
+		if !res5.Pass || res5.Infra != nil {
+			t.Fatalf("expected clean Pass on Rollout 403, got %+v", res5)
+		}
+	})
 }

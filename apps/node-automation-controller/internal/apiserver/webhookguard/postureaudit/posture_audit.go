@@ -117,9 +117,13 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		}
 	})
 	s.pruneWebhookKinds(snap, seenHooks)
+	s.auditReinvocationIfNeededOverlaps(ctx, g, snap, now)
 
 	if len(hooks) == 0 {
-		s.emitted.Prune(metrics.WebhookPostureRisk.DeleteLabelValues)
+		pruned := s.emitted.Prune(metrics.WebhookPostureRisk.DeleteLabelValues)
+		if pruned > 0 {
+			log.V(1).Info("pruned resolved webhook posture risk gauges", "count", pruned)
+		}
 		return nil
 	}
 

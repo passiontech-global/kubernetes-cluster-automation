@@ -59,21 +59,36 @@ var (
 		Name: "node_automation_quota_without_limitrange",
 		Help: "1 while an active non-system namespace has a compute ResourceQuota without any LimitRange default/defaultRequest.",
 	}, []string{"namespace", "quota"})
+
+	autoscalerPostureGitOpsConflictGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_gitops_autoscaler_conflict",
+		Help: "1 while an active HPA/KEDA ScaledObject conflicts on spec.replicas with ArgoCD selfHeal or GitOps managedFields.",
+	}, []string{"namespace", "workload", "kind", "gitops", "autoscaler"})
+
+	autoscalerPostureVPAUnschedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_vpa_unschedulable_recommendation",
+		Help: "1 while a VPA recommends resources exceeding max Ready worker Allocatable or exhibits EvictedByVPA eviction thrash.",
+	}, []string{"namespace", "vpa", "reason"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		autoscalerPostureConflictGauge,
 		autoscalerPostureQuotaNoLimitRangeGauge,
+		autoscalerPostureGitOpsConflictGauge,
+		autoscalerPostureVPAUnschedGauge,
 	)
 }
 
 type autoscalerPostureCheck struct {
 	*probefw.Deps
 
-	conflictEmitted state.GaugeLedger[string]
-	quotaEmitted    state.GaugeLedger[string]
-	eventCooldown   state.CooldownSet
+	conflictEmitted      state.GaugeLedger[string]
+	quotaEmitted         state.GaugeLedger[string]
+	gitopsEmitted        state.GaugeLedger[string]
+	vpaUnschedEmitted    state.GaugeLedger[string]
+	gitopsClampFirstSeen state.FirstSeenLedger
+	eventCooldown        state.CooldownSet
 }
 
 // NewAutoscalerQuotaPostureGuardCheck constructs the autoscaler-quota-posture-guard check.
@@ -108,13 +123,17 @@ func (c *autoscalerPostureCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, autoscalerPostureEventCooldown)
 
-	var conflictRep, quotaRep, summaryRep probefw.SweepReport
+	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, summaryRep probefw.SweepReport
 
 	c.autoscalerPostureAuditConflicts(ctx, log, now, &conflictRep, &summaryRep)
 	c.autoscalerPostureAuditQuotas(ctx, log, now, &quotaRep, &summaryRep)
+	c.autoscalerPostureAuditGitOpsConflicts(ctx, log, now, &gitopsRep, &summaryRep)
+	c.autoscalerPostureAuditVPAUnschedulable(ctx, log, now, &vpaUnschedRep, &summaryRep)
 
 	conflictRep.Close(&c.conflictEmitted, autoscalerPostureConflictGauge.DeleteLabelValues)
 	quotaRep.Close(&c.quotaEmitted, autoscalerPostureQuotaNoLimitRangeGauge.DeleteLabelValues)
+	gitopsRep.Close(&c.gitopsEmitted, autoscalerPostureGitOpsConflictGauge.DeleteLabelValues)
+	vpaUnschedRep.Close(&c.vpaUnschedEmitted, autoscalerPostureVPAUnschedGauge.DeleteLabelValues)
 	return summaryRep.Verdict("autoscaler/quota posture issues: ", ", ")
 }
 

@@ -18,8 +18,10 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
+	metafake "k8s.io/client-go/metadata/fake"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -622,5 +624,136 @@ func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
 				t.Fatalf("expected /status storedVersions=[v1] on immediate retry, got %v", svs)
 			}
 		})
+	}
+}
+
+func TestCRDStoredVersionsGuardTerminatingCRDsAndDeadFinalizers(t *testing.T) {
+	crdTerminatingWedgedGauge.Reset()
+	t.Cleanup(crdTerminatingWedgedGauge.Reset)
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	makeTerminatingCRD := func(name, group, plural, kind string, delAge time.Duration) *unstructured.Unstructured {
+		crd := crdStoredVerTestMakeCRD(
+			name, group, plural, kind,
+			[]any{map[string]any{"name": "v1", "served": true, "storage": true}},
+			[]any{"v1"},
+			nil,
+		)
+		crd.SetDeletionTimestamp(&metav1.Time{Time: base.Add(-delAge)})
+		crd.SetFinalizers([]string{"customresourcecleanup.apiextensions.k8s.io"})
+		crd.SetUID(types.UID("uid-" + name))
+		return crd
+	}
+
+	// 1. Fresh terminating (<15m) must NOT be flagged.
+	crdFresh := makeTerminatingCRD("fresh.example.com", "example.com", "freshes", "Fresh", 5*time.Minute)
+
+	// 2. 6 stuck terminating CRDs (>=15m): only the first 5 (alphabetical) issue child PartialObjectMetadata lists.
+	stuckCRDs := []*unstructured.Unstructured{
+		makeTerminatingCRD("a-stuck.example.com", "example.com", "astucks", "AStuck", 20*time.Minute),
+		makeTerminatingCRD("b-stuck.example.com", "example.com", "bstucks", "BStuck", 20*time.Minute),
+		makeTerminatingCRD("c-stuck.example.com", "example.com", "cstucks", "CStuck", 20*time.Minute),
+		makeTerminatingCRD("d-stuck.example.com", "example.com", "dstucks", "DStuck", 20*time.Minute),
+		makeTerminatingCRD("e-stuck.example.com", "example.com", "estucks", "EStuck", 20*time.Minute),
+		makeTerminatingCRD("f-stuck.example.com", "example.com", "fstucks", "FStuck", 20*time.Minute),
+	}
+
+	kinds := maps.Clone(testutil.DynListKinds())
+	kinds[testutil.CRDGVR] = "CustomResourceDefinitionList"
+	dynObjs := []runtime.Object{crdFresh}
+	for _, c := range stuckCRDs {
+		dynObjs = append(dynObjs, c)
+	}
+	dyn := testutil.NewFakeDyn(kinds, dynObjs...)
+
+	// Serve child CR metadata via metafake to verify Limit=50 PartialObjectMetadata list and 5-CRD cap.
+	metaScheme := runtime.NewScheme()
+	_ = metav1.AddMetaToScheme(metaScheme)
+	childA1 := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "example.com/v1", Kind: "AStuck"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "a-1", Finalizers: []string{"finalizers.dead.io/a", "finalizers.dead.io/shared"}},
+	}
+	childA2 := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "example.com/v1", Kind: "AStuck"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "a-2", Finalizers: []string{"finalizers.dead.io/shared"}},
+	}
+	metaClient := metafake.NewSimpleMetadataClient(metaScheme, childA1, childA2)
+	var childListResources []string
+	metaClient.PrependReactor("list", "*", func(act ktesting.Action) (bool, runtime.Object, error) {
+		la := act.(ktesting.ListAction)
+		childListResources = append(childListResources, la.GetResource().Resource)
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewDeps(cs, dyn)
+	p.Meta = metaClient
+	probetest.FreezeNow(p, base)
+	chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL for terminating CRDs >=15m")
+	}
+	if strings.Contains(res.Why, "fresh.example.com") {
+		t.Fatalf("fresh terminating CRD (<15m) must not be flagged: %s", res.Why)
+	}
+	if len(childListResources) != 5 {
+		t.Fatalf("expected child CR PartialObjectMetadata list capped at 5 CRDs, got %d (%v)", len(childListResources), childListResources)
+	}
+	for _, r := range childListResources {
+		if r == "fstucks" {
+			t.Fatalf("6th CRD fstucks must not be listed this sweep: %v", childListResources)
+		}
+	}
+
+	// Verify metrics for a-stuck unique child finalizers and f-stuck fallback to CRD finalizer.
+	for _, want := range []map[string]string{
+		{"crd": "a-stuck.example.com", "blocking_finalizer": "finalizers.dead.io/a"},
+		{"crd": "a-stuck.example.com", "blocking_finalizer": "finalizers.dead.io/shared"},
+		{"crd": "f-stuck.example.com", "blocking_finalizer": "customresourcecleanup.apiextensions.k8s.io"},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_crd_terminating_wedged", want); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected crd_terminating_wedged=1 for %v, got %v", want, m)
+		}
+	}
+
+	// Verify CRDTerminatingWedged Warning Event includes child count and finalizer names + 1h cooldown.
+	evs, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	foundA := false
+	for _, ev := range evs.Items {
+		if ev.Reason == crdTermEventReason && strings.Contains(ev.Note, "a-stuck.example.com") {
+			foundA = true
+			if !strings.Contains(ev.Note, "blockingChildren=2") ||
+				!strings.Contains(ev.Note, "finalizers.dead.io/a,finalizers.dead.io/shared") {
+				t.Fatalf("unexpected CRDTerminatingWedged note: %s", ev.Note)
+			}
+		}
+	}
+	if !foundA {
+		t.Fatalf("expected CRDTerminatingWedged event for a-stuck.example.com, got %+v", evs.Items)
+	}
+
+	// Strictly detect-only: zero patches/updates/deletes on dyn (never strip customresourcecleanup).
+	for _, act := range dyn.Actions() {
+		if act.GetVerb() == "patch" || act.GetVerb() == "update" || act.GetVerb() == "delete" {
+			t.Fatalf("terminating CRD auditor must be strictly detect-only, saw %s on %s", act.GetVerb(), act.GetResource())
+		}
+	}
+
+	// 2nd sweep at +5m (fresh CRD is now 10m < 15m): 1h cooldown must dedup all 6 Warning Events.
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs2, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	if len(evs2.Items) != len(evs.Items) {
+		t.Fatalf("expected 1h cooldown dedup on CRDTerminatingWedged events, before=%d after=%d", len(evs.Items), len(evs2.Items))
+	}
+
+	// 3rd sweep at +20m: fresh CRD crosses 15m (now 25m) -> emits 1 new event while the 6 remain deduped.
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs3, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+	if len(evs3.Items) != len(evs.Items)+1 {
+		t.Fatalf("expected fresh CRD to emit once past 15m while 6 remain deduped, before=%d after=%d", len(evs.Items), len(evs3.Items))
 	}
 }

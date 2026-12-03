@@ -65,12 +65,14 @@ type crdStoredVerCheck struct {
 	migrateEnabled  bool
 	svmRetryEnabled bool
 
-	emitted          state.GaugeLedger[string]
-	svmEmitted       state.GaugeLedger[string]
-	eventCooldown    state.CooldownSet
-	migrateCooldown  state.CooldownSet
-	svmRetryCooldown state.CooldownSet
-	svmRVStreak      map[string]svmRVProgress
+	emitted           state.GaugeLedger[string]
+	svmEmitted        state.GaugeLedger[string]
+	termEmitted       state.GaugeLedger[string]
+	eventCooldown     state.CooldownSet
+	termEventCooldown state.CooldownSet
+	migrateCooldown   state.CooldownSet
+	svmRetryCooldown  state.CooldownSet
+	svmRVStreak       map[string]svmRVProgress
 }
 
 // NewCRDStoredVersionsGuardCheck constructs the crd-stored-versions-guard check.
@@ -115,8 +117,9 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, 20, c.Name, now)
 	c.migrateCooldown.PruneExpired(now, crdStoredVerMigrateCooldown)
 	c.svmRetryCooldown.PruneExpired(now, svmRetryCooldown)
+	c.termEventCooldown.PruneExpired(now, crdTermEventCooldown)
 
-	var rep, svmRep, summaryRep probefw.SweepReport
+	var rep, svmRep, termRep, summaryRep probefw.SweepReport
 	if c.Dyn == nil {
 		return probefw.Result{Infra: fmt.Errorf("no dynamic client — %s unverifiable", CheckNameCRDStoredVersionsGuard)}
 	}
@@ -159,9 +162,11 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	c.auditStorageVersionMigrations(ctx, log, now, &svmRep, &summaryRep)
+	c.auditTerminatingCRDs(ctx, log, now, &termRep, &summaryRep)
 
 	rep.Close(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues)
 	svmRep.Close(&c.svmEmitted, svmStalledGauge.DeleteLabelValues)
+	termRep.Close(&c.termEmitted, crdTerminatingWedgedGauge.DeleteLabelValues)
 	return summaryRep.Verdict("crd storedVersions drift: ", ", ")
 }
 
