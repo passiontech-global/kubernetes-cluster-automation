@@ -333,7 +333,7 @@ func TestWriteFileDirect(t *testing.T) {
 	failWrite := func(*os.File, []byte) (int, error) {
 		return 0, errors.New("injected write error")
 	}
-	if err := writeFileDirectWith(newPath, []byte("abc"), false, false, failWrite); err == nil {
+	if err := writeFileDirectWith(newPath, []byte("abc"), false, false, 0, nil, failWrite); err == nil {
 		t.Fatal("writeFileDirectWith succeeded — want error")
 	}
 	if _, err := os.Stat(newPath); !errors.Is(err, os.ErrNotExist) {
@@ -341,7 +341,7 @@ func TestWriteFileDirect(t *testing.T) {
 	}
 
 	// Write failure on a pre-existing file must NOT remove the target.
-	if err := writeFileDirectWith(path, []byte("abc"), false, false, failWrite); err == nil {
+	if err := writeFileDirectWith(path, []byte("abc"), false, false, 0, nil, failWrite); err == nil {
 		t.Fatal("writeFileDirectWith on existing file succeeded — want error")
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -523,5 +523,43 @@ func TestWriteFileAtomicBytes(t *testing.T) {
 	}
 	if err := WriteFileAtomicBytes(filepath.Join(dir, "missing", "f"), payload); err == nil {
 		t.Fatal("expected error for missing parent dir")
+	}
+}
+
+func TestWriteFileAtomicWithAndDirectWith(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "custom")
+	var hookCalled bool
+	if err := WriteFileAtomicWith(path, []byte("hello"), AtomicOpts{
+		Mode:      0o640,
+		AfterSync: func(*os.File) { hookCalled = true },
+	}); err != nil {
+		t.Fatalf("WriteFileAtomicWith: %v", err)
+	}
+	if !hookCalled {
+		t.Fatal("AfterSync hook was not called")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("mode = %o, want 0640", info.Mode().Perm())
+	}
+
+	directPath := filepath.Join(dir, "direct")
+	if err := WriteFileDirectWith(directPath, []byte("direct"), AtomicOpts{
+		NoSync:                true,
+		DirSyncOnDirectCreate: true,
+		Mode:                  0o600,
+	}); err != nil {
+		t.Fatalf("WriteFileDirectWith: %v", err)
+	}
+	dinfo, err := os.Stat(directPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dinfo.Mode().Perm() != 0o600 {
+		t.Fatalf("direct mode = %o, want 0600", dinfo.Mode().Perm())
 	}
 }

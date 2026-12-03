@@ -61,7 +61,15 @@ const (
 
 	// maxDrainBytes bounds keep-alive body draining on token responses.
 	maxDrainBytes = 64 << 10
+
+	// defaultHTTPClientTimeout bounds fallback HTTP requests when Config.HTTPClient is nil.
+	defaultHTTPClientTimeout = 30 * time.Second
 )
+
+var defaultTokenHTTPClient = &http.Client{
+	Transport: httpx.PooledTransport(4, nil),
+	Timeout:   defaultHTTPClientTimeout,
+}
 
 // Mode selects how TokenSource credentials an ATC request.
 type Mode int
@@ -131,8 +139,9 @@ type TokenSource struct {
 }
 
 // NewTokenSource constructs a TokenSource for cfg. If HTTPClient is nil,
-// http.DefaultClient is used. If Now is nil, time.Now is used. If
-// Logger is nil, slog.Default() is used at log time.
+// a bounded-timeout client backed by httpx.PooledTransport(4, nil) is used.
+// If Now is nil, time.Now is used. If Logger is nil, slog.Default() is
+// used at log time.
 func NewTokenSource(cfg Config) *TokenSource {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	safe := base
@@ -142,7 +151,7 @@ func NewTokenSource(cfg Config) *TokenSource {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = defaultTokenHTTPClient
 	}
 	return &TokenSource{
 		client:      hc,

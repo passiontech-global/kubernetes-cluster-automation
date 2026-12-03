@@ -182,6 +182,28 @@ func warnRenameFallback(path string, err error) {
 		"path", path, "error", err)
 }
 
+// AtomicOpts configures WriteFileAtomicWith and WriteFileDirectWith.
+// Zero values use durable atomic defaults (fsync payload + parent
+// directory, falling back to direct fsync'd write on EBUSY/EXDEV).
+type AtomicOpts struct {
+	// NoSync skips payload and parent-directory fsyncs on both the
+	// atomic rename path and the EBUSY/EXDEV direct-write fallback.
+	NoSync bool
+	// DirSyncOnDirectCreate fsyncs the parent directory when a direct
+	// write creates a previously missing file (used by the atomic
+	// fallback when !NoSync; false on standalone WriteFileDirect*).
+	DirSyncOnDirectCreate bool
+	// Mode overrides the target file mode (0 preserves existing target
+	// permissions or defaults to 0644 on creation).
+	Mode os.FileMode
+	// Rename overrides the rename function for this call (nil uses the
+	// package rename seam).
+	Rename func(oldpath, newpath string) error
+	// AfterSync runs after payload fsync (or write when NoSync) and
+	// before Close on the staged file.
+	AfterSync func(f *os.File)
+}
+
 // WriteFileAtomic writes content via a tmp file in the same dir +
 // rename — the atomic-copy contract the watchdog state/prom files
 // rely on (no torn reads mid-write). The tmp name uses the
@@ -203,37 +225,48 @@ func warnRenameFallback(path string, err error) {
 // write+fsync on the target: the crash-atomicity is lost but the
 // write actually lands — strictly better than never writing at all.
 func WriteFileAtomic(path, content string) error {
-	return writeFileAtomicWith(path, []byte(content), false)
+	return WriteFileAtomicWith(path, []byte(content), AtomicOpts{})
 }
 
-// writeFileAtomicWith is the shared core for WriteFileAtomic,
-// WriteFileAtomicBytes, and WriteFileAtomicNoSync: same memoized
-// bind-mount EBUSY fast-path, same stage+rename Opts, and the same
-// EBUSY/EXDEV fallback to a direct write (fsynced + dir-fsynced on
-// create unless noSync is set).
-func writeFileAtomicWith(path string, data []byte, noSync bool) error {
+// WriteFileAtomicWith is the shared AtomicOpts engine behind
+// WriteFileAtomic, WriteFileAtomicBytes, and WriteFileAtomicNoSync:
+// same memoized bind-mount EBUSY fast-path, same stage+rename Opts,
+// and the same EBUSY/EXDEV fallback to WriteFileDirectWith.
+func WriteFileAtomicWith(path string, data []byte, opts AtomicOpts) error {
 	cleanPath := filepath.Clean(path)
-	renameFn, rptr, rgen := currentRenameState()
+	directOpts := opts
+	directOpts.DirSyncOnDirectCreate = !opts.NoSync
 	directWrite := func() error {
 		// The fallback must honor NoSync too — a sync on the
 		// bind-mount branch would sneak fsync back onto every
 		// bind-mounted .prom render.
-		return writeFileDirect(cleanPath, data, !noSync, !noSync)
+		return WriteFileDirectWith(cleanPath, data, directOpts)
 	}
-	if handled, err := memoizedDirectWrite(cleanPath, rptr, rgen, directWrite); handled {
-		return err
-	}
-	opts := Opts{
-		Stage:  StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
-		Mode:   0, // preserve existing target mode; new files default to 0644 (matches writeFileDirect)
-		Rename: renameFn,
-	}
-	if noSync {
-		opts.NoSync = true
+
+	var (
+		renameFn func(oldpath, newpath string) error
+		rptr     uintptr
+		rgen     uint64
+		useMemo  = opts.Rename == nil
+	)
+	if useMemo {
+		renameFn, rptr, rgen = currentRenameState()
+		if handled, err := memoizedDirectWrite(cleanPath, rptr, rgen, directWrite); handled {
+			return err
+		}
 	} else {
-		opts.DirSync = true
+		renameFn = opts.Rename
 	}
-	err := WriteFile(cleanPath, data, opts)
+
+	fileOpts := Opts{
+		Stage:     StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
+		Mode:      opts.Mode,
+		NoSync:    opts.NoSync,
+		DirSync:   !opts.NoSync,
+		AfterSync: opts.AfterSync,
+		Rename:    renameFn,
+	}
+	err := WriteFile(cleanPath, data, fileOpts)
 	if err == nil {
 		return nil
 	}
@@ -241,28 +274,34 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 		return err
 	}
 	warnRenameFallback(cleanPath, err)
+	if !useMemo {
+		return directWrite()
+	}
 	return fallbackDirectWrite(cleanPath, rptr, rgen, isBindMountEBUSYErr(err), directWrite)
 }
 
-// writeFileDirect is the shared direct-write core behind
-// WriteFileDirect, WriteFileDirectNoSync, and WriteFileAtomic*'s
-// EBUSY/EXDEV fallback: open/truncate in place, chmod 0644 on create
-// (so umask cannot hide newly created EXDEV targets from other readers),
-// write data, optionally fsync the file (syncFile), and propagate Close
-// errors only when write+sync succeeded. When dirSyncOnCreate is true
-// and the target did not exist beforehand (EXDEV on an absent target),
-// the parent directory is fsynced too to match WriteFile's DirSync contract.
-func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) error {
-	return writeFileDirectWith(path, data, syncFile, dirSyncOnCreate, nil)
+// WriteFileDirectWith is the shared direct-write engine behind
+// WriteFileDirect, WriteFileDirectNoSync, and WriteFileAtomicWith's
+// EBUSY/EXDEV fallback: open/truncate in place, chmod on create (so
+// umask cannot hide newly created EXDEV targets from other readers),
+// write data, optionally fsync the file (!opts.NoSync), and propagate
+// Close errors only when write+sync succeeded. When
+// opts.DirSyncOnDirectCreate && !opts.NoSync and the target did not
+// exist beforehand, the parent directory is fsynced too to match
+// WriteFile's DirSync contract.
+func WriteFileDirectWith(path string, data []byte, opts AtomicOpts) error {
+	return writeFileDirectWith(path, data, !opts.NoSync, opts.DirSyncOnDirectCreate && !opts.NoSync, opts.Mode, opts.AfterSync, nil)
 }
 
-func writeFileDirectWith(path string, data []byte, syncFile, dirSyncOnCreate bool, writeFn func(*os.File, []byte) (int, error)) error {
+func writeFileDirectWith(path string, data []byte, syncFile, dirSyncOnCreate bool, mode os.FileMode, afterSync func(*os.File), writeFn func(*os.File, []byte) (int, error)) error {
 	f, created, err := openDirectWrite(path)
 	if err != nil {
 		return err
 	}
 	var werr error
-	if created {
+	if mode != 0 {
+		werr = f.Chmod(mode)
+	} else if created {
 		werr = f.Chmod(0o644)
 	}
 	if werr == nil {
@@ -278,6 +317,9 @@ func writeFileDirectWith(path string, data []byte, syncFile, dirSyncOnCreate boo
 				werr = err
 			}
 		}
+	}
+	if werr == nil && afterSync != nil {
+		afterSync(f)
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
@@ -306,21 +348,21 @@ func syncDir(dir string) error {
 // in place, so a crash can leave a partial file; only used where
 // rename is provably impossible.
 func WriteFileDirect(path, content string) error {
-	return writeFileDirect(path, []byte(content), true, false)
+	return WriteFileDirectWith(path, []byte(content), AtomicOpts{})
 }
 
 // WriteFileDirectNoSync is WriteFileDirect minus the fsync — the
 // WriteFileAtomicNoSync fallback when rename(2) is refused: a NoSync
 // writer must not sneak a Sync() onto the bind-mount branch either.
 func WriteFileDirectNoSync(path, content string) error {
-	return writeFileDirect(path, []byte(content), false, false)
+	return WriteFileDirectWith(path, []byte(content), AtomicOpts{NoSync: true})
 }
 
 // WriteFileAtomicBytes is WriteFileAtomic for callers holding []byte.
 // The payload passes straight through — no []byte→string→[]byte round
 // trip, so a byte-slice writer pays no conversion copies at all.
 func WriteFileAtomicBytes(path string, data []byte) error {
-	return writeFileAtomicWith(path, data, false)
+	return WriteFileAtomicWith(path, data, AtomicOpts{})
 }
 
 // WriteFileAtomicNoSync is WriteFileAtomic minus the durability
@@ -329,5 +371,5 @@ func WriteFileAtomicBytes(path string, data []byte) error {
 // apibe-gap-*, last-run. A crash can lose the newest content; the
 // file is never torn.
 func WriteFileAtomicNoSync(path, content string) error {
-	return writeFileAtomicWith(path, []byte(content), true)
+	return WriteFileAtomicWith(path, []byte(content), AtomicOpts{NoSync: true})
 }

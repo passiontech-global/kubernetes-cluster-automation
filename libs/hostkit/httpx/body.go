@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sync"
 )
 
@@ -31,48 +30,18 @@ func DrainAndClose(rc io.ReadCloser, maxBytes int64) {
 // reader is rejected with io.ErrNoProgress (guards against spinning).
 const maxNoProgressReads = 16
 
-type noProgressReader struct {
-	r         io.Reader
-	zeroReads int
-}
-
-func (n *noProgressReader) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	nr, err := n.r.Read(p)
-	if nr == 0 && err == nil {
-		n.zeroReads++
-		if n.zeroReads >= maxNoProgressReads {
-			return 0, io.ErrNoProgress
-		}
-		return 0, nil
-	}
-	n.zeroReads = 0
-	return nr, err
-}
-
 // ReadBounded reads at most maxBytes from r, probing up to maxBytes+1
-// bytes so callers can distinguish an exact-cap payload from a
-// truncated/oversized stream cleanly. Returns (data, truncated, err).
+// bytes via BoundedReader so callers can distinguish an exact-cap payload
+// from a truncated/oversized stream cleanly. Returns (data, truncated, err).
 // Nil-safe: a nil reader returns (nil, false, nil); negative maxBytes
 // is treated as 0.
 func ReadBounded(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 	if r == nil {
 		return nil, false, nil
 	}
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
-	lr := r
-	if maxBytes < math.MaxInt64 {
-		lr = io.LimitReader(r, maxBytes+1)
-	}
-	data, err := io.ReadAll(&noProgressReader{r: lr})
-	if int64(len(data)) > maxBytes {
-		return data[:maxBytes], true, err
-	}
-	return data, false, err
+	br := LimitReader(r, maxBytes)
+	data, err := io.ReadAll(br)
+	return data, br.Truncated(), err
 }
 
 // ReadAllBounded reads up to maxBytes from r and returns an error wrapping

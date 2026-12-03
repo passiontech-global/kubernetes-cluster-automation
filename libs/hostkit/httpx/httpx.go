@@ -70,6 +70,9 @@ type Opts struct {
 	// MaxHeaderBytes caps request header size (zero →
 	// DefaultMaxHeaderBytes).
 	MaxHeaderBytes int
+	// BaseContext optionally provides the base context for incoming
+	// requests on this server (passed through to http.Server.BaseContext).
+	BaseContext func(net.Listener) context.Context
 }
 
 // Server is a bound, not-yet-serving HTTP server.
@@ -118,6 +121,7 @@ func New(addr string, handler http.Handler, opts Opts) (*Server, error) {
 			WriteTimeout:      opts.WriteTimeout,
 			IdleTimeout:       opts.IdleTimeout,
 			MaxHeaderBytes:    opts.MaxHeaderBytes,
+			BaseContext:       opts.BaseContext,
 		},
 		budget: opts.ShutdownBudget,
 		done:   make(chan error, 1),

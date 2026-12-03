@@ -20,6 +20,21 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
+func TestNewTokenSourceDefaultHTTPClientIsBounded(t *testing.T) {
+	t.Parallel()
+	ts := NewTokenSource(Config{BaseURL: "https://ci.example.com"})
+	if ts.client == nil || ts.client == http.DefaultClient {
+		t.Fatal("expected dedicated bounded HTTP client instead of http.DefaultClient")
+	}
+	if ts.client.Timeout <= 0 {
+		t.Fatalf("fallback HTTP client Timeout = %v, want > 0", ts.client.Timeout)
+	}
+	tr, ok := ts.client.Transport.(*http.Transport)
+	if !ok || tr.MaxIdleConnsPerHost != 4 {
+		t.Fatalf("fallback client Transport = %T (MaxIdleConnsPerHost), want *http.Transport with MaxIdleConnsPerHost=4", ts.client.Transport)
+	}
+}
+
 type fakeClock struct {
 	mu  sync.Mutex
 	now time.Time

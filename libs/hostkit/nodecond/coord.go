@@ -3,6 +3,7 @@
 package nodecond
 
 import (
+	json "encoding/json/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,46 @@ const KuredRebootTaintKey = "weave.works/kured-node-reboot"
 // writes on a node when initiating a reboot drain. If kured crashes or
 // aborts mid-drain, the annotation can remain stranded indefinitely.
 const KuredRebootInProgressAnno = "weave.works/kured-reboot-in-progress"
+
+const (
+	// LocalRemediationLease is how long the LocalRemediationInProgress
+	// condition stays meaningful before L3 considers the lease stale.
+	LocalRemediationLease = 3 * time.Minute
+
+	// KuredHealTTL is the wider kured-lock hold window trusted across
+	// transient API errors when holding emergency heals.
+	KuredHealTTL = 10 * time.Minute
+
+	// LocalRemediationReason is the NodeCondition Reason stamped with
+	// LocalRemediationInProgress.
+	LocalRemediationReason = "L1SelfHeal"
+)
+
+// ParseKuredLockNodeID extracts the locked node ID from a kured
+// weave.works/kured-node-lock annotation value. Documented JSON locks
+// ({"nodeID":"<node>"}, matched case-insensitively on nodeID) and
+// legacy bare node-name strings return (nodeID, true); empty, malformed
+// JSON, JSON without a nodeID, or whitespace/punctuation-bearing strings
+// return ("", false).
+func ParseKuredLockNodeID(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "{") {
+		var lock struct {
+			NodeID string `json:"nodeID,case:ignore"`
+		}
+		if err := json.Unmarshal([]byte(raw), &lock); err != nil || lock.NodeID == "" {
+			return "", false
+		}
+		return lock.NodeID, true
+	}
+	if strings.ContainsAny(raw, " \t\n\r\"'{}[](),:;") {
+		return "", false
+	}
+	return raw, true
+}
 
 // CoordVerdict is the decoded Cluster→Node maintenance state both
 // apps derive from the same annotation pair (and optional node taints)
