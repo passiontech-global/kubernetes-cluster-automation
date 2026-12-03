@@ -187,6 +187,39 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   self-contained inside their own package (concourseinit,
   nebulasign).
 
+## Host-mutation & shell→Go porting invariants
+
+Lessons from the 2026-12-03 `v0.59.2` outage
+(`docs/incidents/2026-12-03-netlinkx-reserved-route-table-flush.md`):
+
+- **Never assume kernel APIs mirror CLI formatting.** When porting `ip` /
+  `ss` / `systemctl` pipelines to netlink / D-Bus / sysfs, enumerate
+  every implicit filter the shell relied on (e.g. `ip route show`
+  prints `local` symbolically and omits `table main`, whereas netlink
+  returns numeric `254` and `255`). Enforce those exclusions explicitly
+  in Go.
+- **Guard destructive primitives at the `internal/platform/netlinkx`
+  boundary, not just in callers:**
+  - Never flush or overwrite kernel reserved routing tables
+    (`netlinkx.IsReservedRouteTable`: `<=0`, `252..255`).
+  - Never delete kernel built-in policy rules
+    (`netlinkx.IsProtectedKernelRule`: `pref 0/32766/32767`,
+    `table local`, or unqualified catch-alls on reserved tables).
+  - Never allow `RouteDelHost` on `table local`/`<=0`/`0.0.0.0`/loopback
+    or `LinkDel` on `""`/`"lo"`.
+- **Test pure filters against realistic kernel dumps.** Do not leave
+  host-mutating netlink wrappers untested or rely only on stubs
+  returning `nil, nil`. Extract pure filtering helpers out of
+  privileged syscall closures and test them with real kernel tables
+  (`main=254`, `local=255`, `default=253`, `pref 0/32766/32767`,
+  duplicates).
+- **Do not swallow netlink mutation errors.** Swallow idempotent
+  `EEXIST`/`ENOENT`/`ESRCH` inside `netlinkx`; log unexpected errors
+  and safety refusals at `Warn` in callers.
+- **Canary high-risk `node-host-agent` releases** (changes to routing,
+  firewall, systemd, or `hubsync`) on one cluster and verify
+  `hostconfig: cycle done errors=0` before rolling across all clusters.
+
 ## Verify
 
 ```sh

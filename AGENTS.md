@@ -43,6 +43,12 @@ read it before editing that module:
   latch paths, NPD log formats (`STATE-ENTER:`/`STATE-EXIT:`/`ACTION`).
 - Env var names are contracts — documented in each app's `docs/env.md`
   (envdoc tests enforce coverage).
+- Host-networking mutations (`netlinkx`, `hostconfig`, `nethealth`) must
+  never touch kernel reserved routing tables (`0`, `252..255`), built-in
+  policy rules (`pref 0/32766/32767`), or `lo`, and every shell→kernel
+  API port must ship realistic-fixture unit tests (see
+  `apps/node-host-agent/AGENTS.md` and
+  `docs/incidents/2026-12-03-netlinkx-reserved-route-table-flush.md`).
 
 ## Verify
 
