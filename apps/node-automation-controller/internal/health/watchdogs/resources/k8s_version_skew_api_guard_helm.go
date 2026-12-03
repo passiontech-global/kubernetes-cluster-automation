@@ -23,7 +23,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -41,11 +40,7 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmDue(ctx context.Context, log logr.
 }
 
 func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log logr.Logger, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
-	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
-		LabelSelector:   "owner=helm,status=deployed",
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, kube.Secrets(c.CS, metav1.NamespaceAll))
+	secrets, err := c.AllHelmReleaseSecretMeta(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.Info("WARN: helm secret list forbidden (RBAC) — skipping helm API audit", "error", err)
@@ -62,6 +57,9 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log 
 	latest := map[string]latestRel{}
 	for i := range secrets {
 		s := &secrets[i]
+		if s.Labels["status"] != "deployed" {
+			continue
+		}
 		if !strings.HasPrefix(s.Name, helmSecretNamePrefix) && string(s.Type) != helmReleaseSecretTypeName {
 			continue
 		}
@@ -78,17 +76,10 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log 
 	var findings []helmRemovedAPIFinding
 	seen := map[string]bool{}
 	for _, item := range latest {
-		raw := item.secret.Data["release"]
-		if len(raw) == 0 {
+		gvks, ok := c.resolveHelmReleaseGVKs(ctx, log, item.secret)
+		if !ok {
 			continue
 		}
-		manifest, derr := decodeHelmReleaseManifest(raw)
-		if derr != nil {
-			log.Info("WARN: failed to decode helm release secret — skipping",
-				"secret", item.secret.Namespace+"/"+item.secret.Name, "error", derr)
-			continue
-		}
-		gvks := extractManifestGVKs(manifest)
 		for _, gvk := range gvks {
 			removedIn, removed := removedAPIVersion(gvk.apiVersion, gvk.kind, target)
 			if !removed {
@@ -119,6 +110,51 @@ func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log 
 		return cmp.Compare(a.gvk, b.gvk)
 	})
 	return findings, nil
+}
+
+func (c *k8sVersionSkewAPIGuardCheck) resolveHelmReleaseGVKs(ctx context.Context, log logr.Logger, sec *corev1.Secret) ([]manifestGVK, bool) {
+	cacheKey := ""
+	if sec.UID != "" && sec.ResourceVersion != "" {
+		cacheKey = string(sec.UID) + "/" + sec.ResourceVersion
+		if cached, ok := c.helmGVKCache[cacheKey]; ok {
+			return cached, true
+		}
+	}
+	raw := sec.Data["release"]
+	if len(raw) == 0 {
+		full, err := c.CS.CoreV1().Secrets(sec.Namespace).Get(ctx, sec.Name, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.Info("WARN: failed to fetch helm release secret — skipping",
+					"secret", sec.Namespace+"/"+sec.Name, "error", err)
+			}
+			return nil, false
+		}
+		raw = full.Data["release"]
+		if cacheKey == "" && full.UID != "" && full.ResourceVersion != "" {
+			cacheKey = string(full.UID) + "/" + full.ResourceVersion
+		}
+	}
+	if len(raw) == 0 {
+		return nil, false
+	}
+	manifest, derr := decodeHelmReleaseManifest(raw)
+	if derr != nil {
+		log.Info("WARN: failed to decode helm release secret — skipping",
+			"secret", sec.Namespace+"/"+sec.Name, "error", derr)
+		return nil, false
+	}
+	gvks := extractManifestGVKs(manifest)
+	if cacheKey != "" {
+		if c.helmGVKCache == nil {
+			c.helmGVKCache = map[string][]manifestGVK{}
+		}
+		if len(c.helmGVKCache) >= 512 {
+			clear(c.helmGVKCache)
+		}
+		c.helmGVKCache[cacheKey] = gvks
+	}
+	return gvks, true
 }
 
 func parseHelmSecretIdentity(s *corev1.Secret) (release string, ver int) {

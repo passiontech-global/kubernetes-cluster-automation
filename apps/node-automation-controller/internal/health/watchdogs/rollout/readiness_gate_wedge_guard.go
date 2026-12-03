@@ -21,6 +21,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -156,6 +157,9 @@ func healReadinessGateOptedInPods(ctx context.Context, d *probefw.Deps, log logr
 		seenPod[podKey] = true
 
 		if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, pod, readinessGateHealAnno)), "true") {
+			continue
+		}
+		if metav1.GetControllerOf(pod) == nil {
 			continue
 		}
 		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameReadinessGateWedgeGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: readinessGateHealCooldown, Now: now}) {

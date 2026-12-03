@@ -125,7 +125,7 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if !sw.OK() {
 		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus query failed", "error", sw.Err)
-		rep.CarryLedger(&c.emitted, "prometheus query failed")
+		rep.CarryAsInfra(&c.emitted, "prometheus query failed", sw.Err)
 		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
 			"cpu cfs throttling sustained: ", ", ")
 	}

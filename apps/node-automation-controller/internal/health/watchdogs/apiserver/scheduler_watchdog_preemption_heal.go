@@ -305,11 +305,15 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if !ok || now.Before(until) {
 			continue
 		}
+		// M14: do not unsuspend a Job while scheduler-preemption-storm-guard's TTL pause is still active.
+		if kube.PreemptionPauseHeldByOther(ctx, job, annoPreemptionSuspendedUntil, now) {
+			continue
+		}
 
 		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now})
 		if unverifiable {
 			p.IncError(ctx)
-			return
+			break
 		}
 		if !proceed {
 			continue
@@ -431,7 +435,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if unverifiable {
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.IncError(ctx)
-			return
+			break
 		}
 		if !proceed {
 			kube.ReleaseWorkloadKey(ctx, key)

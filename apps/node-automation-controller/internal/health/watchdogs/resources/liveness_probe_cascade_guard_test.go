@@ -232,3 +232,72 @@ func TestLivenessProbeCascadeGuardSkipsNoOpHoldClear(t *testing.T) {
 		t.Fatalf("expected 0 no-op patches for StatefulSet / foreign pausedBy Deployment without hold annotation, got %d", patchCount)
 	}
 }
+
+func TestLivenessProbeCascadeGuardHonorsSeriesLastObservedTime(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 10, 0, 0, time.UTC)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "api", UID: "dep-1"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "prod",
+			Name:            "api-rs",
+			UID:             "rs-1",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dep, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+		},
+	}
+	mkPod := func(name, uid string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "prod",
+				Name:            name,
+				UID:             types.UID(uid),
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "api",
+					RestartCount: 4,
+					LastTerminationState: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode:   137,
+							FinishedAt: metav1.NewTime(base.Add(-2 * time.Minute)),
+						},
+					},
+				}},
+			},
+		}
+	}
+	// Event series started 20m ago (EventTime old) but updated 1m ago (Series.LastObservedTime fresh).
+	mkEv := func(name, podName string) *corev1.Event {
+		return &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: name},
+			Type:       corev1.EventTypeWarning,
+			Reason:     "Unhealthy",
+			EventTime:  metav1.NewMicroTime(base.Add(-20 * time.Minute)),
+			Series: &corev1.EventSeries{
+				Count:            10,
+				LastObservedTime: metav1.NewMicroTime(base.Add(-1 * time.Minute)),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "prod",
+				Name:      podName,
+				FieldPath: "spec.containers{api}",
+			},
+			Message: "Liveness probe failed: HTTP probe failed with statuscode: 500",
+		}
+	}
+
+	cs := fake.NewSimpleClientset(dep, rs, mkPod("api-pod-0", "pod-0"), mkPod("api-pod-1", "pod-1"),
+		mkEv("ev-series-0", "api-pod-0"), mkEv("ev-series-1", "api-pod-1"))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewLivenessProbeCascadeGuard(p)
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatalf("expected liveness cascade detection via Series.LastObservedTime (H36b), got Pass=true")
+	}
+}

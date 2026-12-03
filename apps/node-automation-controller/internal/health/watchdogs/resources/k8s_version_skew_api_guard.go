@@ -93,6 +93,7 @@ type k8sVersionSkewAPIGuardCheck struct {
 	eventCooldown    state.CooldownSet
 	helmCadence      probefw.HeavyCadence
 	lastHelmFindings []helmRemovedAPIFinding
+	helmGVKCache     map[string][]manifestGVK
 	serverVerAt      time.Time
 	cachedServerVer  k8sMinorVer
 }

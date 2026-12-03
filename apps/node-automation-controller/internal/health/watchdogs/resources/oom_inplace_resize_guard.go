@@ -171,7 +171,7 @@ func (c *oomResizeGuardCheck) emitOOMWarningEvent(
 	cdKey := "oomresize." + pod.Namespace + "." + pod.Name + "." + container
 	note := fmt.Sprintf("Container %s in Pod %s/%s hit %d OOMKilled restarts inside %s",
 		container, pod.Namespace, pod.Name, oomCount, oomResizeWindow)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, oomResizeEventCooldown, now, k8sevents.WarningEvent{
+	if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, oomResizeEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -183,7 +183,8 @@ func (c *oomResizeGuardCheck) emitOOMWarningEvent(
 		Reason:            oomResizeEventReason,
 		Note:              note,
 		ReportingInstance: c.Name,
-	})
-	log.Info("EVENT: OOMResizeBurst",
-		"pod", pod.Namespace+"/"+pod.Name, "container", container, "ooms", oomCount)
+	}) {
+		log.Info("EVENT: OOMResizeBurst",
+			"pod", pod.Namespace+"/"+pod.Name, "container", container, "ooms", oomCount)
+	}
 }

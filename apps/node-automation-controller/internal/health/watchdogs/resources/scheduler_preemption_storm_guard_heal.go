@@ -19,8 +19,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func (c *schedPreemptGuardCheck) reconcileBatchPauses(
-	ctx context.Context, log logr.Logger, pauseTargets map[string]schedPreemptOwner, now time.Time,
+func (c *schedPreemptGuardCheck) reconcileBatchResumes(
+	ctx context.Context, log logr.Logger, now time.Time,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
 	jobs, jobsErr := c.AllJobs(ctx)
@@ -49,9 +49,17 @@ func (c *schedPreemptGuardCheck) reconcileBatchPauses(
 			c.InvalidateCronJobs(ctx)
 		}
 	}
+}
+
+func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
+	ctx context.Context, log logr.Logger, pauseTargets map[string]schedPreemptOwner, now time.Time,
+) {
 	if len(pauseTargets) == 0 {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
+	jobs, _ := c.AllJobs(ctx)
+	cronJobs, _ := c.AllCronJobs(ctx)
 
 	jobByKey := make(map[string]*batchv1.Job, len(jobs))
 	for i := range jobs {
@@ -114,6 +122,10 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 	}
 	until, ok := kube.AnnoTimeCtx(ctx, obj, schedPreemptAnnoPauseUntil)
 	if !ok || now.Before(until) {
+		return false
+	}
+	// M14: do not unsuspend a Job while scheduler-watchdog's preemption pause TTL is still active.
+	if kind == "Job" && kube.PreemptionPauseHeldByOther(ctx, obj, schedPreemptAnnoPauseUntil, now) {
 		return false
 	}
 	patchBytes, err := schedPreemptSuspendPatch(false, "")

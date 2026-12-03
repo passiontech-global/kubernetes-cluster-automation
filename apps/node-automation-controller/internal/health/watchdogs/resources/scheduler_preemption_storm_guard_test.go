@@ -95,8 +95,8 @@ func TestSchedulerPreemptionStormGuardNoEventsPass(t *testing.T) {
 	}
 	for _, a := range cs.Actions() {
 		resName := a.GetResource().Resource
-		if resName != "events" && resName != "pods" {
-			t.Fatalf("expected only events+pods lists in default mode, got %v", a)
+		if resName != "events" && resName != "pods" && resName != "jobs" && resName != "cronjobs" {
+			t.Fatalf("expected only events+pods+jobs+cronjobs lists (TTL auto-resume sweep), got %v", a)
 		}
 	}
 }
@@ -380,4 +380,56 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 			t.Fatal("raw ReplicaSet name with pod-template-hash must not appear in metric label")
 		}
 	})
+}
+
+func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(t *testing.T) {
+	t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+	base := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+
+	// Job 1: paused solely by scheduler-preemption-storm-guard, expired TTL, heal disabled -> MUST still auto-resume!
+	jobOwned := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "batch",
+			Name:      "expired-job",
+			UID:       "job-exp-1",
+			Annotations: map[string]string{
+				kube.AnnoPreemptionPauseUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
+	}
+	// Job 2: storm TTL expired, BUT scheduler-watchdog's preemption-suspended-until is still active -> MUST stay suspended!
+	jobHeldByOther := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "batch",
+			Name:      "shared-job",
+			UID:       "job-shared-1",
+			Annotations: map[string]string{
+				kube.AnnoPreemptionPauseUntil:     base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				kube.AnnoPreemptionSuspendedUntil: base.Add(15 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
+	}
+
+	cs := fake.NewSimpleClientset(jobOwned, jobHeldByOther)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+	if chk.healEnabled {
+		t.Fatal("expected healEnabled=false by default")
+	}
+	probetest.FreezeNow(p, base)
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	gotOwned, _ := cs.BatchV1().Jobs("batch").Get(t.Context(), "expired-job", metav1.GetOptions{})
+	if gotOwned.Spec.Suspend == nil || *gotOwned.Spec.Suspend {
+		t.Fatal("expected expired Job to auto-resume even with healEnabled=false (M14)")
+	}
+	gotHeld, _ := cs.BatchV1().Jobs("batch").Get(t.Context(), "shared-job", metav1.GetOptions{})
+	if gotHeld.Spec.Suspend == nil || !*gotHeld.Spec.Suspend {
+		t.Fatal("expected Job to remain suspended while sibling preemption-suspended-until TTL is active (M14)")
+	}
 }

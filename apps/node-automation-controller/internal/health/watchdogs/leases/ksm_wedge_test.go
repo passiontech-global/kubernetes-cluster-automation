@@ -557,3 +557,20 @@ func TestKSMWedgePromUnconfiguredVsCircuitOpen(t *testing.T) {
 		t.Fatal("open Prometheus circuit must keep wedgeSeen tracking")
 	}
 }
+
+func TestKSMWedgeHigherPriorityAuthBeatsTrailingReflector(t *testing.T) {
+	pod := ksmPod("monitoring", "kube-state-metrics-prio")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+		"2026-12-01T10:00:01Z E0101 auth.go:1] 401 Unauthorized from apiserver\n"+
+			"2026-12-01T10:00:02Z E0102 reflector.go:2] Failed to list *v1.Pod: unauthorized\n",
+		nil,
+	))
+	reason, _, _, err := ksmLogTailWedge(t.Context(), cs, pod)
+	if err != nil {
+		t.Fatalf("ksmLogTailWedge error: %v", err)
+	}
+	if reason != leaseReasonKSMUnauthorized {
+		t.Fatalf("reason = %q, want %q (higher-priority signature must not be overwritten by trailing reflector line, M16)", reason, leaseReasonKSMUnauthorized)
+	}
+}

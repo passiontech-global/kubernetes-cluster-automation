@@ -40,6 +40,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -62,7 +63,7 @@ const (
 	schedPreemptMaxEventsSweep    = 20
 	schedPreemptEventReason       = "SchedulerPreemptionStorm"
 
-	schedPreemptAnnoPauseUntil = "passiontech.dev/preemption-pause-until"
+	schedPreemptAnnoPauseUntil = kube.AnnoPreemptionPauseUntil
 )
 
 var schedPreemptStormGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -264,8 +265,11 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	if c.healEnabled {
-		c.reconcileBatchPauses(ctx, log, batchPauseTargets, now)
+	// M14: always reconcile TTL auto-resumes even when c.healEnabled is false so
+	// toggling the heal flag off never strands previously paused Jobs/CronJobs.
+	c.reconcileBatchResumes(ctx, log, now)
+	if c.healEnabled && len(batchPauseTargets) > 0 {
+		c.reconcileBatchSuspends(ctx, log, batchPauseTargets, now)
 	}
 
 	return rep.Result(&c.emitted, schedPreemptStormGauge.DeleteLabelValues,

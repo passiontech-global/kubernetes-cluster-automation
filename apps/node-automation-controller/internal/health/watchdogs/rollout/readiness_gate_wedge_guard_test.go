@@ -209,3 +209,42 @@ func TestReadinessGateWedgeGuardListError(t *testing.T) {
 		t.Fatalf("expected Infra error on pod list failure, got %+v", res)
 	}
 }
+
+func TestReadinessGateWedgeGuardNeverDeletesStandalonePod(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_READINESS_GATE_HEAL_ENABLED", "true")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	nakedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "standalone-pod",
+			UID:         "uid-naked",
+			Annotations: map[string]string{readinessGateHealAnno: "true"},
+		},
+		Spec: corev1.PodSpec{
+			ReadinessGates: []corev1.PodReadinessGate{{ConditionType: "custom.example.com/ready"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+				{Type: "custom.example.com/ready", Status: corev1.ConditionFalse},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(nakedPod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewReadinessGateWedgeGuardCheck(p)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(readinessGateMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected wedge finding for standalone pod")
+	}
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "standalone-pod", metav1.GetOptions{}); err != nil {
+		t.Fatalf("opted-in standalone pod without controller owner must NEVER be deleted (H36c): %v", err)
+	}
+}

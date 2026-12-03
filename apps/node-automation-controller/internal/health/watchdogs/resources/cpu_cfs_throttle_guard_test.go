@@ -227,3 +227,16 @@ func TestCPUCFSPrunesOrigLimitsWhenPromHitsEmpty(t *testing.T) {
 		t.Fatal("stale origLimits entry for deleted pod was NOT pruned when hits=0")
 	}
 }
+
+func TestCPUCFSThrottleGuardPromFailureEmptyLedgerReturnsInfra(t *testing.T) {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1"
+	p.HTTPClient = &http.Client{Timeout: time.Second}
+	probetest.FreezeNow(p, time.Now())
+
+	chk := NewCPUCFSThrottleGuard(p)
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass || res.Infra == nil {
+		t.Fatalf("expected Pass=false and Infra!=nil on Prom failure with empty ledger (M15), got %+v", res)
+	}
+}

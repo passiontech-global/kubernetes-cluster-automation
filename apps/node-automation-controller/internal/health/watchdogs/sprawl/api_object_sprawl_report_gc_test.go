@@ -857,3 +857,15 @@ func TestSprawlGCReportAndCICensusUseRV0(t *testing.T) {
 		}
 	}
 }
+
+func TestSprawlGCAnalysisRunZeroNPlusOneGets(t *testing.T) {
+	done := sprawlArgoCR(k8smeta.GVRArgoAnalysisRun, "AnalysisRun", "apps", "ar-done", 3*time.Hour, "Successful")
+	dyn := sprawlDyn(done)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	_ = probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
+	for _, act := range dyn.(*dynamicfake.FakeDynamicClient).Actions() {
+		if act.GetVerb() == "get" && act.GetResource().Resource == "analysisruns" {
+			t.Fatalf("expected zero N+1 Get calls on analysisruns (R1a), got %v", act)
+		}
+	}
+}

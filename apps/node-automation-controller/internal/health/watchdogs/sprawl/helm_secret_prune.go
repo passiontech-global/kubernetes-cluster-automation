@@ -63,7 +63,11 @@ func init() {
 func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 	log logr.Logger, objects, helmRep *probefw.SweepReport) error {
 
-	secrets, err := helmprune.PruneSupersededHelmSecretsMetaWithCap(ctx, p.Meta, p.CS, p.Dyn,
+	secrets, err := p.AllHelmReleaseSecretMeta(ctx)
+	if err != nil {
+		return fmt.Errorf("list helm release secrets: %w", err)
+	}
+	secrets = helmprune.PruneSupersededHelmSecretsFromList(ctx, p.CS, secrets, nil,
 		sprawlMaxSuperseded, helmprune.LargeSecretCap{
 			Threshold:     kineLargeObjectThreshold,
 			MaxSuperseded: sprawlLargeMaxSuperseded,
@@ -88,9 +92,6 @@ func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 					"secret", s.Namespace+"/"+s.Name)
 			},
 		})
-	if err != nil {
-		return fmt.Errorf("list helm release secrets: %w", err)
-	}
 	perNS := map[string]int{}
 	for i := range secrets {
 		perNS[secrets[i].Namespace]++

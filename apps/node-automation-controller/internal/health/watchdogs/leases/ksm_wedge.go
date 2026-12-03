@@ -281,6 +281,7 @@ func ksmLogTailWedge(ctx context.Context, cs kubernetes.Interface,
 	pod *corev1.Pod) (string, time.Time, time.Time, error) {
 
 	reason := ""
+	bestIdx := len(ksmWedgeSignatures)
 	matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, cs, pod, kube.PodLogOpts{
 		TailLines:    ksmLogTailLines,
 		SinceSeconds: 360,
@@ -289,9 +290,12 @@ func ksmLogTailWedge(ctx context.Context, cs kubernetes.Interface,
 		Timestamps:   true,
 	}, func(line string) bool {
 		l := strings.ToLower(line)
-		for _, sig := range ksmWedgeSignatures {
+		for idx, sig := range ksmWedgeSignatures {
 			if strings.Contains(l, sig.marker) {
-				reason = sig.reason
+				if idx < bestIdx {
+					bestIdx = idx
+					reason = sig.reason
+				}
 				return true
 			}
 		}

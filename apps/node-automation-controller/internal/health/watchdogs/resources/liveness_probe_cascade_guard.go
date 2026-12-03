@@ -140,7 +140,7 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !strings.Contains(strings.ToLower(ev.Message), "liveness probe failed") {
 			continue
 		}
-		evTime := livenessCascadeEventTime(ev)
+		evTime := k8sevents.EventTime(ev)
 		if evTime.IsZero() || evTime.Sub(now) > livenessCascadeMaxSkewTolerance || k8sevents.AgeAtLeast(evTime, now, livenessCascadeWindow) {
 			continue
 		}
@@ -349,16 +349,6 @@ func livenessCascadeRecentTermination(cs corev1.ContainerStatus, now time.Time) 
 	}
 	fin := term.FinishedAt.Time
 	return fin.Sub(now) <= livenessCascadeMaxSkewTolerance && !k8sevents.AgeAtLeast(fin, now, livenessCascadeWindow)
-}
-
-func livenessCascadeEventTime(ev *corev1.Event) time.Time {
-	if !ev.EventTime.IsZero() {
-		return ev.EventTime.Time
-	}
-	if !ev.LastTimestamp.IsZero() {
-		return ev.LastTimestamp.Time
-	}
-	return ev.CreationTimestamp.Time
 }
 
 func livenessCascadeContainerFromFieldPath(fp string) string {

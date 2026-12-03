@@ -400,6 +400,29 @@ func TestPreemptionBreakerSuspendsJobAndAutoRestores(t *testing.T) {
 	if restoredJob.Annotations[annoPreemptionSuspendedUntil] != "" {
 		t.Fatalf("expected TTL annotation cleared on restore, got %q", restoredJob.Annotations[annoPreemptionSuspendedUntil])
 	}
+
+	// M14: scheduler-watchdog must NOT unsuspend a Job while scheduler-preemption-storm-guard's TTL pause is still active.
+	heldJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "held-by-storm-guard",
+			UID:       "job-held-storm",
+			Annotations: map[string]string{
+				annoPreemptionSuspendedUntil:             base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				"passiontech.dev/preemption-pause-until": base.Add(40 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
+	}
+	csHeld := fake.NewSimpleClientset(heldJob)
+	pHeld := probetest.NewDeps(csHeld, probetest.OpDyn())
+	chkHeld := NewSchedulerWatchdogCheck(pHeld)
+	probetest.FreezeNow(pHeld, base.Add(31*time.Minute))
+	_ = probetest.Drive(t, t.Context(), pHeld, chkHeld)
+	gotHeld, _ := csHeld.BatchV1().Jobs("apps").Get(t.Context(), "held-by-storm-guard", metav1.GetOptions{})
+	if gotHeld.Spec.Suspend == nil || !*gotHeld.Spec.Suspend {
+		t.Fatal("expected Job to remain suspended while sibling preemption-pause-until TTL is active (M14)")
+	}
 }
 
 func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {

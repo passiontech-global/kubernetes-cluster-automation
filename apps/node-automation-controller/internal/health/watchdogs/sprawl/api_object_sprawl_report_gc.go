@@ -301,15 +301,10 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			}
 			continue
 		}
-		// gcCompleted kinds read metadata via ListPartialOrFallback (RV="0"),
-		// fetching full status.phase via targeted Get ONLY for aged items
-		// past sprawlOrphanMinAge to avoid cluster-wide full-CR list bloat.
-		items, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS,
-			p.Dyn, rk.gvr, metav1.NamespaceAll,
-			metav1.ListOptions{
-				Limit:           probefw.HealthListPageSize,
-				ResourceVersion: "0",
-			})
+		// gcCompleted kinds read via the sweep-shared unstructured slice
+		// (AllUnstructured, already shared with argo-rollouts-guard) so
+		// status.phase is evaluated in memory without N+1 live Dyn.Get storms.
+		items, err := p.AllUnstructured(ctx, rk.gvr)
 		switch {
 		case kube.IsCRDAbsent(err):
 			continue // CRD absent on this cluster — skip silently
@@ -321,20 +316,15 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		deletedCount := 0
 		deletedAny := false
 		for i := range items {
-			metaObj := &items[i]
-			perNS[metaObj.GetNamespace()]++
+			fullObj := &items[i]
+			perNS[fullObj.GetNamespace()]++
 			ciTotal++
 			// rollout-scale-flap — terminal-phase argo records past the retention
 			// threshold GC like the orphan reports: same budget, same
 			// UID-preconditioned delete, same evidence surface. The
 			// phase test gates it — a Running/Pending analysis is a
 			// live canary gate.
-			if p.Dyn == nil || !k8sevents.AgeAtLeast(metaObj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
-				continue
-			}
-			fullObj, gerr := p.Dyn.Resource(rk.gvr).Namespace(metaObj.GetNamespace()).
-				Get(ctx, metaObj.GetName(), metav1.GetOptions{})
-			if gerr != nil {
+			if p.Dyn == nil || !k8sevents.AgeAtLeast(fullObj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
 				continue
 			}
 			phase, _ := k8smeta.NestedString(fullObj.Object, "status", "phase")
