@@ -2,7 +2,7 @@
 // nebula-sign fetch: a known_hosts file next to the SSH key pins the
 // hosts it lists; its absence fails closed unless the operator
 // passes --insecure-ignore-host-key.
-package nebulasign
+package nebulapki
 
 import (
 	"crypto/ed25519"
@@ -51,7 +51,7 @@ func TestKnownHostsVerifyPinsListedHost(t *testing.T) {
 		"hub-b "+line,
 	)
 
-	verify, err := knownHostsVerify(keyPath, false)
+	verify, err := KnownHostsVerify(keyPath, false)
 	if err != nil || verify == nil {
 		t.Fatalf("verify==nil:%v err=%v — want verifier", verify == nil, err)
 	}
@@ -82,10 +82,10 @@ func TestKnownHostsVerifyPinsListedHost(t *testing.T) {
 // tolerant dial only survives under the explicit insecure opt-out.
 func TestKnownHostsVerifyAbsent(t *testing.T) {
 	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
-	if _, err := knownHostsVerify(keyPath, false); err == nil {
+	if _, err := KnownHostsVerify(keyPath, false); err == nil {
 		t.Fatal("absent known_hosts want fail-closed error")
 	}
-	verify, err := knownHostsVerify(keyPath, true)
+	verify, err := KnownHostsVerify(keyPath, true)
 	if err != nil || verify != nil {
 		t.Fatalf("verify!=nil:%v err=%v — want nil,nil under insecure",
 			verify != nil, err)
@@ -97,7 +97,7 @@ func TestKnownHostsVerifyAbsent(t *testing.T) {
 func TestKnownHostsVerifyUnparseable(t *testing.T) {
 	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
 	writeKnownHosts(t, keyPath, "not a known_hosts line")
-	if _, err := knownHostsVerify(keyPath, true); err == nil {
+	if _, err := KnownHostsVerify(keyPath, true); err == nil {
 		t.Fatal("expected parse error")
 	}
 }

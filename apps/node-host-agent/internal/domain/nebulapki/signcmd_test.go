@@ -1,4 +1,4 @@
-package nebulasign
+package nebulapki
 
 import (
 	"context"
@@ -80,15 +80,15 @@ func varsFixture(t *testing.T, defaults, nodes string) string {
 func TestSignAll(t *testing.T) {
 	caDir := caFixture(t)
 	varsDir := t.TempDir()
-	cfg := signConfig{CaDir: caDir, VarsDir: varsDir, Duration: "8760h"}
-	jobs := []signJob{{
+	cfg := SignConfig{CaDir: caDir, VarsDir: varsDir, Duration: "8760h"}
+	jobs := []SignJob{{
 		Hostname: "hub-a", Name: "hub-a",
 		IPCIDR: "172.29.0.3/24", Subnets: "10.0.0.1/32",
 		Pub: "UHViQQ==",
 	}}
-	if err := signAll(context.Background(),
+	if err := SignAll(context.Background(),
 		fakeCertScript(t, false), cfg, jobs); err != nil {
-		t.Fatalf("signAll: %v", err)
+		t.Fatalf("SignAll: %v", err)
 	}
 	crt := filepath.Join(varsDir, "nebula-hub-a.crt")
 	b, err := os.ReadFile(crt)
@@ -99,35 +99,14 @@ func TestSignAll(t *testing.T) {
 		t.Fatalf("crt=%q want CERTDATA", b)
 	}
 
-	err = signAll(context.Background(),
+	err = SignAll(context.Background(),
 		fakeCertScript(t, true), cfg, jobs)
 	if err == nil || !strings.Contains(err.Error(), "nebula-cert sign") {
 		t.Fatalf("failing binary err=%v want sign failure", err)
 	}
 }
 
-// TestCmdDispatch: the flag-dispatch contract — -h is a clean exit,
-// a bad flag is a usage error, a runtime failure (unreachable
-// --runc-source style input here: a CA dir missing ca.key) is
-// ExitRuntime.
-func TestCmdDispatch(t *testing.T) {
-	ctx := context.Background()
-	if code := Cmd(ctx, []string{"-h"}); code != 0 {
-		t.Fatalf("-h exit=%d want 0", code)
-	}
-	if code := Cmd(ctx, []string{"--bogus"}); code != 2 {
-		t.Fatalf("bad flag exit=%d want 2", code)
-	}
-	if code := Cmd(ctx, nil); code != 2 {
-		t.Fatalf("missing --ca-dir exit=%d want 2", code)
-	}
-	// ca-dir prepared but PATH has no nebula-cert → runtime failure.
-	t.Setenv("PATH", t.TempDir())
-	if code := Cmd(ctx, []string{"--ca-dir", caFixture(t),
-		"--vars-dir", varsFixture(t, "", "")}); code != 1 {
-		t.Fatalf("no nebula-cert exit=%d want 1", code)
-	}
-}
+// (Cmd dispatch test lives in internal/ops/nebulasign/cmd_test.go.)
 
 // TestNebulaSignEndToEnd: PATH carries the fake nebula-cert; a
 // registry node with nebula_key signs without any SSH fetch and lands
@@ -136,11 +115,11 @@ func TestNebulaSignEndToEnd(t *testing.T) {
 	binDir := fakeCertScript(t, false)
 	t.Setenv("PATH", filepath.Dir(binDir)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	varsDir := varsFixture(t, "", "")
-	cfg := signConfig{
+	cfg := SignConfig{
 		VarsDir: varsDir, CaDir: caFixture(t), Duration: "8760h",
 		SSHKey: "no-such-key",
 	}
-	if err := nebulaSign(context.Background(), cfg); err != nil {
+	if err := Sign(context.Background(), cfg); err != nil {
 		t.Fatalf("nebulaSign: %v", err)
 	}
 	b, err := os.ReadFile(filepath.Join(varsDir, "nebula-hub-a.crt"))
@@ -156,7 +135,7 @@ func TestNebulaSignErrorPaths(t *testing.T) {
 	ctx := context.Background()
 	emptyBin := t.TempDir() // no nebula-cert in it
 	t.Setenv("PATH", emptyBin)
-	err := nebulaSign(ctx, signConfig{CaDir: caFixture(t),
+	err := Sign(ctx, SignConfig{CaDir: caFixture(t),
 		VarsDir: varsFixture(t, "", "")})
 	if err == nil || !strings.Contains(err.Error(),
 		"nebula-cert not found in PATH") {
@@ -167,7 +146,7 @@ func TestNebulaSignErrorPaths(t *testing.T) {
 	t.Setenv("PATH", filepath.Dir(fakeCertScript(t, false))+
 		string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	err = nebulaSign(ctx, signConfig{CaDir: caFixture(t),
+	err = Sign(ctx, SignConfig{CaDir: caFixture(t),
 		VarsDir: varsFixture(t,
 			"interdc_nebula_enabled: true\ninterdc_nebula_net: \"bad net\"\n", "")})
 	if err == nil || !strings.Contains(err.Error(),
@@ -179,7 +158,7 @@ func TestNebulaSignErrorPaths(t *testing.T) {
 	// fails instantly (ctx.Err) → the missing-pubkey list error.
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = nebulaSign(cctx, signConfig{CaDir: caFixture(t),
+	err = Sign(cctx, SignConfig{CaDir: caFixture(t),
 		VarsDir: varsFixture(t, "",
 			"lonely:\n  name: lonely\n  ip: 10.0.0.9\n  marker_octet: 9\n")})
 	if err == nil || !strings.Contains(err.Error(),
@@ -192,8 +171,8 @@ func TestNebulaSignErrorPaths(t *testing.T) {
 // TestSSHFetchHostPub: the local gate (no ip) and the ctx-cancelled
 // dial both error without touching a real host.
 func TestSSHFetchHostPub(t *testing.T) {
-	if _, err := sshFetchHostPub(context.Background(),
-		signJob{Name: "n"}, "interdc", "/tmp/key", true); err == nil ||
+	if _, err := FetchHostPub(context.Background(),
+		SignJob{Name: "n"}, "interdc", "/tmp/key", true); err == nil ||
 		!strings.Contains(err.Error(), "no ip in registry") {
 		t.Fatalf("no-ip err=%v", err)
 	}
@@ -201,8 +180,8 @@ func TestSSHFetchHostPub(t *testing.T) {
 	cancel()
 	// Dial honours the ctx budget — a cancelled ctx errors before any
 	// packet goes out.
-	if _, err := sshFetchHostPub(ctx,
-		signJob{Name: "n", IP: "127.0.0.1"}, "interdc", "/tmp/key", true); err == nil {
+	if _, err := FetchHostPub(ctx,
+		SignJob{Name: "n", IP: "127.0.0.1"}, "interdc", "/tmp/key", true); err == nil {
 		t.Fatal("cancelled dial want error")
 	}
 }

@@ -19,7 +19,7 @@
 //     its package logger; dial error strings are sshclient's
 //     unified wording. Failure-path tightening only — the success
 //     path is identical.
-package nebulasign
+package nebulapki
 
 import (
 	"context"
@@ -46,14 +46,14 @@ type hostPortAddr string
 func (a hostPortAddr) Network() string { return "tcp" }
 func (a hostPortAddr) String() string  { return string(a) }
 
-// knownHostsVerify resolves the operator known_hosts file next to the
+// KnownHostsVerify resolves the operator known_hosts file next to the
 // SSH client key — the documented trust source for converge-family
 // SSH traffic (ENV: NODE_HOST_AGENT_CONVERGE_SSH_KEY sits in a dir
 // with its known_hosts). Host-key trust fails CLOSED: an absent
 // known_hosts is an error unless the operator passed the explicit
 // --insecure-ignore-host-key opt-out; a file that EXISTS is always
 // enforced — an unlisted host or a key mismatch fails the fetch.
-func knownHostsVerify(keyPath string, insecure bool) (func(hostname string, key ssh.PublicKey) error, error) {
+func KnownHostsVerify(keyPath string, insecure bool) (func(hostname string, key ssh.PublicKey) error, error) {
 	// Derive known_hosts after ExpandHome so "~/.ssh/id_ed25519" stats the
 	// expanded directory rather than literal "~/.ssh".
 	p := sshclient.KnownHostsPath(keyPath)
@@ -90,11 +90,13 @@ func knownHostsVerify(keyPath string, insecure bool) (func(hostname string, key 
 	}, nil
 }
 
-func sshFetchHostPub(ctx context.Context, j signJob, nebulaNet, keyPath string, insecure bool) (string, error) {
+// FetchHostPub connects to j over SSH (via j.ProxyJump when set) and
+// reads /etc/nebula/<nebulaNet>/host.pub.
+func FetchHostPub(ctx context.Context, j SignJob, nebulaNet, keyPath string, insecure bool) (string, error) {
 	if j.IP == "" {
 		return "", errors.New("no ip in registry")
 	}
-	verify, err := knownHostsVerify(keyPath, insecure)
+	verify, err := KnownHostsVerify(keyPath, insecure)
 	if err != nil {
 		return "", err
 	}

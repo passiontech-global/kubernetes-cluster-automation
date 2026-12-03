@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/opsx"
 )
 
 func write(t *testing.T, path, content string) {
@@ -211,11 +212,11 @@ func TestRunCheckCustomSets(t *testing.T) {
 // empty NON-nil slice — "flag provided empty" must be distinguishable
 // from "flag absent" (nil).
 func TestSplitCSV(t *testing.T) {
-	got := splitCSV(" a , b,,c ")
+	got := opsx.SplitCSV(" a , b,,c ")
 	if len(got) != 3 || got[0] != "a" || got[1] != "b" || got[2] != "c" {
 		t.Fatalf("split=%v want [a b c]", got)
 	}
-	got = splitCSV("")
+	got = opsx.SplitCSV("")
 	if got == nil || len(got) != 0 {
 		t.Fatalf("empty split=%#v want empty non-nil", got)
 	}

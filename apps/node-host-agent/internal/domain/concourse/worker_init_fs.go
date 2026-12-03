@@ -1,6 +1,6 @@
 // worker_init_fs.go — parallel tree removal, shared-cache scaffolding/perms,
 // btrfs subvolume cleanup, and atomic binary copy split out of worker_init.go.
-package concourseinit
+package concourse
 
 import (
 	"context"
@@ -15,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -100,9 +99,9 @@ func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool)
 		mode := defaultMode
 		switch d {
 		case "nx":
-			mode = nxCachePerm
+			mode = NxCachePerm
 		case "pr":
-			mode = sharedRootPerm
+			mode = SharedRootPerm
 		}
 		if err := os.MkdirAll(sd, mode); err != nil {
 			return fmt.Errorf("mkdir %s: %w", d, err)
@@ -118,7 +117,7 @@ func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
 	}
 	var targets []permTarget
 	if includeRoot {
-		targets = append(targets, permTarget{path: root, mode: sharedRootPerm})
+		targets = append(targets, permTarget{path: root, mode: SharedRootPerm})
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -142,14 +141,14 @@ func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
 		mode := cfg.Mode
 		switch e.Name() {
 		case "nx":
-			mode = nxCachePerm
+			mode = NxCachePerm
 		case "pr":
-			mode = sharedRootPerm
+			mode = SharedRootPerm
 		}
 		targets = append(targets, permTarget{path: p, mode: mode})
 	}
 	for _, t := range targets {
-		if err := concourse.EnforcePermsFD(t.path, true, cfg.OwnerUID, cfg.OwnerGID,
+		if err := EnforcePermsFD(t.path, true, cfg.OwnerUID, cfg.OwnerGID,
 			t.mode, cfg.chown); err != nil {
 			return err
 		}

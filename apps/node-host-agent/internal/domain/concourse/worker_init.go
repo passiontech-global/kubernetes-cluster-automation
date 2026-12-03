@@ -9,7 +9,7 @@
 //     instead of failing the init.
 //   - Everything after it is fail-closed: rm/mkdir/chown/chmod/cp run
 //     under `set -e`, so errors here are returned, never swallowed.
-package concourseinit
+package concourse
 
 import (
 	"context"
@@ -22,12 +22,26 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
+	// DefaultWorkDir is the concourse worker work dir the init wipes —
+	// the chart mounts the PVC here.
+	DefaultWorkDir = "/concourse-work-dir"
+	// DefaultRuncDir is the emptyDir shared between the init container
+	// (writer) and the worker container (reader); the worker also
+	// mounts <DefaultRuncDir>/runc over RuncSource via subPath.
+	DefaultRuncDir = "/concourse-runc"
+	// DefaultRuncSource is the real runc inside the concourse image —
+	// copied to runc.real by the init.
+	DefaultRuncSource = "/usr/local/concourse/bin/runc"
+	// DefaultRuncReal is where the wrapper execs the real binary.
+	DefaultRuncReal = DefaultRuncDir + "/runc.real"
+
+	sharedCacheSource = DefaultWorkDir + "/" + SharedCacheName
+
 	// btrfsCmdTimeout bounds each btrfs invocation — a wedged btrfs
 	// binary or filesystem must not stall the init for the caller's
 	// whole ctx budget.
@@ -38,6 +52,37 @@ const (
 	// emergencyWipeWorkers bounds synchronous parallel RemoveAll goroutines.
 	emergencyWipeWorkers = 8
 )
+
+// PersistentCacheDirs is the keep-list under shared-cache (and
+// shared-cache/pr) — the 21 caches expensive enough to rebuild
+// (go-mod ~1.4GB, go-build, toolchains, scanner DBs, package caches)
+// that the wipe preserves. Every other first-level entry is removed.
+var PersistentCacheDirs = []string{
+	"go-mod", "go-build", "mise", "ci-tool", "node-deps", "bun", "uv", "pip",
+	"trivy", "sonar", "golangci-lint", "nx", "moon", "turbo", "npm", "pnpm",
+	"cargo", "bin", "py-tools", "proto", "uv-tools",
+}
+
+// ScaffoldCacheDirs is the mkdir -p list — the 27 shared-cache
+// subdirs recreated every init (a superset of PersistentCacheDirs;
+// the difference — go, affected, build, coverage, ytt, pr —
+// is wiped and rebuilt empty each restart, with pr/ preserving its
+// own PersistentCacheDirs subset).
+var ScaffoldCacheDirs = []string{
+	"go-mod", "go-build", "go", "mise", "bun", "uv", "pip", "affected",
+	"golangci-lint", "build", "coverage", "ci-tool", "ytt", "node-deps",
+	"trivy", "sonar", "nx", "moon", "turbo", "npm", "pnpm", "cargo",
+	"bin", "py-tools", "proto", "uv-tools", "pr",
+}
+
+// persistentSet is PersistentCacheDirs as a lookup map for the wipe.
+var persistentSet = func() map[string]bool {
+	m := make(map[string]bool, len(PersistentCacheDirs))
+	for _, d := range PersistentCacheDirs {
+		m[d] = true
+	}
+	return m
+}()
 
 // Config carries the init knobs — the zero value IS the production
 // config (same convention as concoursecache.Config).
@@ -81,13 +126,13 @@ func (c *Config) applyDefaults() {
 	// uid/gid 0 is root, and chown-to-root was never a supported
 	// mode of the script.
 	if c.OwnerUID == 0 {
-		c.OwnerUID = cacheOwner
+		c.OwnerUID = CacheOwner
 	}
 	if c.OwnerGID == 0 {
-		c.OwnerGID = cacheOwner
+		c.OwnerGID = CacheOwner
 	}
 	if c.Mode == 0 {
-		c.Mode = cachePerm
+		c.Mode = CachePerm
 	}
 	if c.isBtrfs == nil {
 		c.isBtrfs = isBtrfsFS
@@ -99,7 +144,7 @@ func (c *Config) applyDefaults() {
 		c.deleteSubvol = btrfsDeleteSubvol
 	}
 	if c.chown == nil {
-		c.chown = concourse.DefaultChownFD
+		c.chown = DefaultChownFD
 	}
 	if c.statfs == nil {
 		c.statfs = unix.Statfs
@@ -118,7 +163,7 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 		filepath.Clean(cfg.WorkDir) == "/" {
 		return fmt.Errorf("unsafe work dir %q", cfg.WorkDir)
 	}
-	sc := filepath.Join(cfg.WorkDir, sharedCacheName)
+	sc := filepath.Join(cfg.WorkDir, SharedCacheName)
 
 	// shared-cache itself needs the same scrutiny the per-entry
 	// Lstat below gives its CHILDREN: a symlink planted AT
@@ -223,7 +268,7 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 
 	// Signal in-container ci-tool cache_evict that host concoursecache
 	// owns eviction asynchronously.
-	markerPath := filepath.Join(sc, hostPrunedMarker)
+	markerPath := filepath.Join(sc, HostPrunedMarker)
 	if fi, err := os.Lstat(markerPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		if err := os.Remove(markerPath); err != nil {
 			return fmt.Errorf("remove marker symlink %s: %w", markerPath, err)
@@ -315,7 +360,7 @@ func wipeWorkDir(ctx context.Context, cfg Config) error {
 	var toWipe []string
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, ".") || name == sharedCacheName {
+		if strings.HasPrefix(name, ".") || name == SharedCacheName {
 			continue
 		}
 		toWipe = append(toWipe, name)
@@ -332,13 +377,13 @@ func wipeWorkDir(ctx context.Context, cfg Config) error {
 }
 
 func wipeWorkDirAtomic(ctx context.Context, workDir string, names []string) error {
-	trashDir := filepath.Join(workDir, fmt.Sprintf("%s%d", concourse.TrashDirPrefix, time.Now().UnixNano()))
+	trashDir := filepath.Join(workDir, fmt.Sprintf("%s%d", TrashDirPrefix, time.Now().UnixNano()))
 	if err := os.Mkdir(trashDir, 0o755); err != nil {
 		if !os.IsExist(err) {
 			return fmt.Errorf("mkdir trash dir: %w", err)
 		}
 		var mkErr error
-		trashDir, mkErr = os.MkdirTemp(workDir, concourse.TrashDirPrefix+"*")
+		trashDir, mkErr = os.MkdirTemp(workDir, TrashDirPrefix+"*")
 		if mkErr != nil {
 			return fmt.Errorf("mkdirtemp trash dir: %w", mkErr)
 		}

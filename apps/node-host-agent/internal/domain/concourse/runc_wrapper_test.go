@@ -1,4 +1,4 @@
-package concourseinit
+package concourse
 
 import (
 	"encoding/json/jsontext"
@@ -488,5 +488,15 @@ func TestWrapperCreateAllowsInvalidUTF8AndDuplicateKeys(t *testing.T) {
 	}
 	if !strings.Contains(string(spec["process"]), "RAW=") {
 		t.Fatalf("process subtree lost: %s", spec["process"])
+	}
+}
+
+func TestRuncWrapperMissingReal(t *testing.T) {
+	if _, err := os.Stat(DefaultRuncReal); err == nil {
+		t.Skipf("%s exists on this host — exec would replace the image",
+			DefaultRuncReal)
+	}
+	if code := RuncWrapper(); code != 1 {
+		t.Fatalf("RuncWrapper=%d want 1", code)
 	}
 }

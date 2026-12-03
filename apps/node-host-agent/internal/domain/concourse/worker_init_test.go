@@ -1,4 +1,4 @@
-package concourseinit
+package concourse
 
 import (
 	"context"
@@ -96,7 +96,7 @@ func assertPresent(t *testing.T, path string) {
 // inside shared-cache, and dotfiles everywhere.
 func seedWorkDir(t *testing.T, workDir string) (sc string) {
 	t.Helper()
-	sc = filepath.Join(workDir, sharedCacheName)
+	sc = filepath.Join(workDir, SharedCacheName)
 
 	// Top-level state that must go; a dotfile + shared-cache survive.
 	for _, d := range []string{"volumes", "overlays", "dead-containers"} {
@@ -176,10 +176,10 @@ func TestWorkerInitSelectiveWipe(t *testing.T) {
 func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 	var chowned []string
 	cfg := testConfig(t, func(c *Config) {
-		c.OwnerUID, c.OwnerGID = cacheOwner, cacheOwner
+		c.OwnerUID, c.OwnerGID = CacheOwner, CacheOwner
 		c.chown = func(name string, _ int, uid, gid int) error {
-			if uid != cacheOwner || gid != cacheOwner {
-				t.Fatalf("chown %s to %d:%d, want %d", name, uid, gid, cacheOwner)
+			if uid != CacheOwner || gid != CacheOwner {
+				t.Fatalf("chown %s to %d:%d, want %d", name, uid, gid, CacheOwner)
 			}
 			chowned = append(chowned, name)
 			return nil
@@ -339,7 +339,7 @@ func TestWorkerInitSymlinkedSharedCacheFails(t *testing.T) {
 	mustFile(t, filepath.Join(target, "precious"), "x")
 	mustDir(t, cfg.WorkDir)
 	if err := os.Symlink(target,
-		filepath.Join(cfg.WorkDir, sharedCacheName)); err != nil {
+		filepath.Join(cfg.WorkDir, SharedCacheName)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -367,7 +367,7 @@ func TestWorkerInitWorkDirSymlinkResolves(t *testing.T) {
 	if err := WorkerInit(context.Background(), cfg); err != nil {
 		t.Fatalf("WorkerInit with symlinked work dir: %v", err)
 	}
-	sc := filepath.Join(realDir, sharedCacheName)
+	sc := filepath.Join(realDir, SharedCacheName)
 	for _, d := range ScaffoldCacheDirs {
 		assertPresent(t, filepath.Join(sc, d))
 	}
@@ -382,7 +382,7 @@ func TestWorkerInitMissingWorkDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range ScaffoldCacheDirs {
-		assertPresent(t, filepath.Join(cfg.WorkDir, sharedCacheName, d))
+		assertPresent(t, filepath.Join(cfg.WorkDir, SharedCacheName, d))
 	}
 	assertPresent(t, filepath.Join(cfg.WorkDir, "overlays", "work"))
 }
@@ -447,7 +447,7 @@ func TestWorkerInitWorkDirIsFile(t *testing.T) {
 // A chown failure aborts — `set -e` on the script's chown line.
 func TestWorkerInitChownErrorFails(t *testing.T) {
 	cfg := testConfig(t, func(c *Config) {
-		c.OwnerUID, c.OwnerGID = cacheOwner, cacheOwner
+		c.OwnerUID, c.OwnerGID = CacheOwner, CacheOwner
 		c.chown = func(string, int, int, int) error { return os.ErrPermission }
 	})
 	seedWorkDir(t, cfg.WorkDir)
@@ -521,19 +521,19 @@ func TestApplyDefaults(t *testing.T) {
 		c.RuncSource != DefaultRuncSource {
 		t.Fatalf("path defaults = %q %q %q", c.WorkDir, c.RuncDir, c.RuncSource)
 	}
-	if c.OwnerUID != cacheOwner || c.OwnerGID != cacheOwner {
-		t.Fatalf("owner defaults = %d:%d want %d", c.OwnerUID, c.OwnerGID, cacheOwner)
+	if c.OwnerUID != CacheOwner || c.OwnerGID != CacheOwner {
+		t.Fatalf("owner defaults = %d:%d want %d", c.OwnerUID, c.OwnerGID, CacheOwner)
 	}
-	if c.Mode != cachePerm {
-		t.Fatalf("mode default = %o want %o", c.Mode, cachePerm)
+	if c.Mode != CachePerm {
+		t.Fatalf("mode default = %o want %o", c.Mode, CachePerm)
 	}
 	if c.isBtrfs == nil || c.listSubvols == nil || c.deleteSubvol == nil || c.chown == nil || c.statfs == nil {
 		t.Fatal("seams not defaulted")
 	}
 	c = Config{OwnerUID: -1}
 	c.applyDefaults()
-	if c.OwnerUID != -1 || c.OwnerGID != cacheOwner {
-		t.Fatalf("partial owner = %d:%d want -1:%d", c.OwnerUID, c.OwnerGID, cacheOwner)
+	if c.OwnerUID != -1 || c.OwnerGID != CacheOwner {
+		t.Fatalf("partial owner = %d:%d want -1:%d", c.OwnerUID, c.OwnerGID, CacheOwner)
 	}
 }
 
@@ -570,7 +570,7 @@ func TestWorkerInitBtrfsLoopCtxCancel(t *testing.T) {
 func TestWorkerInitSharedCacheIsFile(t *testing.T) {
 	cfg := testConfig(t, nil)
 	mustDir(t, cfg.WorkDir)
-	mustFile(t, filepath.Join(cfg.WorkDir, sharedCacheName), "x")
+	mustFile(t, filepath.Join(cfg.WorkDir, SharedCacheName), "x")
 	if err := WorkerInit(context.Background(), cfg); err == nil {
 		t.Fatal("expected error for shared-cache-as-file")
 	}
@@ -581,7 +581,7 @@ func TestWorkerInitSharedCacheIsFile(t *testing.T) {
 // cannot make a dir over it.
 func TestWorkerInitScaffoldMkdirFails(t *testing.T) {
 	cfg := testConfig(t, nil)
-	sc := filepath.Join(cfg.WorkDir, sharedCacheName)
+	sc := filepath.Join(cfg.WorkDir, SharedCacheName)
 	mustFile(t, filepath.Join(sc, PersistentCacheDirs[0]), "not a dir")
 	if err := WorkerInit(context.Background(), cfg); err == nil {
 		t.Fatal("expected mkdir failure for file-squatting scaffold dir")
@@ -595,13 +595,13 @@ func TestWorkerInitScaffoldMkdirFails(t *testing.T) {
 func TestWorkerInitSkipsPersistentSymlink(t *testing.T) {
 	var chowned []string
 	cfg := testConfig(t, func(c *Config) {
-		c.OwnerUID, c.OwnerGID = cacheOwner, cacheOwner
+		c.OwnerUID, c.OwnerGID = CacheOwner, CacheOwner
 		c.chown = func(name string, _, _, _ int) error {
 			chowned = append(chowned, name)
 			return nil
 		}
 	})
-	sc := filepath.Join(cfg.WorkDir, sharedCacheName)
+	sc := filepath.Join(cfg.WorkDir, SharedCacheName)
 	outside := t.TempDir()
 	mustDir(t, sc)
 	if err := os.Symlink(outside, filepath.Join(sc, "go-mod")); err != nil {
@@ -829,7 +829,7 @@ func TestWorkerInitPRPreservationAndHostPrunedMarker(t *testing.T) {
 	// Pre-plant a symlink at .host-pruned to confirm it is replaced safely.
 	outside := filepath.Join(t.TempDir(), "outside")
 	mustFile(t, outside, "keep")
-	if err := os.Symlink(outside, filepath.Join(sc, hostPrunedMarker)); err != nil {
+	if err := os.Symlink(outside, filepath.Join(sc, HostPrunedMarker)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -862,7 +862,7 @@ func TestWorkerInitPRPreservationAndHostPrunedMarker(t *testing.T) {
 	}
 
 	// .host-pruned marker is a regular 0644 file; outside target untouched.
-	mfi, err := os.Lstat(filepath.Join(sc, hostPrunedMarker))
+	mfi, err := os.Lstat(filepath.Join(sc, HostPrunedMarker))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,5 +871,15 @@ func TestWorkerInitPRPreservationAndHostPrunedMarker(t *testing.T) {
 	}
 	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
 		t.Fatalf("symlink target modified: %q %v", data, err)
+	}
+}
+
+// TestBtrfsDeleteSubvol: the show guard fails for a plain directory
+// (not a subvolume — or no btrfs binary at all), so the delete never
+// runs and the error is returned for the caller to discard.
+func TestBtrfsDeleteSubvol(t *testing.T) {
+	if err := btrfsDeleteSubvol(context.Background(),
+		t.TempDir()); err == nil {
+		t.Fatal("plain dir want show-guard error")
 	}
 }

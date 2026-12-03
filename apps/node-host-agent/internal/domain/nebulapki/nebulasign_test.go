@@ -1,4 +1,4 @@
-package nebulasign
+package nebulapki
 
 import (
 	"os"
@@ -12,17 +12,17 @@ import (
 
 func TestStripPubArmor(t *testing.T) {
 	bare := "QUJDREVGRw=="
-	if got := stripPubArmor(bare); got != bare {
+	if got := StripPubArmor(bare); got != bare {
 		t.Fatalf("bare pubkey mangled: %q", got)
 	}
 	pem := "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" + bare +
 		"\n-----END NEBULA X25519 PUBLIC KEY-----\n"
-	if got := stripPubArmor(pem); got != bare {
+	if got := StripPubArmor(pem); got != bare {
 		t.Fatalf("PEM strip=%q want %q", got, bare)
 	}
 	// Multi-line base64 joins.
 	multi := "-----BEGIN NEBULA X25519 PUBLIC KEY-----\nQUJD\nREVGRw==\n-----END NEBULA X25519 PUBLIC KEY-----\n"
-	if got := stripPubArmor(multi); got != bare {
+	if got := StripPubArmor(multi); got != bare {
 		t.Fatalf("multiline PEM strip=%q want %q", got, bare)
 	}
 }
@@ -58,7 +58,7 @@ node-b:
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := buildSignJobs(topo, "")
+	jobs, err := BuildSignJobs(topo, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,14 +88,14 @@ node-b:
 	}
 
 	// --node filters by registry key.
-	jobs, err = buildSignJobs(topo, "node-b")
+	jobs, err = BuildSignJobs(topo, "node-b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(jobs) != 1 || jobs[0].Hostname != "node-b" {
 		t.Fatalf("--node filter jobs=%v", jobs)
 	}
-	if _, err := buildSignJobs(topo, "nope"); err == nil {
+	if _, err := BuildSignJobs(topo, "nope"); err == nil {
 		t.Fatal("unknown --node want error")
 	}
 }

@@ -16,7 +16,6 @@ package etcdrescue
 
 import (
 	"context"
-	"fmt"
 	"os"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
@@ -35,13 +34,11 @@ func Cmd(ctx context.Context, args []string) int {
 	if code, ok := opsx.Parse(fs, args); !ok {
 		return code
 	}
-	if err := etcdmaint.Run(ctx, etcdmaint.Config{
-		K0sDir:       *k0sDir,
-		Endpoint:     *endpoint,
-		ForceOffline: *forceOffline,
-	}, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "rescue-etcd:", err)
-		return opsx.ExitRuntime
-	}
-	return opsx.ExitOK
+	return opsx.Run("rescue-etcd", func() error {
+		return etcdmaint.Run(ctx, etcdmaint.Config{
+			K0sDir:       *k0sDir,
+			Endpoint:     *endpoint,
+			ForceOffline: *forceOffline,
+		}, os.Stdout)
+	})
 }

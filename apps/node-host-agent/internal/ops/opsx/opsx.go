@@ -12,7 +12,9 @@ package opsx
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"os"
+	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -73,4 +75,29 @@ func NebulaCertsDirFlag(fs *flag.FlagSet) *string {
 	return fs.String("nebula-certs-dir",
 		envx.String(envnames.EnvNebulaCertsDir, "/etc/node-host-agent/nebula-certs"),
 		"nebula cert dir (hubsync pushes to /etc/node-host-agent/nebula-certs)")
+}
+
+// Run invokes fn and maps its error onto the standard ops exit-code
+// contract: nil -> ExitOK (0); non-nil -> prints "<name>: <err>" to
+// stderr and returns ExitRuntime (1).
+func Run(name string, fn func() error) int {
+	if err := fn(); err != nil {
+		fmt.Fprintln(os.Stderr, name+":", err)
+		return ExitRuntime
+	}
+	return ExitOK
+}
+
+// SplitCSV splits a comma-separated flag value, trimming spaces and
+// dropping empty elements. Empty input yields an empty NON-nil slice —
+// callers distinguish "flag absent" (nil -> defaults) from
+// "flag provided empty" (empty set honored).
+func SplitCSV(s string) []string {
+	out := []string{}
+	for p := range strings.SplitSeq(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

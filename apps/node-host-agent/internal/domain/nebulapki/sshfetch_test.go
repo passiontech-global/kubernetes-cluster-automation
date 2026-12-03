@@ -1,11 +1,11 @@
-// sshfetch_test.go — sshFetchHostPub's transport against in-process
+// sshfetch_test.go — FetchHostPub's transport against in-process
 // SSH endpoints. The fetch dials port 22 unconditionally, so the live
 // path routes through an in-process bastion: the jump server bridges
 // every direct-tcpip channel open (whatever address the client asked
 // for) onto the second, in-process target server. Covers the dial +
 // session + CombinedOutput success, the remote cat failure, the
 // session rejection and the ctx-cancel mid-command path.
-package nebulasign
+package nebulapki
 
 import (
 	"context"
@@ -211,8 +211,8 @@ const testPubPEM = "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" +
 
 // fetchJob routes the fetch through the in-process bastion — the
 // fetch's hardcoded :22 final hop never touches a real network.
-func fetchJob(bastionPort int) signJob {
-	return signJob{
+func fetchJob(bastionPort int) SignJob {
+	return SignJob{
 		Hostname:  "hub-a",
 		Name:      "hub-a",
 		IP:        "127.0.0.1",
@@ -228,7 +228,7 @@ func TestSSHFetchHostPubThroughBastion(t *testing.T) {
 	bastion := newSSHTestServer(t, "cat", "")
 	bastion.bridge = final.ln.Addr().String()
 
-	out, err := sshFetchHostPub(context.Background(),
+	out, err := FetchHostPub(context.Background(),
 		fetchJob(bastion.port()), "interdc", fetchKey(t), true)
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -249,7 +249,7 @@ func TestSSHFetchHostPubRemoteFailure(t *testing.T) {
 	bastion := newSSHTestServer(t, "cat", "")
 	bastion.bridge = final.ln.Addr().String()
 
-	_, err := sshFetchHostPub(context.Background(),
+	_, err := FetchHostPub(context.Background(),
 		fetchJob(bastion.port()), "interdc", fetchKey(t), true)
 	if err == nil ||
 		!strings.Contains(err.Error(), "read host.pub") ||
@@ -265,7 +265,7 @@ func TestSSHFetchHostPubSessionRejected(t *testing.T) {
 	bastion := newSSHTestServer(t, "cat", "")
 	bastion.bridge = final.ln.Addr().String()
 
-	_, err := sshFetchHostPub(context.Background(),
+	_, err := FetchHostPub(context.Background(),
 		fetchJob(bastion.port()), "interdc", fetchKey(t), true)
 	if err == nil || !strings.Contains(err.Error(), "rejected") {
 		t.Fatalf("err=%v", err)
@@ -282,7 +282,7 @@ func TestSSHFetchHostPubCancelMidCommand(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
-	_, err := sshFetchHostPub(ctx, fetchJob(bastion.port()),
+	_, err := FetchHostPub(ctx, fetchJob(bastion.port()),
 		"interdc", fetchKey(t), true)
 	if err == nil {
 		t.Fatal("hang want ctx error")
@@ -303,7 +303,7 @@ func TestSSHFetchHostPubKnownHostsThroughBastion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := sshFetchHostPub(context.Background(),
+	out, err := FetchHostPub(context.Background(),
 		fetchJob(bastion.port()), "interdc", keyPath, false)
 	if err != nil {
 		t.Fatalf("known_hosts fetch failed: %v", err)
@@ -320,7 +320,7 @@ func TestSSHFetchHostPubKnownHostsThroughBastion(t *testing.T) {
 	if err := os.WriteFile(kh, []byte(badKH), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sshFetchHostPub(context.Background(),
+	if _, err := FetchHostPub(context.Background(),
 		fetchJob(bastion.port()), "interdc", keyPath, false); err == nil {
 		t.Fatal("mismatched target host key accepted with insecure=false")
 	}

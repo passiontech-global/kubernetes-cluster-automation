@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops/opsx"
 )
 
@@ -32,29 +33,14 @@ func TestCmd(t *testing.T) {
 
 // TestRunRuncWrapper: with the real DefaultRuncReal absent, exec
 // fails with ENOENT and the wrapper returns exit 1 — the only
-// observable non-exec return. (The seam-level success/failure matrix
-// lives in the runRuncWrapper tests.)
+// observable non-exec return.
 func TestRunRuncWrapper(t *testing.T) {
-	if _, err := os.Stat(DefaultRuncReal); err == nil {
+	if _, err := os.Stat(concourse.DefaultRuncReal); err == nil {
 		t.Skipf("%s exists on this host — exec would replace the image",
-			DefaultRuncReal)
+			concourse.DefaultRuncReal)
 	}
 	argv := []string{"runc", "create", "--bundle", "/no/such/bundle"}
 	if code := RunRuncWrapper(argv, nil); code != 1 {
 		t.Fatalf("RunRuncWrapper=%d want 1 (exec ENOENT)", code)
-	}
-	// RuncWrapper is argv[0]/os.Environ wrapping — same outcome.
-	if code := RuncWrapper(); code != 1 {
-		t.Fatalf("RuncWrapper=%d want 1", code)
-	}
-}
-
-// TestBtrfsDeleteSubvol: the show guard fails for a plain directory
-// (not a subvolume — or no btrfs binary at all), so the delete never
-// runs and the error is returned for the caller to discard.
-func TestBtrfsDeleteSubvol(t *testing.T) {
-	if err := btrfsDeleteSubvol(context.Background(),
-		t.TempDir()); err == nil {
-		t.Fatal("plain dir want show-guard error")
 	}
 }

@@ -95,15 +95,13 @@ func Cmd(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "purge-events: bad cutoff %q: %v\n", cutStr, err)
 		return opsx.ExitUsage
 	}
-	if err := eventpurge.Run(ctx, eventpurge.Config{
-		API:      *api,
-		CAFile:   *ca,
-		CertFile: *cert,
-		KeyFile:  *key,
-		Workers:  *workers,
-	}, cutoff, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "purge-events:", err)
-		return opsx.ExitRuntime
-	}
-	return opsx.ExitOK
+	return opsx.Run("purge-events", func() error {
+		return eventpurge.Run(ctx, eventpurge.Config{
+			API:      *api,
+			CAFile:   *ca,
+			CertFile: *cert,
+			KeyFile:  *key,
+			Workers:  *workers,
+		}, cutoff, os.Stdout)
+	})
 }

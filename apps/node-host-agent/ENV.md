@@ -53,12 +53,12 @@ subsystem has no env gate.
 
 ### `internal/ops/nebulasign`
 
-- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `nebulasign.go:68`
+- `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `cmd.go:30`
 
 ### `internal/ops/opsx`
 
-- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `opsx.go:63`
-- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `opsx.go:74`
+- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `opsx.go:65`
+- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `opsx.go:76`
 
 ### `internal/platform/hostctx`
 
@@ -205,8 +205,8 @@ subsystem has no env gate.
 ### `internal/subsystem/hubsync`
 
 - `NODE_HOST_AGENT_CONVERGE_SSH_KEY` — `config_env.go:46`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:48, hostkeys.go:182, ssh.go:108`
-- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:47, hostkeys.go:181, ssh.go:107`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_ALLOW_INSECURE_HOST_KEY` — `config_env.go:48, hostkeys.go:182, ssh.go:107`
+- `NODE_HOST_AGENT_HUBSYNC_SSH_HOST_KEY_FINGERPRINT` — `config_env.go:47, hostkeys.go:181, ssh.go:106`
 - `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:45`
 
 ### `internal/subsystem/janitor`

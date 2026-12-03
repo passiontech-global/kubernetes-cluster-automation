@@ -2,6 +2,8 @@ package opsx
 
 import (
 	"bytes"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,5 +94,22 @@ func TestNebulaCertsDirFlag(t *testing.T) {
 	if !strings.Contains(fs.Lookup("nebula-certs-dir").Usage,
 		"nebula cert dir") {
 		t.Fatalf("usage=%q", fs.Lookup("nebula-certs-dir").Usage)
+	}
+}
+
+func TestRunAndSplitCSV(t *testing.T) {
+	if code := Run("op", func() error { return nil }); code != ExitOK {
+		t.Fatalf("Run(nil) = %d, want %d", code, ExitOK)
+	}
+	if code := Run("op", func() error { return errors.New("boom") }); code != ExitRuntime {
+		t.Fatalf("Run(err) = %d, want %d", code, ExitRuntime)
+	}
+	got := SplitCSV(" a , b,,c ")
+	if !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatalf("SplitCSV = %v, want [a b c]", got)
+	}
+	empty := SplitCSV("")
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("SplitCSV(\"\") = %#v, want empty non-nil", empty)
 	}
 }

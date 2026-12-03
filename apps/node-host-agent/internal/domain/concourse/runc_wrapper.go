@@ -19,7 +19,7 @@
 //   - The rewrite is atomic: a <config>.tmp sibling is written, then
 //     renamed over config.json; on any failure the tmp is removed and
 //     the original file is untouched.
-package concourseinit
+package concourse
 
 import (
 	"encoding/json/jsontext"
@@ -175,7 +175,7 @@ func injectSharedCacheMount(configPath, source string) {
 	}
 	host := false
 	for _, m := range linux.UIDMappings {
-		if m.HostID == cacheOwner {
+		if m.HostID == CacheOwner {
 			host = true
 			break
 		}

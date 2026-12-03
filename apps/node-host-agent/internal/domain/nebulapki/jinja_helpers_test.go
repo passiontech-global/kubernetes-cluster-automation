@@ -2,7 +2,7 @@
 // bare-relay-entry read (jstr — the omStr/omList/jstrMap shims are
 // gone; their map-level semantics live on *jinja.OMap's typed
 // getters, tested in libs/jinja).
-package nebulasign
+package nebulapki
 
 import (
 	"encoding/json"

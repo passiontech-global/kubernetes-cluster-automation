@@ -64,28 +64,29 @@ func converge(ctx context.Context, varsDir, nodeName, certsDir string, opts Opti
 	if nn == "" {
 		nn = hostname
 	}
-	hc, err := hostconfig.New(hostconfig.Config{
-		NodeName:       nn,
-		Hostname:       hostname,
-		HostRoot:       hostRoot,
-		VarsDir:        varsDir,
-		NebulaCertsDir: certsDir,
-		Runner:         runner,
-	}, nil)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "converge-once:", err)
-		return opsx.ExitRuntime
-	}
-	logger().Info("converge-once starting",
-		"node", nn, "varsDir", varsDir, "certsDir", certsDir)
-	// CycleWithErrors counts topology/vars failures, group
-	// write/command errors and panics — a non-zero count means the
-	// converge did not fully apply, so the timer/CI caller gets a
-	// non-zero exit (ansible failed_when parity).
-	if errs := hc.CycleWithErrors(ctx); errs > 0 {
-		logger().Error("converge-once finished with errors",
-			"node", nn, "errors", errs)
-		return opsx.ExitRuntime
-	}
-	return opsx.ExitOK
+	return opsx.Run("converge-once", func() error {
+		hc, err := hostconfig.New(hostconfig.Config{
+			NodeName:       nn,
+			Hostname:       hostname,
+			HostRoot:       hostRoot,
+			VarsDir:        varsDir,
+			NebulaCertsDir: certsDir,
+			Runner:         runner,
+		}, nil)
+		if err != nil {
+			return err
+		}
+		logger().Info("converge-once starting",
+			"node", nn, "varsDir", varsDir, "certsDir", certsDir)
+		// CycleWithErrors counts topology/vars failures, group
+		// write/command errors and panics — a non-zero count means the
+		// converge did not fully apply, so the timer/CI caller gets a
+		// non-zero exit (ansible failed_when parity).
+		if errs := hc.CycleWithErrors(ctx); errs > 0 {
+			logger().Error("converge-once finished with errors",
+				"node", nn, "errors", errs)
+			return fmt.Errorf("converge finished with %d errors", errs)
+		}
+		return nil
+	})
 }

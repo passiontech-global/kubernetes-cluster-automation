@@ -1,8 +1,8 @@
-// signpaths_test.go — the buildSignJobs registry-edge derivations
-// and the nebulaSign/signAll error ladder the happy-path suite
+// signpaths_test.go — the BuildSignJobs registry-edge derivations
+// and the nebulaSign/SignAll error ladder the happy-path suite
 // doesn't reach: missing registry fields, cert-name traversal
 // guard, per-stage nebula-cert failures and unwritable output.
-package nebulasign
+package nebulapki
 
 import (
 	"context"
@@ -59,9 +59,9 @@ noname:
 weird: plain-string
 `,
 	})
-	jobs, err := buildSignJobs(loadTopo(t, varsDir), "")
+	jobs, err := BuildSignJobs(loadTopo(t, varsDir), "")
 	if err != nil {
-		t.Fatalf("buildSignJobs: %v", err)
+		t.Fatalf("BuildSignJobs: %v", err)
 	}
 	if len(jobs) != 2 {
 		t.Fatalf("jobs=%d want 2 (non-mapping entry skipped)", len(jobs))
@@ -88,7 +88,7 @@ func TestBuildSignJobsRejectsPathTraversal(t *testing.T) {
   nebula_key: UHViQQ==
 `,
 	})
-	_, err := buildSignJobs(loadTopo(t, varsDir), "")
+	_, err := BuildSignJobs(loadTopo(t, varsDir), "")
 	if err == nil || !strings.Contains(err.Error(),
 		"must not contain path separators") {
 		t.Fatalf("err=%v", err)
@@ -108,7 +108,7 @@ ip-only:
   marker_octet: 8
 `,
 	})
-	_, err := buildSignJobs(loadTopo(t, varsDir), "")
+	_, err := BuildSignJobs(loadTopo(t, varsDir), "")
 	if err == nil || !strings.Contains(err.Error(),
 		"empty-node (missing ip, marker_octet), ip-only (missing ip)") {
 		t.Fatalf("err=%v", err)
@@ -124,14 +124,14 @@ func TestNebulaSignStageErrors(t *testing.T) {
 		string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	// CA dir without ca.crt — the backup/ gitignore wording.
-	err := nebulaSign(ctx, signConfig{CaDir: t.TempDir(),
+	err := Sign(ctx, SignConfig{CaDir: t.TempDir(),
 		VarsDir: varsFixture(t, "", "")})
 	if err == nil || !strings.Contains(err.Error(), "missing ca.crt in") {
 		t.Fatalf("no ca.crt err=%v", err)
 	}
 
 	// Unreadable vars dir.
-	err = nebulaSign(ctx, signConfig{CaDir: caFixture(t),
+	err = Sign(ctx, SignConfig{CaDir: caFixture(t),
 		VarsDir: filepath.Join(t.TempDir(), "missing")})
 	if err == nil || !strings.Contains(err.Error(), "load vars") {
 		t.Fatalf("bad vars err=%v", err)
@@ -144,30 +144,14 @@ func TestNebulaSignStageErrors(t *testing.T) {
 		"interdc_nodes.yaml": "empty-node:\n  name: empty-node\n" +
 			"ip-only:\n  name: ip-only\n  marker_octet: 8\n",
 	})
-	err = nebulaSign(ctx, signConfig{CaDir: caFixture(t), VarsDir: bad})
+	err = Sign(ctx, SignConfig{CaDir: caFixture(t), VarsDir: bad})
 	if err == nil || !strings.Contains(err.Error(),
 		"nodes missing required fields") {
 		t.Fatalf("bad nodes err=%v", err)
 	}
 }
 
-// TestCmdSignsRegistryExitsZero: the full dispatch contract on a
-// happy path — fake nebula-cert in PATH, complete CA + registry.
-func TestCmdSignsRegistryExitsZero(t *testing.T) {
-	binDir := filepath.Dir(fakeCertScript(t, false))
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	varsDir := varsFixture(t, "", "")
-	code := Cmd(context.Background(), []string{
-		"--ca-dir", caFixture(t), "--vars-dir", varsDir,
-	})
-	if code != 0 {
-		t.Fatalf("exit=%d want 0", code)
-	}
-	if b, err := os.ReadFile(filepath.Join(varsDir, "nebula-hub-a.crt")); err != nil ||
-		string(b) != "CERTDATA\n" {
-		t.Fatalf("crt=%q err=%v", b, err)
-	}
-}
+// (Cmd dispatch test lives in internal/ops/nebulasign/cmd_test.go.)
 
 // TestNebulaSignFetchesMissingPubOverSSH: the composition path — a
 // registry node without nebula_key gets its host.pub fetched through
@@ -190,9 +174,9 @@ func TestNebulaSignFetchesMissingPubOverSSH(t *testing.T) {
 			"  ip: 10.0.0.8\n  marker_octet: 8\n  ssh_proxyjump: \"" +
 			jump + "\"\n",
 	})
-	cfg := signConfig{VarsDir: varsDir, CaDir: caFixture(t),
+	cfg := SignConfig{VarsDir: varsDir, CaDir: caFixture(t),
 		Duration: "8760h", SSHKey: fetchKey(t), InsecureIgnoreHostKey: true}
-	if err := nebulaSign(context.Background(), cfg); err != nil {
+	if err := Sign(context.Background(), cfg); err != nil {
 		t.Fatalf("nebulaSign: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(varsDir,
@@ -210,9 +194,9 @@ func TestNebulaSignFetchesMissingPubOverSSH(t *testing.T) {
 func TestSignAllCancelledCtx(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := signAll(ctx, fakeCertScript(t, false),
-		signConfig{CaDir: caFixture(t), VarsDir: t.TempDir()},
-		[]signJob{{Hostname: "hub-a", Name: "hub-a", Pub: "UHViQQ=="}})
+	err := SignAll(ctx, fakeCertScript(t, false),
+		SignConfig{CaDir: caFixture(t), VarsDir: t.TempDir()},
+		[]SignJob{{Hostname: "hub-a", Name: "hub-a", Pub: "UHViQQ=="}})
 	if err == nil {
 		t.Fatal("cancelled ctx want error")
 	}
@@ -254,17 +238,17 @@ exit 0
 // non-zero and a verify that succeeds without producing a crt — both
 // abort with the job named and the tmp dir cleaned up.
 func TestSignAllStageFailures(t *testing.T) {
-	cfg := func(varsDir, caDir string) signConfig {
-		return signConfig{CaDir: caDir, VarsDir: varsDir, Duration: "8760h"}
+	cfg := func(varsDir, caDir string) SignConfig {
+		return SignConfig{CaDir: caDir, VarsDir: varsDir, Duration: "8760h"}
 	}
-	jobs := []signJob{{
+	jobs := []SignJob{{
 		Hostname: "hub-a", Name: "hub-a",
 		IPCIDR: "172.29.0.3/24", Subnets: "10.0.0.1/32", Pub: "UHViQQ==",
 	}}
 
 	t.Run("verify fails", func(t *testing.T) {
 		varsDir := t.TempDir()
-		err := signAll(context.Background(),
+		err := SignAll(context.Background(),
 			fakeCertMode(t, "verify-fails"), cfg(varsDir, caFixture(t)), jobs)
 		if err == nil || !strings.Contains(err.Error(),
 			"hub-a: nebula-cert verify") {
@@ -274,7 +258,7 @@ func TestSignAllStageFailures(t *testing.T) {
 
 	t.Run("crt missing after verify", func(t *testing.T) {
 		varsDir := t.TempDir()
-		err := signAll(context.Background(),
+		err := SignAll(context.Background(),
 			fakeCertMode(t, "no-crt"), cfg(varsDir, caFixture(t)), jobs)
 		if err == nil || !strings.Contains(err.Error(),
 			"hub-a: open") {
@@ -284,7 +268,7 @@ func TestSignAllStageFailures(t *testing.T) {
 
 	t.Run("tmp dir creation fails", func(t *testing.T) {
 		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
-		err := signAll(context.Background(),
+		err := SignAll(context.Background(),
 			fakeCertScript(t, false),
 			cfg(t.TempDir(), caFixture(t)), jobs)
 		if err == nil || !strings.Contains(err.Error(), "no such file") {
@@ -298,7 +282,7 @@ func TestSignAllStageFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = os.Chmod(varsDir, 0o755) }()
-		err := signAll(context.Background(),
+		err := SignAll(context.Background(),
 			fakeCertScript(t, false), cfg(varsDir, caFixture(t)), jobs)
 		if err == nil || !strings.Contains(err.Error(), "permission denied") {
 			t.Fatalf("err=%v", err)

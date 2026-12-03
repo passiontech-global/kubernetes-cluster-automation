@@ -50,10 +50,10 @@ func Cmd(ctx context.Context, args []string) int {
 	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
 	var exp, rem []string
 	if provided["expected-keys"] {
-		exp = splitCSV(*expected)
+		exp = opsx.SplitCSV(*expected)
 	}
 	if provided["removed-flags"] {
-		rem = splitCSV(*removed)
+		rem = opsx.SplitCSV(*removed)
 	}
 	return runCheck(ctx, k0sconfig.K0sDriftConfig{
 		ConfigFile:   *config,
@@ -72,8 +72,7 @@ func runCheck(ctx context.Context, cfg k0sconfig.K0sDriftConfig,
 	// The scan itself is a fast file read — honoring the signal ctx
 	// is an upfront cancellation gate.
 	if err := ctx.Err(); err != nil {
-		fmt.Fprintln(os.Stderr, "check-k0s-drift:", err)
-		return opsx.ExitRuntime
+		return opsx.Run("check-k0s-drift", func() error { return err })
 	}
 	scan := k0sconfig.ScanK0sDrift(cfg)
 	cfg = scan.Config // print the normalized (defaults-applied) paths
@@ -127,18 +126,4 @@ func runCheck(ctx context.Context, cfg k0sconfig.K0sDriftConfig,
 			cfg.ConfigFile, flag)
 	}
 	return opsx.ExitRuntime
-}
-
-// splitCSV splits a comma-separated flag value, trimming spaces and
-// dropping empty elements. Empty input yields an empty NON-nil
-// slice — callers distinguish "flag absent" (nil -> defaults) from
-// "flag provided empty" (empty set honored).
-func splitCSV(s string) []string {
-	out := []string{}
-	for p := range strings.SplitSeq(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
