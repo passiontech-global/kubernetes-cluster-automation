@@ -208,28 +208,33 @@ func TestCNIPMTUGuardCensusExcludesExternalIPAndHandlesIPv6Overhead(t *testing.T
 		if got := cniDFPayloadSize(tunnels, "fd00::2"); got != 1402 {
 			t.Fatalf("IPv6 payload=%d want 1402 (1450-48)", got)
 		}
+		if got := cniDFPayloadSize(tunnels, "::ffff:10.0.0.1"); got != 1402 {
+			t.Fatalf("IPv4-mapped IPv6 payload=%d want 1402 (1450-48)", got)
+		}
 		tiny := []cniTunnelDev{{name: "cilium_vxlan", mtu: 30, overhead: 50}}
 		if got := cniDFPayloadSize(tiny, "fd00::2"); got != 0 {
 			t.Fatalf("clamped IPv6 payload=%d want 0", got)
 		}
 	})
 
-	t.Run("df_probe_uses_48B_overhead_for_ipv6_peer", func(t *testing.T) {
-		e := fixture(t, nil)
-		e.n.cfg.NodeName = "worker-1"
-		e.n.cfg.CNIPMTUPeersFn = func(context.Context) []string {
-			return []string{"fd00::2"}
-		}
-		nhTestutil.WriteFile(t, filepath.Join(e.n.cfg.sysClassNet, "cilium_vxlan", "mtu"), "1450\n")
-		var gotArgs []string
-		e.n.cfg.runHostCmd = func(_ context.Context, argv []string) (string, error) {
-			gotArgs = argv
-			return "", nil
-		}
-		e.n.checkCNIPMTUGuard(context.Background())
-		joined := strings.Join(gotArgs, " ")
-		if !strings.Contains(joined, "-s 1402 fd00::2") {
-			t.Fatalf("expected IPv6 DF ping payload 1402, got %v", gotArgs)
+	t.Run("df_probe_uses_48B_overhead_for_ipv6_and_v4mapped_peer", func(t *testing.T) {
+		for _, peer := range []string{"fd00::2", "::ffff:10.0.0.1"} {
+			e := fixture(t, nil)
+			e.n.cfg.NodeName = "worker-1"
+			e.n.cfg.CNIPMTUPeersFn = func(context.Context) []string {
+				return []string{peer}
+			}
+			nhTestutil.WriteFile(t, filepath.Join(e.n.cfg.sysClassNet, "cilium_vxlan", "mtu"), "1450\n")
+			var gotArgs []string
+			e.n.cfg.runHostCmd = func(_ context.Context, argv []string) (string, error) {
+				gotArgs = argv
+				return "", nil
+			}
+			e.n.checkCNIPMTUGuard(context.Background())
+			joined := strings.Join(gotArgs, " ")
+			if !strings.Contains(joined, "-s 1402 "+peer) {
+				t.Fatalf("peer=%s: expected IPv6 DF ping payload 1402, got %v", peer, gotArgs)
+			}
 		}
 	})
 }

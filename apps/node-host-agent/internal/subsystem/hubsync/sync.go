@@ -69,6 +69,7 @@ type syncOutcome struct {
 	unitDrifted       bool
 	restarted         bool
 	hostconfigEnabled bool
+	invocationID      string
 }
 
 // planTargetSync builds the pure local sync plan for t without touching
@@ -191,15 +192,21 @@ func (s *Syncer) syncAndVerifyTargetWithOutcome(ctx context.Context, t Target, t
 	if err != nil {
 		return out, err
 	}
-	restarted, unitUpdated, err := s.reconcileServiceWithOutcome(tctx, conn, t, plan.svc, unitText, art.remoteUnitSum, art.binaryUpdated, staleRunning, staleChecked)
+	restarted, unitUpdated, invocationID, err := s.reconcileServiceWithOutcome(tctx, conn, t, plan.svc, unitText, art.remoteUnitSum, art.binaryUpdated, staleRunning, staleChecked)
 	out.restarted = restarted
 	out.unitUpdated = unitUpdated
 	out.unitDrifted = unitUpdated
+	out.invocationID = invocationID
 	if err != nil {
 		return out, err
 	}
 	if verifyAfterUpdate && (out.binaryUpdated || out.varsUpdated || out.unitUpdated || out.restarted) {
-		if verr := verifyTargetOnConn(tctx, conn, plan.svc, out.hostconfigEnabled, false); verr != nil {
+		if verr := verifyTargetOnConn(tctx, conn, plan.svc, out.hostconfigEnabled, false, canaryVerifyExpect{
+			restarted:           out.restarted,
+			preSoakInvocationID: out.invocationID,
+			localSum:            localSum,
+			remoteBinary:        cfg.RemoteBinary,
+		}); verr != nil {
 			return out, verr
 		}
 	}
@@ -385,8 +392,9 @@ func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProb
 
 // reconcileServiceWithOutcome writes the systemd unit on drift, runs daemon-reload,
 // checks for a stale running process when not already probed, applies
-// enable+restart or enable --now, and reports whether a restart or unit update occurred.
-func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t Target, svc, unit, remoteUnitSum string, binaryUpdated, staleRunning, staleChecked bool) (restarted, unitUpdated bool, err error) {
+// enable+restart or enable --now, and reports whether a restart or unit update occurred
+// along with the post-restart systemd InvocationID when restarted.
+func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t Target, svc, unit, remoteUnitSum string, binaryUpdated, staleRunning, staleChecked bool) (restarted, unitUpdated bool, invocationID string, err error) {
 	cfg := s.cfg
 	freshUnit := remoteUnitSum == ""
 	unitSum := sha256.Sum256([]byte(unit))
@@ -394,18 +402,18 @@ func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t T
 	if unitChanged {
 		if err := putAtomic(ctx, conn, cfg.UnitPath,
 			bytes.NewReader([]byte(unit)), "0644"); err != nil {
-			return false, false, err
+			return false, false, "", err
 		}
 		cfg.Log.Info("hubsync: systemd unit updated",
 			"target", t.Name, "path", cfg.UnitPath)
 		if _, err := conn.Run(ctx, "systemctl daemon-reload"); err != nil {
-			return false, !freshUnit, err
+			return false, !freshUnit, "", err
 		}
 	}
 	if !binaryUpdated && !unitChanged && !staleChecked {
 		staleRunning, err = isRunningProcessStale(ctx, conn, svc, cfg.RemoteBinary, cfg.UnitPath)
 		if err != nil {
-			return false, unitChanged && !freshUnit, err
+			return false, unitChanged && !freshUnit, "", err
 		}
 	}
 	unitUpdated = unitChanged && !freshUnit
@@ -421,10 +429,13 @@ func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t T
 	}
 	if doRestart {
 		if _, err := conn.Run(ctx, "systemctl enable "+fsx.ShellQuote(svc)); err != nil {
-			return false, unitUpdated, err
+			return false, unitUpdated, "", err
 		}
 		if _, err := conn.Run(ctx, "systemctl restart "+fsx.ShellQuote(svc)); err != nil {
-			return false, unitUpdated, err
+			return false, unitUpdated, "", err
+		}
+		if invOut, invErr := conn.Run(ctx, "systemctl show -p InvocationID --value "+fsx.ShellQuote(svc)); invErr == nil {
+			invocationID = cleanInvocationID(invOut)
 		}
 		if staleRunning && !realUpdate {
 			s.stampStaleRestart(t.Name)
@@ -433,12 +444,12 @@ func (s *Syncer) reconcileServiceWithOutcome(ctx context.Context, conn Conn, t T
 		}
 		cfg.Log.Info("hubsync: service restarted after update",
 			"target", t.Name, "unit", svc, "stale_running", staleRunning)
-		return true, unitUpdated, nil
+		return true, unitUpdated, invocationID, nil
 	}
 	if _, err := conn.Run(ctx, "systemctl enable --now "+fsx.ShellQuote(svc)); err != nil {
-		return false, unitUpdated, err
+		return false, unitUpdated, "", err
 	}
-	return false, unitUpdated, nil
+	return false, unitUpdated, "", nil
 }
 
 func (s *Syncer) staleRestartCooling(target string) bool {

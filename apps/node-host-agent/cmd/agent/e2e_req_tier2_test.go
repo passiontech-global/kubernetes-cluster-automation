@@ -989,6 +989,34 @@ exit 0
 				return nil
 			})
 		})
+
+		t.Run("KinedbLowFreeRatioSkipsBackup", func(t *testing.T) {
+			t.Parallel()
+			sb := newReqSandbox(t, map[string]string{
+				"NODE_HOST_AGENT_ENABLE_KINEDB":          "true",
+				"NODE_HOST_AGENT_KINEDB_BACKUP_INTERVAL": "6h",
+				"NHA_E2E_STATFS_FREE_RATIO":              "0.10",
+			})
+			backupDir := filepath.Join(sb.hostroot, "var", "backups", "kine")
+			envFile := filepath.Join(sb.hostroot, "opt", "apps", "postgres", ".env")
+			_ = os.WriteFile(envFile, []byte("POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\n"), 0o600)
+			installFakeRuntimeForKinedb(t, sb, false, false, 0)
+
+			ra := startReqAgent(t, bin, sb.envSlice())
+			defer ra.stopAndWait(t)
+
+			eventually(t, 6*time.Second, 100*time.Millisecond, "kinedb cycle runs under low-disk override", func() error {
+				v, ok := parseMetricValue(ra.scrapeMetrics(t), "node_host_agent_kinedb_cycles_total")
+				if !ok || v < 1 {
+					return fmt.Errorf("kinedb cycles ok=%v v=%v", ok, v)
+				}
+				return nil
+			})
+			dumps, _ := filepath.Glob(filepath.Join(backupDir, "kine-*.dump"))
+			if len(dumps) != 0 {
+				t.Fatalf("backup created despite low-free override: %v", dumps)
+			}
+		})
 	})
 
 	t.Run("F13_CgroupThrottleBoundary", func(t *testing.T) {

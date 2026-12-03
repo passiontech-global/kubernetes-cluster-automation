@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -968,4 +969,371 @@ func (w *failSecondDialWrapper) Dial(ctx context.Context, t Target) (Conn, error
 		}
 	}
 	return w.fakeDialer.Dial(ctx, t)
+}
+
+func TestJournalProbeScriptUsesInvocationIDAndFallbacks(t *testing.T) {
+	script := journalProbeScript("node-host-agent.service")
+	if strings.Contains(script, "ActiveEnterTimestamp") {
+		t.Fatalf("journalProbeScript must not use ActiveEnterTimestamp: %s", script)
+	}
+	if !strings.Contains(script, "_SYSTEMD_INVOCATION_ID") {
+		t.Fatalf("journalProbeScript missing _SYSTEMD_INVOCATION_ID: %s", script)
+	}
+
+	runProbe := func(t *testing.T, inv, execMainTS, journalLines string) (argsLog, out string) {
+		t.Helper()
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(dir, "journalctl.args")
+		systemctl := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" -p InvocationID "*) printf '%%s\n' %q ;;
+  *" -p ExecMainStartTimestamp "*) printf '%%s\n' %q ;;
+esac
+`, inv, execMainTS)
+		journalctl := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" > %q
+cat <<'EOF'
+%s
+EOF
+`, logPath, journalLines)
+		if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(systemctl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(journalctl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script)
+		cmd.Env = []string{"PATH=" + binDir + ":" + os.Getenv("PATH")}
+		rawOut, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("journalProbeScript failed: %v\n%s", err, string(rawOut))
+		}
+		logged, _ := os.ReadFile(logPath)
+		return strings.TrimSpace(string(logged)), string(rawOut)
+	}
+
+	t.Run("invocation_id_captures_t0_starting_line", func(t *testing.T) {
+		journal := strings.Join([]string{
+			`time=2026-12-03T18:00:00Z level=INFO msg="starting node-host-agent" off=["hostconfig"]`,
+			`time=2026-12-03T18:00:01Z level=INFO msg="listening" addr=127.0.0.1:9117`,
+		}, "\n")
+		args, out := runProbe(t, "abc123def456", "Thu 2026-12-03 18:00:02 UTC", journal)
+		if !strings.Contains(args, "_SYSTEMD_INVOCATION_ID=abc123def456") {
+			t.Fatalf("journalctl args=%q want _SYSTEMD_INVOCATION_ID=abc123def456", args)
+		}
+		if !strings.Contains(out, "starting node-host-agent") {
+			t.Fatalf("missing t=0 starting line in probe output:\n%s", out)
+		}
+		if err := verifyCanaryJournal(out, true); err != nil {
+			t.Fatalf("verifyCanaryJournal rejected captured hostconfig-off startup line: %v", err)
+		}
+	})
+
+	t.Run("fallback_to_ExecMainStartTimestamp_when_invocation_empty", func(t *testing.T) {
+		args, _ := runProbe(t, "00000000000000000000000000000000", "2026-12-03 18:00:00 UTC", "")
+		if !strings.Contains(args, "--since 2026-12-03 18:00:00 UTC") {
+			t.Fatalf("expected ExecMainStartTimestamp fallback, got args=%q", args)
+		}
+	})
+
+	t.Run("fallback_to_2_minutes_ago_when_both_empty", func(t *testing.T) {
+		args, _ := runProbe(t, "", "", "")
+		if !strings.Contains(args, "--since 2 minutes ago") {
+			t.Fatalf("expected 2 minutes ago fallback, got args=%q", args)
+		}
+	})
+}
+
+func TestCanaryMidSoakRestartChangedInvocationOrRollbackTripsBreaker(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		preInv      string
+		runtimeOut  string
+		rollbackBin bool
+		wantErrPart string
+	}{
+		{
+			name:        "nrestarts_nonzero",
+			preInv:      "inv-1111",
+			runtimeOut:  "nrestarts=1\ninv=inv-1111\nexe=/usr/local/bin/node-host-agent\n",
+			wantErrPart: "NRestarts=1",
+		},
+		{
+			name:        "invocation_id_changed",
+			preInv:      "inv-1111",
+			runtimeOut:  "nrestarts=0\ninv=inv-2222\nexe=/usr/local/bin/node-host-agent\n",
+			wantErrPart: "invocation ID changed",
+		},
+		{
+			name:        "running_exe_sha256_mismatch_rollback",
+			preInv:      "inv-1111",
+			runtimeOut:  "nrestarts=0\ninv=inv-1111\nexe=/usr/local/bin/node-host-agent\nexe_sum=" + sha256Hex([]byte("old-prev-bin")) + "\n",
+			wantErrPart: "possible rollback",
+		},
+		{
+			name:        "ondisk_binary_rolled_back_to_prev",
+			preInv:      "inv-1111",
+			runtimeOut:  "nrestarts=0\ninv=inv-1111\nexe=/usr/local/bin/node-host-agent (deleted)\n",
+			rollbackBin: true,
+			wantErrPart: "unlinked binary",
+		},
+		{
+			name:        "ondisk_bin_sum_mismatch",
+			preInv:      "inv-1111",
+			runtimeOut:  "nrestarts=0\ninv=inv-1111\nexe=/usr/local/bin/node-host-agent\nbin_sum=" + sha256Hex([]byte("old-prev-bin")) + "\n",
+			wantErrPart: "possible rollback",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			varsDir := makeCanaryVarsDir(t, false)
+			dialer := newFakeDialer()
+			fc1 := newFakeConn()
+			fc1.seedFile("/usr/local/bin/node-host-agent", []byte("old-prev-bin"))
+			fc1.runHook = func(cmd string) (string, error) {
+				switch {
+				case strings.Contains(cmd, "systemctl show -p InvocationID --value 'node-host-agent.service'"):
+					return tc.preInv + "\n", nil
+				case strings.Contains(cmd, "NRestarts"):
+					if tc.rollbackBin {
+						fc1.files["/usr/local/bin/node-host-agent"] = []byte("old-prev-bin")
+					}
+					return tc.runtimeOut, nil
+				case strings.Contains(cmd, "systemctl is-active"):
+					return "active\n", nil
+				case strings.Contains(cmd, "/readyz"):
+					return "200\n", nil
+				case strings.Contains(cmd, "_SYSTEMD_INVOCATION_ID"):
+					return `msg="hostconfig: cycle done" errors=0`, nil
+				default:
+					fc1.mu.Unlock()
+					defer fc1.mu.Lock()
+					saved := fc1.runHook
+					fc1.runHook = nil
+					out, err := fc1.Run(context.Background(), cmd)
+					fc1.runHook = saved
+					return out, err
+				}
+			}
+			dialer.conns["10.0.1.1"] = fc1
+			for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+				fc := newFakeConn()
+				installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+				dialer.conns[ip] = fc
+			}
+
+			cs := newClientsetWithSecret()
+			binBytes := []byte("bad-midsoak-v2")
+			localSum := sha256Hex(binBytes)
+			cfg := testConfig(t, cs, dialer, binBytes)
+			cfg.VarsDir = varsDir
+			cfg.CanaryMode = envx.ModeOn
+			cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+
+			reg := prometheus.NewRegistry()
+			s, err := New(cfg, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdLease(s)
+			s.Cycle(context.Background())
+
+			for _, ip := range dialer.dials() {
+				if ip != "10.0.1.1" {
+					t.Fatalf("target %s dialed despite %s failure: %v", ip, tc.name, dialer.dials())
+				}
+			}
+			halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+			if halted[labelKey("sha256", localSum)] != 1 {
+				t.Fatalf("expected rollout_halted=1, got %v", halted)
+			}
+			leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := leaseObj.Annotations[breakerReasonAnnotationKey]; !strings.Contains(got, tc.wantErrPart) {
+				t.Fatalf("breaker reason=%q want substring %q", got, tc.wantErrPart)
+			}
+		})
+	}
+}
+
+func TestCanaryPreUploadTransientErrorAfterUpgradeDoesNotTripBreaker(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	cs := newClientsetWithSecret()
+
+	// Cycle 1: steady pod converges v1 cleanly.
+	binV1 := []byte("good-v1")
+	d1 := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		d1.conns[ip] = fc
+	}
+	cfg := testConfig(t, cs, d1, binV1)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+	reg := prometheus.NewRegistry()
+	s, err := New(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+	if s.lastConvergedSum != sha256Hex(binV1) {
+		t.Fatalf("lastConvergedSum=%q want %q", s.lastConvergedSum, sha256Hex(binV1))
+	}
+
+	// Hub upgrades to v2, and Canary-1 suffers a transient pre-upload SSH dial timeout.
+	binV2 := []byte("good-v2")
+	if err := os.WriteFile(s.cfg.LocalBinary, binV2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d1.err = map[string]error{"10.0.1.1": errors.New("ssh dial timeout")}
+	s.Cycle(context.Background())
+
+	sumV2 := sha256Hex(binV2)
+	halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+	if halted[labelKey("sha256", sumV2)] != 0 {
+		t.Fatalf("pre-upload SSH timeout falsely tripped breaker: %v", halted)
+	}
+	leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	if err == nil && leaseObj.Annotations[breakerAnnotationKey] != "" {
+		t.Fatalf("breaker annotation unexpectedly set: %v", leaseObj.Annotations)
+	}
+
+	// Next cycle when Canary-1 recovers: rollout completes cleanly.
+	delete(d1.err, "10.0.1.1")
+	s.Cycle(context.Background())
+	if cur, ok := d1.conns["10.0.1.1"].fileContent("/usr/local/bin/node-host-agent"); !ok || string(cur) != "good-v2" {
+		t.Fatalf("canary did not converge to v2 after recovery: ok=%v cur=%q", ok, string(cur))
+	}
+}
+
+func TestCanarySkippedAPILBUpdatesLastVarsFPWhenTailConverges(t *testing.T) {
+	varsDir := t.TempDir()
+	for k, v := range map[string]string{
+		"defaults.yaml": "interdc_ssh_default_user: root\n",
+		"cluster.yaml": "node_exporter_extra_hosts: []\n" +
+			"api_lb_guard_vms:\n  - name: api-lb\n    ip: \"10.0.3.1\"\n    hubsync_canary: true\n",
+		"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.3.2\"\n  agent: false\n",
+	} {
+		if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	binBytes := []byte("steady-bin")
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.3.1", "10.0.3.2"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+
+	// Start with guard secret present for Cycle 1.
+	cs := newClientsetWithSecret()
+	cfg := testConfig(t, cs, dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	var soaks int
+	cfg.SleepFn = func(context.Context, time.Duration) error {
+		soaks++
+		return nil
+	}
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+	soaks = 0
+
+	// Vars change, and guard secret disappears so api-lb canary is skipped (!guardOK).
+	if err := os.WriteFile(filepath.Join(varsDir, "defaults.yaml"), []byte("interdc_ssh_default_user: root\n# v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.CoreV1().Secrets(s.cfg.SecretNamespace).Delete(context.Background(), s.cfg.SecretName, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cycle 2: api-lb skipped, ctrl-01 tail converges + soaks once, and lastVarsFP updates.
+	s.Cycle(context.Background())
+	if soaks != 1 {
+		t.Fatalf("Cycle 2 soaks=%d want 1 (ctrl-01 InterDC tail)", soaks)
+	}
+	wantFP := localVarsFingerprint(varsDir, s.cfg.NebulaCertsDir)
+	if s.lastVarsFP != wantFP {
+		t.Fatalf("lastVarsFP=%q want %q after tail converged", s.lastVarsFP, wantFP)
+	}
+	if s.lastConvergedSum != sha256Hex(binBytes) {
+		t.Fatalf("lastConvergedSum=%q want %q after tail converged", s.lastConvergedSum, sha256Hex(binBytes))
+	}
+
+	// Cycle 3: guard secret still absent, vars unchanged -> must NOT re-soak ctrl-01!
+	soaks = 0
+	s.Cycle(context.Background())
+	if soaks != 0 {
+		t.Fatalf("Cycle 3 re-soaked ctrl-01 (%d times) because lastVarsFP stayed stale", soaks)
+	}
+}
+
+func TestCanaryCycleCapturesHostconfigOffViaInvocationID(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	binBytes := []byte("bin-hostconfig-off")
+	dialer := newFakeDialer()
+	fc1 := newFakeConn()
+	fc1.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin"))
+	fc1.runHook = func(cmd string) (string, error) {
+		switch {
+		case strings.Contains(cmd, "systemctl show -p InvocationID --value 'node-host-agent.service'"):
+			return "inv-hostconfig-off\n", nil
+		case strings.Contains(cmd, "NRestarts"):
+			return "nrestarts=0\ninv=inv-hostconfig-off\nexe=/usr/local/bin/node-host-agent\n", nil
+		case strings.Contains(cmd, "systemctl is-active"):
+			return "active\n", nil
+		case strings.Contains(cmd, "/readyz"):
+			return "200\n", nil
+		case strings.Contains(cmd, "_SYSTEMD_INVOCATION_ID"):
+			return `time=2026-12-03T18:00:00Z level=INFO msg="starting node-host-agent" off=["hostconfig"]`, nil
+		default:
+			fc1.mu.Unlock()
+			defer fc1.mu.Lock()
+			saved := fc1.runHook
+			fc1.runHook = nil
+			out, err := fc1.Run(context.Background(), cmd)
+			fc1.runHook = saved
+			return out, err
+		}
+	}
+	dialer.conns["10.0.1.1"] = fc1
+	for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+
+	cfg := testConfig(t, newClientsetWithSecret(), dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	wantDials := []string{"10.0.1.1", "10.0.1.1", "10.0.1.2", "10.0.1.3"}
+	if got := dialer.dials(); !slices.Equal(got, wantDials) {
+		t.Fatalf("dials=%v want %v (canary should pass when _SYSTEMD_INVOCATION_ID captures starting off=[hostconfig])", got, wantDials)
+	}
 }

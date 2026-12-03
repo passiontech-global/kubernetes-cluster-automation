@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -340,7 +341,7 @@ func (n *NetHealth) runCNIPMTUDFProbe(ctx context.Context, st *cniPMTUState, tun
 
 func cniDFPayloadSize(tunnels []cniTunnelDev, target string) int {
 	overhead := 28 // 20B IPv4 + 8B ICMP
-	if ip := net.ParseIP(target); ip != nil && ip.To4() == nil {
+	if addr, err := netip.ParseAddr(target); err == nil && addr.Is6() {
 		overhead = 48 // 40B IPv6 + 8B ICMPv6
 	}
 	minMTU := 0

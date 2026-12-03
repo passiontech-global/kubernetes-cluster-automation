@@ -240,6 +240,7 @@ func newReqSandbox(t *testing.T, overrides map[string]string) *reqSandbox {
 		"NODE_HOST_AGENT_NETFILTER_GUARD_LOCK_PATH":  filepath.Join(sb.runDir, "xtables.lock"),
 		"NODE_HOST_AGENT_CILIUM_SOCKET":              filepath.Join(sb.runDir, "cilium.sock"),
 		"NODE_HOST_AGENT_LATCH_INTERVAL":             "24h",
+		"NHA_E2E_STATFS_FREE_RATIO":                  "0.80",
 		"NODE_HOST_AGENT_ENABLE_SWEEPER":             "false",
 		"NODE_HOST_AGENT_ENABLE_CONCOURSE_CACHE":     "false",
 		"NODE_HOST_AGENT_ENABLE_APIPROBER":           "false",

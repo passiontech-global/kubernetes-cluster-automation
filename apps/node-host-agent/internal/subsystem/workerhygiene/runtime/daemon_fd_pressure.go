@@ -210,6 +210,10 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 }
 
 func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st procfs.Stat, hasStat bool) string {
+	var (
+		argv     []string
+		readArgv bool
+	)
 	for _, d := range watchedFDsDaemons {
 		if comm != d.comm {
 			continue
@@ -217,10 +221,13 @@ func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st proc
 		if d.cmdlineArg == "" {
 			return d.name
 		}
-		if !hasStat {
-			st, hasStat = c.d.Proc.Stat(pid)
+		if !readArgv {
+			if !hasStat {
+				st, hasStat = c.d.Proc.Stat(pid)
+			}
+			argv = c.d.Proc.CmdlineIfUnblocked(pid, st, hasStat)
+			readArgv = true
 		}
-		argv := c.d.Proc.CmdlineIfUnblocked(pid, st, hasStat)
 		if len(argv) > 1 && argv[1] == d.cmdlineArg {
 			return d.name
 		}

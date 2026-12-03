@@ -51,6 +51,7 @@ func sharedE2EBinary(t *testing.T) string {
 		e2eBinDir = dir
 		e2eBinPath = filepath.Join(dir, "node-host-agent")
 		cmd := exec.CommandContext(context.Background(), "go", "build",
+			"-tags=e2etest",
 			"-ldflags=-X main.version="+e2eVersion,
 			"-o", e2eBinPath, ".")
 		cmd.Env = os.Environ()

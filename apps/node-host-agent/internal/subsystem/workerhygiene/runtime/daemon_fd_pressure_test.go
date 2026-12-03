@@ -205,3 +205,28 @@ func TestDaemonFDPressureSkipsDAndZStateK0sWithoutReadingCmdline(t *testing.T) {
 		})
 	}
 }
+
+func TestDaemonFDPressureMatchesK0sControllerWithHoistedCmdline(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+
+	seedProcDaemonFDs(t, e.ProcDir, 404, "k0s", []string{"/usr/local/bin/k0s", "controller"}, 100, makeTargets(90, "socket:[1]"))
+	statLine := "404 (k0s) S 1 404 404 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"
+	if err := os.WriteFile(filepath.Join(e.ProcDir, "404", "stat"), []byte(statLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{404} },
+		PidsOK:       func() bool { return true },
+	}
+	for range 3 {
+		chk.Run(context.Background(), ce)
+	}
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("expected state-daemon-fd-pressure latch for k0scontroller")
+	}
+	if logs := e.LogLines(t); !strings.Contains(logs, "k0scontroller") {
+		t.Fatalf("expected k0scontroller in STATE-ENTER log, got:\n%s", logs)
+	}
+}

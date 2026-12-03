@@ -388,8 +388,13 @@ func (w *wiring) descriptors() []Descriptor {
 						coord = w.coordOnce(cs)
 					}
 				}
-				return std(w, controllerhygiene.EnvDeps{Deps: w.Deps, Coord: coord},
-					controllerhygiene.ConfigFromEnv, controllerhygiene.New)
+				cfg := controllerhygiene.ConfigFromEnv(controllerhygiene.EnvDeps{Deps: w.Deps, Coord: coord})
+				if ratio, ok := testStatFSFreeRatio(); ok {
+					const total int64 = 100 << 30
+					free := int64(ratio * float64(total))
+					cfg.StatFSFn = func(string) (int64, int64, error) { return free, total, nil }
+				}
+				return subsOf(controllerhygiene.New(cfg, w.reg))
 			},
 		},
 		// hostconfig: declarative host converger.
@@ -453,8 +458,11 @@ func (w *wiring) descriptors() []Descriptor {
 				return kinedb.Detect(w.HostRoot, w.VarsDir)
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
-				return std(w, kinedb.EnvDeps{Deps: w.Deps},
-					kinedb.ConfigFromEnv, kinedb.New)
+				cfg := kinedb.ConfigFromEnv(kinedb.EnvDeps{Deps: w.Deps})
+				if ratio, ok := testStatFSFreeRatio(); ok {
+					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
+				}
+				return subsOf(kinedb.New(cfg, w.reg))
 			},
 		},
 	}

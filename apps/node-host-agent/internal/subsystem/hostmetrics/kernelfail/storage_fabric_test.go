@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -457,6 +458,48 @@ func TestDMMultipathDegradedAndOrphanRBD(t *testing.T) {
 		}
 		if !ref["10"] {
 			t.Fatal("rbd10 should match /dev/rbd10 in vol_data.json")
+		}
+	})
+
+	t.Run("rbd_partitioned_mountinfo_and_symlink_boundary", func(t *testing.T) {
+		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Partitioned /dev/rbd1p1 and /dev/rbd10p2 in mountinfo (with non-matching maj:min).
+		mi := strings.Join([]string{
+			"50 1 259:1 / /var/lib/kubelet/pods/p1/volumes/kubernetes.io~csi/vol1/mount rw - ext4 /dev/rbd1p1 rw",
+			"51 1 259:2 / /var/lib/kubelet/pods/p2/volumes/kubernetes.io~csi/vol2/mount rw - ext4 /dev/rbd10p2 rw",
+		}, "\n") + "\n"
+		if err := os.WriteFile(f.r.deps.MountinfoFile, []byte(mi), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Kubelet block volume symlinks: /dev/rbd2p1 and /dev/rbd20.
+		volTypeDir := filepath.Join(f.r.deps.KubeletPodsDir, "pod-2", "volumes", "kubernetes.io~csi")
+		if err := os.MkdirAll(volTypeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/rbd2p1", filepath.Join(volTypeDir, "pvc-2")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/rbd20", filepath.Join(volTypeDir, "pvc-20")); err != nil {
+			t.Fatal(err)
+		}
+
+		ref := f.r.collectReferencedRBDDevices([]string{"1", "2", "10", "20"})
+		for _, want := range []string{"1", "2", "10", "20"} {
+			if !ref[want] {
+				t.Fatalf("expected rbd%s to be referenced, got ref=%v", want, ref)
+			}
+		}
+		// Ensure rbd1 does NOT match /dev/rbd10p2 alone, and rbd2 does NOT match /dev/rbd20 alone.
+		if matchesRBDDeviceRef("/dev/rbd10p2", "1") {
+			t.Fatal("rbd1 falsely matched /dev/rbd10p2")
+		}
+		if matchesRBDDeviceRef("/dev/rbd20", "2") {
+			t.Fatal("rbd2 falsely matched /dev/rbd20")
 		}
 	})
 }

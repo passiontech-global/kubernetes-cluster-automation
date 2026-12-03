@@ -183,8 +183,8 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		skipped++
 	} else {
 		outcome, cerr := s.syncTargetWithOutcome(ctx, canary, token, ca, localSum)
-		drifted := outcome.binaryDrifted || outcome.varsDrifted || outcome.unitDrifted || varsFPChanged ||
-			(s.lastConvergedSum != "" && s.lastConvergedSum != localSum)
+		drifted := outcome.binaryUpdated || outcome.varsUpdated || outcome.unitUpdated || outcome.restarted ||
+			outcome.binaryDrifted || outcome.varsDrifted || outcome.unitDrifted
 		if cerr != nil {
 			s.cfg.Log.Error("hubsync: canary target converge failed",
 				"target", canary.Name, "ip", canary.IP, "error", cerr)
@@ -204,7 +204,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 			}
 		} else {
 			if outcome.binaryUpdated || outcome.varsUpdated || outcome.unitUpdated || outcome.restarted || varsFPChanged {
-				if verr := s.verifyCanary(ctx, canary, outcome.hostconfigEnabled); verr != nil {
+				if verr := s.verifyCanary(ctx, canary, outcome, localSum); verr != nil {
 					s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
 						"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
 						"halted_targets", len(ordered)-1, "error", verr)
@@ -238,6 +238,10 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 	skipped += s2
 	failed += f2
 	complete = comp2
+	if complete && converged > 0 && failed == 0 {
+		s.lastConvergedSum = localSum
+		s.lastVarsFP = varsFP
+	}
 	return
 }
 
@@ -264,7 +268,7 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 		}
 		out, cerr := s.syncAndVerifyTargetWithOutcome(ctx, t, token, ca, localSum, true)
 		if cerr == nil && t.InterDC && !interDCSoaked && (out.certsUpdated || out.varsUpdated || varsFPChanged) {
-			if verr := s.verifyCanary(ctx, t, out.hostconfigEnabled); verr != nil {
+			if verr := s.verifyCanary(ctx, t, out, localSum); verr != nil {
 				cerr = verr
 			} else {
 				interDCSoaked = true

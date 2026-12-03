@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	coordv1 "k8s.io/api/coordination/v1"
@@ -43,11 +44,93 @@ const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-t
 func journalProbeScript(svc string) string {
 	qSvc := fsx.ShellQuote(svc)
 	return fmt.Sprintf(
-		`since=$(systemctl show -p ActiveEnterTimestamp --value %s 2>/dev/null || true); `+
-			`{ if [ -n "$since" ]; then journalctl -u %s --since "$since" --no-pager; `+
-			`else journalctl -u %s --since '2 minutes ago' --no-pager; fi; } | `+
+		`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
+			`{ if [ -n "$inv" ] && [ "$inv" != "00000000000000000000000000000000" ]; then `+
+			`journalctl -u %s _SYSTEMD_INVOCATION_ID="$inv" --no-pager; `+
+			`else since=$(systemctl show -p ExecMainStartTimestamp --value %s 2>/dev/null || true); `+
+			`if [ -n "$since" ]; then journalctl -u %s --since "$since" --no-pager; `+
+			`else journalctl -u %s --since '2 minutes ago' --no-pager; fi; fi; } | `+
 			`grep -E 'panic:|fatal error:|level=FATAL|"level":"FATAL"|status=1/FAILURE|level=ERROR|"level":"ERROR"| ERROR |hostconfig: cycle done|starting node-host-agent' || true`,
-		qSvc, qSvc, qSvc)
+		qSvc, qSvc, qSvc, qSvc, qSvc)
+}
+
+func cleanInvocationID(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "00000000000000000000000000000000" {
+		return ""
+	}
+	return v
+}
+
+type canaryVerifyExpect struct {
+	restarted           bool
+	preSoakInvocationID string
+	localSum            string
+	remoteBinary        string
+}
+
+type canaryRuntimeProbe struct {
+	nRestarts    int
+	hasNRestarts bool
+	invocationID string
+	exe          string
+	exeSum       string
+	binSum       string
+}
+
+func canaryRuntimeProbeScript(svc, remoteBinary string) string {
+	qSvc := fsx.ShellQuote(svc)
+	qBin := fsx.ShellQuote(remoteBinary)
+	return fmt.Sprintf(
+		`nrestarts=$(systemctl show -p NRestarts --value %s 2>/dev/null || true); `+
+			`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
+			`pid=$(systemctl show -p MainPID --value %s 2>/dev/null || true); `+
+			`exe=""; exe_sum=""; `+
+			`if [ -n "$pid" ] && [ "$pid" != "0" ]; then `+
+			`exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true); `+
+			`exe_sum=$(sha256sum "/proc/$pid/exe" 2>/dev/null || true); `+
+			`fi; `+
+			`bin_sum=$(sha256sum %s 2>/dev/null || true); `+
+			`printf 'nrestarts=%%s\ninv=%%s\nexe=%%s\nexe_sum=%%s\nbin_sum=%%s\n' "$nrestarts" "$inv" "$exe" "$exe_sum" "$bin_sum"`,
+		qSvc, qSvc, qSvc, qBin)
+}
+
+func firstField(s string) string {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
+}
+
+func parseCanaryRuntimeProbe(out string) (canaryRuntimeProbe, error) {
+	var p canaryRuntimeProbe
+	for line := range strings.SplitSeq(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "nrestarts":
+			if v = strings.TrimSpace(v); v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					return p, fmt.Errorf("parse canary NRestarts %q: %w", v, err)
+				}
+				p.nRestarts = n
+				p.hasNRestarts = true
+			}
+		case "inv":
+			p.invocationID = cleanInvocationID(v)
+		case "exe":
+			p.exe = strings.TrimSpace(v)
+		case "exe_sum":
+			p.exeSum = firstField(v)
+		case "bin_sum":
+			p.binSum = firstField(v)
+		}
+	}
+	return p, nil
 }
 
 func parseHostconfigMode(val string) envx.Mode {
@@ -148,7 +231,7 @@ func localVarsFingerprint(varsDir, certsDir string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled bool) error {
+func (s *Syncer) verifyCanary(ctx context.Context, t Target, out syncOutcome, localSum string) error {
 	if err := s.cfg.SleepFn(ctx, s.cfg.CanarySoak); err != nil {
 		return fmt.Errorf("canary soak interrupted: %w", err)
 	}
@@ -170,10 +253,16 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled b
 	defer func() { _ = conn.Close() }()
 
 	svc := unitName(s.cfg.UnitPath)
+	hostconfigEnabled := out.hostconfigEnabled
 	if envOut, envErr := conn.Run(vctx, "systemctl show -p Environment --value "+fsx.ShellQuote(svc)); envErr == nil && strings.TrimSpace(envOut) != "" {
 		hostconfigEnabled = resolveHostconfigFromEnv(hostconfigEnabled, envOut)
 	}
-	return verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true)
+	return verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true, canaryVerifyExpect{
+		restarted:           out.restarted,
+		preSoakInvocationID: out.invocationID,
+		localSum:            localSum,
+		remoteBinary:        s.cfg.RemoteBinary,
+	})
 }
 
 func resolveHostconfigFromEnv(fallback bool, envOut string) bool {
@@ -200,13 +289,54 @@ func resolveHostconfigFromEnv(fallback bool, envOut string) bool {
 	}
 }
 
-func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEnabled, requireHostconfigCycle bool) error {
+func verifyCanaryRuntime(ctx context.Context, conn Conn, svc string, expect canaryVerifyExpect) error {
+	runtimeOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(canaryRuntimeProbeScript(svc, expect.remoteBinary)))
+	if err != nil {
+		return fmt.Errorf("canary runtime probe failed: %w", err)
+	}
+	probe, err := parseCanaryRuntimeProbe(runtimeOut)
+	if err != nil {
+		return err
+	}
+	if expect.restarted && probe.hasNRestarts && probe.nRestarts > 0 {
+		return fmt.Errorf("canary service restarted mid-soak (NRestarts=%d)", probe.nRestarts)
+	}
+	if expect.preSoakInvocationID != "" && probe.invocationID != expect.preSoakInvocationID {
+		return fmt.Errorf("canary invocation ID changed mid-soak: got %q want %q", probe.invocationID, expect.preSoakInvocationID)
+	}
+	if strings.HasSuffix(probe.exe, " (deleted)") {
+		return fmt.Errorf("canary running unlinked binary %q (possible rollback)", probe.exe)
+	}
+	if expect.localSum != "" && probe.exeSum != "" && probe.exeSum != expect.localSum {
+		return fmt.Errorf("canary running binary sha256=%q want %q (possible rollback)", probe.exeSum, expect.localSum)
+	}
+	if expect.localSum != "" && expect.remoteBinary != "" {
+		binSum := probe.binSum
+		if binSum == "" {
+			sums, serr := remoteSHA256All(ctx, conn, []string{expect.remoteBinary})
+			if serr != nil {
+				return fmt.Errorf("canary remote binary hash probe failed: %w", serr)
+			}
+			binSum = sums[expect.remoteBinary]
+		}
+		if binSum != expect.localSum {
+			return fmt.Errorf("canary remote binary sha256=%q want %q (possible rollback)", binSum, expect.localSum)
+		}
+	}
+	return nil
+}
+
+func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEnabled, requireHostconfigCycle bool, expect canaryVerifyExpect) error {
 	activeOut, err := conn.Run(ctx, "systemctl is-active "+fsx.ShellQuote(svc))
 	if err != nil {
 		return fmt.Errorf("canary systemctl is-active failed: %w (%s)", err, strings.TrimSpace(activeOut))
 	}
 	if got := strings.TrimSpace(activeOut); got != "active" {
 		return fmt.Errorf("canary service state=%q, want active", got)
+	}
+
+	if err := verifyCanaryRuntime(ctx, conn, svc, expect); err != nil {
+		return err
 	}
 
 	readyOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(readyzProbeScript))

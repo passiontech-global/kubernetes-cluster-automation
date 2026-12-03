@@ -639,7 +639,7 @@ func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
 		if sep > 0 && sep+2 < len(f) {
 			src := f[sep+2]
 			for _, id := range devIDs {
-				if src == "/dev/rbd"+id || strings.HasSuffix(src, "/rbd"+id) {
+				if matchesRBDDeviceRef(src, id) {
 					ref[id] = true
 				}
 			}
@@ -670,7 +670,7 @@ func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
 						vPath := filepath.Join(volBase, vt.Name(), v.Name())
 						if target, lerr := os.Readlink(vPath); lerr == nil {
 							for _, id := range devIDs {
-								if strings.HasSuffix(target, "/rbd"+id) {
+								if matchesRBDDeviceRef(target, id) {
 									ref[id] = true
 								}
 							}
@@ -689,6 +689,33 @@ func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
 		}
 	}
 	return ref
+}
+
+// matchesRBDDeviceRef checks whether a device path ends with "/rbd<id>" or
+// a partition suffix "/rbd<id>p<digits>" so partitioned "/dev/rbd1p1"
+// matches id="1" while "/dev/rbd10" and "/dev/rbd10p1" do not.
+func matchesRBDDeviceRef(path, id string) bool {
+	if id == "" {
+		return false
+	}
+	needle := "/rbd" + id
+	idx := strings.LastIndex(path, needle)
+	if idx < 0 {
+		return false
+	}
+	tail := path[idx+len(needle):]
+	if tail == "" {
+		return true
+	}
+	if tail[0] != 'p' || len(tail) < 2 {
+		return false
+	}
+	for i := 1; i < len(tail); i++ {
+		if tail[i] < '0' || tail[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // containsRBDDevicePath checks for "/dev/rbd<id>" at a non-digit boundary so
