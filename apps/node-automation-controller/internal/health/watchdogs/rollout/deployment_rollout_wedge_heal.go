@@ -195,6 +195,18 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			"deployment", ns+"/"+name)
 		return false, nil
 	}
+	if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, d, "nudge-deployment-rollout", now) {
+		kube.ReleaseWorkloadKey(ctx, wKey)
+		p.RefundGrant(ctx, now)
+		return false, nil
+	}
+	if !p.FluxPatchGate(ctx, "deployment", d, CheckNameDeploymentRolloutWedge+":"+ns+"/"+name, now) {
+		kube.ReleaseWorkloadKey(ctx, wKey)
+		p.RefundGrant(ctx, now)
+		log.Info("SKIP: rollout wedge nudge — Flux Heal-Revert Loop",
+			"deployment", ns+"/"+name)
+		return false, nil
+	}
 	patch := kube.RestartTemplatePatch(now)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            p.CS,
@@ -202,8 +214,6 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		Action:        "nudge-deployment-rollout",
 		Now:           now,
 		Policy:        p.Policy,
-		FluxKind:      "deployment",
-		FluxKey:       CheckNameDeploymentRolloutWedge + ":" + ns + "/" + name,
 		BudgetGranted: true,
 	}, func(ctx context.Context) error {
 		_, perr := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
