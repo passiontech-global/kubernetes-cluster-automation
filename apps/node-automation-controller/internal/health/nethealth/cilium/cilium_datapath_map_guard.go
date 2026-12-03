@@ -19,26 +19,20 @@ import (
 	"regexp"
 
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
-
-// ciliumDatapathMapCheck is the cilium datapath-degradation watchdog.
-type ciliumDatapathMapCheck struct {
-	*probefw.Deps
-
-	// emitted is the emitted-gauge ledger — a reason that stops
-	// breaching gets its series deleted rather than pinning stale.
-	emitted state.GaugeLedger[string]
-}
 
 // NewCiliumDatapathMapGuardCheck builds the
 // cilium-datapath-map-guard check.
 func NewCiliumDatapathMapGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumDatapathMapCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumDatapathMapGuard,
+		Gauge:     ciliumDatapathDegradedGauge,
+		WhyPrefix: "cilium datapath degraded: ",
+		Run:       runCiliumDatapathMapGuard,
+	})
 }
 
 const CheckNameCiliumDatapathMapGuard = "cilium-datapath-map-guard"
@@ -83,19 +77,16 @@ func init() {
 		ciliumDatapathDegradedGauge)
 }
 
-// checkCiliumDatapathMap runs each signature query against
+// runCiliumDatapathMapGuard runs each signature query against
 // Prometheus. A query failure is inconclusive, not clear — the
 // reason's last-verdict tuple is carried forward so one scrape flap
 // cannot flap a live degraded series off (the carry-forward contract
 // every emitted-gauge check holds).
-func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	var rep probefw.SweepReport
-	last := p.emitted.Last()
+func runCiliumDatapathMapGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	last := sc.Last()
 
-	if !ciliumClusterPresent(ctx, p.Deps) {
-		return rep.Result(&p.emitted, ciliumDatapathDegradedGauge.DeleteLabelValues,
-			"cilium datapath degraded: ", ", ")
+	if !ciliumClusterPresent(ctx, sc.Deps) {
+		return sc.Finish()
 	}
 
 	// cilium_drop_count_total serves TWO signatures — merged into
@@ -116,7 +107,7 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 		Query:    `sum by (node, reason) (rate(cilium_drop_count_total{reason=~"Invalid identity|Unknown L3 target address|(?i).*\\b(nat|snat|ct|conntrack)\\b.*"}[5m]))`,
 		Optional: true,
 	})
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: queries,
 		Limit:   4,
 	})
@@ -126,50 +117,47 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 			epErr = errors.New("prometheus unconfigured")
 		}
 		for _, q := range ciliumDatapathQueries {
-			rep.InfraErr(epErr)
+			sc.Report.InfraErr(epErr)
 			if lv, held := last[q.reason]; held {
-				rep.Carry(q.reason, lv)
+				sc.Report.Carry(q.reason, lv)
 			}
 		}
 		for _, reason := range []string{"invalid_identity_drops", "nat_ct_map_exhaustion"} {
-			rep.InfraErr(epErr)
+			sc.Report.InfraErr(epErr)
 			if lv, held := last[reason]; held {
-				rep.Carry(reason, lv)
+				sc.Report.Carry(reason, lv)
 			}
 		}
-		p.checkPodAPIServerBlackhole(ctx, log, last, &rep)
-		return rep.Result(&p.emitted, ciliumDatapathDegradedGauge.DeleteLabelValues,
-			"cilium datapath degraded: ", ", ")
+		checkPodAPIServerBlackhole(ctx, sc, last)
+		return sc.Finish()
 	}
 
 	for i, q := range ciliumDatapathQueries {
 		res := sw.At(i)
 		if res.Err != nil {
-			log.Info("WARN: cilium datapath query failed — signature inconclusive",
+			sc.Log.Info("WARN: cilium datapath query failed — signature inconclusive",
 				"reason", q.reason, "error", res.Err)
-			rep.InfraErr(res.Err)
+			sc.Report.InfraErr(res.Err)
 			if lv, held := last[q.reason]; held {
-				rep.Carry(q.reason, lv)
+				sc.Report.Carry(q.reason, lv)
 			}
 			continue
 		}
 		if len(res.Samples) == 0 {
 			continue
 		}
-		rep.Emit(ciliumDatapathDegradedGauge, q.reason,
-			[]string{q.reason},
-			fmt.Sprintf("%s (%s)", q.reason, q.desc))
+		sc.Emit(q.reason, []string{q.reason}, fmt.Sprintf("%s (%s)", q.reason, q.desc))
 	}
 
 	dropRes := sw.At(len(ciliumDatapathQueries))
 	dropSeries, dropErr := dropRes.Samples, dropRes.Err
 	if dropErr != nil {
 		for _, reason := range []string{"invalid_identity_drops", "nat_ct_map_exhaustion"} {
-			log.Info("WARN: cilium datapath query failed — signature inconclusive",
+			sc.Log.Info("WARN: cilium datapath query failed — signature inconclusive",
 				"reason", reason, "error", dropErr)
-			rep.InfraErr(dropErr)
+			sc.Report.InfraErr(dropErr)
 			if lv, held := last[reason]; held {
-				rep.Carry(reason, lv)
+				sc.Report.Carry(reason, lv)
 			}
 		}
 	} else {
@@ -188,17 +176,14 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 		if identityTotal > 1 {
-			rep.Emit(ciliumDatapathDegradedGauge, "invalid_identity_drops",
-				[]string{"invalid_identity_drops"},
+			sc.Emit("invalid_identity_drops", []string{"invalid_identity_drops"},
 				"invalid_identity_drops (drops from stale ipcache identities)")
 		}
 		if natBreached {
-			rep.Emit(ciliumDatapathDegradedGauge, "nat_ct_map_exhaustion",
-				[]string{"nat_ct_map_exhaustion"},
+			sc.Emit("nat_ct_map_exhaustion", []string{"nat_ct_map_exhaustion"},
 				"nat_ct_map_exhaustion (drops from NAT/CT map exhaustion (SNAT port or conntrack table full))")
 		}
 	}
-	p.checkPodAPIServerBlackhole(ctx, log, last, &rep)
-	return rep.Result(&p.emitted, ciliumDatapathDegradedGauge.DeleteLabelValues,
-		"cilium datapath degraded: ", ", ")
+	checkPodAPIServerBlackhole(ctx, sc, last)
+	return sc.Finish()
 }

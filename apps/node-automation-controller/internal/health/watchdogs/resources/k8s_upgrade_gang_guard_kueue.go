@@ -73,13 +73,13 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 				})
 			}
 
-			pending, _, _ := unstructured.NestedInt64(cq.Object, "status", "pendingWorkloads")
-			admitted, _, _ := unstructured.NestedInt64(cq.Object, "status", "admittedWorkloads")
+			pending, _ := kube.NestedInt64(cq.Object, "status", "pendingWorkloads")
+			admitted, _ := kube.NestedInt64(cq.Object, "status", "admittedWorkloads")
 			if pending > 0 && admitted == 0 {
 				fsKey := "kueue-cohort/" + name
 				liveFirstSeen[fsKey] = true
 				if probefw.Persisted(&c.firstSeen, fsKey, now, kueueCohortStarveMinAge, log) {
-					cohort, _, _ := unstructured.NestedString(cq.Object, "spec", "cohort")
+					cohort, _ := kube.NestedString(cq.Object, "spec", "cohort")
 					out = append(out, upgradeGangFinding{
 						apiVersion: cqAPIVer,
 						kind:       "ClusterQueue",
@@ -113,7 +113,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 			if lq.GetDeletionTimestamp() != nil {
 				continue
 			}
-			refCQ, _, _ := unstructured.NestedString(lq.Object, "spec", "clusterQueue")
+			refCQ, _ := kube.NestedString(lq.Object, "spec", "clusterQueue")
 			if refCQ != "" && !liveCQs[refCQ] {
 				out = append(out, upgradeGangFinding{
 					apiVersion: lqAPIVer,

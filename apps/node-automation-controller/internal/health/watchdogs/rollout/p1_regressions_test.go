@@ -49,9 +49,9 @@ func TestCreditRefundsOn403AcrossRolloutWatchdogs(t *testing.T) {
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, now)
-		chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+		chk := NewSchedulingGateWedgeGuardCheck(p)
 
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 		if ok, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, p.Dyn, "sibling", now); !ok {
 			t.Fatal("scheduling_gate_wedge_guard leaked fleet budget grant on 403 patch")
 		}

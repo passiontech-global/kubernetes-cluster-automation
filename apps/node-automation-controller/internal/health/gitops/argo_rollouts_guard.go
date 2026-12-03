@@ -164,8 +164,8 @@ func (c *argoRollGuardCheck) scanRollouts(
 		}
 
 		phase, _ := kube.NestedString(r.Object, "status", "phase")
-		aborted, _, _ := unstructured.NestedBool(r.Object, "status", "abort")
-		paused, _, _ := unstructured.NestedBool(r.Object, "spec", "paused")
+		aborted, _ := kube.NestedBool(r.Object, "status", "abort")
+		paused, _ := kube.NestedBool(r.Object, "spec", "paused")
 
 		switch {
 		case strings.EqualFold(phase, "Degraded") || aborted || strings.EqualFold(phase, "Aborting"):
@@ -212,7 +212,7 @@ func argoRollConditionSince(r *unstructured.Unstructured, typesWanted ...string)
 }
 
 func argoRollPausedSince(r *unstructured.Unstructured) time.Time {
-	raw, found, _ := unstructured.NestedSlice(r.Object, "status", "pauseConditions")
+	raw, found := kube.NestedSlice(r.Object, "status", "pauseConditions")
 	if found {
 		for _, item := range raw {
 			m, ok := item.(map[string]any)

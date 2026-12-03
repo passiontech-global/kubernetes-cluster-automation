@@ -69,8 +69,8 @@ func TestCiliumPodAPIServerBlackholeMinorityHeals(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewCiliumDatapathMapGuardCheck(p)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("sustained pod->apiserver blackhole must fail the check")
 	}
@@ -99,7 +99,7 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			ciliumAgentPod("w1", 2*time.Hour),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
+		chk := NewCiliumDatapathMapGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -123,7 +123,7 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			ciliumAgentPod("w1", 2*time.Hour),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
+		chk := NewCiliumDatapathMapGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -146,7 +146,7 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			ciliumAgentPod("w3", 2*time.Hour),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
+		chk := NewCiliumDatapathMapGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -167,7 +167,7 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			blackholeWorker("w3", 0, ""),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
+		chk := NewCiliumDatapathMapGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		res := probetest.Drive(t, t.Context(), p, chk)

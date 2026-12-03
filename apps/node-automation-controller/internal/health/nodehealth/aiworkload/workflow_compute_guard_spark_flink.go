@@ -76,8 +76,8 @@ func (c *wfCompGuardCheck) evaluateSparks(
 			continue
 		}
 		ns, name := app.GetNamespace(), app.GetName()
-		appState, _, _ := unstructured.NestedString(app.Object, "status", "applicationState", "state")
-		appID, _, _ := unstructured.NestedString(app.Object, "status", "sparkApplicationId")
+		appState, _ := kube.NestedString(app.Object, "status", "applicationState", "state")
+		appID, _ := kube.NestedString(app.Object, "status", "sparkApplicationId")
 		crTerminal := wfCompIsSparkTerminalState(appState)
 
 		var driverPod *corev1.Pod
@@ -153,8 +153,8 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			continue
 		}
 		ns, name := fd.GetNamespace(), fd.GetName()
-		jmStatus, _, _ := unstructured.NestedString(fd.Object, "status", "jobManagerDeploymentStatus")
-		jobState, _, _ := unstructured.NestedString(fd.Object, "status", "jobStatus", "state")
+		jmStatus, _ := kube.NestedString(fd.Object, "status", "jobManagerDeploymentStatus")
+		jobState, _ := kube.NestedString(fd.Object, "status", "jobStatus", "state")
 
 		var jmPod *corev1.Pod
 		var tmPods []*corev1.Pod
@@ -205,7 +205,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 		}
 
-		if errStr, ok, _ := unstructured.NestedString(fd.Object, "status", "error"); ok &&
+		if errStr, ok := kube.NestedString(fd.Object, "status", "error"); ok &&
 			strings.Contains(strings.ToLower(errStr), "checkpoint") {
 			findings = append(findings, wfCompFinding{
 				apiVersion: cmp.Or(fd.GetAPIVersion(), apiVer),
@@ -358,13 +358,13 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 		return apierrors.IsNotFound(err)
 	}
 	if !cand.isFlink {
-		st, _, _ := unstructured.NestedString(cr.Object, "status", "applicationState", "state")
+		st, _ := kube.NestedString(cr.Object, "status", "applicationState", "state")
 		if wfCompIsSparkTerminalState(st) {
 			return true
 		}
 	} else {
-		jmStatus, _, _ := unstructured.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
-		jobState, _, _ := unstructured.NestedString(cr.Object, "status", "jobStatus", "state")
+		jmStatus, _ := kube.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
+		jobState, _ := kube.NestedString(cr.Object, "status", "jobStatus", "state")
 		if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 			return true
 		}
@@ -407,7 +407,7 @@ func wfCompIsFlinkJMOrJobDead(jmStatus, jobState string) bool {
 }
 
 func wfCompSparkOrphanSince(app *unstructured.Unstructured, driver *corev1.Pod, ex *corev1.Pod) time.Time {
-	if s, ok, _ := unstructured.NestedString(app.Object, "status", "terminationTime"); ok && s != "" {
+	if s, ok := kube.NestedString(app.Object, "status", "terminationTime"); ok && s != "" {
 		if t, err := time.Parse(time.RFC3339, s); err == nil {
 			return t
 		}

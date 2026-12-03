@@ -13,35 +13,29 @@ import (
 	"strconv"
 
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const ciliumBPFMapPressureDefault = 0.85
 
-// ciliumBPFMapPressureCheck is the cilium BPF map pressure watchdog.
-type ciliumBPFMapPressureCheck struct {
-	*probefw.Deps
-
-	threshold float64
-
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale value (zero value usable; the serial sweep needs no
-	// lock).
-	emitted state.GaugeLedger[string]
-}
-
 // NewCiliumBPFMapPressureCheck builds the cilium-bpf-map-pressure check.
 func NewCiliumBPFMapPressureCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumBPFMapPressureCheck{
-		Deps:      d,
-		threshold: envx.GetenvFloat("CILIUM_BPF_MAP_PRESSURE_THRESHOLD", ciliumBPFMapPressureDefault),
+	threshold := envx.GetenvFloat("CILIUM_BPF_MAP_PRESSURE_THRESHOLD", ciliumBPFMapPressureDefault)
+	if threshold <= 0 {
+		threshold = ciliumBPFMapPressureDefault
 	}
+	thresholdStr := strconv.FormatFloat(threshold, 'f', -1, 64)
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumBPFMapPressure,
+		Gauge:     ciliumBPFMapPressureGauge,
+		WhyPrefix: fmt.Sprintf("cilium_bpf_map_pressure>%s: ", thresholdStr),
+		Run: func(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+			return runCiliumBPFMapPressure(ctx, sc, thresholdStr)
+		},
+	})
 }
 
 const (
@@ -67,21 +61,12 @@ func init() {
 // Prometheus-unreachable is inconclusive (http-content-check already
 // owns Prometheus liveness) — the check passes with a WARN, never a
 // false FAIL.
-func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	threshold := p.threshold
-	if threshold <= 0 {
-		threshold = ciliumBPFMapPressureDefault
+func runCiliumBPFMapPressure(ctx context.Context, sc *probefw.SweepContext, thresholdStr string) probefw.Result {
+	if !ciliumClusterPresent(ctx, sc.Deps) {
+		return sc.Finish()
 	}
-	var rep probefw.SweepReport
-	if !ciliumClusterPresent(ctx, p.Deps) {
-		return rep.Result(&p.emitted, ciliumBPFMapPressureGauge.DeleteLabelValues,
-			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
-				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
-	}
-	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` +
-		strconv.FormatFloat(threshold, 'f', -1, 64)
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` + thresholdStr
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "bpf_map_pressure", Query: query}},
 	})
 	if sw.Skipped() {
@@ -89,25 +74,23 @@ func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
 		if epErr == nil {
 			epErr = errors.New("prometheus unconfigured")
 		}
-		log.Info("WARN: cilium bpf map pressure endpoint unavailable — check inconclusive",
+		sc.Log.Info("WARN: cilium bpf map pressure endpoint unavailable — check inconclusive",
 			"error", epErr)
-		rep.InfraErr(fmt.Errorf("cilium bpf map pressure endpoint: %w", epErr))
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
+		sc.Report.InfraErr(fmt.Errorf("cilium bpf map pressure endpoint: %w", epErr))
+		for k, lv := range sc.Last() {
+			sc.Report.Carry(k, lv)
 		}
-		return rep.Result(&p.emitted, ciliumBPFMapPressureGauge.DeleteLabelValues,
-			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
-				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
+		return sc.Finish()
 	}
 	if !sw.OK() {
-		log.Info("WARN: cilium bpf map pressure query failed — check inconclusive",
+		sc.Log.Info("WARN: cilium bpf map pressure query failed — check inconclusive",
 			"error", sw.Err)
 		// Inconclusive, not clean: carry the held series AND report
 		// the infra error — Pass:true here would claim healthy while
 		// a red gauge stays live.
-		rep.InfraErr(fmt.Errorf("cilium bpf map pressure query: %w", sw.Err))
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
+		sc.Report.InfraErr(fmt.Errorf("cilium bpf map pressure query: %w", sw.Err))
+		for k, lv := range sc.Last() {
+			sc.Report.Carry(k, lv)
 		}
 	} else {
 		for _, s := range sw.At(0).Samples {
@@ -119,12 +102,9 @@ func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
 			if node == "" || mapName == "" {
 				continue
 			}
-			rep.Set(ciliumBPFMapPressureGauge, s.Value, node+"/"+mapName,
-				[]string{node, mapName})
-			rep.Find(fmt.Sprintf("%s/%s=%.2f", node, mapName, s.Value))
+			sc.Set(s.Value, node+"/"+mapName, node, mapName)
+			sc.Report.Find(fmt.Sprintf("%s/%s=%.2f", node, mapName, s.Value))
 		}
 	}
-	return rep.Result(&p.emitted, ciliumBPFMapPressureGauge.DeleteLabelValues,
-		fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
-			strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
+	return sc.Finish()
 }

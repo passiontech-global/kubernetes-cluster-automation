@@ -188,7 +188,7 @@ func TestPromEndpoint(t *testing.T) {
 		// construction-time resolution exists to guarantee.
 		d := NewDeps("", nil, nil, nil, Config{HTTPContent: HTTPContentConfig{
 			URL: "http://ignored/path"}})
-		got, err := d.PromEndpoint()
+		got, err := d.PromEndpointCtx(t.Context())
 		if err != nil || got != "http://prom.internal:9090/api/v1/query" {
 			t.Fatalf("PromEndpoint = (%q,%v)", got, err)
 		}
@@ -197,7 +197,7 @@ func TestPromEndpoint(t *testing.T) {
 		t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", "")
 		d := &Deps{Cfg: Config{HTTPContent: HTTPContentConfig{
 			URL: "http://prom:9090/-/healthy"}}}
-		got, err := d.PromEndpoint()
+		got, err := d.PromEndpointCtx(t.Context())
 		if err != nil || got != "http://prom:9090/api/v1/query" {
 			t.Fatalf("PromEndpoint = (%q,%v)", got, err)
 		}
@@ -208,7 +208,7 @@ func TestPromEndpoint(t *testing.T) {
 		t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", "")
 		d := &Deps{Cfg: Config{HTTPContent: HTTPContentConfig{
 			URL: "https://mon.example.com/prometheus/-/healthy"}}}
-		got, err := d.PromEndpoint()
+		got, err := d.PromEndpointCtx(t.Context())
 		if err != nil ||
 			got != "https://mon.example.com/prometheus/api/v1/query" {
 			t.Fatalf("PromEndpoint = (%q,%v)", got, err)
@@ -218,7 +218,7 @@ func TestPromEndpoint(t *testing.T) {
 		t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", "")
 		d := &Deps{Cfg: Config{HTTPContent: HTTPContentConfig{
 			URL: "no-scheme"}}}
-		if got, err := d.PromEndpoint(); err == nil {
+		if got, err := d.PromEndpointCtx(t.Context()); err == nil {
 			t.Fatalf("PromEndpoint = (%q,nil), want error", got)
 		}
 	})
@@ -276,12 +276,12 @@ func TestPromEndpointResolvedOnceAtConstruction(t *testing.T) {
 	d := NewDeps("", nil, nil, nil, Config{HTTPContent: HTTPContentConfig{
 		URL: "http://ignored/path"}})
 
-	if got, err := d.PromEndpoint(); err != nil ||
+	if got, err := d.PromEndpointCtx(t.Context()); err != nil ||
 		got != "http://prom.internal:9090/api/v1/query" {
 		t.Fatalf("NewDeps PromEndpoint = (%q,%v)", got, err)
 	}
 	t.Setenv("HEALTH_PROMETHEUS_QUERY_URL", "http://other:9090/api/v1/query")
-	if got, err := d.PromEndpoint(); err != nil ||
+	if got, err := d.PromEndpointCtx(t.Context()); err != nil ||
 		got != "http://prom.internal:9090/api/v1/query" {
 		t.Fatalf("endpoint re-resolved after construction = (%q,%v)", got, err)
 	}

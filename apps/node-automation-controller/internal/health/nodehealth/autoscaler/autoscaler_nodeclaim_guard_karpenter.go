@@ -117,8 +117,8 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 		if np.GetDeletionTimestamp() != nil {
 			continue
 		}
-		limits, _, _ := unstructured.NestedMap(np.Object, "spec", "limits")
-		resources, _, _ := unstructured.NestedMap(np.Object, "status", "resources")
+		limits, _ := kube.NestedMap(np.Object, "spec", "limits")
+		resources, _ := kube.NestedMap(np.Object, "status", "resources")
 		if len(limits) == 0 || len(resources) == 0 {
 			continue
 		}

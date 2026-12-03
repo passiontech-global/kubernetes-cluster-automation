@@ -205,8 +205,8 @@ func collectAPIServiceRef(u *unstructured.Unstructured, refs map[string]int32) {
 }
 
 func nestedInt32(obj map[string]any, fields ...string) (int32, bool) {
-	v, found, err := unstructured.NestedInt64(obj, fields...)
-	if err != nil || !found {
+	v, ok := kube.NestedInt64(obj, fields...)
+	if !ok {
 		return 0, false
 	}
 	return int32(v), true

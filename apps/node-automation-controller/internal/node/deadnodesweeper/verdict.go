@@ -354,25 +354,22 @@ func (s *deadNodeSweeper) hasRemediationCR(ctx context.Context, nodeName string,
 // CRs with no conditions yet (just created, status unreconciled) read
 // as not-fenced.
 func remediationCRSucceeded(cr *unstructured.Unstructured) bool {
-	conds, found, err := unstructured.NestedSlice(cr.Object,
-		"status", "conditions")
-	if err != nil || !found {
-		return false
-	}
+	exactKnown := false
+	exactSucceeded := false
 	suffixTrue := false
-	for _, c := range conds {
-		m, ok := c.(map[string]interface{})
-		if !ok {
-			continue
+	kube.ForEachCondition(cr.Object, func(c kube.Condition) bool {
+		if c.Type == "Succeeded" {
+			exactKnown = true
+			exactSucceeded = c.Status == "True"
+			return false
 		}
-		typ, _ := m["type"].(string)
-		status, _ := m["status"].(string)
-		if typ == "Succeeded" {
-			return status == "True"
-		}
-		if strings.HasSuffix(typ, "Succeeded") && status == "True" {
+		if strings.HasSuffix(c.Type, "Succeeded") && c.Status == "True" {
 			suffixTrue = true
 		}
+		return true
+	}, "status", "conditions")
+	if exactKnown {
+		return exactSucceeded
 	}
 	if cr.GetAnnotations()["remediation.medik8s.io/nhc-timed-out"] != "" {
 		return false

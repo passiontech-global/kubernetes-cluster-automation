@@ -32,7 +32,7 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(bm)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p)
 		chk := chkPSpotTermCoordGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
@@ -58,7 +58,7 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(awsN, gceN, azN)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p)
 		chk := chkPSpotTermCoordGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
@@ -122,7 +122,7 @@ func TestSpotTerminationCoordGuardStampsMaintenanceAndRecovers(t *testing.T) {
 	cs := fake.NewSimpleClientset(nTaint, nFresh, nLabel)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+	chk := NewSpotTerminationCoordGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -224,7 +224,7 @@ func TestSpotTerminationCoordGuardDryRun(t *testing.T) {
 	cs := fake.NewSimpleClientset(nOptOut, nForce)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+	chk := NewSpotTerminationCoordGuardCheck(p)
 
 	res := probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, chk)
 	if res.Pass {
@@ -306,7 +306,7 @@ func TestSpotTerminationCoordGuardConditionFreshness(t *testing.T) {
 	cs := fake.NewSimpleClientset(nStaleHB, nZero, nStaleTransition, nFreshHB, nFreshTransition)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+	chk := NewSpotTerminationCoordGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -362,7 +362,7 @@ func TestSpotTerminationCoordGuardAbsorbs403_404_409(t *testing.T) {
 			})
 			p := probetest.NewDeps(cs, probetest.OpDyn())
 			probetest.FreezeNow(p, base)
-			chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+			chk := NewSpotTerminationCoordGuardCheck(p)
 
 			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Infra != nil {

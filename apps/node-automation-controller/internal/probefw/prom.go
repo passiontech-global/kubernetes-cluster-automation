@@ -17,7 +17,7 @@ import (
 // http-content-check target's scheme://host, the same Prometheus
 // that check health-probes. The derivation reads Cfg, not env, so a
 // caller re-pointing Cfg (tests) keeps working.
-func (d *Deps) PromEndpoint() (string, error) {
+func (d *Deps) promEndpoint() (string, error) {
 	return promq.ResolveEndpoint(
 		d.promEndpointOverride, d.Cfg.HTTPContent.URL)
 }
@@ -37,7 +37,7 @@ var (
 // Cfg.HTTPContent verbatim with zero network probes.
 func (d *Deps) ObsTarget(ctx context.Context) (promq.ObsTarget, bool) {
 	if !d.Cfg.HTTPContent.AutoDetect || d.Cfg.HTTPContent.URLExplicit {
-		endpoint, _ := d.PromEndpoint()
+		endpoint, _ := d.promEndpoint()
 		return promq.ObsTarget{
 			Backend:      promq.DetectBackendFromURL(endpoint),
 			HealthURL:    d.Cfg.HTTPContent.URL,
@@ -66,7 +66,7 @@ func (d *Deps) ObsTarget(ctx context.Context) (promq.ObsTarget, bool) {
 // PromEndpointCtx resolves the /api/v1/query URL for ctx: an explicit
 // HEALTH_PROMETHEUS_QUERY_URL override wins verbatim, else when
 // auto-detection is active it uses ObsTarget(ctx), otherwise it falls
-// back to PromEndpoint() (returning errNoPromEndpoint when neither
+// back to promEndpoint() (returning errNoPromEndpoint when neither
 // override, auto-detect, nor any URL is configured).
 func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 	if d.promEndpointOverride != "" {
@@ -85,7 +85,7 @@ func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 	if !d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit && d.Cfg.HTTPContent.URL == "" {
 		return "", errNoPromEndpoint
 	}
-	return d.PromEndpoint()
+	return d.promEndpoint()
 }
 
 // PromBackend returns the detected observability backend for the sweep,

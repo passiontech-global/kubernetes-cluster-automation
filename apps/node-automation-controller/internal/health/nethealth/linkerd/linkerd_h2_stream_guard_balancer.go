@@ -340,15 +340,6 @@ func (p *linkerdH2StreamGuardCheck) scanOutboundBalancers(
 	pods []corev1.Pod, readyByOwner map[types.UID]int,
 	rep, balancerRep *probefw.SweepReport) {
 
-	// The balancer series only exists where a Prometheus endpoint
-	// resolves — same "no endpoint configured, skip" gate the other
-	// metrics-backed signals use (PromQuery would resolve-and-fail
-	// the same way, this just skips the noise).
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
-		p.carryBalancerEmitted(rep, balancerRep)
-		return
-	}
-
 	pendingSeries, readySeries, failfastSeries, ok := p.queryBalancerSeries(ctx, log)
 	if !ok {
 		p.carryBalancerEmitted(rep, balancerRep)

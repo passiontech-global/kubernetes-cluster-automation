@@ -210,7 +210,7 @@ func (d *Deps) IncError(ctx context.Context) {
 
 // Config holds the framework-wide sweep configuration: remote-call
 // timeouts, the HTTP/Prometheus target URL used by http-content-check
-// and Probefw.PromEndpoint, and the observability backend mode.
+// and PromEndpointCtx, and the observability backend mode.
 // Check-specific knobs live in the check packages themselves.
 type Config struct {
 	Timeouts       TimeoutsConfig

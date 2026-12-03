@@ -266,7 +266,7 @@ func (c *kubevirtGuardCheck) evaluateMigration(
 }
 
 func kubevirtMigrationSince(mig *unstructured.Unstructured) time.Time {
-	pts, found, _ := unstructured.NestedSlice(mig.Object, "status", "phaseTransitionTimestamps")
+	pts, found := kube.NestedSlice(mig.Object, "status", "phaseTransitionTimestamps")
 	var latest time.Time
 	if found {
 		for _, raw := range pts {

@@ -18,16 +18,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -50,29 +47,22 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(ingressNginxDetectedGauge)
 }
 
-type ingressNginxRetirementGuardCheck struct {
-	*probefw.Deps
-
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewIngressNginxRetirementGuardCheck constructs the ingress-nginx-retirement-guard check.
 func NewIngressNginxRetirementGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ingressNginxRetirementGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameIngressNginxRetirementGuard,
+		Gauge:         ingressNginxDetectedGauge,
+		WhyPrefix:     "ingress-nginx retirement detected: ",
+		EventCooldown: ingressNginxEventCooldown,
+		Run:           runIngressNginxRetirementGuard,
+	})
 }
 
-func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, ingressNginxEventCooldown)
-
-	pods, err := c.AllPods(ctx)
+func runIngressNginxRetirementGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-
-	var rep probefw.SweepReport
 
 	for i := range pods {
 		pod := &pods[i]
@@ -85,10 +75,10 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 			continue
 		}
 		key := "Pod/" + pod.Namespace + "/" + pod.Name
-		rep.Emit(ingressNginxDetectedGauge, key,
+		sc.Emit(key,
 			[]string{"Pod", pod.Namespace, pod.Name},
 			fmt.Sprintf("Pod/%s/%s", pod.Namespace, pod.Name))
-		c.emitRetirementEvent(ctx, log, now, pod.Namespace,
+		emitIngressNginxEvent(ctx, sc.Events, pod.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Pod",
@@ -105,15 +95,15 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 	classControllers := map[string]string{}
 	hasDefaultNginxClass := false
 
-	ics, err := c.AllIngressClasses(ctx)
+	ics, err := sc.Deps.AllIngressClasses(ctx)
 	icListOK := err == nil
 	if !icListOK {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("IngressClass list skipped", "error", err)
+			sc.Log.V(1).Info("IngressClass list skipped", "error", err)
 		} else {
-			rep.InfraErr(fmt.Errorf("list ingressclasses: %w", err))
+			sc.Report.InfraErr(fmt.Errorf("list ingressclasses: %w", err))
 		}
-		carryIngressNginxByKind(&rep, &c.emitted, "IngressClass")
+		carryIngressNginxByKind(sc, "IngressClass")
 	} else {
 		for i := range ics {
 			ic := &ics[i]
@@ -129,10 +119,10 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 				hasDefaultNginxClass = true
 			}
 			key := "IngressClass//" + ic.Name
-			rep.Emit(ingressNginxDetectedGauge, key,
+			sc.Emit(key,
 				[]string{"IngressClass", "", ic.Name},
 				"IngressClass/"+ic.Name)
-			c.emitRetirementEvent(ctx, log, now, "default",
+			emitIngressNginxEvent(ctx, sc.Events, "default",
 				corev1.ObjectReference{
 					APIVersion: networkingv1.SchemeGroupVersion.String(),
 					Kind:       "IngressClass",
@@ -145,14 +135,14 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
-	ings, err := c.AllIngresses(ctx)
+	ings, err := sc.Deps.AllIngresses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("Ingress list skipped", "error", err)
+			sc.Log.V(1).Info("Ingress list skipped", "error", err)
 		} else {
-			rep.InfraErr(fmt.Errorf("list ingresses: %w", err))
+			sc.Report.InfraErr(fmt.Errorf("list ingresses: %w", err))
 		}
-		carryIngressNginxByKind(&rep, &c.emitted, "Ingress")
+		carryIngressNginxByKind(sc, "Ingress")
 	} else {
 		var activeIngresses, emittedIngresses map[string]bool
 		if !icListOK {
@@ -174,10 +164,10 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 			if !icListOK {
 				emittedIngresses[key] = true
 			}
-			rep.Emit(ingressNginxDetectedGauge, key,
+			sc.Emit(key,
 				[]string{"Ingress", ing.Namespace, ing.Name},
 				key)
-			c.emitRetirementEvent(ctx, log, now, ing.Namespace,
+			emitIngressNginxEvent(ctx, sc.Events, ing.Namespace,
 				corev1.ObjectReference{
 					APIVersion: networkingv1.SchemeGroupVersion.String(),
 					Kind:       "Ingress",
@@ -190,18 +180,17 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 					ing.Namespace, ing.Name))
 		}
 		if !icListOK {
-			rep.CarryLedgerWhere(&c.emitted, "IngressClass list skipped", func(k string, lv []string) bool {
+			sc.CarryLedgerWhere("IngressClass list skipped", func(k string, lv []string) bool {
 				return len(lv) >= 1 && lv[0] == "Ingress" && activeIngresses[k] && !emittedIngresses[k]
 			})
 		}
 	}
 
-	return rep.Result(&c.emitted, ingressNginxDetectedGauge.DeleteLabelValues,
-		"ingress-nginx retirement detected: ", ", ")
+	return sc.Finish()
 }
 
-func carryIngressNginxByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	rep.CarryLedgerWhere(ledger, kind+" list skipped", func(_ string, lv []string) bool {
+func carryIngressNginxByKind(sc *probefw.SweepContext, kind string) {
+	sc.CarryLedgerWhere(kind+" list skipped", func(_ string, lv []string) bool {
 		return len(lv) >= 1 && lv[0] == kind
 	})
 }
@@ -253,20 +242,18 @@ func ingressTargetsNginx(
 	return hasDefaultNginxClass
 }
 
-func (c *ingressNginxRetirementGuardCheck) emitRetirementEvent(
+func emitIngressNginxEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	eventNS string,
 	regarding corev1.ObjectReference,
 	cooldownKey string,
 	note string,
 ) {
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, ingressNginxEventCooldown, now, kube.WarningEvent{
-		Namespace:         eventNS,
-		Regarding:         regarding,
-		Reason:            ingressNginxEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+	em.Emit(ctx, cooldownKey, kube.WarningEvent{
+		Namespace: eventNS,
+		Regarding: regarding,
+		Reason:    ingressNginxEventReason,
+		Note:      note,
 	})
 }

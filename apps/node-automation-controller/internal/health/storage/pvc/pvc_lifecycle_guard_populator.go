@@ -187,17 +187,17 @@ func isExternalVolumePopulatorRef(ref *corev1.TypedObjectReference) bool {
 }
 
 func volumePopulatorSourceKind(vp *unstructured.Unstructured) (group, kind string) {
-	if g, ok, _ := unstructured.NestedString(vp.Object, "sourceKind", "group"); ok {
+	if g, ok := kube.NestedString(vp.Object, "sourceKind", "group"); ok {
 		group = g
 	}
-	if k, ok, _ := unstructured.NestedString(vp.Object, "sourceKind", "kind"); ok {
+	if k, ok := kube.NestedString(vp.Object, "sourceKind", "kind"); ok {
 		kind = k
 	}
 	if kind != "" {
 		return group, kind
 	}
-	group, _, _ = unstructured.NestedString(vp.Object, "spec", "sourceKind", "group")
-	kind, _, _ = unstructured.NestedString(vp.Object, "spec", "sourceKind", "kind")
+	group, _ = kube.NestedString(vp.Object, "spec", "sourceKind", "group")
+	kind, _ = kube.NestedString(vp.Object, "spec", "sourceKind", "kind")
 	return group, kind
 }
 

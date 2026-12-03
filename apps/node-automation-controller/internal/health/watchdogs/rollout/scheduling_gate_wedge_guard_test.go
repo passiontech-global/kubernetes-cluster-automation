@@ -42,7 +42,7 @@ func TestSchedulingGateWedgeGuardDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(young, old)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	chk := NewSchedulingGateWedgeGuardCheck(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -100,7 +100,7 @@ func TestSchedulingGateWedgeGuardOptInHeal(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(unopted, opted, cordoned)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	chk := NewSchedulingGateWedgeGuardCheck(p)
 	probetest.FreezeNow(p, base)
 
 	// Under active maintenance hold -> no patch.
@@ -135,7 +135,7 @@ func TestSchedulingGateWedgeGuardListError(t *testing.T) {
 		return true, nil, errors.New("boom")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	chk := NewSchedulingGateWedgeGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on pod list failure, got %+v", res)

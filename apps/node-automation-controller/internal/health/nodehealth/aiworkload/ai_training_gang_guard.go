@@ -254,40 +254,33 @@ func aiGangIsInactive(kind string, obj *unstructured.Unstructured) bool {
 	if obj.GetDeletionTimestamp() != nil {
 		return true
 	}
-	if susp, found, _ := unstructured.NestedBool(obj.Object, "spec", "suspend"); found && susp {
+	if susp, ok := kube.NestedBool(obj.Object, "spec", "suspend"); ok && susp {
 		return true
 	}
 	if kind == "PyTorchJob" {
-		if susp, found, _ := unstructured.NestedBool(obj.Object, "spec", "runPolicy", "suspend"); found && susp {
+		if susp, ok := kube.NestedBool(obj.Object, "spec", "runPolicy", "suspend"); ok && susp {
 			return true
 		}
 	}
 	if kind == "RayCluster" {
-		if stateVal, found, _ := unstructured.NestedString(obj.Object, "status", "state"); found &&
+		if stateVal, ok := kube.NestedString(obj.Object, "status", "state"); ok &&
 			strings.EqualFold(strings.TrimSpace(stateVal), "suspended") {
 			return true
 		}
 	}
-	conds, found, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
-	if !found {
-		return false
-	}
-	for _, raw := range conds {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		ctype, _ := m["type"].(string)
-		cstatus, _ := m["status"].(string)
-		if cstatus != "True" {
-			continue
-		}
-		switch ctype {
-		case "Completed", "Succeeded", "Failed", "Suspended", "RayClusterSuspended":
+	inactive := false
+	kube.ForEachCondition(obj.Object, func(c kube.Condition) bool {
+		if c.Status != "True" {
 			return true
 		}
-	}
-	return false
+		switch c.Type {
+		case "Completed", "Succeeded", "Failed", "Suspended", "RayClusterSuspended":
+			inactive = true
+			return false
+		}
+		return true
+	}, "status", "conditions")
+	return inactive
 }
 
 func aiGangCorrelatePods(crs []aiGangCR, pods []corev1.Pod) map[string][]*corev1.Pod {

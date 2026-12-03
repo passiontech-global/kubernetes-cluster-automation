@@ -380,10 +380,10 @@ func ciliumEgressGWPolicyLabel(u *unstructured.Unstructured) string {
 
 func ciliumEgressGWExtractEntries(pol *unstructured.Unstructured) []ciliumEgressGWEntry {
 	var out []ciliumEgressGWEntry
-	if gwMap, ok, _ := unstructured.NestedMap(pol.Object, "spec", "egressGateway"); ok && len(gwMap) > 0 {
+	if gwMap, ok := kube.NestedMap(pol.Object, "spec", "egressGateway"); ok && len(gwMap) > 0 {
 		out = append(out, ciliumEgressGWParseEntry(gwMap))
 	}
-	if gwList, ok, _ := unstructured.NestedSlice(pol.Object, "spec", "egressGateways"); ok {
+	if gwList, ok := kube.NestedSlice(pol.Object, "spec", "egressGateways"); ok {
 		for _, item := range gwList {
 			if m, ok := item.(map[string]any); ok && len(m) > 0 {
 				out = append(out, ciliumEgressGWParseEntry(m))
@@ -470,7 +470,7 @@ func ciliumEgressGWNodeHasIP(
 	}
 	if cn != nil {
 		for _, path := range [][]string{{"spec", "addresses"}, {"status", "addresses"}} {
-			if addrs, ok, _ := unstructured.NestedSlice(cn.Object, path...); ok {
+			if addrs, ok := kube.NestedSlice(cn.Object, path...); ok {
 				for _, item := range addrs {
 					if m, ok := item.(map[string]any); ok {
 						if ip, _ := kube.NestedString(m, "ip"); strings.TrimSpace(ip) == egressIP {

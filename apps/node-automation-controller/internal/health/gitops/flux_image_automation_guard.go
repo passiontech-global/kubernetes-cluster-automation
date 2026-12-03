@@ -442,7 +442,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 }
 
 func fluxImgIsSuspended(obj *unstructured.Unstructured) bool {
-	s, _, _ := unstructured.NestedBool(obj.Object, "spec", "suspend")
+	s, _ := kube.NestedBool(obj.Object, "spec", "suspend")
 	return s
 }
 

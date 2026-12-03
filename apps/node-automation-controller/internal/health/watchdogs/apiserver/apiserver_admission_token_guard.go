@@ -21,11 +21,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -60,17 +58,17 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(apiserverAdmissionTokenAnomalyGauge)
 }
 
-type apiserverAdmissionTokenGuardCheck struct {
-	*probefw.Deps
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewAPIServerAdmissionTokenGuardCheck constructs the apiserver-admission-token-guard check.
 func NewAPIServerAdmissionTokenGuardCheck(d *probefw.Deps) probefw.Check {
-	return &apiserverAdmissionTokenGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameAPIServerAdmissionTokenGuard,
+		Gauge:           apiserverAdmissionTokenAnomalyGauge,
+		WhyPrefix:       "apiserver admission/token anomaly: ",
+		EventCooldown:   admissionTokenEventCooldown,
+		EventMaxSweep:   admissionTokenMaxEventsSweep,
+		FirstSeenMinAge: admissionTokenMinAge,
+		Run:             runAPIServerAdmissionTokenGuard,
+	})
 }
 
 type admissionTokenFinding struct {
@@ -79,12 +77,8 @@ type admissionTokenFinding struct {
 	value  float64
 }
 
-func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionTokenEventCooldown, admissionTokenMaxEventsSweep, cmp.Or(c.Name, CheckNameAPIServerAdmissionTokenGuard), now)
-
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+func runAPIServerAdmissionTokenGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "webhook_p99", Query: admissionWebhookP99Query},
 			{Name: "token_burst", Query: tokenRequestBurstQuery},
@@ -92,8 +86,8 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 		},
 	})
 	if !sw.OK() {
-		log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", sw.Err)
-		return c.carryForwardResult()
+		sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", sw.Err)
+		return sc.CarryFinish("prometheus unavailable")
 	}
 	webhookSamples := sw.At(0).Samples
 	tokenSamples := sw.At(1).Samples
@@ -135,23 +129,16 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 		addRaw(anomalyKindAPFRejected, target, s.Value)
 	}
 
-	var rep probefw.SweepReport
 	var findings []admissionTokenFinding
-	liveFirstSeen := map[string]bool{}
-
 	for _, f := range raw {
 		key := f.kind + "/" + f.target
-		liveFirstSeen[key] = true
-		if !probefw.Persisted(&c.firstSeen, key, now, admissionTokenMinAge, log) {
+		if !sc.Persisted(key) {
 			continue
 		}
-		rep.Emit(apiserverAdmissionTokenAnomalyGauge, key,
-			[]string{f.kind, f.target},
+		sc.Emit(key, []string{f.kind, f.target},
 			fmt.Sprintf("%s:%s (%.2f)", f.kind, f.target, f.value))
 		findings = append(findings, f)
 	}
-
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
 
 	slices.SortFunc(findings, func(a, b admissionTokenFinding) int {
 		if x := cmp.Compare(a.kind, b.kind); x != 0 {
@@ -160,20 +147,11 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 		return cmp.Compare(a.target, b.target)
 	})
 
-	c.emitEvents(ctx, em, findings)
-
-	return rep.Result(&c.emitted, apiserverAdmissionTokenAnomalyGauge.DeleteLabelValues,
-		"apiserver admission/token anomaly: ", ", ")
+	emitAdmissionTokenEvents(ctx, sc.Events, findings)
+	return sc.Finish()
 }
 
-func (c *apiserverAdmissionTokenGuardCheck) carryForwardResult() probefw.Result {
-	var rep probefw.SweepReport
-	rep.CarryLedger(&c.emitted, "prometheus unavailable")
-	return rep.Result(&c.emitted, apiserverAdmissionTokenAnomalyGauge.DeleteLabelValues,
-		"apiserver admission/token anomaly: ", ", ")
-}
-
-func (c *apiserverAdmissionTokenGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []admissionTokenFinding) {
+func emitAdmissionTokenEvents(ctx context.Context, em *kube.EventEmitter, findings []admissionTokenFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break

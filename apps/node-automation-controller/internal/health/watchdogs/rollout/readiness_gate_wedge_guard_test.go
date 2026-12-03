@@ -59,7 +59,7 @@ func TestReadinessGateWedgeGuardDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(wedged, healthy)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
+	chk := NewReadinessGateWedgeGuardCheck(p)
 
 	// Sweep 1: first-seen tracked, not yet 10m -> pass, no gauge.
 	probetest.FreezeNow(p, base)
@@ -143,7 +143,7 @@ func TestReadinessGateWedgeGuardOptInHealAndGates(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
+	chk := NewReadinessGateWedgeGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -203,7 +203,7 @@ func TestReadinessGateWedgeGuardListError(t *testing.T) {
 		return true, nil, errors.New("boom")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
+	chk := NewReadinessGateWedgeGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on pod list failure, got %+v", res)

@@ -63,9 +63,9 @@ func TestRootCADriftGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
+		chk := NewRootCADriftGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS when all active namespaces match, got %+v", res)
 		}
@@ -86,9 +86,9 @@ func TestRootCADriftGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
+		chk := NewRootCADriftGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL on missing namespace, got %+v", res)
@@ -111,7 +111,7 @@ func TestRootCADriftGuard(t *testing.T) {
 		// without re-listing cluster ConfigMaps.
 		actionsBeforeCarry := len(cs.Actions())
 		probetest.FreezeNow(p, now.Add(rootCAMissingMinAge+time.Second))
-		resCarry := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		resCarry := probetest.Drive(t, context.Background(), p, chk)
 		if resCarry.Pass || !strings.Contains(resCarry.Why, "old-missing (missing)") {
 			t.Fatalf("inter-cadence carry should preserve old-missing failure, got %+v", resCarry)
 		}
@@ -125,7 +125,7 @@ func TestRootCADriftGuard(t *testing.T) {
 		bn.CreationTimestamp = metav1.NewTime(now.Add(probefw.HeavyScanInterval - 30*time.Second))
 		_, _ = cs.CoreV1().Namespaces().Update(context.Background(), bn, metav1.UpdateOptions{})
 		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval))
-		res2 := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res2 := probetest.Drive(t, context.Background(), p, chk)
 
 		if res2.Pass {
 			t.Fatalf("expected FAIL after 2m window, got %+v", res2)
@@ -175,9 +175,9 @@ func TestRootCADriftGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
+		chk := NewRootCADriftGuardCheck(p)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
+		sctx := probetest.SweepCtx(context.Background(), p)
 		if res := chk.Run(sctx); !res.Pass {
 			t.Fatalf("mid-rotation mismatch must pass inside 2m window: %+v", res)
 		}
@@ -185,7 +185,7 @@ func TestRootCADriftGuard(t *testing.T) {
 		// ConfigMap converges before next 30m heavy scan -> rotation completes quietly.
 		_, _ = cs.CoreV1().ConfigMaps("rotating").Update(context.Background(), rootCAConfigMap("rotating", refCA), metav1.UpdateOptions{})
 		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval))
-		if res := probetest.Drive(t, context.Background(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, context.Background(), p, chk); !res.Pass {
 			t.Fatalf("converged namespace must pass: %+v", res)
 		}
 	})
@@ -193,9 +193,9 @@ func TestRootCADriftGuard(t *testing.T) {
 	t.Run("missing kube-system/kube-root-ca.crt gracefully skips and passes", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(rootCANamespace("apps", corev1.NamespaceActive, time.Hour, now))
 		p := rootCATestProber(t, cs, now)
-		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
+		chk := NewRootCADriftGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected graceful PASS when kube-system/kube-root-ca.crt absent, got %+v", res)
 		}
@@ -214,11 +214,11 @@ func TestRootCADriftGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
+		chk := NewRootCADriftGuardCheck(p)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
+		sctx := probetest.SweepCtx(context.Background(), p)
 		// Prime the shared namespace snapshot before concurrent readers + Run.
-		if _, err := chk.AllNamespaces(sctx); err != nil {
+		if _, err := p.AllNamespaces(sctx); err != nil {
 			t.Fatalf("prime AllNamespaces: %v", err)
 		}
 
@@ -235,7 +235,7 @@ func TestRootCADriftGuard(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				nss, err := chk.AllNamespaces(sctx)
+				nss, err := p.AllNamespaces(sctx)
 				if err != nil {
 					t.Errorf("AllNamespaces: %v", err)
 					return

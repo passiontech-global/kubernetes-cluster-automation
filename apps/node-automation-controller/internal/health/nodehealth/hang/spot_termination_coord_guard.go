@@ -34,12 +34,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -72,35 +70,26 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(spotTermActiveGauge)
 }
 
-type spotTermCoordGuardCheck struct {
-	*probefw.Deps
-
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewSpotTerminationCoordGuardCheck constructs the spot-termination-coord-guard check.
 func NewSpotTerminationCoordGuardCheck(d *probefw.Deps) probefw.Check {
-	return &spotTermCoordGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSpotTerminationCoordGuard,
+		Gauge:         spotTermActiveGauge,
+		WhyPrefix:     "spot termination active: ",
+		EventCooldown: spotTermEventCooldown,
+		Run:           runSpotTerminationCoordGuard,
+	})
 }
 
-func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, spotTermEventCooldown)
+func runSpotTerminationCoordGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSpotTerminationCoordGuard)
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
-		var rep probefw.SweepReport
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "node list forbidden (403)")
-			return rep.Result(&c.emitted, spotTermActiveGauge.DeleteLabelValues,
-				"spot termination active: ", ", ")
+			return sc.CarryFinish("node list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
-		return rep.Result(&c.emitted, spotTermActiveGauge.DeleteLabelValues,
-			"spot termination active: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 
 	type spotTarget struct {
@@ -115,7 +104,7 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		isCloud := spotTermIsCloudProviderID(n.Spec.ProviderID)
-		sig, hasSig := spotTermActiveSignal(n, now)
+		sig, hasSig := spotTermActiveSignal(n, sc.Now)
 		if isCloud || hasSig {
 			hasCloudNodes = true
 		}
@@ -124,54 +113,51 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	var rep probefw.SweepReport
 	// Strictly presence-gated: no cloud/spot nodes or no active termination signals -> clean Pass, zero API writes.
 	if !hasCloudNodes || len(active) == 0 {
-		return rep.Result(&c.emitted, spotTermActiveGauge.DeleteLabelValues,
-			"spot termination active: ", ", ")
+		return sc.Finish()
 	}
 
 	for _, tgt := range active {
 		n := tgt.node
-		rep.Emit(spotTermActiveGauge, n.Name, []string{n.Name},
-			fmt.Sprintf("%s (%s)", n.Name, tgt.signal))
+		sc.Emit(n.Name, []string{n.Name}, fmt.Sprintf("%s (%s)", n.Name, tgt.signal))
 
 		if until, ok := kube.AnnoTimeCtx(ctx, n, nodecond.AnnoClusterMaintenanceUntil); ok &&
-			until.After(now.Add(spotTermFreshMargin)) {
+			until.After(sc.Now.Add(spotTermFreshMargin)) {
 			continue
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameSpotTerminationCoordGuard, n.Name)
-		if c.Heals.CooledDown(healKey, spotTermStampCooldown, now) {
+		if sc.Deps.Heals.CooledDown(healKey, spotTermStampCooldown, sc.Now) {
 			continue
 		}
 
-		stamp := now.Add(spotTermMaintenanceTTL).UTC().Format(time.RFC3339)
+		stamp := sc.Now.Add(spotTermMaintenanceTTL).UTC().Format(time.RFC3339)
 		patchBytes, err := kube.MergePatchAnnos(map[string]any{
 			nodecond.AnnoClusterMaintenanceUntil: stamp,
 		})
 		if err != nil {
-			rep.InfraErr(fmt.Errorf("marshal maintenance patch for %s: %w", n.Name, err))
+			sc.Report.InfraErr(fmt.Errorf("marshal maintenance patch for %s: %w", n.Name, err))
 			continue
 		}
 
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     c.CS,
+			CS:     sc.Deps.CS,
 			Obj:    n,
 			Action: "stamp-spot-maintenance",
-			Now:    now,
+			Now:    sc.Now,
 		}, func(pctx context.Context) error {
-			_, err := c.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+			_, err := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.MergePatchType, patchBytes, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
 			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
-				log.V(1).Info("spot-termination-coord-guard patch skipped",
+				sc.Log.V(1).Info("spot-termination-coord-guard patch skipped",
 					"node", n.Name, "error", perr)
 				continue
 			}
-			rep.InfraErr(fmt.Errorf("patch node %s maintenance annotation: %w", n.Name, perr))
+			sc.Report.InfraErr(fmt.Errorf("patch node %s maintenance annotation: %w", n.Name, perr))
 			continue
 		}
 		if !executed {
@@ -179,30 +165,26 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		probefw.MergeAnnoPatchLocally(ctx, n, patchBytes)
-		c.Heals.Stamp(healKey, now)
-		log.Info("ACTION: stamped cluster-maintenance-until for spot termination drain",
+		sc.Deps.Heals.Stamp(healKey, sc.Now)
+		sc.Log.Info("ACTION: stamped cluster-maintenance-until for spot termination drain",
 			"node", n.Name, "signal", tgt.signal, "until", stamp)
 
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
-			probefw.SelfHealKey(CheckNameSpotTerminationCoordGuard, "ev/"+n.Name),
-			spotTermEventCooldown, now, kube.WarningEvent{
-				Name:      kube.TruncatedEventName("spot-coord-"+n.Name, n.Name, now),
-				Namespace: "default",
-				Reason:    spotTermEventCoordinated,
-				Note: fmt.Sprintf("Node %s has active spot termination signal (%s); stamped %s=%s for graceful drain",
-					n.Name, tgt.signal, nodecond.AnnoClusterMaintenanceUntil, stamp),
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Node",
-					Name:       n.Name,
-					UID:        n.UID,
-				},
-				ReportingInstance: c.Name,
-			})
+		sc.Events.Emit(ctx, probefw.SelfHealKey(CheckNameSpotTerminationCoordGuard, "ev/"+n.Name), kube.WarningEvent{
+			Name:      kube.TruncatedEventName("spot-coord-"+n.Name, n.Name, sc.Now),
+			Namespace: "default",
+			Reason:    spotTermEventCoordinated,
+			Note: fmt.Sprintf("Node %s has active spot termination signal (%s); stamped %s=%s for graceful drain",
+				n.Name, tgt.signal, nodecond.AnnoClusterMaintenanceUntil, stamp),
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Name:       n.Name,
+				UID:        n.UID,
+			},
+		})
 	}
 
-	return rep.Result(&c.emitted, spotTermActiveGauge.DeleteLabelValues,
-		"spot termination active: ", ", ")
+	return sc.Finish()
 }
 
 func spotTermIsCloudProviderID(providerID string) bool {

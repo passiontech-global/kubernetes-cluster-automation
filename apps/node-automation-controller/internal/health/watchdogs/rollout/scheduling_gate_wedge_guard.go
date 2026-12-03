@@ -24,12 +24,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -56,22 +54,20 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(schedulingGateWedgedGauge)
 }
 
-type schedulingGateWedgeGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled bool
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewSchedulingGateWedgeGuardCheck constructs the scheduling-gate-wedge-guard check.
 func NewSchedulingGateWedgeGuardCheck(d *probefw.Deps) probefw.Check {
-	return &schedulingGateWedgeGuardCheck{
-		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_SCHEDULING_GATE_HEAL_ENABLED", false),
-	}
+	healEnabled := envx.Gate("NODE_AUTOMATION_SCHEDULING_GATE_HEAL_ENABLED", false)
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameSchedulingGateWedgeGuard,
+		Gauge:           schedulingGateWedgedGauge,
+		WhyPrefix:       "scheduling gate wedged: ",
+		EventCooldown:   schedulingGateEventCooldown,
+		EventMaxSweep:   schedulingGateMaxEventsSweep,
+		FirstSeenMinAge: schedulingGateMinAge,
+		Run: func(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+			return runSchedulingGateWedgeGuard(ctx, sc, healEnabled)
+		},
+	})
 }
 
 type schedulingGateFinding struct {
@@ -79,20 +75,13 @@ type schedulingGateFinding struct {
 	gates []string
 }
 
-func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, schedulingGateEventCooldown, schedulingGateMaxEventsSweep, cmp.Or(c.Name, CheckNameSchedulingGateWedgeGuard), now)
-
-	pods, err := c.AllPods(ctx)
+func runSchedulingGateWedgeGuard(ctx context.Context, sc *probefw.SweepContext, healEnabled bool) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	var findings []schedulingGateFinding
-	liveFirstSeen := map[string]bool{}
-
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil ||
@@ -103,11 +92,10 @@ func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result 
 
 		persisted := false
 		if !pod.CreationTimestamp.IsZero() {
-			persisted = kube.AgeAtLeast(pod.CreationTimestamp.Time, now, schedulingGateMinAge)
+			persisted = kube.AgeAtLeast(pod.CreationTimestamp.Time, sc.Now, schedulingGateMinAge)
 		} else {
 			fsKey := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
-			liveFirstSeen[fsKey] = true
-			persisted = probefw.Persisted(&c.firstSeen, fsKey, now, schedulingGateMinAge, log)
+			persisted = sc.Persisted(fsKey)
 		}
 		if !persisted {
 			continue
@@ -122,17 +110,15 @@ func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result 
 			seenGate[g.Name] = true
 			gates = append(gates, g.Name)
 			tupleKey := pod.Namespace + "/" + g.Name
-			rep.Flag(schedulingGateWedgedGauge, tupleKey, []string{pod.Namespace, g.Name})
+			sc.Flag(tupleKey, pod.Namespace, g.Name)
 		}
 		if len(gates) == 0 {
 			continue
 		}
 		slices.Sort(gates)
-		rep.Find(fmt.Sprintf("%s/%s (gates=%s)", pod.Namespace, pod.Name, strings.Join(gates, ",")))
+		sc.Report.Find(fmt.Sprintf("%s/%s (gates=%s)", pod.Namespace, pod.Name, strings.Join(gates, ",")))
 		findings = append(findings, schedulingGateFinding{pod: pod, gates: gates})
 	}
-
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
 
 	slices.SortFunc(findings, func(a, b schedulingGateFinding) int {
 		if x := cmp.Compare(a.pod.Namespace, b.pod.Namespace); x != 0 {
@@ -141,17 +127,16 @@ func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result 
 		return cmp.Compare(a.pod.Name, b.pod.Name)
 	})
 
-	c.emitEvents(ctx, em, findings)
+	emitSchedulingGateEvents(ctx, sc.Events, findings)
 
-	if c.healEnabled && len(findings) > 0 {
-		c.healOptedInPods(ctx, log, now, findings)
+	if healEnabled && len(findings) > 0 {
+		healSchedulingGateOptedInPods(ctx, sc.Deps, sc.Log, sc.Now, findings)
 	}
 
-	return rep.Result(&c.emitted, schedulingGateWedgedGauge.DeleteLabelValues,
-		"scheduling gate wedged: ", ", ")
+	return sc.Finish()
 }
 
-func (c *schedulingGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []schedulingGateFinding) {
+func emitSchedulingGateEvents(ctx context.Context, em *kube.EventEmitter, findings []schedulingGateFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -174,7 +159,7 @@ func (c *schedulingGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube
 	}
 }
 
-func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log logr.Logger, now time.Time, findings []schedulingGateFinding) {
+func healSchedulingGateOptedInPods(ctx context.Context, d *probefw.Deps, log logr.Logger, now time.Time, findings []schedulingGateFinding) {
 	healed := 0
 	invalidated := false
 	for _, f := range findings {
@@ -190,9 +175,9 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 
 		podKey := pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameSchedulingGateWedgeGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: schedulingGateHealCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: schedulingGateHealCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			break
 		}
 		if !proceed {
@@ -215,38 +200,38 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 		payload, err := json.Marshal(patchDoc, json.FormatNilMapAsNull(true))
 		if err != nil {
 			heal.RefundGrant(now)
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "marshal schedulingGates clear patch", "pod", podKey)
 			continue
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           pod,
 			Action:        "clear-pod-scheduling-gates",
 			Now:           now,
 			BudgetGranted: true,
 		}, func(ctx context.Context) error {
-			_, perr := c.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+			_, perr := d.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return perr
 		})
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsForbidden(err) {
 				continue
 			}
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "clear schedulingGates failed", "pod", podKey)
 			continue
 		}
 		if !executed {
 			continue
 		}
-		c.Heals.Stamp(healKey, now)
+		d.Heals.Stamp(healKey, now)
 		healed++
 		invalidated = true
 		log.Info("PATCH: removed stuck schedulingGates from opted-in Pod",
 			"pod", podKey, "gates", strings.Join(f.gates, ","))
 	}
 	if invalidated {
-		c.InvalidatePods(ctx)
+		d.InvalidatePods(ctx)
 	}
 }

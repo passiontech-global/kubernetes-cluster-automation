@@ -236,7 +236,7 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 	for i := range wfs {
 		wf := &wfs[i]
 		ns, name := wf.GetNamespace(), wf.GetName()
-		phase, _, _ := unstructured.NestedString(wf.Object, "status", "phase")
+		phase, _ := kube.NestedString(wf.Object, "status", "phase")
 		terminal := phase == "Succeeded" || phase == "Failed" || phase == "Error"
 		hasTTL := wfCompHasTTLStrategy(wf)
 		hasArchiveFin := slices.Contains(wf.GetFinalizers(), wfCompArgoArchiveFinalizer)
@@ -332,8 +332,8 @@ func (c *wfCompGuardCheck) evaluateRayServices(
 			continue
 		}
 		ns, name := rs.GetNamespace(), rs.GetName()
-		svcStatus, _, _ := unstructured.NestedString(rs.Object, "status", "serviceStatus")
-		pendingCluster, _, _ := unstructured.NestedString(rs.Object, "status", "pendingServiceStatus", "rayClusterName")
+		svcStatus, _ := kube.NestedString(rs.Object, "status", "serviceStatus")
+		pendingCluster, _ := kube.NestedString(rs.Object, "status", "pendingServiceStatus", "rayClusterName")
 
 		var transitionSince time.Time
 		inTransition := pendingCluster != "" || (svcStatus != "" && svcStatus != "Running")
@@ -471,12 +471,12 @@ func (c *wfCompGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now
 }
 
 func wfCompHasTTLStrategy(wf *unstructured.Unstructured) bool {
-	m, ok, _ := unstructured.NestedMap(wf.Object, "spec", "ttlStrategy")
+	m, ok := kube.NestedMap(wf.Object, "spec", "ttlStrategy")
 	return ok && len(m) > 0
 }
 
 func wfCompTerminalTime(wf *unstructured.Unstructured) time.Time {
-	if s, ok, _ := unstructured.NestedString(wf.Object, "status", "finishedAt"); ok && s != "" {
+	if s, ok := kube.NestedString(wf.Object, "status", "finishedAt"); ok && s != "" {
 		if t, err := time.Parse(time.RFC3339, s); err == nil {
 			return t
 		}

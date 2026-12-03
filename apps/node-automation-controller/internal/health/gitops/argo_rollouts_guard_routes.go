@@ -78,7 +78,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 			continue
 		}
 
-		rawRules, found, _ := unstructured.NestedSlice(rt.Object, "spec", "rules")
+		rawRules, found := kube.NestedSlice(rt.Object, "spec", "rules")
 		if !found || len(rawRules) == 0 {
 			continue
 		}

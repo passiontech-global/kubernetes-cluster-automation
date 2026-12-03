@@ -32,7 +32,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -48,17 +47,16 @@ const (
 	ciliumPodAPIServerHealCool        = 30 * time.Minute
 )
 
-func (p *ciliumDatapathMapCheck) checkPodAPIServerBlackhole(
-	ctx context.Context, log logr.Logger,
-	last map[string][]string, rep *probefw.SweepReport,
+func checkPodAPIServerBlackhole(
+	ctx context.Context, sc *probefw.SweepContext, last map[string][]string,
 ) {
-	kubeSystemPods, err := p.PodsIn(ctx, "kube-system")
+	kubeSystemPods, err := sc.Deps.PodsIn(ctx, "kube-system")
 	if err != nil {
-		log.Info("WARN: cilium pod-apiserver blackhole check skipped — kube-system pods list failed",
+		sc.Log.Info("WARN: cilium pod-apiserver blackhole check skipped — kube-system pods list failed",
 			"error", err)
-		rep.InfraErr(err)
+		sc.Report.InfraErr(err)
 		if lv, held := last[ciliumPodAPIServerBlackholeReason]; held {
-			rep.Carry(ciliumPodAPIServerBlackholeReason, lv)
+			sc.Report.Carry(ciliumPodAPIServerBlackholeReason, lv)
 		}
 		return
 	}
@@ -66,18 +64,18 @@ func (p *ciliumDatapathMapCheck) checkPodAPIServerBlackhole(
 		return // non-Cilium cluster (e.g. Calico) or empty test fixture
 	}
 
-	nodes, err := p.AllNodes(ctx)
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
-		log.Info("WARN: cilium pod-apiserver blackhole check skipped — nodes list failed",
+		sc.Log.Info("WARN: cilium pod-apiserver blackhole check skipped — nodes list failed",
 			"error", err)
-		rep.InfraErr(err)
+		sc.Report.InfraErr(err)
 		if lv, held := last[ciliumPodAPIServerBlackholeReason]; held {
-			rep.Carry(ciliumPodAPIServerBlackholeReason, lv)
+			sc.Report.Carry(ciliumPodAPIServerBlackholeReason, lv)
 		}
 		return
 	}
 
-	now := p.Now()
+	now := sc.Now
 	readyWorkers := 0
 	var flagged []string
 	for i := range nodes {
@@ -99,13 +97,13 @@ func (p *ciliumDatapathMapCheck) checkPodAPIServerBlackhole(
 	}
 	slices.Sort(flagged)
 
-	rep.Emit(ciliumDatapathDegradedGauge, ciliumPodAPIServerBlackholeReason,
+	sc.Emit(ciliumPodAPIServerBlackholeReason,
 		[]string{ciliumPodAPIServerBlackholeReason},
 		fmt.Sprintf("%s (pod->apiserver 10.96.0.1:443 blackhole on %s)",
 			ciliumPodAPIServerBlackholeReason, strings.Join(flagged, ",")))
 
 	if readyWorkers < 2 || len(flagged)*2 >= readyWorkers {
-		log.Info("SKIP cilium pod-apiserver blackhole heal: majority/single-worker blast-radius guard",
+		sc.Log.Info("SKIP cilium pod-apiserver blackhole heal: majority/single-worker blast-radius guard",
 			"flagged", flagged, "readyWorkers", readyWorkers)
 		return
 	}
@@ -116,11 +114,11 @@ func (p *ciliumDatapathMapCheck) checkPodAPIServerBlackhole(
 			continue
 		}
 		if !agent.CreationTimestamp.IsZero() && now.Sub(agent.CreationTimestamp.Time) < ciliumAgentFreshMinAge {
-			log.Info("SKIP cilium pod-apiserver blackhole heal: agent pod already fresh",
+			sc.Log.Info("SKIP cilium pod-apiserver blackhole heal: agent pod already fresh",
 				"node", nodeName, "pod", agent.Name)
 			continue
 		}
-		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumDatapathMapGuard, TargetKey: "pod-apiserver-blackhole/" + nodeName, Pod: agent, Cooldown: ciliumPodAPIServerHealCool, Now: now, Scope: heal.ScopeNode}) {
+		if sc.Deps.DeletePodHeal(ctx, sc.Log, probefw.PodHealOpts{Check: CheckNameCiliumDatapathMapGuard, TargetKey: "pod-apiserver-blackhole/" + nodeName, Pod: agent, Cooldown: ciliumPodAPIServerHealCool, Now: now, Scope: heal.ScopeNode}) {
 			break // cap 1 agent restart per sweep
 		}
 	}

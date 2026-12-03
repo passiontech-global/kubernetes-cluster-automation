@@ -231,23 +231,5 @@ func touchesCoreResource(rules []admissionv1.RuleWithOperations) bool {
 }
 
 func readCRDConversionTimeout(obj map[string]any) (int64, bool) {
-	if v, ok := kube.NestedInt64(obj, "spec", "conversion", "webhook", "timeoutSeconds"); ok {
-		return v, true
-	}
-	raw, found, err := unstructured.NestedFieldNoCopy(obj, "spec", "conversion", "webhook", "timeoutSeconds")
-	if err != nil || !found {
-		return 0, false
-	}
-	switch v := raw.(type) {
-	case int:
-		return int64(v), true
-	case int32:
-		return int64(v), true
-	case int64:
-		return v, true
-	case float64:
-		return int64(v), true
-	default:
-		return 0, false
-	}
+	return kube.NestedNumber(obj, "spec", "conversion", "webhook", "timeoutSeconds")
 }

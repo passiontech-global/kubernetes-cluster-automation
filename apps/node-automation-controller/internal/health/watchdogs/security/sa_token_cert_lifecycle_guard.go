@@ -264,32 +264,21 @@ type saTokenCertPCRStatus struct {
 }
 
 func saTokenCertEvalPCR(obj *unstructured.Unstructured) saTokenCertPCRStatus {
-	conds, found, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
-	if !found {
-		return saTokenCertPCRStatus{}
-	}
 	var st saTokenCertPCRStatus
-	for _, raw := range conds {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		ctype, _ := m["type"].(string)
-		cstatus, _ := m["status"].(string)
-		creason, _ := m["reason"].(string)
-		cmsg, _ := m["message"].(string)
+	kube.ForEachCondition(obj.Object, func(c kube.Condition) bool {
 		switch {
-		case ctype == "Issued" && cstatus == "True":
+		case c.Type == "Issued" && c.Status == "True":
 			st.issued = true
-		case (ctype == "Denied" || ctype == "Failed") && cstatus == "True":
+		case (c.Type == "Denied" || c.Type == "Failed") && c.Status == "True":
 			st.denied = true
-			st.msg = cmp.Or(creason, cmsg, ctype)
-		case ctype == "Issued" && cstatus == "False" &&
-			(strings.Contains(strings.ToLower(creason), "denied") || strings.Contains(strings.ToLower(creason), "failed")):
+			st.msg = cmp.Or(c.Reason, c.Message, c.Type)
+		case c.Type == "Issued" && c.Status == "False" &&
+			(strings.Contains(strings.ToLower(c.Reason), "denied") || strings.Contains(strings.ToLower(c.Reason), "failed")):
 			st.denied = true
-			st.msg = cmp.Or(creason, cmsg)
+			st.msg = cmp.Or(c.Reason, c.Message)
 		}
-	}
+		return true
+	}, "status", "conditions")
 	return st
 }
 

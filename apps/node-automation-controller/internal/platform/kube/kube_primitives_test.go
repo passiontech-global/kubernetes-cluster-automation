@@ -228,3 +228,54 @@ func TestRestartTemplatePatch(t *testing.T) {
 		t.Fatalf("patch carries extra top-level keys: %v", doc)
 	}
 }
+
+func TestUIDDeleteOptions(t *testing.T) {
+	opts := UIDDeleteOptions("abc-123", metav1.DeletePropagationBackground)
+	if opts.Preconditions == nil || opts.Preconditions.UID == nil ||
+		*opts.Preconditions.UID != "abc-123" {
+		t.Fatal("UID precondition not set")
+	}
+	if opts.PropagationPolicy == nil ||
+		*opts.PropagationPolicy != metav1.DeletePropagationBackground {
+		t.Fatal("propagation policy not set")
+	}
+
+	opts = UIDDeleteOptions("x", "")
+	if opts.Preconditions == nil || *opts.Preconditions.UID != "x" {
+		t.Fatal("UID precondition not set")
+	}
+	if opts.PropagationPolicy != nil {
+		t.Fatal("empty propagation should leave the policy unset")
+	}
+}
+
+func TestConfirmAbsent(t *testing.T) {
+	notFound := apierrors.NewNotFound(
+		schema.GroupResource{Group: "", Resource: "services"}, "svc")
+	unavailable := apierrors.NewServiceUnavailable("etcd: leader changed")
+
+	tests := []struct {
+		name     string
+		getErr   error
+		wantGone bool
+		wantErr  bool
+	}{
+		{"NotFound confirms absence — delete proceeds", notFound, true, false},
+		{"confirm failed — fail closed, keep the object", unavailable, false, true},
+		{"Get succeeded — snapshot was stale", nil, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gone, err := ConfirmAbsent(tt.getErr)
+			if gone != tt.wantGone {
+				t.Fatalf("gone = %v, want %v", gone, tt.wantGone)
+			}
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr && (!errors.Is(err, tt.getErr) || err.Error() != tt.getErr.Error()) {
+				t.Fatal("a confirm failure should pass the Get error through verbatim")
+			}
+		})
+	}
+}

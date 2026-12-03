@@ -497,7 +497,7 @@ func infEPPCollectConditions(u *unstructured.Unstructured) map[string]kube.Condi
 	for _, cond := range kube.Conditions(u.Object, "status", "conditions") {
 		out[cond.Type] = cond
 	}
-	if parents, ok, _ := unstructured.NestedSlice(u.Object, "status", "parents"); ok {
+	if parents, ok := kube.NestedSlice(u.Object, "status", "parents"); ok {
 		for _, p := range parents {
 			pm, ok := p.(map[string]any)
 			if !ok {
@@ -516,7 +516,7 @@ func infEPPCollectConditions(u *unstructured.Unstructured) map[string]kube.Condi
 func infEPPResolveRef(u *unstructured.Unstructured) (ns, name string) {
 	ns = u.GetNamespace()
 	for _, field := range []string{"endpointPickerRef", "extensionRef"} {
-		ref, ok, _ := unstructured.NestedMap(u.Object, "spec", field)
+		ref, ok := kube.NestedMap(u.Object, "spec", field)
 		if !ok {
 			continue
 		}
@@ -533,10 +533,10 @@ func infEPPResolveRef(u *unstructured.Unstructured) (ns, name string) {
 }
 
 func infEPPBackendSelector(u *unstructured.Unstructured) map[string]string {
-	if sel, ok, _ := unstructured.NestedStringMap(u.Object, "spec", "selector", "matchLabels"); ok && len(sel) > 0 {
+	if sel, ok := kube.NestedStringMap(u.Object, "spec", "selector", "matchLabels"); ok && len(sel) > 0 {
 		return sel
 	}
-	if sel, ok, _ := unstructured.NestedStringMap(u.Object, "spec", "selector"); ok && len(sel) > 0 {
+	if sel, ok := kube.NestedStringMap(u.Object, "spec", "selector"); ok && len(sel) > 0 {
 		return sel
 	}
 	return nil

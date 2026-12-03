@@ -21,11 +21,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -52,22 +50,20 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(readinessGateWedgedGauge)
 }
 
-type readinessGateWedgeGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled bool
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-}
-
 // NewReadinessGateWedgeGuardCheck constructs the readiness-gate-wedge-guard check.
 func NewReadinessGateWedgeGuardCheck(d *probefw.Deps) probefw.Check {
-	return &readinessGateWedgeGuardCheck{
-		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_READINESS_GATE_HEAL_ENABLED", false),
-	}
+	healEnabled := envx.Gate("NODE_AUTOMATION_READINESS_GATE_HEAL_ENABLED", false)
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameReadinessGateWedgeGuard,
+		Gauge:           readinessGateWedgedGauge,
+		WhyPrefix:       "readiness gate wedged: ",
+		EventCooldown:   readinessGateEventCooldown,
+		EventMaxSweep:   readinessGateMaxEventsSweep,
+		FirstSeenMinAge: readinessGateMinAge,
+		Run: func(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+			return runReadinessGateWedgeGuard(ctx, sc, healEnabled)
+		},
+	})
 }
 
 type readinessGateFinding struct {
@@ -75,20 +71,13 @@ type readinessGateFinding struct {
 	gate string
 }
 
-func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, readinessGateEventCooldown, readinessGateMaxEventsSweep, cmp.Or(c.Name, CheckNameReadinessGateWedgeGuard), now)
-
-	pods, err := c.AllPods(ctx)
+func runReadinessGateWedgeGuard(ctx context.Context, sc *probefw.SweepContext, healEnabled bool) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	var findings []readinessGateFinding
-	liveFirstSeen := map[string]bool{}
-
 	for i := range pods {
 		pod := &pods[i]
 		gates := readinessGateUnsatisfied(pod)
@@ -97,19 +86,15 @@ func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		for _, gate := range gates {
 			fsKey := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID) + "/" + gate
-			liveFirstSeen[fsKey] = true
-			if !probefw.Persisted(&c.firstSeen, fsKey, now, readinessGateMinAge, log) {
+			if !sc.Persisted(fsKey) {
 				continue
 			}
 			tupleKey := pod.Namespace + "/" + pod.Name + "/" + gate
-			rep.Emit(readinessGateWedgedGauge, tupleKey,
-				[]string{pod.Namespace, pod.Name, gate},
+			sc.Emit(tupleKey, []string{pod.Namespace, pod.Name, gate},
 				fmt.Sprintf("%s/%s (gate=%s)", pod.Namespace, pod.Name, gate))
 			findings = append(findings, readinessGateFinding{pod: pod, gate: gate})
 		}
 	}
-
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
 
 	slices.SortFunc(findings, func(a, b readinessGateFinding) int {
 		if x := cmp.Compare(a.pod.Namespace, b.pod.Namespace); x != 0 {
@@ -121,17 +106,16 @@ func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.gate, b.gate)
 	})
 
-	c.emitEvents(ctx, em, findings)
+	emitReadinessGateEvents(ctx, sc.Events, findings)
 
-	if c.healEnabled && len(findings) > 0 {
-		c.healOptedInPods(ctx, log, now, findings)
+	if healEnabled && len(findings) > 0 {
+		healReadinessGateOptedInPods(ctx, sc.Deps, sc.Log, sc.Now, findings)
 	}
 
-	return rep.Result(&c.emitted, readinessGateWedgedGauge.DeleteLabelValues,
-		"readiness gate wedged: ", ", ")
+	return sc.Finish()
 }
 
-func (c *readinessGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []readinessGateFinding) {
+func emitReadinessGateEvents(ctx context.Context, em *kube.EventEmitter, findings []readinessGateFinding) {
 	for _, f := range findings {
 		if em.Capped() {
 			break
@@ -154,7 +138,7 @@ func (c *readinessGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube.
 	}
 }
 
-func (c *readinessGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log logr.Logger, now time.Time, findings []readinessGateFinding) {
+func healReadinessGateOptedInPods(ctx context.Context, d *probefw.Deps, log logr.Logger, now time.Time, findings []readinessGateFinding) {
 	seenPod := map[string]bool{}
 	healed := 0
 	for _, f := range findings {
@@ -173,7 +157,7 @@ func (c *readinessGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log 
 		if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, pod, readinessGateHealAnno)), "true") {
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameReadinessGateWedgeGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: readinessGateHealCooldown, Now: now}) {
+		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameReadinessGateWedgeGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: readinessGateHealCooldown, Now: now}) {
 			healed++
 		}
 	}

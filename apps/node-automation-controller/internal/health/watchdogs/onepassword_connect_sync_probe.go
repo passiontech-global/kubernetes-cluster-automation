@@ -20,27 +20,21 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
-
-// onePasswordConnectSyncCheck is the connect-sync stall probe.
-type onePasswordConnectSyncCheck struct {
-	*probefw.Deps
-
-	// emitted is the emitted-gauge ledger — a pod back to healthy
-	// (or gone) gets its series deleted rather than pinning stale.
-	emitted state.GaugeLedger[string]
-}
 
 // NewOnePasswordConnectSyncCheck builds the
 // onepassword-connect-sync-probe check.
 func NewOnePasswordConnectSyncCheck(d *probefw.Deps) probefw.Check {
-	return &onePasswordConnectSyncCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameOnePasswordConnectSync,
+		Gauge:     metrics.OnePasswordConnectSyncUnhealthy,
+		WhyPrefix: "1Password connect-sync degraded: ",
+		Run:       runOnePasswordConnectSync,
+	})
 }
 
 const (
@@ -73,15 +67,13 @@ var (
 	esConnectPodPrefix  = "onepassword-connect"
 )
 
-// checkOnePasswordConnectSync scans every Running onepassword-connect*
+// runOnePasswordConnectSync scans every Running onepassword-connect*
 // pod for a degraded connect-sync container — !Ready, missing its
 // status while declared, or past the crashloop restart ceiling —
 // while connect-api can still report Ready on stale data.
-func (p *onePasswordConnectSyncCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	var rep probefw.SweepReport
+func runOnePasswordConnectSync(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	for _, ns := range esConnectNamespaces {
-		pods, err := p.PodsIn(ctx, ns)
+		pods, err := sc.Deps.PodsIn(ctx, ns)
 		if err != nil {
 			return probefw.Result{Infra: fmt.Errorf("list pods in %s: %w", ns, err)}
 		}
@@ -91,20 +83,16 @@ func (p *onePasswordConnectSyncCheck) Run(ctx context.Context) probefw.Result {
 				!strings.HasPrefix(pod.Name, esConnectPodPrefix) {
 				continue
 			}
-			why, bad := connectSyncDegraded(pod, p.Now())
+			why, bad := connectSyncDegraded(pod, sc.Now)
 			if !bad {
 				continue
 			}
 			key := pod.Namespace + "/" + pod.Name
-			rep.Emit(metrics.OnePasswordConnectSyncUnhealthy, key,
-				[]string{pod.Namespace, pod.Name},
-				fmt.Sprintf("%s (%s)", key, why))
-			log.Info("connect-sync degraded", "pod", key, "why", why)
+			sc.Emit(key, []string{pod.Namespace, pod.Name}, fmt.Sprintf("%s (%s)", key, why))
+			sc.Log.Info("connect-sync degraded", "pod", key, "why", why)
 		}
 	}
-	return rep.Result(&p.emitted,
-		metrics.OnePasswordConnectSyncUnhealthy.DeleteLabelValues,
-		"1Password connect-sync degraded: ", ", ")
+	return sc.Finish()
 }
 
 // connectSyncDegraded reports whether the pod's connect-sync

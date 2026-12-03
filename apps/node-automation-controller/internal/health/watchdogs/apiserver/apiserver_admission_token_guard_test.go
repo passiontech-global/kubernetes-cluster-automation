@@ -68,7 +68,7 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewAPIServerAdmissionTokenGuardCheck(p).(*apiserverAdmissionTokenGuardCheck)
+	chk := NewAPIServerAdmissionTokenGuardCheck(p)
 
 	// Sweep 1: tracked in FirstSeenLedger -> pass before 10m.
 	probetest.FreezeNow(p, base)
@@ -130,7 +130,7 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 func TestAPIServerAdmissionTokenGuardPromUnavailableSkipsCleanly(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // points at 127.0.0.1:1
-	chk := NewAPIServerAdmissionTokenGuardCheck(p).(*apiserverAdmissionTokenGuardCheck)
+	chk := NewAPIServerAdmissionTokenGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass when Prometheus unavailable, got %+v", res)

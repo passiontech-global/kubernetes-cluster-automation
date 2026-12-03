@@ -146,12 +146,12 @@ type kafkaConnTaskStatus struct {
 }
 
 func kafkaConnStatusFields(cr *unstructured.Unstructured) (connState, connTrace string, tasks []kafkaConnTaskStatus) {
-	connMap, ok, _ := unstructured.NestedMap(cr.Object, "status", "connectorStatus", "connector")
+	connMap, ok := kube.NestedMap(cr.Object, "status", "connectorStatus", "connector")
 	if ok {
 		connState, _ = connMap["state"].(string)
 		connTrace, _ = connMap["trace"].(string)
 	}
-	rawTasks, ok, _ := unstructured.NestedSlice(cr.Object, "status", "connectorStatus", "tasks")
+	rawTasks, ok := kube.NestedSlice(cr.Object, "status", "connectorStatus", "tasks")
 	if ok {
 		for _, item := range rawTasks {
 			tm, ok := item.(map[string]any)
@@ -188,10 +188,10 @@ func kafkaConnReadyFalseSince(cr *unstructured.Unstructured) time.Time {
 }
 
 func kafkaConnIsPaused(cr *unstructured.Unstructured) bool {
-	if paused, ok, _ := unstructured.NestedBool(cr.Object, "spec", "pause"); ok && paused {
+	if paused, ok := kube.NestedBool(cr.Object, "spec", "pause"); ok && paused {
 		return true
 	}
-	if st, ok, _ := unstructured.NestedString(cr.Object, "spec", "state"); ok {
+	if st, ok := kube.NestedString(cr.Object, "spec", "state"); ok {
 		return strings.EqualFold(st, "paused") || strings.EqualFold(st, "stopped")
 	}
 	return false

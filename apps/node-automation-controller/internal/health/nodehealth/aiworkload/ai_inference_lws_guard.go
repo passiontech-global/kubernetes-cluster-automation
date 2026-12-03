@@ -265,7 +265,7 @@ func (c *aiInfGuardCheck) evaluateLWSConditions(
 	var out []aiInfFinding
 	for i := range lwsItems {
 		lws := &lwsItems[i]
-		if repCount, found, _ := unstructured.NestedInt64(lws.Object, "spec", "replicas"); found && repCount == 0 {
+		if repCount, found := kube.NestedInt64(lws.Object, "spec", "replicas"); found && repCount == 0 {
 			continue
 		}
 		ns, name := lws.GetNamespace(), lws.GetName()

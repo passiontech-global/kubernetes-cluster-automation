@@ -113,12 +113,12 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 			if u.GetDeletionTimestamp() != nil || strings.EqualFold(u.GetAnnotations()[nodeClaimCAPIPausedAnno], "true") {
 				continue
 			}
-			desired, hasReplicas, _ := unstructured.NestedInt64(u.Object, "spec", "replicas")
+			desired, hasReplicas := kube.NestedInt64(u.Object, "spec", "replicas")
 			if !hasReplicas || desired <= 0 {
 				continue
 			}
-			ready, _, _ := unstructured.NestedInt64(u.Object, "status", "readyReplicas")
-			updated, _, _ := unstructured.NestedInt64(u.Object, "status", "updatedReplicas")
+			ready, _ := kube.NestedInt64(u.Object, "status", "readyReplicas")
+			updated, _ := kube.NestedInt64(u.Object, "status", "updatedReplicas")
 			var reason string
 			switch {
 			case ready < desired:

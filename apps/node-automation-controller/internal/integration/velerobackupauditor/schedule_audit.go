@@ -435,7 +435,7 @@ func truncateDNSLabel(v string) string {
 func buildRetryBackup(scheduleObj, failedBackup *unstructured.Unstructured,
 	ns, schedule string, now time.Time) *unstructured.Unstructured {
 	labels := map[string]string{}
-	if tplMeta, ok, _ := unstructured.NestedStringMap(
+	if tplMeta, ok := kube.NestedStringMap(
 		scheduleObj.Object, "spec", "template", "metadata", "labels"); ok {
 		for k, v := range tplMeta {
 			labels[k] = v
@@ -445,7 +445,7 @@ func buildRetryBackup(scheduleObj, failedBackup *unstructured.Unstructured,
 	labels[kube.LabelVeleroRetryOf] = truncateDNSLabel(failedBackup.GetName())
 
 	specCopy := map[string]any{}
-	if rawTpl, found, _ := unstructured.NestedMap(scheduleObj.Object, "spec", "template"); found && rawTpl != nil {
+	if rawTpl, found := kube.NestedMap(scheduleObj.Object, "spec", "template"); found && rawTpl != nil {
 		if copied, ok := runtime.DeepCopyJSONValue(rawTpl).(map[string]any); ok {
 			specCopy = copied
 		}

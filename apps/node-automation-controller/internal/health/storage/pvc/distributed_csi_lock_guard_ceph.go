@@ -16,7 +16,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -221,8 +220,8 @@ func addCephFinding(findings map[string]cephDegradedFinding, ns, cluster, reason
 }
 
 func hasCephHungMDSDetail(obj map[string]any) bool {
-	details, found, err := unstructured.NestedMap(obj, "status", "ceph", "details")
-	if err != nil || !found {
+	details, found := kube.NestedMap(obj, "status", "ceph", "details")
+	if !found {
 		return false
 	}
 	for code := range details {

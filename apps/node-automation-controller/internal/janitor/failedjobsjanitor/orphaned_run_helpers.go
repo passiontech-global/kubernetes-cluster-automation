@@ -99,8 +99,8 @@ func pendingPodDeadNodePVCReason(
 }
 
 func hasActiveCustomRunChild(ctx context.Context, dyn dynamic.Interface, ns string, r *unstructured.Unstructured) bool {
-	refs, found, err := unstructured.NestedSlice(r.Object, "status", "childReferences")
-	if err != nil || !found {
+	refs, found := kube.NestedSlice(r.Object, "status", "childReferences")
+	if !found {
 		return false
 	}
 	for _, raw := range refs {
