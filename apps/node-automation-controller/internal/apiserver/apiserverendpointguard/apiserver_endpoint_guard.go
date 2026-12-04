@@ -97,13 +97,14 @@ import (
 )
 
 const (
-	endpointGuardNS   = "default"
-	endpointGuardName = "kubernetes"
-	endpointGuardPort = "6443"
+	endpointGuardNS          = "default"
+	endpointGuardName        = "kubernetes"
+	defaultEndpointGuardPort = "6443"
 	// endpointGuardAnno records the comma-separated IPs the guard pulled
 	// out of default/kubernetes — the wedge evidence survives pod
 	// restarts and is human-readable in `kubectl describe ep kubernetes`.
-	endpointGuardAnno = kube.AnnoQuarantinedEndpoints
+	endpointGuardAnno      = kube.AnnoQuarantinedEndpoints
+	endpointGuardPortsAnno = kube.AnnoQuarantinedEndpointPorts
 
 	endpointGuardInterval           = 30 * time.Second
 	endpointGuardQuarantineInterval = 10 * time.Second
@@ -219,6 +220,9 @@ type apiServerEndpointGuard struct {
 	// (and re-pulling) the wedged IP instead of stranding it outside
 	// the set with no evidence left.
 	memQuarantine map[string]bool
+	// memQuarantinedPorts mirrors the persisted quarantined-ip -> port
+	// map in memory across sweeps when annotations are absent/stripped.
+	memQuarantinedPorts map[string]string
 	// peerHighWater is the process-lifetime set of every backend IP
 	// that ever validly appeared in default/kubernetes
 	// Endpoints/EndpointSlices — unioned into ssotPeerIPs so a
@@ -234,6 +238,12 @@ type apiServerEndpointGuard struct {
 	// a decommissioned backend's address cannot justify re-adding an
 	// IP later reused by a worker (ssotPeerIPs).
 	peerNodeIPs map[string]bool
+	// backendPorts and defaultPort record the per-backend port and fallback
+	// port extracted from default/kubernetes Endpoints or EndpointSlices on
+	// the current sweep (defaulting to defaultEndpointGuardPort "6443").
+	// Written before evaluateBackends runs and read-only during concurrent probes.
+	backendPorts map[string]string
+	defaultPort  string
 }
 
 // Setup registers the 30s wedge sweep. Gated through

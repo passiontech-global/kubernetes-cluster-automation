@@ -85,6 +85,10 @@ type Guard struct {
 	// admission timeoutSeconds clamp.
 	TimeoutClampEnabled      bool
 	MaxWebhookTimeoutSeconds int32
+	// ExtraCriticalSelfHealingNamespaces appends operator-configured
+	// self-healing namespaces (from CRITICAL_SELF_HEALING_NAMESPACES_EXTRA)
+	// to CriticalSelfHealingNamespaces.
+	ExtraCriticalSelfHealingNamespaces []string
 }
 
 // Snapshot carries the cluster state one run shares across its

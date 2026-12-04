@@ -97,6 +97,6 @@ backend {{ lane.name }}_local_back
     default-server on-marked-down shutdown-sessions
 {% for b in api_lb_backends
    if not (b.probe | default(false)) or b.name in (api_lb_probe_reachable | default([])) %}
-    server {{ b.name }} {{ b.addr | regex_replace(':6443$', ':' ~ lane.port) }} check inter 5s fall 2 rise 2{{ ' backup' if b.backup | default(false) }}
+    server {{ b.name }} {{ (b.lanes[lane.name] if b.lanes is mapping else '') | default(b.addr | regex_replace(':6443$', ':' ~ lane.port), true) }} check inter 5s fall 2 rise 2{{ ' backup' if b.backup | default(false) }}
 {% endfor %}
 {% endfor %}

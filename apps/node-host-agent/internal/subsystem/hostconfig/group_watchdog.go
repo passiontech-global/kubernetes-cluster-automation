@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
@@ -24,7 +25,7 @@ func (c *cyc) groupWatchdog() {
 	if !c.worker() && !t.Found {
 		return
 	}
-	// conf — worker variant (hub adds SIG13 block when hub:true).
+	// conf — worker variant (controller adds SIG13 block when k0scontroller.service is present).
 	// Every vars-derived/topology scalar below lands inside a
 	// KEY="..." line the watchdog scripts source wholesale — a quote
 	// or newline in a value would inject arbitrary conf/shell
@@ -84,17 +85,13 @@ func (c *cyc) groupWatchdog() {
 	fmt.Fprintf(&b, "APISERVER_FROZEN_CYCLES=\"%s\"\n", wval("apiserver_wedge_frozen_cycles", defStr(c.v("apiserver_wedge_frozen_cycles"), "2")))
 	fmt.Fprintf(&b, "API_LB_SERVERS=\"%s\"\n", wval("apiserver_lb_servers", lbSrv))
 	fmt.Fprintf(&b, "API_LB_VIP=\"%s\"\n", wval("apiserver_lb_vip", lbVip))
-	b.WriteString("API_LB_SOCKET=\"/run/api-local-lb-admin.sock\"\n")
-	b.WriteString("API_LB_BACKEND=\"api_local_back\"\n")
+	fmt.Fprintf(&b, "API_LB_SOCKET=\"/run/api-local-lb-admin.sock\"\n")
+	fmt.Fprintf(&b, "API_LB_BACKEND=\"api_local_back\"\n")
+	fmt.Fprintf(&b, "API_PROBER_TLS_SERVER_NAME=\"%s\"\n", wval("api_prober_tls_server_name", c.v("api_prober_tls_server_name")))
 	fmt.Fprintf(&b, "SIG14_LB_MODE=\"%s\"\n", wval("apiserver_lb_guard_mode", defStr(c.v("apiserver_lb_guard_mode"), "off")))
 	fmt.Fprintf(&b, "APISERVER_RECOVER_CYCLES=\"%s\"\n", wval("apiserver_lb_recover_cycles", defStr(c.v("apiserver_lb_recover_cycles"), "3")))
-	if t.AmLighthouse {
-		var peers []string
-		for _, l := range t.Lighthouses {
-			if l.Name != t.MeshName {
-				peers = append(peers, l.IP)
-			}
-		}
+	if c.controller() {
+		peers := peerControllerIPs(t)
 		peer := ""
 		if len(peers) > 0 {
 			peer = peers[0] + ":6443"
@@ -157,6 +154,46 @@ func (c *cyc) groupWatchdog() {
 			[]byte(strconv.FormatInt(c.r.cfg.Clock.Now().Unix(), 10)), 0o644)
 	}
 	c.controllerTuning()
+}
+
+// peerControllerIPs returns peer controller IPs for API_PEER ordering,
+// skipping non-controller worker lighthouses in t.Lighthouses so
+// worker lighthouses never become API_PEER targets.
+func peerControllerIPs(t *topology.Topology) []string {
+	byMesh := map[string]*jinja.OMap{}
+	if t.Nodes != nil {
+		for _, k := range t.Nodes.Keys() {
+			v, _ := t.Nodes.Get(k)
+			if om, ok := v.(*jinja.OMap); ok && om != nil {
+				if nm := om.Str("name"); nm != "" {
+					byMesh[nm] = om
+				}
+			}
+		}
+	}
+	var peers []string
+	for _, l := range t.Lighthouses {
+		if l.Name == t.MeshName {
+			continue
+		}
+		if om := byMesh[l.Name]; om != nil && !topology.IsController(om) {
+			continue
+		}
+		peers = append(peers, l.IP)
+	}
+	if len(peers) == 0 && t.Nodes != nil {
+		for _, k := range t.Nodes.Keys() {
+			v, _ := t.Nodes.Get(k)
+			om, _ := v.(*jinja.OMap)
+			if om == nil || om.Str("name") == t.MeshName || !topology.IsController(om) {
+				continue
+			}
+			if ip := strings.TrimSpace(om.Str("ip")); ip != "" {
+				peers = append(peers, ip)
+			}
+		}
+	}
+	return peers
 }
 
 // apilbWatchdogVars resolves the watchdog's api-lb knobs the way

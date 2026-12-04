@@ -19,11 +19,21 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -681,6 +691,484 @@ func TestFetchJSONBounds(t *testing.T) {
 		}
 		if body.N != endpointGuardMaxDrainBytes {
 			t.Fatalf("drained %d bytes on 500 response, want %d", body.N, endpointGuardMaxDrainBytes)
+		}
+	})
+}
+
+func TestDynamicEndpointGuardPorts(t *testing.T) {
+	t.Run("Endpoints dynamic https port and multi-subset fallback", func(t *testing.T) {
+		ep := testutil.Unstructured(
+			schema.GroupVersionKind{Version: "v1", Kind: "Endpoints"},
+			endpointGuardNS, endpointGuardName,
+			map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}},
+						"ports": []any{
+							map[string]any{"name": "metrics", "port": int64(8080), "protocol": "TCP"},
+							map[string]any{"name": "https", "port": int64(8443), "protocol": "TCP"},
+						},
+					},
+					map[string]any{
+						"notReadyAddresses": []any{map[string]any{"ip": "10.0.0.2"}},
+						"ports": []any{
+							map[string]any{"port": int64(7443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		)
+		var mu sync.Mutex
+		dialed := map[string]bool{}
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host] = true
+			mu.Unlock()
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+		}}
+		cs := fake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-1",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-2",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+			},
+		)
+		dyn := testutil.NewDynWithCRDs(ep)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: dyn, queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 32, nil },
+		}
+		g.probeFn = g.probe
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		wantDialed := map[string]bool{"10.0.0.1:8443": true, "10.0.0.2:7443": true}
+		for host := range dialed {
+			if !wantDialed[host] {
+				t.Fatalf("unexpected dialed host %q (dialed=%v)", host, dialed)
+			}
+		}
+		for want := range wantDialed {
+			if !dialed[want] {
+				t.Fatalf("missing expected dialed host %q (dialed=%v)", want, dialed)
+			}
+		}
+	})
+
+	t.Run("EndpointSlice dynamic https port with quarantined IP fallback and 6443 default", func(t *testing.T) {
+		eps := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "kubernetes",
+				Namespace:   endpointGuardNS,
+				Labels:      map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+				Annotations: map[string]string{endpointGuardAnno: "10.0.0.9"},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses: []string{"10.0.0.1"},
+			}},
+			Ports: []discoveryv1.EndpointPort{
+				{Name: ptr.To("alt"), Port: ptr.To(int32(9090)), Protocol: ptr.To(corev1.ProtocolTCP)},
+				{Name: ptr.To("https"), Port: ptr.To(int32(443)), Protocol: ptr.To(corev1.ProtocolTCP)},
+			},
+		}
+		var mu sync.Mutex
+		dialed := map[string]bool{}
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host] = true
+			mu.Unlock()
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+		}}
+		cs := fake.NewSimpleClientset(eps)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: testutil.NewDynWithCRDs(), queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 33, nil },
+		}
+		g.probeFn = g.probe
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if !dialed["10.0.0.1:443"] || !dialed["10.0.0.9:443"] {
+			t.Fatalf("expected 10.0.0.1:443 and quarantined fallback 10.0.0.9:443, got %v", dialed)
+		}
+
+		// Empty ports falls back to 6443.
+		if port := g.backendPort("10.0.0.2"); port != "443" {
+			t.Fatalf("fallback port = %q, want 443", port)
+		}
+		empty := &apiServerEndpointGuard{}
+		if got := empty.backendPort("10.0.0.1"); got != "6443" {
+			t.Fatalf("default fallback port = %q, want 6443", got)
+		}
+	})
+
+	t.Run("retains quarantined backend port across sweeps and restart and restores to matching subset", func(t *testing.T) {
+		ep := testutil.Unstructured(
+			schema.GroupVersionKind{Version: "v1", Kind: "Endpoints"},
+			endpointGuardNS, endpointGuardName,
+			map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}},
+						"ports": []any{
+							map[string]any{"name": "api", "port": int64(8443), "protocol": "TCP"},
+						},
+					},
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.2"}},
+						"ports": []any{
+							map[string]any{"name": "https", "port": int64(6443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		)
+		var mu sync.Mutex
+		dialed := map[string]int{}
+		var bFrozen atomic.Bool
+		bFrozen.Store(true)
+		var sweep atomic.Int64
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host]++
+			mu.Unlock()
+			host, port, _ := net.SplitHostPort(r.URL.Host)
+			if host == "10.0.0.2" && port != "6443" {
+				return nil, errors.New("wrong port for 10.0.0.2")
+			}
+			s := sweep.Load()
+			if host == "10.0.0.2" && bFrozen.Load() {
+				if r.URL.Query().Get("resourceVersion") == "0" {
+					return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+				}
+				return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+			}
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+		}}
+
+		cs := fake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-1",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-2",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+			},
+		)
+		dyn := testutil.NewDynWithCRDs(ep)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: dyn, queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 32, nil },
+		}
+		g.probeFn = g.probe
+
+		for i := int64(0); i <= endpointGuardFrozenCyc; i++ {
+			sweep.Store(i)
+			if err := g.run(ctx); err != nil {
+				t.Fatalf("sweep %d: %v", i, err)
+			}
+		}
+		gotEP := getKubeEndpoints(t, dyn)
+		if gotEP.GetAnnotations()[endpointGuardAnno] != "10.0.0.2" {
+			t.Fatalf("expected 10.0.0.2 quarantined, annos=%v", gotEP.GetAnnotations())
+		}
+		if gotEP.GetAnnotations()[endpointGuardPortsAnno] != "10.0.0.2=6443" {
+			t.Fatalf("expected persisted port annotation 10.0.0.2=6443, got %v", gotEP.GetAnnotations())
+		}
+		if g.backendPort("10.0.0.2") != "6443" {
+			t.Fatalf("backendPort(10.0.0.2) = %q, want 6443", g.backendPort("10.0.0.2"))
+		}
+
+		// Verify next sweep still probes 10.0.0.2 on :6443 (not 8443 fallback).
+		mu.Lock()
+		dialed = map[string]int{}
+		mu.Unlock()
+		sweep.Store(endpointGuardFrozenCyc + 1)
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("post-quarantine sweep: %v", err)
+		}
+		mu.Lock()
+		if dialed["10.0.0.2:6443"] == 0 || dialed["10.0.0.2:8443"] > 0 {
+			mu.Unlock()
+			t.Fatalf("expected quarantined 10.0.0.2 probed on :6443 only, got %v", dialed)
+		}
+		mu.Unlock()
+
+		// Simulate controller restart (fresh guard instance reading persisted annotations)
+		// and recover 10.0.0.2; it must probe :6443 and restore into subset 1 (:6443).
+		bFrozen.Store(false)
+		gRestarted := &apiServerEndpointGuard{
+			cs: cs, dyn: dyn, queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 32, nil },
+		}
+		gRestarted.probeFn = gRestarted.probe
+		for i := int64(0); i < endpointGuardRecoverCyc; i++ {
+			mu.Lock()
+			dialed = map[string]int{}
+			mu.Unlock()
+			sweep.Store(endpointGuardFrozenCyc + 2 + i)
+			if err := gRestarted.run(ctx); err != nil {
+				t.Fatalf("restarted recovery sweep %d: %v", i, err)
+			}
+			mu.Lock()
+			if dialed["10.0.0.2:6443"] == 0 || dialed["10.0.0.2:8443"] > 0 {
+				mu.Unlock()
+				t.Fatalf("restarted recovery sweep %d probed wrong port: %v", i, dialed)
+			}
+			mu.Unlock()
+		}
+
+		restored := getKubeEndpoints(t, dyn)
+		if _, has := restored.GetAnnotations()[endpointGuardAnno]; has {
+			t.Fatalf("quarantine annotation not cleared on recovery: %v", restored.GetAnnotations())
+		}
+		if _, has := restored.GetAnnotations()[endpointGuardPortsAnno]; has {
+			t.Fatalf("quarantine ports annotation not cleared on recovery: %v", restored.GetAnnotations())
+		}
+		subs := endpointSubsets(restored)
+		if len(subs) != 2 {
+			t.Fatalf("expected 2 subsets, got %v", subs)
+		}
+		sub0Addrs := subsetAddrs(restored, 0, "addresses")
+		sub1Addrs := subsetAddrs(restored, 1, "addresses")
+		if len(sub0Addrs) != 1 || sub0Addrs[0]["ip"] != "10.0.0.1" {
+			t.Fatalf("subset 0 (8443) unexpectedly modified: %v", sub0Addrs)
+		}
+		if len(sub1Addrs) != 1 || sub1Addrs[0]["ip"] != "10.0.0.2" {
+			t.Fatalf("10.0.0.2 not restored into subset 1 (6443): %v", sub1Addrs)
+		}
+	})
+
+	t.Run("restores quarantined backend to non-https subset when probed on that port", func(t *testing.T) {
+		ep := testutil.Unstructured(
+			schema.GroupVersionKind{Version: "v1", Kind: "Endpoints"},
+			endpointGuardNS, endpointGuardName,
+			map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}, map[string]any{"ip": "10.0.0.2"}},
+						"ports": []any{
+							map[string]any{"name": "api", "port": int64(8443), "protocol": "TCP"},
+						},
+					},
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.3"}},
+						"ports": []any{
+							map[string]any{"name": "https", "port": int64(6443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		)
+		var bFrozen atomic.Bool
+		bFrozen.Store(true)
+		var sweep atomic.Int64
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			host, _, _ := net.SplitHostPort(r.URL.Host)
+			s := sweep.Load()
+			if host == "10.0.0.2" && bFrozen.Load() {
+				if r.URL.Query().Get("resourceVersion") == "0" {
+					return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+				}
+				return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+			}
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+		}}
+
+		cs := fake.NewSimpleClientset(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-1",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+			},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "cp-2",
+					Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+				},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+			},
+		)
+		dyn := testutil.NewDynWithCRDs(ep)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: dyn, queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 32, nil },
+		}
+		g.probeFn = g.probe
+
+		for i := int64(0); i <= endpointGuardFrozenCyc; i++ {
+			sweep.Store(i)
+			if err := g.run(ctx); err != nil {
+				t.Fatalf("sweep %d: %v", i, err)
+			}
+		}
+		bFrozen.Store(false)
+		for i := int64(0); i < endpointGuardRecoverCyc; i++ {
+			sweep.Store(endpointGuardFrozenCyc + 1 + i)
+			if err := g.run(ctx); err != nil {
+				t.Fatalf("recovery sweep %d: %v", i, err)
+			}
+		}
+		restored := getKubeEndpoints(t, dyn)
+		sub0Addrs := subsetAddrs(restored, 0, "addresses")
+		sub1Addrs := subsetAddrs(restored, 1, "addresses")
+		if len(sub0Addrs) != 2 {
+			t.Fatalf("expected 10.0.0.2 restored into 8443 subset 0, got sub0=%v sub1=%v", sub0Addrs, sub1Addrs)
+		}
+		if len(sub1Addrs) != 1 || sub1Addrs[0]["ip"] != "10.0.0.3" {
+			t.Fatalf("10.0.0.2 leaked into 6443 https subset 1: %v", sub1Addrs)
+		}
+	})
+
+	t.Run("EndpointSlice retains quarantined backend port across restart and restores to matching slice", func(t *testing.T) {
+		epsA := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kubernetes-a",
+				Namespace: endpointGuardNS,
+				Labels:    map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}},
+			Ports:       []discoveryv1.EndpointPort{{Name: ptr.To("api"), Port: ptr.To(int32(8443)), Protocol: ptr.To(corev1.ProtocolTCP)}},
+		}
+		epsB := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kubernetes-b",
+				Namespace: endpointGuardNS,
+				Labels:    map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.2"}}},
+			Ports:       []discoveryv1.EndpointPort{{Name: ptr.To("https"), Port: ptr.To(int32(6443)), Protocol: ptr.To(corev1.ProtocolTCP)}},
+		}
+		var mu sync.Mutex
+		dialed := map[string]int{}
+		var bFrozen atomic.Bool
+		bFrozen.Store(true)
+		var sweep atomic.Int64
+		rt := &testutil.StubTransport{Fn: func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			dialed[r.URL.Host]++
+			mu.Unlock()
+			host, port, _ := net.SplitHostPort(r.URL.Host)
+			if host == "10.0.0.2" && port != "6443" {
+				return nil, errors.New("wrong port for 10.0.0.2")
+			}
+			s := sweep.Load()
+			if host == "10.0.0.2" && bFrozen.Load() {
+				if r.URL.Query().Get("resourceVersion") == "0" {
+					return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500)), nil
+				}
+				return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+			}
+			return testutil.ProbeResponse(200, testutil.ProbeRVJSON(500+s*10)), nil
+		}}
+
+		cs := fake.NewSimpleClientset(epsA, epsB)
+		g := &apiServerEndpointGuard{
+			cs: cs, dyn: testutil.NewDynWithCRDs(), queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 33, nil },
+		}
+		g.probeFn = g.probe
+
+		for i := int64(0); i <= endpointGuardFrozenCyc; i++ {
+			sweep.Store(i)
+			if err := g.run(ctx); err != nil {
+				t.Fatalf("sweep %d: %v", i, err)
+			}
+		}
+
+		// Simulate reconciler relisting 10.0.0.2 on slice B only after controller restart:
+		// before relisting, restarted guard must still probe 10.0.0.2 on 6443 from persisted annotation.
+		bFrozen.Store(false)
+		gRestarted := &apiServerEndpointGuard{
+			cs: cs, dyn: testutil.NewDynWithCRDs(), queue: "test",
+			rt:            rt,
+			backends:      map[string]*backendProbeState{},
+			serverMinorFn: func() (int, error) { return 33, nil },
+		}
+		gRestarted.probeFn = gRestarted.probe
+		mu.Lock()
+		dialed = map[string]int{}
+		mu.Unlock()
+		sweep.Store(endpointGuardFrozenCyc + 1)
+		if err := gRestarted.run(ctx); err != nil {
+			t.Fatalf("restarted slice sweep 1: %v", err)
+		}
+		mu.Lock()
+		if dialed["10.0.0.2:6443"] == 0 || dialed["10.0.0.2:8443"] > 0 {
+			mu.Unlock()
+			t.Fatalf("restarted slice guard probed wrong port: %v", dialed)
+		}
+		mu.Unlock()
+
+		// Reconciler relists 10.0.0.2 in kubernetes-b, then recovery completes.
+		gotB, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-b", metav1.GetOptions{})
+		gotB.Endpoints = append(gotB.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.2"}})
+		_, _ = cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Update(ctx, gotB, metav1.UpdateOptions{})
+		sweep.Store(endpointGuardFrozenCyc + 2)
+		if err := gRestarted.run(ctx); err != nil {
+			t.Fatalf("restarted slice sweep 2: %v", err)
+		}
+		gotA, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-a", metav1.GetOptions{})
+		gotB, _ = cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-b", metav1.GetOptions{})
+		if slices.Contains(slicesIPs([]*discoveryv1.EndpointSlice{gotA}), "10.0.0.2") {
+			t.Fatalf("10.0.0.2 leaked into kubernetes-a: %v", gotA.Endpoints)
+		}
+		if !slices.Contains(sliceIPs(gotB), "10.0.0.2") {
+			t.Fatalf("10.0.0.2 not restored into kubernetes-b: %v", gotB.Endpoints)
+		}
+	})
+
+	t.Run("extracts https port ignoring UDP and invalid port numbers", func(t *testing.T) {
+		ep := &unstructured.Unstructured{
+			Object: map[string]any{
+				"subsets": []any{
+					map[string]any{
+						"addresses": []any{map[string]any{"ip": "10.0.0.1"}},
+						"ports": []any{
+							map[string]any{"name": "https", "port": int64(6443), "protocol": "UDP"},
+							map[string]any{"name": "bad", "port": int64(-1), "protocol": "TCP"},
+							map[string]any{"name": "https", "port": int64(16443), "protocol": "TCP"},
+						},
+					},
+				},
+			},
+		}
+		perIP, def := endpointsBackendPorts(ep)
+		if perIP["10.0.0.1"] != "16443" || def != "16443" {
+			t.Fatalf("endpointsBackendPorts = (%v, %q), want 16443", perIP, def)
 		}
 	})
 }

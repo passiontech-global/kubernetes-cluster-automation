@@ -62,6 +62,134 @@ func (c *cyc) unpinHosts() {
 	c.removeFromHosts("api-local-lb")
 }
 
+// hasAPILBPin reports whether /etc/hosts currently carries a
+// 127.0.0.1 pin for cp_endpoint inside the api-local-lb managed block.
+func (c *cyc) hasAPILBPin() bool {
+	ep := strings.TrimSpace(c.v("cp_endpoint"))
+	if ep == "" {
+		return false
+	}
+	hosts, err := os.ReadFile(c.r.hp("/etc/hosts"))
+	if err != nil {
+		return false
+	}
+	specs := fileconf.AnsibleBlockSpecs("api-local-lb")
+	inBlock := false
+	for line := range strings.SplitSeq(string(hosts), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inBlock {
+			for _, s := range specs {
+				if trimmed == s.Begin {
+					inBlock = true
+					break
+				}
+			}
+			continue
+		}
+		isEnd := false
+		for _, s := range specs {
+			if trimmed == s.End {
+				isEnd = true
+				break
+			}
+		}
+		if isEnd {
+			inBlock = false
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 && fields[0] == "127.0.0.1" && slices.Contains(fields[1:], ep) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripHostFromManagedBlock removes host entries inside a terminated
+// ansible-style managed block in /etc/hosts without disturbing other
+// records in the block or the rest of the file.
+func (c *cyc) stripHostFromManagedBlock(mark, host string) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return
+	}
+	hosts, err := os.ReadFile(c.r.hp("/etc/hosts"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			c.err("hosts: cannot read /etc/hosts — managed block host not stripped",
+				"mark", mark, "host", host, "error", err)
+		}
+		return
+	}
+	specs := fileconf.AnsibleBlockSpecs(mark)
+	lines := strings.SplitAfter(string(hosts), "\n")
+	var out strings.Builder
+	out.Grow(len(hosts))
+	inBlock := false
+	var active fileconf.BlockSpec
+	var blockBuf strings.Builder
+	changed := false
+
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		if !inBlock {
+			matched := false
+			trimmed := strings.TrimSpace(line)
+			for _, s := range specs {
+				if trimmed == s.Begin {
+					inBlock = true
+					active = s
+					blockBuf.Reset()
+					blockBuf.WriteString(line)
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				out.WriteString(line)
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == active.End {
+			inBlock = false
+			blockBuf.WriteString(line)
+			out.WriteString(blockBuf.String())
+			blockBuf.Reset()
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 && !strings.HasPrefix(fields[0], "#") && slices.Contains(fields[1:], host) {
+			changed = true
+			var kept []string
+			for _, f := range fields[1:] {
+				if f != host {
+					kept = append(kept, f)
+				}
+			}
+			if len(kept) > 0 {
+				eol := ""
+				if strings.HasSuffix(line, "\n") {
+					eol = "\n"
+				}
+				blockBuf.WriteString(fields[0] + " " + strings.Join(kept, " ") + eol)
+			}
+			continue
+		}
+		blockBuf.WriteString(line)
+	}
+	if inBlock {
+		// Unterminated block: keep raw lines unchanged.
+		out.WriteString(blockBuf.String())
+		return
+	}
+	if changed {
+		_, _ = c.r.writeManaged("/etc/hosts", []byte(out.String()), 0o644)
+	}
+}
+
 // ---------- hostname -> 127.0.1.1 pin (groupBase, every cycle) ----------
 
 // hostnamePin pins the node's hostname to 127.0.1.1 in /etc/hosts

@@ -54,6 +54,7 @@ func writeVarsDir(t *testing.T, cluster string) string {
   name: a
   ip: 10.0.1.10
   site: s1
+  agent: false
   hub: true
 node-b:
   name: b

@@ -494,4 +494,64 @@ var operatorTargets = []operatorTarget{
 			reason: opReasonNoConditions, stuck: noStatusConditions,
 		}},
 	},
+	{
+		// capi-controller-manager: Cluster API core controller in
+		// capi-system — Cluster and Machine CRs with missing
+		// conditions or lagging observedGeneration indicate the CAPI
+		// reconciler workqueue stalled.
+		name:          "capi-controller-manager",
+		leaseNS:       "capi-system",
+		leaseNames:    []string{"controller-leader-election-capi", "capi-controller-manager"},
+		podSelector:   "cluster.x-k8s.io/provider=cluster-api",
+		leaseOptional: true,
+		stuckMinAge:   operatorStuckMinAge,
+		resources: []opStuckResource{
+			{gvr: k8smeta.GVRCAPICluster,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRCAPIClusterV1Beta1,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRCAPICluster,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRCAPIClusterV1Beta1,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRCAPIMachineV1Beta2,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRCAPIMachine,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRCAPIMachineV1Beta2,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRCAPIMachine,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+		},
+	},
+	{
+		// k0smotron-controller-manager: k0smotron ControlPlane/Infra
+		// controller in k0smotron — K0smotronControlPlane and
+		// RemoteMachine CRs stuck without status conditions or with
+		// lagging observedGeneration detect wedged k0smotron queues.
+		name:          "k0smotron-controller-manager",
+		leaseNS:       "k0smotron",
+		leaseNames:    []string{"k0smotron-operator-leader", "k0smotron-controller-manager", "controller-leader-election-k0smotron"},
+		podSelector:   "control-plane=controller-manager",
+		leaseOptional: true,
+		stuckMinAge:   operatorStuckMinAge,
+		resources: []opStuckResource{
+			{gvr: k8smeta.GVRK0smotronControlPlane,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRK0smotronControlPlaneV1Beta1,
+				reason: opReasonNoConditions, stuck: noConditionsOrReady},
+			{gvr: k8smeta.GVRK0smotronControlPlane,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRK0smotronControlPlaneV1Beta1,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRRemoteMachineV1Beta2,
+				reason: opReasonNoConditions, stuck: noStatusConditions},
+			{gvr: k8smeta.GVRRemoteMachine,
+				reason: opReasonNoConditions, stuck: noConditionsOrReady},
+			{gvr: k8smeta.GVRRemoteMachineV1Beta2,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+			{gvr: k8smeta.GVRRemoteMachine,
+				reason: kcmReasonStaleGen, stuck: staleObservedGeneration},
+		},
+	},
 }

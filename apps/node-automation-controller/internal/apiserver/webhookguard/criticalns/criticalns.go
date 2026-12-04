@@ -76,8 +76,8 @@ func matcher(snap *guardstate.Snapshot) (matches func(*metav1.LabelSelector) boo
 	return guardstate.CriticalNSMatcher(snap)
 }
 
-func mergeExclusion(sel *metav1.LabelSelector) map[string]any {
-	return guardstate.MergeCriticalNSExclusion(sel)
+func mergeExclusion(sel *metav1.LabelSelector, extra ...string) map[string]any {
+	return guardstate.MergeCriticalNSExclusion(sel, extra...)
 }
 
 // auditExclusions (critical-ns-audit) audits live Mutating/Validating admission
@@ -107,6 +107,7 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 	log := logf.FromContext(snap.Ctx)
 	g := snap.G
 	enforce := CriticalNSEnforceEnabled()
+	critNS := snap.CriticalNamespaces()
 
 	// patchExclusion lands the queued merge entries for one config via
 	// cfg.Patch (strategic-merge on the merge-key webhooks list,
@@ -156,7 +157,7 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 		} else {
 			log.Info("PATCH: injecting critical-ns NotIn exclusion into fail-closed webhook(s)",
 				"kind", cfg.Kind, "config", cfg.Name, "webhooks", names,
-				"namespaces", criticalSelfHealingNamespaces)
+				"namespaces", critNS)
 		}
 	}
 
@@ -182,7 +183,7 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 				continue
 			}
 			merges = append(merges, map[string]any{
-				"name": w.Name, "namespaceSelector": mergeExclusion(w.NamespaceSelector)})
+				"name": w.Name, "namespaceSelector": mergeExclusion(w.NamespaceSelector, critNS...)})
 			queued = append(queued, w)
 		}
 		// An auto-enforced webhook emits the series only when its

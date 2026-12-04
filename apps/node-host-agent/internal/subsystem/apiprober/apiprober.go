@@ -176,22 +176,24 @@ type Config struct {
 	// shadow it outright — precedence inversion). The zero value
 	// means "nothing env-protected", so hand-built Configs keep
 	// the old conf-wins-everything behavior.
-	envSet              guardEnvSet
-	fromEnv             bool
-	staticsFromWatchdog bool
-	watchdogStatics     []StaticBackend
-	Mode                string        // dry-run | enforce
-	GapMin              int64         // rv-gap wedge threshold
-	FailCycles          int           // consecutive gap>GapMin OR query-fail → drain
-	FrozenCycles        int           // consecutive frozen rv_cache → drain
-	RecoverCycles       int           // consecutive fresh → re-enable
-	TCPTimeout          time.Duration // TCP preflight deadline
-	QueryTimeout        time.Duration // per-query deadline
-	TokenFile           string        // bearer token for API queries ("" = none)
-	CAFile              string        // CA bundle for backend TLS verification
-	InsecureTLS         bool          // skip backend cert verification (mirrors curl -sk)
-	LivePath            string        // consistent-read URL path+query
-	CachePath           string        // cached-read URL path+query
+	envSet                guardEnvSet
+	fromEnv               bool
+	staticsFromWatchdog   bool
+	watchdogStatics       []StaticBackend
+	watchdogTLSServerName string
+	Mode                  string        // dry-run | enforce
+	GapMin                int64         // rv-gap wedge threshold
+	FailCycles            int           // consecutive gap>GapMin OR query-fail → drain
+	FrozenCycles          int           // consecutive frozen rv_cache → drain
+	RecoverCycles         int           // consecutive fresh → re-enable
+	TCPTimeout            time.Duration // TCP preflight deadline
+	QueryTimeout          time.Duration // per-query deadline
+	TokenFile             string        // bearer token for API queries ("" = none)
+	CAFile                string        // CA bundle for backend TLS verification
+	TLSServerName         string        // optional TLS SNI ServerName ("" = none / URL host)
+	InsecureTLS           bool          // skip backend cert verification (mirrors curl -sk)
+	LivePath              string        // consistent-read URL path+query
+	CachePath             string        // cached-read URL path+query
 	// Base.WatchdogStateDir, when non-empty and present on disk,
 	// receives the apibe-gap-*/state-apiserver-backend-stale-*
 	// compat files.
@@ -270,7 +272,8 @@ type Prober struct {
 	// built with — refreshClient stats before paying caClient's
 	// read+PEM-parse+sha256, which used to run every cycle even when
 	// the bundle never moved.
-	caStat string
+	caStat        string
+	tlsServerName string // effective TLS SNI ServerName p.client was built with
 	// cycleToken/cycleTokenErr/cycleTokenLoaded carry the SA bearer
 	// token read ONCE per Cycle — the projected token only rotates
 	// on pod restart, so listRV's per-query os.ReadFile multiplied a
@@ -350,28 +353,26 @@ func New(cfg Config, reg prometheus.Registerer) (*Prober, error) {
 			if !cfg.envSet.caFile {
 				cfg.CAFile = defaultCAFile
 			}
+			if !cfg.envSet.tlsServerName {
+				cfg.TLSServerName = ""
+			}
 			cfg.StaticBackends = nil
 		} else if cfg.WatchdogSrc != nil && cfg.staticsFromWatchdog {
 			cfg.StaticBackends = nil
 		}
 		if cfg.WatchdogSrc != nil {
 			cfg.watchdogStatics = nil
+			cfg.watchdogTLSServerName = ""
 		}
 	}
 	p := &Prober{cfg: cfg, states: map[string]*backendState{}}
 
 	if cfg.HTTPClient != nil {
 		p.client = cfg.HTTPClient
-	} else if cfg.InsecureTLS {
-		// explicit opt-in, mirrors curl -sk
-		p.client = &http.Client{Transport: baseTransport(
-			&tls.Config{InsecureSkipVerify: true})}
 	}
-	// The CA-backed case leaves p.client nil — refreshGuard →
-	// refreshClient builds it on the first cycle once the CA exists.
-	// Seed the effective knobs (and pick up any GuardSrc-carried
-	// CA that differs from the startup one) so every method sees a
-	// resolved view before the first Cycle.
+	// Seed the effective knobs and construct the TLS client (both
+	// InsecureTLS and CA-backed modes via refreshClient; CA-load
+	// errors are handled lazily so missing files retry next cycle).
 	p.refreshGuard()
 
 	p.rvGap = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -451,11 +452,12 @@ func caPoolFromPEM(path string, pem []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// caClient builds the probe http.Client for a CA path and returns a
-// cache key (path + content hash) refreshClient compares to decide
-// whether the effective CA changed. caFile="" → system roots.
-func caClient(caFile string) (*http.Client, string, error) {
-	tlsCfg := &tls.Config{}
+// caClient builds the probe http.Client for a CA path and optional
+// TLS SNI ServerName, returning a cache key (path + content hash)
+// refreshClient compares to decide whether the effective CA changed.
+// caFile="" → system roots.
+func caClient(caFile, serverName string) (*http.Client, string, error) {
+	tlsCfg := &tls.Config{ServerName: serverName}
 	key := caFile
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
@@ -476,24 +478,25 @@ func caClient(caFile string) (*http.Client, string, error) {
 // guardEnvSet marks the conf-overlappable knobs env explicitly set
 // — refreshGuard consults it per field (env > guard.conf > default).
 type guardEnvSet struct {
-	socket, backend, companions          bool
-	mode, tokenFile, caFile              bool
-	gapMin, failCycles, frozen, recoverC bool
+	socket, backend, companions            bool
+	mode, tokenFile, caFile, tlsServerName bool
+	gapMin, failCycles, frozen, recoverC   bool
 }
 
 // guardEff is the per-cycle effective view of the knobs
 // api-backend-guard.conf may carry (see Config.GuardSrc) — the
 // startup-resolved Config value overlaid by the live conf.
 type guardEff struct {
-	socket     string
-	backend    string
-	companions []string
-	statics    []StaticBackend
-	mode       string
-	tokenFile  string
-	caFile     string
-	gapMin     int64
-	failCycles int
-	frozen     int
-	recoverC   int
+	socket        string
+	backend       string
+	companions    []string
+	statics       []StaticBackend
+	mode          string
+	tokenFile     string
+	caFile        string
+	tlsServerName string
+	gapMin        int64
+	failCycles    int
+	frozen        int
+	recoverC      int
 }

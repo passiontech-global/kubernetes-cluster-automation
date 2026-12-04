@@ -725,3 +725,67 @@ func TestCoreDNSAcceptsIPv6ResolversAndReadsResolvConfDirectly(t *testing.T) {
 		t.Fatalf("resolv.conf extras not preserved:\n%s", rc)
 	}
 }
+
+// TestCoreDNSWorkerLighthouseOmitsCPEndpointZonePin ensures Hub CoreDNS on a
+// worker lighthouse with api_lb_enabled retains cp_endpoint in interdc-zone-pins
+// until the api-local-lb localhost pin exists in /etc/hosts, omits it once
+// api-local-lb is pinned (so it cannot shadow 127.0.0.1 <cp_endpoint>), and a
+// controller always keeps all zone pins.
+func TestCoreDNSWorkerLighthouseOmitsCPEndpointZonePin(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	patchVarsFile(t, vars, "interdc_dns_zone.yaml", `zone: test.internal
+ttl: 60
+records:
+  api:
+    ip: 10.0.1.10
+  registry:
+    ip: 208.87.132.131
+node_records: true
+`)
+	// Worker lighthouse before api-local-lb pin exists: retains api.test.internal
+	// alongside registry.test.internal + node pins so a failed groupAPILB never
+	// leaves the node without an API mapping.
+	sr := newScripted(nil, nil)
+	rW, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, DNSProbe: dnsProbeAnyOK()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, rW, "/etc/systemd/system/k0sworker.service", "[Service]\n")
+	cW := loadCyc(t, rW, vars, "node-a")
+	cW.pinZoneRecords(cW.zoneName())
+	hostsW := hostRead(t, rW, "/etc/hosts")
+	if !strings.Contains(hostsW, "10.0.1.10 api.test.internal") {
+		t.Fatalf("worker lighthouse dropped cp_endpoint before api-local-lb was pinned:\n%s", hostsW)
+	}
+	if !strings.Contains(hostsW, "208.87.132.131 registry.test.internal") ||
+		!strings.Contains(hostsW, "172.29.0.10 a.node.test.internal") {
+		t.Fatalf("worker lighthouse missing non-cp_endpoint zone pins:\n%s", hostsW)
+	}
+
+	// Once api-local-lb pins 127.0.0.1 api.test.internal, pinZoneRecords omits
+	// api.test.internal from interdc-zone-pins so it cannot shadow 127.0.0.1.
+	cW.pinHosts()
+	cW.pinZoneRecords(cW.zoneName())
+	hostsWAfter := hostRead(t, rW, "/etc/hosts")
+	zoneBlock, _, _ := strings.Cut(hostsWAfter, "# BEGIN api-local-lb managed block")
+	if strings.Contains(zoneBlock, "api.test.internal") {
+		t.Fatalf("worker lighthouse interdc-zone-pins shadowed cp_endpoint after api-local-lb pin:\n%s", hostsWAfter)
+	}
+	if !strings.Contains(hostsWAfter, "# BEGIN api-local-lb managed block\n127.0.0.1 api.test.internal\n# END api-local-lb managed block") {
+		t.Fatalf("worker lighthouse lost api-local-lb pin:\n%s", hostsWAfter)
+	}
+
+	// Controller hub: keeps api.test.internal in interdc-zone-pins.
+	rC, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, DNSProbe: dnsProbeAnyOK()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cC := loadCyc(t, rC, vars, "node-a")
+	cC.pinZoneRecords(cC.zoneName())
+	hostsC := hostRead(t, rC, "/etc/hosts")
+	if !strings.Contains(hostsC, "10.0.1.10 api.test.internal") {
+		t.Fatalf("controller hub lost api.test.internal zone pin:\n%s", hostsC)
+	}
+}

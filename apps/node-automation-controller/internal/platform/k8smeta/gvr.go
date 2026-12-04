@@ -425,12 +425,38 @@ var (
 		Group: "karpenter.sh", Version: "v1beta1", Resource: "nodeclaims"}
 	KarpenterNodeClaimGVRs = []schema.GroupVersionResource{
 		GVRKarpenterNodeClaim, GVRKarpenterNodeClaimV1Beta1}
+	GVRCAPICluster = schema.GroupVersionResource{
+		Group: "cluster.x-k8s.io", Version: "v1beta2", Resource: "clusters"}
+	GVRCAPIClusterV1Beta1 = schema.GroupVersionResource{
+		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "clusters"}
+	CAPIClusterGVRs = []schema.GroupVersionResource{
+		GVRCAPICluster, GVRCAPIClusterV1Beta1}
 	GVRCAPIMachine = schema.GroupVersionResource{
 		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "machines"}
+	GVRCAPIMachineV1Beta2 = schema.GroupVersionResource{
+		Group: "cluster.x-k8s.io", Version: "v1beta2", Resource: "machines"}
+	CAPIMachineGVRs = []schema.GroupVersionResource{
+		GVRCAPIMachineV1Beta2, GVRCAPIMachine}
 	GVRCAPIMachineHealthCheck = schema.GroupVersionResource{
 		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "machinehealthchecks"}
 	GVRKubeadmControlPlane = schema.GroupVersionResource{
 		Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "kubeadmcontrolplanes"}
+	GVRK0smotronControlPlane = schema.GroupVersionResource{
+		Group: "controlplane.cluster.x-k8s.io", Version: "v1beta2", Resource: "k0smotroncontrolplanes"}
+	GVRK0smotronControlPlaneV1Beta1 = schema.GroupVersionResource{
+		Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "k0smotroncontrolplanes"}
+	K0smotronControlPlaneGVRs = []schema.GroupVersionResource{
+		GVRK0smotronControlPlane, GVRK0smotronControlPlaneV1Beta1}
+	GVRRemoteCluster = schema.GroupVersionResource{
+		Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta1", Resource: "remoteclusters"}
+	GVRRemoteMachine = schema.GroupVersionResource{
+		Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta1", Resource: "remotemachines"}
+	GVRRemoteMachineV1Beta2 = schema.GroupVersionResource{
+		Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta2", Resource: "remotemachines"}
+	RemoteMachineGVRs = []schema.GroupVersionResource{
+		GVRRemoteMachineV1Beta2, GVRRemoteMachine}
+	GVRK0sWorkerConfig = schema.GroupVersionResource{
+		Group: "bootstrap.cluster.x-k8s.io", Version: "v1beta2", Resource: "k0sworkerconfigs"}
 
 	// ---------------------------------------------------------------
 	// Kubernetes native StorageVersionMigration (crd-stored-versions-guard).

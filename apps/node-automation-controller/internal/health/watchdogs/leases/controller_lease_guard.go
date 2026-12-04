@@ -146,7 +146,7 @@ var leaseGuardNamespaces = []string{
 	"linkerd", "argocd", "cert-manager", "external-secrets",
 	"velero", "argo-rollouts", "kargo", "everest-system", "everest",
 	"dragonfly-operator-system", "monitoring", "liqo", "reloader",
-	"cnpg-system", "scylla-operator",
+	"cnpg-system", "scylla-operator", "k0smotron", "capi-system",
 }
 
 var (

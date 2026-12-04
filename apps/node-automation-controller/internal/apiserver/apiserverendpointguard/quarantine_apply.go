@@ -40,13 +40,21 @@ import (
 // decision.
 func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log logr.Logger,
 	epsList []*discoveryv1.EndpointSlice, toRemove, toAdd []string,
-	quarantinedIPs map[string]bool, healthyActive int) (bool, error) {
+	quarantinedIPs map[string]bool, quarantinedPorts map[string]string,
+	portByIP map[string]string, healthyActive int) (bool, error) {
 
 	copies := deepCopySlices(epsList)
 	dirty := make([]bool, len(copies))
 	nextQuarantined := maps.Clone(quarantinedIPs)
+	nextPorts := maps.Clone(quarantinedPorts)
+	if nextPorts == nil {
+		nextPorts = map[string]string{}
+	}
 	for _, ip := range toRemove {
 		nextQuarantined[ip] = true
+		if p := portByIP[ip]; p != "" {
+			nextPorts[ip] = p
+		}
 		log.Info("QUARANTINE: wedged apiserver pulled from kubernetes EndpointSlice",
 			"ip", ip, "remainingHealthy", healthyActive)
 		for i := range copies {
@@ -56,17 +64,24 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 		}
 	}
 	for _, ip := range toAdd {
-		if i := sliceIdxForIP(copies, ip); i >= 0 && addSliceIP(copies[i], ip) {
+		if i := sliceIdxForIPPort(copies, ip, portByIP[ip]); i >= 0 && addSliceIP(copies[i], ip) {
 			dirty[i] = true
 		}
 		delete(nextQuarantined, ip)
+		delete(nextPorts, ip)
 		log.Info("RE-ADD: recovered apiserver back in kubernetes EndpointSlice", "ip", ip)
+	}
+	for ip := range nextPorts {
+		if !nextQuarantined[ip] {
+			delete(nextPorts, ip)
+		}
 	}
 	// The primary always carries the annotation — persist it whenever
 	// its endpoint set or annotations differ from live state. Clear any
 	// stale quarantine annotation on secondary slices so recovered IPs
 	// cannot be resurrected by multi-slice annotation aggregation.
 	writeQuarantineAnnotation(copies[0], nextQuarantined)
+	writeQuarantinePortsAnnotation(copies[0], nextPorts)
 	if !reflect.DeepEqual(copies[0], epsList[0]) {
 		dirty[0] = true
 	}
@@ -75,20 +90,26 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 			delete(copies[i].Annotations, endpointGuardAnno)
 			dirty[i] = true
 		}
+		if _, has := copies[i].Annotations[endpointGuardPortsAnno]; has {
+			delete(copies[i].Annotations, endpointGuardPortsAnno)
+			dirty[i] = true
+		}
 	}
 	mutate := func(target *discoveryv1.EndpointSlice, idx int) {
 		for _, ip := range toRemove {
 			removeSliceIP(target, ip)
 		}
 		for _, ip := range toAdd {
-			if sliceIdxForIP(copies, ip) == idx {
+			if sliceIdxForIPPort(copies, ip, portByIP[ip]) == idx {
 				addSliceIP(target, ip)
 			}
 		}
 		if idx == 0 {
 			writeQuarantineAnnotation(target, nextQuarantined)
+			writeQuarantinePortsAnnotation(target, nextPorts)
 		} else {
 			delete(target.Annotations, endpointGuardAnno)
+			delete(target.Annotations, endpointGuardPortsAnno)
 		}
 	}
 	errs, suppressed := g.updateDirtySlices(ctx, copies, dirty, true, mutate)
@@ -102,6 +123,8 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 	}
 	clear(quarantinedIPs)
 	maps.Copy(quarantinedIPs, nextQuarantined)
+	clear(quarantinedPorts)
+	maps.Copy(quarantinedPorts, nextPorts)
 	return false, nil
 }
 
@@ -117,23 +140,38 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 // the slice diff.
 func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, log logr.Logger,
 	ep *unstructured.Unstructured, toRemove, toAdd []string,
-	quarantinedIPs map[string]bool, healthyActive int,
+	quarantinedIPs map[string]bool, quarantinedPorts map[string]string,
+	portByIP map[string]string, healthyActive int,
 	sliceCopies []*discoveryv1.EndpointSlice, sliceDirty []bool) (bool, error) {
 
 	nextQuarantined := maps.Clone(quarantinedIPs)
+	nextPorts := maps.Clone(quarantinedPorts)
+	if nextPorts == nil {
+		nextPorts = map[string]string{}
+	}
 	mutated := ep.DeepCopy()
 	for _, ip := range toRemove {
 		removeEndpointIP(mutated, ip)
 		nextQuarantined[ip] = true
+		if p := portByIP[ip]; p != "" {
+			nextPorts[ip] = p
+		}
 		log.Info("QUARANTINE: wedged apiserver pulled from kubernetes endpoints",
 			"ip", ip, "remainingHealthy", healthyActive)
 	}
 	for _, ip := range toAdd {
-		addEndpointIP(mutated, ip)
+		addEndpointIPForPort(mutated, ip, portByIP[ip])
 		delete(nextQuarantined, ip)
+		delete(nextPorts, ip)
 		log.Info("RE-ADD: recovered apiserver back in kubernetes endpoints", "ip", ip)
 	}
+	for ip := range nextPorts {
+		if !nextQuarantined[ip] {
+			delete(nextPorts, ip)
+		}
+	}
 	writeQuarantineAnnotation(mutated, nextQuarantined)
+	writeQuarantinePortsAnnotation(mutated, nextPorts)
 	// Skip the write when the mutation produced the identical
 	// object — a pure slice-repair cycle (drift retry) or an
 	// already-converged expiry/re-add no-op must not churn a no-op
@@ -157,9 +195,10 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 				removeEndpointIP(m, ip)
 			}
 			for _, ip := range toAdd {
-				addEndpointIP(m, ip)
+				addEndpointIPForPort(m, ip, portByIP[ip])
 			}
 			writeQuarantineAnnotation(m, nextQuarantined)
+			writeQuarantinePortsAnnotation(m, nextPorts)
 			if reflect.DeepEqual(m.Object, fresh.Object) {
 				epSuppressed = false
 				return nil
@@ -201,7 +240,7 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 			removeSliceIP(target, ip)
 		}
 		for _, ip := range toAdd {
-			if sliceIdxForIP(sliceCopies, ip) == idx {
+			if sliceIdxForIPPort(sliceCopies, ip, portByIP[ip]) == idx {
 				addSliceIP(target, ip)
 			}
 		}
@@ -223,6 +262,8 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 	}
 	clear(quarantinedIPs)
 	maps.Copy(quarantinedIPs, nextQuarantined)
+	clear(quarantinedPorts)
+	maps.Copy(quarantinedPorts, nextPorts)
 	return false, nil
 }
 

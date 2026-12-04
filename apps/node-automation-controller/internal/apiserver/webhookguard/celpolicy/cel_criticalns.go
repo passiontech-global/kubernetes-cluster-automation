@@ -36,6 +36,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 	g := snap.G
 	now := g.Now.Now()
 	enforce := CriticalNSEnforceEnabled()
+	critNS := snap.CriticalNamespaces()
 
 	for _, c := range censuses {
 		if c.absent {
@@ -59,7 +60,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 			if guardstate.AllClusterScopedRules(rules) {
 				continue
 			}
-			exposed := exposedCriticalNamespaces(p, c.bindings[p.Name], matchedCritNS)
+			exposed := exposedCriticalNamespaces(p, c.bindings[p.Name], matchedCritNS, critNS)
 			if len(exposed) == 0 {
 				continue
 			}
@@ -88,7 +89,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 			payload, err := json.Marshal(map[string]any{
 				"spec": map[string]any{
 					"matchConstraints": map[string]any{
-						"namespaceSelector": guardstate.MergeCriticalNSExclusion(p.MatchConstraints.NamespaceSelector),
+						"namespaceSelector": guardstate.MergeCriticalNSExclusion(p.MatchConstraints.NamespaceSelector, critNS...),
 					},
 				},
 			})
@@ -179,7 +180,7 @@ func policyHeartbeatHits(rules []admissionv1.RuleWithOperations) []string {
 }
 
 func exposedCriticalNamespaces(p *policyView, bindings []bindingView,
-	matched func(*metav1.LabelSelector) []string) []string {
+	matched func(*metav1.LabelSelector) []string, critNS []string) []string {
 
 	polMatched := matched(p.MatchConstraints.NamespaceSelector)
 	if len(polMatched) == 0 {
@@ -196,7 +197,7 @@ func exposedCriticalNamespaces(p *policyView, bindings []bindingView,
 	for _, b := range bindings {
 		var bMatched []string
 		if b.MatchResources == nil || b.MatchResources.NamespaceSelector == nil {
-			bMatched = guardstate.CriticalSelfHealingNamespaces
+			bMatched = critNS
 		} else {
 			bMatched = matched(b.MatchResources.NamespaceSelector)
 		}
@@ -207,7 +208,7 @@ func exposedCriticalNamespaces(p *policyView, bindings []bindingView,
 		}
 	}
 	var out []string
-	for _, ns := range guardstate.CriticalSelfHealingNamespaces {
+	for _, ns := range critNS {
 		if union[ns] && !slices.Contains(out, ns) {
 			out = append(out, ns)
 		}

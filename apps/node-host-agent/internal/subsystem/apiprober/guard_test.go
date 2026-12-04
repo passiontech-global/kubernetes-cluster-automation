@@ -441,3 +441,62 @@ func TestLoadGuardConfBackendsWithoutPrimaryBackend(t *testing.T) {
 		t.Fatalf("eff.companions=%v want [konn_back]", p.eff.companions)
 	}
 }
+
+func TestGuardAndWatchdogTLSServerNamePrecedenceAndReload(t *testing.T) {
+	t.Setenv(envnames.EnvApiproberTLSServerName, "")
+	_ = os.Unsetenv(envnames.EnvApiproberTLSServerName)
+	dir := t.TempDir()
+	guardPath := filepath.Join(dir, "guard.conf")
+	wdPath := filepath.Join(dir, "node-watchdog.conf")
+
+	testutil.WriteFile(t, wdPath, "API_PROBER_TLS_SERVER_NAME=\"k8s-wd.passiontech.dev\"\n")
+	t.Setenv(envnames.EnvAPIGuardConf, guardPath)
+
+	wd, err := watchdogconf.Load(wdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ConfigFromEnv(EnvDeps{})
+	cfg.Watchdog = wd
+	cfg.WatchdogSrc = watchdogconf.NewReloader(wdPath, nil)
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.eff.tlsServerName != "k8s-wd.passiontech.dev" {
+		t.Fatalf("watchdog tlsServerName=%q want k8s-wd.passiontech.dev", p.eff.tlsServerName)
+	}
+
+	// guard.conf wins over node-watchdog.conf on next refresh.
+	testutil.WriteFile(t, guardPath, "API_PROBER_TLS_SERVER_NAME='k8s-guard.passiontech.dev'\n")
+	p.refreshGuard()
+	if p.eff.tlsServerName != "k8s-guard.passiontech.dev" {
+		t.Fatalf("guard.conf tlsServerName=%q want k8s-guard.passiontech.dev", p.eff.tlsServerName)
+	}
+
+	// Clearing guard.conf reverts to node-watchdog.conf, and clearing watchdog.conf reverts to empty.
+	testutil.WriteFile(t, guardPath, "")
+	p.refreshGuard()
+	if p.eff.tlsServerName != "k8s-wd.passiontech.dev" {
+		t.Fatalf("reverted tlsServerName=%q want k8s-wd.passiontech.dev", p.eff.tlsServerName)
+	}
+	testutil.WriteFile(t, wdPath, "")
+	p.refreshGuard()
+	if p.eff.tlsServerName != "" {
+		t.Fatalf("cleared tlsServerName=%q want empty", p.eff.tlsServerName)
+	}
+
+	// Explicit env wins over both guard.conf and node-watchdog.conf.
+	t.Setenv(envnames.EnvApiproberTLSServerName, "k8s-env.passiontech.dev")
+	testutil.WriteFile(t, guardPath, "API_PROBER_TLS_SERVER_NAME=k8s-guard.passiontech.dev\n")
+	testutil.WriteFile(t, wdPath, "API_PROBER_TLS_SERVER_NAME=k8s-wd.passiontech.dev\n")
+	cfgEnv := ConfigFromEnv(EnvDeps{})
+	cfgEnv.WatchdogSrc = watchdogconf.NewReloader(wdPath, nil)
+	pEnv, err := New(cfgEnv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pEnv.eff.tlsServerName != "k8s-env.passiontech.dev" {
+		t.Fatalf("env tlsServerName=%q want k8s-env.passiontech.dev", pEnv.eff.tlsServerName)
+	}
+}

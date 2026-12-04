@@ -85,12 +85,23 @@ type backendProbeState struct {
 // watch-cache-wedged verdict and quarantining healthy backends.
 // Unrelated write storms still cannot fake a wedge: a frozen
 // cache_rv while live_rv grows remains the signature.
+func (g *apiServerEndpointGuard) backendPort(ip string) string {
+	if port := g.backendPorts[ip]; port != "" {
+		return port
+	}
+	if g.defaultPort != "" {
+		return g.defaultPort
+	}
+	return defaultEndpointGuardPort
+}
+
 func (g *apiServerEndpointGuard) probe(ctx context.Context, ip string) apiProbeResult {
 	client, err := g.probeClient()
 	if err != nil {
 		return apiProbeResult{err: err}
 	}
-	liveRV, err := fetchListRV(ctx, client, ip,
+	port := g.backendPort(ip)
+	liveRV, err := fetchListRVPort(ctx, client, ip, port,
 		"/apis/coordination.k8s.io/v1/leases?limit=1")
 	if err != nil {
 		return apiProbeResult{err: fmt.Errorf("live rv: %w", err)}
@@ -103,7 +114,7 @@ func (g *apiServerEndpointGuard) probe(ctx context.Context, ip string) apiProbeR
 	// plane, so cache_rv keeps advancing through a total worker
 	// outage — the property the earlier kube-node-lease pairing
 	// lacked.
-	cacheRV, err := fetchListRV(ctx, client, ip,
+	cacheRV, err := fetchListRVPort(ctx, client, ip, port,
 		"/apis/coordination.k8s.io/v1/namespaces/kube-system/leases?limit=1&resourceVersion=0")
 	if err != nil {
 		return apiProbeResult{err: fmt.Errorf("cache rv: %w", err)}
@@ -111,7 +122,7 @@ func (g *apiServerEndpointGuard) probe(ctx context.Context, ip string) apiProbeR
 	// jwks-kid-skew: the JWKS kid set is best-effort — a fetch failure
 	// yields "" and simply skips that backend in the skew census
 	// (inconclusive, never a wedge signal by itself).
-	kids, _ := fetchJWKSKIDs(ctx, client, ip)
+	kids, _ := fetchJWKSKIDsPort(ctx, client, ip, port)
 	return apiProbeResult{liveRV: liveRV, cacheRV: cacheRV, jwksKIDs: kids}
 }
 
@@ -183,8 +194,13 @@ func probeTransportFromConfig(cfg *rest.Config) (http.RoundTripper, error) {
 // unreusable, which silently defeated keep-alive on the shared
 // transport — new TCP+TLS handshake per probe), treat any non-2xx as
 // a wedge signal, and decode the JSON body (bounded) into out.
-func fetchJSON(ctx context.Context, client *http.Client, ip, path, accept string, out any) error {
-	rawURL := "https://" + net.JoinHostPort(ip, endpointGuardPort) + path
+// fetchJSONPort builds the request against ip:port and sends it over the shared
+// probe client with bounded body drain and strict JSON decoding.
+func fetchJSONPort(ctx context.Context, client *http.Client, ip, port, path, accept string, out any) error {
+	if port == "" {
+		port = defaultEndpointGuardPort
+	}
+	rawURL := "https://" + net.JoinHostPort(ip, port) + path
 	_, err := httpx.Get(ctx, client, rawURL, 0, func(resp *http.Response) (struct{}, error) {
 		if resp.StatusCode != http.StatusOK {
 			return struct{}{}, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -212,12 +228,16 @@ func fetchJSON(ctx context.Context, client *http.Client, ip, path, accept string
 // .metadata.resourceVersion. The list-level RV sits in the same place
 // on the metadata-only envelope, so the decoder below is unchanged.
 func fetchListRV(ctx context.Context, client *http.Client, ip, path string) (int64, error) {
+	return fetchListRVPort(ctx, client, ip, defaultEndpointGuardPort, path)
+}
+
+func fetchListRVPort(ctx context.Context, client *http.Client, ip, port, path string) (int64, error) {
 	var body struct {
 		Metadata struct {
 			ResourceVersion string `json:"resourceVersion"`
 		} `json:"metadata"`
 	}
-	if err := fetchJSON(ctx, client, ip, path,
+	if err := fetchJSONPort(ctx, client, ip, port, path,
 		"application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1", &body); err != nil {
 		return 0, err
 	}
@@ -228,12 +248,16 @@ func fetchListRV(ctx context.Context, client *http.Client, ip, path string) (int
 // keys[].kid set sorted and space-joined — identical sets compare
 // equal as strings (jwks-kid-skew sa.pub/sa.key rotation-skew audit).
 func fetchJWKSKIDs(ctx context.Context, client *http.Client, ip string) (string, error) {
+	return fetchJWKSKIDsPort(ctx, client, ip, defaultEndpointGuardPort)
+}
+
+func fetchJWKSKIDsPort(ctx context.Context, client *http.Client, ip, port string) (string, error) {
 	var body struct {
 		Keys []struct {
 			KID string `json:"kid"`
 		} `json:"keys"`
 	}
-	if err := fetchJSON(ctx, client, ip, "/openid/v1/jwks", "", &body); err != nil {
+	if err := fetchJSONPort(ctx, client, ip, port, "/openid/v1/jwks", "", &body); err != nil {
 		return "", err
 	}
 	kids := make([]string, 0, len(body.Keys))

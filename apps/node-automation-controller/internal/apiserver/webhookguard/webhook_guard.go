@@ -123,6 +123,7 @@ type guardConfig struct {
 	latencyTripEnabled bool
 	timeoutClampOn     bool
 	maxTimeoutSeconds  int32
+	extraCriticalNS    []string
 }
 
 func configFromEnv() guardConfig {
@@ -137,6 +138,7 @@ func configFromEnv() guardConfig {
 		latencyTripEnabled: envx.Gate("WEBHOOK_LATENCY_BREAKER_TRIP_ENABLED", true),
 		timeoutClampOn:     envx.Gate("WEBHOOK_TIMEOUT_CLAMP_ENABLED", true),
 		maxTimeoutSeconds:  int32(envx.GetenvIntMin("WEBHOOK_MAX_TIMEOUT_SECONDS", defaultMaxTimeoutSeconds, 1)),
+		extraCriticalNS:    guardstate.ParseExtraCriticalNamespaces(envx.Getenv("CRITICAL_SELF_HEALING_NAMESPACES_EXTRA", "")),
 	}
 }
 
@@ -178,20 +180,22 @@ func Setup(d shared.Deps) error {
 			"maxTimeoutSeconds", cfg.maxTimeoutSeconds,
 			"promEndpoint", cfg.promEndpoint,
 			"autoDetectProm", cfg.autoDetectProm,
-			"obsBackendMode", cfg.obsBackendMode)
+			"obsBackendMode", cfg.obsBackendMode,
+			"extraCriticalNS", cfg.extraCriticalNS)
 		g := &webhookGuard{Guard: guardstate.Guard{
 			CS: d.CS, Dyn: d.Dyn, Queue: d.Name, Now: shared.SystemClock,
 			NodeReader: d.CachedClient(), Verdict: d.Maintenance, Census: d.Census,
-			PromEndpoint:              cfg.promEndpoint,
-			PromClient:                promq.Client{Timeout: defaultPromQueryTimeout},
-			PromResolver:              cfg.promResolver,
-			AutoDetectProm:            cfg.autoDetectProm,
-			ObsBackendMode:            cfg.obsBackendMode,
-			WebhookErrorRateThreshold: cfg.errRateThreshold,
-			WebhookLatencyP99Seconds:  cfg.latP99Threshold,
-			LatencyBreakerTripEnabled: cfg.latencyTripEnabled,
-			TimeoutClampEnabled:       cfg.timeoutClampOn,
-			MaxWebhookTimeoutSeconds:  cfg.maxTimeoutSeconds,
+			PromEndpoint:                       cfg.promEndpoint,
+			PromClient:                         promq.Client{Timeout: defaultPromQueryTimeout},
+			PromResolver:                       cfg.promResolver,
+			AutoDetectProm:                     cfg.autoDetectProm,
+			ObsBackendMode:                     cfg.obsBackendMode,
+			WebhookErrorRateThreshold:          cfg.errRateThreshold,
+			WebhookLatencyP99Seconds:           cfg.latP99Threshold,
+			LatencyBreakerTripEnabled:          cfg.latencyTripEnabled,
+			TimeoutClampEnabled:                cfg.timeoutClampOn,
+			MaxWebhookTimeoutSeconds:           cfg.maxTimeoutSeconds,
+			ExtraCriticalSelfHealingNamespaces: cfg.extraCriticalNS,
 		}}
 		return shared.AddPeriodic(d.Mgr, g.Queue, 5*time.Minute, g.run)
 	})

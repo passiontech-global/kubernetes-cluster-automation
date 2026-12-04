@@ -527,9 +527,6 @@ var k0sNodeIPRe = regexp.MustCompile(`--node-ip=([0-9.]+)`)
 
 // nodeIP: --node-ip from k0sworker unit, else marker for hubs.
 func nodeIP(c *cyc) string {
-	if c.t.AmLighthouse {
-		return c.t.Markers[c.t.MeshName]
-	}
 	b, _ := os.ReadFile(c.r.hp("/etc/systemd/system/k0sworker.service"))
 	if m := k0sNodeIPRe.FindSubmatch(b); m != nil {
 		return string(m[1])

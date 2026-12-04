@@ -750,3 +750,32 @@ func TestLeaseGuardSkipsStandalonePodHeal(t *testing.T) {
 		t.Fatalf("standalone pod without controller owner was deleted: %v", err)
 	}
 }
+
+func TestLeaseGuardMonitorsK0smotronAndCAPINamespaces(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		ns    string
+		lease string
+	}{
+		{"k0smotron", "k0smotron-operator-leader"},
+		{"capi-system", "controller-leader-election-capi"},
+	} {
+		t.Run(tc.ns, func(t *testing.T) {
+			testutil.CleanupMetric(t, controllerLeaseUnhealthyGauge, tc.ns, tc.lease, leaseReasonExpiredRunningPods)
+			lease := cpLease(tc.ns, tc.lease, tc.lease+"-0_abc", 20*time.Minute, 1, now)
+			pod := probetest.ReadyPodWithIP(tc.ns, tc.lease+"-0", "10.0.0.61", nil)
+			cs := fake.NewSimpleClientset(lease, pod)
+			_, ch := leaseGuardProber(cs)
+
+			res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+			if res.Pass {
+				t.Fatalf("expired lease in %s with running pod must fail sweep", tc.ns)
+			}
+			m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
+				map[string]string{"namespace": tc.ns, "lease": tc.lease, "reason": leaseReasonExpiredRunningPods})
+			if m == nil || m.GetGauge().GetValue() != 1 {
+				t.Fatalf("lease_unhealthy metric for %s/%s = %v, want 1", tc.ns, tc.lease, m)
+			}
+		})
+	}
+}

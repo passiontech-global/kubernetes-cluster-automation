@@ -127,6 +127,17 @@ func (p *operatorWorkqueueCheck) operatorLiveness(ctx context.Context,
 // List errors land on the sweep report as infra errors and set
 // evalFailed — the caller must carry the operator's held tuples
 // forward rather than settle the windows.
+// legacyGVRReplacedBy maps older CRD API versions to the preferred version
+// scanned first so resources served under both versions do not double-key
+// operator workqueue windows.
+var legacyGVRReplacedBy = map[schema.GroupVersionResource]schema.GroupVersionResource{
+	k8smeta.GVRExternalSecretV1Beta1:        k8smeta.GVRExternalSecretV1,
+	k8smeta.GVRCAPIClusterV1Beta1:           k8smeta.GVRCAPICluster,
+	k8smeta.GVRCAPIMachine:                  k8smeta.GVRCAPIMachineV1Beta2,
+	k8smeta.GVRK0smotronControlPlaneV1Beta1: k8smeta.GVRK0smotronControlPlane,
+	k8smeta.GVRRemoteMachine:                k8smeta.GVRRemoteMachineV1Beta2,
+}
+
 func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 	log logr.Logger, op operatorTarget, now time.Time,
 	rep *probefw.SweepReport) opScan {
@@ -141,15 +152,11 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 	// one fetch (BUG-C5) — the fetch itself goes through the
 	// sweep-wide snapshot (Deps.AllUnstructured), so the whole
 	// roster's read of a GVR memoizes per sweep; errors cache the
-	// empty slice the same way. v1Items counts the ExternalSecret
-	// v1 census: when v1 objects exist, the legacy v1beta1 rows are
-	// skipped — the same object served under two API versions would
-	// otherwise carry two first-seen keys (and two windows) for one
-	// stuck CR.
+	// empty slice the same way. Legacy versions in legacyGVRReplacedBy
+	// are skipped whenever the preferred version returned items.
 	lists := map[schema.GroupVersionResource][]unstructured.Unstructured{}
-	v1Items := -1
 	for _, res := range op.resources {
-		if res.gvr == k8smeta.GVRExternalSecretV1Beta1 && v1Items > 0 {
+		if pref, hasPref := legacyGVRReplacedBy[res.gvr]; hasPref && len(lists[pref]) > 0 {
 			continue
 		}
 		items, listed := lists[res.gvr]
@@ -167,9 +174,6 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 				items = l
 			}
 			lists[res.gvr] = items
-			if res.gvr == k8smeta.GVRExternalSecretV1 {
-				v1Items = len(items)
-			}
 		}
 		for i := range items {
 			o := &items[i]

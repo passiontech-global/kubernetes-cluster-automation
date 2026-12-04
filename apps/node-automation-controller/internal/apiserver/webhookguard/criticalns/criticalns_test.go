@@ -652,3 +652,41 @@ func TestCriticalNSUsesOwnFluxGateKey(t *testing.T) {
 		t.Fatal("criticalns patch on flux-b-vwc was not deferred by its own Flux key")
 	}
 }
+
+func TestCriticalNSIncludesK0smotronCAPIAndExtraEnv(t *testing.T) {
+	for _, want := range []string{"k0smotron", "capi-system"} {
+		if !slices.Contains(guardstate.CriticalSelfHealingNamespaces, want) {
+			t.Fatalf("CriticalSelfHealingNamespaces missing %q: %v", want, guardstate.CriticalSelfHealingNamespaces)
+		}
+	}
+
+	t.Setenv("WEBHOOK_CRITICAL_NS_ENFORCE_ENABLED", "true")
+	// Webhook excludes all base critical namespaces EXCEPT extra kmc-nonprod.
+	sel := &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key:      "kubernetes.io/metadata.name",
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   slices.Clone(criticalSelfHealingNamespaces),
+		}},
+	}
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "extra-crit-vwc"},
+		Webhooks:   []admissionv1.ValidatingWebhook{cpValidatingHook("extra.example.com", sel, admissionv1.Fail, nil)},
+	}
+	cs := fake.NewSimpleClientset(upNamespace("kmc-nonprod", ""), vwc)
+	s, g := upGuard(cs)
+	g.ExtraCriticalSelfHealingNamespaces = guardstate.ParseExtraCriticalNamespaces("kmc-nonprod, kmc-production, kmc-cicd, capi-system, ")
+
+	s.Sweep(g.TakeSnapshot(ctx))
+
+	got, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "extra-crit-vwc", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals := got.Webhooks[0].NamespaceSelector.MatchExpressions[0].Values
+	for _, want := range []string{"k0smotron", "capi-system", "kmc-nonprod", "kmc-production", "kmc-cicd"} {
+		if !slices.Contains(vals, want) {
+			t.Fatalf("patched NotIn exclusion missing %q: %v", want, vals)
+		}
+	}
+}

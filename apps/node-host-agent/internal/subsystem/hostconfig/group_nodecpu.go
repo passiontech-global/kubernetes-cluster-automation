@@ -9,19 +9,20 @@ import "fmt"
 
 func (c *cyc) groupNodeCPU() {
 	r, ctx := c.r, c.ctx
-	if c.worker() && !c.t.AmLighthouse {
-		// dev renders inside an ExecStartPre sh -c single-quote pair,
-		// so shToken gates out shell metacharacters; net renders inside
-		// unit names and .d paths, where cfgScalar keeps a quote,
-		// newline or '#' out. A refusal skips ONLY this drop-in (the
-		// CPU weight/quota blocks below still converge).
-		dev, net := c.nebDev(), c.t.Vars.StrDef("interdc_nebula_net", "interdc")
-		if c.shToken("interdc_nebula_dev", dev) &&
-			c.cfgScalar("interdc_nebula_net", net) {
-			unit := "nebula@" + net + ".service"
-			_ = r.ensureDir("/etc/systemd/system/k0sworker.service.d", 0o755)
-			if ch, _ := r.writeManaged("/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf",
-				[]byte(fmt.Sprintf(`# Managed by node-config-agent - T8: wait for the marker IP
+	if c.worker() {
+		if c.vb("interdc_nebula_enabled") {
+			// dev renders inside an ExecStartPre sh -c single-quote pair,
+			// so shToken gates out shell metacharacters; net renders inside
+			// unit names and .d paths, where cfgScalar keeps a quote,
+			// newline or '#' out. A refusal skips ONLY this drop-in (the
+			// CPU weight/quota blocks below still converge).
+			dev, net := c.nebDev(), c.t.Vars.StrDef("interdc_nebula_net", "interdc")
+			if c.shToken("interdc_nebula_dev", dev) &&
+				c.cfgScalar("interdc_nebula_net", net) {
+				unit := "nebula@" + net + ".service"
+				_ = r.ensureDir("/etc/systemd/system/k0sworker.service.d", 0o755)
+				if ch, _ := r.writeManaged("/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf",
+					[]byte(fmt.Sprintf(`# Managed by node-config-agent - T8: wait for the marker IP
 # on the nebula dev before k0sworker binds --node-ip (nebula Before=k0sworker).
 [Unit]
 After=%s
@@ -30,8 +31,11 @@ Wants=%s
 [Service]
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip addr show dev %s | grep -q "inet .* scope global" && exit 0; sleep 1; done; exit 0'
 `, unit, unit, dev)), 0o644); ch {
-				r.daemonReload(ctx)
+					r.daemonReload(ctx)
+				}
 			}
+		} else if ch, _ := r.removeManaged("/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf"); ch {
+			r.daemonReload(ctx)
 		}
 	}
 	// T10 cpu protection. Both scalars render verbatim into systemd

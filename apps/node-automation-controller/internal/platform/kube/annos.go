@@ -70,6 +70,10 @@ const (
 	// AnnoQuarantinedEndpoints is apiserver-endpoint-guard's record
 	// of endpoints it removed from the apiserver Service.
 	AnnoQuarantinedEndpoints = "passiontech.dev/quarantined-endpoints"
+	// AnnoQuarantinedEndpointPorts records ip=port pairs for
+	// quarantined apiserver endpoints so per-backend probe and restore
+	// ports survive across sweeps and controller restarts.
+	AnnoQuarantinedEndpointPorts = "passiontech.dev/quarantined-endpoint-ports"
 	// AnnoCircuitBrokenWebhooks is webhook-guard's open-circuit
 	// record — the webhooks currently being skipped.
 	AnnoCircuitBrokenWebhooks = "passiontech.dev/circuit-broken-webhooks"

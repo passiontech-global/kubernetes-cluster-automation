@@ -183,6 +183,20 @@ func TestAddEndpointIP(t *testing.T) {
 	if ips := endpointIPs(messy); !reflect.DeepEqual(ips, []string{"10.0.0.8"}) {
 		t.Fatalf("garbage-path IPs = %v", ips)
 	}
+
+	// Explicit targetPort appends a dedicated subset when existing subsets serve a different port.
+	portMismatch := qmEndpoints(map[string]any{
+		"addresses": []any{addr("10.9.9.8")},
+		"ports":     []any{port(6443, "https")},
+	})
+	addEndpointIPForPort(portMismatch, "10.0.0.2", "8443")
+	subs, _ = k8smeta.NestedSlice(portMismatch.Object, "subsets")
+	if len(subs) != 2 {
+		t.Fatalf("expected dedicated 8443 subset appended, got %v", subs)
+	}
+	if p := nestedMaps(subs[1].(map[string]any), "ports")[0]; num64(p["port"]) != 8443 {
+		t.Fatalf("appended subset port = %+v, want 8443", p)
+	}
 }
 
 func qmSlice(eps ...discoveryv1.Endpoint) *discoveryv1.EndpointSlice {

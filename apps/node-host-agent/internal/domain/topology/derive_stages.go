@@ -10,6 +10,8 @@ package topology
 import (
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -194,37 +196,170 @@ func stageProbeMarkers(t *Topology, c *deriveCtx) {
 	t.ProbeMarkers, t.SlowpathMkrs, t.SiteMarkers = probeM, slowM, siteM
 }
 
-// stageDNS — dns fallback map + resolvers from the hub nodes, own
-// site first. One walk feeds both outputs (they used to duplicate
-// the same hub/is-own filter).
+// IsController reports whether a registry node entry represents a
+// kubernetes controller node (rather than a worker or non-controller
+// Nebula lighthouse). Explicit `controller` or `role` takes precedence;
+// otherwise `agent: false` combined with `hub: true` matches the
+// KCL-generated controller entry (`agent` defaults to true for workers).
+func IsController(om *jinja.OMap) bool {
+	if om == nil {
+		return false
+	}
+	if v, ok := om.Get("controller"); ok {
+		if b, isBool := v.(bool); isBool {
+			return b
+		}
+	}
+	if role := strings.TrimSpace(om.Str("role")); role != "" {
+		return role == "controller"
+	}
+	if v, ok := om.Get("agent"); ok {
+		if b, isBool := v.(bool); isBool {
+			if b {
+				return false
+			}
+			return om.Bool("hub")
+		}
+	}
+	return false
+}
+
+func splitHostAndPort(raw string) (host, port string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "None" {
+		return "", ""
+	}
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		h = strings.TrimSpace(h)
+		p = strings.TrimSpace(p)
+		if h == "" || h == "None" {
+			return "", ""
+		}
+		return h, p
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", ""
+	}
+	if a, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
+		return a.String(), ""
+	}
+	if h, p, ok := strings.Cut(raw, ":"); ok {
+		h, p = strings.TrimSpace(h), strings.TrimSpace(p)
+		if h == "" || h == "None" {
+			return "", ""
+		}
+		return h, p
+	}
+	return raw, ""
+}
+
+// stageDNS — dns resolvers from all hub (Nebula Lighthouse / Hub
+// CoreDNS) nodes, and API DNS_FALLBACK_MAP derived strictly from
+// controller nodes, api_fallback_ips, api_lb_backends and
+// api_lb_vip_ip (never blindly from non-controller hub workers), plus
+// optional apiHost (api_host / apiHost) fallback when configured.
 func stageDNS(t *Topology, c *deriveCtx) {
-	var ips, resolvers []string
+	var baseIPs, resolvers []string
 	for _, own := range []bool{true, false} {
 		t.walkNodes(func(_ string, om *jinja.OMap) {
-			if !om.Bool("hub") || (om.Str("site") == c.site) != own {
+			if (om.Str("site") == c.site) != own {
 				return
 			}
 			mk, hasMk := t.Markers[nodeNameOf(om)]
-			if ip := om.Str("ip"); ip != "" {
-				ips = append(ips, ip)
-				// The marker is a DNS name sibling of the node IP —
-				// an empty marker string would join as a "," gap and
-				// parse downstream as a {"": ""} fallback entry.
-				if mk != "" {
-					ips = append(ips, mk)
-				}
-			}
-			if hasMk && mk != "" {
+			if om.Bool("hub") && hasMk && mk != "" {
 				resolvers = append(resolvers, mk)
+			}
+			if IsController(om) {
+				if ip := strings.TrimSpace(om.Str("ip")); ip != "" {
+					baseIPs = append(baseIPs, ip)
+					// The marker is a DNS name sibling of the controller
+					// IP — an empty marker string would join as a ","
+					// gap and parse downstream as a {"": ""} fallback entry.
+					if mk != "" {
+						baseIPs = append(baseIPs, mk)
+					}
+				}
 			}
 		})
 	}
+	for _, raw := range t.Vars.StrList("api_fallback_ips") {
+		if h, _ := splitHostAndPort(raw); h != "" {
+			baseIPs = append(baseIPs, h)
+		}
+	}
+	backendPort := ""
+	backendIPsByPort := map[string][]string{}
+	for _, it := range t.Vars.List("api_lb_backends") {
+		m, _ := it.(*jinja.OMap)
+		if m == nil {
+			continue
+		}
+		if h, p := splitHostAndPort(m.Str("addr")); h != "" {
+			if p == "" {
+				baseIPs = append(baseIPs, h)
+				continue
+			}
+			backendIPsByPort[p] = append(backendIPsByPort[p], h)
+			if backendPort == "" {
+				backendPort = p
+			}
+		}
+	}
+	if vip, _ := splitHostAndPort(t.Vars.Str("api_lb_vip_ip")); vip != "" {
+		baseIPs = append(baseIPs, vip)
+	}
+
+	ipsForPort := func(port string) []string {
+		cands := slices.Clone(baseIPs)
+		if port != "" {
+			cands = append(cands, backendIPsByPort[port]...)
+		}
+		return UniqSorted(cands)
+	}
+
 	var fbEntries []string
+	seenEntries := map[string]bool{}
+	cpIPs := ipsForPort("6443")
+	joinedCPIPs := strings.Join(cpIPs, ",")
 	names := append([]string{t.Vars.Str("cp_endpoint")},
 		t.Vars.StrList("cp_endpoint_fallback_names")...)
 	for _, n := range names {
-		if n != "" && n != "None" && len(ips) > 0 {
-			fbEntries = append(fbEntries, n+":6443="+strings.Join(UniqSorted(ips), ","))
+		n = strings.TrimSpace(n)
+		if n != "" && n != "None" && len(cpIPs) > 0 {
+			k := n + ":6443"
+			if !seenEntries[k] {
+				seenEntries[k] = true
+				fbEntries = append(fbEntries, k+"="+joinedCPIPs)
+			}
+		}
+	}
+	apiHost := strings.TrimSpace(t.Vars.Str("api_host"))
+	if apiHost == "" || apiHost == "None" {
+		apiHost = strings.TrimSpace(t.Vars.Str("apiHost"))
+	}
+	if apiHost != "" && apiHost != "None" {
+		host, port := splitHostAndPort(apiHost)
+		if host != "" {
+			if port == "" || port == "None" {
+				port = strings.TrimSpace(t.Vars.Str("api_host_port"))
+				if port == "" || port == "None" {
+					port = strings.TrimSpace(t.Vars.Str("apiHostPort"))
+				}
+				if port == "" || port == "None" {
+					if backendPort != "" {
+						port = backendPort
+					} else {
+						port = "443"
+					}
+				}
+			}
+			if portIPs := ipsForPort(port); len(portIPs) > 0 {
+				k := host + ":" + port
+				if !seenEntries[k] {
+					seenEntries[k] = true
+					fbEntries = append(fbEntries, k+"="+strings.Join(portIPs, ","))
+				}
+			}
 		}
 	}
 	fbEntries = append(fbEntries, t.Vars.StrList("interdc_dns_fallback_extra")...)

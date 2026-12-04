@@ -23,6 +23,7 @@ import (
 //	MODE             dry-run|enforce   → Mode
 //	API_TOKEN_FILE/API_CA_FILE         → TokenFile/CAFile
 //	TOKEN_FILE/CA_FILE                 → short-spelling fallback for the same
+//	API_PROBER_TLS_SERVER_NAME         → TLSServerName (TLS SNI)
 //	GAP_MIN/FAIL_CYCLES/FROZEN_CYCLES/RECOVER_CYCLES → thresholds
 //
 // (STATE_DIR is intentionally unmapped — the Go port keeps per-
@@ -39,10 +40,11 @@ type GuardDefaults struct {
 	Mode              string
 	TokenFile         string
 	CAFile            string
-	GapMin            int64 // GAP_MIN
-	FailCycles        int   // FAIL_CYCLES
-	FrozenCycles      int   // FROZEN_CYCLES
-	RecoverCycles     int   // RECOVER_CYCLES
+	TLSServerName     string // API_PROBER_TLS_SERVER_NAME
+	GapMin            int64  // GAP_MIN
+	FailCycles        int    // FAIL_CYCLES
+	FrozenCycles      int    // FROZEN_CYCLES
+	RecoverCycles     int    // RECOVER_CYCLES
 }
 
 // GuardReloader re-reads the conf on every Get — the mtime-check-
@@ -107,6 +109,7 @@ func parseGuardConf(data []byte) (GuardDefaults, error) {
 	g.Mode = vars["MODE"]
 	g.TokenFile = firstNonEmpty(vars["API_TOKEN_FILE"], vars["TOKEN_FILE"])
 	g.CAFile = firstNonEmpty(vars["API_CA_FILE"], vars["CA_FILE"])
+	g.TLSServerName = strings.TrimSpace(vars["API_PROBER_TLS_SERVER_NAME"])
 	g.GapMin, _ = strconv.ParseInt(vars["GAP_MIN"], 10, 64)
 	g.FailCycles = atoiOr(vars["FAIL_CYCLES"])
 	g.FrozenCycles = atoiOr(vars["FROZEN_CYCLES"])

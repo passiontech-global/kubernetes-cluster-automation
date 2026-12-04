@@ -20,4 +20,5 @@ const (
 	EnvApiproberFrozenCycles      = "NODE_HOST_AGENT_APIPROBER_FROZEN_CYCLES"
 	EnvApiproberGapMin            = "NODE_HOST_AGENT_APIPROBER_GAP_MIN"
 	EnvApiproberInsecureTLS       = "NODE_HOST_AGENT_APIPROBER_INSECURE_TLS"
+	EnvApiproberTLSServerName     = "NODE_HOST_AGENT_APIPROBER_TLS_SERVER_NAME"
 )
