@@ -1520,3 +1520,59 @@ func TestCycleNebulaEnabledEmptyCertsRefusesPrune(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyCanaryJournalJSONAndLogfmt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		journal   string
+		wantError bool
+	}{
+		{
+			name:    "json_slog_raw_errors_0",
+			journal: `{"time":"2026-12-04T18:57:46.081292719Z","level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","node":"controller-01","errors":0,"elapsed":"40s"}`,
+		},
+		{
+			name:    "json_slog_syslog_prefix_errors_0",
+			journal: `Dec 04 18:57:46 controller-01 node-host-agent[20479]: {"time":"2026-12-04T18:57:46Z","level":"INFO","msg":"hostconfig: cycle done","logger":"hostconfig","errors":0,"elapsed":"40s"}`,
+		},
+		{
+			name:    "logfmt_legacy_errors_0",
+			journal: `time=2026-12-03T15:00:00Z level=INFO msg="hostconfig: cycle done" node=node-b errors=0 elapsed=1s`,
+		},
+		{
+			name:      "json_slog_errors_1",
+			journal:   `{"time":"2026-12-04T18:57:46Z","level":"INFO","msg":"hostconfig: cycle done","errors":1,"elapsed":"40s"}`,
+			wantError: true,
+		},
+		{
+			name:      "json_slog_errors_10",
+			journal:   `{"time":"2026-12-04T18:57:46Z","level":"INFO","msg":"hostconfig: cycle done","errors":10,"elapsed":"40s"}`,
+			wantError: true,
+		},
+		{
+			name:      "json_slog_missing_errors_field",
+			journal:   `{"time":"2026-12-04T18:57:46Z","level":"INFO","msg":"hostconfig: cycle done","elapsed":"40s"}`,
+			wantError: true,
+		},
+		{
+			name:      "json_slog_wrong_msg_field",
+			journal:   `{"time":"2026-12-04T18:57:46Z","level":"INFO","msg":"other event","detail":"hostconfig: cycle done","errors":0}`,
+			wantError: true,
+		},
+		{
+			name:      "logfmt_errors_10",
+			journal:   `time=2026-12-03T15:00:00Z level=INFO msg="hostconfig: cycle done" errors=10`,
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyCanaryJournal(tc.journal, true)
+			if tc.wantError && err == nil {
+				t.Fatalf("expected error, got nil for %q", tc.journal)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("unexpected error: %v for %q", err, tc.journal)
+			}
+		})
+	}
+}

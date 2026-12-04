@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -397,8 +398,7 @@ func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 			strings.Contains(trimmed, " ERROR ") {
 			errorLines++
 		}
-		if strings.Contains(trimmed, "hostconfig: cycle done") &&
-			strings.Contains(trimmed, "errors=0") {
+		if isHostconfigCycleClean(trimmed) {
 			hostconfigClean = true
 		}
 	}
@@ -409,6 +409,22 @@ func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 		return errors.New("canary journal missing 'hostconfig: cycle done' with errors=0")
 	}
 	return nil
+}
+
+func isHostconfigCycleClean(trimmed string) bool {
+	if !strings.Contains(trimmed, "hostconfig: cycle done") {
+		return false
+	}
+	if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
+		var rec struct {
+			Msg    string `json:"msg"`
+			Errors *int   `json:"errors"`
+		}
+		if err := json.Unmarshal([]byte(trimmed[idx:]), &rec); err == nil {
+			return rec.Msg == "hostconfig: cycle done" && rec.Errors != nil && *rec.Errors == 0
+		}
+	}
+	return slices.Contains(strings.Fields(trimmed), "errors=0")
 }
 
 func breakerResetMatches(resetVal, haltedSHA string) bool {
