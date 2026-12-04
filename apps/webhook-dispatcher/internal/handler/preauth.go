@@ -13,7 +13,7 @@ import (
 
 var errPreAuthBudget = errors.New("pre-auth body byte budget exceeded")
 
-// bodyPool recycles the request-body buffers of the four handled
+// bodyPool recycles the request-body buffers of the five handled
 // event types — each delivery can hold up to maxBodyBytes, and
 // webhook volume is far higher than GC would reclaim them at. Buffers
 // are sliced to [:0] before Put so a pooled slab never leaks stale
@@ -153,7 +153,7 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 	}
 	defer releasePreAuth()
 
-	// Events outside the four handled types are acknowledged on
+	// Events outside the five handled types are acknowledged on
 	// the signature alone — the payload is never parsed, so
 	// stream it through the HMAC instead of buffering up to
 	// 8 MiB for a delivery that only earns a 202. The response
@@ -192,7 +192,7 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 // When ok is true, the caller owns h.release() via defer.
 func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	delivery, event, eventMetric, sig string) (payload, bool) {
-	// The four handled events DO parse the payload — bound pre-auth
+	// The five handled events DO parse the payload — bound pre-auth
 	// concurrency, per-IP concurrency, and aggregate buffered bytes
 	// before borrowing from bodyPool and streaming through SignatureTee
 	// so an unauthenticated flood cannot OOM the process, while keeping

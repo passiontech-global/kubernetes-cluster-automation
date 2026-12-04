@@ -2343,7 +2343,7 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		tagCreate := []byte(`{"ref_type":"tag","repository":{"full_name":"org/core"}}`)
 		relCreated := []byte(`{"action":"created","repository":{"full_name":"org/core"}}`)
 		branchCreate := []byte(`{"ref_type":"branch","repository":{"full_name":"org/core"}}`)
-		prLabeled := []byte(`{"action":"labeled","repository":{"full_name":"org/core"}}`)
+		prAssigned := []byte(`{"action":"assigned","repository":{"full_name":"org/core"}}`)
 
 		type stormReq struct {
 			event      string
@@ -2364,7 +2364,7 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 			batch = append(batch,
 				stormReq{"release", relCreated, http.StatusAccepted, `"resources_matched":0`},
 				stormReq{"create", branchCreate, http.StatusAccepted, `"resources_matched":0`},
-				stormReq{"pull_request", prLabeled, http.StatusOK, `"skipped":"action"`},
+				stormReq{"pull_request", prAssigned, http.StatusOK, `"skipped":"action"`},
 			)
 		}
 

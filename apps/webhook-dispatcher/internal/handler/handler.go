@@ -94,15 +94,17 @@ type Backend interface {
 }
 
 // resourceTypeForEvent maps GitHub events to the Concourse resource
-// type they fan out to: pushes, releases and tag creations check git
-// resources, pull_request deliveries check github-pr resources.
-// release and create are refined by payload fields below — only a
-// published release and a tag (not branch) create matter.
+// type they fan out to: pushes, releases, tag creations and merge_group
+// checks check git resources, pull_request deliveries check github-pr
+// resources. release, create and merge_group are refined by payload
+// fields below — only a published release, a tag (not branch) create,
+// and a checks_requested merge_group matter.
 var resourceTypeForEvent = map[string]string{
 	"push":         "git",
 	"pull_request": "github-pr",
 	"release":      "git",
 	"create":       "git",
+	"merge_group":  "git",
 }
 
 // payload is the slice of a GitHub webhook body the dispatcher reads.
@@ -120,16 +122,21 @@ type payload struct {
 }
 
 // actionablePRActions are the pull_request actions that can change
-// what a github-pr resource checks out. Every other action (labeled,
-// closed, edited, assigned, ...) is acknowledged without touching the
-// index — they would only burn a forced-refresh slot against
-// MinRefreshInterval.
+// what a github-pr resource checks out or what pr-sync reconciles for
+// per-PR instanced pipelines (closed/merged teardown, draft conversion,
+// and ci:run label toggles). Every other action (edited, assigned,
+// review_requested, ...) is acknowledged without touching the index —
+// they would only burn a forced-refresh slot against MinRefreshInterval.
 var actionablePRActions = map[string]bool{
-	"opened":           true,
-	"synchronize":      true,
-	"reopened":         true,
-	"ready_for_review": true,
-	"unlocked":         true,
+	"opened":             true,
+	"synchronize":        true,
+	"reopened":           true,
+	"closed":             true,
+	"converted_to_draft": true,
+	"ready_for_review":   true,
+	"labeled":            true,
+	"unlabeled":          true,
+	"unlocked":           true,
 }
 
 // summary is the JSON response body for accepted deliveries: how many
@@ -314,6 +321,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if event == "pull_request" && p.Action != "" && !actionablePRActions[p.Action] {
 		deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()
 		logger().Info("webhook delivery ignored: non-actionable pull_request action",
+			"remote_addr", r.RemoteAddr,
+			"delivery", delivery, "event", event, "action", p.Action)
+		writeSkipped(w, "action")
+		return
+	}
+	// Only merge_group checks_requested warrants checking git resources
+	// (repo-merge-queue); destroyed merge groups are skipped before the
+	// index lookup.
+	if event == "merge_group" && p.Action != "" && p.Action != "checks_requested" {
+		deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()
+		logger().Info("webhook delivery ignored: non-actionable merge_group action",
 			"remote_addr", r.RemoteAddr,
 			"delivery", delivery, "event", event, "action", p.Action)
 		writeSkipped(w, "action")

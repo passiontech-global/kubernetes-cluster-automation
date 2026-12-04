@@ -904,11 +904,24 @@ func TestE2EDispatcher(t *testing.T) {
 			t.Fatalf(">8 MiB body status = %d, want 413", code)
 		}
 
-		// 7. Non-actionable PR & deleted branch -> 200 skipped.
-		prLabeled := []byte(`{"action":"labeled","repository":{"full_name":"org/legit"}}`)
-		code, resp = rd.postWebhook(t, "pull_request", "d-pr-skip", signPayload(e2eSecret, prLabeled), prLabeled)
+		// 7. Non-actionable PR, merge_group & deleted branch -> 200 skipped;
+		// actionable merge_group checks_requested -> 202 dispatched.
+		prAssigned := []byte(`{"action":"assigned","repository":{"full_name":"org/legit"}}`)
+		code, resp = rd.postWebhook(t, "pull_request", "d-pr-skip", signPayload(e2eSecret, prAssigned), prAssigned)
 		if code != http.StatusOK || !strings.Contains(resp, `"skipped":"action"`) {
 			t.Fatalf("non-actionable PR = (%d, %s), want 200 skipped:action", code, resp)
+		}
+
+		mgDestroyed := []byte(`{"action":"destroyed","repository":{"full_name":"org/legit"}}`)
+		code, resp = rd.postWebhook(t, "merge_group", "d-mg-skip", signPayload(e2eSecret, mgDestroyed), mgDestroyed)
+		if code != http.StatusOK || !strings.Contains(resp, `"skipped":"action"`) {
+			t.Fatalf("non-actionable merge_group = (%d, %s), want 200 skipped:action", code, resp)
+		}
+
+		mgRequested := []byte(`{"action":"checks_requested","merge_group":{"head_sha":"abc123"},"repository":{"full_name":"org/legit"}}`)
+		code, resp = rd.postWebhook(t, "merge_group", "d-mg-ok", signPayload(e2eSecret, mgRequested), mgRequested)
+		if code != http.StatusAccepted || !strings.Contains(resp, `"resources_matched":1`) {
+			t.Fatalf("actionable merge_group = (%d, %s), want 202 matched=1", code, resp)
 		}
 
 		branchDeleted := []byte(`{"deleted":true,"after":"0000000000000000000000000000000000000000","repository":{"full_name":"org/legit"}}`)

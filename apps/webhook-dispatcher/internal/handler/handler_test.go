@@ -733,6 +733,7 @@ func TestMetricEventLabel(t *testing.T) {
 		{"pull_request", "pull_request"},
 		{"release", "release"},
 		{"create", "create"},
+		{"merge_group", "merge_group"},
 		{"", "none"},
 		{"ping", "other"},
 		{"check_run", "other"},
@@ -998,9 +999,9 @@ func TestSkippedDeliveriesBypassIndex(t *testing.T) {
 	b := &fakeBackend{resources: testIndex(), status: http.StatusOK}
 	h := New(testSecret, b)
 
-	prSkipped := `{"action":"labeled","repository":{"full_name":"org/repo"}}`
-	for _, action := range []string{"closed", "labeled", "edited", "assigned"} {
-		body := strings.Replace(prSkipped, "labeled", action, 1)
+	prSkipped := `{"action":"edited","repository":{"full_name":"org/repo"}}`
+	for _, action := range []string{"edited", "assigned", "review_requested"} {
+		body := strings.Replace(prSkipped, "edited", action, 1)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, signedRequest(t, "pull_request", body))
 		if rec.Code != http.StatusOK {
@@ -1014,12 +1015,44 @@ func TestSkippedDeliveriesBypassIndex(t *testing.T) {
 			t.Fatalf("action=%s body=%v want skipped=action", action, s)
 		}
 	}
-	// Actionable actions still reach the index path (202).
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, signedRequest(t, "pull_request",
-		`{"action":"synchronize","repository":{"full_name":"org/repo"}}`))
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("synchronize status=%d want 202", rec.Code)
+	// Non-actionable merge_group action (destroyed) skips before index lookup.
+	{
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(t, "merge_group",
+			`{"action":"destroyed","repository":{"full_name":"org/repo"}}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("merge_group destroyed status=%d want 200", rec.Code)
+		}
+		var s map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+			t.Fatal(err)
+		}
+		if s["skipped"] != "action" {
+			t.Fatalf("merge_group destroyed body=%v want skipped=action", s)
+		}
+	}
+	// Actionable PR lifecycle actions and merge_group checks_requested reach the index path (202).
+	for _, action := range []string{
+		"opened", "synchronize", "reopened", "closed",
+		"converted_to_draft", "ready_for_review", "labeled", "unlabeled",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(t, "pull_request",
+			`{"action":"`+action+`","repository":{"full_name":"org/repo"}}`))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("pull_request action=%s status=%d want 202", action, rec.Code)
+		}
+	}
+	{
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(t, "merge_group",
+			`{"action":"checks_requested","merge_group":{"head_sha":"deadbeef"},"repository":{"full_name":"org/repo"}}`))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("merge_group checks_requested status=%d want 202", rec.Code)
+		}
+		if s := decodeSummary(t, rec); s.ResourcesMatched != 2 {
+			t.Fatalf("merge_group resources_matched=%d want 2", s.ResourcesMatched)
+		}
 	}
 
 	for _, body := range []string{
@@ -1032,6 +1065,7 @@ func TestSkippedDeliveriesBypassIndex(t *testing.T) {
 			t.Fatalf("push body=%s status=%d want 200", body, rec.Code)
 		}
 	}
+	h.Wait(t.Context())
 	if n := b.refreshCount(); n != 0 {
 		t.Fatalf("Refresh calls=%d want 0 (all deliveries skipped or matched)", n)
 	}
@@ -1347,7 +1381,7 @@ func TestPayloadAllowsInvalidUTF8AndDuplicateNames(t *testing.T) {
 	t.Run("duplicate_object_keys_last_wins", func(t *testing.T) {
 		b := &fakeBackend{resources: testIndex(), status: http.StatusCreated}
 		h := New(testSecret, b)
-		body := `{"action":"closed","action":"opened","repository":{"full_name":"org/repo"}}`
+		body := `{"action":"edited","action":"opened","repository":{"full_name":"org/repo"}}`
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, signedRequest(t, "pull_request", body))
 		if rec.Code != http.StatusAccepted {
