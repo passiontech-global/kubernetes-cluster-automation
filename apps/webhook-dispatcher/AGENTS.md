@@ -5,7 +5,7 @@ GitHub org webhook fan-out to the Concourse ATC: receives
 (HMAC-SHA256 over the raw body), resolves the delivery's repo against
 a cached pipeline/resource index, answers 202, and POSTs each
 matching resource's check webhook on a detached, bounded fan-out
-(`push`/published-`release`/tag-`create` → `git` resources,
+(`push`/published-`release`/tag-`create`/`merge_group` → `git` resources,
 `pull_request` → `github-pr` resources; other events are acknowledged
 without touching the index). A single resource failure never fails
 the delivery — GitHub redelivery would re-trigger every resource, not

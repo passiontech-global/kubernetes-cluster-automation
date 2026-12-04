@@ -9,7 +9,7 @@ import "github.com/prometheus/client_golang/prometheus"
 var deliveriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "webhook_dispatcher_deliveries_total",
 	Help: "GitHub webhook deliveries handled, by event (normalized to " +
-		"push|pull_request|release|create|none|other) and outcome " +
+		"push|pull_request|release|create|merge_group|none|other) and outcome " +
 		"(dispatched|ignored|unauthorized|payload_too_large|bad_request|" +
 		"index_unavailable|overloaded|draining).",
 }, []string{"event", "status"})
@@ -23,7 +23,7 @@ var deliveriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 // reports "none".
 func metricEventLabel(event string) string {
 	switch event {
-	case "push", "pull_request", "release", "create":
+	case "push", "pull_request", "release", "create", "merge_group":
 		return event
 	case "":
 		return "none"
