@@ -359,13 +359,25 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		}
 		restCfg, cfgErr := c.loadClusterKubeconfig(ctx, ns, clusterName, kcp.GetName())
 		if cfgErr != nil {
-			log.V(1).Info("k0smotron kubeconfig unavailable — skipping RV probe",
-				"cluster", clusterKey, "error", cfgErr)
+			log.Error(cfgErr, "k0smotron kubeconfig unavailable — skipping RV probe",
+				"cluster", clusterKey)
+			unhealthyRep.InfraErr(fmt.Errorf("cluster %s kubeconfig: %w", clusterKey, cfgErr))
+			for _, pod := range hcpPods {
+				activeProbeKeys[clusterKey+"/"+pod.Name] = true
+			}
+			for k, lv := range c.rvGapEmitted.Last() {
+				if len(lv) > 0 && lv[0] == clusterKey {
+					rvGapRep.Carry(k, lv)
+				}
+			}
+			unhealthyRep.CarryLedgerWhere(&c.unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[0] == clusterKey && lv[2] == reasonWatchCacheWedged
+			})
+		} else {
+			port := kcpAPIPort(kcp)
+			outcomes := c.probeClusterPods(ctx, log, clusterKey, hcpPods, port, restCfg, activeProbeKeys, &rvGapRep)
+			c.reconcileWedgeHeals(ctx, log, clusterKey, hcpPods, outcomes, now, &unhealthyRep, emitter)
 		}
-		port := kcpAPIPort(kcp)
-
-		outcomes := c.probeClusterPods(ctx, log, clusterKey, hcpPods, port, restCfg, activeProbeKeys, &rvGapRep)
-		c.reconcileWedgeHeals(ctx, log, clusterKey, hcpPods, outcomes, now, &unhealthyRep, emitter)
 
 		for _, pod := range hcpPods {
 			if oom, crashLoop, desc := inspectPodContainers(pod, now); oom || crashLoop {
@@ -495,6 +507,9 @@ func kcpAPIPort(kcp *unstructured.Unstructured) string {
 }
 
 func kcpReady(kcp *unstructured.Unstructured) bool {
+	if cond, ok := k8smeta.ConditionOf(kcp.Object, "Available"); ok {
+		return cond.Status == "True"
+	}
 	if r, ok := k8smeta.NestedBool(kcp.Object, "status", "ready"); ok && r {
 		return true
 	}
@@ -525,16 +540,23 @@ func selectHCPPods(kcp *unstructured.Unstructured, clusterName string, nsPods []
 		if pod.Labels["cnpg.io/cluster"] != "" {
 			continue
 		}
+		capiCluster := pod.Labels["cluster.x-k8s.io/cluster-name"]
+		if capiCluster != "" && capiCluster != clusterName {
+			continue
+		}
+		k0sCluster := pod.Labels["cluster"]
+		if k0sCluster != "" && k0sCluster != kcpName && k0sCluster != clusterName && k0sCluster != kmcName {
+			continue
+		}
+		hasIdentity := capiCluster != "" || k0sCluster != ""
 		matched := false
-		if pod.Labels["app"] == "k0smotron" &&
-			(pod.Labels["cluster"] == kcpName || pod.Labels["cluster"] == clusterName ||
-				pod.Labels["cluster"] == kmcName ||
-				pod.Labels["cluster.x-k8s.io/cluster-name"] == clusterName) {
-			matched = true
+		if hasIdentity {
+			if pod.Labels["app"] == "k0smotron" ||
+				(capiCluster == clusterName && strings.HasPrefix(pod.Name, "kmc-")) {
+				matched = true
+			}
 		} else if strings.HasPrefix(pod.Name, kmcName+"-") ||
 			strings.HasPrefix(pod.Name, "kmc-"+kcpName+"-") {
-			matched = true
-		} else if pod.Labels["cluster.x-k8s.io/cluster-name"] == clusterName && strings.HasPrefix(pod.Name, "kmc-") {
 			matched = true
 		}
 		if matched {

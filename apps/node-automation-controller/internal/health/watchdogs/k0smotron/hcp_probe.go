@@ -8,8 +8,10 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -264,7 +266,8 @@ func (c *HCPGuardianCheck) reconcileWedgeHeals(
 		})
 
 		// Hard fence: NEVER delete a wedged pod unless >=1 distinct sibling pod
-		// for this cluster is Running, Ready, non-terminating, and healthy.
+		// for this cluster is Running, Ready, non-terminating, and verified healthy
+		// by a successful non-wedged probe in this sweep.
 		healthySiblings := 0
 		for j := range outcomes {
 			if i == j {
@@ -274,11 +277,7 @@ func (c *HCPGuardianCheck) reconcileWedgeHeals(
 			if sib.DeletionTimestamp != nil || sib.Status.Phase != corev1.PodRunning || !kube.PodReadyCond(sib) {
 				continue
 			}
-			if outcomes[j].probed && !outcomes[j].healthy {
-				continue
-			}
-			if !outcomes[j].probed && c.probeStates[clusterKey+"/"+sib.Name] != nil &&
-				c.probeStates[clusterKey+"/"+sib.Name].frozenStreak >= c.wedgeCycles {
+			if !outcomes[j].probed || outcomes[j].res.err != nil || !outcomes[j].healthy {
 				continue
 			}
 			healthySiblings++
@@ -352,11 +351,15 @@ type logScanTarget struct {
 	pod        *corev1.Pod
 }
 
+type logReasonMatch struct {
+	line  string
+	ts    time.Time
+	hasTS bool
+}
+
 type logScanResult struct {
-	matchedReason string
-	matchedLine   string
-	newest        time.Time
-	streamNewest  time.Time
+	matches      map[string]logReasonMatch
+	streamNewest time.Time
 }
 
 func (c *HCPGuardianCheck) scanHCPLogs(
@@ -382,11 +385,23 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 		}
 		matchFn := func(line string) bool {
 			r := matchHCPLogLine(line)
-			if r != "" && out.matchedReason == "" {
-				out.matchedReason = r
-				out.matchedLine = line
+			if r == "" {
+				return false
 			}
-			return r != ""
+			if out.matches == nil {
+				out.matches = map[string]logReasonMatch{}
+			}
+			ts, hasTS := kube.PodLogLineTS(line)
+			cur, exists := out.matches[r]
+			switch {
+			case !exists:
+				out.matches[r] = logReasonMatch{line: line, ts: ts, hasTS: hasTS}
+			case hasTS && (!cur.hasTS || !ts.Before(cur.ts)):
+				out.matches[r] = logReasonMatch{line: line, ts: ts, hasTS: true}
+			case !hasTS && !cur.hasTS:
+				out.matches[r] = logReasonMatch{line: line}
+			}
+			return true
 		}
 		var (
 			matched      bool
@@ -403,9 +418,16 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 			return out, err
 		}
 		if !matched {
-			out.matchedReason = ""
+			out.matches = nil
+		} else if len(out.matches) == 1 && !newest.IsZero() {
+			for r, m := range out.matches {
+				if !m.hasTS {
+					m.ts = newest
+					m.hasTS = true
+					out.matches[r] = m
+				}
+			}
 		}
-		out.newest = newest
 		out.streamNewest = streamNewest
 		return out, nil
 	})
@@ -423,29 +445,32 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 		} else if res.streamNewest.IsZero() && now.After(prevCursor) {
 			c.logCursor[tgt.pod.UID] = now
 		}
-		if res.matchedReason == "" {
+		if len(res.matches) == 0 {
 			continue
 		}
-		// Freshness gate: skip stale errors logged at or before our previous stream cursor.
-		if !prevCursor.IsZero() && !res.newest.IsZero() && !res.newest.After(prevCursor) {
-			continue
+		for _, reason := range slices.Sorted(maps.Keys(res.matches)) {
+			m := res.matches[reason]
+			// Freshness gate per reason: skip stale matches at or before our previous stream cursor.
+			if !prevCursor.IsZero() && m.hasTS && !m.ts.IsZero() && !m.ts.After(prevCursor) {
+				continue
+			}
+			key := tgt.clusterKey + "/" + tgt.pod.Name + "/" + reason
+			detail := fmt.Sprintf("pod %s/%s log signature %s: %s",
+				tgt.pod.Namespace, tgt.pod.Name, reason, m.line)
+			unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{tgt.clusterKey, tgt.pod.Name, reason}, detail)
+			emitter.Emit(ctx, key, k8sevents.WarningEvent{
+				Namespace: tgt.pod.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  tgt.pod.Namespace,
+					Name:       tgt.pod.Name,
+					UID:        tgt.pod.UID,
+				},
+				Reason: eventReasonUnhealthy,
+				Note:   detail,
+			})
 		}
-		key := tgt.clusterKey + "/" + tgt.pod.Name + "/" + res.matchedReason
-		detail := fmt.Sprintf("pod %s/%s log signature %s: %s",
-			tgt.pod.Namespace, tgt.pod.Name, res.matchedReason, res.matchedLine)
-		unhealthyRep.Emit(hcpUnhealthyGauge, key, []string{tgt.clusterKey, tgt.pod.Name, res.matchedReason}, detail)
-		emitter.Emit(ctx, key, k8sevents.WarningEvent{
-			Namespace: tgt.pod.Namespace,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Pod",
-				Namespace:  tgt.pod.Namespace,
-				Name:       tgt.pod.Name,
-				UID:        tgt.pod.UID,
-			},
-			Reason: eventReasonUnhealthy,
-			Note:   detail,
-		})
 	}
 }
 

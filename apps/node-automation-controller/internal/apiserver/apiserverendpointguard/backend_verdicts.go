@@ -181,6 +181,8 @@ func (g *apiServerEndpointGuard) commitExpiredQuarantine(log logr.Logger, toExpi
 		delete(g.backends, ip)
 		delete(g.peerHighWater, ip)
 		delete(g.peerNodeIPs, ip)
+		delete(g.memQuarantinedPorts, ip)
+		delete(g.backendPorts, ip)
 		metrics.ForgetAPIBackend(ip)
 		log.Info("EXPIRE-QUARANTINE: backend absent from endpoints and unreachable — dropping quarantine",
 			"ip", ip, "errCycles", endpointGuardExpireCyc)

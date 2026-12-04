@@ -868,7 +868,7 @@ apiHost: k8s-nonprod.passiontech.dev
 			t.Fatalf("non-controller worker lighthouse IP %q leaked into DNSFallbackMap=%q", workerIP, topo.DNSFallbackMap)
 		}
 	}
-	wantFB := "api.example.internal:6443=103.186.100.157,103.186.100.158 api2.example.internal:6443=103.186.100.157,103.186.100.158 k8s-nonprod.passiontech.dev:443=103.186.100.157,103.186.100.158"
+	wantFB := "api.example.internal:6443=103.186.100.157 api2.example.internal:6443=103.186.100.157 k8s-nonprod.passiontech.dev:443=103.186.100.157,103.186.100.158"
 	if topo.DNSFallbackMap != wantFB {
 		t.Fatalf("DNSFallbackMap=%q want %q", topo.DNSFallbackMap, wantFB)
 	}
@@ -941,4 +941,85 @@ api_fallback_ips:
 	if got := strings.Join(topo.DNSResolvers, ","); got != "172.29.0.10,172.29.0.50" {
 		t.Fatalf("DNSResolvers=%q want 172.29.0.10,172.29.0.50", got)
 	}
+}
+
+// TestDeriveDNSFallbackBackendPortMatching ensures api_lb_backends hosts
+// are only published under fallback entries whose port they serve, across
+// cp_endpoint:6443, explicit apiHost:port, api_host_port, and default-port paths.
+func TestDeriveDNSFallbackBackendPortMatching(t *testing.T) {
+	nodes := `worker-lh:
+  name: wlh
+  ip: 10.0.1.50
+  site: s1
+  hub: true
+`
+	loadWithCluster := func(cluster string) *Topology {
+		t.Helper()
+		dir := writeVars(t)
+		if err := os.WriteFile(filepath.Join(dir, "interdc_nodes.yaml"), []byte(nodes), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(cluster), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		topo, err := Load(Config{VarsDir: dir, NodeName: "worker-lh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return topo
+	}
+
+	t.Run("explicit_apihost_port_excludes_unmatched_backend", func(t *testing.T) {
+		topo := loadWithCluster(`api_lb_backends:
+  - name: custom_only
+    addr: "203.0.113.10:7443"
+apiHost: api.example:443
+`)
+		if topo.DNSFallbackMap != "" {
+			t.Fatalf("DNSFallbackMap=%q want empty (7443 backend must not be published under :6443 or :443)", topo.DNSFallbackMap)
+		}
+	})
+
+	t.Run("default_port_uses_backend_port_without_publishing_6443", func(t *testing.T) {
+		topo := loadWithCluster(`api_lb_backends:
+  - name: custom_only
+    addr: "203.0.113.10:7443"
+apiHost: api.example
+`)
+		want := "api.example:7443=203.0.113.10"
+		if topo.DNSFallbackMap != want {
+			t.Fatalf("DNSFallbackMap=%q want %q", topo.DNSFallbackMap, want)
+		}
+	})
+
+	t.Run("mixed_backend_ports_partitioned_by_port", func(t *testing.T) {
+		topoExplicit := loadWithCluster(`api_lb_backends:
+  - name: b6443
+    addr: "198.51.100.10:6443"
+  - name: b7443
+    addr: "203.0.113.10:7443"
+  - name: b443
+    addr: "203.0.113.20:443"
+apiHost: api.example:443
+`)
+		wantExplicit := "api.example.internal:6443=198.51.100.10 api2.example.internal:6443=198.51.100.10 api.example:443=203.0.113.20"
+		if topoExplicit.DNSFallbackMap != wantExplicit {
+			t.Fatalf("explicit port DNSFallbackMap=%q want %q", topoExplicit.DNSFallbackMap, wantExplicit)
+		}
+
+		topoHostPort := loadWithCluster(`api_lb_backends:
+  - name: b6443
+    addr: "198.51.100.10:6443"
+  - name: b7443
+    addr: "203.0.113.10:7443"
+  - name: b443
+    addr: "203.0.113.20:443"
+api_host: api.example
+api_host_port: "7443"
+`)
+		wantHostPort := "api.example.internal:6443=198.51.100.10 api2.example.internal:6443=198.51.100.10 api.example:7443=203.0.113.10"
+		if topoHostPort.DNSFallbackMap != wantHostPort {
+			t.Fatalf("api_host_port DNSFallbackMap=%q want %q", topoHostPort.DNSFallbackMap, wantHostPort)
+		}
+	})
 }

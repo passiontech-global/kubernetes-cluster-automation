@@ -103,7 +103,8 @@ const (
 	// endpointGuardAnno records the comma-separated IPs the guard pulled
 	// out of default/kubernetes — the wedge evidence survives pod
 	// restarts and is human-readable in `kubectl describe ep kubernetes`.
-	endpointGuardAnno = kube.AnnoQuarantinedEndpoints
+	endpointGuardAnno      = kube.AnnoQuarantinedEndpoints
+	endpointGuardPortsAnno = kube.AnnoQuarantinedEndpointPorts
 
 	endpointGuardInterval           = 30 * time.Second
 	endpointGuardQuarantineInterval = 10 * time.Second
@@ -219,6 +220,9 @@ type apiServerEndpointGuard struct {
 	// (and re-pulling) the wedged IP instead of stranding it outside
 	// the set with no evidence left.
 	memQuarantine map[string]bool
+	// memQuarantinedPorts mirrors the persisted quarantined-ip -> port
+	// map in memory across sweeps when annotations are absent/stripped.
+	memQuarantinedPorts map[string]string
 	// peerHighWater is the process-lifetime set of every backend IP
 	// that ever validly appeared in default/kubernetes
 	// Endpoints/EndpointSlices — unioned into ssotPeerIPs so a

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // ---------------------------------------------------------------------------
@@ -778,6 +780,29 @@ func TestWebhookGuardConfigAndAutoDetectFailover(t *testing.T) {
 			if cfg.extraCriticalNS[i] != want[i] {
 				t.Fatalf("extraCriticalNS[%d] = %q, want %q", i, cfg.extraCriticalNS[i], want[i])
 			}
+		}
+	})
+
+	t.Run("configFromEnv rejects malformed extra namespaces with warning while keeping valid ones", func(t *testing.T) {
+		var mu sync.Mutex
+		var warnings []string
+		envx.SetWarnf(func(msg string, kv ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			warnings = append(warnings, msg)
+		})
+		t.Cleanup(func() { envx.SetWarnf(nil) })
+
+		t.Setenv("CRITICAL_SELF_HEALING_NAMESPACES_EXTRA", "kmc-nonprod, team/prod, BadUpper, kmc-cicd, -badstart")
+		cfg := configFromEnv()
+		want := []string{"kmc-nonprod", "kmc-cicd"}
+		if !slices.Equal(cfg.extraCriticalNS, want) {
+			t.Fatalf("extraCriticalNS = %v, want %v", cfg.extraCriticalNS, want)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(warnings) != 3 {
+			t.Fatalf("expected 3 warnings for malformed namespaces, got %d (%v)", len(warnings), warnings)
 		}
 	})
 }

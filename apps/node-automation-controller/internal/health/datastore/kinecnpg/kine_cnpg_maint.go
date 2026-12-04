@@ -5,10 +5,10 @@ package kinecnpg
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -152,16 +152,17 @@ func (w maintenanceWindow) contains(now time.Time) bool {
 }
 
 type targetConfig struct {
-	namespace  string
-	cluster    string
-	secretName string
-	database   string
-	table      string
-	rwHost     string
-	port       string
-	sslMode    string
-	windowSpec string
-	window     maintenanceWindow
+	namespace        string
+	cluster          string
+	secretName       string
+	database         string
+	databaseExplicit bool
+	table            string
+	rwHost           string
+	port             string
+	sslMode          string
+	windowSpec       string
+	window           maintenanceWindow
 }
 
 func (t targetConfig) clusterKey() string {
@@ -212,6 +213,7 @@ func parseTargets(raw, defaultWindow string) ([]targetConfig, error) {
 			}
 			if v := q.Get("db"); v != "" {
 				tgt.database = v
+				tgt.databaseExplicit = true
 			}
 			if v := q.Get("table"); v != "" {
 				tgt.table = v
@@ -259,15 +261,16 @@ type KineCNPGMaintCheck struct {
 	defaultWindow  string
 	defaultSSLMode string
 
-	horizonEmitted  state.GaugeLedger[string]
-	bytesEmitted    state.GaugeLedger[string]
-	deadEmitted     state.GaugeLedger[string]
-	locksEmitted    state.GaugeLedger[string]
-	invalidIdxEmit  state.GaugeLedger[string]
-	lastReindexAt   map[string]time.Time
-	lastUrgentReidx map[string]time.Time
-	opener          sessionOpener
-	pauseSleepFn    func(ctx context.Context, d time.Duration) error
+	horizonEmitted     state.GaugeLedger[string]
+	bytesEmitted       state.GaugeLedger[string]
+	deadEmitted        state.GaugeLedger[string]
+	locksEmitted       state.GaugeLedger[string]
+	invalidIdxEmit     state.GaugeLedger[string]
+	lastReindexAt      map[string]time.Time
+	lastUrgentReidx    map[string]time.Time
+	historyCleanCursor map[string]int64
+	opener             sessionOpener
+	pauseSleepFn       func(ctx context.Context, d time.Duration) error
 }
 
 // NewKineCNPGMaintCheck constructs kine-cnpg-maint and resolves all env knobs once.
@@ -284,22 +287,23 @@ func NewKineCNPGMaintCheck(d *probefw.Deps) probefw.Check {
 
 	targets, parseErr := parseTargets(targetsRaw, defWindow)
 	return &KineCNPGMaintCheck{
-		Deps:            d,
-		targetsRaw:      targetsRaw,
-		targets:         targets,
-		targetParseErr:  parseErr,
-		retainedMax:     retainedMax,
-		rowsMax:         rowsMax,
-		watchTail:       watchTail,
-		chunkRevs:       chunkRevs,
-		maxChunks:       maxChunks,
-		chunkPause:      chunkPause,
-		defaultWindow:   defWindow,
-		defaultSSLMode:  defSSL,
-		lastReindexAt:   map[string]time.Time{},
-		lastUrgentReidx: map[string]time.Time{},
-		opener:          openPGXSession,
-		pauseSleepFn:    sleepCtx,
+		Deps:               d,
+		targetsRaw:         targetsRaw,
+		targets:            targets,
+		targetParseErr:     parseErr,
+		retainedMax:        retainedMax,
+		rowsMax:            rowsMax,
+		watchTail:          watchTail,
+		chunkRevs:          chunkRevs,
+		maxChunks:          maxChunks,
+		chunkPause:         chunkPause,
+		defaultWindow:      defWindow,
+		defaultSSLMode:     defSSL,
+		lastReindexAt:      map[string]time.Time{},
+		lastUrgentReidx:    map[string]time.Time{},
+		historyCleanCursor: map[string]int64{},
+		opener:             openPGXSession,
+		pauseSleepFn:       sleepCtx,
 	}
 }
 
@@ -443,18 +447,22 @@ func (c *KineCNPGMaintCheck) runClusterMaint(
 
 	// Scheduled REINDEX TABLE CONCURRENTLY during per-cluster maintenance window,
 	// or out-of-band on severe index bloat (>3x heap AND >1GiB, once per 20h).
-	scheduledDue := tgt.window.contains(now) && now.Sub(c.lastReindexAt[key]) >= reindexWindowCooldown
-	urgentBloat := isUrgentIndexBloat(st.heapBytes, st.indexBytes) && now.Sub(c.lastUrgentReidx[key]) >= reindexWindowCooldown
+	// Read a fresh clock at the action boundary so earlier compaction work cannot
+	// start a scheduled reindex after the target's maintenance window has closed.
+	actionNow := c.Now()
+	scheduledDue := tgt.window.contains(actionNow) && actionNow.Sub(c.lastReindexAt[key]) >= reindexWindowCooldown
+	urgentBloat := isUrgentIndexBloat(st.heapBytes, st.indexBytes) && actionNow.Sub(c.lastUrgentReidx[key]) >= reindexWindowCooldown
 	if scheduledDue || urgentBloat {
 		if c.runReindex(ctx, log, sess, tgt, invalids, urgentBloat && !scheduledDue, summaryRep) {
 			if scheduledDue {
-				c.lastReindexAt[key] = now
+				c.lastReindexAt[key] = actionNow
 			}
 			if urgentBloat {
-				c.lastUrgentReidx[key] = now
+				c.lastUrgentReidx[key] = actionNow
 			}
 		}
 	}
+	_ = now
 }
 
 func isUrgentIndexBloat(heap, idx int64) bool {
@@ -515,12 +523,24 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	target := cur.head - c.watchTail
 	curLo := cur.compactRev
 	advanceMarker := true
+	firstChunkInclusive := false
 	if target <= cur.compactRev {
 		// Sweep dead compacted history below compact_rev_key when row count remains bloated.
+		// Resume from the per-target cleanup cursor when still within [minID, compactRev)
+		// so capped sweeps walk the full backlog instead of rescanning from minID forever.
 		if cur.rows > c.rowsMax && cur.minID < cur.compactRev {
-			curLo = cur.minID
 			target = cur.compactRev
 			advanceMarker = false
+			if c.historyCleanCursor == nil {
+				c.historyCleanCursor = map[string]int64{}
+			}
+			if cursor, ok := c.historyCleanCursor[key]; ok && cursor >= cur.minID && cursor < target {
+				curLo = cursor
+				firstChunkInclusive = false
+			} else {
+				curLo = cur.minID
+				firstChunkInclusive = true
+			}
 		} else {
 			return
 		}
@@ -533,11 +553,8 @@ func (c *KineCNPGMaintCheck) runCompaction(
 
 	var totalDeleted int64
 	for chunks := 0; curLo < target && chunks < c.maxChunks; chunks++ {
-		next := curLo + c.chunkRevs
-		if next > target {
-			next = target
-		}
-		inclusiveLo := !advanceMarker && chunks == 0
+		next := nextChunkHi(curLo, target, c.chunkRevs)
+		inclusiveLo := !advanceMarker && chunks == 0 && firstChunkInclusive
 		deleted, cerr := sess.CompactChunk(lockCtx, tgt.table, curLo, next, inclusiveLo, advanceMarker)
 		if cerr != nil {
 			kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
@@ -546,6 +563,9 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		}
 		totalDeleted += deleted
 		curLo = next
+		if !advanceMarker {
+			c.historyCleanCursor[key] = curLo
+		}
 		if curLo < target && chunks+1 < c.maxChunks {
 			if serr := sleepFn(lockCtx, c.chunkPause); serr != nil {
 				kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
@@ -563,8 +583,33 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
 	log.Info("kine-cnpg emergency compaction completed",
 		"cluster", key, "initialHorizon", initialHorizon, "deleted", totalDeleted,
-		"rowsBefore", cur.rows, "newCompactRev", curLo)
+		"rowsBefore", cur.rows, "cursor", curLo, "advanceMarker", advanceMarker)
 	_ = initial
+}
+
+func nextChunkHi(curLo, target, chunkRevs int64) int64 {
+	if chunkRevs <= 0 {
+		return target
+	}
+	if curLo >= 0 {
+		if chunkRevs < target-curLo {
+			return curLo + chunkRevs
+		}
+		return target
+	}
+	if target >= 0 && curLo < target-chunkRevs {
+		return curLo + chunkRevs
+	}
+	if target < 0 && chunkRevs < target-curLo {
+		return curLo + chunkRevs
+	}
+	return target
+}
+
+var reOrphanReindexIdx = regexp.MustCompile(`_(?:ccnew|ccold)[0-9]*$`)
+
+func isOrphanReindexName(name string) bool {
+	return reOrphanReindexIdx.MatchString(name)
 }
 
 func (c *KineCNPGMaintCheck) runReindex(
@@ -572,7 +617,7 @@ func (c *KineCNPGMaintCheck) runReindex(
 	log logr.Logger,
 	sess dbSession,
 	tgt targetConfig,
-	invalids []string,
+	invalids []invalidIndex,
 	urgent bool,
 	summaryRep *probefw.SweepReport,
 ) bool {
@@ -597,23 +642,18 @@ func (c *KineCNPGMaintCheck) runReindex(
 		_ = sess.AdvisoryUnlock(uCtx, int64(kineAdvisoryLockID))
 	}()
 
-	// Reap orphaned *_ccnew / *_ccold invalid shells before CONCURRENTLY reindexing.
-	for _, rawIdx := range invalids {
-		base := rawIdx
-		if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
-			base = base[dot+1:]
-		}
-		base = strings.Trim(base, `"`)
-		if !reSQLIdent.MatchString(base) {
+	// Reap orphaned *_ccnew[N] / *_ccold[N] invalid shells before CONCURRENTLY reindexing.
+	for _, idx := range invalids {
+		if !reSQLIdent.MatchString(idx.name) || (idx.schema != "" && !reSQLIdent.MatchString(idx.schema)) {
 			continue
 		}
-		if !strings.HasSuffix(base, "_ccnew") && !strings.HasSuffix(base, "_ccold") {
-			log.Info("keeping non-orphan invalid index for operator inspection", "cluster", key, "index", base)
+		if !isOrphanReindexName(idx.name) {
+			log.Info("keeping non-orphan invalid index for operator inspection", "cluster", key, "schema", idx.schema, "index", idx.name)
 			continue
 		}
-		if derr := sess.DropIndexConcurrently(rCtx, base); derr != nil {
-			log.Error(derr, "drop invalid kine index failed", "cluster", key, "index", base)
-			summaryRep.InfraErr(fmt.Errorf("cluster %s drop invalid index %s: %w", key, base, derr))
+		if derr := sess.DropIndexConcurrently(rCtx, idx); derr != nil {
+			log.Error(derr, "drop invalid kine index failed", "cluster", key, "schema", idx.schema, "index", idx.name)
+			summaryRep.InfraErr(fmt.Errorf("cluster %s drop invalid index %s.%s: %w", key, idx.schema, idx.name, derr))
 		}
 	}
 
@@ -624,5 +664,5 @@ func (c *KineCNPGMaintCheck) runReindex(
 	}
 	kineCNPGReindexRunsTotal.WithLabelValues(key, "ok").Inc()
 	log.Info("kine-cnpg REINDEX TABLE CONCURRENTLY completed", "cluster", key, "urgent", urgent)
-	return !errors.Is(ctx.Err(), context.Canceled)
+	return true
 }

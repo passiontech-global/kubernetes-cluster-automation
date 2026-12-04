@@ -182,6 +182,12 @@ func slicesIPs(list []*discoveryv1.EndpointSlice) []string {
 // Returns -1 when list is empty or no slice matches ip's address family
 // so an IPv6 address is never appended to an IPv4 slice (or vice versa).
 func sliceIdxForIP(list []*discoveryv1.EndpointSlice, ip string) int {
+	return sliceIdxForIPPort(list, ip, "")
+}
+
+// sliceIdxForIPPort picks the slice matching ip's address family, preferring a
+// slice serving targetPort when specified.
+func sliceIdxForIPPort(list []*discoveryv1.EndpointSlice, ip, targetPort string) int {
 	if len(list) == 0 {
 		return -1
 	}
@@ -189,12 +195,45 @@ func sliceIdxForIP(list []*discoveryv1.EndpointSlice, ip string) int {
 	if strings.Contains(ip, ":") {
 		want = discoveryv1.AddressTypeIPv6
 	}
+	wantPort, hasPort := validPortNumber(targetPort)
+	firstFamily := -1
 	for i, s := range list {
-		if s.AddressType == want {
+		if s.AddressType != want {
+			continue
+		}
+		if firstFamily < 0 {
+			firstFamily = i
+		}
+		if hasPort && sliceHasTCPPort(s, wantPort) {
 			return i
 		}
 	}
-	return -1
+	return firstFamily
+}
+
+func sliceHasTCPPort(s *discoveryv1.EndpointSlice, wantPort int64) bool {
+	for _, p := range s.Ports {
+		if p.Port == nil || int64(*p.Port) != wantPort {
+			continue
+		}
+		if p.Protocol != nil && !strings.EqualFold(string(*p.Protocol), "TCP") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func validPortNumber(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	p, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, false
+	}
+	return p, true
 }
 
 type namedEndpointPort struct {

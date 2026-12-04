@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -127,6 +128,66 @@ func parseSliceQuarantineAnnotations(list []*discoveryv1.EndpointSlice) map[stri
 		maps.Copy(out, parseQuarantineAnnotation(s))
 	}
 	return out
+}
+
+// parseQuarantinePortsAnnotation reads ip=port pairs from
+// passiontech.dev/quarantined-endpoint-ports.
+func parseQuarantinePortsAnnotation(obj metav1.Object) map[string]string {
+	raw := obj.GetAnnotations()[endpointGuardPortsAnno]
+	if strings.TrimSpace(raw) == "" {
+		return map[string]string{}
+	}
+	out := map[string]string{}
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		ip, portStr, ok := strings.Cut(entry, "=")
+		ip = strings.TrimSpace(ip)
+		if !ok || ip == "" {
+			continue
+		}
+		if pNum, valid := validPortNumber(portStr); valid {
+			out[ip] = strconv.FormatInt(pNum, 10)
+		}
+	}
+	return out
+}
+
+// parseSliceQuarantinePortsAnnotations aggregates quarantined port mappings across
+// all resolved EndpointSlices.
+func parseSliceQuarantinePortsAnnotations(list []*discoveryv1.EndpointSlice) map[string]string {
+	out := map[string]string{}
+	for _, s := range list {
+		maps.Copy(out, parseQuarantinePortsAnnotation(s))
+	}
+	return out
+}
+
+func writeQuarantinePortsAnnotation(obj metav1.Object, ports map[string]string) {
+	a := obj.GetAnnotations()
+	entries := make([]string, 0, len(ports))
+	for _, ip := range slices.Sorted(maps.Keys(ports)) {
+		if ip == "" {
+			continue
+		}
+		if pNum, valid := validPortNumber(ports[ip]); valid {
+			entries = append(entries, ip+"="+strconv.FormatInt(pNum, 10))
+		}
+	}
+	if len(entries) == 0 {
+		if _, ok := a[endpointGuardPortsAnno]; !ok {
+			return
+		}
+		delete(a, endpointGuardPortsAnno)
+	} else {
+		if a == nil {
+			a = map[string]string{}
+		}
+		a[endpointGuardPortsAnno] = strings.Join(entries, ",")
+	}
+	obj.SetAnnotations(a)
 }
 
 type addrFamily uint8
@@ -252,10 +313,59 @@ func dropAddrField(m map[string]any, field, ip string) []any {
 	return kept
 }
 
-// addEndpointIP appends ip to the subset serving :443 (the kubernetes
-// API port — falls back to the first subset, then to a fresh subset so
-// a cluster whose object was emptied can still be re-seeded).
+// addEndpointIP appends ip to the subset serving :6443 / "https" (falling
+// back to the first subset, then to a fresh subset).
 func addEndpointIP(ep *unstructured.Unstructured, ip string) {
+	addEndpointIPForPort(ep, ip, "")
+}
+
+func subsetHasTCPPort(m map[string]any, wantPort int64) bool {
+	for _, p := range nestedMaps(m, "ports") {
+		portVal, ok := endpointPortInt64(p["port"])
+		if !ok || portVal != wantPort {
+			continue
+		}
+		if proto, _ := p["protocol"].(string); proto != "" && !strings.EqualFold(proto, "TCP") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func subsetHasHTTPSName(m map[string]any) bool {
+	for _, p := range nestedMaps(m, "ports") {
+		if p["name"] == "https" {
+			return true
+		}
+	}
+	return false
+}
+
+func subsetsHaveAnyPorts(subs []any) bool {
+	for _, s := range subs {
+		if m, ok := s.(map[string]any); ok && len(nestedMaps(m, "ports")) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func newEndpointSubset(ip string, port int64) map[string]any {
+	p := map[string]any{"port": port, "protocol": "TCP"}
+	if port == 443 || port == 6443 {
+		p["name"] = "https"
+	}
+	return map[string]any{
+		"addresses": []any{map[string]any{"ip": ip}},
+		"ports":     []any{p},
+	}
+}
+
+// addEndpointIPForPort restores ip onto the subset serving targetPort (when set
+// and valid) so a recovered backend returns to the same port its probe used,
+// falling back to :6443 / "https" or subset[0] when no target port is given.
+func addEndpointIPForPort(ep *unstructured.Unstructured, ip, targetPort string) {
 	subs, _ := k8smeta.NestedSlice(ep.Object, "subsets")
 	for _, sub := range subs {
 		if m, ok := sub.(map[string]any); ok {
@@ -266,29 +376,50 @@ func addEndpointIP(ep *unstructured.Unstructured, ip string) {
 			}
 		}
 	}
+	wantPort, hasWantPort := validPortNumber(targetPort)
 	idx := -1
-	for i, s := range subs {
-		m, _ := s.(map[string]any)
-		for _, p := range nestedMaps(m, "ports") {
-			if num64(p["port"]) == 6443 || p["name"] == "https" {
+	if hasWantPort {
+		for i, s := range subs {
+			m, ok := s.(map[string]any)
+			if !ok || !subsetHasTCPPort(m, wantPort) {
+				continue
+			}
+			if idx < 0 || subsetHasHTTPSName(m) {
 				idx = i
+			}
+		}
+		if idx < 0 {
+			if len(subs) == 0 {
+				subs = []any{newEndpointSubset(ip, wantPort)}
+				_ = unstructured.SetNestedSlice(ep.Object, subs, "subsets")
+				return
+			}
+			if subsetsHaveAnyPorts(subs) {
+				subs = append(subs, newEndpointSubset(ip, wantPort))
+				_ = unstructured.SetNestedSlice(ep.Object, subs, "subsets")
+				return
+			}
+			idx = 0
+		}
+	} else {
+		for i, s := range subs {
+			m, _ := s.(map[string]any)
+			for _, p := range nestedMaps(m, "ports") {
+				if num64(p["port"]) == 6443 || p["name"] == "https" {
+					idx = i
+					break
+				}
+			}
+			if idx >= 0 {
 				break
 			}
 		}
-		if idx >= 0 {
-			break
+		if idx < 0 && len(subs) > 0 {
+			idx = 0
 		}
 	}
-	if idx < 0 && len(subs) > 0 {
-		idx = 0
-	}
 	if idx < 0 {
-		subs = []any{map[string]any{
-			"addresses": []any{map[string]any{"ip": ip}},
-			"ports": []any{map[string]any{
-				"name": "https", "port": int64(6443), "protocol": "TCP"},
-			},
-		}}
+		subs = []any{newEndpointSubset(ip, 6443)}
 	} else if m, ok := subs[idx].(map[string]any); ok {
 		addrs, _ := k8smeta.NestedSlice(m, "addresses")
 		addrs = append(addrs, map[string]any{"ip": ip})
@@ -297,12 +428,11 @@ func addEndpointIP(ep *unstructured.Unstructured, ip string) {
 	} else {
 		// Garbage-shaped subset entry: append a fresh well-formed
 		// subset rather than dropping the unknown blob.
-		subs = append(subs, map[string]any{
-			"addresses": []any{map[string]any{"ip": ip}},
-			"ports": []any{map[string]any{
-				"name": "https", "port": int64(6443), "protocol": "TCP"},
-			},
-		})
+		seedPort := int64(6443)
+		if hasWantPort {
+			seedPort = wantPort
+		}
+		subs = append(subs, newEndpointSubset(ip, seedPort))
 	}
 	_ = unstructured.SetNestedSlice(ep.Object, subs, "subsets")
 }
@@ -398,7 +528,7 @@ func addSliceIP(eps *discoveryv1.EndpointSlice, ip string) bool {
 // not the decision delta — is what lets a drifted slice be detected
 // and repaired every cycle until it matches.
 func convergeSlices(epsList []*discoveryv1.EndpointSlice,
-	quarantined map[string]bool, readd []string) ([]*discoveryv1.EndpointSlice, []bool) {
+	quarantined map[string]bool, readd []string, portByIP map[string]string) ([]*discoveryv1.EndpointSlice, []bool) {
 
 	copies := deepCopySlices(epsList)
 	dirty := make([]bool, len(copies))
@@ -410,7 +540,7 @@ func convergeSlices(epsList []*discoveryv1.EndpointSlice,
 		}
 	}
 	for _, ip := range readd {
-		if i := sliceIdxForIP(copies, ip); i >= 0 && addSliceIP(copies[i], ip) {
+		if i := sliceIdxForIPPort(copies, ip, portByIP[ip]); i >= 0 && addSliceIP(copies[i], ip) {
 			dirty[i] = true
 		}
 	}

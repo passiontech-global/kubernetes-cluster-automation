@@ -11,6 +11,9 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // CriticalSelfHealingNamespaces are the namespaces that run CNI,
@@ -25,8 +28,8 @@ var CriticalSelfHealingNamespaces = []string{
 
 // ParseExtraCriticalNamespaces parses a comma-separated list of
 // extra critical namespaces (e.g. from CRITICAL_SELF_HEALING_NAMESPACES_EXTRA),
-// trimming whitespace and dropping empty or duplicate entries already in
-// CriticalSelfHealingNamespaces.
+// trimming whitespace, discarding invalid DNS-1123 labels with a warning, and
+// dropping empty or duplicate entries already in CriticalSelfHealingNamespaces.
 func ParseExtraCriticalNamespaces(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -38,7 +41,17 @@ func ParseExtraCriticalNamespaces(raw string) []string {
 	var out []string
 	for part := range strings.SplitSeq(raw, ",") {
 		ns := strings.TrimSpace(part)
-		if ns == "" || seen[ns] {
+		if ns == "" {
+			continue
+		}
+		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+			envx.Warnf("ignoring invalid extra critical namespace",
+				"key", "CRITICAL_SELF_HEALING_NAMESPACES_EXTRA",
+				"value", ns,
+				"errors", strings.Join(errs, "; "))
+			continue
+		}
+		if seen[ns] {
 			continue
 		}
 		seen[ns] = true

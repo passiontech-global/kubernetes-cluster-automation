@@ -67,7 +67,18 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 			continue
 		}
 		if err != nil {
-			log.V(1).Info("k0smotron PKI secret read failed", "cluster", clusterKey, "secret", secNS+"/"+secName, "error", err)
+			log.Error(err, "k0smotron PKI secret read failed", "cluster", clusterKey, "secret", secNS+"/"+secName)
+			unhealthyRep.InfraErr(fmt.Errorf("cluster %s read certificateRefs secret %s/%s: %w", clusterKey, secNS, secName, err))
+			secLabel := secNS + "/" + secName
+			pkiKey := clusterKey + "/" + secLabel
+			if lv, ok := c.pkiExpiryEmitted.Last()[pkiKey]; ok {
+				pkiRep.Carry(pkiKey, lv)
+			}
+			unhealthyRep.CarryLedgerWhere(&c.unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[0] == clusterKey && lv[1] == secName &&
+					(lv[2] == reasonPKICertExpiring || lv[2] == reasonPKICertExpired || lv[2] == reasonPKISecretMissing)
+			})
+			liveKeys["pki-missing/"+secNS+"/"+secName] = true
 			continue
 		}
 

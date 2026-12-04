@@ -111,6 +111,40 @@ func TestNodeCPUNebulaDisabledSkipsWaitDropin(t *testing.T) {
 	}
 }
 
+// TestNodeCPUNebulaDisabledRemovesStaleWaitDropin verifies that turning
+// interdc_nebula_enabled to false removes a pre-existing 20-wait-nodeip.conf
+// and calls daemon-reload only when removal actually changed disk state.
+func TestNodeCPUNebulaDisabledRemovesStaleWaitDropin(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_nebula_enabled: false\n")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service",
+		"[Service]\nExecStart=/usr/bin/k0s worker\n")
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf",
+		"[Unit]\nAfter=nebula@interdc.service\n")
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupNodeCPU()
+	if hostExists(r, "/etc/systemd/system/k0sworker.service.d/20-wait-nodeip.conf") {
+		t.Fatal("stale 20-wait-nodeip.conf not removed when interdc_nebula_enabled is false")
+	}
+	if len(sr.CallsMatching("systemctl daemon-reload")) == 0 {
+		t.Fatalf("expected daemon-reload after removing 20-wait-nodeip.conf: %v", sr.Calls())
+	}
+
+	// Second run when already absent (and 30-cpu-weight.conf unchanged) must not daemon-reload.
+	sr2 := newScripted(nil, nil)
+	r.cfg.Runner = sr2
+	c2 := loadCyc(t, r, vars, "node-b")
+	c2.groupNodeCPU()
+	if len(sr2.CallsMatching("systemctl daemon-reload")) != 0 {
+		t.Fatalf("unexpected daemon-reload when 20-wait-nodeip.conf already absent: %v", sr2.Calls())
+	}
+}
+
 // TestNodeCPUSetPropertyFailureWarnOnly — the live apply failing
 // leaves the drop-in converged and does NOT count (the unit applies
 // it at the next natural restart).

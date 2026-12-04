@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -26,9 +27,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -275,19 +279,60 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 		chk.logTailEnabled = false
 		var cycle int64
+		chk.podProbeFn = func(_ context.Context, pod *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
+			c := atomic.LoadInt64(&cycle)
+			if pod.Name == "kmc-nonprod-1" {
+				// Sibling probe itself advances cleanly, so ONLY the Ready guard blocks deletion.
+				return podRVProbeResult{liveRV: 2000 + c*100, cacheRV: 2000 + c*100}
+			}
+			return podRVProbeResult{liveRV: 2000 + c*100, cacheRV: 2000}
+		}
+
+		for i := 0; i < 3; i++ {
+			atomic.StoreInt64(&cycle, int64(i))
+			probetest.FreezeNow(d, base.Add(time.Duration(i)*5*time.Minute))
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		atomic.StoreInt64(&cycle, 3)
+		probetest.FreezeNow(d, base.Add(15*time.Minute))
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass || !strings.Contains(res.Why, "watch-cache wedged") {
+			t.Fatalf("expected watch-cache wedged verdict even when fence blocks delete, got %+v", res)
+		}
+		// Both pod-0 and pod-1 must still exist because pod-1 is NotReady -> 0 healthy siblings!
+		if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), "kmc-nonprod-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("hard fence violated: sole healthy pod-0 deleted: %v", err)
+		}
+	})
+
+	t.Run("hard fence forbids deletion when only Ready sibling has unverified probe", func(t *testing.T) {
+		kcp := makeKCP(ns, cluster, cluster, true, "")
+		pod0 := makeHCPPod(ns, "kmc-nonprod-0", cluster, "10.244.1.10", 6443, true)
+		pod1 := makeHCPPod(ns, "kmc-nonprod-1", cluster, "", 6443, true) // Ready but no PodIP -> skipped!
+		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
+		cs := fake.NewSimpleClientset(pod0, pod1, kc)
+		dyn := testutil.NewDynWithCRDs(kcp)
+		d := probetest.NewDeps(cs, dyn)
+		base := time.Date(2026, 12, 4, 2, 30, 0, 0, time.UTC)
+
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk.logTailEnabled = false
+		var cycle int64
 		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
 			c := atomic.LoadInt64(&cycle)
-			return podRVProbeResult{liveRV: 2000 + c*100, cacheRV: 2000}
+			return podRVProbeResult{liveRV: 3000 + c*100, cacheRV: 3000}
 		}
 
 		for i := 0; i < 4; i++ {
 			atomic.StoreInt64(&cycle, int64(i))
 			probetest.FreezeNow(d, base.Add(time.Duration(i)*5*time.Minute))
-			_ = probetest.Drive(t, t.Context(), d, chk)
+			res := probetest.Drive(t, t.Context(), d, chk)
+			if i == 3 && (res.Pass || !strings.Contains(res.Why, "watch-cache wedged")) {
+				t.Fatalf("expected watch-cache wedged verdict when sibling probe skipped, got %+v", res)
+			}
 		}
-		// Both pod-0 and pod-1 must still exist because pod-1 is NotReady -> 0 healthy siblings!
 		if _, err := cs.CoreV1().Pods(ns).Get(t.Context(), "kmc-nonprod-0", metav1.GetOptions{}); err != nil {
-			t.Fatalf("hard fence violated: sole healthy pod-0 deleted: %v", err)
+			t.Fatalf("hard fence violated: wedged pod-0 deleted with unverified Ready sibling: %v", err)
 		}
 	})
 }
@@ -364,11 +409,14 @@ func TestHCPGuardianOOMAndLogTailSignatures(t *testing.T) {
 			},
 		},
 	}}
-	cs := fake.NewSimpleClientset(pod)
+	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
 	d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
 	logTS := base.Add(-2 * time.Minute)
 	chk.podLogFn = func(_ context.Context, _ *corev1.Pod, _ kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error) {
 		line := logTS.Format(time.RFC3339Nano) + " ERROR ccm-lease-loss failed to renew cloud-controller-manager lease"
@@ -438,4 +486,222 @@ func TestHCPGuardianPKICertExpiryAndStallAudit(t *testing.T) {
 	if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, "rm-1", reasonRemoteMachineStall)); got != 1 {
 		t.Fatalf("remote_machine_not_ready gauge = %v, want 1", got)
 	}
+}
+
+func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *testing.T) {
+	const ns = "kmc-nonprod"
+
+	t.Run("recognizes v1beta2 Available=True and flags Available=False", func(t *testing.T) {
+		const cluster = "v1b2"
+		clusterKey := ns + "/" + cluster
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, cluster, reasonKCPNotReady)
+
+		kcpAvail := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "controlplane.cluster.x-k8s.io/v1beta2",
+			"kind":       "K0smotronControlPlane",
+			"metadata": map[string]any{
+				"name":      cluster,
+				"namespace": ns,
+				"labels":    map[string]any{"cluster.x-k8s.io/cluster-name": cluster},
+				"uid":       "kcp-v1b2-ok",
+			},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "Available", "status": "True"},
+				},
+			},
+		}}
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
+		base := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, base)
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("v1beta2 Available=True must pass, got %+v", res)
+		}
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("v1beta2 Available=True must remain healthy past stallMinAge, got %+v", res)
+		}
+
+		// Available=False must stay unhealthy even if legacy status.ready=true is set.
+		kcpUnavail := kcpAvail.DeepCopy()
+		kcpUnavail.Object["status"] = map[string]any{
+			"ready": true,
+			"conditions": []any{
+				map[string]any{"type": "Available", "status": "False"},
+			},
+		}
+		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
+		probetest.FreezeNow(d2, base)
+		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
+		_ = probetest.Drive(t, t.Context(), d2, chk2)
+		probetest.FreezeNow(d2, base.Add(20*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), d2, chk2)
+		if res2.Pass || !strings.Contains(res2.Why, "K0smotronControlPlane") {
+			t.Fatalf("Available=False must flag kcp_not_ready, got %+v", res2)
+		}
+	})
+
+	t.Run("records unavailable kubeconfig as InfraErr and carries RV/wedge series", func(t *testing.T) {
+		const cluster = "kcfail"
+		clusterKey := ns + "/" + cluster
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-kcfail-0", reasonWatchCacheWedged)
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-kcfail-0", reasonOOMKilled)
+		testutil.CleanupMetric(t, hcpRVGapGauge, clusterKey, "kmc-kcfail-0")
+
+		kcp := makeKCP(ns, cluster, cluster, true, "")
+		pod0 := makeHCPPod(ns, "kmc-kcfail-0", cluster, "10.244.1.20", 6443, true)
+		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
+		cs := fake.NewSimpleClientset(pod0, kc)
+		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		base := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
+
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk.logTailEnabled = false
+		var cycle int64
+		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
+			c := atomic.LoadInt64(&cycle)
+			return podRVProbeResult{liveRV: 500 + c*10, cacheRV: 500}
+		}
+		for i := 0; i <= defaultWedgeCycles; i++ {
+			atomic.StoreInt64(&cycle, int64(i))
+			probetest.FreezeNow(d, base.Add(time.Duration(i)*time.Minute))
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		// Now delete kubeconfig and add an OOMKilled status on pod0.
+		_ = cs.CoreV1().Secrets(ns).Delete(t.Context(), kc.Name, metav1.DeleteOptions{})
+		pod0.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "k0s",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled"}},
+		}}
+		_, _ = cs.CoreV1().Pods(ns).Update(t.Context(), pod0, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(10*time.Minute))
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "kubeconfig") {
+			t.Fatalf("expected kubeconfig InfraErr, got %+v", res)
+		}
+		if !strings.Contains(res.Why, reasonOOMKilled) {
+			t.Fatalf("expected independent OOM check to continue running, got %+v", res)
+		}
+		if v := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, "kmc-kcfail-0", reasonWatchCacheWedged)); v != 1 {
+			t.Fatalf("wedged series dropped during kubeconfig failure: got %v, want 1", v)
+		}
+		if v := ptestutil.ToFloat64(hcpRVGapGauge.WithLabelValues(clusterKey, "kmc-kcfail-0")); v != 30 {
+			t.Fatalf("rv gap series dropped during kubeconfig failure: got %v, want 30", v)
+		}
+	})
+
+	t.Run("selectHCPPods rejects conflicting cluster labels before prefix fallback", func(t *testing.T) {
+		kcpProd := makeKCP(ns, "prod", "prod", true, "")
+		prodPod := makeHCPPod(ns, "kmc-prod-0", "prod", "10.0.0.1", 6443, true)
+		prodBluePod := makeHCPPod(ns, "kmc-prod-blue-0", "prod-blue", "10.0.0.2", 6443, true)
+		prodBlueCAPI := makeHCPPod(ns, "kmc-prod-blue-1", "", "10.0.0.3", 6443, true)
+		delete(prodBlueCAPI.Labels, "cluster")
+		prodBlueCAPI.Labels["cluster.x-k8s.io/cluster-name"] = "prod-blue"
+		fallbackPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kmc-prod-2", Namespace: ns}}
+
+		got := selectHCPPods(kcpProd, "prod", []*corev1.Pod{prodPod, prodBluePod, prodBlueCAPI, fallbackPod})
+		if len(got) != 2 || got[0].Name != "kmc-prod-0" || got[1].Name != "kmc-prod-2" {
+			names := make([]string, len(got))
+			for i, p := range got {
+				names[i] = p.Name
+			}
+			t.Fatalf("selectHCPPods = %v, want [kmc-prod-0 kmc-prod-2]", names)
+		}
+	})
+
+	t.Run("PKI Secret non-NotFound error reports InfraErr and carries prior expiry series", func(t *testing.T) {
+		const cluster = "pkifail"
+		clusterKey := ns + "/" + cluster
+		secLabel := ns + "/pkifail-ca"
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "pkifail-ca", reasonPKICertExpiring)
+		testutil.CleanupMetric(t, hcpPKICertExpirySecondsGauge, clusterKey, secLabel)
+
+		base := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+		caPEM, _ := makeTestCertPEM(t, []string{"ca"}, nil, base.Add(15*24*time.Hour))
+		caSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "pkifail-ca", Namespace: ns, UID: "pkifail-uid"},
+			Data:       map[string][]byte{"tls.crt": caPEM},
+		}
+		kcp := makeKCP(ns, cluster, cluster, true, "pkifail-ca")
+		cs := fake.NewSimpleClientset(caSec)
+		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		probetest.FreezeNow(d, base)
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+
+		res1 := probetest.Drive(t, t.Context(), d, chk)
+		if res1.Pass || !strings.Contains(res1.Why, "expires at") {
+			t.Fatalf("expected pki_cert_expiring on sweep 1, got %+v", res1)
+		}
+
+		// Inject Forbidden on Secrets GET.
+		cs.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			ga := action.(ktesting.GetAction)
+			if ga.GetName() == "pkifail-ca" {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ga.GetName(), errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		probetest.FreezeNow(d, base.Add(5*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), d, chk)
+		if res2.Pass || res2.Infra == nil || !strings.Contains(res2.Infra.Error(), "forbidden") {
+			t.Fatalf("expected PKI Secret Forbidden InfraErr, got %+v", res2)
+		}
+		if got := ptestutil.ToFloat64(hcpPKICertExpirySecondsGauge.WithLabelValues(clusterKey, secLabel)); got <= 0 {
+			t.Fatalf("prior PKI expiry gauge was cleared instead of carried: %v", got)
+		}
+		if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, "pkifail-ca", reasonPKICertExpiring)); got != 1 {
+			t.Fatalf("prior pki_cert_expiring gauge cleared instead of carried: %v", got)
+		}
+	})
+
+	t.Run("pairs each log signature with its own timestamp", func(t *testing.T) {
+		const cluster = "logpair"
+		clusterKey := ns + "/" + cluster
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-logpair-0", reasonCCMLeaseLoss)
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-logpair-0", reasonKineTTL)
+
+		base := time.Date(2026, 12, 4, 10, 10, 0, 0, time.UTC)
+		kcp := makeKCP(ns, cluster, cluster, true, "")
+		pod := makeHCPPod(ns, "kmc-logpair-0", cluster, "10.244.4.10", 6443, true)
+		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
+		cs := fake.NewSimpleClientset(pod, kc)
+		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		probetest.FreezeNow(d, base)
+
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
+			return podRVProbeResult{liveRV: 100, cacheRV: 100}
+		}
+		tCursor := time.Date(2026, 12, 4, 10, 5, 0, 0, time.UTC)
+		tStale := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+		tFresh := time.Date(2026, 12, 4, 10, 8, 0, 0, time.UTC)
+
+		var sweep atomic.Int32
+		chk.podLogFn = func(_ context.Context, _ *corev1.Pod, _ kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error) {
+			if sweep.Load() == 0 {
+				return false, time.Time{}, tCursor, nil
+			}
+			l1 := tStale.Format(time.RFC3339Nano) + " ERROR ccm-lease-loss stale"
+			l2 := tFresh.Format(time.RFC3339Nano) + " ERROR kine TTL required revision has been compacted"
+			m1 := match(l1)
+			m2 := match(l2)
+			return m1 || m2, tFresh, tFresh, nil
+		}
+
+		if res1 := probetest.Drive(t, t.Context(), d, chk); !res1.Pass {
+			t.Fatalf("sweep 1 expected pass to seed cursor at 10:05, got %+v", res1)
+		}
+		sweep.Store(1)
+		res2 := probetest.Drive(t, t.Context(), d, chk)
+		if res2.Pass {
+			t.Fatalf("sweep 2 expected fresh kine_ttl finding, got %+v", res2)
+		}
+		if strings.Contains(res2.Why, reasonCCMLeaseLoss) {
+			t.Fatalf("stale ccm_lease_loss leaked via kine_ttl timestamp: %+v", res2)
+		}
+		if !strings.Contains(res2.Why, reasonKineTTL) {
+			t.Fatalf("fresh kine_ttl dropped: %+v", res2)
+		}
+	})
 }

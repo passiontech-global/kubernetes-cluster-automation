@@ -564,4 +564,40 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 	if !k0sScan.live["k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/child-a-cp/"+opReasonNoConditions] {
 		t.Fatalf("expected stuck K0smotronControlPlane in k0sScan.live: %v", k0sScan.live)
 	}
+
+	// Legacy v1beta1 K0smotronControlPlane & RemoteMachine with status.ready=true
+	// and no status.conditions are healthy (must NOT trigger no_status_conditions),
+	// whereas missing or ready=false without conditions stays detectable as stuck.
+	healthyKCPV1B1 := probetest.UnstructuredObj("controlplane.cluster.x-k8s.io/v1beta1", "K0smotronControlPlane", "kmc-nonprod", "healthy-v1b1-cp", 1, 0)
+	healthyKCPV1B1.Object["status"] = map[string]any{"ready": true}
+	unreadyKCPV1B1 := probetest.UnstructuredObj("controlplane.cluster.x-k8s.io/v1beta1", "K0smotronControlPlane", "kmc-nonprod", "unready-v1b1-cp", 1, 0)
+	unreadyKCPV1B1.Object["status"] = map[string]any{"ready": false}
+
+	healthyRMV1B1 := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "healthy-v1b1-rm", 1, 0)
+	healthyRMV1B1.Object["status"] = map[string]any{"ready": true}
+	unreadyRMV1B1 := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "unready-v1b1-rm", 1, 0)
+	unreadyRMV1B1.Object["status"] = map[string]any{"ready": false}
+	missingRMV1B1 := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "missing-v1b1-rm", 1, 0)
+
+	p2 := probetest.NewDeps(cs, probetest.OpDyn(healthyKCPV1B1, unreadyKCPV1B1, healthyRMV1B1, unreadyRMV1B1, missingRMV1B1))
+	probetest.FreezeNow(p2, base)
+	chk2 := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	sctx2 := probetest.SweepCtx(t.Context(), p2)
+	var rep2 probefw.SweepReport
+	v1b1Scan := chk2.scanOperatorResources(sctx2, logf.FromContext(t.Context()), k0sTarget, base, &rep2)
+	if v1b1Scan.live["k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/healthy-v1b1-cp/"+opReasonNoConditions] {
+		t.Fatalf("healthy v1beta1 K0smotronControlPlane with status.ready=true falsely flagged stuck: %v", v1b1Scan.live)
+	}
+	if v1b1Scan.live["k0smotron-controller-manager/remotemachines/kmc-nonprod/healthy-v1b1-rm/"+opReasonNoConditions] {
+		t.Fatalf("healthy v1beta1 RemoteMachine with status.ready=true falsely flagged stuck: %v", v1b1Scan.live)
+	}
+	for _, wantKey := range []string{
+		"k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/unready-v1b1-cp/" + opReasonNoConditions,
+		"k0smotron-controller-manager/remotemachines/kmc-nonprod/unready-v1b1-rm/" + opReasonNoConditions,
+		"k0smotron-controller-manager/remotemachines/kmc-nonprod/missing-v1b1-rm/" + opReasonNoConditions,
+	} {
+		if !v1b1Scan.live[wantKey] {
+			t.Fatalf("expected stuck v1beta1 key %q in scan.live: %v", wantKey, v1b1Scan.live)
+		}
+	}
 }

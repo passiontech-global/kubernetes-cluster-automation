@@ -156,6 +156,8 @@ func TestResolveProberInputsConfStaticsWin(t *testing.T) {
 }
 
 func TestConfigFromEnvTLSServerNamePrecedence(t *testing.T) {
+	t.Setenv(envnames.EnvApiproberTLSServerName, "")
+	_ = os.Unsetenv(envnames.EnvApiproberTLSServerName)
 	guardPath := filepath.Join(t.TempDir(), "guard.conf")
 	t.Setenv(envnames.EnvAPIGuardConf, guardPath)
 	wd := &watchdogconf.Config{APIProberTLSServerName: "k8s-wd.passiontech.dev"}

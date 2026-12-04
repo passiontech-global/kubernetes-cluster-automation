@@ -221,6 +221,9 @@ table ip api_local_dnat {
 		return
 	}
 	c.pinHosts()
+	if c.hasAPILBPin() {
+		c.stripHostFromManagedBlock("interdc-zone-pins", c.v("cp_endpoint"))
+	}
 }
 
 // apilbIdentRe gates vars-derived haproxy identifiers — the `server

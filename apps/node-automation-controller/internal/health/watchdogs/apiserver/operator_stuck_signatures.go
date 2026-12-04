@@ -116,6 +116,16 @@ func noStatusConditions(o *unstructured.Unstructured) bool {
 	return !found || len(conds) == 0
 }
 
+// noConditionsOrReady extends noStatusConditions for legacy v1beta1 schemas
+// (K0smotronControlPlane, RemoteMachine) where a healthy reconciled resource
+// reports status.ready=true without populating status.conditions.
+func noConditionsOrReady(o *unstructured.Unstructured) bool {
+	if r, ok := k8smeta.NestedBool(o.Object, "status", "ready"); ok && r {
+		return false
+	}
+	return noStatusConditions(o)
+}
+
 // emptyStatusPhase is the same never-reconciled signature for CR
 // types that report a status.phase (ArgoCD): an absent/empty phase
 // means the operator never touched the object (operator-watchdog-targets).

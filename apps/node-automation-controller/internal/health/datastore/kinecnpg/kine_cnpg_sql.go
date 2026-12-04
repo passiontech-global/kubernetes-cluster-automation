@@ -22,9 +22,21 @@ import (
 const (
 	compactRevKey          = "compact_rev_key"
 	kineAdvisoryLockID int = 20260921
+
+	kineSizeStatsSQL = "WITH target AS (SELECT $1::regclass AS relid) " +
+		"SELECT COALESCE(pg_relation_size(target.relid),0), COALESCE(pg_indexes_size(target.relid),0), " +
+		"COALESCE((SELECT n_dead_tup FROM pg_stat_user_tables WHERE relid = target.relid),0), " +
+		"COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = target.relid),0), " +
+		"COALESCE((SELECT COUNT(DISTINCT pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'),0) " +
+		"FROM target"
 )
 
 var reSQLIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+type invalidIndex struct {
+	schema string
+	name   string
+}
 
 type kineStats struct {
 	head       int64
@@ -56,8 +68,8 @@ type dbSession interface {
 	AdvisoryUnlock(ctx context.Context, lockID int64) error
 	CompactChunk(ctx context.Context, table string, lo, hi int64, inclusiveLo, advanceMarker bool) (int64, error)
 	VacuumAnalyze(ctx context.Context, table string) error
-	ListInvalidIndexes(ctx context.Context, table string) ([]string, error)
-	DropIndexConcurrently(ctx context.Context, indexName string) error
+	ListInvalidIndexes(ctx context.Context, table string) ([]invalidIndex, error)
+	DropIndexConcurrently(ctx context.Context, idx invalidIndex) error
 	ReindexConcurrently(ctx context.Context, table string) error
 	Close(ctx context.Context) error
 }
@@ -69,6 +81,18 @@ type pgxSession struct {
 }
 
 func openPGXSession(ctx context.Context, cfg dbConnConfig) (dbSession, error) {
+	pcfg, err := buildPGXConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := pgx.ConnectConfig(ctx, pcfg)
+	if err != nil {
+		return nil, err
+	}
+	return &pgxSession{conn: conn}, nil
+}
+
+func buildPGXConfig(cfg dbConnConfig) (*pgx.ConnConfig, error) {
 	if isPoolerHost(cfg.Host) {
 		return nil, fmt.Errorf("refusing PgBouncer Pooler host %q: direct -rw primary service required", cfg.Host)
 	}
@@ -91,25 +115,65 @@ func openPGXSession(ctx context.Context, cfg dbConnConfig) (dbSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse pgx config for %s: %w", cfg.Host, err)
 	}
-	if len(cfg.CACert) > 0 && pcfg.TLSConfig != nil {
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM(cfg.CACert) {
-			tlsCopy := pcfg.TLSConfig.Clone()
-			tlsCopy.RootCAs = pool
-			pcfg.TLSConfig = tlsCopy
-		}
-	}
 	if sslMode == "disable" {
 		pcfg.TLSConfig = nil
+	} else if len(cfg.CACert) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(cfg.CACert) {
+			return nil, fmt.Errorf("parse CA certificate for %s: invalid PEM data", cfg.Host)
+		}
+		var tlsCopy *tls.Config
+		if pcfg.TLSConfig != nil {
+			tlsCopy = pcfg.TLSConfig.Clone()
+		} else {
+			tlsCopy = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tlsCopy.RootCAs = pool
+		switch sslMode {
+		case "require", "verify-ca":
+			// Both sslmode=require with an explicit CA and sslmode=verify-ca
+			// verify the server cert chain against the Secret CA without
+			// requiring a hostname/IP SAN match (libpq verify-ca semantics).
+			tlsCopy.InsecureSkipVerify = true
+			tlsCopy.VerifyPeerCertificate = verifyPeerCertChain(pool)
+		case "verify-full":
+			tlsCopy.InsecureSkipVerify = false
+			tlsCopy.VerifyPeerCertificate = nil
+			if tlsCopy.ServerName == "" {
+				tlsCopy.ServerName = cfg.Host
+			}
+		}
+		pcfg.TLSConfig = tlsCopy
 	} else if pcfg.TLSConfig == nil && (sslMode == "verify-ca" || sslMode == "verify-full") {
 		pcfg.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	pcfg.RuntimeParams["application_name"] = "node-automation-kine-cnpg-maint"
-	conn, err := pgx.ConnectConfig(ctx, pcfg)
-	if err != nil {
-		return nil, err
+	return pcfg, nil
+}
+
+func verifyPeerCertChain(roots *x509.CertPool) func([][]byte, [][]*x509.Certificate) error {
+	return func(certificates [][]byte, _ [][]*x509.Certificate) error {
+		if len(certificates) == 0 {
+			return errors.New("server presented no TLS certificates")
+		}
+		certs := make([]*x509.Certificate, len(certificates))
+		for i, asn1Data := range certificates {
+			cert, err := x509.ParseCertificate(asn1Data)
+			if err != nil {
+				return fmt.Errorf("parse server certificate: %w", err)
+			}
+			certs[i] = cert
+		}
+		opts := x509.VerifyOptions{
+			Roots:         roots,
+			Intermediates: x509.NewCertPool(),
+		}
+		for _, cert := range certs[1:] {
+			opts.Intermediates.AddCert(cert)
+		}
+		_, err := certs[0].Verify(opts)
+		return err
 	}
-	return &pgxSession{conn: conn}, nil
 }
 
 func quoteIdent(ident string) (string, error) {
@@ -134,11 +198,7 @@ func (s *pgxSession) ReadKineStats(ctx context.Context, table string) (kineStats
 	if err := s.conn.QueryRow(ctx, revSQL, compactRevKey).Scan(&st.head, &st.compactRev, &st.rows, &st.minID); err != nil {
 		return kineStats{}, fmt.Errorf("revision stats query: %w", err)
 	}
-	sizeSQL := "SELECT COALESCE(pg_relation_size($1),0), COALESCE(pg_indexes_size($1),0), " +
-		"COALESCE((SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = $1),0), " +
-		"COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relname = $1),0), " +
-		"COALESCE((SELECT COUNT(DISTINCT pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'),0)"
-	if err := s.conn.QueryRow(ctx, sizeSQL, table).Scan(
+	if err := s.conn.QueryRow(ctx, kineSizeStatsSQL, qTable).Scan(
 		&st.heapBytes, &st.indexBytes, &st.deadTuples, &st.liveTuples, &st.activeLock,
 	); err != nil {
 		return kineStats{}, fmt.Errorf("size/bloat stats query: %w", err)
@@ -205,35 +265,56 @@ func (s *pgxSession) VacuumAnalyze(ctx context.Context, table string) error {
 	return err
 }
 
-func (s *pgxSession) ListInvalidIndexes(ctx context.Context, table string) ([]string, error) {
-	if _, err := quoteIdent(table); err != nil {
+func (s *pgxSession) ListInvalidIndexes(ctx context.Context, table string) ([]invalidIndex, error) {
+	qTable, err := quoteIdent(table)
+	if err != nil {
 		return nil, err
 	}
 	rows, err := s.conn.Query(ctx,
-		"SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid AND indrelid = $1::regclass",
-		table,
+		"SELECT n.nspname, c.relname "+
+			"FROM pg_index i "+
+			"JOIN pg_class c ON c.oid = i.indexrelid "+
+			"JOIN pg_namespace n ON n.oid = c.relnamespace "+
+			"WHERE NOT i.indisvalid AND i.indrelid = $1::regclass",
+		qTable,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	var out []invalidIndex
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var idx invalidIndex
+		if err := rows.Scan(&idx.schema, &idx.name); err != nil {
 			return nil, err
 		}
-		out = append(out, name)
+		out = append(out, idx)
 	}
 	return out, rows.Err()
 }
 
-func (s *pgxSession) DropIndexConcurrently(ctx context.Context, indexName string) error {
-	qIdx, err := quoteIdent(indexName)
+func dropInvalidIndexSQL(idx invalidIndex) (string, error) {
+	qIdx, err := quoteIdent(idx.name)
+	if err != nil {
+		return "", err
+	}
+	target := qIdx
+	if idx.schema != "" {
+		qSchema, err := quoteIdent(idx.schema)
+		if err != nil {
+			return "", err
+		}
+		target = qSchema + "." + qIdx
+	}
+	return "DROP INDEX CONCURRENTLY IF EXISTS " + target, nil
+}
+
+func (s *pgxSession) DropIndexConcurrently(ctx context.Context, idx invalidIndex) error {
+	sqlStmt, err := dropInvalidIndexSQL(idx)
 	if err != nil {
 		return err
 	}
-	_, err = s.conn.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+qIdx)
+	_, err = s.conn.Exec(ctx, sqlStmt)
 	return err
 }
 
@@ -273,6 +354,9 @@ func (c *KineCNPGMaintCheck) buildConnConfig(ctx context.Context, tgt targetConf
 		return dbConnConfig{}, fmt.Errorf("get credentials secret %s/%s: %w", tgt.namespace, tgt.secretName, err)
 	}
 	user, pass, db, ca := extractSecretCredentials(sec, tgt.database)
+	if tgt.databaseExplicit {
+		db = tgt.database
+	}
 	if user == "" || pass == "" {
 		return dbConnConfig{}, fmt.Errorf("secret %s/%s missing username/password", tgt.namespace, tgt.secretName)
 	}

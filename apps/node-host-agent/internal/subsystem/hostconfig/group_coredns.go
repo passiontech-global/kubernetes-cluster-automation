@@ -339,11 +339,13 @@ func readResolvConfExtras(path, hostRoot string) string {
 // pinZoneRecords — hub_converge blockinfile parity: full zone records
 // + node.<zone> records pinned into /etc/hosts so the hub's own
 // services (kine etc.) resolve even when coredns is down. On a worker
-// lighthouse with api_lb_enabled, omit cp_endpoint so this block
-// (written earlier in the cycle than apilb) cannot shadow 127.0.0.1.
+// lighthouse with api_lb_enabled, omit cp_endpoint only once the
+// ready load balancer has pinned 127.0.0.1 in /etc/hosts (retaining
+// the direct zone pin if groupAPILB has not succeeded yet so a failed
+// setup/validation never leaves the node without an API mapping).
 func (c *cyc) pinZoneRecords(zone string) {
 	skipCP := ""
-	if c.worker() && c.vb("api_lb_enabled") {
+	if c.worker() && c.vb("api_lb_enabled") && c.hasAPILBPin() {
 		skipCP = c.v("cp_endpoint")
 	}
 	var blk strings.Builder

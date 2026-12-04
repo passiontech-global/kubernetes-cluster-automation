@@ -443,6 +443,8 @@ func TestLoadGuardConfBackendsWithoutPrimaryBackend(t *testing.T) {
 }
 
 func TestGuardAndWatchdogTLSServerNamePrecedenceAndReload(t *testing.T) {
+	t.Setenv(envnames.EnvApiproberTLSServerName, "")
+	_ = os.Unsetenv(envnames.EnvApiproberTLSServerName)
 	dir := t.TempDir()
 	guardPath := filepath.Join(dir, "guard.conf")
 	wdPath := filepath.Join(dir, "node-watchdog.conf")

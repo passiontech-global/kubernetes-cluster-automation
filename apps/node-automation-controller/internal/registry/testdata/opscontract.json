@@ -1275,6 +1275,10 @@
       "value": "passiontech.dev/quarantined-endpoints"
     },
     {
+      "key": "AnnoQuarantinedEndpointPorts",
+      "value": "passiontech.dev/quarantined-endpoint-ports"
+    },
+    {
       "key": "AnnoCircuitBrokenWebhooks",
       "value": "passiontech.dev/circuit-broken-webhooks"
     },

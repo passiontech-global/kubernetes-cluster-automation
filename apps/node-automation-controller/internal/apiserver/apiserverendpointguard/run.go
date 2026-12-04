@@ -59,31 +59,39 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	var activeIPs []string
 	var routableIPs map[string]bool
 	var quarantinedIPs map[string]bool
-	var backendPorts map[string]string
+	var quarantinedPorts map[string]string
+	var livePorts map[string]string
 	var defaultPort string
 	if useSlice {
 		activeIPs = slicesIPs(epsList)
 		routableIPs = routableSliceIPs(epsList)
 		quarantinedIPs = parseSliceQuarantineAnnotations(epsList)
-		backendPorts, defaultPort = sliceBackendPorts(epsList)
+		quarantinedPorts = parseSliceQuarantinePortsAnnotations(epsList)
+		livePorts, defaultPort = sliceBackendPorts(epsList)
 	} else {
 		activeIPs = endpointIPs(ep)
 		routableIPs = routableEndpointIPs(ep)
 		quarantinedIPs = parseQuarantineAnnotation(ep)
-		backendPorts, defaultPort = endpointsBackendPorts(ep)
-		if defaultPort == "" && len(epsList) > 0 {
+		quarantinedPorts = parseQuarantinePortsAnnotation(ep)
+		livePorts, defaultPort = endpointsBackendPorts(ep)
+		if len(epsList) > 0 {
 			slicePorts, sliceDefault := sliceBackendPorts(epsList)
-			if len(backendPorts) == 0 {
-				backendPorts = slicePorts
+			if livePorts == nil {
+				livePorts = map[string]string{}
 			}
-			defaultPort = sliceDefault
+			for ip, port := range slicePorts {
+				if livePorts[ip] == "" {
+					livePorts[ip] = port
+				}
+			}
+			if defaultPort == "" {
+				defaultPort = sliceDefault
+			}
 		}
 	}
 	if defaultPort == "" {
 		defaultPort = defaultEndpointGuardPort
 	}
-	g.backendPorts = backendPorts
-	g.defaultPort = defaultPort
 	if g.peerHighWater == nil {
 		g.peerHighWater = map[string]bool{}
 	}
@@ -93,12 +101,43 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	for ip := range g.memQuarantine {
 		quarantinedIPs[ip] = true
 	}
+	effectiveQuarantinedPorts := map[string]string{}
+	for ip := range quarantinedIPs {
+		switch {
+		case quarantinedPorts[ip] != "":
+			effectiveQuarantinedPorts[ip] = quarantinedPorts[ip]
+		case g.memQuarantinedPorts[ip] != "":
+			effectiveQuarantinedPorts[ip] = g.memQuarantinedPorts[ip]
+		case g.backendPorts[ip] != "":
+			effectiveQuarantinedPorts[ip] = g.backendPorts[ip]
+		}
+	}
+	mergedPorts := maps.Clone(effectiveQuarantinedPorts)
+	if mergedPorts == nil {
+		mergedPorts = map[string]string{}
+	}
+	for ip, port := range livePorts {
+		if port != "" {
+			mergedPorts[ip] = port
+			if quarantinedIPs[ip] {
+				effectiveQuarantinedPorts[ip] = port
+			}
+		}
+	}
+	g.backendPorts = mergedPorts
+	g.defaultPort = defaultPort
 	g.memQuarantine = maps.Clone(quarantinedIPs)
+	g.memQuarantinedPorts = maps.Clone(effectiveQuarantinedPorts)
 	g.quarantineActive = len(quarantinedIPs) > 0
 	allIPs := unionIPs(activeIPs, quarantinedIPs)
 	if len(allIPs) == 0 {
 		log.Info("sweep done: no controller endpoints")
 		return nil
+	}
+
+	portByIP := make(map[string]string, len(allIPs))
+	for _, ip := range allIPs {
+		portByIP[ip] = g.backendPort(ip)
 	}
 
 	results, toExpire := g.evaluateBackends(ctx, allIPs, activeIPs, quarantinedIPs)
@@ -130,7 +169,7 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	var sliceCopies []*discoveryv1.EndpointSlice
 	var sliceDirty []bool
 	if !useSlice {
-		sliceCopies, sliceDirty = convergeSlices(epsList, qPost, toAdd)
+		sliceCopies, sliceDirty = convergeSlices(epsList, qPost, toAdd, portByIP)
 	}
 
 	if len(toRemove) == 0 && len(toAdd) == 0 && len(toExpire) == 0 &&
@@ -143,10 +182,10 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	var suppressed bool
 	if useSlice {
 		suppressed, err = g.applySliceQuarantine(ctx, log, epsList, toRemove, toAdd,
-			quarantinedIPs, healthyActive)
+			quarantinedIPs, effectiveQuarantinedPorts, portByIP, healthyActive)
 	} else {
 		suppressed, err = g.applyEndpointsQuarantine(ctx, log, ep, toRemove, toAdd,
-			quarantinedIPs, healthyActive, sliceCopies, sliceDirty)
+			quarantinedIPs, effectiveQuarantinedPorts, portByIP, healthyActive, sliceCopies, sliceDirty)
 	}
 	if err != nil {
 		return err
@@ -158,6 +197,7 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	}
 	g.commitExpiredQuarantine(log, toExpire)
 	g.memQuarantine = maps.Clone(quarantinedIPs)
+	g.memQuarantinedPorts = maps.Clone(effectiveQuarantinedPorts)
 	g.quarantineActive = len(quarantinedIPs) > 0
 
 	log.Info("sweep done", "removed", toRemove, "readded", toAdd,

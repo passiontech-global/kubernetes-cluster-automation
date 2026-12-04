@@ -888,3 +888,65 @@ api_lb_backends:
 		t.Fatalf("per-lane override converge counted errors: %d", c.errs)
 	}
 }
+
+// TestAPILBRetainsDirectZonePinUntilReadyAndStripsAfterPinHosts verifies
+// that an existing cp_endpoint direct pin in interdc-zone-pins survives
+// groupAPILB setup/validation/probe failures and is removed only after
+// groupAPILB succeeds and writes the 127.0.0.1 localhost pin via pinHosts.
+func TestAPILBRetainsDirectZonePinUntilReadyAndStripsAfterPinHosts(t *testing.T) {
+	initialZoneHosts := "127.0.0.1 localhost\n" +
+		"# BEGIN interdc-zone-pins managed block\n" +
+		"10.0.1.10 api.test.internal\n" +
+		"208.87.132.131 registry.test.internal\n" +
+		"# END interdc-zone-pins managed block\n"
+
+	t.Run("validation_failure_retains_direct_pin", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "")
+		hostWrite(t, r, "/etc/hosts", initialZoneHosts)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		sr.FailOn("haproxy -c", nil)
+		c.groupAPILB()
+		hosts := hostRead(t, r, "/etc/hosts")
+		if !strings.Contains(hosts, "10.0.1.10 api.test.internal") {
+			t.Fatalf("validation failure dropped direct zone pin:\n%s", hosts)
+		}
+		if strings.Contains(hosts, "api-local-lb managed block") {
+			t.Fatalf("validation failure wrote api-local-lb pin:\n%s", hosts)
+		}
+	})
+
+	t.Run("probe_failure_retains_direct_pin", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "")
+		hostWrite(t, r, "/etc/hosts", initialZoneHosts)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		r.cfg.TCPProbe = tcpProbeFake(map[string]bool{})
+		c.groupAPILB()
+		hosts := hostRead(t, r, "/etc/hosts")
+		if !strings.Contains(hosts, "10.0.1.10 api.test.internal") {
+			t.Fatalf("probe failure dropped direct zone pin:\n%s", hosts)
+		}
+		if strings.Contains(hosts, "api-local-lb managed block") {
+			t.Fatalf("probe failure wrote api-local-lb pin:\n%s", hosts)
+		}
+	})
+
+	t.Run("ready_lb_strips_direct_pin_after_pinHosts", func(t *testing.T) {
+		r, sr, c := apilbFixture(t, "")
+		hostWrite(t, r, "/etc/hosts", initialZoneHosts)
+		sr.On("dpkg-query -W -f=${Status} ${Version} haproxy", "install ok installed 2.8.30-0ubuntu0.24.04.2")
+		c.groupAPILB()
+		if c.errs != 0 {
+			t.Fatalf("happy groupAPILB counted errors: %d", c.errs)
+		}
+		hosts := hostRead(t, r, "/etc/hosts")
+		if strings.Contains(hosts, "10.0.1.10 api.test.internal") {
+			t.Fatalf("direct zone pin still shadows 127.0.0.1 after ready LB:\n%s", hosts)
+		}
+		if !strings.Contains(hosts, "208.87.132.131 registry.test.internal") {
+			t.Fatalf("unrelated zone pin dropped:\n%s", hosts)
+		}
+		if !strings.Contains(hosts, "# BEGIN api-local-lb managed block\n127.0.0.1 api.test.internal\n# END api-local-lb managed block") {
+			t.Fatalf("api-local-lb localhost pin missing:\n%s", hosts)
+		}
+	})
+}

@@ -259,7 +259,7 @@ func splitHostAndPort(raw string) (host, port string) {
 // api_lb_vip_ip (never blindly from non-controller hub workers), plus
 // optional apiHost (api_host / apiHost) fallback when configured.
 func stageDNS(t *Topology, c *deriveCtx) {
-	var apiIPs, resolvers []string
+	var baseIPs, resolvers []string
 	for _, own := range []bool{true, false} {
 		t.walkNodes(func(_ string, om *jinja.OMap) {
 			if (om.Str("site") == c.site) != own {
@@ -271,12 +271,12 @@ func stageDNS(t *Topology, c *deriveCtx) {
 			}
 			if IsController(om) {
 				if ip := strings.TrimSpace(om.Str("ip")); ip != "" {
-					apiIPs = append(apiIPs, ip)
+					baseIPs = append(baseIPs, ip)
 					// The marker is a DNS name sibling of the controller
 					// IP — an empty marker string would join as a ","
 					// gap and parse downstream as a {"": ""} fallback entry.
 					if mk != "" {
-						apiIPs = append(apiIPs, mk)
+						baseIPs = append(baseIPs, mk)
 					}
 				}
 			}
@@ -284,39 +284,52 @@ func stageDNS(t *Topology, c *deriveCtx) {
 	}
 	for _, raw := range t.Vars.StrList("api_fallback_ips") {
 		if h, _ := splitHostAndPort(raw); h != "" {
-			apiIPs = append(apiIPs, h)
+			baseIPs = append(baseIPs, h)
 		}
 	}
 	backendPort := ""
+	backendIPsByPort := map[string][]string{}
 	for _, it := range t.Vars.List("api_lb_backends") {
 		m, _ := it.(*jinja.OMap)
 		if m == nil {
 			continue
 		}
 		if h, p := splitHostAndPort(m.Str("addr")); h != "" {
-			apiIPs = append(apiIPs, h)
-			if backendPort == "" && p != "" {
+			if p == "" {
+				baseIPs = append(baseIPs, h)
+				continue
+			}
+			backendIPsByPort[p] = append(backendIPsByPort[p], h)
+			if backendPort == "" {
 				backendPort = p
 			}
 		}
 	}
 	if vip, _ := splitHostAndPort(t.Vars.Str("api_lb_vip_ip")); vip != "" {
-		apiIPs = append(apiIPs, vip)
+		baseIPs = append(baseIPs, vip)
 	}
 
-	sortedIPs := UniqSorted(apiIPs)
-	joinedIPs := strings.Join(sortedIPs, ",")
+	ipsForPort := func(port string) []string {
+		cands := slices.Clone(baseIPs)
+		if port != "" {
+			cands = append(cands, backendIPsByPort[port]...)
+		}
+		return UniqSorted(cands)
+	}
+
 	var fbEntries []string
 	seenEntries := map[string]bool{}
+	cpIPs := ipsForPort("6443")
+	joinedCPIPs := strings.Join(cpIPs, ",")
 	names := append([]string{t.Vars.Str("cp_endpoint")},
 		t.Vars.StrList("cp_endpoint_fallback_names")...)
 	for _, n := range names {
 		n = strings.TrimSpace(n)
-		if n != "" && n != "None" && len(sortedIPs) > 0 {
+		if n != "" && n != "None" && len(cpIPs) > 0 {
 			k := n + ":6443"
 			if !seenEntries[k] {
 				seenEntries[k] = true
-				fbEntries = append(fbEntries, k+"="+joinedIPs)
+				fbEntries = append(fbEntries, k+"="+joinedCPIPs)
 			}
 		}
 	}
@@ -324,10 +337,10 @@ func stageDNS(t *Topology, c *deriveCtx) {
 	if apiHost == "" || apiHost == "None" {
 		apiHost = strings.TrimSpace(t.Vars.Str("apiHost"))
 	}
-	if apiHost != "" && apiHost != "None" && len(sortedIPs) > 0 {
+	if apiHost != "" && apiHost != "None" {
 		host, port := splitHostAndPort(apiHost)
 		if host != "" {
-			if port == "" {
+			if port == "" || port == "None" {
 				port = strings.TrimSpace(t.Vars.Str("api_host_port"))
 				if port == "" || port == "None" {
 					port = strings.TrimSpace(t.Vars.Str("apiHostPort"))
@@ -340,10 +353,12 @@ func stageDNS(t *Topology, c *deriveCtx) {
 					}
 				}
 			}
-			k := host + ":" + port
-			if !seenEntries[k] {
-				seenEntries[k] = true
-				fbEntries = append(fbEntries, k+"="+joinedIPs)
+			if portIPs := ipsForPort(port); len(portIPs) > 0 {
+				k := host + ":" + port
+				if !seenEntries[k] {
+					seenEntries[k] = true
+					fbEntries = append(fbEntries, k+"="+strings.Join(portIPs, ","))
+				}
 			}
 		}
 	}
