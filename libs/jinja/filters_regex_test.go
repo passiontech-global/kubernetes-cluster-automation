@@ -4,6 +4,7 @@ package jinja
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -324,51 +325,57 @@ func TestRegexFastPathStdlibParity(t *testing.T) {
 		"[$0:$1:$2:$$:${x}]",
 	}
 
-	for _, pat := range patterns {
+	// Each variant is its own subtest: a Fatalf for one pattern/input/repl
+	// combination no longer aborts the rest of the matrix, and the name
+	// pinpoints the failing variant. All filter calls go through
+	// renderBounded so a stalled scanner fails in 30s instead of hanging
+	// the suite; pat/repl travel as ctx values, so the template itself is
+	// a fixed string with no injection escaping to worry about.
+	for pi, pat := range patterns {
 		re := regexp.MustCompile(pat)
-		for _, in := range inputs {
-			for _, repl := range repls {
-				var want string
-				if strings.ContainsRune(repl, '$') {
-					want = re.ReplaceAllString(in, repl)
-				} else {
-					want = re.ReplaceAllLiteralString(in, repl)
-				}
-				gotAny, err := filterRegexReplace(in, []any{pat, repl})
-				if err != nil {
-					t.Fatalf("filterRegexReplace(%q, %q, %q) err: %v", in, pat, repl, err)
-				}
-				if got, ok := gotAny.(string); !ok || got != want {
-					t.Fatalf("regex_replace(%q, %q, %q) = %q, want %q", in, pat, repl, got, want)
-				}
+		for ii, in := range inputs {
+			for ri, repl := range repls {
+				t.Run(fmt.Sprintf("pat%02d/in%02d/repl%d", pi, ii, ri), func(t *testing.T) {
+					var want string
+					if strings.ContainsRune(repl, '$') {
+						want = re.ReplaceAllString(in, repl)
+					} else {
+						want = re.ReplaceAllLiteralString(in, repl)
+					}
+					got, err := renderBounded(t, `{{ v | regex_replace(pat, repl) }}`,
+						map[string]any{"v": in, "pat": pat, "repl": repl})
+					if err != nil {
+						t.Fatalf("regex_replace(%q, %q, %q) err: %v", in, pat, repl, err)
+					}
+					if got != want {
+						t.Errorf("regex_replace(%q, %q, %q) = %q, want %q", in, pat, repl, got, want)
+					}
+				})
 			}
 
-			gotFA, err := filterRegexFindall(in, []any{pat})
-			if err != nil {
-				t.Fatalf("filterRegexFindall(%q, %q) err: %v", in, pat, err)
-			}
-			gotList := gotFA.(*List).V
-			if re.NumSubexp() == 0 {
-				want := re.FindAllString(in, -1)
-				if len(gotList) != len(want) {
-					t.Fatalf("regex_findall(%q, %q) len = %d, want %d (%v vs %v)", in, pat, len(gotList), len(want), gotList, want)
+			// findall parity: one subtest per (pattern, input). The oracle
+			// only covers 0- and 1-subexp patterns; the rendered join encodes
+			// the exact match list and length, and the separator bytes appear
+			// in no fixture.
+			t.Run(fmt.Sprintf("findall/pat%02d/in%02d", pi, ii), func(t *testing.T) {
+				const sep = "\x00\x01"
+				got, err := renderBounded(t, `{{ v | regex_findall(pat) | join(sep) }}`,
+					map[string]any{"v": in, "pat": pat, "sep": sep})
+				if err != nil {
+					t.Fatalf("regex_findall(%q, %q) err: %v", in, pat, err)
 				}
-				for i := range want {
-					if gotList[i] != want[i] {
-						t.Fatalf("regex_findall(%q, %q)[%d] = %q, want %q", in, pat, i, gotList[i], want[i])
+				var want []string
+				if re.NumSubexp() == 0 {
+					want = re.FindAllString(in, -1)
+				} else if re.NumSubexp() == 1 {
+					for _, m := range re.FindAllStringSubmatch(in, -1) {
+						want = append(want, m[1])
 					}
 				}
-			} else if re.NumSubexp() == 1 {
-				want := re.FindAllStringSubmatch(in, -1)
-				if len(gotList) != len(want) {
-					t.Fatalf("regex_findall(%q, %q) len = %d, want %d", in, pat, len(gotList), len(want))
+				if wantStr := strings.Join(want, sep); got != wantStr {
+					t.Errorf("regex_findall(%q, %q) = %q, want %q", in, pat, got, wantStr)
 				}
-				for i := range want {
-					if gotList[i] != want[i][1] {
-						t.Fatalf("regex_findall(%q, %q)[%d] = %q, want %q", in, pat, i, gotList[i], want[i][1])
-					}
-				}
-			}
+			})
 		}
 	}
 }
@@ -382,12 +389,89 @@ func TestReplaceLiteralExactFullMatchAndSameLiteral(t *testing.T) {
 		{"abab", "ab", "xyz", "xyzxyz"},
 		{"ababa", "a", "c", "cbcbc"},
 	} {
-		got, err := filterRegexReplace(tc.in, []any{tc.pat, tc.repl})
-		if err != nil {
-			t.Fatalf("%v err: %v", tc, err)
-		}
-		if got != tc.want {
-			t.Fatalf("%v = %q, want %q", tc, got, tc.want)
-		}
+		t.Run(fmt.Sprintf("%s/%s/%s", tc.in, tc.pat, tc.repl), func(t *testing.T) {
+			got, err := renderBounded(t, `{{ v | regex_replace(pat, repl) }}`,
+				map[string]any{"v": tc.in, "pat": tc.pat, "repl": tc.repl})
+			if err != nil {
+				t.Fatalf("%v err: %v", tc, err)
+			}
+			if got != tc.want {
+				t.Errorf("%v = %q, want %q", tc, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRegexReplaceExpandPlanNoMatchSkipsAllocation proves the expand plan is
+// compiled lazily: a huge $-reference replacement for a pattern that never
+// matches must not materialize any parts.
+func TestRegexReplaceExpandPlanNoMatchSkipsAllocation(t *testing.T) {
+	repl := strings.Repeat("$0", 20000)
+	const in = "abc"
+	entry, err := cachedRegexpEntry(`zzz`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	// Warm the regex cache/classifications so the measured call is pure
+	// replacement work.
+	if got, err := regexReplaceBounded(entry, in, repl); err != nil || got != in {
+		t.Fatalf("warm-up = %q, %v; want input unchanged", got, err)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := regexReplaceBounded(entry, in, repl)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != in {
+		t.Fatalf("got len=%d, want input unchanged", len(got))
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 1<<20 {
+		t.Fatalf("no-match replacement allocated %d bytes; expand plan was materialized", delta)
+	}
+}
+
+// TestRegexReplaceExpandPlanTooLargeFallsBack covers the plan-too-big path:
+// compilation bails out and each match streams the template instead.
+func TestRegexReplaceExpandPlanTooLargeFallsBack(t *testing.T) {
+	const pat = `b`
+	repl := strings.Repeat("$0", 20000)
+	const in = "abc"
+	entry, err := cachedRegexpEntry(pat)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	got, err := regexReplaceBounded(entry, in, repl)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := regexp.MustCompile(pat).ReplaceAllString(in, repl)
+	if got != want {
+		t.Fatalf("got len=%d, want len=%d", len(got), len(want))
+	}
+}
+
+// TestRegexReplaceExpandPlanDollarPairs checks the builder-backed literal run:
+// 20000 `$$` pairs become one literal part of 20000 dollars.
+func TestRegexReplaceExpandPlanDollarPairs(t *testing.T) {
+	const pat = `b`
+	repl := strings.Repeat("$$", 20000)
+	const in = "abc"
+	entry, err := cachedRegexpEntry(pat)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	got, err := regexReplaceBounded(entry, in, repl)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := regexp.MustCompile(pat).ReplaceAllString(in, repl)
+	if got != want {
+		t.Fatalf("got len=%d, want len=%d", len(got), len(want))
+	}
+	if len(got) < 20000 {
+		t.Fatalf("dollar-pair literal run truncated: len=%d", len(got))
 	}
 }

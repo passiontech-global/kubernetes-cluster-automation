@@ -340,3 +340,63 @@ func TestTruthyAllTypes(t *testing.T) {
 		})
 	}
 }
+
+// intRange is a comparable value: identical range() outputs must be
+// equal in O(1), not by walking up to 100k elements (which would burn
+// the walkMaxSteps budget and silently answer false).
+func TestRangeValueIdentityEquality(t *testing.T) {
+	rng, err := builtinRange([]any{int64(100000)}, nil, nil)
+	if err != nil {
+		t.Fatalf("builtinRange(100000): %v", err)
+	}
+	if _, ok := rng.(intRange); !ok {
+		t.Fatalf("builtinRange(100000) = %T, want intRange", rng)
+	}
+	ctx := map[string]any{"r": rng}
+	for _, tc := range []struct{ tpl, want string }{
+		{"{{ r == r }}", "True"},
+		{"{{ range(100000) == range(100000) }}", "True"},
+		{"{{ r != r }}", "False"},
+	} {
+		got, err := renderBounded(t, tc.tpl, ctx)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.tpl, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%q = %q, want %q", tc.tpl, got, tc.want)
+		}
+	}
+}
+
+// deepEqAt on two identical intRanges must return true without
+// charging the element walk: the counter advances by at most the two
+// per-call burns, never by count.
+func TestDeepEqAtIntRangeShortcut(t *testing.T) {
+	a := intRange{lo: 0, step: 1, count: 100000}
+	b := intRange{lo: 0, step: 1, count: 100000}
+	steps := walkMaxSteps - 2
+	if !deepEqAt(a, b, 0, &steps) {
+		t.Fatalf("deepEqAt(identical intRange) = false, want true")
+	}
+	if advanced := steps - (walkMaxSteps - 2); advanced > 2 {
+		t.Fatalf("identical intRange advanced %d steps, want <= 2 (element walk?)", advanced)
+	}
+	steps = walkMaxSteps - 2
+	if deepEqAt(a, intRange{lo: 0, step: 2, count: 100000}, 0, &steps) {
+		t.Fatalf("deepEqAt(different intRange) = true, want false")
+	}
+}
+
+// Two empty []string walk nothing, so they stay equal even with the
+// step budget already exhausted; the guard still rejects non-empty
+// slices in that state (they would need real work).
+func TestDeepEqAtEmptyStringSliceExhausted(t *testing.T) {
+	steps := walkMaxSteps
+	if !deepEqAt([]string{}, []string{}, 0, &steps) {
+		t.Fatalf("deepEqAt([]string{}, []string{}) at exhausted budget = false, want true")
+	}
+	steps = walkMaxSteps
+	if deepEqAt([]string{"a"}, []string{"a"}, 0, &steps) {
+		t.Fatalf("deepEqAt([\"a\"], [\"a\"]) at exhausted budget = true, want false")
+	}
+}

@@ -123,10 +123,10 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		return replaceLinePrefixLiteralBounded(s, lit, repl)
 	}
 
-	var compiledRepl compiledExpand
-	if hasExpand {
-		compiledRepl = compileExpandTemplate(re, repl)
-	}
+	// The expand plan is compiled lazily on the first match so a replacement
+	// template that never matches the input never allocates its parts.
+	var plan compiledExpand
+	var planOK, planResolved bool
 
 	var b strings.Builder
 	last := 0
@@ -139,11 +139,23 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		}
 		rem -= gap
 		var expLen int
+		fallback := false
 		if hasExpand {
-			var err error
-			expLen, err = compiledRepl.measure(m, rem)
-			if err != nil {
-				return err
+			if !planResolved {
+				planResolved = true
+				plan, planOK = compileExpandTemplate(re, repl)
+			}
+			if planOK {
+				var err error
+				expLen, err = plan.measure(m, rem)
+				if err != nil {
+					return err
+				}
+			} else {
+				// Oversized plan: stream the template per match instead of
+				// pre-sizing; expandStringBounded enforces the cap against
+				// b.Len() after the gap write below.
+				fallback = true
 			}
 		} else {
 			if len(repl) > rem {
@@ -151,17 +163,24 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 			}
 			expLen = len(repl)
 		}
-		if totalMatches == 1 {
-			initGrow := max(gap+expLen, min(len(s)+64, 64<<10))
-			b.Grow(initGrow)
-		} else if b.Cap()-b.Len() < gap+expLen {
-			b.Grow(gap + expLen)
+		if !fallback {
+			if totalMatches == 1 {
+				initGrow := max(gap+expLen, min(len(s)+64, 64<<10))
+				b.Grow(initGrow)
+			} else if b.Cap()-b.Len() < gap+expLen {
+				b.Grow(gap + expLen)
+			}
 		}
 		b.WriteString(s[last:m[0]])
-		if !hasExpand {
+		switch {
+		case !hasExpand:
 			b.WriteString(repl)
-		} else {
-			compiledRepl.write(&b, s, m)
+		case fallback:
+			if err := expandStringBounded(re, &b, repl, s, m); err != nil {
+				return err
+			}
+		default:
+			plan.write(&b, s, m)
 		}
 		last = m[1]
 		return nil
@@ -249,61 +268,87 @@ type compiledExpand struct {
 	parts []expandPart
 }
 
-func compileExpandTemplate(re *regexp.Regexp, template string) compiledExpand {
+// expandPlanMaxParts bounds the compiled expand plan independently of the
+// replacement template size: templates needing more parts stream through
+// expandStringBounded at match time instead of materializing a plan.
+const expandPlanMaxParts = 4096
+
+func compileExpandTemplate(re *regexp.Regexp, template string) (compiledExpand, bool) {
 	var parts []expandPart
-	appendLit := func(lit string) {
-		if lit == "" {
-			return
+	// Literal runs accumulate in a builder: concatenating onto an immutable
+	// string part would copy the run on every append (O(N^2) for N "$$" pairs).
+	var lit strings.Builder
+	addPart := func(p expandPart) bool {
+		if len(parts) >= expandPlanMaxParts {
+			return false
 		}
-		if n := len(parts); n > 0 && parts[n-1].subIdx == -2 {
-			parts[n-1].lit += lit
-			return
+		parts = append(parts, p)
+		return true
+	}
+	flushLit := func() bool {
+		if lit.Len() == 0 {
+			return true
 		}
-		parts = append(parts, expandPart{lit: lit, subIdx: -2})
+		litStr := lit.String()
+		lit.Reset()
+		return addPart(expandPart{lit: litStr, subIdx: -2})
 	}
 	numSubexp := re.NumSubexp()
-	var subexpNames []string
+	var nameIdx map[string][]int
 	for len(template) > 0 {
 		before, after, ok := strings.Cut(template, "$")
 		if !ok {
 			break
 		}
-		appendLit(before)
+		lit.WriteString(before)
 		template = after
 		if template != "" && template[0] == '$' {
-			appendLit("$")
+			lit.WriteString("$")
 			template = template[1:]
 			continue
 		}
 		name, num, rest, ok := extractRegexpVar(template)
 		if !ok {
-			appendLit("$")
+			lit.WriteString("$")
 			continue
 		}
 		template = rest
 		if num >= 0 {
 			if num <= numSubexp {
-				parts = append(parts, expandPart{subIdx: num})
+				if !flushLit() || !addPart(expandPart{subIdx: num}) {
+					return compiledExpand{}, false
+				}
 			}
 			continue
 		}
-		if subexpNames == nil {
-			subexpNames = re.SubexpNames()
-		}
-		var idxs []int
-		for i, subName := range subexpNames {
-			if subName == name {
-				idxs = append(idxs, i)
+		if nameIdx == nil {
+			// Resolve named captures once: rescanning SubexpNames per
+			// reference and rebuilding the index slice would be O(N*M).
+			subexpNames := re.SubexpNames()
+			nameIdx = make(map[string][]int, len(subexpNames))
+			for i, subName := range subexpNames {
+				if subName == "" {
+					continue
+				}
+				nameIdx[subName] = append(nameIdx[subName], i)
 			}
 		}
+		idxs := nameIdx[name]
 		if len(idxs) == 1 {
-			parts = append(parts, expandPart{subIdx: idxs[0]})
+			if !flushLit() || !addPart(expandPart{subIdx: idxs[0]}) {
+				return compiledExpand{}, false
+			}
 		} else if len(idxs) > 1 {
-			parts = append(parts, expandPart{subIdx: -1, indices: idxs})
+			if !flushLit() || !addPart(expandPart{subIdx: -1, indices: idxs}) {
+				return compiledExpand{}, false
+			}
 		}
 	}
-	appendLit(template)
-	return compiledExpand{parts: parts}
+	lit.WriteString(template)
+	if !flushLit() {
+		return compiledExpand{}, false
+	}
+	return compiledExpand{parts: parts}, true
 }
 
 func (p expandPart) span(match []int) (int, int, bool) {
