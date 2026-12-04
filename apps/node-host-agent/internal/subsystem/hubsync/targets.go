@@ -16,11 +16,12 @@ type Target struct {
 	// Source flags — hub_converge group membership, kept for the
 	// converge steps that differ per source and surfaced to callers
 	// (e.g. controller nodes get nebula certs).
-	InterDC bool // interdc_nodes.yaml entry with agent:false (k0s controller / nebula hub)
-	Hub     bool // registry `hub: true` (nebula lighthouse)
-	KineDB  bool // node_exporter_extra_hosts entry with kine_db:true
-	APILB   bool // api_lb_guard_vms entry → push guard token/ca
-	Canary  bool // hubsync_canary: true — prioritized as the Canary-1 rollout target
+	InterDC        bool // interdc_nodes.yaml entry with agent:false (k0s controller / nebula hub)
+	Hub            bool // registry `hub: true` (nebula lighthouse)
+	KineDB         bool // node_exporter_extra_hosts entry with kine_db:true
+	APILB          bool // api_lb_guard_vms entry → push guard token/ca
+	Canary         bool // hubsync_canary: true — prioritized as the Canary-1 rollout target
+	NebulaDisabled bool // interdc_nebula_enabled: false — skip /etc/node-host-agent/nebula-certs mirror/prune
 }
 
 // loadTargets re-parses the vars dir every cycle — ConfigMap updates
@@ -59,6 +60,7 @@ func loadTargets(varsDir string) (targets []Target, dropped, notes []string, err
 // trace would get its metric series pruned, hiding the broken
 // resolution — the caller marks those names down instead.
 func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string) {
+	nebulaDisabled := !t.Vars.BoolDef("interdc_nebula_enabled", true)
 	defUser := t.Vars.Str("interdc_ssh_default_user")
 	if defUser == "" {
 		defUser = "root"
@@ -106,6 +108,7 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			ex.KineDB = ex.KineDB || nt.KineDB
 			ex.APILB = ex.APILB || nt.APILB
 			ex.Canary = ex.Canary || nt.Canary
+			ex.NebulaDisabled = ex.NebulaDisabled || nt.NebulaDisabled
 			if nt.Name != "" {
 				ex.Name = nt.Name
 			}
@@ -132,13 +135,14 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 		}
 		name := k // registry key = OS hostname = --node-name
 		add(Target{
-			Name:      name,
-			IP:        om.Str("ip"),
-			SSHUser:   userOf(om, true),
-			ProxyJump: om.Str("ssh_proxyjump"),
-			InterDC:   true,
-			Hub:       om.BoolDef("hub", false),
-			Canary:    om.BoolDef("hubsync_canary", false),
+			Name:           name,
+			IP:             om.Str("ip"),
+			SSHUser:        userOf(om, true),
+			ProxyJump:      om.Str("ssh_proxyjump"),
+			InterDC:        true,
+			Hub:            om.BoolDef("hub", false),
+			Canary:         om.BoolDef("hubsync_canary", false),
+			NebulaDisabled: nebulaDisabled,
 		})
 	}
 
@@ -149,11 +153,12 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			continue
 		}
 		add(Target{
-			Name:    om.Str("name"),
-			IP:      om.Str("ip"),
-			SSHUser: userOf(om, false),
-			KineDB:  om.BoolDef("kine_db", false),
-			Canary:  om.BoolDef("hubsync_canary", false),
+			Name:           om.Str("name"),
+			IP:             om.Str("ip"),
+			SSHUser:        userOf(om, false),
+			KineDB:         om.BoolDef("kine_db", false),
+			Canary:         om.BoolDef("hubsync_canary", false),
+			NebulaDisabled: nebulaDisabled,
 		})
 	}
 
@@ -164,11 +169,12 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			continue
 		}
 		add(Target{
-			Name:    om.Str("name"),
-			IP:      om.Str("ip"),
-			SSHUser: userOf(om, true),
-			APILB:   true,
-			Canary:  om.BoolDef("hubsync_canary", false),
+			Name:           om.Str("name"),
+			IP:             om.Str("ip"),
+			SSHUser:        userOf(om, true),
+			APILB:          true,
+			Canary:         om.BoolDef("hubsync_canary", false),
+			NebulaDisabled: nebulaDisabled,
 		})
 	}
 

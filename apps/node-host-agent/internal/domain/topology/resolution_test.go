@@ -4,6 +4,7 @@
 package topology
 
 import (
+	"math"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
@@ -83,5 +84,62 @@ func TestGet(t *testing.T) {
 	}
 	if v.Errors() != nil {
 		t.Fatalf("unexpected resolution errors: %v", v.Errors())
+	}
+}
+
+func TestBoolDef(t *testing.T) {
+	raw := jinja.NewOMap()
+	raw.Set("b_true", true)
+	raw.Set("b_false", false)
+	raw.Set("s_true", "True")
+	raw.Set("s_false", "false")
+	raw.Set("s_no", "no")
+	raw.Set("s_off", "OFF")
+	raw.Set("s_yes", "yes")
+	raw.Set("s_on", "on")
+	raw.Set("s_zero", "0")
+	raw.Set("s_one", "1")
+	raw.Set("s_bad", "maybe")
+	raw.Set("i_zero", int64(0))
+	raw.Set("i_one", int64(1))
+	raw.Set("f_nan", math.NaN())
+	raw.Set("nil_val", nil)
+	raw.Set("tpl_false", "{{ b_false }}")
+	v := &Vars{
+		raw:       raw,
+		extra:     map[string]any{},
+		resolved:  map[string]any{},
+		resolving: map[string]bool{},
+		env:       NewEnv(t.TempDir(), nil),
+	}
+	cases := []struct {
+		name string
+		def  bool
+		want bool
+	}{
+		{"b_true", false, true},
+		{"b_false", true, false},
+		{"s_true", false, true},
+		{"s_false", true, false},
+		{"s_no", true, false},
+		{"s_off", true, false},
+		{"s_yes", false, true},
+		{"s_on", false, true},
+		{"s_zero", true, false},
+		{"s_one", false, true},
+		{"s_bad", true, true},
+		{"s_bad", false, false},
+		{"i_zero", true, false},
+		{"i_one", false, true},
+		{"f_nan", true, true},
+		{"nil_val", true, true},
+		{"unset_var", true, true},
+		{"unset_var", false, false},
+		{"tpl_false", true, false},
+	}
+	for _, c := range cases {
+		if got := v.BoolDef(c.name, c.def); got != c.want {
+			t.Errorf("BoolDef(%q, %v)=%v want %v", c.name, c.def, got, c.want)
+		}
 	}
 }

@@ -1,6 +1,8 @@
 package hubsync
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -84,5 +86,63 @@ func TestLoadTargetsAggregation(t *testing.T) {
 		if _, ok := byName[n]; ok {
 			t.Fatalf("worker %s must not be a target", n)
 		}
+	}
+}
+
+func TestLoadTargetsNebulaEnabledFlag(t *testing.T) {
+	cases := []struct {
+		name               string
+		defaults           string
+		cluster            string
+		wantNebulaDisabled bool
+	}{
+		{
+			name:               "cluster_overrides_defaults_false",
+			defaults:           "interdc_nebula_enabled: true\n",
+			cluster:            "interdc_nebula_enabled: false\nnode_exporter_extra_hosts: []\napi_lb_guard_vms: []\n",
+			wantNebulaDisabled: true,
+		},
+		{
+			name:               "cluster_string_false",
+			defaults:           "interdc_nebula_enabled: true\n",
+			cluster:            "interdc_nebula_enabled: \"false\"\nnode_exporter_extra_hosts: []\napi_lb_guard_vms: []\n",
+			wantNebulaDisabled: true,
+		},
+		{
+			name:               "defaults_true_cluster_omitted",
+			defaults:           "interdc_nebula_enabled: true\n",
+			cluster:            "node_exporter_extra_hosts: []\napi_lb_guard_vms: []\n",
+			wantNebulaDisabled: false,
+		},
+		{
+			name:               "both_omitted_fails_safe_enabled",
+			defaults:           "interdc_ssh_default_user: root\n",
+			cluster:            "node_exporter_extra_hosts: []\napi_lb_guard_vms: []\n",
+			wantNebulaDisabled: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for fname, content := range map[string]string{
+				"defaults.yaml":      tc.defaults,
+				"cluster.yaml":       tc.cluster,
+				"interdc_nodes.yaml": "ctrl-01:\n  agent: false\n  ip: 10.0.0.25\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, fname), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			targets, _, _, err := loadTargets(dir)
+			if err != nil {
+				t.Fatalf("loadTargets: %v", err)
+			}
+			if len(targets) != 1 {
+				t.Fatalf("got %d targets, want 1", len(targets))
+			}
+			if targets[0].NebulaDisabled != tc.wantNebulaDisabled {
+				t.Fatalf("NebulaDisabled=%v want %v", targets[0].NebulaDisabled, tc.wantNebulaDisabled)
+			}
+		})
 	}
 }

@@ -160,7 +160,11 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 	}
 
 	ordered := orderTargetsForCanary(targets)
-	varsFP := localVarsFingerprint(s.cfg.VarsDir, s.cfg.NebulaCertsDir)
+	certsDir := ""
+	if anyNebulaCertsTarget(ordered) {
+		certsDir = s.cfg.NebulaCertsDir
+	}
+	varsFP := localVarsFingerprint(s.cfg.VarsDir, certsDir)
 	varsFPChanged := s.lastVarsFP != "" && s.lastVarsFP != varsFP
 
 	// Converge Canary-1 target first.
@@ -386,6 +390,15 @@ func (s *Syncer) pruneStaleTargets(targets []Target, keep []string) {
 func anyAPILB(targets []Target) bool {
 	for _, t := range targets {
 		if t.APILB {
+			return true
+		}
+	}
+	return false
+}
+
+func anyNebulaCertsTarget(targets []Target) bool {
+	for _, t := range targets {
+		if t.InterDC && !t.NebulaDisabled {
 			return true
 		}
 	}

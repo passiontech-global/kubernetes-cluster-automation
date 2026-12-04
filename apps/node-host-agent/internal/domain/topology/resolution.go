@@ -6,6 +6,7 @@ package topology
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -123,6 +124,39 @@ func (v *Vars) StrDef(name, def string) string {
 }
 
 func (v *Vars) Bool(name string) bool { return jinja.Truthy(v.get(name)) }
+
+// BoolDef resolves name and coerces bool, YAML scalar strings
+// (true/yes/1/on, false/no/0/off), and numeric values with def fallback
+// when missing, nil, undefined, or unrecognized.
+func (v *Vars) BoolDef(name string, def bool) bool {
+	if v == nil {
+		return def
+	}
+	switch t := v.get(name).(type) {
+	case bool:
+		return t
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "true", "yes", "1", "on":
+			return true
+		case "false", "no", "0", "off":
+			return false
+		}
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	case float64:
+		if !math.IsNaN(t) {
+			return t != 0
+		}
+	case float32:
+		if !math.IsNaN(float64(t)) {
+			return t != 0
+		}
+	}
+	return def
+}
 
 func (v *Vars) Int(name string) int64 {
 	i, _ := jinja.ToInt(v.get(name))

@@ -49,12 +49,12 @@ type roleProfile struct {
 }
 
 // roleProfileFor derives target t's converge profile: interdc nodes
-// additionally mirror the nebula certs (cert/key material only) into
-// RemoteCertsDir; api-lb nodes additionally prepare the 0700 guard
-// dir that will hold token+ca.crt.
+// with Nebula enabled additionally mirror the nebula certs (cert/key
+// material only) into RemoteCertsDir; api-lb nodes additionally prepare
+// the 0700 guard dir that will hold token+ca.crt.
 func roleProfileFor(cfg Config, t Target) roleProfile {
 	var p roleProfile
-	if t.InterDC {
+	if t.InterDC && !t.NebulaDisabled {
 		p.dirs = append(p.dirs, remoteDir{path: cfg.RemoteCertsDir})
 		p.mirrors = append(p.mirrors, dirMirror{
 			local:  cfg.NebulaCertsDir,

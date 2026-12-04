@@ -1337,3 +1337,186 @@ func TestCanaryCycleCapturesHostconfigOffViaInvocationID(t *testing.T) {
 		t.Fatalf("dials=%v want %v (canary should pass when _SYSTEMD_INVOCATION_ID captures starting off=[hostconfig])", got, wantDials)
 	}
 }
+
+func makeNebulaToggleVarsDir(t *testing.T, clusterOverride string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{
+		"defaults.yaml": "interdc_nebula_enabled: true\ninterdc_ssh_default_user: root\n",
+		"cluster.yaml": clusterOverride +
+			"node_exporter_extra_hosts:\n  - name: db-vm\n    ip: \"10.0.0.15\"\n    kine_db: true\n" +
+			"api_lb_guard_vms: []\n",
+		"interdc_nodes.yaml": "ctrl-01:\n  agent: false\n  ip: \"10.0.0.25\"\n  overlay: none\n",
+	}
+	for k, v := range files {
+		if err := os.WriteFile(filepath.Join(dir, k), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestCycleNebulaDisabledSkipsCertsSyncAndPrune: when
+// interdc_nebula_enabled is false (e.g. passiontech-k0smotron) and
+// NebulaCertsDir is empty (or absent), hubsync converges the binary and
+// vars cleanly across both BatchProber and plain-Conn paths without
+// tripping the empty-kept-set prune guard or the rollout breaker.
+func TestCycleNebulaDisabledSkipsCertsSyncAndPrune(t *testing.T) {
+	for _, useBatchProber := range []bool{false, true} {
+		name := "plain_conn"
+		if useBatchProber {
+			name = "batch_prober"
+		}
+		t.Run(name, func(t *testing.T) {
+			varsDir := makeNebulaToggleVarsDir(t, "interdc_nebula_enabled: false\n")
+			emptyCertsDir := t.TempDir()
+			binBytes := []byte("new-bin-v2")
+
+			conns := map[string]Conn{}
+			fcCtrl := newFakeConn()
+			fcCtrl.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin-v1"))
+			fcCtrl.seedFile("/etc/node-host-agent/nebula-certs/nebula-ca.crt", []byte("stale-or-preexisting"))
+			installCanaryVerifyHook(fcCtrl, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+
+			fcDB := newFakeConn()
+			fcDB.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin-v1"))
+			installCanaryVerifyHook(fcDB, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+
+			if useBatchProber {
+				conns["10.0.0.25"] = &batchedFakeConn{fakeConn: fcCtrl}
+				conns["10.0.0.15"] = &batchedFakeConn{fakeConn: fcDB}
+			} else {
+				conns["10.0.0.25"] = fcCtrl
+				conns["10.0.0.15"] = fcDB
+			}
+
+			var dialed []string
+			cs := newClientsetWithSecret()
+			cfg := testConfig(t, cs, newFakeDialer(), binBytes)
+			cfg.VarsDir = varsDir
+			cfg.NebulaCertsDir = emptyCertsDir
+			cfg.CanaryMode = envx.ModeOn
+			cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+			cfg.Dialer = fnDialer{fn: func(tg Target) (Conn, error) {
+				dialed = append(dialed, tg.IP)
+				return conns[tg.IP], nil
+			}}
+
+			reg := prometheus.NewRegistry()
+			s, err := New(cfg, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdLease(s)
+			s.Cycle(context.Background())
+
+			up := gatherVec(t, reg, "node_host_agent_hubsync_target_up")
+			if up[labelKey("target", "ctrl-01")] != 1 || up[labelKey("target", "db-vm")] != 1 {
+				t.Fatalf("target_up=%v want ctrl-01=1, db-vm=1", up)
+			}
+			cycles := gatherVec(t, reg, "node_host_agent_hubsync_cycles_total")
+			if cycles[labelKey("target", "ctrl-01", "result", "ok")] != 1 ||
+				cycles[labelKey("target", "db-vm", "result", "ok")] != 1 {
+				t.Fatalf("cycles=%v want ok=1 for both targets", cycles)
+			}
+			halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+			if halted[labelKey("sha256", sha256Hex(binBytes))] != 0 {
+				t.Fatalf("rollout_halted=%v want 0", halted)
+			}
+			wantDials := []string{"10.0.0.25", "10.0.0.25", "10.0.0.15"}
+			if !slices.Equal(dialed, wantDials) {
+				t.Fatalf("dials=%v want %v", dialed, wantDials)
+			}
+			for _, fc := range []*fakeConn{fcCtrl, fcDB} {
+				if got, ok := fc.fileContent("/usr/local/bin/node-host-agent"); !ok || string(got) != string(binBytes) {
+					t.Fatalf("binary not updated: ok=%v got=%q", ok, string(got))
+				}
+				if _, ok := fc.fileContent("/etc/node-host-agent/vars/cluster.yaml"); !ok {
+					t.Fatal("cluster.yaml not synced")
+				}
+			}
+			if _, ok := fcCtrl.fileContent("/etc/node-host-agent/nebula-certs/nebula-ca.crt"); !ok {
+				t.Fatal("existing remote cert touched when nebula disabled")
+			}
+			if ops := strings.Join(fcCtrl.opsLog(), "\n"); strings.Contains(ops, "nebula-certs") {
+				t.Fatalf("nebula-certs referenced in remote ops when disabled:\n%s", ops)
+			}
+		})
+	}
+}
+
+// TestCycleNebulaEnabledEmptyCertsRefusesPrune: when
+// interdc_nebula_enabled is true and NebulaCertsDir is empty, hubsync
+// MUST still refuse to empty remote /etc/node-host-agent/nebula-certs
+// across both BatchProber and plain-Conn paths.
+func TestCycleNebulaEnabledEmptyCertsRefusesPrune(t *testing.T) {
+	for _, useBatchProber := range []bool{false, true} {
+		name := "plain_conn"
+		if useBatchProber {
+			name = "batch_prober"
+		}
+		t.Run(name, func(t *testing.T) {
+			varsDir := makeNebulaToggleVarsDir(t, "")
+			emptyCertsDir := t.TempDir()
+			binBytes := []byte("new-bin-v2")
+
+			fcCtrl := newFakeConn()
+			fcCtrl.seedFile("/usr/local/bin/node-host-agent", []byte("old-bin-v1"))
+			fcCtrl.seedFile("/etc/node-host-agent/nebula-certs/nebula-ca.crt", []byte("live-ca-pem"))
+			fcDB := newFakeConn()
+
+			var ctrlConn Conn = fcCtrl
+			var dbConn Conn = fcDB
+			if useBatchProber {
+				ctrlConn = &batchedFakeConn{fakeConn: fcCtrl}
+				dbConn = &batchedFakeConn{fakeConn: fcDB}
+			}
+
+			var dialed []string
+			cs := newClientsetWithSecret()
+			cfg := testConfig(t, cs, newFakeDialer(), binBytes)
+			cfg.VarsDir = varsDir
+			cfg.NebulaCertsDir = emptyCertsDir
+			cfg.CanaryMode = envx.ModeOn
+			cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+			cfg.Dialer = fnDialer{fn: func(tg Target) (Conn, error) {
+				dialed = append(dialed, tg.IP)
+				if tg.IP == "10.0.0.25" {
+					return ctrlConn, nil
+				}
+				return dbConn, nil
+			}}
+
+			reg := prometheus.NewRegistry()
+			s, err := New(cfg, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdLease(s)
+			s.Cycle(context.Background())
+
+			up := gatherVec(t, reg, "node_host_agent_hubsync_target_up")
+			if up[labelKey("target", "ctrl-01")] != 0 {
+				t.Fatalf("target_up=%v want ctrl-01=0", up)
+			}
+			cycles := gatherVec(t, reg, "node_host_agent_hubsync_cycles_total")
+			if cycles[labelKey("target", "ctrl-01", "result", "error")] != 1 ||
+				cycles[labelKey("target", "all", "result", "rollout_halted")] != 1 {
+				t.Fatalf("cycles=%v want ctrl-01 error=1 and all rollout_halted=1", cycles)
+			}
+			if !slices.Equal(dialed, []string{"10.0.0.25"}) {
+				t.Fatalf("dialed=%v want only canary 10.0.0.25 before halt", dialed)
+			}
+			if got, ok := fcCtrl.fileContent("/etc/node-host-agent/nebula-certs/nebula-ca.crt"); !ok || string(got) != "live-ca-pem" {
+				t.Fatalf("remote cert wiped or altered on empty local kept-set: ok=%v got=%q", ok, string(got))
+			}
+			leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason := leaseObj.Annotations[breakerReasonAnnotationKey]; !strings.Contains(reason, "refusing to empty remote dir") {
+				t.Fatalf("breaker reason=%q want refusing to empty remote dir", reason)
+			}
+		})
+	}
+}
