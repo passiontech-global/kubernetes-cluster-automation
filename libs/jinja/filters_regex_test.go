@@ -3,6 +3,7 @@ package jinja
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -285,5 +286,108 @@ func TestRegexReplaceDuplicateNamedCaptureGroups(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRegexFastPathStdlibParity(t *testing.T) {
+	patterns := []string{
+		`.*`, `.+`, `(?s).*`, `(?s).+`, `(.*)`, `(.+)`, `((?s).*)`, `((?s).+)`,
+		`^.*`, `\A.*`, `^(?s).*`, `\A(?s).*`, `^.+`, `\A.+`, `(?P<x>.*)`,
+		`.*?`, `.+?`, `(?U).*`, `(.)*`,
+		`[ab]`, `([ab])`, `\d`, `\w`, `\s`, `[^a]`, `.`, `(.)`, `(?s).`, `((?s).)`,
+		`(?i)a`, `(?i)s`, `\b\w`, `\b(\w)`, `\b\w+`, `\B\w`, `\Ba`, `(?m)^[a-z]`,
+		`(?m)^\n`, `(?m)^\s+`, `^a`, `\Aa`, "\ufffd", "(\ufffd)", `\b.`, `\B.`,
+	}
+	inputs := []string{
+		"",
+		"a",
+		"abc",
+		"\n",
+		"\n\n",
+		"a\n",
+		"\na",
+		"a\nb",
+		"a\n\nb",
+		"abc\n\n",
+		"\n\na\nb\n",
+		"bar",
+		"foo bar_123",
+		"éa aé",
+		"a\xffb",
+		"a\xffb\n\xff",
+		"sS\u017f",
+	}
+	repls := []string{
+		"X",
+		"",
+		"[$0]",
+		"[$0:$1:$2:$$:${x}]",
+	}
+
+	for _, pat := range patterns {
+		re := regexp.MustCompile(pat)
+		for _, in := range inputs {
+			for _, repl := range repls {
+				var want string
+				if strings.ContainsRune(repl, '$') {
+					want = re.ReplaceAllString(in, repl)
+				} else {
+					want = re.ReplaceAllLiteralString(in, repl)
+				}
+				gotAny, err := filterRegexReplace(in, []any{pat, repl})
+				if err != nil {
+					t.Fatalf("filterRegexReplace(%q, %q, %q) err: %v", in, pat, repl, err)
+				}
+				if got, ok := gotAny.(string); !ok || got != want {
+					t.Fatalf("regex_replace(%q, %q, %q) = %q, want %q", in, pat, repl, got, want)
+				}
+			}
+
+			gotFA, err := filterRegexFindall(in, []any{pat})
+			if err != nil {
+				t.Fatalf("filterRegexFindall(%q, %q) err: %v", in, pat, err)
+			}
+			gotList := gotFA.(*List).V
+			if re.NumSubexp() == 0 {
+				want := re.FindAllString(in, -1)
+				if len(gotList) != len(want) {
+					t.Fatalf("regex_findall(%q, %q) len = %d, want %d (%v vs %v)", in, pat, len(gotList), len(want), gotList, want)
+				}
+				for i := range want {
+					if gotList[i] != want[i] {
+						t.Fatalf("regex_findall(%q, %q)[%d] = %q, want %q", in, pat, i, gotList[i], want[i])
+					}
+				}
+			} else if re.NumSubexp() == 1 {
+				want := re.FindAllStringSubmatch(in, -1)
+				if len(gotList) != len(want) {
+					t.Fatalf("regex_findall(%q, %q) len = %d, want %d", in, pat, len(gotList), len(want))
+				}
+				for i := range want {
+					if gotList[i] != want[i][1] {
+						t.Fatalf("regex_findall(%q, %q)[%d] = %q, want %q", in, pat, i, gotList[i], want[i][1])
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestReplaceLiteralExactFullMatchAndSameLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		in, pat, repl, want string
+	}{
+		{"aaaa", "a", "b", "bbbb"},
+		{"aaaa", "a", "a", "aaaa"},
+		{"abab", "ab", "xyz", "xyzxyz"},
+		{"ababa", "a", "c", "cbcbc"},
+	} {
+		got, err := filterRegexReplace(tc.in, []any{tc.pat, tc.repl})
+		if err != nil {
+			t.Fatalf("%v err: %v", tc, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%v = %q, want %q", tc, got, tc.want)
+		}
 	}
 }

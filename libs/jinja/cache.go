@@ -34,6 +34,7 @@ package jinja
 
 import (
 	"regexp"
+	"regexp/syntax"
 	"sync"
 	"sync/atomic"
 )
@@ -195,6 +196,8 @@ type regexEntry struct {
 	withExpand regexClass
 	litCapture string
 	hasLitCap  bool
+	dotSpan    dotSpanSpec
+	runeSpec   runeClassSpec
 }
 
 // regexCache memoizes compiled patterns (and their precomputed syntax
@@ -237,6 +240,12 @@ func cachedRegexpEntry(pattern string) (*regexEntry, error) {
 	}
 	if compiled.NumSubexp() == 1 {
 		entry.litCapture, entry.hasLitCap = singleLiteralCapture(pattern)
+	}
+	if ast, parseErr := syntax.Parse(pattern, syntax.Perl); parseErr == nil {
+		entry.dotSpan = classifyDotSpan(ast, compiled.NumSubexp())
+		if !entry.dotSpan.active {
+			entry.runeSpec = classifyRuneClass(ast, compiled.NumSubexp())
+		}
 	}
 	// Compile failures stay uncached (they re-error identically);
 	// putIfAbsent keeps the first of any racing duplicates.

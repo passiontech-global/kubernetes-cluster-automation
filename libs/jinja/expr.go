@@ -182,12 +182,40 @@ type binExpr struct {
 	l, r expr
 }
 
+func evalBinLink(op string, l any, rExpr expr, s *scope) (any, error) {
+	switch op {
+	case "and":
+		if !Truthy(l) {
+			return l, nil
+		}
+		return rExpr.eval(s)
+	case "or":
+		if Truthy(l) {
+			return l, nil
+		}
+		return rExpr.eval(s)
+	default:
+		r, err := rExpr.eval(s)
+		if err != nil {
+			return nil, err
+		}
+		return binOpBudget(op, l, r, s.getBudget().seqOpsPtr())
+	}
+}
+
 func (e binExpr) eval(s *scope) (any, error) {
+	if _, nested := e.l.(binExpr); !nested {
+		l, err := e.l.eval(s)
+		if err != nil {
+			return nil, err
+		}
+		return evalBinLink(e.op, l, e.r, s)
+	}
 	// Unwind the left-leaning binary spine iteratively so wide flat
 	// chains (e.g. 1 + 1 + ... or a or b or ...) run in O(1) Go stack.
 	var buf [8]binExpr
 	chain := buf[:0]
-	cur := expr(e)
+	cur := e.l
 	for {
 		b, ok := cur.(binExpr)
 		if !ok {
@@ -201,36 +229,12 @@ func (e binExpr) eval(s *scope) (any, error) {
 		return nil, err
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
-		link := chain[i]
-		switch link.op {
-		case "and":
-			if !Truthy(l) {
-				continue
-			}
-			l, err = link.r.eval(s)
-			if err != nil {
-				return nil, err
-			}
-		case "or":
-			if Truthy(l) {
-				continue
-			}
-			l, err = link.r.eval(s)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			r, err := link.r.eval(s)
-			if err != nil {
-				return nil, err
-			}
-			l, err = binOpBudget(link.op, l, r, s.getBudget().seqOpsPtr())
-			if err != nil {
-				return nil, err
-			}
+		l, err = evalBinLink(chain[i].op, l, chain[i].r, s)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return l, nil
+	return evalBinLink(e.op, l, e.r, s)
 }
 
 type compareOp struct {

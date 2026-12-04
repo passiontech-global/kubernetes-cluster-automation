@@ -167,7 +167,7 @@ func writeStringifySeq(sv seqView, b *strings.Builder, depth int, steps *int) {
 		return
 	}
 	b.WriteByte('[')
-	for i, x := range sv.anyVal {
+	for i := range sv.len() {
 		if b.Len() > maxStringBytes {
 			if i > 0 {
 				b.WriteString(", ")
@@ -178,7 +178,7 @@ func writeStringifySeq(sv seqView, b *strings.Builder, depth int, steps *int) {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		writeStringifyAt(x, b, depth+1, steps)
+		writeStringifyAt(sv.at(i), b, depth+1, steps)
 	}
 	b.WriteByte(']')
 }
@@ -406,9 +406,8 @@ func writeJSONStringBounded(s string, b *strings.Builder, maxBytes int) bool {
 			case '\t':
 				b.WriteByte('t')
 			default:
-				b.WriteString(`u00`)
-				b.WriteByte(jsonHexDigits[c>>4])
-				b.WriteByte(jsonHexDigits[c&0xF])
+				esc := [5]byte{'u', '0', '0', jsonHexDigits[c>>4], jsonHexDigits[c&0xF]}
+				b.Write(esc[:])
 			}
 			i++
 			start = i

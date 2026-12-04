@@ -14,14 +14,47 @@ const (
 	seqNone seqKind = iota
 	seqAny
 	seqStr
+	seqRange
 )
 
-// seqView adapts *List, []any, and []string into a uniform value struct
-// with zero heap allocations.
+// intRange represents an arithmetic integer progression produced by
+// range() without eagerly boxing count int64 values into []any.
+type intRange struct {
+	lo, step int64
+	count    int
+}
+
+func (r intRange) intAt(i int) int64 {
+	return int64(uint64(r.lo) + uint64(i)*uint64(r.step))
+}
+
+func (r intRange) contains(v int64) bool {
+	if r.count <= 0 {
+		return false
+	}
+	if r.step > 0 {
+		if v < r.lo {
+			return false
+		}
+		diff := uint64(v) - uint64(r.lo)
+		step := uint64(r.step)
+		return diff%step == 0 && diff/step < uint64(r.count)
+	}
+	if v > r.lo {
+		return false
+	}
+	diff := uint64(r.lo) - uint64(v)
+	step := uint64(-r.step)
+	return diff%step == 0 && diff/step < uint64(r.count)
+}
+
+// seqView adapts *List, []any, []string, and intRange into a uniform
+// value struct with zero heap allocations.
 type seqView struct {
 	kind   seqKind
 	anyVal []any
 	strVal []string
+	rngVal intRange
 	isList bool
 }
 
@@ -36,22 +69,32 @@ func asSeq(v any) (seqView, bool) {
 		return seqView{kind: seqAny, anyVal: t}, true
 	case []string:
 		return seqView{kind: seqStr, strVal: t}, true
+	case intRange:
+		return seqView{kind: seqRange, rngVal: t}, true
 	}
 	return seqView{}, false
 }
 
 func (s seqView) len() int {
-	if s.kind == seqStr {
+	switch s.kind {
+	case seqStr:
 		return len(s.strVal)
+	case seqRange:
+		return s.rngVal.count
+	default:
+		return len(s.anyVal)
 	}
-	return len(s.anyVal)
 }
 
 func (s seqView) at(i int) any {
-	if s.kind == seqStr {
+	switch s.kind {
+	case seqStr:
 		return s.strVal[i]
+	case seqRange:
+		return s.rngVal.intAt(i)
+	default:
+		return s.anyVal[i]
 	}
-	return s.anyVal[i]
 }
 
 // isLiveAlias reports whether sliceAny returns a live backing slice
@@ -61,27 +104,45 @@ func (s seqView) isLiveAlias() bool {
 }
 
 func (s seqView) sliceAny() []any {
-	if s.kind == seqAny {
+	switch s.kind {
+	case seqAny:
 		return s.anyVal
+	case seqRange:
+		if s.rngVal.count == 0 {
+			return nil
+		}
+		out := make([]any, s.rngVal.count)
+		for i := range s.rngVal.count {
+			out[i] = s.rngVal.intAt(i)
+		}
+		return out
+	default:
+		if len(s.strVal) == 0 {
+			return nil
+		}
+		out := make([]any, len(s.strVal))
+		for i, x := range s.strVal {
+			out[i] = x
+		}
+		return out
 	}
-	if len(s.strVal) == 0 {
-		return nil
-	}
-	out := make([]any, len(s.strVal))
-	for i, x := range s.strVal {
-		out[i] = x
-	}
-	return out
 }
 
 func (s seqView) appendTo(dst []any) []any {
-	if s.kind == seqAny {
+	switch s.kind {
+	case seqAny:
 		return append(dst, s.anyVal...)
+	case seqRange:
+		for i := range s.rngVal.count {
+			dst = append(dst, s.rngVal.intAt(i))
+		}
+		return dst
+	default:
+		for _, x := range s.strVal {
+			dst = append(dst, x)
+		}
+		return dst
 	}
-	for _, x := range s.strVal {
-		dst = append(dst, x)
-	}
-	return dst
 }
 
 type mapKind uint8

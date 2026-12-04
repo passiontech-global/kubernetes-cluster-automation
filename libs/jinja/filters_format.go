@@ -17,15 +17,44 @@ func pyFormat(format string, args []any) (string, error) {
 	out := format
 	argi := 0
 	var b strings.Builder
-	for i := 0; i < len(out); i++ {
-		if out[i] != '%' || i+1 >= len(out) {
-			b.WriteByte(out[i])
-			continue
+	for i := 0; i < len(out); {
+		pct := strings.IndexByte(out[i:], '%')
+		if pct < 0 {
+			lit := out[i:]
+			if len(lit) > maxStringBytes-b.Len() {
+				return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
+			}
+			if i == 0 {
+				if len(args) > 0 {
+					return "", fmt.Errorf("format: not all arguments converted (%d given)", len(args))
+				}
+				return out, nil
+			}
+			b.WriteString(lit)
+			break
+		}
+		if pct > 0 {
+			lit := out[i : i+pct]
+			if len(lit) > maxStringBytes-b.Len() {
+				return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
+			}
+			b.WriteString(lit)
+			i += pct
+		}
+		if i+1 >= len(out) {
+			if b.Len()+1 > maxStringBytes {
+				return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
+			}
+			b.WriteByte('%')
+			break
 		}
 		// %% literal
 		if out[i+1] == '%' {
+			if b.Len()+1 > maxStringBytes {
+				return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
+			}
 			b.WriteByte('%')
-			i++
+			i += 2
 			continue
 		}
 		j := i + 1
@@ -39,6 +68,9 @@ func pyFormat(format string, args []any) (string, error) {
 		}
 		if j >= len(out) {
 			// Trailing incomplete spec ("%5" at EOF) — emit as-is.
+			if len(out)-i > maxStringBytes-b.Len() {
+				return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
+			}
 			b.WriteString(out[i:])
 			break
 		}
@@ -172,7 +204,7 @@ func pyFormat(format string, args []any) (string, error) {
 			}
 			writePadded(&b, sv, spec)
 		}
-		i = j
+		i = j + 1
 		if b.Len() > maxStringBytes {
 			return "", fmt.Errorf("format: output exceeds %d bytes", maxStringBytes)
 		}

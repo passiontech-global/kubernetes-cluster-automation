@@ -69,14 +69,35 @@ func deepEqAt(l, r any, depth int, steps *int) bool {
 			return false
 		}
 		if ls.kind == seqStr && rs.kind == seqStr {
-			for i := range ls.strVal {
-				if stepBudgetExhausted(steps) || depth+1 > walkMaxDepth {
-					return false
+			if len(ls.strVal) > 0 && depth+1 > walkMaxDepth {
+				_ = stepBudgetExhausted(steps)
+				return false
+			}
+			if steps == nil {
+				for i := range ls.strVal {
+					if ls.strVal[i] != rs.strVal[i] {
+						return false
+					}
 				}
+				return true
+			}
+			rem := walkMaxSteps - *steps
+			if rem <= 0 {
+				*steps++
+				return false
+			}
+			limit := min(len(ls.strVal), rem)
+			for i := range limit {
 				if ls.strVal[i] != rs.strVal[i] {
+					*steps += i + 1
 					return false
 				}
 			}
+			if len(ls.strVal) > rem {
+				*steps += rem + 1
+				return false
+			}
+			*steps += len(ls.strVal)
 			return true
 		}
 		for i := range ls.len() {

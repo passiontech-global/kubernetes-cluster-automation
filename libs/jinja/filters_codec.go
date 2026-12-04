@@ -61,7 +61,32 @@ func filterFromYAML(v any) (any, error) {
 	return DecodeYAML([]byte(raw))
 }
 
+func isPlainSafeASCIIYAML(s string) bool {
+	if len(s) < 256 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func filterToYAML(v any) (string, error) {
+	if s, ok := v.(string); ok {
+		if len(s) >= maxStringBytes {
+			return "", fmt.Errorf("to_yaml: output exceeds %d bytes", maxStringBytes)
+		}
+		if len(s) >= 256 && isPlainSafeASCIIYAML(s) {
+			return s + "\n", nil
+		}
+	}
 	node, err := toYAMLNode(v)
 	if err != nil {
 		return "", err
@@ -164,23 +189,35 @@ func filterIndent(v any, args []any, kw map[string]any) (string, error) {
 	// allocate ~268 MiB before failing maxStringBytes.
 	padded := 1 // first line is always indented
 	if len(pad) > 0 {
+		maxPadded := (maxStringBytes - len(s)) / len(pad)
+		if padded > maxPadded {
+			return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+		}
 		if blank {
 			padded += strings.Count(s, "\n")
+			if padded > maxPadded {
+				return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+			}
 		} else {
 			for i := 0; i < len(s); {
 				nl := strings.IndexByte(s[i:], '\n')
 				if nl < 0 {
 					break
 				}
-				idx := i + nl
-				if idx+1 < len(s) && s[idx+1] != '\n' {
-					padded++
+				i += nl + 1
+				for i < len(s) && s[i] == '\n' {
+					i++
 				}
-				i = idx + 1
+				if i < len(s) {
+					padded++
+					if padded > maxPadded {
+						return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+					}
+				}
 			}
-		}
-		if padded > (maxStringBytes-len(s))/len(pad) {
-			return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+			if padded == 1 {
+				return pad + s, nil
+			}
 		}
 	}
 	var sb strings.Builder
