@@ -65,6 +65,18 @@ func burnLoopStep(steps *int) error {
 	return nil
 }
 
+func burnLoopSteps(steps *int, count int) error {
+	if count <= 0 {
+		return nil
+	}
+	if count > maxLoopSteps-*steps {
+		*steps = maxLoopSteps + 1
+		return fmt.Errorf("for: loop iterations exceed %d", maxLoopSteps)
+	}
+	*steps += count
+	return nil
+}
+
 // builtinLookup/builtinRange are the two name-bound builtins
 // scope.get returns. They are package-level (not per-call closures)
 // because neither captures render state — the scope arrives as the
@@ -116,15 +128,10 @@ var builtinRange = builtinFunc(func(args []any, kw map[string]any, _ *scope) (an
 	if count > rangeMaxOut {
 		return nil, fmt.Errorf("range: %d elements exceeds cap %d", count, rangeMaxOut)
 	}
-	// Drive the loop by the precomputed count, not the
-	// boundary condition — i += step may wrap the counter,
-	// the count still terminates the append.
-	out := make([]any, 0, count)
-	for k, i := uint64(0), lo; k < count; k++ {
-		out = append(out, i)
-		i += step
-	}
-	return &List{out}, nil
+	// Arithmetic range representation: callers iterating, filtering,
+	// or indexing range() get zero-alloc O(1) elements until explicitly
+	// materialized (e.g. | list).
+	return intRange{lo: lo, step: step, count: int(count)}, nil
 })
 
 func (s *scope) get(name string) any {
@@ -197,10 +204,11 @@ func (n setNode) render(s *scope, _ *strings.Builder) error {
 }
 
 type forNode struct {
-	names []string
-	list  expr
-	conds []expr // {% for x in seq if cond [if cond2] %} filters
-	body  []tnode
+	names    []string
+	list     expr
+	conds    []expr // {% for x in seq if cond [if cond2] %} filters
+	body     []tnode
+	usesLoop bool
 }
 
 // bind assigns the loop variable(s) for one item. Unpacking N
@@ -255,47 +263,48 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// scope linked via parent — shared *List/*OMap values still mutate
 	// through (append-in-loop keeps working), only rebindings are
 	// block-local, without cloning the outer map.
-	items, err := toIterBounded(v, maxSeqElems)
-	if err != nil {
-		return fmt.Errorf("for: %w", err)
+	var seq seqView
+	if sv, ok := asSeq(v); ok {
+		if sv.len() > maxSeqElems {
+			return fmt.Errorf("for: sequence exceeds max %d elements", maxSeqElems)
+		}
+		seq = sv
+	} else {
+		items, err := toIterBounded(v, maxSeqElems)
+		if err != nil {
+			return fmt.Errorf("for: %w", err)
+		}
+		seq = seqView{kind: seqAny, anyVal: items}
 	}
-	if len(items) == 0 {
+	ln := seq.len()
+	if ln == 0 {
 		return nil
 	}
 	steps := s.getBudget().loopStepsPtr()
+	if len(n.conds) == 0 && len(n.body) == 0 && len(n.names) == 1 {
+		return burnLoopSteps(steps, ln)
+	}
 	inner := &scope{
 		vars:   make(map[string]any, len(n.names)+2),
 		parent: s,
 		env:    s.env,
 		budget: s.budget,
 	}
-	// Apply the `if` filters first: the loop var is bound for each
-	// candidate and every condition must be Truthy for the item to
-	// iterate — loop.index/count then track the FILTERED sequence
-	// (jinja semantics). With no `if` filters and a single loop
-	// var, bind is a plain assignment, so the draft/filter pass is
-	// skipped entirely. kept still gets its own slice: ToIter hands
-	// back a *List's LIVE backing array, and a {% set x = l.pop(0) %}
-	// inside the body shifts that array — iterating the alias
-	// directly would skip/duplicate elements where the old
-	// append-built snapshot did not. One clone is still cheaper
-	// than the per-item bind+cond pass it replaces.
-	// Only clone *List/[]any whose backing slice is returned live
-	// by toIterBounded; *OMap/map/[]string/string already allocate
-	// a fresh slice. Clone before the `if` filter pass too so an
-	// inline mutation inside a condition (e.g. l.pop()) cannot
-	// shift the backing array mid-pass.
-	if sv, ok := asSeq(v); ok && sv.isLiveAlias() {
-		items = slices.Clone(items)
+	// Only clone *List/[]any whose backing slice is live; *OMap/map/
+	// []string/string/intRange already cannot mutate through a body
+	// call like l.pop(0). Clone before the `if` filter pass too so an
+	// inline mutation inside a condition cannot shift the backing array
+	// mid-pass.
+	if seq.isLiveAlias() {
+		seq.anyVal = slices.Clone(seq.anyVal)
 	}
-	var kept []any
-	if len(n.conds) == 0 && len(n.names) == 1 {
-		kept = items
-	} else {
-		for _, it := range items {
+	if len(n.conds) > 0 || len(n.names) != 1 {
+		var kept []any
+		for i := range ln {
 			if err := burnLoopStep(steps); err != nil {
 				return err
 			}
+			it := seq.at(i)
 			if err := n.bind(inner, it); err != nil {
 				return err
 			}
@@ -317,9 +326,14 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 		if len(kept) == 0 {
 			return nil
 		}
+		seq = seqView{kind: seqAny, anyVal: kept}
+		ln = len(kept)
+		if len(n.body) == 0 {
+			return burnLoopSteps(steps, ln)
+		}
 	}
-	ln := len(kept)
-	// One loop OMap is allocated per for-render and its seven keys
+	// One loop OMap is allocated per for-render (and skipped entirely
+	// when the body never references `loop`) and its seven keys are
 	// re-Set (overwrite-in-place, insertion order preserved) per
 	// iteration — a fresh OMap per iteration allocated identical
 	// content every round. The inner.vars["loop"] assignment must STAY
@@ -327,22 +341,34 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// this map slot, and the next iteration must re-install the
 	// shared loop OMap. NewOMapCap(7): the seven loop.* keys are
 	// known up front — no grow-realloc on first Set.
-	loop := NewOMapCap(7)
-	for i, it := range kept {
+	var loop *OMap
+	if n.usesLoop {
+		loop = NewOMapCap(7)
+	}
+	singleName := ""
+	if len(n.names) == 1 {
+		singleName = n.names[0]
+	}
+	for i := range ln {
 		if err := burnLoopStep(steps); err != nil {
 			return err
 		}
-		if err := n.bind(inner, it); err != nil {
+		it := seq.at(i)
+		if singleName != "" {
+			inner.vars[singleName] = it
+		} else if err := n.bind(inner, it); err != nil {
 			return err
 		}
-		loop.Set("index", int64(i+1))
-		loop.Set("index0", int64(i))
-		loop.Set("revindex", int64(ln-i))
-		loop.Set("revindex0", int64(ln-i-1))
-		loop.Set("first", i == 0)
-		loop.Set("last", i == ln-1)
-		loop.Set("length", int64(ln))
-		inner.vars["loop"] = loop
+		if loop != nil {
+			loop.Set("index", int64(i+1))
+			loop.Set("index0", int64(i))
+			loop.Set("revindex", int64(ln-i))
+			loop.Set("revindex0", int64(ln-i-1))
+			loop.Set("first", i == 0)
+			loop.Set("last", i == ln-1)
+			loop.Set("length", int64(ln))
+			inner.vars["loop"] = loop
+		}
 		if err := renderNodes(n.body, inner, b); err != nil {
 			return err
 		}

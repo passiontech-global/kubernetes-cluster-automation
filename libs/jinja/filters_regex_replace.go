@@ -11,6 +11,9 @@ import (
 )
 
 func replaceLiteralBounded(s, lit, repl string) (string, error) {
+	if lit == repl {
+		return s, nil
+	}
 	n := strings.Count(s, lit)
 	if n == 0 {
 		return s, nil
@@ -22,6 +25,19 @@ func replaceLiteralBounded(s, lit, repl string) (string, error) {
 		}
 	} else if len(s)+n*diff > maxStringBytes {
 		return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+	}
+	if len(lit) > 0 && n*len(lit) == len(s) {
+		return strings.Repeat(repl, n), nil
+	}
+	if len(lit) == 1 && len(repl) == 1 && n > len(s)/32 {
+		buf := []byte(s)
+		oldB, newB := lit[0], repl[0]
+		for i, c := range buf {
+			if c == oldB {
+				buf[i] = newB
+			}
+		}
+		return string(buf), nil
 	}
 	return strings.ReplaceAll(s, lit, repl), nil
 }
@@ -107,29 +123,91 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		return replaceLinePrefixLiteralBounded(s, lit, repl)
 	}
 
+	// The expand plan is compiled lazily on the first match so a replacement
+	// template that never matches the input never allocates its parts.
+	var plan compiledExpand
+	var planOK, planResolved bool
+
 	var b strings.Builder
 	last := 0
 	totalMatches := 0
 	writeMatch := func(m []int) error {
-		if m[0]-last > maxStringBytes-b.Len() {
+		rem := maxStringBytes - b.Len()
+		gap := m[0] - last
+		if gap > rem {
 			return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 		}
-		b.WriteString(s[last:m[0]])
-		if !hasExpand {
-			if len(repl) > maxStringBytes-b.Len() {
+		rem -= gap
+		var expLen int
+		fallback := false
+		if hasExpand {
+			if !planResolved {
+				planResolved = true
+				plan, planOK = compileExpandTemplate(re, repl)
+			}
+			if planOK {
+				var err error
+				expLen, err = plan.measure(m, rem)
+				if err != nil {
+					return err
+				}
+			} else {
+				// Oversized plan: stream the template per match instead of
+				// pre-sizing; expandStringBounded enforces the cap against
+				// b.Len() after the gap write below.
+				fallback = true
+			}
+		} else {
+			if len(repl) > rem {
 				return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 			}
+			expLen = len(repl)
+		}
+		if !fallback {
+			if totalMatches == 1 {
+				initGrow := max(gap+expLen, min(len(s)+64, 64<<10))
+				b.Grow(initGrow)
+			} else if b.Cap()-b.Len() < gap+expLen {
+				b.Grow(gap + expLen)
+			}
+		}
+		b.WriteString(s[last:m[0]])
+		switch {
+		case !hasExpand:
 			b.WriteString(repl)
-		} else if err := expandStringBounded(re, &b, repl, s, m); err != nil {
-			return err
+		case fallback:
+			if err := expandStringBounded(re, &b, repl, s, m); err != nil {
+				return err
+			}
+		default:
+			plan.write(&b, s, m)
 		}
 		last = m[1]
 		return nil
 	}
 
-	switch mode {
-	case regexLeftFree:
-		b.Grow(min(len(s)+64, 64<<10))
+	switch {
+	case entry.dotSpan.active:
+		if err := scanDotSpan(entry.dotSpan, s, hasExpand, func(m []int) error {
+			totalMatches++
+			if totalMatches > maxSeqElems {
+				return fmt.Errorf("regex_replace: match count exceeds %d", maxSeqElems)
+			}
+			return writeMatch(m)
+		}); err != nil {
+			return "", err
+		}
+	case entry.runeSpec.active:
+		if err := scanRuneClass(&entry.runeSpec, s, hasExpand, func(m []int) error {
+			totalMatches++
+			if totalMatches > maxSeqElems {
+				return fmt.Errorf("regex_replace: match count exceeds %d", maxSeqElems)
+			}
+			return writeMatch(m)
+		}); err != nil {
+			return "", err
+		}
+	case mode == regexLeftFree:
 		if err := scanRegexBatches(re, s, hasExpand, func(m []int) error {
 			totalMatches++
 			if totalMatches > maxSeqElems {
@@ -139,8 +217,7 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		}); err != nil {
 			return "", err
 		}
-	case regexLeftBegin:
-		b.Grow(min(len(s)+64, maxStringBytes))
+	case mode == regexLeftBegin:
 		var m []int
 		if hasExpand {
 			m = re.FindStringSubmatchIndex(s)
@@ -148,6 +225,7 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 			m = re.FindStringIndex(s)
 		}
 		if m != nil {
+			totalMatches = 1
 			if err := writeMatch(m); err != nil {
 				return "", err
 			}
@@ -162,19 +240,157 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		if len(matches) > maxSeqElems {
 			return "", fmt.Errorf("regex_replace: match count exceeds %d", maxSeqElems)
 		}
-		b.Grow(min(len(s)+64, maxStringBytes))
 		for _, m := range matches {
+			totalMatches++
 			if err := writeMatch(m); err != nil {
 				return "", err
 			}
 		}
 	}
 
+	if totalMatches == 0 {
+		return s, nil
+	}
 	if len(s)-last > maxStringBytes-b.Len() {
 		return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 	}
 	b.WriteString(s[last:])
 	return b.String(), nil
+}
+
+type expandPart struct {
+	lit     string
+	subIdx  int   // >= 0: single capture index; -1: resolve from indices; -2: literal
+	indices []int // duplicate named group indices
+}
+
+type compiledExpand struct {
+	parts []expandPart
+}
+
+// expandPlanMaxParts bounds the compiled expand plan independently of the
+// replacement template size: templates needing more parts stream through
+// expandStringBounded at match time instead of materializing a plan.
+const expandPlanMaxParts = 4096
+
+func compileExpandTemplate(re *regexp.Regexp, template string) (compiledExpand, bool) {
+	var parts []expandPart
+	// Literal runs accumulate in a builder: concatenating onto an immutable
+	// string part would copy the run on every append (O(N^2) for N "$$" pairs).
+	var lit strings.Builder
+	addPart := func(p expandPart) bool {
+		if len(parts) >= expandPlanMaxParts {
+			return false
+		}
+		parts = append(parts, p)
+		return true
+	}
+	flushLit := func() bool {
+		if lit.Len() == 0 {
+			return true
+		}
+		litStr := lit.String()
+		lit.Reset()
+		return addPart(expandPart{lit: litStr, subIdx: -2})
+	}
+	numSubexp := re.NumSubexp()
+	var nameIdx map[string][]int
+	for len(template) > 0 {
+		before, after, ok := strings.Cut(template, "$")
+		if !ok {
+			break
+		}
+		lit.WriteString(before)
+		template = after
+		if template != "" && template[0] == '$' {
+			lit.WriteString("$")
+			template = template[1:]
+			continue
+		}
+		name, num, rest, ok := extractRegexpVar(template)
+		if !ok {
+			lit.WriteString("$")
+			continue
+		}
+		template = rest
+		if num >= 0 {
+			if num <= numSubexp {
+				if !flushLit() || !addPart(expandPart{subIdx: num}) {
+					return compiledExpand{}, false
+				}
+			}
+			continue
+		}
+		if nameIdx == nil {
+			// Resolve named captures once: rescanning SubexpNames per
+			// reference and rebuilding the index slice would be O(N*M).
+			subexpNames := re.SubexpNames()
+			nameIdx = make(map[string][]int, len(subexpNames))
+			for i, subName := range subexpNames {
+				if subName == "" {
+					continue
+				}
+				nameIdx[subName] = append(nameIdx[subName], i)
+			}
+		}
+		idxs := nameIdx[name]
+		if len(idxs) == 1 {
+			if !flushLit() || !addPart(expandPart{subIdx: idxs[0]}) {
+				return compiledExpand{}, false
+			}
+		} else if len(idxs) > 1 {
+			if !flushLit() || !addPart(expandPart{subIdx: -1, indices: idxs}) {
+				return compiledExpand{}, false
+			}
+		}
+	}
+	lit.WriteString(template)
+	if !flushLit() {
+		return compiledExpand{}, false
+	}
+	return compiledExpand{parts: parts}, true
+}
+
+func (p expandPart) span(match []int) (int, int, bool) {
+	if p.subIdx >= 0 {
+		if 2*p.subIdx+1 < len(match) && match[2*p.subIdx] >= 0 {
+			return match[2*p.subIdx], match[2*p.subIdx+1], true
+		}
+		return 0, 0, false
+	}
+	for _, idx := range p.indices {
+		if 2*idx+1 < len(match) && match[2*idx] >= 0 {
+			return match[2*idx], match[2*idx+1], true
+		}
+	}
+	return 0, 0, false
+}
+
+func (c compiledExpand) measure(match []int, rem int) (int, error) {
+	total := 0
+	for _, p := range c.parts {
+		var segLen int
+		if p.subIdx == -2 {
+			segLen = len(p.lit)
+		} else if start, end, ok := p.span(match); ok {
+			segLen = end - start
+		}
+		if segLen > rem-total {
+			return 0, fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+		}
+		total += segLen
+	}
+	return total, nil
+}
+
+func (c compiledExpand) write(b *strings.Builder, src string, match []int) {
+	for _, p := range c.parts {
+		if p.subIdx == -2 {
+			b.WriteString(p.lit)
+		} else if start, end, ok := p.span(match); ok {
+			b.WriteString(src[start:end])
+		}
+	}
 }
 
 // expandStringBounded mirrors (*regexp.Regexp).ExpandString while checking

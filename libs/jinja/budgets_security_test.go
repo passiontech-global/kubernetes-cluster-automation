@@ -1092,8 +1092,8 @@ func TestComparisonMembershipIndexSeqOpsBudget(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "comparison budget exceeded (1000000 ops)") {
 				t.Fatalf("%s err = %v, want comparison budget exceeded (1000000 ops)", tc.name, err)
 			}
-			if time.Since(start) > time.Second {
-				t.Fatalf("%s took %s, expected bounded bailout (<1s)", tc.name, time.Since(start))
+			if time.Since(start) > budgetBailCeiling {
+				t.Fatalf("%s took %s, expected bounded bailout (<%s)", tc.name, time.Since(start), budgetBailCeiling)
 			}
 		})
 	}

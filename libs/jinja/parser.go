@@ -151,6 +151,12 @@ func parseTemplate(text string) ([]tnode, error) {
 				return nil, err
 			}
 		case "endfor":
+			if len(frames) == 0 || frames[len(frames)-1].kind != "for" {
+				return nil, errors.New("endfor without open for block")
+			}
+			if fn, ok := frames[len(frames)-1].n.(*forNode); ok {
+				fn.usesLoop = nodesUseLoop(fn.body)
+			}
 			if err := pop("for"); err != nil {
 				return nil, err
 			}
@@ -390,4 +396,151 @@ func leadingIdent(s string) string {
 		i++
 	}
 	return s[:i]
+}
+
+// nodesUseLoop reports whether any expression in nodes references `loop`
+// before an inner {% for %} shadows it. Inner {% for %} head expressions
+// (list / if-conds) execute in the outer scope and are checked; inner bodies
+// bind their own `loop` and are skipped.
+func nodesUseLoop(nodes []tnode) bool {
+	forHeadUses := func(list expr, conds []expr) bool {
+		if exprUsesName(list, "loop") {
+			return true
+		}
+		for _, ce := range conds {
+			if exprUsesName(ce, "loop") {
+				return true
+			}
+		}
+		return false
+	}
+	ifArmsUse := func(arms []ifArm) bool {
+		for _, arm := range arms {
+			if arm.cond != nil && exprUsesName(arm.cond, "loop") {
+				return true
+			}
+			if nodesUseLoop(arm.body) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case textNode:
+			continue
+		case exprNode:
+			if exprUsesName(x.e, "loop") {
+				return true
+			}
+		case setNode:
+			if exprUsesName(x.e, "loop") {
+				return true
+			}
+		case *forNode:
+			if forHeadUses(x.list, x.conds) {
+				return true
+			}
+		case forNode:
+			if forHeadUses(x.list, x.conds) {
+				return true
+			}
+		case *ifNode:
+			if ifArmsUse(x.arms) {
+				return true
+			}
+		case ifNode:
+			if ifArmsUse(x.arms) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func exprUsesName(e expr, name string) bool {
+	for e != nil {
+		switch x := e.(type) {
+		case litExpr:
+			return false
+		case nameExpr:
+			return x.n == name
+		case attrExpr:
+			e = x.obj
+		case indexExpr:
+			if exprUsesName(x.key, name) {
+				return true
+			}
+			e = x.obj
+		case callExpr:
+			for _, a := range x.args {
+				if exprUsesName(a, name) {
+					return true
+				}
+			}
+			for _, kw := range x.kw {
+				if exprUsesName(kw.e, name) {
+					return true
+				}
+			}
+			e = x.fn
+		case filterExpr:
+			for _, a := range x.args {
+				if exprUsesName(a, name) {
+					return true
+				}
+			}
+			for _, kw := range x.kw {
+				if exprUsesName(kw.e, name) {
+					return true
+				}
+			}
+			e = x.in
+		case unExpr:
+			e = x.e
+		case binExpr:
+			if exprUsesName(x.r, name) {
+				return true
+			}
+			e = x.l
+		case compareExpr:
+			for _, link := range x.ops {
+				if exprUsesName(link.rhs, name) {
+					return true
+				}
+			}
+			e = x.first
+		case testExpr:
+			for _, a := range x.args {
+				if exprUsesName(a, name) {
+					return true
+				}
+			}
+			e = x.in
+		case condExpr:
+			if exprUsesName(x.c, name) || exprUsesName(x.t, name) {
+				return true
+			}
+			e = x.f
+		case listExpr:
+			for _, item := range x {
+				if exprUsesName(item, name) {
+					return true
+				}
+			}
+			return false
+		case dictExpr:
+			for _, kv := range x {
+				if exprUsesName(kv[0], name) || exprUsesName(kv[1], name) {
+					return true
+				}
+			}
+			return false
+		default:
+			return true
+		}
+	}
+	return false
 }

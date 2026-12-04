@@ -28,8 +28,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 			t.Fatalf("unique(2500 maps) err = %v, want comparison budget exceeded", err)
 		}
-		if elapsed > time.Second {
-			t.Fatalf("unique(2500 maps) took %s, expected bounded bailout (<1s)", elapsed)
+		if elapsed > budgetBailCeiling {
+			t.Fatalf("unique(2500 maps) took %s, expected bounded bailout (<%s)", elapsed, budgetBailCeiling)
 		}
 		t.Logf("unique(2500 maps) bailed in %s: %v", elapsed, err)
 	})
@@ -45,8 +45,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 			t.Fatalf("difference(2500x2500 maps) err = %v, want comparison budget exceeded", err)
 		}
-		if elapsed > time.Second {
-			t.Fatalf("difference(2500x2500 maps) took %s, expected bounded bailout (<1s)", elapsed)
+		if elapsed > budgetBailCeiling {
+			t.Fatalf("difference(2500x2500 maps) took %s, expected bounded bailout (<%s)", elapsed, budgetBailCeiling)
 		}
 		t.Logf("difference(2500x2500 maps) bailed in %s: %v", elapsed, err)
 	})
@@ -62,8 +62,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 			t.Fatalf("union(1500+1500 maps) err = %v, want comparison budget exceeded", err)
 		}
-		if elapsed > time.Second {
-			t.Fatalf("union(1500+1500 maps) took %s, expected bounded bailout (<1s)", elapsed)
+		if elapsed > budgetBailCeiling {
+			t.Fatalf("union(1500+1500 maps) took %s, expected bounded bailout (<%s)", elapsed, budgetBailCeiling)
 		}
 		t.Logf("union(1500+1500 maps) bailed in %s: %v", elapsed, err)
 	})
@@ -135,8 +135,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err != nil || out != "500" {
 			t.Fatalf("unique(500x50k []string) = (%q, %v), want (\"500\", nil)", out, err)
 		}
-		if elapsed > time.Second {
-			t.Fatalf("unique(500x50k []string) took %s, expected <1s", elapsed)
+		if elapsed > budgetBailCeiling {
+			t.Fatalf("unique(500x50k []string) took %s, expected <%s", elapsed, budgetBailCeiling)
 		}
 		if allocMiB > 32 {
 			t.Fatalf("unique(500x50k []string) allocated %.2f MiB, expected low allocation (<32 MiB)", allocMiB)
@@ -147,8 +147,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err != nil || out != "500" {
 			t.Fatalf("difference(500x50k []string) = (%q, %v), want (\"500\", nil)", out, err)
 		}
-		if time.Since(start) > time.Second {
-			t.Fatalf("difference(500x50k []string) took >1s")
+		if time.Since(start) > budgetBailCeiling {
+			t.Fatalf("difference(500x50k []string) took >%s", budgetBailCeiling)
 		}
 
 		start = time.Now()
@@ -156,8 +156,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 			t.Fatalf("union(500+500x50k []string) = (%q, %v), want comparison budget exceeded", out, err)
 		}
-		if time.Since(start) > time.Second {
-			t.Fatalf("union(500+500x50k []string) took >1s")
+		if time.Since(start) > budgetBailCeiling {
+			t.Fatalf("union(500+500x50k []string) took >%s", budgetBailCeiling)
 		}
 	})
 
@@ -200,8 +200,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 					t.Fatalf("%s shared-prefix 500x50k err = %v, want budget exceeded", tc.name, err)
 				}
-				if elapsed > time.Second {
-					t.Fatalf("%s shared-prefix 500x50k took %s, expected <1s", tc.name, elapsed)
+				if elapsed > budgetBailCeiling {
+					t.Fatalf("%s shared-prefix 500x50k took %s, expected <%s", tc.name, elapsed, budgetBailCeiling)
 				}
 				if allocMiB > 32 {
 					t.Fatalf("%s shared-prefix 500x50k allocated %.2f MiB, expected <32 MiB", tc.name, allocMiB)
@@ -263,8 +263,8 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "budget exceeded") {
 			t.Fatalf("mixed large unique err = %v, want budget exceeded", err)
 		}
-		if time.Since(start) > time.Second {
-			t.Fatalf("mixed large unique took >1s")
+		if time.Since(start) > budgetBailCeiling {
+			t.Fatalf("mixed large unique took >%s", budgetBailCeiling)
 		}
 	})
 

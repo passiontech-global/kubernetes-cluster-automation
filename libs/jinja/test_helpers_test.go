@@ -31,6 +31,14 @@ func renderBounded(t *testing.T, tpl string, ctx map[string]any) (string, error)
 	}
 }
 
+// budgetBailCeiling is the wall-clock ceiling for tests that assert a
+// runaway render bailed out on the budget rather than grinding. The real
+// guarantee is the deterministic budget error (asserted verbatim at each
+// call site) plus renderBounded's 30s deadline; this ceiling only catches
+// gross constant-factor regressions and must stay tolerant of shared CI
+// runners, where the same bailout can take 15-30x its local wall clock.
+const budgetBailCeiling = 10 * time.Second
+
 // branchingCycle builds l.V=[l,l] — the structure that doubles the
 // walk work per level while never deepening past the depth cap.
 func branchingCycle() *List {

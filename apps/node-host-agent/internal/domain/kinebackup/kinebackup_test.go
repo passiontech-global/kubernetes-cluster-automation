@@ -36,12 +36,17 @@ type mockR2 struct {
 	writerList403 bool
 	delete403Keys map[string]bool
 	requests      []string
+	// clock stamps uploads. Tests drive Run with a fixed Config.Now, so a
+	// real-time stamp would make object freshness depend on when the
+	// suite runs; callers that assert on staleness must pin it.
+	clock func() time.Time
 }
 
 func newMockR2() *mockR2 {
 	return &mockR2{
 		objects:       map[string]mockR2Obj{},
 		delete403Keys: map[string]bool{},
+		clock:         time.Now,
 	}
 }
 
@@ -113,7 +118,7 @@ func (m *mockR2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		m.objects[key] = mockR2Obj{
 			body: body,
-			lm:   time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+			lm:   m.clock().UTC().Format("2006-01-02T15:04:05.000Z"),
 		}
 		m.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
@@ -273,6 +278,11 @@ func TestRunFullSuccessFallbackAndLiveSafetySkip(t *testing.T) {
 	defer tgSrv.Close()
 
 	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	// Pin upload stamps to the same fixed clock the runs use: steps 3 and 4
+	// assert skipped_fresh at +2h and a stale-fallback + failed dump at +48h
+	// against FallbackMaxAgeHours=20, so a real-time stamp would flip the
+	// result depending on when the suite runs.
+	r2.clock = func() time.Time { return now }
 	r2.add("nonprod/kine/kine-nonprod-20261120T010000Z.dump.age", 13, now, []byte("old-13d"))
 	r2.add("nonprod/kine/kine-nonprod-20261121T010000Z.dump.age", 12, now, []byte("old-12d"))
 	r2.add("nonprod/kine/kine-nonprod-20261201T010000Z.dump.age", 2, now, []byte("keep-2d"))

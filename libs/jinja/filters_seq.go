@@ -4,6 +4,7 @@ package jinja
 
 import (
 	"fmt"
+	"slices"
 )
 
 // filterUnique keeps the first occurrence of each element —
@@ -31,7 +32,7 @@ func filterUniqueBudget(v any, ops, elems *int) (any, error) {
 		return dedupStrSeq(items, elems)
 	}
 	if seqAllInt64s(items) {
-		return dedupInt64Slice(items.anyVal, elems)
+		return dedupInt64Seq(items, elems)
 	}
 	out, err := appendUniqueBudget(nil, items.sliceAny(), maxSeqElems, "unique", ops)
 	if err != nil {
@@ -44,29 +45,170 @@ func dedupStrSeq(items seqView, elems *int) (*List, error) {
 	if err := chargeSeqElems(elems, items.len(), "unique"); err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, min(items.len(), maxSeqElems))
-	out, err := appendUniqueStrs(nil, seen, items, "unique")
+	hint := items.len()
+	if hint >= 1024 && seqStrUniformPrefix(items, 64) {
+		hint = 256
+	}
+	seen := make(map[string]struct{}, min(hint, maxSeqElems))
+	out, err := appendUniqueStrs(nil, seen, items, 0, "unique")
 	if err != nil {
 		return nil, err
 	}
 	return &List{out}, nil
 }
 
-func dedupInt64Slice(items []any, elems *int) (*List, error) {
-	if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
-		return nil, err
-	}
-	seen := make(map[int64]struct{}, min(len(items), maxSeqElems))
-	var out []any
-	for _, it := range items {
-		val := it.(int64)
-		if _, dup := seen[val]; !dup {
-			if len(out) >= maxSeqElems {
-				return nil, fmt.Errorf("unique: output exceeds %d elements", maxSeqElems)
+func seqStrUniformPrefix(sv seqView, n int) bool {
+	if sv.kind == seqStr {
+		first := sv.strVal[0]
+		for _, s := range sv.strVal[1:min(n, len(sv.strVal))] {
+			if s != first {
+				return false
 			}
-			seen[val] = struct{}{}
+		}
+		return true
+	}
+	first := sv.anyVal[0].(string)
+	for _, it := range sv.anyVal[1:min(n, len(sv.anyVal))] {
+		if it.(string) != first {
+			return false
+		}
+	}
+	return true
+}
+
+func growSeqOut(out []any, remInSlice, extraCap int) []any {
+	if len(out) < 1024 {
+		want := min(max(cap(out)*2, 16), 1024)
+		if want <= len(out) {
+			want = len(out) + 1
+		}
+		return slices.Grow(out, min(want, maxSeqElems)-len(out))
+	}
+	return slices.Grow(out, min(remInSlice+extraCap, maxSeqElems-len(out)))
+}
+
+const (
+	int64StackBits = 1024 // [16]uint64 = 128B stack bitset for small non-negative ints
+	int64MaxBitCap = 4_194_304
+)
+
+// int64Seen deduplicates int64 values via a pointerless bitset for dense
+// non-negative values in [0, wantCap) and a lazily allocated map otherwise.
+type int64Seen struct {
+	stackBits    [int64StackBits / 64]uint64
+	heapBits     []uint64
+	wantCap      uint64
+	fallbackHint int
+	fallback     map[int64]struct{}
+}
+
+func newInt64Seen(hint int) int64Seen {
+	var wantCap uint64 = int64StackBits
+	if hint > int64StackBits {
+		wantCap = uint64(min(hint*2, int64MaxBitCap))
+	}
+	return int64Seen{
+		wantCap:      wantCap,
+		fallbackHint: hint,
+	}
+}
+
+func (s *int64Seen) add(val int64) bool {
+	if val >= 0 {
+		u := uint64(val)
+		if u < int64StackBits {
+			w := u >> 6
+			mask := uint64(1) << (u & 63)
+			if s.stackBits[w]&mask != 0 {
+				return false
+			}
+			s.stackBits[w] |= mask
+			return true
+		}
+		if u < s.wantCap {
+			if s.heapBits == nil {
+				s.heapBits = make([]uint64, (s.wantCap-int64StackBits+63)/64)
+			}
+			rel := u - int64StackBits
+			w := rel >> 6
+			mask := uint64(1) << (rel & 63)
+			if s.heapBits[w]&mask != 0 {
+				return false
+			}
+			s.heapBits[w] |= mask
+			return true
+		}
+	}
+	if s.fallback == nil {
+		s.fallback = make(map[int64]struct{}, min(s.fallbackHint, maxSeqElems))
+	}
+	if _, dup := s.fallback[val]; dup {
+		return false
+	}
+	s.fallback[val] = struct{}{}
+	return true
+}
+
+func (s *int64Seen) has(val int64) bool {
+	if val >= 0 {
+		u := uint64(val)
+		if u < int64StackBits {
+			return s.stackBits[u>>6]&(uint64(1)<<(u&63)) != 0
+		}
+		if u < s.wantCap {
+			if s.heapBits == nil {
+				return false
+			}
+			rel := u - int64StackBits
+			return s.heapBits[rel>>6]&(uint64(1)<<(rel&63)) != 0
+		}
+	}
+	if s.fallback == nil {
+		return false
+	}
+	_, hit := s.fallback[val]
+	return hit
+}
+
+func appendUniqueInt64s(out []any, seen *int64Seen, sv seqView, extraCap int, filter string) ([]any, error) {
+	if sv.kind == seqRange {
+		n := sv.rngVal.count
+		for i := range n {
+			val := sv.rngVal.intAt(i)
+			if seen.add(val) {
+				if len(out) >= maxSeqElems {
+					return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+				}
+				if len(out) == cap(out) {
+					out = growSeqOut(out, n-i, extraCap)
+				}
+				out = append(out, val)
+			}
+		}
+		return out, nil
+	}
+	for i, it := range sv.anyVal {
+		if seen.add(it.(int64)) {
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+			}
+			if len(out) == cap(out) {
+				out = growSeqOut(out, len(sv.anyVal)-i, extraCap)
+			}
 			out = append(out, it)
 		}
+	}
+	return out, nil
+}
+
+func dedupInt64Seq(items seqView, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, items.len(), "unique"); err != nil {
+		return nil, err
+	}
+	seen := newInt64Seen(items.len())
+	out, err := appendUniqueInt64s(nil, &seen, items, 0, "unique")
+	if err != nil {
+		return nil, err
 	}
 	return &List{out}, nil
 }
@@ -101,7 +243,7 @@ func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 		return diffStrSeq(items, excl, elems)
 	}
 	if seqAllInt64s(items) && seqAllInt64s(excl) {
-		return diffInt64Slice(items.anyVal, excl.anyVal, elems)
+		return diffInt64Seq(items, excl, elems)
 	}
 	exclAny := excl.sliceAny()
 	var out []any
@@ -124,7 +266,14 @@ func diffStrSeq(items, excl seqView, elems *int) (*List, error) {
 	if err := chargeSeqElems(elems, items.len()+excl.len(), "difference"); err != nil {
 		return nil, err
 	}
-	drop := make(map[string]struct{}, excl.len())
+	if items.len() == 0 {
+		return &List{}, nil
+	}
+	hint := excl.len()
+	if hint >= 1024 && seqStrUniformPrefix(excl, 64) {
+		hint = 256
+	}
+	drop := make(map[string]struct{}, hint)
 	if excl.kind == seqStr {
 		for _, s := range excl.strVal {
 			drop[s] = struct{}{}
@@ -157,19 +306,47 @@ func diffStrSeq(items, excl seqView, elems *int) (*List, error) {
 	return &List{out}, nil
 }
 
-func diffInt64Slice(items, excl []any, elems *int) (*List, error) {
-	if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
+func diffInt64Seq(items, excl seqView, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, items.len()+excl.len(), "difference"); err != nil {
 		return nil, err
 	}
-	drop := make(map[int64]struct{}, len(excl))
-	for _, e := range excl {
-		drop[e.(int64)] = struct{}{}
+	if items.len() == 0 {
+		return &List{}, nil
+	}
+	drop := newInt64Seen(excl.len())
+	if excl.kind == seqRange {
+		for i := range excl.rngVal.count {
+			drop.add(excl.rngVal.intAt(i))
+		}
+	} else {
+		for _, e := range excl.anyVal {
+			drop.add(e.(int64))
+		}
 	}
 	var out []any
-	for _, it := range items {
-		if _, hit := drop[it.(int64)]; !hit {
+	if items.kind == seqRange {
+		n := items.rngVal.count
+		for i := range n {
+			val := items.rngVal.intAt(i)
+			if !drop.has(val) {
+				if len(out) >= maxSeqElems {
+					return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
+				}
+				if len(out) == cap(out) {
+					out = growSeqOut(out, n-i, 0)
+				}
+				out = append(out, val)
+			}
+		}
+		return &List{out}, nil
+	}
+	for i, it := range items.anyVal {
+		if !drop.has(it.(int64)) {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
+			}
+			if len(out) == cap(out) {
+				out = growSeqOut(out, len(items.anyVal)-i, 0)
 			}
 			out = append(out, it)
 		}
@@ -196,7 +373,13 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("union: %w", err)
 	}
-	rest := make([]seqView, len(args))
+	var restBuf [4]seqView
+	var rest []seqView
+	if len(args) <= len(restBuf) {
+		rest = restBuf[:len(args)]
+	} else {
+		rest = make([]seqView, len(args))
+	}
 	allStrings := seqAllStrings(seed)
 	allInts := seqAllInt64s(seed)
 	totalLen := seed.len()
@@ -236,13 +419,19 @@ func unionStrSeqs(seed seqView, rest []seqView, totalLen int, elems *int) (*List
 	if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, min(seed.len(), maxSeqElems))
-	out, err := appendUniqueStrs(nil, seen, seed, "union")
+	hint := min(totalLen, maxSeqElems)
+	if seed.len() >= 1024 && seqStrUniformPrefix(seed, 64) {
+		hint = 256
+	}
+	seen := make(map[string]struct{}, hint)
+	rem := totalLen - seed.len()
+	out, err := appendUniqueStrs(nil, seen, seed, 0, "union")
 	if err != nil {
 		return nil, err
 	}
 	for _, items := range rest {
-		out, err = appendUniqueStrs(out, seen, items, "union")
+		rem -= items.len()
+		out, err = appendUniqueStrs(out, seen, items, rem, "union")
 		if err != nil {
 			return nil, err
 		}
@@ -254,38 +443,31 @@ func unionInt64Seqs(seed seqView, rest []seqView, totalLen int, elems *int) (*Li
 	if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
 		return nil, err
 	}
-	seen := make(map[int64]struct{}, min(seed.len(), maxSeqElems))
-	var out []any
-	add := func(items []any) error {
-		for _, it := range items {
-			val := it.(int64)
-			if _, dup := seen[val]; !dup {
-				if len(out) >= maxSeqElems {
-					return fmt.Errorf("union: output exceeds %d elements", maxSeqElems)
-				}
-				seen[val] = struct{}{}
-				out = append(out, it)
-			}
-		}
-		return nil
-	}
-	if err := add(seed.anyVal); err != nil {
+	seen := newInt64Seen(min(totalLen, maxSeqElems))
+	rem := totalLen - seed.len()
+	out, err := appendUniqueInt64s(nil, &seen, seed, 0, "union")
+	if err != nil {
 		return nil, err
 	}
 	for _, items := range rest {
-		if err := add(items.anyVal); err != nil {
+		rem -= items.len()
+		out, err = appendUniqueInt64s(out, &seen, items, rem, "union")
+		if err != nil {
 			return nil, err
 		}
 	}
 	return &List{out}, nil
 }
 
-func appendUniqueStrs(out []any, seen map[string]struct{}, sv seqView, filter string) ([]any, error) {
+func appendUniqueStrs(out []any, seen map[string]struct{}, sv seqView, extraCap int, filter string) ([]any, error) {
 	if sv.kind == seqStr {
-		for _, val := range sv.strVal {
+		for i, val := range sv.strVal {
 			if _, dup := seen[val]; !dup {
 				if len(out) >= maxSeqElems {
 					return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+				}
+				if len(out) == cap(out) {
+					out = growSeqOut(out, len(sv.strVal)-i, extraCap)
 				}
 				seen[val] = struct{}{}
 				out = append(out, val)
@@ -293,11 +475,14 @@ func appendUniqueStrs(out []any, seen map[string]struct{}, sv seqView, filter st
 		}
 		return out, nil
 	}
-	for _, it := range sv.anyVal {
+	for i, it := range sv.anyVal {
 		val := it.(string)
 		if _, dup := seen[val]; !dup {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+			}
+			if len(out) == cap(out) {
+				out = growSeqOut(out, len(sv.anyVal)-i, extraCap)
 			}
 			seen[val] = struct{}{}
 			out = append(out, it)
@@ -329,12 +514,21 @@ func toSeqBounded(v any, maxElems int) (seqView, error) {
 }
 
 func seqAllStrings(sv seqView) bool {
-	return sv.kind == seqStr || allPlain[string](sv.anyVal)
+	if sv.kind == seqStr {
+		return true
+	}
+	if sv.kind == seqRange {
+		return sv.rngVal.count == 0
+	}
+	return allPlain[string](sv.anyVal)
 }
 
 func seqAllInt64s(sv seqView) bool {
 	if sv.kind == seqStr {
 		return false
+	}
+	if sv.kind == seqRange {
+		return true
 	}
 	return allPlain[int64](sv.anyVal)
 }

@@ -141,10 +141,7 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 			return nil, nil
 		}
 		if sv, ok := asSeq(m.obj); ok {
-			if sv.kind == seqStr {
-				return nil, errors.New("append: cannot mutate a []string value")
-			}
-			return nil, errors.New("append: cannot mutate an immutable []any sequence (convert with | list first)")
+			return nil, immutableSeqErr("append", sv.kind)
 		}
 	case "extend":
 		if len(args) != 1 {
@@ -165,10 +162,7 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 			return nil, nil
 		}
 		if sv, ok := asSeq(m.obj); ok {
-			if sv.kind == seqStr {
-				return nil, errors.New("extend: cannot mutate a []string value")
-			}
-			return nil, errors.New("extend: cannot mutate an immutable []any sequence (convert with | list first)")
+			return nil, immutableSeqErr("extend", sv.kind)
 		}
 	case "keys":
 		if mv, ok := asMap(m.obj); ok {
@@ -288,13 +282,21 @@ func (m boundMethod) call(args []any, s *scope) (any, error) {
 			return v, nil
 		}
 		if sv, ok := asSeq(m.obj); ok {
-			if sv.kind == seqStr {
-				return nil, errors.New("pop: cannot mutate a []string value")
-			}
-			return nil, errors.New("pop: cannot mutate an immutable []any sequence (convert with | list first)")
+			return nil, immutableSeqErr("pop", sv.kind)
 		}
 	}
 	return nil, fmt.Errorf("unknown method %q on %T", m.name, m.obj)
+}
+
+func immutableSeqErr(op string, kind seqKind) error {
+	switch kind {
+	case seqStr:
+		return fmt.Errorf("%s: cannot mutate a []string value", op)
+	case seqRange:
+		return fmt.Errorf("%s: cannot mutate a range sequence (convert with | list first)", op)
+	default:
+		return fmt.Errorf("%s: cannot mutate an immutable []any sequence (convert with | list first)", op)
+	}
 }
 
 func splitWS(s string) []any {

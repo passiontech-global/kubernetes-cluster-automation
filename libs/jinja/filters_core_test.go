@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	yaml3 "go.yaml.in/yaml/v3"
 )
 
 // |indent: a huge width must clamp to maxIndentWidth — strings.
@@ -752,5 +754,192 @@ func TestPyReprControlCharsHexLookup(t *testing.T) {
 	want := `"a\x00\x07\x1f\x7f\n\r\t'b"`
 	if got != want {
 		t.Fatalf("pyRepr = %q, want %q", got, want)
+	}
+}
+
+func TestLoopVarShadowingAndUsesLoopOptimization(t *testing.T) {
+	cases := []struct {
+		name string
+		tpl  string
+		want string
+	}{
+		{
+			name: "outer_loop_used_in_inner_if_cond",
+			tpl:  `{% for x in [1,2] %}{% for y in ['a','b'] if loop.first %}{{ x }}{{ y }};{% endfor %}{% endfor %}`,
+			want: "1a;1b;",
+		},
+		{
+			name: "outer_loop_used_in_inner_list_expr",
+			tpl:  `{% for x in [1,2] %}{% for y in [loop.index, loop.revindex] %}{{ y }},{% endfor %}|{% endfor %}`,
+			want: "1,2,|2,1,|",
+		},
+		{
+			name: "inner_loop_shadows_outer_loop",
+			tpl:  `{% for x in [1,2] %}{% for y in ['a','b'] %}{{ loop.index }}{% endfor %}-{{ loop.index }};{% endfor %}`,
+			want: "12-1;12-2;",
+		},
+		{
+			name: "loop_inside_nested_if",
+			tpl:  `{% for x in [1,2,3] %}{% if x > 1 %}{% if loop.last %}L{% else %}M{% endif %}{% endif %}{% endfor %}`,
+			want: "ML",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := renderBounded(t, tc.tpl, nil)
+			if err != nil || got != tc.want {
+				t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.name, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPyFormatLiteralEdgesAndIndentBlankLinesFastPath(t *testing.T) {
+	if _, err := pyFormat("plain", []any{1}); err == nil {
+		t.Fatal("expected literal format with extra arg to error")
+	}
+	for _, tc := range []struct {
+		tpl, want string
+	}{
+		{`{{ "abc%" | format }}`, "abc%"},
+		{`{{ "abc%5" | format }}`, "abc%5"},
+		{`{{ "a%%b%s" | format("c") }}`, "a%bc"},
+		{`{{ "a\n\n" | indent(2) }}`, "  a\n\n"},
+		{`{{ "\n\n" | indent(2) }}`, "  \n\n"},
+		{`{{ "a\n" | indent(2) }}`, "  a\n"},
+		{`{{ "a\n\nb" | indent(2) }}`, "  a\n\n  b"},
+	} {
+		got, err := renderBounded(t, tc.tpl, nil)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.tpl, got, err, tc.want)
+		}
+	}
+}
+
+func TestFilterToYAMLPlainASCIIFastPathParity(t *testing.T) {
+	pad := strings.Repeat("aZ09_-", 60) // 360 bytes
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"alpha_long", strings.Repeat("a", 300)},
+		{"underscore_prefix", "_" + pad},
+		{"yaml11_yes_prefix", "yes" + pad},
+		{"yaml11_true_prefix", "True" + pad},
+		{"yaml11_false_prefix", "FALSE-" + pad},
+		{"yaml11_on_prefix", "on_" + pad},
+		{"yaml11_off_prefix", "OFF-" + pad},
+		{"digit_prefix_fallback", "0" + pad},
+		{"dash_prefix_fallback", "---" + pad},
+		{"dot_prefix_fallback", "..." + pad},
+		{"space_fallback", pad + " " + pad},
+		{"colon_fallback", pad + ": " + pad},
+		{"hash_fallback", pad + " #x"},
+		{"newline_fallback", pad + "\nline2"},
+		{"short_yes_quoted", "yes"},
+		{"short_base60_quoted", "12:30"},
+		{"invalid_utf8_fallback", "abc\xff" + pad},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node, err := toYAMLNode(tc.input)
+			if err != nil {
+				t.Fatalf("toYAMLNode: %v", err)
+			}
+			var lw yamlLimitWriter
+			lw.max = maxStringBytes
+			enc := yaml3.NewEncoder(&lw)
+			if err := enc.Encode(node); err != nil {
+				t.Fatalf("yaml3 Encode: %v", err)
+			}
+			if err := enc.Close(); err != nil {
+				t.Fatalf("yaml3 Close: %v", err)
+			}
+			got, err := filterToYAML(tc.input)
+			if err != nil {
+				t.Fatalf("filterToYAML: %v", err)
+			}
+			if got != lw.b.String() {
+				t.Fatalf("filterToYAML mismatch:\ngot:  %q\nwant: %q", got, lw.b.String())
+			}
+		})
+	}
+}
+
+func TestIntRangeParityAndOperations(t *testing.T) {
+	for _, tc := range []struct {
+		tpl, want string
+	}{
+		{`{{ range(10, -5, -3) | join(',') }}`, "10,7,4,1,-2"},
+		{`{{ range(10, -5, -3) | unique | join(',') }}`, "10,7,4,1,-2"},
+		{`{{ range(4, -5, -3) | union(range(-2, 6, 3)) | join(',') }}`, "4,1,-2"},
+		{`{{ range(10, -5, -3) | difference(range(4, -5, -3)) | join(',') }}`, "10,7"},
+		{`{{ range(-5, 6) | select('in', range(0, 10, 2)) | join(',') }}`, "0,2,4"},
+		{`{{ range(5) | reject('in', range(0, 5, 2)) | join(',') }}`, "1,3"},
+		{`{{ (4 in range(10, -5, -3)) }}|{{ (5 in range(10, -5, -3)) }}`, "True|False"},
+		{`{{ range(10, 0, -2)[0] }}|{{ range(10, 0, -2)[-1] }}|{{ range(5).index(3) }}`, "10|2|3"},
+		{`{{ range(4) | to_json }}|{{ range(3) }}`, "[0,1,2,3]|[0, 1, 2]"},
+		{`{{ range(2) | to_yaml | trim }}`, "- 0\n- 1"},
+		{`{% set m = range(2) | list %}{% set _ = m.append(9) %}{{ m | join(',') }}`, "0,1,9"},
+		{`{{ range(-1, -2, -9223372036854775808) | select('in', range(-1, -2, -9223372036854775808)) | join(',') }}`, "-1"},
+		{`{{ range(0, 5) | select | join(',') }}|{{ range(0, 3) | reject | join(',') }}`, "1,2,3,4|0"},
+	} {
+		got, err := renderBounded(t, tc.tpl, nil)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.tpl, got, err, tc.want)
+		}
+	}
+	for _, mutTpl := range []string{
+		`{% set _ = range(3).append(1) %}`,
+		`{% set _ = range(3).extend([1]) %}`,
+		`{% set _ = range(3).pop() %}`,
+	} {
+		if _, err := renderBounded(t, mutTpl, nil); err == nil || !strings.Contains(err.Error(), "cannot mutate") {
+			t.Fatalf("%s err = %v, want cannot mutate", mutTpl, err)
+		}
+	}
+}
+
+func TestInt64SeenAndSeqStrInFastPaths(t *testing.T) {
+	ctx := map[string]any{
+		"intsA": []any{int64(0), int64(1023), int64(1024), int64(2500), int64(-5), int64(math.MinInt64), int64(1024), int64(-5)},
+		"intsB": []any{int64(2500), int64(math.MaxInt64), int64(math.MinInt64), int64(7)},
+		"same":  []string{"x", "x", "x"},
+		"empty": []string{"", ""},
+		"mixed": []any{int64(1), "x", ""},
+	}
+	for _, tc := range []struct {
+		tpl, want string
+	}{
+		{`{{ intsA | unique | join(',') }}`, fmt.Sprintf("0,1023,1024,2500,-5,%d", int64(math.MinInt64))},
+		{`{{ intsA | union(intsB) | join(',') }}`, fmt.Sprintf("0,1023,1024,2500,-5,%d,%d,7", int64(math.MinInt64), int64(math.MaxInt64))},
+		{`{{ intsA | difference(intsB) | join(',') }}`, "0,1023,1024,-5,1024,-5"},
+		{`{{ ['a', 'x', 'b', 'x'] | select('in', same) | join(',') }}`, "x,x"},
+		{`{{ ['a', 'x', 'b', 'x'] | reject('in', same) | join(',') }}`, "a,b"},
+		{`{{ ['a', '', 'b'] | select('in', empty) | length }}`, "1"},
+		{`{{ mixed | select('in', same) | join(',') }}|{{ mixed | reject('in', empty) | length }}`, "x|2"},
+		{`{{ (1 + 2 + 3 + 4) }}|{{ (false or false or 'ok') }}|{{ (true and 1 < 2 and 2 < 3) }}`, "10|ok|True"},
+	} {
+		got, err := renderBounded(t, tc.tpl, ctx)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.tpl, got, err, tc.want)
+		}
+	}
+
+	// Multi-word bitset (> 1024 elements) for select('in', ...) / reject('in', ...).
+	items := make([]string, 1500)
+	keepSet := make([]string, 0, 200)
+	for i := range items {
+		items[i] = fmt.Sprintf("k%d", i)
+		if i%7 == 0 {
+			keepSet = append(keepSet, items[i])
+		}
+	}
+	wantKeep := len(keepSet)
+	got, err := renderBounded(t, `{{ xs | select('in', ks) | length }}|{{ xs | reject('in', ks) | length }}`,
+		map[string]any{"xs": items, "ks": keepSet})
+	want := fmt.Sprintf("%d|%d", wantKeep, len(items)-wantKeep)
+	if err != nil || got != want {
+		t.Fatalf("multi-word select/reject = (%q, %v), want %q", got, err, want)
 	}
 }

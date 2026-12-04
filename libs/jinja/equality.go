@@ -37,10 +37,24 @@ func deepEqBudget(l, r any, ops *int, opName string) (bool, error) {
 // short-circuit true so `l == l` stays true even for a
 // self-referential list.
 func deepEqAt(l, r any, depth int, steps *int) bool {
+	// Empty string slices compare equal in O(1) — there is nothing to
+	// walk, so answering from the remaining budget would tie
+	// `[]string{} == []string{}` to unrelated prior work. This is the
+	// one zero-work case allowed to skip the step burn below; the
+	// depth cap still applies first, so an over-deep tail answers
+	// false like every other call.
+	if depth <= walkMaxDepth {
+		if ls, ok := l.([]string); ok && len(ls) == 0 {
+			if rs, rok := r.([]string); rok && len(rs) == 0 {
+				return true
+			}
+		}
+	}
 	// stepBudgetExhausted FIRST: `depth > max || budget` short-
 	// circuits the counter on depth-exceeded calls, leaving a
 	// wide structure at the cap unbounded — every call must burn
-	// a step no matter which bail fires.
+	// a step no matter which bail fires (the empty-string-slice
+	// shortcut above is the sole zero-work exception).
 	if stepBudgetExhausted(steps) || depth > walkMaxDepth {
 		return false
 	}
@@ -49,6 +63,17 @@ func deepEqAt(l, r any, depth int, steps *int) bool {
 	}
 	if lt, ok := l.(*OMap); ok && lt == r {
 		return true
+	}
+	if lr, ok := l.(intRange); ok {
+		// intRange is a comparable value (lo/step/count): identical
+		// ranges are equal without walking count elements. Without
+		// this, range(100000) == range(100000) would burn the whole
+		// step budget and answer false with no error. Only intRange-
+		// vs-intRange takes the shortcut; every other sequence pair
+		// still compares structurally, element by element, below.
+		if rr, rok := r.(intRange); rok && lr == rr {
+			return true
+		}
 	}
 	// Mappings compare order-insensitively across *OMap,
 	// map[string]any and map[string]string without allocating sorted
@@ -69,14 +94,35 @@ func deepEqAt(l, r any, depth int, steps *int) bool {
 			return false
 		}
 		if ls.kind == seqStr && rs.kind == seqStr {
-			for i := range ls.strVal {
-				if stepBudgetExhausted(steps) || depth+1 > walkMaxDepth {
-					return false
+			if depth+1 > walkMaxDepth {
+				_ = stepBudgetExhausted(steps)
+				return false
+			}
+			if steps == nil {
+				for i := range ls.strVal {
+					if ls.strVal[i] != rs.strVal[i] {
+						return false
+					}
 				}
+				return true
+			}
+			rem := walkMaxSteps - *steps
+			if rem <= 0 {
+				*steps++
+				return false
+			}
+			limit := min(len(ls.strVal), rem)
+			for i := range limit {
 				if ls.strVal[i] != rs.strVal[i] {
+					*steps += i + 1
 					return false
 				}
 			}
+			if len(ls.strVal) > rem {
+				*steps += rem + 1
+				return false
+			}
+			*steps += len(ls.strVal)
 			return true
 		}
 		for i := range ls.len() {
