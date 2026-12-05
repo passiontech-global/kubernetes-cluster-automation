@@ -189,7 +189,15 @@ func writeStringifyMap(mv mapView, b *strings.Builder, depth int, steps *int) {
 	keys := mv.keys()
 	b.WriteByte('{')
 	for i, k := range keys {
-		if b.Len() > maxStringBytes || b.Len()+len(k)+4 > maxStringBytes {
+		extra := 0
+		if strings.IndexByte(k, '\'') >= 0 || strings.IndexByte(k, '\\') >= 0 {
+			for j := 0; j < len(k); j++ {
+				if k[j] == '\'' || k[j] == '\\' {
+					extra++
+				}
+			}
+		}
+		if b.Len() > maxStringBytes || b.Len()+len(k)+extra+4 > maxStringBytes {
 			if i > 0 {
 				b.WriteString(", ")
 			}
@@ -200,7 +208,20 @@ func writeStringifyMap(mv mapView, b *strings.Builder, depth int, steps *int) {
 			b.WriteString(", ")
 		}
 		b.WriteByte('\'')
-		b.WriteString(k)
+		if extra == 0 {
+			b.WriteString(k)
+		} else {
+			start := 0
+			for j := 0; j < len(k); j++ {
+				if k[j] == '\'' || k[j] == '\\' {
+					b.WriteString(k[start:j])
+					b.WriteByte('\\')
+					b.WriteByte(k[j])
+					start = j + 1
+				}
+			}
+			b.WriteString(k[start:])
+		}
 		b.WriteString("': ")
 		val, _ := mv.get(k)
 		writeStringifyAt(val, b, depth+1, steps)

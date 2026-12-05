@@ -127,6 +127,7 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 	// template that never matches the input never allocates its parts.
 	var plan compiledExpand
 	var planOK, planResolved bool
+	var subexpNames []string
 
 	var b strings.Builder
 	last := 0
@@ -176,7 +177,7 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		case !hasExpand:
 			b.WriteString(repl)
 		case fallback:
-			if err := expandStringBounded(re, &b, repl, s, m); err != nil {
+			if err := expandStringBoundedWithNames(re, &subexpNames, &b, repl, s, m); err != nil {
 				return err
 			}
 		default:
@@ -396,6 +397,11 @@ func (c compiledExpand) write(b *strings.Builder, src string, match []int) {
 // expandStringBounded mirrors (*regexp.Regexp).ExpandString while checking
 // maxStringBytes - b.Len() before copying each literal span or submatch.
 func expandStringBounded(re *regexp.Regexp, b *strings.Builder, template, src string, match []int) error {
+	var subexpNames []string
+	return expandStringBoundedWithNames(re, &subexpNames, b, template, src, match)
+}
+
+func expandStringBoundedWithNames(re *regexp.Regexp, subexpNames *[]string, b *strings.Builder, template, src string, match []int) error {
 	writeBounded := func(chunk string) error {
 		if len(chunk) > maxStringBytes-b.Len() {
 			return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
@@ -435,10 +441,13 @@ func expandStringBounded(re *regexp.Regexp, b *strings.Builder, template, src st
 			}
 			continue
 		}
+		if *subexpNames == nil {
+			*subexpNames = re.SubexpNames()
+		}
 		// Match (*regexp.Regexp).ExpandString: pick the first participating
 		// capture group with the given name so duplicate named groups across
 		// alternations resolve to whichever branch matched.
-		for i, subName := range re.SubexpNames() {
+		for i, subName := range *subexpNames {
 			if subName == name && 2*i+1 < len(match) && match[2*i] >= 0 {
 				if err := writeBounded(src[match[2*i]:match[2*i+1]]); err != nil {
 					return err

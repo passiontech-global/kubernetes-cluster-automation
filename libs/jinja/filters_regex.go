@@ -80,6 +80,15 @@ func filterRegexSearch(v any, args []any) (any, error) {
 	if len(s) > maxStringBytes {
 		return nil, fmt.Errorf("regex_search: input exceeds %d bytes", maxStringBytes)
 	}
+	if re.NumSubexp() == 0 {
+		if m := re.FindString(s); m != "" {
+			return m, nil
+		}
+		if re.MatchString(s) {
+			return "", nil
+		}
+		return Undefined{"regex_search"}, nil
+	}
 	m := re.FindStringSubmatch(s)
 	if len(m) > 1 {
 		out := make([]any, 0, len(m)-1)
@@ -493,12 +502,12 @@ func (spec *runeClassSpec) matchNonASCII(r rune) bool {
 }
 
 func (spec *runeClassSpec) matchNonASCIIAt(s string, i int) (int, bool) {
-	if spec.allASCII {
-		return 1, false
-	}
 	r, w := utf8.DecodeRuneInString(s[i:])
 	if w <= 0 {
 		w = 1
+	}
+	if spec.allASCII {
+		return w, false
 	}
 	return w, spec.matchNonASCII(r)
 }

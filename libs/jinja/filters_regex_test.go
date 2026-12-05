@@ -475,3 +475,133 @@ func TestRegexReplaceExpandPlanDollarPairs(t *testing.T) {
 		t.Fatalf("dollar-pair literal run truncated: len=%d", len(got))
 	}
 }
+
+func TestRegexReplaceFallbackNamedGroupSubexpNamesHoisted(t *testing.T) {
+	const pat = `(?P<a>\d+)?(?P<b>\d+)?(?P<c>\d+)?(?P<d>\d+)?(?P<e>\d+)?(?P<x>[a-z]+)`
+	repl := strings.Repeat("${x}", 5000) // > expandPlanMaxParts, forces expandStringBounded fallback
+	in := strings.Repeat("abc 123 ", 20)
+
+	entry, err := cachedRegexpEntry(pat)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	want := regexp.MustCompile(pat).ReplaceAllString(in, repl)
+
+	got, err := regexReplaceBounded(entry, in, repl)
+	if err != nil {
+		t.Fatalf("regexReplaceBounded err: %v", err)
+	}
+	if got != want {
+		t.Fatalf("output mismatch: len=%d want=%d", len(got), len(want))
+	}
+
+	// Verify expandStringBounded allocates SubexpNames at most once per call
+	// rather than once per ${x} reference in repl.
+	src := "abc"
+	match := entry.re.FindStringSubmatchIndex(src)
+	var b strings.Builder
+	b.Grow(len(repl))
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = expandStringBounded(entry.re, &b, repl, src, match)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("expandStringBounded err: %v", err)
+	}
+	if b.String() != strings.Repeat("abc", 5000) {
+		t.Fatalf("expandStringBounded len=%d, want %d", b.Len(), 3*5000)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 4096 {
+		t.Fatalf("expandStringBounded allocated %d bytes across 5000 named refs; expected < 4096", delta)
+	}
+}
+
+func TestRuneClassMatchNonASCIIAtAllASCIIWidth(t *testing.T) {
+	entry, err := cachedRegexpEntry(`\w+`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if !entry.runeSpec.active || !entry.runeSpec.allASCII {
+		t.Fatalf("expected active allASCII runeSpec for \\w+, got %+v", entry.runeSpec)
+	}
+
+	cases := []struct {
+		name  string
+		input string
+		wantW int
+	}{
+		{"two_byte_utf8", "éa", 2},
+		{"three_byte_utf8", "中a", 3},
+		{"four_byte_utf8", "🚀a", 4},
+		{"invalid_utf8", "\xffa", 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, ok := entry.runeSpec.matchNonASCIIAt(tc.input, 0)
+			if ok || w != tc.wantW {
+				t.Fatalf("matchNonASCIIAt(%q, 0) = (%d, %v), want (%d, false)", tc.input, w, ok, tc.wantW)
+			}
+		})
+	}
+
+	re := regexp.MustCompile(`\b\w+`)
+	in := "aéb中c🚀d\xffe"
+	got, err := renderBounded(t, `{{ v | regex_findall('\\b\\w+') | join(',') }}`, map[string]any{"v": in})
+	if err != nil {
+		t.Fatalf("regex_findall err: %v", err)
+	}
+	want := strings.Join(re.FindAllString(in, -1), ",")
+	if got != want {
+		t.Fatalf("regex_findall(\\b\\w+) = %q, want %q", got, want)
+	}
+}
+
+func TestFilterRegexSearchFastPath(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		pat       string
+		wantStr   string
+		wantList  []string
+		wantUndef bool
+	}{
+		{name: "no_subexp_match", input: "node-42-ok", pat: `node-\d+`, wantStr: "node-42"},
+		{name: "no_subexp_empty_match", input: "bbb", pat: `a*`, wantStr: ""},
+		{name: "no_subexp_empty_input_anchor", input: "", pat: `^$`, wantStr: ""},
+		{name: "no_subexp_miss", input: "node-42", pat: `missing`, wantUndef: true},
+		{name: "one_subexp_match", input: "node-42", pat: `node-(\d+)`, wantList: []string{"42"}},
+		{name: "two_subexp_match", input: "a1b2", pat: `([a-z])(\d)`, wantList: []string{"a", "1"}},
+		{name: "subexp_miss", input: "node-xx", pat: `node-(\d+)`, wantUndef: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := filterRegexSearch(tc.input, []any{tc.pat})
+			if err != nil {
+				t.Fatalf("filterRegexSearch err: %v", err)
+			}
+			if tc.wantUndef {
+				if _, ok := got.(Undefined); !ok {
+					t.Fatalf("got %T(%v), want Undefined", got, got)
+				}
+				return
+			}
+			if tc.wantList != nil {
+				lst, ok := got.(*List)
+				if !ok || len(lst.V) != len(tc.wantList) {
+					t.Fatalf("got %#v, want list %v", got, tc.wantList)
+				}
+				for i, w := range tc.wantList {
+					if lst.V[i] != w {
+						t.Fatalf("list[%d] = %v, want %q", i, lst.V[i], w)
+					}
+				}
+				return
+			}
+			s, ok := got.(string)
+			if !ok || s != tc.wantStr {
+				t.Fatalf("got %#v, want string %q", got, tc.wantStr)
+			}
+		})
+	}
+}
