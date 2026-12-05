@@ -386,13 +386,9 @@ func (n *NetHealth) cniPMTUPeerIPs(ctx context.Context) []string {
 			}
 		}
 	} else if n.cfg.Client != nil {
-		var cont string
+		nodeOpts := metav1.ListOptions{ResourceVersion: "0", Limit: 500}
 		for {
-			nl, err := n.cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
-				ResourceVersion: "0",
-				Limit:           500,
-				Continue:        cont,
-			})
+			nl, err := n.cfg.Client.CoreV1().Nodes().List(ctx, nodeOpts)
 			if err != nil {
 				logger().Warn("cni-pmtu: list nodes failed — peer scan incomplete",
 					"error", err)
@@ -409,7 +405,8 @@ func (n *NetHealth) cniPMTUPeerIPs(ctx context.Context) []string {
 			if nl.Continue == "" {
 				break
 			}
-			cont = nl.Continue
+			nodeOpts.Continue = nl.Continue
+			nodeOpts.ResourceVersion = ""
 		}
 	}
 	sort.Strings(peers)

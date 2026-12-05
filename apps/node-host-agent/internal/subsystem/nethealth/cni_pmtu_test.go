@@ -15,7 +15,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -243,48 +245,82 @@ func TestCNIPMTUGuardCensusExcludesExternalIPAndHandlesIPv6Overhead(t *testing.T
 	})
 }
 
+type paginatedNodesClient struct {
+	kubernetes.Interface
+	pages func(metav1.ListOptions) (*corev1.NodeList, error)
+}
+
+func (c *paginatedNodesClient) CoreV1() typedcorev1.CoreV1Interface {
+	return &paginatedNodesCoreV1{
+		CoreV1Interface: c.Interface.CoreV1(),
+		pages:           c.pages,
+	}
+}
+
+type paginatedNodesCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	pages func(metav1.ListOptions) (*corev1.NodeList, error)
+}
+
+func (c *paginatedNodesCoreV1) Nodes() typedcorev1.NodeInterface {
+	return &paginatedNodes{
+		NodeInterface: c.CoreV1Interface.Nodes(),
+		pages:         c.pages,
+	}
+}
+
+type paginatedNodes struct {
+	typedcorev1.NodeInterface
+	pages func(metav1.ListOptions) (*corev1.NodeList, error)
+}
+
+func (p *paginatedNodes) List(_ context.Context, opts metav1.ListOptions) (*corev1.NodeList, error) {
+	return p.pages(opts)
+}
+
 func TestCNIPMTUNodeListPaginationAndEventCreateWarnLog(t *testing.T) {
 	t.Run("paginates_nodes_with_continue_token", func(t *testing.T) {
 		e := fixture(t, nil)
 		e.n.cfg.NodeName = "self-node"
-		fc := fake.NewClientset()
 		var listOpts []metav1.ListOptions
-		fc.PrependReactor("list", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			la := action.(k8stesting.ListAction)
-			opts := la.GetListRestrictions()
-			// client-go fake strips Limit/Continue from ListRestrictions unless raw Action used;
-			// inspect via ObjectMeta tracking by tracking call count cleanly:
-			_ = opts
-			idx := len(listOpts)
-			listOpts = append(listOpts, metav1.ListOptions{})
-			if idx == 0 {
-				return true, &corev1.NodeList{
-					ListMeta: metav1.ListMeta{Continue: "page-2"},
+		e.n.cfg.Client = &paginatedNodesClient{
+			Interface: fake.NewClientset(),
+			pages: func(opts metav1.ListOptions) (*corev1.NodeList, error) {
+				listOpts = append(listOpts, opts)
+				if len(listOpts) == 1 {
+					return &corev1.NodeList{
+						ListMeta: metav1.ListMeta{Continue: "page-2"},
+						Items: []corev1.Node{
+							{
+								ObjectMeta: metav1.ObjectMeta{Name: "self-node"},
+								Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+							},
+							{
+								ObjectMeta: metav1.ObjectMeta{Name: "peer-1"},
+								Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+							},
+						},
+					}, nil
+				}
+				return &corev1.NodeList{
 					Items: []corev1.Node{
 						{
-							ObjectMeta: metav1.ObjectMeta{Name: "self-node"},
-							Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
-						},
-						{
-							ObjectMeta: metav1.ObjectMeta{Name: "peer-1"},
-							Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+							ObjectMeta: metav1.ObjectMeta{Name: "peer-2"},
+							Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.3"}}},
 						},
 					},
 				}, nil
-			}
-			return true, &corev1.NodeList{
-				Items: []corev1.Node{
-					{
-						ObjectMeta: metav1.ObjectMeta{Name: "peer-2"},
-						Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.3"}}},
-					},
-				},
-			}, nil
-		})
-		e.n.cfg.Client = fc
+			},
+		}
 		peers := e.n.cniPMTUPeerIPs(context.Background())
 		if len(listOpts) != 2 {
 			t.Fatalf("expected 2 paginated List calls, got %d", len(listOpts))
+		}
+		if listOpts[0].ResourceVersion != "0" || listOpts[0].Continue != "" || listOpts[0].Limit != 500 {
+			t.Fatalf("page 1 opts = %+v, want ResourceVersion=\"0\" Continue=\"\" Limit=500", listOpts[0])
+		}
+		if listOpts[1].ResourceVersion != "" || listOpts[1].Continue != "page-2" || listOpts[1].Limit != 500 {
+			t.Fatalf("page 2 opts = %+v, want ResourceVersion=\"\" Continue=\"page-2\" Limit=500", listOpts[1])
 		}
 		if len(peers) != 2 || peers[0] != "10.0.0.2" || peers[1] != "10.0.0.3" {
 			t.Fatalf("peers = %v, want [10.0.0.2 10.0.0.3]", peers)
