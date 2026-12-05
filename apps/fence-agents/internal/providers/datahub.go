@@ -236,7 +236,9 @@ func tmcServiceIPs(svc map[string]any) []string {
 func tmcIsOff(svc map[string]any) bool {
 	for _, key := range []string{"power_state", "powerStatus"} {
 		if v := svc[key]; v != nil {
-			return tmcStatusOff[strings.ToLower(anyToString(v))]
+			if s := strings.ToLower(strings.TrimSpace(anyToString(v))); s != "" {
+				return tmcStatusOff[s]
+			}
 		}
 	}
 	if st, exists := svc["status"]; exists && st != nil {
@@ -248,12 +250,16 @@ func tmcIsOff(svc map[string]any) bool {
 		case int:
 			return t == 0
 		default:
-			return tmcStatusOff[strings.ToLower(anyToString(t))]
+			if s := strings.ToLower(strings.TrimSpace(anyToString(t))); s != "" {
+				return tmcStatusOff[s]
+			}
 		}
 	}
 	for _, key := range []string{"state", "power_status", "powerState"} {
 		if v := svc[key]; v != nil {
-			return tmcStatusOff[strings.ToLower(anyToString(v))]
+			if s := strings.ToLower(strings.TrimSpace(anyToString(v))); s != "" {
+				return tmcStatusOff[s]
+			}
 		}
 	}
 	return false

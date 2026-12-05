@@ -1,11 +1,13 @@
 package providers
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
@@ -487,4 +489,197 @@ func TestProvidersRejectInvalidJSONOn2xx(t *testing.T) {
 			t.Fatalf("expected invalid JSON error on HTML 200 body, got: %v", err)
 		}
 	})
+}
+
+func TestDatahubTmcIsOffFallbackAndTrim(t *testing.T) {
+	cases := []struct {
+		name string
+		svc  map[string]any
+		want bool
+	}{
+		{name: "empty power_state falls back to status string", svc: map[string]any{"power_state": "", "status": "stopped"}, want: true},
+		{name: "whitespace power_state falls back to status 0", svc: map[string]any{"power_state": "  ", "powerStatus": "", "status": 0}, want: true},
+		{name: "empty power_state and empty status fall back to state", svc: map[string]any{"power_state": "", "status": "", "state": " shutoff "}, want: true},
+		{name: "trimmed power_state", svc: map[string]any{"power_state": " stopped "}, want: true},
+		{name: "non-empty status running beats state stopped", svc: map[string]any{"power_state": "", "status": "running", "state": "stopped"}, want: false},
+		{name: "non-empty power_state running beats status 0", svc: map[string]any{"power_state": "running", "status": 0}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tmcIsOff(tc.svc); got != tc.want {
+				t.Fatalf("tmcIsOff(%v) = %v, want %v", tc.svc, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVirtualizorTLSAndDoneVariants(t *testing.T) {
+	var mu sync.Mutex
+	var doneVal any = true
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("act") {
+		case "listvs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vs": map[string]any{
+					"54": map[string]any{"vpsid": "54", "hostname": "node-1"},
+				},
+			})
+		case "poweroff":
+			mu.Lock()
+			dv := doneVal
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": dv})
+		}
+	}))
+	defer srv.Close()
+
+	// Default insecure=true connects to self-signed TLS server and warns on stderr.
+	var out, errBuf bytes.Buffer
+	code := fencing.Run(t.Context(), VirtualizorSpec(), []string{
+		"--api-url", srv.URL,
+		"--api-key", "vk",
+		"--api-pass", "vp",
+		"-o", "monitor",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != fencing.ExitOK {
+		t.Fatalf("default insecure monitor failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(strings.ToLower(errBuf.String()), "tls") || !strings.Contains(strings.ToLower(errBuf.String()), "disabled") {
+		t.Fatalf("expected TLS warning on stderr, got: %q", errBuf.String())
+	}
+
+	// Explicit --insecure false / 0 / no must enable TLS verification (rejecting self-signed srv).
+	for _, flagVal := range []string{"false", "0", "no"} {
+		errBuf.Reset()
+		code := fencing.Run(t.Context(), VirtualizorSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "vk",
+			"--api-pass", "vp",
+			"--insecure", flagVal,
+			"-o", "monitor",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitError {
+			t.Fatalf("--insecure %s should reject self-signed TLS server, got code=%d", flagVal, code)
+		}
+		if strings.Contains(strings.ToLower(errBuf.String()), "disabled") {
+			t.Fatalf("--insecure %s should not log TLS-disabled warning: %q", flagVal, errBuf.String())
+		}
+	}
+
+	// Invalid --insecure value must fail closed.
+	errBuf.Reset()
+	if _, err := VirtualizorSpec().Connect(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
+		"api-url":  srv.URL,
+		"api-key":  "vk",
+		"api-pass": "vp",
+		"insecure": "maybe",
+	}); err == nil {
+		t.Fatal("expected error for invalid --insecure=maybe")
+	}
+
+	// Verify SetPowerStatus done variants: bool true, numeric 1, string "1", string "true".
+	errBuf.Reset()
+	sess, err := VirtualizorSpec().Connect(fencing.WithStderr(t.Context(), &errBuf), map[string]string{
+		"api-url":  srv.URL,
+		"api-key":  "vk",
+		"api-pass": "vp",
+	})
+	if err != nil {
+		t.Fatalf("connect with default insecure: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	for _, dv := range []any{true, 1, "1", "true"} {
+		mu.Lock()
+		doneVal = dv
+		mu.Unlock()
+		if err := sess.SetPowerStatus(t.Context(), "54", "off"); err != nil {
+			t.Fatalf("expected done=%v (%T) to succeed: %v", dv, dv, err)
+		}
+	}
+	for _, dv := range []any{false, 0, "0", nil} {
+		mu.Lock()
+		doneVal = dv
+		mu.Unlock()
+		if err := sess.SetPowerStatus(t.Context(), "54", "off"); err == nil {
+			t.Fatalf("expected done=%v (%T) to fail", dv, dv)
+		}
+	}
+}
+
+func TestContaboOAuthRefreshOn401(t *testing.T) {
+	var authCalls atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := authCalls.Add(1)
+		tok := "tok-initial"
+		if n > 1 {
+			tok = "tok-refreshed"
+		}
+		_, _ = w.Write([]byte(`{"access_token":"` + tok + `"}`))
+	}))
+	defer authSrv.Close()
+
+	var expireInitial atomic.Bool
+	var forceAlways401 atomic.Bool
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if forceAlways401.Load() {
+			http.Error(w, "still unauthorized", http.StatusUnauthorized)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if expireInitial.Load() && auth == "Bearer tok-initial" {
+			http.Error(w, "token expired", http.StatusUnauthorized)
+			return
+		}
+		if auth != "Bearer tok-initial" && auth != "Bearer tok-refreshed" {
+			http.Error(w, "bad token", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/compute/instances":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"_pagination": map[string]any{"totalPages": 1},
+				"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "stopped"}},
+			})
+		case "/compute/instances/100":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "stopped"}},
+			})
+		}
+	}))
+	defer apiSrv.Close()
+
+	sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+		"api-url":       apiSrv.URL,
+		"auth-url":      authSrv.URL,
+		"client-id":     "cid",
+		"client-secret": "csec",
+		"username":      "u",
+		"password":      "p",
+		"shell-timeout": "5",
+	})
+	if err != nil {
+		t.Fatalf("Contabo connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Expire initial token; next call must refresh once and succeed.
+	expireInitial.Store(true)
+	st, err := sess.GetPowerStatus(t.Context(), "100")
+	if err != nil || st != fencing.PowerOff {
+		t.Fatalf("GetPowerStatus after 401 refresh = (%q, %v)", st, err)
+	}
+	if got := authCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 auth calls after single refresh, got %d", got)
+	}
+
+	// Persistent 401 must fail after 1 refresh attempt without looping.
+	forceAlways401.Store(true)
+	if _, err := sess.GetPowerStatus(t.Context(), "100"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected HTTP 401 error on persistent 401, got: %v", err)
+	}
+	if got := authCalls.Load(); got != 3 {
+		t.Fatalf("expected exactly 1 refresh attempt on persistent 401 (total 3), got %d", got)
+	}
 }

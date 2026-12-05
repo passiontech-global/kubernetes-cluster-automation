@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 // VirtualizorSpec returns the AgentSpec for fence_virtualizor.
@@ -40,6 +41,17 @@ type virtualizorSession struct {
 	client  *http.Client
 }
 
+func parseInsecureFlag(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid --insecure value %q", raw)
+	}
+}
+
 func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Session, error) {
 	timeout := parseTimeout(opts["shell-timeout"], 20*time.Second)
 	base := strings.TrimRight(opts["api-url"], "/") + "/index.php"
@@ -47,9 +59,19 @@ func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Se
 	if err != nil {
 		return nil, err
 	}
-	insecure := !strings.EqualFold(strings.TrimSpace(opts["insecure"]), "false")
+	insecure, err := parseInsecureFlag(opts["insecure"])
+	if err != nil {
+		return nil, err
+	}
+	if insecure {
+		if w, ok := fencing.StderrFromContext(ctx); ok {
+			_, _ = fmt.Fprintln(w, "fence_virtualizor: warning: TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
+		} else {
+			logx.For("fence_virtualizor").Warn("TLS certificate verification is disabled (pass --insecure=false to verify certificates)")
+		}
+	}
 	tr := httpx.PooledTransport(4, &tls.Config{
-		InsecureSkipVerify: insecure, //nolint:gosec // Virtualizor panels commonly serve self-signed certs
+		InsecureSkipVerify: insecure, //nolint:gosec // Default true kept for backward compatibility with self-signed Virtualizor panels
 		MinVersion:         tls.VersionTLS12,
 	})
 	client := &http.Client{
@@ -277,11 +299,28 @@ func (s *virtualizorSession) SetPowerStatus(ctx context.Context, plug, action st
 	if err != nil {
 		return err
 	}
-	done, _ := res["done"].(bool)
-	if !done {
-		return errors.New("virtualizor action returned done=false")
+	if !isVirtualizorDone(res["done"]) {
+		return fmt.Errorf("virtualizor action did not succeed (done=%v)", res["done"])
 	}
 	return nil
+}
+
+func isVirtualizorDone(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case float64:
+		return t == 1
+	case int:
+		return t == 1
+	case int64:
+		return t == 1
+	case string:
+		s := strings.ToLower(strings.TrimSpace(t))
+		return s == "1" || s == "true"
+	default:
+		return false
+	}
 }
 
 func (s *virtualizorSession) List(ctx context.Context) ([]fencing.Outlet, error) {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -125,6 +126,25 @@ func ParseStdin(r io.Reader) map[string]string {
 	return out
 }
 
+type stderrCtxKey struct{}
+
+// WithStderr returns a context carrying w for provider diagnostic warnings.
+func WithStderr(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, stderrCtxKey{}, w)
+}
+
+// StderrFromContext returns the stderr writer attached to ctx, if any.
+func StderrFromContext(ctx context.Context) (io.Writer, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	w, ok := ctx.Value(stderrCtxKey{}).(io.Writer)
+	return w, ok && w != nil
+}
+
 // ParseArgs merges defaults, optional stdin key=value pairs, and CLI args.
 func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) {
 	vals := map[string]string{
@@ -145,7 +165,7 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		}
 	}
 
-	var showHelp, showVersion, verbose, quiet bool
+	var showHelp, showVersion bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
@@ -156,10 +176,10 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			showVersion = true
 			continue
 		case "-v", "--verbose":
-			verbose = true
+			vals["verbose"] = "true"
 			continue
 		case "-q", "--quiet":
-			quiet = true
+			vals["quiet"] = "true"
 			continue
 		case "--":
 			continue
@@ -171,7 +191,12 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			} else {
 				key := NormalizeKey(raw)
 				if key == "insecure" {
-					vals[key] = "true"
+					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+						i++
+						vals[key] = args[i]
+					} else {
+						vals[key] = "true"
+					}
 					continue
 				}
 				if i+1 >= len(args) {
@@ -192,33 +217,60 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 2 {
-			// Handle -oVALUE short form
+			// Handle -oVALUE and -o=VALUE short forms.
 			key := NormalizeKey(a[1:2])
-			vals[key] = a[2:]
+			vals[key] = strings.TrimPrefix(a[2:], "=")
 			continue
 		}
 		return Options{}, fmt.Errorf("unexpected positional argument %q", a)
 	}
 
-	parseSec := func(key string, def int) time.Duration {
-		if raw := strings.TrimSpace(vals[key]); raw != "" {
-			if f, err := strconv.ParseFloat(raw, 64); err == nil && f >= 0 {
-				return time.Duration(f * float64(time.Second))
-			}
+	parseSec := func(key string, def int) (time.Duration, error) {
+		raw := strings.TrimSpace(vals[key])
+		if raw == "" {
+			return time.Duration(def) * time.Second, nil
 		}
-		return time.Duration(def) * time.Second
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f*float64(time.Second) > float64(math.MaxInt64) {
+			return 0, fmt.Errorf("invalid duration for --%s: %q", key, raw)
+		}
+		return time.Duration(f * float64(time.Second)), nil
+	}
+	shellTimeout, err := parseSec("shell-timeout", 20)
+	if err != nil {
+		return Options{}, err
+	}
+	powerWait, err := parseSec("power-wait", 5)
+	if err != nil {
+		return Options{}, err
+	}
+	powerTimeout, err := parseSec("power-timeout", 20)
+	if err != nil {
+		return Options{}, err
+	}
+	delay, err := parseSec("delay", 0)
+	if err != nil {
+		return Options{}, err
+	}
+	parseBool := func(raw string) bool {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "yes", "on":
+			return true
+		default:
+			return false
+		}
 	}
 
 	return Options{
 		Values:       vals,
 		Action:       strings.ToLower(strings.TrimSpace(vals["action"])),
 		Plug:         strings.TrimSpace(vals["plug"]),
-		ShellTimeout: parseSec("shell-timeout", 20),
-		PowerWait:    parseSec("power-wait", 5),
-		PowerTimeout: parseSec("power-timeout", 20),
-		Delay:        parseSec("delay", 0),
-		Verbose:      verbose,
-		Quiet:        quiet,
+		ShellTimeout: shellTimeout,
+		PowerWait:    powerWait,
+		PowerTimeout: powerTimeout,
+		Delay:        delay,
+		Verbose:      parseBool(vals["verbose"]),
+		Quiet:        parseBool(vals["quiet"]),
 		ShowHelp:     showHelp,
 		ShowVersion:  showVersion,
 	}, nil
@@ -365,7 +417,7 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 		}
 	}
 
-	sess, err := spec.Connect(ctx, opts.Values)
+	sess, err := spec.Connect(WithStderr(ctx, stderr), opts.Values)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: connect failed: %v\n", spec.Name, err)
 		return ExitError
@@ -408,28 +460,41 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 
 	waitAndPoll := func(target PowerState) error {
 		if opts.PowerWait > 0 {
+			t := time.NewTimer(opts.PowerWait)
 			select {
-			case <-time.After(opts.PowerWait):
+			case <-t.C:
 			case <-ctx.Done():
+				t.Stop()
 				return ctx.Err()
 			}
 		}
 		deadline := time.Now().Add(opts.PowerTimeout)
 		for {
-			st, err := sess.GetPowerStatus(ctx, opts.Plug)
+			pollCtx, cancel := context.WithDeadline(ctx, deadline)
+			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
+			cancel()
 			if err == nil && st == target {
 				return nil
 			}
-			if time.Now().After(deadline) {
+			rem := time.Until(deadline)
+			if rem <= 0 {
 				if err != nil {
 					return err
 				}
 				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
+			t := time.NewTimer(min(time.Second, rem))
 			select {
-			case <-time.After(1 * time.Second):
+			case <-t.C:
 			case <-ctx.Done():
+				t.Stop()
 				return ctx.Err()
+			}
+			if time.Until(deadline) <= 0 {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
 		}
 	}

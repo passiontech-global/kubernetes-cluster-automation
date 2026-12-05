@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
@@ -46,6 +47,10 @@ func ContaboSpec() fencing.AgentSpec {
 
 type contaboSession struct {
 	baseURL string
+	authURL string
+	timeout time.Duration
+	opts    map[string]string
+	mu      sync.Mutex
 	token   string
 	client  *http.Client
 }
@@ -67,12 +72,27 @@ func connectContabo(ctx context.Context, opts map[string]string) (fencing.Sessio
 	}
 	client := httpx.NewSameOriginClient(parsedAPI, timeout, 4)
 
-	token, err := fetchContaboToken(ctx, timeout, authURL, opts)
+	copiedOpts := map[string]string{
+		"client-id":     opts["client-id"],
+		"client-secret": opts["client-secret"],
+		"username":      opts["username"],
+		"password":      opts["password"],
+	}
+	token, err := fetchContaboToken(ctx, timeout, authURL, copiedOpts)
 	if err != nil {
+		client.CloseIdleConnections()
 		return nil, err
 	}
-	s := &contaboSession{baseURL: apiURL, token: token, client: client}
+	s := &contaboSession{
+		baseURL: apiURL,
+		authURL: authURL,
+		timeout: timeout,
+		opts:    copiedOpts,
+		token:   token,
+		client:  client,
+	}
 	if _, err := s.send(ctx, "/compute/instances?size=1", http.MethodGet); err != nil {
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
@@ -84,6 +104,7 @@ func fetchContaboToken(ctx context.Context, timeout time.Duration, authURL strin
 		return "", err
 	}
 	authClient := httpx.NewSameOriginClient(parsedAuth, timeout, 2)
+	defer authClient.CloseIdleConnections()
 	form := url.Values{
 		"client_id":     {opts["client-id"]},
 		"client_secret": {opts["client-secret"]},
@@ -129,28 +150,54 @@ func newRequestID() string {
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
+func (s *contaboSession) currentToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
+}
+
+func (s *contaboSession) setToken(tok string) {
+	s.mu.Lock()
+	s.token = tok
+	s.mu.Unlock()
+}
+
 func (s *contaboSession) send(ctx context.Context, pathAndQuery, method string) (map[string]any, error) {
+	res, status, err := s.doSend(ctx, pathAndQuery, method, s.currentToken())
+	if err != nil && status == http.StatusUnauthorized && s.authURL != "" {
+		tok, terr := fetchContaboToken(ctx, s.timeout, s.authURL, s.opts)
+		if terr != nil {
+			return nil, fmt.Errorf("%w; token refresh failed: %w", err, terr)
+		}
+		s.setToken(tok)
+		res, _, err = s.doSend(ctx, pathAndQuery, method, tok)
+	}
+	return res, err
+}
+
+func (s *contaboSession) doSend(ctx context.Context, pathAndQuery, method, token string) (map[string]any, int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, s.baseURL+pathAndQuery, nil)
 	if err != nil {
-		return nil, httpx.StripURLError(err)
+		return nil, 0, httpx.StripURLError(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+s.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-request-id", newRequestID())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, httpx.StripURLError(err)
+		return nil, 0, httpx.StripURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _, err := httpx.ReadBounded(resp.Body, 4<<20)
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return decodeJSONObject(body)
+	res, err := decodeJSONObject(body)
+	return res, resp.StatusCode, err
 }
 
 func (s *contaboSession) listInstances(ctx context.Context) ([]map[string]any, error) {
