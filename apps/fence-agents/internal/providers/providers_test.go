@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
 )
 
 // TestContaboPostThenGetNotSticky verifies that issuing a POST power action
@@ -506,8 +507,8 @@ func TestDatahubTmcIsOffFallbackAndTrim(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tmcIsOff(tc.svc); got != tc.want {
-				t.Fatalf("tmcIsOff(%v) = %v, want %v", tc.svc, got, tc.want)
+			if got := fenceprobe.TMCIsOff(tc.svc); got != tc.want {
+				t.Fatalf("fenceprobe.TMCIsOff(%v) = %v, want %v", tc.svc, got, tc.want)
 			}
 		})
 	}
@@ -682,4 +683,188 @@ func TestContaboOAuthRefreshOn401(t *testing.T) {
 	if got := authCalls.Load(); got != 3 {
 		t.Fatalf("expected exactly 1 refresh attempt on persistent 401 (total 3), got %d", got)
 	}
+}
+
+func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
+	t.Run("contabo", func(t *testing.T) {
+		var listCalls, getIDCalls atomic.Int32
+		status := "running"
+		var mu sync.Mutex
+
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			st := status
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/compute/instances":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data":        []map[string]any{{"instanceId": 3507437, "name": "node-a", "status": st}},
+				})
+			case "/compute/instances/3507437":
+				getIDCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"instanceId": 3507437, "name": "node-a", "status": st}},
+				})
+			case "/compute/instances/3507437/actions/stop":
+				mu.Lock()
+				status = "stopped"
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+			default:
+				http.Error(w, "unexpected "+r.URL.Path, http.StatusBadRequest)
+			}
+		}))
+		defer apiSrv.Close()
+
+		sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+			"api-url":       apiSrv.URL,
+			"auth-url":      authSrv.URL,
+			"client-id":     "cid",
+			"client-secret": "csec",
+			"username":      "u",
+			"password":      "p",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		listAfterConnect := listCalls.Load()
+		if err := sess.SetPowerStatus(t.Context(), "node-a", "off"); err != nil {
+			t.Fatalf("SetPowerStatus: %v", err)
+		}
+		for range 5 {
+			st, err := sess.GetPowerStatus(t.Context(), "node-a")
+			if err != nil || st != fencing.PowerOff {
+				t.Fatalf("GetPowerStatus = (%q, %v)", st, err)
+			}
+		}
+		// Only 1 list call after Connect (during SetPowerStatus); all 5 polls hit /instances/3507437 directly.
+		if got := listCalls.Load() - listAfterConnect; got != 1 {
+			t.Fatalf("expected 1 list call after Connect, got %d", got)
+		}
+		if got := getIDCalls.Load(); got != 5 {
+			t.Fatalf("expected 5 direct ID GET calls, got %d", got)
+		}
+	})
+
+	t.Run("datahub", func(t *testing.T) {
+		var listCalls, getIDCalls atomic.Int32
+		powerState := "running"
+		var mu sync.Mutex
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			ps := powerState
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"vpsid": 52, "hostname": "node-b", "ips": []string{"10.0.0.2"}, "power_state": ps}},
+				})
+			case "/portal/vps/services/52":
+				getIDCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "node-b", "power_state": ps})
+			case "/portal/vps/services/52/action":
+				mu.Lock()
+				powerState = "stopped"
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				http.Error(w, "unexpected "+r.URL.Path, http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		sess, err := DatahubSpec().Connect(t.Context(), map[string]string{
+			"api-url": srv.URL,
+			"api-key": "k",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		listAfterConnect := listCalls.Load()
+		if err := sess.SetPowerStatus(t.Context(), "10.0.0.2", "off"); err != nil {
+			t.Fatalf("SetPowerStatus: %v", err)
+		}
+		for range 5 {
+			st, err := sess.GetPowerStatus(t.Context(), "10.0.0.2")
+			if err != nil || st != fencing.PowerOff {
+				t.Fatalf("GetPowerStatus = (%q, %v)", st, err)
+			}
+		}
+		if got := listCalls.Load() - listAfterConnect; got != 1 {
+			t.Fatalf("expected 1 list call after Connect, got %d", got)
+		}
+		if got := getIDCalls.Load(); got != 5 {
+			t.Fatalf("expected 5 direct ID GET calls, got %d", got)
+		}
+	})
+
+	t.Run("virtualizor", func(t *testing.T) {
+		var listCalls, startPollCalls atomic.Int32
+		status := "1"
+		var mu sync.Mutex
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("act") {
+			case "listvs":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "node-c"}},
+				})
+			case "poweroff":
+				mu.Lock()
+				status = "0"
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"done":true}`))
+			case "start":
+				startPollCalls.Add(1)
+				mu.Lock()
+				st := status
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+			}
+		}))
+		defer srv.Close()
+
+		sess, err := VirtualizorSpec().Connect(t.Context(), map[string]string{
+			"api-url":  srv.URL,
+			"api-key":  "vk",
+			"api-pass": "vp",
+			"insecure": "true",
+		})
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		listAfterConnect := listCalls.Load()
+		if err := sess.SetPowerStatus(t.Context(), "node-c", "off"); err != nil {
+			t.Fatalf("SetPowerStatus: %v", err)
+		}
+		for range 5 {
+			st, err := sess.GetPowerStatus(t.Context(), "node-c")
+			if err != nil || st != fencing.PowerOff {
+				t.Fatalf("GetPowerStatus = (%q, %v)", st, err)
+			}
+		}
+		if got := listCalls.Load() - listAfterConnect; got != 1 {
+			t.Fatalf("expected 1 listvs call after Connect, got %d", got)
+		}
+		if got := startPollCalls.Load(); got != 5 {
+			t.Fatalf("expected 5 direct start poll calls, got %d", got)
+		}
+	})
 }

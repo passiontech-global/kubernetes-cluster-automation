@@ -1,0 +1,103 @@
+// common.go — shared session helpers for ClusterLabs power-mutation wrappers
+// around libs/hostkit/fenceprobe read-only clients (plug->ID caching,
+// action mapping, and Outlet conversion).
+package providers
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
+)
+
+// plugCache caches resolved plug -> provider numeric ID mappings per session so
+// 1-second waitAndPoll loops do not re-paginate instance/VPS lists on every tick.
+type plugCache struct {
+	mu  sync.Mutex
+	ids map[string]string
+}
+
+func (c *plugCache) lookup(plug string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id, ok := c.ids[plug]
+	return id, ok
+}
+
+func (c *plugCache) store(plug, id string) {
+	if plug == "" || id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ids == nil {
+		c.ids = make(map[string]string)
+	}
+	c.ids[plug] = id
+	if fenceprobe.IsDigits(id) {
+		c.ids[id] = id
+	}
+}
+
+func (c *plugCache) resolveID(ctx context.Context, resolver func(context.Context, string) (fenceprobe.Instance, error), plug string) (string, error) {
+	if id, ok := c.lookup(plug); ok {
+		return id, nil
+	}
+	inst, err := resolver(ctx, plug)
+	if err != nil {
+		return "", err
+	}
+	if inst.ID == "" {
+		return "", fmt.Errorf("instance %q missing id", plug)
+	}
+	c.store(plug, inst.ID)
+	return inst.ID, nil
+}
+
+func (c *plugCache) getPowerStatus(ctx context.Context, client fenceprobe.StatusLister, resolver func(context.Context, string) (fenceprobe.Instance, error), plug string) (fencing.PowerState, error) {
+	if id, ok := c.lookup(plug); ok {
+		st, err := client.GetPowerStatus(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		return toFencingPowerState(st), nil
+	}
+	inst, err := resolver(ctx, plug)
+	if err != nil {
+		return "", err
+	}
+	c.store(plug, inst.ID)
+	return toFencingPowerState(inst.Status), nil
+}
+
+func powerActionName(action, onName, offName string) (string, error) {
+	switch action {
+	case "on":
+		return onName, nil
+	case "off":
+		return offName, nil
+	default:
+		return "", fmt.Errorf("invalid action %q", action)
+	}
+}
+
+func toFencingPowerState(st fenceprobe.PowerState) fencing.PowerState {
+	if st == fenceprobe.PowerOff {
+		return fencing.PowerOff
+	}
+	return fencing.PowerOn
+}
+
+func toOutlets(instances []fenceprobe.Instance) []fencing.Outlet {
+	out := make([]fencing.Outlet, 0, len(instances))
+	for _, inst := range instances {
+		out = append(out, fencing.Outlet{
+			ID:     inst.ID,
+			Alias:  inst.Alias,
+			Status: toFencingPowerState(inst.Status),
+		})
+	}
+	return out
+}

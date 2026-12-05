@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -182,5 +184,63 @@ func TestWaitAndPollBoundsGetPowerStatusWithDeadline(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("waitAndPoll took too long: %v", elapsed)
+	}
+}
+
+type fakeFileInfo struct {
+	mode fs.FileMode
+}
+
+func (f fakeFileInfo) Name() string       { return "stdin" }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+type statStdin struct {
+	io.Reader
+	mode fs.FileMode
+	err  error
+}
+
+func (s statStdin) Stat() (fs.FileInfo, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return fakeFileInfo{mode: s.mode}, nil
+}
+
+func TestRunSkipsCharDeviceStdinReadsPipeStdin(t *testing.T) {
+	sess := &fakeSession{state: PowerOn}
+	spec := testSpec(sess)
+
+	// Character device stdin (interactive TTY) must not be read.
+	var out, errBuf bytes.Buffer
+	ttyStdin := statStdin{
+		Reader: strings.NewReader("api_key=from-tty\nplug=node-1\naction=status\n"),
+		mode:   fs.ModeCharDevice,
+	}
+	if code := Run(t.Context(), spec, []string{"-o", "metadata"}, "v1.0.0", ttyStdin, &out, &errBuf); code != ExitOK {
+		t.Fatalf("metadata with tty stdin failed: code=%d err=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	// Without CLI --api-key, tty stdin is ignored so validate fails with missing --api-key.
+	if code := Run(t.Context(), spec, []string{"-o", "monitor"}, "v1.0.0", ttyStdin, &out, &errBuf); code != ExitError ||
+		!strings.Contains(errBuf.String(), "--api-key") {
+		t.Fatalf("expected missing --api-key when stdin is char device, got code=%d err=%q", code, errBuf.String())
+	}
+
+	// Non-char-device stdin (pipe/file) IS read.
+	out.Reset()
+	errBuf.Reset()
+	pipeStdin := statStdin{
+		Reader: strings.NewReader("api_key=from-pipe\nplug=node-1\naction=status\n"),
+		mode:   fs.ModeNamedPipe,
+	}
+	if code := Run(t.Context(), spec, nil, "v1.0.0", pipeStdin, &out, &errBuf); code != ExitOK ||
+		!strings.Contains(out.String(), "Status: ON") {
+		t.Fatalf("expected pipe stdin to be read, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }

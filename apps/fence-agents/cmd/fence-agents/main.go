@@ -19,7 +19,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/providers"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 var version = "dev"
@@ -38,31 +37,16 @@ func agentByName(name string) (fencing.AgentSpec, bool) {
 }
 
 func installBinaries(dir string, stdout io.Writer) error {
-	if dir == "" {
+	if strings.TrimSpace(dir) == "" {
 		return errors.New("--dir is required")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
-	}
-	raw, err := os.ReadFile(exe)
-	if err != nil {
-		return fmt.Errorf("read executable %s: %w", exe, err)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	aliases := []string{"fence_contabo", "fence_datahub", "fence_virtualizor"}
+	if err := fsx.InstallMultiCall(dir, "fence-agents", aliases, 0o755); err != nil {
 		return err
 	}
-	for _, name := range []string{"fence_contabo", "fence_datahub", "fence_virtualizor"} {
-		dst := filepath.Join(dir, name)
-		if err := fsx.WriteFile(dst, raw, fsx.Opts{
-			Mode: 0o755,
-			Stage: func(d string) (*os.File, error) {
-				return os.CreateTemp(d, "."+name+"-*.tmp")
-			},
-		}); err != nil {
-			return fmt.Errorf("install %s: %w", dst, err)
-		}
-		_, _ = fmt.Fprintf(stdout, "installed %s\n", dst)
+	_, _ = fmt.Fprintf(stdout, "installed %s\n", filepath.Join(dir, "fence-agents"))
+	for _, name := range aliases {
+		_, _ = fmt.Fprintf(stdout, "installed %s\n", filepath.Join(dir, name))
 	}
 	return nil
 }
@@ -122,6 +106,5 @@ func usageText() string {
 }
 
 func main() {
-	_ = logx.For("fence-agents")
 	os.Exit(runCLI(os.Args, os.Stdin, os.Stdout, os.Stderr))
 }

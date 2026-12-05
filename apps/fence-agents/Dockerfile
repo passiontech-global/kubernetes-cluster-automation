@@ -11,6 +11,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go mod download
 COPY libs/hostkit/envx/ /src/libs/hostkit/envx/
+COPY libs/hostkit/fenceprobe/ /src/libs/hostkit/fenceprobe/
 COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 COPY libs/hostkit/logx/ /src/libs/hostkit/logx/

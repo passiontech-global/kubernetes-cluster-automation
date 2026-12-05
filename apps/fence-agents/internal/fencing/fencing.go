@@ -11,12 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/term"
 )
 
 // Exit codes matching ClusterLabs fence-agents fencing.py.
@@ -371,13 +370,25 @@ func MetadataXML(spec AgentSpec) string {
 	return xml.Header + string(raw) + "\n"
 }
 
+// isCharDevice reports whether r backs a character device (e.g. an interactive
+// terminal), avoiding blocking on stdin when invoked interactively without a pipe.
+func isCharDevice(r io.Reader) bool {
+	f, ok := r.(interface{ Stat() (fs.FileInfo, error) })
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & fs.ModeCharDevice) != 0
+}
+
 // Run executes the fence agent CLI lifecycle and returns a ClusterLabs exit code.
 func Run(ctx context.Context, spec AgentSpec, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var stdinReader io.Reader
-	if stdin != nil {
-		if f, ok := stdin.(interface{ Fd() uintptr }); !ok || !term.IsTerminal(int(f.Fd())) {
-			stdinReader = stdin
-		}
+	if stdin != nil && !isCharDevice(stdin) {
+		stdinReader = stdin
 	}
 	opts, err := ParseArgs(spec, args, stdinReader)
 	if err != nil {

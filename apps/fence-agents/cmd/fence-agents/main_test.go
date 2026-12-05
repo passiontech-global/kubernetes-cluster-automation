@@ -36,8 +36,21 @@ func TestCLIDispatchAndInstall(t *testing.T) {
 	if code := runCLI([]string{"fence-agents", "install", "--dir=" + dir}, nil, &out, &errBuf); code != fencing.ExitOK {
 		t.Fatalf("install failed: code=%d err=%s", code, errBuf.String())
 	}
+	primaryInfo, err := os.Lstat(filepath.Join(dir, "fence-agents"))
+	if err != nil || !primaryInfo.Mode().IsRegular() || primaryInfo.Size() == 0 {
+		t.Fatalf("missing primary binary fence-agents: info=%v err=%v", primaryInfo, err)
+	}
 	for _, bin := range []string{"fence_contabo", "fence_datahub", "fence_virtualizor"} {
-		info, err := os.Stat(filepath.Join(dir, bin))
+		p := filepath.Join(dir, bin)
+		linfo, err := os.Lstat(p)
+		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlink %s, got info=%v err=%v", bin, linfo, err)
+		}
+		target, err := os.Readlink(p)
+		if err != nil || target != "fence-agents" {
+			t.Fatalf("expected relative symlink %s -> fence-agents, got %q (%v)", bin, target, err)
+		}
+		info, err := os.Stat(p)
 		if err != nil || info.Size() == 0 {
 			t.Fatalf("missing installed binary %s: %v", bin, err)
 		}
