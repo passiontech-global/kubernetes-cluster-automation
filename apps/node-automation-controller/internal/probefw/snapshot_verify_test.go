@@ -164,3 +164,57 @@ func TestSweepDerivedMemoizesAndResetsOnInvalidate(t *testing.T) {
 		t.Fatalf("builder calls outside sweep = %d, want 3", calls)
 	}
 }
+
+func TestSweepDerivedResetsOnWorkloadInvalidators(t *testing.T) {
+	EnableSnapshotVerify()
+	type testKey struct{ name string }
+
+	cases := []struct {
+		name       string
+		invalidate func(d *Deps, ctx context.Context)
+	}{
+		{
+			name:       "InvalidateDeployments",
+			invalidate: func(d *Deps, ctx context.Context) { d.InvalidateDeployments(ctx) },
+		},
+		{
+			name:       "InvalidateStatefulSets",
+			invalidate: func(d *Deps, ctx context.Context) { d.InvalidateStatefulSets(ctx) },
+		},
+		{
+			name:       "InvalidateDaemonSets",
+			invalidate: func(d *Deps, ctx context.Context) { d.InvalidateDaemonSets(ctx) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Deps{CS: fake.NewSimpleClientset()}
+			sctx := WithSweepSnapshot(t.Context(), d)
+
+			var calls int
+			build := func(context.Context) ([]string, error) {
+				calls++
+				return []string{"workload"}, nil
+			}
+			if _, err := SweepDerived(sctx, testKey{"drift"}, build); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := SweepDerived(sctx, testKey{"drift"}, build); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Fatalf("calls before %s = %d, want 1", tc.name, calls)
+			}
+
+			tc.invalidate(d, sctx)
+			if _, err := SweepDerived(sctx, testKey{"drift"}, build); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 {
+				t.Fatalf("calls after %s = %d, want 2", tc.name, calls)
+			}
+			VerifySweepSnapshotUnmutated(sctx)
+		})
+	}
+}

@@ -157,7 +157,7 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 			name, delOpts)
 	})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			return
 		}
 		log.Error(err, "stale backup repository delete failed",

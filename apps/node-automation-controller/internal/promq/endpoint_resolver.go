@@ -188,7 +188,7 @@ func (r *EndpointResolver) Resolve(ctx context.Context, httpClient *http.Client)
 		if r.epoch == slot.epoch {
 			if res.ok {
 				delete(r.negUntil, key)
-			} else if ttl > 0 {
+			} else if ttl > 0 && fctx.Err() == nil && flightCtx.Err() == nil {
 				if r.negUntil == nil {
 					r.negUntil = map[negCacheKey]time.Time{}
 				}

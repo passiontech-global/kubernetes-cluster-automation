@@ -139,6 +139,73 @@ func TestEndpointResolverCancelledCtxDoesNotPoisonNegativeCache(t *testing.T) {
 	}
 }
 
+func TestEndpointResolverInFlightCancelDoesNotPoisonNegativeCache(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	started := make(chan struct{})
+	detectFinished := make(chan struct{})
+	nowHooked := make(chan struct{}, 2)
+	var calls atomic.Int32
+
+	r := &EndpointResolver{
+		AutoDetect:  true,
+		Mode:        ObsBackendAuto,
+		NegativeTTL: 2 * time.Minute,
+		Now: func() time.Time {
+			select {
+			case nowHooked <- struct{}{}:
+			default:
+			}
+			return now
+		},
+		DetectFn: func(ctx context.Context, _ *http.Client, _ ObsBackendMode) (ObsTarget, bool) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started)
+				<-ctx.Done()
+				close(detectFinished)
+				return ObsTarget{}, false
+			}
+			return DefaultPrometheusTarget(), true
+		},
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var canceledEP string
+	var canceledOK bool
+	go func() {
+		defer wg.Done()
+		canceledEP, canceledOK = r.Resolve(cctx, nil)
+	}()
+
+	<-started
+	cancel()
+	wg.Wait()
+	if canceledOK || canceledEP != "" {
+		t.Fatalf("canceled in-flight Resolve = (%q, %v), want ('', false)", canceledEP, canceledOK)
+	}
+	<-detectFinished
+	// Wait until the detached singleflight goroutine passes nowFn() and releases r.mu.
+	<-nowHooked
+	time.Sleep(20 * time.Millisecond)
+	r.mu.Lock()
+	negLen := len(r.negUntil)
+	r.mu.Unlock()
+	if negLen != 0 {
+		t.Fatalf("in-flight cancellation poisoned negUntil with %d entries", negLen)
+	}
+
+	ep, ok := r.Resolve(context.Background(), nil)
+	if !ok || ep != DefaultPrometheusTarget().QueryURL {
+		t.Fatalf("subsequent Resolve after in-flight cancellation = (%q, %v), want (%q, true)",
+			ep, ok, DefaultPrometheusTarget().QueryURL)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("DetectFn calls = %d, want 2 (second Resolve must not hit negative cache)", calls.Load())
+	}
+}
+
 func TestEndpointResolverSingleflightColdStartAndExpiredNegCache(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)

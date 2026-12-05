@@ -22,6 +22,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -139,16 +141,20 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 		promSamples = sw.At(0).Samples
 	}
 
+	canonicalizeNode := buildNodeCanonicalizer(nodes)
+
 	podsByUID := make(map[types.UID]*corev1.Pod, len(pods))
+	attrPodsByUID := make(map[types.UID]*corev1.Pod, len(pods))
 	exportAllNodes := make(map[string]map[string]bool)
 	for i := range pods {
 		p := &pods[i]
+		attrPodsByUID[p.UID] = p
 		if p.DeletionTimestamp != nil {
 			continue
 		}
 		podsByUID[p.UID] = p
 		for _, expKey := range podNetworkExportKeys(p) {
-			addSetEntry(exportAllNodes, expKey, p.Spec.NodeName)
+			addSetEntry(exportAllNodes, expKey, canonicalizeNode(p.Spec.NodeName))
 		}
 	}
 
@@ -177,12 +183,13 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 			continue
 		}
 		pod := podsByUID[podUID]
-		nodeName := cmp.Or(s.Label("node", "instance"), "")
-		if pod != nil && pod.Spec.NodeName != "" {
-			nodeName = pod.Spec.NodeName
+		attrPod := attrPodsByUID[podUID]
+		nodeName := canonicalizeNode(s.Label("node", "instance"))
+		if attrPod != nil && attrPod.Spec.NodeName != "" {
+			nodeName = canonicalizeNode(attrPod.Spec.NodeName)
 		}
 		fstype := cmp.Or(s.Label("fstype"), "network")
-		exportKey := normalizeExportKey(s.Label("export", "share", "source"), pod)
+		exportKey := normalizeExportKey(s.Label("export", "share", "source"), attrPod)
 		if nodeName != "" {
 			staleNodes[nodeName] = true
 			promNodesSeen[nodeName] = true
@@ -267,6 +274,7 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 	// Blast-radius halt guard: >=2 nodes OR >=50% nodes sharing the same export/fstype.
 	halted, haltReason, haltSummary := checkStaleMountBlastRadius(staleNodes, exportStaleNodes, exportAllNodes)
 	if halted {
+		sc.Report.Find(haltSummary)
 		sc.Log.Info("HALT: correlated network stale mounts — freezing all evictions",
 			"reason", haltReason, "staleNodes", len(staleNodes), "summary", haltSummary)
 		if sc.Events != nil && !sc.Events.Capped() {
@@ -416,4 +424,72 @@ func addSetEntry(m map[string]map[string]bool, group, node string) {
 		m[group] = s
 	}
 	s[node] = true
+}
+
+// buildNodeCanonicalizer maps Kubernetes Node names, Hostname labels/addresses,
+// and InternalIP addresses (with or without :port and IPv6 brackets) onto their
+// canonical Node.Name so Prometheus instance labels (e.g. "<ip>:9100") do not
+// split one node into distinct staleNodes keys.
+func buildNodeCanonicalizer(nodes []corev1.Node) func(string) string {
+	aliases := make(map[string]string, len(nodes)*4)
+	setAlias := func(alias, canonical string) {
+		a := strings.TrimSpace(alias)
+		if a == "" || canonical == "" {
+			return
+		}
+		if _, exists := aliases[a]; !exists {
+			aliases[a] = canonical
+		}
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Name != "" {
+			aliases[n.Name] = n.Name
+		}
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Name == "" {
+			continue
+		}
+		if hostLabel := n.Labels[corev1.LabelHostname]; hostLabel != "" {
+			setAlias(hostLabel, n.Name)
+		}
+		for _, addr := range n.Status.Addresses {
+			switch addr.Type {
+			case corev1.NodeHostName:
+				setAlias(addr.Address, n.Name)
+			case corev1.NodeInternalIP:
+				raw := strings.TrimSpace(addr.Address)
+				setAlias(raw, n.Name)
+				if ip, err := netip.ParseAddr(raw); err == nil {
+					setAlias(ip.String(), n.Name)
+				}
+			}
+		}
+	}
+	return func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		if canon, ok := aliases[s]; ok {
+			return canon
+		}
+		host := s
+		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+			host = h
+		} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+			host = strings.TrimSpace(s[1 : len(s)-1])
+		}
+		if canon, ok := aliases[host]; ok {
+			return canon
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if canon, ok := aliases[ip.String()]; ok {
+				return canon
+			}
+		}
+		return host
+	}
 }

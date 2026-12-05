@@ -45,6 +45,9 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 	portByIP map[string]string, healthyActive int) (bool, error) {
 
 	copies := deepCopySlices(epsList)
+	if len(copies) == 0 {
+		return false, nil
+	}
 	dirty := make([]bool, len(copies))
 	nextQuarantined := maps.Clone(quarantinedIPs)
 	nextPorts := maps.Clone(quarantinedPorts)
@@ -93,11 +96,22 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 			dirty[i] = true
 		}
 	}
-	commitQuarantined := nextQuarantined
-	commitPorts := nextPorts
-	abortedIPs := map[string]bool{}
+
+	outcomes := make([]sliceAttemptOutcome, len(copies))
 	mutate := func(target *discoveryv1.EndpointSlice, idx int, live []*discoveryv1.EndpointSlice) {
+		out := sliceAttemptOutcome{
+			removed:      map[string]bool{},
+			aborted:      map[string]bool{},
+			sawOtherPeer: map[string]bool{},
+		}
+		if idx == 0 {
+			out.freshQ = parseQuarantineAnnotation(target)
+			out.freshP = parseQuarantinePortsAnnotation(target)
+		}
 		attemptQ := maps.Clone(quarantinedIPs)
+		if attemptQ == nil {
+			attemptQ = map[string]bool{}
+		}
 		attemptP := maps.Clone(quarantinedPorts)
 		if attemptP == nil {
 			attemptP = map[string]string{}
@@ -115,15 +129,17 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 			inTarget := slices.Contains(sliceIPs(target), ip)
 			routable := routableSliceIPs(live)
 			if !hasOtherRoutableInFamily(routable, ip) {
-				if inTarget || idx == 0 {
+				if inTarget {
 					log.Info("WARN: aborting quarantine removal on live EndpointSlice — removing IP would leave address family with <1 routable endpoint",
 						"slice", target.Name, "ip", ip)
+					out.aborted[ip] = true
 				}
-				abortedIPs[ip] = true
 				continue
 			}
-			delete(abortedIPs, ip)
-			removeSliceIP(target, ip)
+			out.sawOtherPeer[ip] = true
+			if removeSliceIP(target, ip) {
+				out.removed[ip] = true
+			}
 			attemptQ[ip] = true
 			if p := portByIP[ip]; p != "" {
 				attemptP[ip] = p
@@ -137,27 +153,67 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 		if idx == 0 {
 			writeQuarantineAnnotation(target, attemptQ)
 			writeQuarantinePortsAnnotation(target, attemptP)
-			commitQuarantined = attemptQ
-			commitPorts = attemptP
+			out.primaryQ = attemptQ
+			out.primaryP = attemptP
 		} else {
 			delete(target.Annotations, endpointGuardAnno)
 			delete(target.Annotations, endpointGuardPortsAnno)
 		}
+		outcomes[idx] = out
 	}
-	errs, suppressed := g.updateDirtySlices(ctx, copies, dirty, true, mutate)
+	errs, statuses, suppressed := g.updateDirtySlicesDetailed(ctx, copies, dirty, true, mutate)
 	for _, err := range errs {
 		if err != nil {
 			return false, err
 		}
 	}
-	if suppressed {
+	anyExecuted := false
+	for i, st := range statuses {
+		if dirty[i] && st.executed {
+			anyExecuted = true
+			break
+		}
+	}
+	if suppressed && !anyExecuted {
 		return true, nil
 	}
-	for _, ip := range toAdd {
+
+	var primaryQ map[string]bool
+	var primaryP map[string]string
+	if !dirty[0] {
+		primaryQ = parseQuarantineAnnotation(epsList[0])
+		primaryP = parseQuarantinePortsAnnotation(epsList[0])
+	} else if statuses[0].executed {
+		primaryQ = outcomes[0].primaryQ
+		primaryP = outcomes[0].primaryP
+	} else {
+		primaryQ = outcomes[0].freshQ
+		primaryP = outcomes[0].freshP
+	}
+
+	commitQuarantined, commitPorts, finalAdded, finalAborted := settleSliceQuarantineState(
+		copies, epsList, dirty, statuses, outcomes,
+		quarantinedIPs, quarantinedPorts, toAdd, toRemove, portByIP,
+	)
+
+	// Reconcile primary annotations whenever secondary slice mutations diverged
+	// from what copies[0] holds (single-slice clusters never need this pass).
+	if len(copies) > 1 && (!maps.Equal(primaryQ, commitQuarantined) || !maps.Equal(primaryP, commitPorts)) {
+		reconcileExec, reconcileSupp, rerr := g.reconcilePrimarySliceAnnotations(
+			ctx, copies[0].Name, commitQuarantined, commitPorts)
+		if rerr != nil {
+			return false, rerr
+		}
+		if reconcileSupp && !anyExecuted && !reconcileExec {
+			return true, nil
+		}
+	}
+
+	for _, ip := range finalAdded {
 		log.Info("RE-ADD: recovered apiserver back in kubernetes EndpointSlice", "ip", ip)
 	}
 	for _, ip := range toRemove {
-		if abortedIPs[ip] {
+		if finalAborted[ip] {
 			continue
 		}
 		log.Info("QUARANTINE: wedged apiserver pulled from kubernetes EndpointSlice",
@@ -390,6 +446,136 @@ func liveSliceWithTarget(siblings []*discoveryv1.EndpointSlice, target *discover
 	return out
 }
 
+type sliceAttemptOutcome struct {
+	removed      map[string]bool
+	aborted      map[string]bool
+	sawOtherPeer map[string]bool
+	primaryQ     map[string]bool
+	primaryP     map[string]string
+	freshQ       map[string]bool
+	freshP       map[string]string
+}
+
+type sliceUpdateStatus struct {
+	executed   bool
+	suppressed bool
+}
+
+// settleSliceQuarantineState computes the committed quarantine set, port map,
+// re-added list, and aborted removal set from the settled per-slice execution
+// outcomes across all slices.
+func settleSliceQuarantineState(
+	copies, epsList []*discoveryv1.EndpointSlice,
+	dirty []bool,
+	statuses []sliceUpdateStatus,
+	outcomes []sliceAttemptOutcome,
+	quarantinedIPs map[string]bool,
+	quarantinedPorts map[string]string,
+	toAdd, toRemove []string,
+	portByIP map[string]string,
+) (map[string]bool, map[string]string, []string, map[string]bool) {
+	commitQuarantined := map[string]bool{}
+	for ip, q := range quarantinedIPs {
+		if q {
+			commitQuarantined[ip] = true
+		}
+	}
+	commitPorts := maps.Clone(quarantinedPorts)
+	if commitPorts == nil {
+		commitPorts = map[string]string{}
+	}
+
+	finalAdded := make([]string, 0, len(toAdd))
+	for _, ip := range toAdd {
+		if targetIdx := sliceIdxForIPPort(copies, ip, portByIP[ip]); targetIdx >= 0 &&
+			dirty[targetIdx] && statuses[targetIdx].suppressed {
+			continue
+		}
+		delete(commitQuarantined, ip)
+		delete(commitPorts, ip)
+		finalAdded = append(finalAdded, ip)
+	}
+
+	finalAborted := map[string]bool{}
+	for _, ip := range toRemove {
+		var removedAny, abortedAny, sawPeerAny, suppressedTarget bool
+		for i := range copies {
+			if !dirty[i] {
+				continue
+			}
+			if statuses[i].suppressed {
+				if slices.Contains(sliceIPs(copies[i]), ip) || slices.Contains(sliceIPs(epsList[i]), ip) {
+					suppressedTarget = true
+				}
+				continue
+			}
+			if outcomes[i].removed[ip] {
+				removedAny = true
+			}
+			if outcomes[i].aborted[ip] {
+				abortedAny = true
+			}
+			if outcomes[i].sawOtherPeer[ip] {
+				sawPeerAny = true
+			}
+		}
+		if removedAny || (!abortedAny && !suppressedTarget && sawPeerAny) {
+			commitQuarantined[ip] = true
+			if p := portByIP[ip]; p != "" {
+				commitPorts[ip] = p
+			}
+		} else {
+			finalAborted[ip] = true
+		}
+	}
+	for ip := range commitPorts {
+		if !commitQuarantined[ip] {
+			delete(commitPorts, ip)
+		}
+	}
+	return commitQuarantined, commitPorts, finalAdded, finalAborted
+}
+
+// reconcilePrimarySliceAnnotations updates the primary slice's quarantine
+// annotations to match the committed multi-slice membership outcomes when
+// secondary slices diverged from what copies[0] wrote during Pass 1.
+func (g *apiServerEndpointGuard) reconcilePrimarySliceAnnotations(
+	ctx context.Context, sliceName string,
+	commitQuarantined map[string]bool, commitPorts map[string]string,
+) (bool, bool, error) {
+	slicesClient := g.cs.DiscoveryV1().EndpointSlices(endpointGuardNS)
+	var executed, suppressed bool
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh, err := slicesClient.Get(ctx, sliceName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		target := fresh.DeepCopy()
+		writeQuarantineAnnotation(target, commitQuarantined)
+		writeQuarantinePortsAnnotation(target, commitPorts)
+		if reflect.DeepEqual(target, fresh) {
+			executed, suppressed = false, false
+			return nil
+		}
+		exec, uerr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     g.cs,
+			Obj:    target,
+			Action: "update-apiserver-endpointslice",
+		}, func(ctx context.Context) error {
+			_, err := slicesClient.Update(ctx, target, metav1.UpdateOptions{})
+			return err
+		})
+		if uerr == nil {
+			executed, suppressed = exec, !exec
+		}
+		return uerr
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("reconcile endpointslice/%s annotations: %w", sliceName, err)
+	}
+	return executed, suppressed, nil
+}
+
 // updateDirtySlices updates every dirty slice copy. Each write is
 // wrapped in retry.RetryOnConflict so probe-window drift or 409 races
 // against the apiserver's endpoint reconciler / endpointslicemirroring
@@ -401,13 +587,22 @@ func liveSliceWithTarget(siblings []*discoveryv1.EndpointSlice, target *discover
 func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 	copies []*discoveryv1.EndpointSlice, dirty []bool, stopOnErr bool,
 	mutate func(target *discoveryv1.EndpointSlice, idx int, live []*discoveryv1.EndpointSlice)) ([]error, bool) {
+	errs, _, anySuppressed := g.updateDirtySlicesDetailed(ctx, copies, dirty, stopOnErr, mutate)
+	return errs, anySuppressed
+}
+
+func (g *apiServerEndpointGuard) updateDirtySlicesDetailed(ctx context.Context,
+	copies []*discoveryv1.EndpointSlice, dirty []bool, stopOnErr bool,
+	mutate func(target *discoveryv1.EndpointSlice, idx int, live []*discoveryv1.EndpointSlice)) ([]error, []sliceUpdateStatus, bool) {
 	errs := make([]error, len(copies))
+	statuses := make([]sliceUpdateStatus, len(copies))
 	slicesClient := g.cs.DiscoveryV1().EndpointSlices(endpointGuardNS)
 	anySuppressed := false
 	for i, s := range copies {
 		if !dirty[i] {
 			continue
 		}
+		sliceExecuted := false
 		sliceSuppressed := false
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			fresh, err := slicesClient.Get(ctx, s.Name, metav1.GetOptions{})
@@ -422,6 +617,7 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 			live := liveSliceWithTarget(siblings, target)
 			mutate(target, i, live)
 			if reflect.DeepEqual(target, fresh) {
+				sliceExecuted = false
 				sliceSuppressed = false
 				return nil
 			}
@@ -434,6 +630,7 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 				return uerr
 			})
 			if err == nil {
+				sliceExecuted = executed
 				sliceSuppressed = !executed
 			}
 			return err
@@ -441,11 +638,17 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 		if err != nil {
 			errs[i] = fmt.Errorf("update endpointslice/%s: %w", s.Name, err)
 			if stopOnErr {
-				return errs, anySuppressed
+				return errs, statuses, anySuppressed
 			}
-		} else if sliceSuppressed {
-			anySuppressed = true
+		} else {
+			statuses[i] = sliceUpdateStatus{
+				executed:   sliceExecuted,
+				suppressed: sliceSuppressed,
+			}
+			if sliceSuppressed {
+				anySuppressed = true
+			}
 		}
 	}
-	return errs, anySuppressed
+	return errs, statuses, anySuppressed
 }

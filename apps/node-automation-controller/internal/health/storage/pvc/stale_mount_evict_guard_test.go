@@ -410,3 +410,177 @@ func TestStaleMountEvictGuardRespectsDryRunAndMaintenance(t *testing.T) {
 		t.Fatalf("dry-run mode must suppress eviction, got %d", evictAttempts.Load())
 	}
 }
+
+func TestStaleMountEvictGuardCanonicalizesInstanceAndTerminatingPodAttribution(t *testing.T) {
+	t.Run("deleted pod sample with instance IP:port on single NetworkMountStale=True node does not false-halt and dedupes promNodesSeen", func(t *testing.T) {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+		t.Cleanup(func() {
+			staleMountDetectedGauge.Reset()
+			staleMountEvictedTotal.Reset()
+		})
+		t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+		w1 := staleMountNode("w1", true)
+		w1.Status.Addresses = []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "10.0.0.12"},
+			{Type: corev1.NodeHostName, Address: "w1.internal"},
+		}
+		w2 := staleMountNode("w2", false)
+		w2.Status.Addresses = []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "10.0.0.13"},
+		}
+
+		// Prometheus sample from node-host-agent omits "node" label and carries
+		// instance="<InternalIP>:9100" for a pod_uid that was already deleted,
+		// alongside an active controller-owned pod on w1.
+		srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+			if strings.Contains(q, staleMountPromQuery) {
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"pod_uid": "uid-deleted", "instance": "10.0.0.12:9100", "fstype": "nfs4"}, Value: 1},
+					{Labels: map[string]string{"pod_uid": "uid-live", "instance": "10.0.0.12:9100", "fstype": "nfs4"}, Value: 1},
+				}
+			}
+			return nil
+		})
+
+		var escMu sync.Mutex
+		var escalations []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escalations = append(escalations, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+
+		pol := heal.NewPolicy()
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		cs := fake.NewSimpleClientset(
+			w1,
+			w2,
+			staleMountPod("apps", "web-live", "uid-live", "w1", "own-live", true, nil, ""),
+		)
+		evicted := recordEvictions(cs)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Policy = pol
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+
+		chk := NewStaleMountEvictGuardCheck(d)
+		res := probetest.Drive(t, context.Background(), d, chk)
+		pol.ShutdownEscalation(context.Background())
+
+		if res.Pass {
+			t.Fatal("expected FAIL detection when stale mount sample is active")
+		}
+		escMu.Lock()
+		gotEsc := len(escalations)
+		escMu.Unlock()
+		if gotEsc != 0 {
+			t.Fatalf("expected 0 escalations (single canonical node w1 must not trip multi_node_stale_mount_correlation), got %+v", escalations)
+		}
+		if len(*evicted) != 1 || (*evicted)[0] != "apps/web-live" {
+			t.Fatalf("evicted = %v, want [apps/web-live] (false multi-node halt blocked eviction)", *evicted)
+		}
+		if got := testutil.ToFloat64(staleMountDetectedGauge.WithLabelValues("", "", "w1", "node_condition")); got != 0 {
+			t.Fatalf("node_condition gauge for w1 = %v, want 0 (promNodesSeen should dedupe canonicalized w1)", got)
+		}
+	})
+
+	t.Run("terminating pod attributes node and export without becoming eviction candidate and IPv6/Hostname canonicalize", func(t *testing.T) {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+		t.Cleanup(func() {
+			staleMountDetectedGauge.Reset()
+			staleMountEvictedTotal.Reset()
+		})
+		t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+		w1 := staleMountNode("w1", true)
+		w1.Status.Addresses = []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "fd00::12"},
+			{Type: corev1.NodeHostName, Address: "w1.internal"},
+		}
+		w2 := staleMountNode("w2", false)
+		w2.Status.Addresses = []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "fd00::13"},
+		}
+
+		termPod := staleMountPod("apps", "term-web", "uid-term", "w1", "own-term", false, nil, "shared-nfs")
+		now := metav1.NewTime(time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC))
+		termPod.DeletionTimestamp = &now
+		termPod.Finalizers = []string{"kubernetes.io/pvc-protection"}
+
+		// Sample 1: terminating pod on w1 (no export label -> must attribute to w1 & pvc:apps/shared-nfs).
+		// Sample 2: deleted pod carrying bracketed IPv6 instance="[fd00::12]:9100" (must canonicalize to w1).
+		// Sample 3: deleted pod carrying Hostname instance="w1.internal:9100" (must canonicalize to w1).
+		// Note: w2 has no stale mounts; w1 + w2 share pvc:apps/shared-nfs -> 1/2 (>=50%) triggers shared_export_stale_mount_storm,
+		// proving terminating pod export attribution worked, while staleNodes remains 1 node (not multi_node_stale_mount_correlation).
+		srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+			if strings.Contains(q, staleMountPromQuery) {
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"pod_uid": "uid-term", "instance": "[fd00::12]:9100", "fstype": "nfs4"}, Value: 1},
+					{Labels: map[string]string{"pod_uid": "uid-gone-v6", "instance": "[fd00::12]:9100", "fstype": "nfs4"}, Value: 1},
+					{Labels: map[string]string{"pod_uid": "uid-gone-host", "instance": "w1.internal:9100", "fstype": "nfs4"}, Value: 1},
+				}
+			}
+			return nil
+		})
+
+		var escMu sync.Mutex
+		var escalations []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escalations = append(escalations, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+
+		pol := heal.NewPolicy()
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		cs := fake.NewSimpleClientset(
+			w1,
+			w2,
+			termPod,
+			staleMountPod("apps", "healthy-w2", "uid-w2", "w2", "own-w2", true, nil, "shared-nfs"),
+		)
+		evicted := recordEvictions(cs)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Policy = pol
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+
+		chk := NewStaleMountEvictGuardCheck(d)
+		res := probetest.Drive(t, context.Background(), d, chk)
+		pol.ShutdownEscalation(context.Background())
+
+		if res.Pass {
+			t.Fatal("expected FAIL")
+		}
+		if len(*evicted) != 0 {
+			t.Fatalf("terminating pod must not be evicted, got %v", *evicted)
+		}
+		if got := testutil.ToFloat64(staleMountDetectedGauge.WithLabelValues("", "", "w1", "node_condition")); got != 0 {
+			t.Fatalf("node_condition gauge for w1 = %v, want 0 (promNodesSeen should dedupe canonicalized w1)", got)
+		}
+		escMu.Lock()
+		defer escMu.Unlock()
+		if len(escalations) != 1 || escalations[0].GuardrailReason != "shared_export_stale_mount_storm" {
+			t.Fatalf("expected shared_export_stale_mount_storm (not multi_node_stale_mount_correlation), got %+v", escalations)
+		}
+	})
+}

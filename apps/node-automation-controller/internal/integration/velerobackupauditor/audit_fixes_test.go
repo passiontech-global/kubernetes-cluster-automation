@@ -1,6 +1,7 @@
 package velerobackupauditor
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -253,3 +254,99 @@ func TestBug14VeleroLiveReverifyPhaseUIDAndRVPreconditions(t *testing.T) {
 		}
 	})
 }
+
+func TestVeleroConflictDoesNotIncrementErrorMetric(t *testing.T) {
+	now := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+
+	t.Run("cleanWedgedTransfer treats 409 Conflict as benign deferral", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		pvb := testutil.Unstructured(
+			veleroPVBGVR.GroupVersion().WithKind("PodVolumeBackup"),
+			"apps", "pvb-conflict",
+			map[string]any{
+				"spec": map[string]any{"node": "node-1"},
+				"status": map[string]any{
+					"phase":          "InProgress",
+					"startTimestamp": now.Add(-8 * time.Hour).UTC().Format(time.RFC3339),
+				},
+			})
+		pvb.SetUID(types.UID("uid-pvb-conflict"))
+		pvb.SetResourceVersion("10")
+
+		agent := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "velero",
+				Name:              "node-agent-xyz",
+				UID:               types.UID("uid-agent-conflict"),
+				CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Hour)),
+				Labels:            map[string]string{"name": "node-agent"},
+			},
+			Spec: corev1.PodSpec{NodeName: "node-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		}
+
+		cs := kfake.NewSimpleClientset(agent)
+		dyn := newDynFake(pvb)
+		dyn.PrependReactor("delete", "podvolumebackups", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(veleroPVBGVR.GroupResource(), "pvb-conflict", errConflictTest)
+		})
+		a := newVeleroAuditor(dyn, now)
+		a.cs = cs
+		a.queue = "velero-backup-auditor"
+
+		before := testutil.QueueErrorCount(t, "velero-backup-auditor")
+		acted, bounced := a.cleanWedgedTransfer(ctx, veleroPVBGVR, pvb, now.Add(-8*time.Hour), now, "pvb")
+		if acted || bounced {
+			t.Fatalf("cleanWedgedTransfer on 409 = (%v,%v), want (false,false)", acted, bounced)
+		}
+		if got := testutil.QueueErrorCount(t, "velero-backup-auditor") - before; got != 0 {
+			t.Fatalf("409 Conflict incremented error metric by %v, want 0", got)
+		}
+		if !testutil.PodExists(t, cs, "velero", "node-agent-xyz") {
+			t.Fatal("node-agent pod must not be bounced after PVB Delete returned 409")
+		}
+		if proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-pvb-409", now.Add(time.Second)); !proceed || unver {
+			t.Fatalf("Gate after PVB 409 = (%v,%v), want (true,false) — grant leaked", proceed, unver)
+		}
+	})
+
+	t.Run("reinitStaleRepo treats 409 Conflict as benign deferral", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		repo := testutil.Unstructured(
+			veleroRepoGVR.GroupVersion().WithKind("BackupRepository"),
+			"velero", "repo-conflict",
+			map[string]any{"status": map[string]any{"phase": "NotReady"}})
+		repo.SetUID(types.UID("uid-repo-conflict"))
+		repo.SetResourceVersion("42")
+
+		cs := kfake.NewSimpleClientset()
+		dyn := newDynFake(repo)
+		dyn.PrependReactor("delete", "backuprepositories", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(veleroRepoGVR.GroupResource(), "repo-conflict", errConflictTest)
+		})
+		a := newVeleroAuditor(dyn, now)
+		a.cs = cs
+		a.queue = "velero-backup-auditor"
+
+		before := testutil.QueueErrorCount(t, "velero-backup-auditor")
+		a.reinitStaleRepo(ctx, repo, "velero", "repo-conflict")
+		if got := testutil.QueueErrorCount(t, "velero-backup-auditor") - before; got != 0 {
+			t.Fatalf("409 Conflict incremented error metric by %v, want 0", got)
+		}
+		if a.repoHealed.CooledDown("backuprepository/velero/repo-conflict", veleroRepoHealedCooldown, now.Add(time.Minute)) {
+			t.Fatal("409 Conflict stamped repo cooldown — delete did not execute")
+		}
+		if proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-repo-409", now.Add(time.Second)); !proceed || unver {
+			t.Fatalf("Gate after BackupRepository 409 = (%v,%v), want (true,false) — grant leaked", proceed, unver)
+		}
+	})
+}
+
+var errConflictTest = errors.New("resourceVersion mismatch")

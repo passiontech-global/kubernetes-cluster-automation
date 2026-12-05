@@ -321,9 +321,11 @@ func (a *veleroBackupAuditor) cleanWedgedTransferCached(ctx context.Context,
 	switch {
 	case err == nil && !executed:
 		return false, false
-	case apierrors.IsNotFound(err):
-		// Already deleted between list and heal — heal.DeleteObject already
-		// refunded the budget grant, so do not bounce node-agent unbudgeted.
+	case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
+		// Already deleted or modified concurrently (ResourceVersion/UID
+		// precondition mismatch) — heal.DeleteObject already refunded the
+		// budget grant, so defer cleanly without metering an error or bouncing
+		// node-agent unbudgeted.
 		return false, false
 	case err != nil:
 		log.Error(err, "wedged transfer delete failed",

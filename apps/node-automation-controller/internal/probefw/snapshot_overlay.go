@@ -165,15 +165,16 @@ func (d *Deps) InvalidateLeases(ctx context.Context) {
 	}
 }
 
-// InvalidateDeployments drops the Deployment census AND its
-// by-namespace index — the workload twin of InvalidateNodes for a
-// check that patched a Deployment's spec mid-sweep: later checks
+// InvalidateDeployments drops the Deployment census, its by-namespace
+// index, and SweepDerived caches — the workload twin of InvalidateNodes
+// for a check that patched a Deployment's spec mid-sweep: later checks
 // must re-list instead of evaluating the pre-patch replica count or
 // template. A no-op outside a sweep.
 func (d *Deps) InvalidateDeployments(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.deployments.reset()
 		s.deploymentsIdx.reset()
+		s.resetDerived()
 	}
 }
 
@@ -183,6 +184,7 @@ func (d *Deps) InvalidateStatefulSets(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.statefulSets.reset()
 		s.statefulSetsIdx.reset()
+		s.resetDerived()
 	}
 }
 
@@ -191,6 +193,7 @@ func (d *Deps) InvalidateDaemonSets(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.daemonSets.reset()
 		s.daemonSetsIdx.reset()
+		s.resetDerived()
 	}
 }
 

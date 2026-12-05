@@ -1097,3 +1097,208 @@ func TestEndpointGuardBug02LiveRecomputePreventsLastRoutableRemoval(t *testing.T
 		}
 	})
 }
+
+func TestEndpointGuardMultiSliceSplitBrainReconciliation(t *testing.T) {
+	mkDual := func() (*discoveryv1.EndpointSlice, *discoveryv1.EndpointSlice) {
+		ready := true
+		v4 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v4",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{
+				{Addresses: []string{"10.0.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
+				{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
+			},
+		}
+		v6 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v6",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv6,
+			Endpoints: []discoveryv1.Endpoint{
+				{Addresses: []string{"fd00::1"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
+				{Addresses: []string{"fd00::2"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
+			},
+		}
+		return v4, v6
+	}
+
+	setSiblingReady := func(t *testing.T, cs *fake.Clientset, sliceName, targetIP string, ready bool) {
+		t.Helper()
+		obj, err := cs.Tracker().Get(
+			discoveryv1.SchemeGroupVersion.WithResource("endpointslices"),
+			endpointGuardNS, sliceName,
+		)
+		if err != nil {
+			t.Fatalf("tracker get %s: %v", sliceName, err)
+		}
+		cur := obj.(*discoveryv1.EndpointSlice).DeepCopy()
+		for i := range cur.Endpoints {
+			for _, a := range cur.Endpoints[i].Addresses {
+				if a == targetIP {
+					r := ready
+					cur.Endpoints[i].Conditions.Ready = &r
+				}
+			}
+		}
+		if err := cs.Tracker().Update(
+			discoveryv1.SchemeGroupVersion.WithResource("endpointslices"),
+			cur, endpointGuardNS,
+		); err != nil {
+			t.Fatalf("tracker update %s: %v", sliceName, err)
+		}
+	}
+
+	t.Run("single-slice quarantine performs exactly one EndpointSlice update", func(t *testing.T) {
+		eps := kubeEndpointSlice([]string{"10.0.0.1", "10.0.0.2"})
+		cs := fake.NewSimpleClientset(eps)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		var updates atomic.Int32
+		cs.PrependReactor("update", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			updates.Add(1)
+			return false, nil, nil
+		})
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := updates.Load(); got != 1 {
+			t.Fatalf("single-slice EndpointSlice update count = %d, want 1", got)
+		}
+	})
+
+	t.Run("NAC-R1-01: sibling becomes routable before slice 1 reconciles primary annotations and memory", func(t *testing.T) {
+		v4, v6 := mkDual()
+		cs := fake.NewSimpleClientset(v4, v6)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		probes := probeTable{
+			"10.0.0.1": apiHealthyProbe(500),
+			"10.0.0.2": apiHealthyProbe(500),
+			"fd00::1":  {err: errors.New("v6 wedged")},
+			"fd00::2":  apiHealthyProbe(500),
+		}
+		g := newEndpointGuard(cs, dyn, probes)
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// During the decisive cycle:
+		// - Before idx==0 (Get kubernetes-v4): flip fd00::2 Ready=false so idx==0 sees no healthy v6 peer.
+		// - Before idx==1 (Get kubernetes-v6): flip fd00::2 back Ready=true so idx==1 removes fd00::1.
+		var flippedDown, flippedUp atomic.Bool
+		cs.PrependReactor("get", "endpointslices", func(act ktesting.Action) (bool, runtime.Object, error) {
+			ga := act.(ktesting.GetAction)
+			switch ga.GetName() {
+			case "kubernetes-v4":
+				if flippedDown.CompareAndSwap(false, true) {
+					setSiblingReady(t, cs, "kubernetes-v6", "fd00::2", false)
+				}
+			case "kubernetes-v6":
+				if flippedUp.CompareAndSwap(false, true) {
+					setSiblingReady(t, cs, "kubernetes-v6", "fd00::2", true)
+				}
+			}
+			return false, nil, nil
+		})
+
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		gotV4, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotV6, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("fd00::1 should have been removed from kubernetes-v6: %v", sliceAddrSet(gotV6))
+		}
+		if gotV4.Annotations[endpointGuardAnno] != "fd00::1" {
+			t.Fatalf("primary annotation = %q, want %q (untracked blackhole!)", gotV4.Annotations[endpointGuardAnno], "fd00::1")
+		}
+		if gotV4.Annotations[endpointGuardPortsAnno] != "fd00::1="+defaultEndpointGuardPort {
+			t.Fatalf("primary ports annotation = %q, want fd00::1=%s", gotV4.Annotations[endpointGuardPortsAnno], defaultEndpointGuardPort)
+		}
+		if !g.memQuarantine["fd00::1"] || !g.quarantineActive {
+			t.Fatalf("in-memory quarantine missed fd00::1: mem=%v active=%v", g.memQuarantine, g.quarantineActive)
+		}
+		if g.memQuarantinedPorts["fd00::1"] != defaultEndpointGuardPort {
+			t.Fatalf("in-memory quarantined ports = %v, want fd00::1=%s", g.memQuarantinedPorts, defaultEndpointGuardPort)
+		}
+	})
+
+	t.Run("NAC-R1-01: sibling loses routability before slice 1 clears phantom quarantine on primary and memory", func(t *testing.T) {
+		v4, v6 := mkDual()
+		cs := fake.NewSimpleClientset(v4, v6)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		probes := probeTable{
+			"10.0.0.1": apiHealthyProbe(500),
+			"10.0.0.2": apiHealthyProbe(500),
+			"fd00::1":  {err: errors.New("v6 wedged")},
+			"fd00::2":  apiHealthyProbe(500),
+		}
+		g := newEndpointGuard(cs, dyn, probes)
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// During the decisive cycle:
+		// - idx==0 (kubernetes-v4) updates first while fd00::2 is still Ready=true,
+		//   stamping fd00::1 onto kubernetes-v4's quarantine annotations.
+		// - Immediately before idx==1 (Get kubernetes-v6), fd00::2 becomes Ready=false,
+		//   forcing idx==1 to abort removing fd00::1.
+		var flippedDown atomic.Bool
+		cs.PrependReactor("get", "endpointslices", func(act ktesting.Action) (bool, runtime.Object, error) {
+			ga := act.(ktesting.GetAction)
+			if ga.GetName() == "kubernetes-v6" && flippedDown.CompareAndSwap(false, true) {
+				setSiblingReady(t, cs, "kubernetes-v6", "fd00::2", false)
+			}
+			return false, nil, nil
+		})
+
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		gotV4, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotV6, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("sole routable IPv6 fd00::1 was wrongly removed: %v", sliceAddrSet(gotV6))
+		}
+		if ann := gotV4.Annotations[endpointGuardAnno]; ann != "" {
+			t.Fatalf("phantom quarantine annotation left on kubernetes-v4: %q", ann)
+		}
+		if portsAnn := gotV4.Annotations[endpointGuardPortsAnno]; portsAnn != "" {
+			t.Fatalf("phantom quarantine ports annotation left on kubernetes-v4: %q", portsAnn)
+		}
+		if len(g.memQuarantine) != 0 || len(g.memQuarantinedPorts) != 0 || g.quarantineActive {
+			t.Fatalf("phantom quarantine left in memory: mem=%v ports=%v active=%v",
+				g.memQuarantine, g.memQuarantinedPorts, g.quarantineActive)
+		}
+	})
+}
