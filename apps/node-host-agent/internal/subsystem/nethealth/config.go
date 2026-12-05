@@ -30,16 +30,18 @@ import (
 
 // Defaults mirror the shell modules + DaemonSet host mounts.
 const (
-	defaultInterval       = 2 * time.Minute
-	defaultCycleTimeout   = 15 * time.Minute
-	defaultConsecNeeded   = 2
-	defaultMinRestart     = 30 * time.Minute
-	defaultHostRoot       = "/"
-	defaultProcRoot       = "/proc"
-	defaultSysClassNet    = "/sys/class/net"
-	defaultCiliumSocket   = "/run/cilium/cilium.sock"
-	defaultNodeLocalDNSIP = "169.254.20.10"
-	minUptimeSeconds      = 300
+	defaultInterval              = 2 * time.Minute
+	defaultCycleTimeout          = 15 * time.Minute
+	defaultConsecNeeded          = 2
+	defaultMinRestart            = 30 * time.Minute
+	defaultHostRoot              = "/"
+	defaultProcRoot              = "/proc"
+	defaultSysClassNet           = "/sys/class/net"
+	defaultCiliumSocket          = "/run/cilium/cilium.sock"
+	defaultCiliumRuntimeConfig   = "/run/cilium/state/agent-runtime-config.json"
+	defaultOrphanKPRBackupSubdir = "backups"
+	defaultNodeLocalDNSIP        = "169.254.20.10"
+	minUptimeSeconds             = 300
 
 	// suspectLogCadence throttles repeat suspect lines so a
 	// persisting cause doesn't spam the watchdog log every cycle
@@ -136,6 +138,12 @@ type Config struct {
 	CNIPMTUPeersFn       func(ctx context.Context) []string
 	NodeName             string
 	RouteFile            string
+	// P1-2: Orphan kube-proxy vs Cilium KPR conflict guard & opt-in cleanup.
+	orphanKubeProxyCleanupEnabled bool
+	orphanKubeProxyBackupDir      string
+	ciliumRuntimeConfig           string
+	ipvsFile                      string
+	linkDelFn                     func(pid int, name string) error
 
 	// Seams — nil gets production defaults.
 	// runHostCmd executes a host binary (ip, ping): hostexec NSNet —
@@ -421,6 +429,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.RouteFile == "" {
 		c.RouteFile = filepath.Join(c.procRoot, "1", "net", "route")
+	}
+	if c.ipvsFile == "" {
+		c.ipvsFile = filepath.Join(c.procRoot, "1", "net", "ip_vs")
+	}
+	if c.ciliumRuntimeConfig == "" {
+		c.ciliumRuntimeConfig = defaultCiliumRuntimeConfig
+	}
+	if c.orphanKubeProxyBackupDir == "" && c.WatchdogStateDir != "" {
+		c.orphanKubeProxyBackupDir = filepath.Join(c.WatchdogStateDir, defaultOrphanKPRBackupSubdir)
+	}
+	if c.linkDelFn == nil {
+		c.linkDelFn = netlinkx.LinkDel
 	}
 	if c.killFn == nil {
 		c.killFn = syscall.Kill

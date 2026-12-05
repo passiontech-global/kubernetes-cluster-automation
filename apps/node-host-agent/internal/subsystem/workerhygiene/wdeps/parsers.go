@@ -9,6 +9,7 @@ package wdeps
 import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,6 +100,39 @@ func ParseCiliumHealthNodes(body []byte) (int, bool) {
 	return len(resp.Cluster.Nodes), true
 }
 
+type ciliumServiceWire struct {
+	Spec struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+		Flags     struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"flags"`
+		BackendAddresses []struct {
+			IP string `json:"ip"`
+		} `json:"backend-addresses"`
+	} `json:"spec"`
+}
+
+func decodeCiliumServices(body []byte) ([]ciliumServiceWire, error) {
+	var list []ciliumServiceWire
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func ciliumServiceKey(svc ciliumServiceWire) (string, bool) {
+	ns, name := svc.Spec.Namespace, svc.Spec.Name
+	if name == "" {
+		ns, name = svc.Spec.Flags.Namespace, svc.Spec.Flags.Name
+	}
+	if name == "" {
+		return "", false
+	}
+	return ns + "/" + name, true
+}
+
 // ParseCiliumServiceBackends reduces the agent's GET /v1/service
 // payload (the `cilium-dbg service list -o json` source) to
 // "<namespace>/<name>" → backend count. k8s-derived services carry
@@ -108,30 +142,56 @@ func ParseCiliumHealthNodes(body []byte) (int, bool) {
 // entries (kube-dns lists a UDP and a TCP frontend — the desync
 // verdict only cares whether ANY backend is programmed).
 func ParseCiliumServiceBackends(body []byte) (map[string]int, error) {
-	var list []struct {
-		Spec struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-			Flags     struct {
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"flags"`
-			BackendAddresses []jsontext.Value `json:"backend-addresses"`
-		} `json:"spec"`
-	}
-	if err := json.Unmarshal(body, &list); err != nil {
+	list, err := decodeCiliumServices(body)
+	if err != nil {
 		return nil, err
 	}
 	out := map[string]int{}
 	for _, svc := range list {
-		ns, name := svc.Spec.Namespace, svc.Spec.Name
-		if name == "" {
-			ns, name = svc.Spec.Flags.Namespace, svc.Spec.Flags.Name
-		}
-		if name == "" {
+		key, ok := ciliumServiceKey(svc)
+		if !ok {
 			continue
 		}
-		out[ns+"/"+name] += len(svc.Spec.BackendAddresses)
+		out[key] += len(svc.Spec.BackendAddresses)
+	}
+	return out, nil
+}
+
+// ParseCiliumServiceBackendIPs extracts unique normalized backend IP
+// addresses per "<namespace>/<name>" from Cilium GET /v1/service.
+func ParseCiliumServiceBackendIPs(body []byte) (map[string][]string, error) {
+	list, err := decodeCiliumServices(body)
+	if err != nil {
+		return nil, err
+	}
+	seenBySvc := map[string]map[string]bool{}
+	out := map[string][]string{}
+	for _, svc := range list {
+		key, ok := ciliumServiceKey(svc)
+		if !ok {
+			continue
+		}
+		seen := seenBySvc[key]
+		if seen == nil {
+			seen = map[string]bool{}
+			seenBySvc[key] = seen
+			if _, exists := out[key]; !exists {
+				out[key] = nil
+			}
+		}
+		for _, b := range svc.Spec.BackendAddresses {
+			raw := strings.TrimSpace(b.IP)
+			if raw == "" {
+				continue
+			}
+			if parsed := net.ParseIP(raw); parsed != nil {
+				raw = parsed.String()
+			}
+			if !seen[raw] {
+				seen[raw] = true
+				out[key] = append(out[key], raw)
+			}
+		}
 	}
 	return out, nil
 }

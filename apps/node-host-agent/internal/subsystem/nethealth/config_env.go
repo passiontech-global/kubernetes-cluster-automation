@@ -75,6 +75,12 @@ func ConfigFromEnv(d EnvDeps) Config {
 			&cfg.CNIPMTUProbeInterval, defaultCNIPMTUProbeInterval),
 		envx.IntKnob(envnames.EnvCNIPMTUConsecFails,
 			&cfg.CNIPMTUConsecFails, defaultCNIPMTUConsecFails),
+		envx.BoolKnob(envnames.EnvOrphanKubeProxyCleanup,
+			&cfg.orphanKubeProxyCleanupEnabled, false),
+		envx.StringKnob(envnames.EnvOrphanKubeProxyBackupDir,
+			&cfg.orphanKubeProxyBackupDir, d.PathJoin("/var/lib/node-watchdog/backups")),
+		envx.StringKnob(envnames.EnvCiliumRuntimeConfig,
+			&cfg.ciliumRuntimeConfig, d.PathJoin(defaultCiliumRuntimeConfig)),
 	})
 	return cfg
 }

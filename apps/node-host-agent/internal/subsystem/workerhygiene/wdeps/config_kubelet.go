@@ -56,6 +56,14 @@ type KubeletConfig struct {
 	// CertMinDays is the minimum days remaining before
 	// worker-kubelet-cert-expiring latches (default 14).
 	CertMinDays int
+	// KubeletDir is the host kubelet state directory holding
+	// cpu_manager_state and memory_manager_state checkpoints.
+	KubeletDir string
+	// CheckpointHealEnabled enables opt-in (default OFF) atomic backup,
+	// unlink, and k0sworker restart when kubelet manager checkpoint state
+	// mismatches host hardware and 0 live Guaranteed containers exist
+	// (also controllable via WD_SIG_KUBELET_CHECKPOINT_HEAL=on|off).
+	CheckpointHealEnabled bool
 }
 
 func (k *KubeletConfig) applyDefaults() {
@@ -95,6 +103,9 @@ func (k *KubeletConfig) applyDefaults() {
 	if k.PKIDir == "" {
 		k.PKIDir = defaultKubeletPKIDir
 	}
+	if k.KubeletDir == "" {
+		k.KubeletDir = defaultKubeletDir
+	}
 	if k.CertMinDays <= 0 {
 		k.CertMinDays = defaultKubeletCertMinDays
 	}
@@ -123,5 +134,8 @@ func (k *KubeletConfig) envKnobs(d EnvDeps) []envx.Knob {
 			d.PathJoin("/var/lib/k0s/kubelet/pki")),
 		envx.IntKnob(envnames.EnvKubeletCertMinDays, &k.CertMinDays,
 			defaultKubeletCertMinDays),
+		envx.StringKnob(envnames.EnvKubeletDir, &k.KubeletDir,
+			d.PathJoin("/var/lib/k0s/kubelet")),
+		envx.BoolKnob(envnames.EnvKubeletCheckpointHeal, &k.CheckpointHealEnabled, false),
 	}
 }

@@ -239,7 +239,7 @@ func LinkAddrs(pid int, name string) ([]netlink.Addr, error) {
 // minus the fork+exec the shell-out cost every confirmed delete.
 // Refuses empty names and the loopback interface ("lo").
 func LinkDel(pid int, name string) error {
-	if name == "" || name == "lo" {
+	if IsProtectedLink(name) {
 		return fmt.Errorf("link del: refusing to delete protected interface %q", name)
 	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {

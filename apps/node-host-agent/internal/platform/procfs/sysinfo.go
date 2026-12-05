@@ -237,3 +237,61 @@ func ParsePSIFull(path string) (avg60, avg300 float64, ok bool) {
 	}
 	return st.FullAvg60, st.FullAvg300, true
 }
+
+// CiliumKPREnabled parses a Cilium /v1/config or agent-runtime-config.json
+// payload to determine whether full kube-proxy replacement (KPR) is enabled.
+// It prefers status.realized / realized configuration when present and treats
+// "true" / "strict" (case-insensitive) or boolean true as enabled, while
+// "false" / "disabled" / "none" / "partial" / "probe" report known=true,
+// enabled=false.
+func CiliumKPREnabled(data []byte) (enabled, known bool) {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return false, false
+	}
+	parseVal := func(v any) (en, ok bool) {
+		switch t := v.(type) {
+		case bool:
+			return t, true
+		case string:
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "true", "strict":
+				return true, true
+			case "false", "disabled", "none", "partial", "probe":
+				return false, true
+			}
+		}
+		return false, false
+	}
+	findKey := func(node any) (en, ok bool) {
+		m, isMap := node.(map[string]any)
+		if !isMap {
+			return false, false
+		}
+		for _, key := range []string{"kube-proxy-replacement", "kubeProxyReplacement", "enable-kube-proxy-replacement"} {
+			if val, exists := m[key]; exists {
+				if en, ok := parseVal(val); ok {
+					return en, true
+				}
+			}
+		}
+		return false, false
+	}
+	if m, ok := root.(map[string]any); ok {
+		if status, ok := m["status"].(map[string]any); ok {
+			if en, k := findKey(status["realized"]); k {
+				return en, true
+			}
+			if en, k := findKey(status); k {
+				return en, true
+			}
+		}
+		if en, k := findKey(m["realized"]); k {
+			return en, true
+		}
+		if en, k := findKey(m); k {
+			return en, true
+		}
+	}
+	return false, false
+}

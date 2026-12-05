@@ -263,6 +263,8 @@ type Deps struct {
 	PodCgroupPidsPressureRatio *prometheus.GaugeVec // top pids.current/pids.max ratio by (namespace, pod, container)
 	// Wave-15 self-healing guards — Prometheus gauges registered on /metrics.
 	PodEmptyDirMemoryBytes *prometheus.GaugeVec // top-10 emptyDir {medium: Memory} tmpfs usage by (namespace, pod, volume)
+	// P1-6 Cilium KPR stale-backend detector (detect-only).
+	CiliumKPRStaleBackend *prometheus.GaugeVec // 1 while Cilium KPR holds stale backend IPs by (namespace, service)
 
 	taskCfgMu    sync.Mutex
 	taskCfgCache map[string]cachedTaskConfig

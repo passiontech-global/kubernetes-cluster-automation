@@ -23,7 +23,9 @@ import (
 // are intentionally OUTSIDE HeartbeatSweptNames, each with its
 // reason — the escape hatch must be explicit, never silent.
 var deliberatelyUnswept = map[corev1.NodeConditionType]string{
-	corev1.NodeConditionType(latchdefs.CondNetworkMountStale): "P0-2 network mount stale condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 4 module ownership",
+	corev1.NodeConditionType(latchdefs.CondNetworkMountStale):         "P0-2 network mount stale condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 4 module ownership",
+	corev1.NodeConditionType(latchdefs.CondKubeletCheckpointMismatch): "P1-1 kubelet checkpoint mismatch condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 5 module ownership",
+	corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      "P1-2 CNI dataplane conflict condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 5 module ownership",
 }
 
 // TestConditionDefsCoveredByHeartbeatSweep pins the cross-app

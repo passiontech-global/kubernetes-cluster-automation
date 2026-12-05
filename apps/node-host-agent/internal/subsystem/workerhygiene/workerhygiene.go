@@ -210,6 +210,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_pod_emptydir_memory_bytes",
 		Help: "Live tmpfs bytes used by pressured pod emptyDir {medium: Memory} mounts (top-10 offenders).",
 	}, []string{"namespace", "pod", "volume"})
+	d.CiliumKPRStaleBackend = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_cilium_kpr_stale_backend",
+		Help: "1 when Cilium KPR BPF service map contains a backend IP removed from a critical Service's Ready EndpointSlices (detect-only).",
+	}, []string{"namespace", "service"})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -219,7 +223,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,
 		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio,
-		d.PodEmptyDirMemoryBytes); err != nil {
+		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

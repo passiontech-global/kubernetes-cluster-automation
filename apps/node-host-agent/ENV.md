@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (266 knobs
+source location of every reference in that package (273 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -103,6 +103,8 @@ subsystem has no env gate.
 
 - `NODE_HOST_AGENT_API_PEER` — `env.go:113`
 - `NODE_HOST_AGENT_API_SELF` — `env.go:112`
+- `NODE_HOST_AGENT_AUDIT_LOG_DIR` — `env.go:283`
+- `NODE_HOST_AGENT_AUDIT_LOG_RELIEF` — `env.go:282`
 - `NODE_HOST_AGENT_CCM_LEASE_LOSS_AUTOFIX` — `env.go:272`
 - `NODE_HOST_AGENT_CCM_LEASE_LOSS_ENABLED` — `env.go:231`
 - `NODE_HOST_AGENT_CCM_LEASE_LOSS_MAX_FAILURES` — `env.go:258`
@@ -239,6 +241,7 @@ subsystem has no env gate.
 
 ### `internal/subsystem/nethealth`
 
+- `NODE_HOST_AGENT_CILIUM_RUNTIME_CONFIG` — `config_env.go:82`
 - `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_env.go:63`
 - `NODE_HOST_AGENT_CNI_PMTU_CONSEC_FAILS` — `config_env.go:76`
 - `NODE_HOST_AGENT_CNI_PMTU_GUARD_ENABLED` — `config_env.go:71`
@@ -251,6 +254,8 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_NETHEALTH_CONSEC_NEEDED` — `config_env.go:58`
 - `NODE_HOST_AGENT_NETHEALTH_INTERVAL` — `config_env.go:47`
 - `NODE_HOST_AGENT_NETHEALTH_MIN_RESTART` — `config_env.go:59`
+- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_BACKUP_DIR` — `config_env.go:80`
+- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_CLEANUP` — `config_env.go:78`
 - `NODE_HOST_AGENT_PROC_NET_UDP` — `config_env.go:55`
 - `NODE_HOST_AGENT_PROC_NET_UDP6` — `config_env.go:56`
 - `NODE_HOST_AGENT_SYS_CLASS_NET` — `config_env.go:65`
@@ -284,7 +289,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_cilium.go:62`
 - `NODE_HOST_AGENT_CONTAINERD_METADB_CEILING_BYTES` — `config_runtime.go:101`
 - `NODE_HOST_AGENT_CONTAINERD_METADB_LATENCY_FLOOR` — `config_runtime.go:103`
-- `NODE_HOST_AGENT_CONTAINERD_SOCKET` — `config.go:248`
+- `NODE_HOST_AGENT_CONTAINERD_SOCKET` — `config.go:251`
 - `NODE_HOST_AGENT_COREDUMP_DIR` — `config_disk.go:156`
 - `NODE_HOST_AGENT_CPU_CFS_THROTTLE_RATIO` — `config_wave3.go:43`
 - `NODE_HOST_AGENT_CPU_HOST_IDLE_MIN_RATIO` — `config_wave3.go:44`
@@ -298,7 +303,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_CTR_KILL_HUNG_RUNC` — `config_wave2.go:97`
 - `NODE_HOST_AGENT_CTR_RUNC_MAX_AGE` — `config_wave2.go:98`
 - `NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR` — `config_ctr.go:96`
-- `NODE_HOST_AGENT_CTR_TASK_ROOT` — `config.go:234`
+- `NODE_HOST_AGENT_CTR_TASK_ROOT` — `config.go:237`
 - `NODE_HOST_AGENT_DAEMON_FD_PRESSURE_ENABLED` — `config_runtime.go:98`
 - `NODE_HOST_AGENT_DEV_SHM_DIR` — `config_disk.go:152`
 - `NODE_HOST_AGENT_DSTATE_STORM_THRESHOLD` — `config_pressure.go:61`
@@ -311,13 +316,13 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_GPU_GUARD_MODE` — `config_wave2.go:109`
 - `NODE_HOST_AGENT_GPU_GUARD_PROBE_SECONDS` — `config_wave2.go:113`
 - `NODE_HOST_AGENT_GPU_HEAL_ENABLED` — `config_wave2.go:112`
-- `NODE_HOST_AGENT_HOST_RESOLV_CONF` — `config.go:252`
+- `NODE_HOST_AGENT_HOST_RESOLV_CONF` — `config.go:255`
 - `NODE_HOST_AGENT_HOST_RUN_DIR` — `config_disk.go:150`
-- `NODE_HOST_AGENT_HYGIENE_CONSEC_NEEDED` — `config.go:264`
-- `NODE_HOST_AGENT_HYGIENE_CYCLE_TIMEOUT` — `config.go:232`
-- `NODE_HOST_AGENT_HYGIENE_INTERVAL` — `config.go:231`
+- `NODE_HOST_AGENT_HYGIENE_CONSEC_NEEDED` — `config.go:267`
+- `NODE_HOST_AGENT_HYGIENE_CYCLE_TIMEOUT` — `config.go:235`
+- `NODE_HOST_AGENT_HYGIENE_INTERVAL` — `config.go:234`
 - `NODE_HOST_AGENT_HYGIENE_MAX_FORCE_DELETE` — `config_teardown.go:38`
-- `NODE_HOST_AGENT_HYGIENE_MIN_RESTART_INTERVAL` — `config.go:265`
+- `NODE_HOST_AGENT_HYGIENE_MIN_RESTART_INTERVAL` — `config.go:268`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_DELETE_AGE` — `config_teardown.go:36`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_WEDGE_AGE` — `config_teardown.go:37`
 - `NODE_HOST_AGENT_IMAGE_GC_COOLDOWN` — `config_ctr.go:95`
@@ -326,19 +331,21 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_INOTIFY_EVICT_RUNAWAY_POD` — `config_pressure.go:64`
 - `NODE_HOST_AGENT_INOTIFY_MAX_INSTANCES_CEILING` — `config_pressure.go:62`
 - `NODE_HOST_AGENT_INOTIFY_MAX_WATCHES_CEILING` — `config_pressure.go:63`
-- `NODE_HOST_AGENT_K0S_WORKER_UNIT` — `config.go:238`
-- `NODE_HOST_AGENT_KUBELET_CERT_MIN_DAYS` — `config_kubelet.go:124`
-- `NODE_HOST_AGENT_KUBELET_PKI_DIR` — `config_kubelet.go:122`
-- `NODE_HOST_AGENT_KUBELET_PODS_DIR` — `config.go:250`
-- `NODE_HOST_AGENT_KUBELET_SYNCLOOP_URL` — `config_kubelet.go:111`
-- `NODE_HOST_AGENT_KUBELET_TOKEN_FILE` — `config_kubelet.go:112`
-- `NODE_HOST_AGENT_KUBELET_WATCHDOG_HOSTS` — `config_kubelet.go:119, env.go:123`
+- `NODE_HOST_AGENT_K0S_WORKER_UNIT` — `config.go:241`
+- `NODE_HOST_AGENT_KUBELET_CERT_MIN_DAYS` — `config_kubelet.go:135`
+- `NODE_HOST_AGENT_KUBELET_CHECKPOINT_HEAL` — `config_kubelet.go:139`
+- `NODE_HOST_AGENT_KUBELET_DIR` — `config_kubelet.go:137`
+- `NODE_HOST_AGENT_KUBELET_PKI_DIR` — `config_kubelet.go:133`
+- `NODE_HOST_AGENT_KUBELET_PODS_DIR` — `config.go:253`
+- `NODE_HOST_AGENT_KUBELET_SYNCLOOP_URL` — `config_kubelet.go:122`
+- `NODE_HOST_AGENT_KUBELET_TOKEN_FILE` — `config_kubelet.go:123`
+- `NODE_HOST_AGENT_KUBELET_WATCHDOG_HOSTS` — `config_kubelet.go:130, env.go:123`
 - `NODE_HOST_AGENT_LOCALDNS_PROBE_ADDR` — `config_net.go:38`
 - `NODE_HOST_AGENT_LOCALDNS_PROBE_NAME` — `config_net.go:39`
 - `NODE_HOST_AGENT_LOCALPV_QUOTA_DIR` — `config_disk.go:149`
 - `NODE_HOST_AGENT_LOOP_GC_ENABLED` — `config_wave3.go:42`
 - `NODE_HOST_AGENT_MAX_CONCURRENT` — `config_wave2.go:85`
-- `NODE_HOST_AGENT_MOUNTINFO_FILE` — `config.go:247`
+- `NODE_HOST_AGENT_MOUNTINFO_FILE` — `config.go:250`
 - `NODE_HOST_AGENT_MOUNT_MAX_CEILING` — `config_wave3.go:41`
 - `NODE_HOST_AGENT_MOUNT_SHARED_STORM_MAX` — `config_wave3.go:40`
 - `NODE_HOST_AGENT_MOUNT_TABLE_ENTER_RATIO` — `config_wave3.go:39`
@@ -362,14 +369,14 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_PORT_LEAK_WINDOW_SECONDS` — `config_wave2.go:94`
 - `NODE_HOST_AGENT_PORT_SYN_SENT_MIN_RETRANS` — `config_wave2.go:84`
 - `NODE_HOST_AGENT_PORT_TUPLE_RATIO` — `config_wave2.go:86`
-- `NODE_HOST_AGENT_PROC_ROOT` — `config.go:233`
+- `NODE_HOST_AGENT_PROC_ROOT` — `config.go:236`
 - `NODE_HOST_AGENT_RUNC_HANG_CONFIRM_CYCLES` — `config_wave2.go:99`
 - `NODE_HOST_AGENT_RUNC_HANG_MAX_KILLS_PER_CYCLE` — `config_wave2.go:100`
-- `NODE_HOST_AGENT_SANDBOX_CTL_ROOT` — `config.go:236`
+- `NODE_HOST_AGENT_SANDBOX_CTL_ROOT` — `config.go:239`
 - `NODE_HOST_AGENT_SA_TOKEN_MIN_TTL_S` — `config_runtime.go:94`
 - `NODE_HOST_AGENT_STALE_MOUNT_UMOUNT_ENABLED` — `config_runtime.go:110`
 - `NODE_HOST_AGENT_SYSTEMD_SESSIONS_DIR` — `config_runtime.go:92`
-- `NODE_HOST_AGENT_SYS_CLASS_NET` — `config.go:254`
+- `NODE_HOST_AGENT_SYS_CLASS_NET` — `config.go:257`
 - `NODE_HOST_AGENT_UDP_STALE_DESTROY_ENABLED` — `config_wave3.go:36`
 - `NODE_HOST_AGENT_UDP_STALE_MAX_KILLS` — `config_wave3.go:38`
 - `NODE_HOST_AGENT_UDP_STALE_POD_CIDRS` — `config_wave3.go:37`

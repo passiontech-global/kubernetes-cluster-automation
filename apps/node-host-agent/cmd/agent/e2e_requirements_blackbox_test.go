@@ -180,6 +180,7 @@ func newReqSandbox(t *testing.T, overrides map[string]string) *reqSandbox {
 		"WD_SIG_KUBELET_SYNCLOOP=off",
 		"WD_SIG_KUBELET_WATCHDOG=off",
 		"WD_SIG_KUBELET_CERT=off",
+		"WD_SIG_KUBELET_CHECKPOINT=off",
 		"WD_SIG_CILIUM=off",
 		"WD_SIG_CILIUM_ENVOY=off",
 		"WD_SIG_SPEGEL_MIRROR=off",

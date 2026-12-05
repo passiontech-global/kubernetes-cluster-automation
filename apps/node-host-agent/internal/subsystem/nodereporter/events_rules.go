@@ -46,6 +46,8 @@ var customLogRules = []logRule{
 	// (latchdefs.LatchNodeOverloaded); "node overloaded" is retired
 	// lib.sh wording.
 	{nodecond.NodeOverloaded, regexp.MustCompile(`node[- ]overloaded`)},
+	// P1-5 isolated CSI PVC read-only mount log line (no node-level FS latch).
+	{latchdefs.ReasonCSIVolumeReadOnly, regexp.MustCompile(regexp.QuoteMeta(latchdefs.LogPrefixCSIVolumeReadOnly))},
 	{"K0sworkerRestarted", regexp.MustCompile(regexp.QuoteMeta(latchdefs.ActionK0sworkerRestart))},
 	{"KubeletInformerZombie", regexp.MustCompile(regexp.QuoteMeta(latchdefs.ReasonInformerZombie))},
 	{"KubeletPhantomPods", regexp.MustCompile(regexp.QuoteMeta(latchdefs.ReasonPhantomPods))},

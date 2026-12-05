@@ -139,6 +139,16 @@ func (s *Cilium) ServiceBackends(ctx context.Context, socket string) (map[string
 	return ParseCiliumServiceBackends(body)
 }
 
+// ServiceBackendIPs returns unique normalized backend IPs keyed by
+// "<namespace>/<name>" from Cilium's GET /v1/service map over UnixGet.
+func (s *Cilium) ServiceBackendIPs(ctx context.Context, socket string) (map[string][]string, error) {
+	body, err := s.UnixGet(ctx, socket, "/v1/service")
+	if err != nil {
+		return nil, err
+	}
+	return ParseCiliumServiceBackendIPs(body)
+}
+
 func (s *Cilium) applyDefaults(c *Config) {
 	if s.UnixGet == nil {
 		s.UnixGet = probee.UnixGet

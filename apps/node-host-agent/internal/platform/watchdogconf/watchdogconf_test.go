@@ -86,6 +86,18 @@ WD_SIG_DNS_FALLBACK=on
 	if !c.SignalOptInEnabled("dns-fallback") {
 		t.Fatal("WD_SIG_DNS_FALLBACK=on not reported opt-in enabled")
 	}
+	if !c.OptInActive("never-configured", true) {
+		t.Fatal("unset signal with envFallback=true must be active")
+	}
+	if c.OptInActive("never-configured", false) {
+		t.Fatal("unset signal with envFallback=false must stay off")
+	}
+	if c.OptInActive("overlay-egress", true) {
+		t.Fatal("WD_SIG_OVERLAY_EGRESS=off must veto envFallback=true")
+	}
+	if !c.OptInActive("dns-fallback", false) {
+		t.Fatal("WD_SIG_DNS_FALLBACK=on must enable even with envFallback=false")
+	}
 }
 
 func TestParseTincFallbackKeys(t *testing.T) {

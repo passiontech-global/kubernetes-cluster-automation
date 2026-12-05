@@ -159,7 +159,7 @@ func TestRouteDelHostGuards(t *testing.T) {
 }
 
 func TestLinkDelRefusesLoopbackAndEmpty(t *testing.T) {
-	for _, name := range []string{"", "lo"} {
+	for _, name := range []string{"", "lo", "lxc_health", "cilium_host", "cilium_net", "cilium_vxlan", "cilium_wg0", "neb1", "nebula0"} {
 		if err := LinkDel(1, name); err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("LinkDel(1, %q) = %v, want refusal error", name, err)
 		}

@@ -116,6 +116,12 @@ type Deps struct {
 	// CCMLeaseLoss is 1 while the ccm-lease-loss guard is latched
 	// (k0scontroller embedded CCM leader-lease loss restart loop).
 	CCMLeaseLoss prometheus.Gauge
+	// AuditBlockingMode is 1 when kube-apiserver runs with
+	// --audit-webhook-mode=blocking|blocking-strict.
+	AuditBlockingMode prometheus.Gauge
+	// AuditRotationUnbounded is 1 when kube-apiserver sets
+	// --audit-log-path without positive maxsize and maxbackup bounds.
+	AuditRotationUnbounded prometheus.Gauge
 }
 
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime

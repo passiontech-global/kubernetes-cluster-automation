@@ -93,6 +93,12 @@ func (d *Deps) HoldEmergencyHeal(ctx context.Context) bool {
 	return d.Cfg.Coord != nil && d.Cfg.Coord.HoldEmergencyHeal(ctx)
 }
 
+// HoldLocalAction returns true when maintenance mode is active or
+// unreadable (fail-closed) so local non-emergency mutations pause.
+func (d *Deps) HoldLocalAction(ctx context.Context) bool {
+	return d.Cfg.Coord != nil && d.Cfg.Coord.HoldLocalAction(ctx)
+}
+
 // Restart restarts unit on the HOST systemd — `timeout 90
 // systemctl restart <unit>` parity. The 90s budget goes through the
 // seam's ExecBounded arg rather than a ctx wrap: a tighter wrap

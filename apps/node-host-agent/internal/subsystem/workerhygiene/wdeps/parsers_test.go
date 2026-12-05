@@ -110,3 +110,22 @@ func TestParseCiliumServiceBackends(t *testing.T) {
 		t.Fatalf("empty list: %v %v", backends, err)
 	}
 }
+
+func TestParseCiliumServiceBackendIPs(t *testing.T) {
+	body := []byte(`[
+	  {"spec":{"name":"pg-rw","namespace":"db","backend-addresses":[{"ip":"10.244.1.5"},{"ip":"10.244.1.6"}]}},
+	  {"spec":{"name":"kube-dns","namespace":"kube-system","backend-addresses":[{"ip":"10.244.2.10"}]}},
+	  {"spec":{"flags":{"name":"kube-dns","namespace":"kube-system"},"backend-addresses":[{"ip":"10.244.2.10"},{"ip":"10.244.2.11"}]}},
+	  {"spec":{"name":"empty-ip","namespace":"default","backend-addresses":[{}]}}
+	]`)
+	ips, err := wdeps.ParseCiliumServiceBackendIPs(body)
+	if err != nil {
+		t.Fatalf("ParseCiliumServiceBackendIPs: %v", err)
+	}
+	if len(ips["db/pg-rw"]) != 2 || len(ips["kube-system/kube-dns"]) != 2 {
+		t.Fatalf("unexpected backend IPs: %+v", ips)
+	}
+	if len(ips["default/empty-ip"]) != 0 {
+		t.Fatalf("expected empty IP slice for {}: %+v", ips["default/empty-ip"])
+	}
+}

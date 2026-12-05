@@ -267,4 +267,9 @@ const (
 	ReasonNebulaDataplaneDegraded = "nebula-dataplane-degraded"
 	ReasonNebulaDataplaneSlowpath = "nebula-dataplane-slowpath"
 	ReasonNebulaSiteedgeDegraded  = "nebula-siteedge-degraded"
+
+	// P1-5 isolated CSI PVC read-only event log contract (shared between
+	// hostmetrics/kernelfail writer and nodereporter logRules parser).
+	LogPrefixCSIVolumeReadOnly = "csi-volume-readonly:"
+	ReasonCSIVolumeReadOnly    = "CSIVolumeReadOnly"
 )

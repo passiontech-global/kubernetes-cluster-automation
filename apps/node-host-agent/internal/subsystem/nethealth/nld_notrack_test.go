@@ -66,8 +66,8 @@ func nldEnv(t *testing.T, ip string) *env {
 
 func TestNLDNoTrackCheckOrderAppendedToGroup2Tail(t *testing.T) {
 	e := fixture(t, nil)
-	if len(e.n.groups) != 4 {
-		t.Fatalf("groups len = %d, want 4", len(e.n.groups))
+	if len(e.n.groups) != 5 {
+		t.Fatalf("groups len = %d, want 5", len(e.n.groups))
 	}
 	var got []string
 	for _, ent := range e.n.groups[1].Entries {
@@ -90,6 +90,9 @@ func TestNLDNoTrackCheckOrderAppendedToGroup2Tail(t *testing.T) {
 	}
 	if len(e.n.groups[3].Entries) != 1 || e.n.groups[3].Entries[0].Name != checkCNIPMTU {
 		t.Fatalf("group 4 entries = %+v, want [%s]", e.n.groups[3].Entries, checkCNIPMTU)
+	}
+	if len(e.n.groups[4].Entries) != 1 || e.n.groups[4].Entries[0].Name != checkOrphanKubeProxy {
+		t.Fatalf("group 5 entries = %+v, want [%s]", e.n.groups[4].Entries, checkOrphanKubeProxy)
 	}
 }
 

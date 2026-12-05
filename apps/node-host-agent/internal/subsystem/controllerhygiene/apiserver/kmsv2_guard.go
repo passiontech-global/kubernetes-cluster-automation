@@ -214,14 +214,14 @@ func procHasRootUID(statusPath string) bool {
 	return err == nil && ruid == 0 && euid == 0
 }
 
-func (c *KMSv2Check) findEncryptionConfigFromProc() string {
-	pids, err := c.d.Proc.PIDs()
+func findAPIServerCmdline(d *cdeps.Deps) ([]string, bool) {
+	pids, err := d.Proc.PIDs()
 	if err != nil {
-		return ""
+		return nil, false
 	}
 	slices.Sort(pids)
 	for _, pid := range pids {
-		st, ok := c.d.Proc.Stat(pid)
+		st, ok := d.Proc.Stat(pid)
 		if !ok || len(st.Fields) == 0 {
 			continue
 		}
@@ -236,23 +236,28 @@ func (c *KMSv2Check) findEncryptionConfigFromProc() string {
 		// Anti-spoof: only trust the real root-owned kube-apiserver inside
 		// k0scontroller.service (never a container/unprivileged process
 		// spoofing comm="kube-apiserver").
-		if !c.d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) ||
-			c.d.Proc.CgroupContains(pid, "kubepods") ||
-			!procHasRootUID(c.d.Proc.File(pid, "status")) {
+		if !d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) ||
+			d.Proc.CgroupContains(pid, "kubepods") ||
+			!procHasRootUID(d.Proc.File(pid, "status")) {
 			continue
 		}
-		argv := c.d.Proc.Cmdline(pid)
-		for i, a := range argv {
-			if v, ok := strings.CutPrefix(a, "--encryption-provider-config="); ok && v != "" {
-				return v
-			}
-			if a == "--encryption-provider-config" && i+1 < len(argv) && argv[i+1] != "" {
-				return argv[i+1]
-			}
-		}
-		// The real kube-apiserver was found and has no encryption config flag;
-		// stop here rather than falling through to later PIDs.
+		return d.Proc.Cmdline(pid), true
+	}
+	return nil, false
+}
+
+func (c *KMSv2Check) findEncryptionConfigFromProc() string {
+	argv, ok := findAPIServerCmdline(c.d)
+	if !ok {
 		return ""
+	}
+	for i, a := range argv {
+		if v, ok := strings.CutPrefix(a, "--encryption-provider-config="); ok && v != "" {
+			return v
+		}
+		if a == "--encryption-provider-config" && i+1 < len(argv) && argv[i+1] != "" {
+			return argv[i+1]
+		}
 	}
 	return ""
 }

@@ -8,6 +8,13 @@ import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit
 // (defined here while libs/hostkit/nodecond is outside the module boundary).
 const CondNetworkMountStale = "NetworkMountStale"
 
+// Wave 5 condition names defined inside apps/node-host-agent while
+// libs/hostkit/nodecond stays outside Wave 5 module ownership.
+const (
+	CondKubeletCheckpointMismatch = "KubeletCheckpointMismatch"
+	CondCNIDataplaneConflict      = "CNIDataplaneConflict"
+)
+
 var waveCondDefs = map[string]CondDef{
 	// --- wave-4 self-healing wave ---
 	LatchWorkerKubeletCertExpiring: {
@@ -250,6 +257,23 @@ var waveCondDefs = map[string]CondDef{
 		DefaultReason:  "NetworkMountsNotStale",
 		DefaultMessage: "no probed network or FUSE mounts returning ESTALE/ENOTCONN",
 		ProblemReason:  "NetworkMountStaleDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
+	// --- Wave 5 self-healing guards ---
+	LatchKubeletCheckpointMismatch: {
+		Type:           CondKubeletCheckpointMismatch,
+		DefaultReason:  "KubeletCheckpointValid",
+		DefaultMessage: "kubelet cpu_manager_state and memory_manager_state match host hardware",
+		ProblemReason:  "KubeletCheckpointMismatchDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
+	LatchCNIDataplaneConflict: {
+		Type:           CondCNIDataplaneConflict,
+		DefaultReason:  "CNIDataplaneClean",
+		DefaultMessage: "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR",
+		ProblemReason:  "CNIDataplaneConflictDetected",
 		AutoEnterEvent: true,
 		AutoExitEvent:  true,
 	},

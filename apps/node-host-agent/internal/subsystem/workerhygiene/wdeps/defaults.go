@@ -36,6 +36,7 @@ const (
 	defaultAPIFallbackURL     = "https://localhost:7443/livez"
 	defaultKubeletServeAddr   = "127.0.0.1:10250"
 	defaultKubeletPKIDir      = "/host/var/lib/k0s/kubelet/pki"
+	defaultKubeletDir         = "/host/var/lib/k0s/kubelet"
 	defaultKubeletCertMinDays = 14
 
 	// pods domain (was pod_teardown.go).

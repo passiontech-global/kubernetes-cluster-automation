@@ -69,6 +69,15 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.sysClassNet != "/host/sys/class/net" {
 		t.Fatalf("sysClassNet = %q", cfg.sysClassNet)
 	}
+	if cfg.orphanKubeProxyCleanupEnabled {
+		t.Fatal("orphanKubeProxyCleanupEnabled defaulted true, want false (Q10)")
+	}
+	if cfg.orphanKubeProxyBackupDir != "/host/var/lib/node-watchdog/backups" {
+		t.Fatalf("orphanKubeProxyBackupDir = %q", cfg.orphanKubeProxyBackupDir)
+	}
+	if cfg.ciliumRuntimeConfig != "/host/run/cilium/state/agent-runtime-config.json" {
+		t.Fatalf("ciliumRuntimeConfig = %q", cfg.ciliumRuntimeConfig)
+	}
 }
 
 // TestConfigFromEnvOverrides sets every knob and verifies env wins,
@@ -127,5 +136,12 @@ func TestConfigFromEnvStandalonePaths(t *testing.T) {
 	}
 	if cfg.HostsFile != "/etc/hosts" {
 		t.Fatalf("HostsFile = %q", cfg.HostsFile)
+	}
+	t.Setenv(envnames.EnvOrphanKubeProxyCleanup, "true")
+	t.Setenv(envnames.EnvOrphanKubeProxyBackupDir, "/tmp/backups")
+	t.Setenv(envnames.EnvCiliumRuntimeConfig, "/tmp/cilium.json")
+	cfg2 := ConfigFromEnv(EnvDeps{HostRoot: "/"})
+	if !cfg2.orphanKubeProxyCleanupEnabled || cfg2.orphanKubeProxyBackupDir != "/tmp/backups" || cfg2.ciliumRuntimeConfig != "/tmp/cilium.json" {
+		t.Fatalf("env overrides failed: %+v", cfg2)
 	}
 }

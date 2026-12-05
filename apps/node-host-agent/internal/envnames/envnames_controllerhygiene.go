@@ -56,4 +56,7 @@ const (
 	EnvCCMLeaseLossWindow      = "NODE_HOST_AGENT_CCM_LEASE_LOSS_WINDOW"
 	EnvCCMLeaseLossMaxFailures = "NODE_HOST_AGENT_CCM_LEASE_LOSS_MAX_FAILURES"
 	EnvCCMLeaseLossAutofix     = "NODE_HOST_AGENT_CCM_LEASE_LOSS_AUTOFIX"
+	// P1-3 apiserver audit pipeline guard & emergency disk relief (opt-in, default false).
+	EnvAuditLogRelief = "NODE_HOST_AGENT_AUDIT_LOG_RELIEF"
+	EnvAuditLogDir    = "NODE_HOST_AGENT_AUDIT_LOG_DIR"
 )

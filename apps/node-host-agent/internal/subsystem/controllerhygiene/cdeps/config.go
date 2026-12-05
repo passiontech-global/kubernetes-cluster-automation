@@ -276,6 +276,14 @@ type Config struct {
 	// reads the HOST /var/backups/etcd, identity standalone.
 	// "" → /var/backups/etcd.
 	EtcdBackupDir string
+	// AuditLogReliefEnabled opts in (default OFF) to emergency
+	// apiserver rotated audit-*.log* pruning and active log
+	// truncation when parent FS free < 12% and audit dir > 20%
+	// (also controllable via WD_SIG_AUDIT_LOG_RELIEF=on).
+	AuditLogReliefEnabled bool
+	// AuditLogDir optionally overrides/allows the confined audit log
+	// directory in addition to <HostRoot>/var/log/.
+	AuditLogDir string
 
 	// Seams are the injectable test seams — every check reads them
 	// through d.Cfg.<name> (promoted) so tests re-stub a live

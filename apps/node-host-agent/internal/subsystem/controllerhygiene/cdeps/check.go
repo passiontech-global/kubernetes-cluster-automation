@@ -32,8 +32,9 @@ const (
 	CheckKineStorage  = "kine-storage"
 	CheckPKIDrift     = "cp-cert-drift" // pki-cert-drift PKI reload drift
 	CheckKubeCert     = "kubeconfig-cert"
-	CheckKMSv2        = "kmsv2-guard"    // K10 KMSv2 encryption plugin socket & healthz guard
-	CheckCCMLeaseLoss = "ccm-lease-loss" // k0s embedded CCM leader-lease loss restart-loop guard
+	CheckKMSv2        = "kmsv2-guard"           // K10 KMSv2 encryption plugin socket & healthz guard
+	CheckCCMLeaseLoss = "ccm-lease-loss"        // k0s embedded CCM leader-lease loss restart-loop guard
+	CheckAuditGuard   = "apiserver-audit-guard" // P1-3 apiserver audit pipeline blocking/rotation/relief guard
 	// CheckJournal is the pseudo-check label the journal-unreadable
 	// blindness accounting counts under — journald readability is a
 	// cross-cutting witness, not one of the gated checks.

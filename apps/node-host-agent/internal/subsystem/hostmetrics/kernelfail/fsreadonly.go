@@ -5,11 +5,13 @@
 package kernelfail
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
@@ -20,7 +22,41 @@ import (
 // evidence: a marker older than this no longer holds the latch
 // (a single ext4 error from a transient USB reset must not
 // latch FilesystemReadOnly forever).
-const fsErrorLatchTTL = 30 * time.Minute
+const (
+	fsErrorLatchTTL        = 30 * time.Minute
+	csiVolumeROStreakNeed  = 2
+	csiVolumeROMaxDistinct = 3
+	csiVolumeROLogCadence  = 15 * time.Minute
+)
+
+// CSIVolumeReadonly identifies a pod-scoped CSI volume mount observed
+// read-only for >= 2 cycles while host rootfs and kubelet dir stayed
+// read-write.
+type CSIVolumeReadonly struct {
+	PodUID string
+	PV     string
+	Mount  string
+	FSType string
+}
+
+type csiReadonlyState struct {
+	mu     sync.Mutex
+	streak map[string]int
+	latest []CSIVolumeReadonly
+}
+
+// LatestReadonlyCSIVolumes returns a snapshot of currently confirmed
+// isolated CSI PVC read-only mounts (pruned immediately on recovery).
+func (r *Runner) LatestReadonlyCSIVolumes() []CSIVolumeReadonly {
+	r.csiRO.mu.Lock()
+	defer r.csiRO.mu.Unlock()
+	if len(r.csiRO.latest) == 0 {
+		return nil
+	}
+	out := make([]CSIVolumeReadonly, len(r.csiRO.latest))
+	copy(out, r.csiRO.latest)
+	return out
+}
 
 // --- fs-readonly: read-only mounts under PVC dirs ---
 
@@ -45,18 +81,64 @@ var k8sROBindExcludeRe = regexp.MustCompile(
 // table reports HOST paths, so these are literal host paths —
 // OpenEBSLocalDir already follows that convention.
 func (r *Runner) pvcMountRoots() []string {
-	return []string{
+	roots := []string{
 		r.deps.OpenEBSLocalDir,
 		"/opt/local-path-provisioner",
 		"/var/lib/k0s/kubelet/pods",
+		"/var/lib/kubelet/pods",
 	}
+	if p := r.deps.KubeletPodsDir; p != "" &&
+		p != "/var/lib/k0s/kubelet/pods" &&
+		p != "/var/lib/kubelet/pods" {
+		if r.deps.HostRoot != "" && r.deps.HostRoot != "/" && strings.HasPrefix(p, r.deps.HostRoot+"/") {
+			stripped := strings.TrimPrefix(p, r.deps.HostRoot)
+			if stripped != "/var/lib/k0s/kubelet/pods" && stripped != "/var/lib/kubelet/pods" {
+				roots = append(roots, stripped)
+			}
+		}
+	}
+	return roots
 }
 
-// roPVCMounts returns "mp (fstype)" for every ro ext4/xfs/btrfs
-// mount under a PVC root that isn't an expected Kubernetes ro bind,
-// using procfs.LastByMountPoint so stacked mounts resolve to the live
-// mount state. ok=false when the host mounts table cannot be read.
-func (r *Runner) roPVCMounts() ([]string, bool) {
+type roMountScan struct {
+	hostOrKubeletRO bool
+	hostRO          []string
+	csiRO           []CSIVolumeReadonly
+	distinctCSIPVs  map[string]bool
+}
+
+var hostKubeletMountPoints = map[string]bool{
+	"/":                         true,
+	"/var":                      true,
+	"/var/lib":                  true,
+	"/var/lib/k0s":              true,
+	"/var/lib/k0s/kubelet":      true,
+	"/var/lib/k0s/kubelet/pods": true,
+	"/var/lib/kubelet":          true,
+	"/var/lib/kubelet/pods":     true,
+}
+
+// parseCSIPodVolumeMount extracts (podUID, pvName) from
+// <kubelet-dir>/pods/<pod-uid>/volumes/kubernetes.io~csi/<pv-name>/mount.
+func parseCSIPodVolumeMount(mp string) (podUID, pv string, ok bool) {
+	cleaned := strings.TrimSuffix(mp, "/")
+	parts := strings.Split(cleaned, "/")
+	if len(parts) < 6 {
+		return "", "", false
+	}
+	n := len(parts)
+	if parts[n-1] != "mount" || parts[n-3] != "kubernetes.io~csi" || parts[n-4] != "volumes" || parts[n-6] != "pods" {
+		return "", "", false
+	}
+	podUID = parts[n-5]
+	pv = parts[n-2]
+	if podUID == "" || pv == "" {
+		return "", "", false
+	}
+	return podUID, pv, true
+}
+
+func (r *Runner) scanReadonlyMounts() (roMountScan, bool) {
 	// /proc/1/mounts is the host mount table under hostPID (the
 	// DaemonSet contract); ProcRoot/mounts covers odd layouts.
 	var data []byte
@@ -70,12 +152,17 @@ func (r *Runner) roPVCMounts() ([]string, bool) {
 		}
 	}
 	if err != nil {
-		return nil, false
+		return roMountScan{}, false
 	}
+	scan := roMountScan{distinctCSIPVs: map[string]bool{}}
 	roots := r.pvcMountRoots()
-	var out []string
 	for _, m := range procfs.LastByMountPoint(procfs.ParseMounts(data)) {
 		if !m.HasOpt("ro") || !pvcMountFSTypes[m.FSType] {
+			continue
+		}
+		if hostKubeletMountPoints[m.MountPoint] {
+			scan.hostOrKubeletRO = true
+			scan.hostRO = append(scan.hostRO, m.MountPoint+" ("+m.FSType+")")
 			continue
 		}
 		under := false
@@ -95,24 +182,44 @@ func (r *Runner) roPVCMounts() ([]string, bool) {
 			k8sROBindExcludeRe.MatchString(m.Source) {
 			continue
 		}
-		out = append(out, m.MountPoint+" ("+m.FSType+")")
+		if podUID, pv, isCSI := parseCSIPodVolumeMount(m.MountPoint); isCSI {
+			scan.csiRO = append(scan.csiRO, CSIVolumeReadonly{
+				PodUID: podUID,
+				PV:     pv,
+				Mount:  m.MountPoint,
+				FSType: m.FSType,
+			})
+			scan.distinctCSIPVs[pv] = true
+			continue
+		}
+		scan.hostRO = append(scan.hostRO, m.MountPoint+" ("+m.FSType+")")
+	}
+	return scan, true
+}
+
+// roPVCMounts returns "mp (fstype)" for every node-level ro ext4/xfs/btrfs
+// mount (host/kubelet/LocalPV or >=3 distinct CSI PVCs) using
+// procfs.LastByMountPoint. Isolated 1..2 CSI PVC mounts while host+kubelet
+// remain rw are handled via CSI-scoped events/metrics rather than node-wide
+// FilesystemReadOnly. ok=false when the host mounts table cannot be read.
+func (r *Runner) roPVCMounts() ([]string, bool) {
+	scan, ok := r.scanReadonlyMounts()
+	if !ok {
+		return nil, false
+	}
+	out := append([]string(nil), scan.hostRO...)
+	if scan.hostOrKubeletRO || len(scan.distinctCSIPVs) >= csiVolumeROMaxDistinct {
+		for _, v := range scan.csiRO {
+			out = append(out, v.Mount+" ("+v.FSType+")")
+		}
 	}
 	return out, true
 }
 
 // updateFSReadonlyEvidence drives state-fs-readonly — the kernelfail
-// evidence latch feeding FilesystemReadOnly. Two evidence sources,
-// either sufficient:
-//
-//   - a kmsg-fs-error marker younger than fsErrorLatchTTL (kernel
-//     saw a filesystem/block error — the fs may already be remounted
-//     ro or heading there), and
-//   - an ro ext4/xfs/btrfs mount under a PVC root in the host mount
-//     table (fs-readonly — catches the remount statfs hasn't probed).
-//
-// The latch clears only when BOTH evidences are absent and the mount
-// table was readable; an unreadable mounts file suppresses Exit so
-// healthy/missing checks cannot clear an active alert.
+// evidence latch feeding FilesystemReadOnly — while routing isolated
+// 1..2 CSI PVC RO mounts (with host rootfs + kubelet dir rw for >=2 cycles)
+// to per-PVC metrics/events instead of node-wide FilesystemReadOnly.
 func (r *Runner) updateFSReadonlyEvidence() {
 	latched := r.deps.Store.Exists(latchdefs.LatchFSReadonly)
 	p := r.deps.Store.Path(latchdefs.LatchFSReadonly)
@@ -129,13 +236,25 @@ func (r *Runner) updateFSReadonlyEvidence() {
 			}
 		}
 	}
-	ros, mountsOK := r.roPVCMounts()
+	scan, mountsOK := r.scanReadonlyMounts()
+	ros := append([]string(nil), scan.hostRO...)
+	nodeWideCSI := scan.hostOrKubeletRO || len(scan.distinctCSIPVs) >= csiVolumeROMaxDistinct
+	if nodeWideCSI {
+		for _, v := range scan.csiRO {
+			ros = append(ros, v.Mount+" ("+v.FSType+")")
+		}
+	}
 	if len(ros) > 0 {
 		if evidence != "" {
 			evidence += " + "
 		}
 		evidence += "ro-mount: " + strings.Join(ros, ", ")
 	}
+
+	if mountsOK {
+		r.updateCSIVolumeReadonlyState(scan, evidence != "")
+	}
+
 	switch {
 	case evidence != "" && !latched:
 		r.ensureStateLatch(p, latchdefs.LatchFilePrefix+latchdefs.LatchFSReadonly, evidence)
@@ -143,5 +262,44 @@ func (r *Runner) updateFSReadonlyEvidence() {
 		// STATE-EXIT: the file is the contract half; the log line
 		// is what nodereporter's filelog tails for the transition.
 		r.deps.Store.Exit(latchdefs.LatchFSReadonly, nil)
+	}
+}
+
+func (r *Runner) updateCSIVolumeReadonlyState(scan roMountScan, nodeLevelActive bool) {
+	active := make(map[string]bool, len(scan.csiRO))
+	for _, v := range scan.csiRO {
+		active[v.PodUID+"\x00"+v.PV+"\x00"+v.Mount] = true
+	}
+
+	r.csiRO.mu.Lock()
+	if r.csiRO.streak == nil {
+		r.csiRO.streak = map[string]int{}
+	}
+	for k := range r.csiRO.streak {
+		if !active[k] {
+			delete(r.csiRO.streak, k)
+		}
+	}
+	var confirmed []CSIVolumeReadonly
+	if !nodeLevelActive && !scan.hostOrKubeletRO && len(scan.hostRO) == 0 &&
+		len(scan.distinctCSIPVs) > 0 && len(scan.distinctCSIPVs) < csiVolumeROMaxDistinct {
+		for _, v := range scan.csiRO {
+			key := v.PodUID + "\x00" + v.PV + "\x00" + v.Mount
+			r.csiRO.streak[key]++
+			if r.csiRO.streak[key] >= csiVolumeROStreakNeed {
+				confirmed = append(confirmed, v)
+			}
+		}
+	}
+	r.csiRO.latest = confirmed
+	r.csiRO.mu.Unlock()
+
+	for _, v := range confirmed {
+		r.deps.Store.SuspectLog(
+			"csi-ro-"+v.PodUID+"-"+v.PV,
+			fmt.Sprintf("%s pod_uid=%s pv=%s fstype=%s mount=%s",
+				latchdefs.LogPrefixCSIVolumeReadOnly, v.PodUID, v.PV, v.FSType, v.Mount),
+			csiVolumeROLogCadence,
+		)
 	}
 }

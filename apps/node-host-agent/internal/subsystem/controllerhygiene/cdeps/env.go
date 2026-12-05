@@ -279,6 +279,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 				cfg.CCMLeaseLoss.modeEnvSet = true
 			}
 		}},
+		envx.BoolKnob(envnames.EnvAuditLogRelief, &cfg.AuditLogReliefEnabled, false),
+		envx.StringKnob(envnames.EnvAuditLogDir, &cfg.AuditLogDir, ""),
 	})
 	sockPath := "/run/api-local-lb-admin.sock"
 	if wd.APILBSocket != "" {

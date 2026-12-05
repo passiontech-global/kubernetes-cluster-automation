@@ -68,17 +68,18 @@ import (
 // nebula labels are owned by the nebula subpackage (the metric-name
 // contract lives next to the code emitting them).
 const (
-	checkDNSFB      = "dns-fallback"
-	checkCoreDNS    = "coredns-stub"
-	checkEgress     = "overlay-egress"
-	checkNebula     = nebula.CheckNebula
-	checkF2B        = "fail2ban"
-	checkClock      = "clock-sync"
-	checkCT         = "conntrack-guard"
-	checkNebTCP     = nebula.CheckNebTCP
-	checkNLDNoTrack = "nodelocaldns-notrack"
-	checkCNIReclaim = "cni-interface-reclaimed"
-	checkCNIPMTU    = "cni-pmtu-guard"
+	checkDNSFB           = "dns-fallback"
+	checkCoreDNS         = "coredns-stub"
+	checkEgress          = "overlay-egress"
+	checkNebula          = nebula.CheckNebula
+	checkF2B             = "fail2ban"
+	checkClock           = "clock-sync"
+	checkCT              = "conntrack-guard"
+	checkNebTCP          = nebula.CheckNebTCP
+	checkNLDNoTrack      = "nodelocaldns-notrack"
+	checkCNIReclaim      = "cni-interface-reclaimed"
+	checkCNIPMTU         = "cni-pmtu-guard"
+	checkOrphanKubeProxy = "orphan-kube-proxy"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -136,9 +137,11 @@ type NetHealth struct {
 	f2bLastKnown         bool
 	f2bBannedUnsupported bool
 
-	cycles           *prometheus.CounterVec // check, result
-	actions          *prometheus.CounterVec // check, action
-	cniPMTUBlackhole prometheus.Gauge
+	cycles                   *prometheus.CounterVec // check, result
+	actions                  *prometheus.CounterVec // check, action
+	cniPMTUBlackhole         prometheus.Gauge
+	orphanKubeProxyArtifacts *prometheus.GaugeVec // kind
+	orphanKPRCycles          int
 
 	// groups is the ordered per-Cycle dispatch table — initChecks
 	// fills it; the order + the uptime-gated first group preserve
@@ -181,7 +184,11 @@ func New(cfg Config, reg prometheus.Registerer) (*NetHealth, error) {
 		Name: "node_host_agent_cni_pmtu_blackhole",
 		Help: "1 when non-Nebula CNI overlay PMTUD blackhole or tunnel/veth MTU exceeding uplink-encap is detected (detect-only).",
 	})
-	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole); err != nil {
+	n.orphanKubeProxyArtifacts = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_orphan_kube_proxy_artifacts",
+		Help: "1 when orphan kube-proxy artifacts (iptables|nftables|ipvs) persist alongside Cilium KPR=true and zero kube-proxy processes.",
+	}, []string{"kind"})
+	if err := subframe.RegisterAll(reg, n.cycles, n.actions, n.cniPMTUBlackhole, n.orphanKubeProxyArtifacts); err != nil {
 		return nil, fmt.Errorf("register nethealth metrics: %w", err)
 	}
 	n.neb = newNebulaDeps(n)
@@ -259,6 +266,11 @@ func (n *NetHealth) initChecks() {
 		{
 			Entries: []subframe.Entry{
 				{Name: checkCNIPMTU, Run: n.checkCNIPMTUGuard},
+			},
+		},
+		{
+			Entries: []subframe.Entry{
+				{Name: checkOrphanKubeProxy, Run: n.checkOrphanKubeProxy},
 			},
 		},
 	}

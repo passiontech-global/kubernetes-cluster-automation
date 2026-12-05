@@ -29,10 +29,11 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "p1",
 				Namespace:   "default",
-				Labels:      map[string]string{"huge": "label"},
+				Labels:      map[string]string{"huge": "label", "k8s-app": "cilium"},
 				Annotations: map[string]string{"huge": "anno"},
 			},
 			Spec: corev1.PodSpec{
+				NodeName:    "node-a",
 				HostNetwork: true,
 				Containers:  []corev1.Container{{Name: "c", Image: "img"}},
 			},
@@ -40,6 +41,11 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 				Phase:  corev1.PodRunning,
 				PodIP:  "10.244.1.10",
 				PodIPs: []corev1.PodIP{{IP: "10.244.1.10"}},
+				Conditions: []corev1.PodCondition{{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(time.Unix(1_700_000_000, 0)),
+				}},
 			},
 		},
 		&corev1.Node{
@@ -62,8 +68,12 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 			},
 		},
 		&discoveryv1.EndpointSlice{
-			ObjectMeta: metav1.ObjectMeta{Name: "dns-1", Namespace: "kube-system"},
-			Ports:      []discoveryv1.EndpointPort{{Port: &port, Protocol: &proto}},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dns-1",
+				Namespace: "kube-system",
+				Labels:    map[string]string{"kubernetes.io/service-name": "kube-dns"},
+			},
+			Ports: []discoveryv1.EndpointPort{{Port: &port, Protocol: &proto}},
 			Endpoints: []discoveryv1.Endpoint{{
 				Addresses:  []string{"10.244.1.10"},
 				Conditions: discoveryv1.EndpointConditions{Serving: &serving},
@@ -87,7 +97,8 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 	if !ok || len(pods) != 1 {
 		t.Fatalf("Pods = (%+v, %v), want 1 pod", pods, ok)
 	}
-	if pods[0].PodIP != "10.244.1.10" || !pods[0].HostNetwork || pods[0].Phase != corev1.PodRunning {
+	if pods[0].PodIP != "10.244.1.10" || !pods[0].HostNetwork || pods[0].Phase != corev1.PodRunning ||
+		pods[0].NodeName != "node-a" || pods[0].K8sApp != "cilium" || !pods[0].Ready || pods[0].ReadySince.IsZero() {
 		t.Fatalf("unexpected projected pod: %+v", pods[0])
 	}
 
@@ -109,7 +120,7 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 	}
 
 	slices, ok := census.EndpointSlices(ctx)
-	if !ok || len(slices) != 1 || len(slices[0].Endpoints) != 1 {
+	if !ok || len(slices) != 1 || len(slices[0].Endpoints) != 1 || slices[0].ServiceName != "kube-dns" {
 		t.Fatalf("EndpointSlices = (%+v, %v)", slices, ok)
 	}
 

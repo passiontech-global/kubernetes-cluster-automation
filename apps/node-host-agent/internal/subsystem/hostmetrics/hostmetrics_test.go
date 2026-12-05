@@ -242,8 +242,9 @@ func TestDescribe(t *testing.T) {
 	//   conntrack_buckets, conntrack_max_to_buckets_ratio,
 	//   conntrack_hashsize_drift, ipvs_conn_reuse_risk.
 	// + 1 P0-4 front-proxy CA fingerprint desc.
-	if got := len(ch); got != 97 {
-		t.Fatalf("Describe emitted %d descs want 97", got)
+	// + 1 P1-5 isolated CSI PVC readonly desc.
+	if got := len(ch); got != 98 {
+		t.Fatalf("Describe emitted %d descs want 98", got)
 	}
 }
 

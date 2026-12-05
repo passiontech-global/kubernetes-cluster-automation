@@ -38,10 +38,14 @@ const (
 type CensusPod struct {
 	Namespace   string
 	Name        string
+	NodeName    string
+	K8sApp      string
 	Phase       corev1.PodPhase
 	HostNetwork bool
 	PodIP       string
 	PodIPs      []string
+	Ready       bool
+	ReadySince  time.Time
 }
 
 // CensusNode retains only the Node fields needed for PodCIDR, node IP, and
@@ -64,10 +68,11 @@ type CensusEndpoint struct {
 
 // CensusEndpointSlice retains only the EndpointSlice ports and projected endpoints.
 type CensusEndpointSlice struct {
-	Namespace string
-	Name      string
-	Ports     []discoveryv1.EndpointPort
-	Endpoints []CensusEndpoint
+	Namespace   string
+	Name        string
+	ServiceName string
+	Ports       []discoveryv1.EndpointPort
+	Endpoints   []CensusEndpoint
 }
 
 var retainedNodeAnnotations = []string{
@@ -84,13 +89,26 @@ func projectPod(p *corev1.Pod) (string, CensusPod) {
 			ips = append(ips, pip.IP)
 		}
 	}
+	var ready bool
+	var readySince time.Time
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			ready = true
+			readySince = cond.LastTransitionTime.Time
+			break
+		}
+	}
 	return p.Namespace + "/" + p.Name, CensusPod{
 		Namespace:   p.Namespace,
 		Name:        p.Name,
+		NodeName:    p.Spec.NodeName,
+		K8sApp:      p.Labels["k8s-app"],
 		Phase:       p.Status.Phase,
 		HostNetwork: p.Spec.HostNetwork,
 		PodIP:       p.Status.PodIP,
 		PodIPs:      ips,
+		Ready:       ready,
+		ReadySince:  readySince,
 	}
 }
 
@@ -162,11 +180,19 @@ func projectEndpointSlice(sl *discoveryv1.EndpointSlice) (string, CensusEndpoint
 		}
 	}
 	return sl.Namespace + "/" + sl.Name, CensusEndpointSlice{
-		Namespace: sl.Namespace,
-		Name:      sl.Name,
-		Ports:     ports,
-		Endpoints: eps,
+		Namespace:   sl.Namespace,
+		Name:        sl.Name,
+		ServiceName: sl.Labels[discoveryv1.LabelServiceName],
+		Ports:       ports,
+		Endpoints:   eps,
 	}
+}
+
+// ProjectEndpointSlice projects a Kubernetes EndpointSlice into CensusEndpointSlice
+// for callers falling back to direct list queries when Census is nil.
+func ProjectEndpointSlice(sl *discoveryv1.EndpointSlice) CensusEndpointSlice {
+	_, projected := projectEndpointSlice(sl)
+	return projected
 }
 
 type censusStore[T any] struct {

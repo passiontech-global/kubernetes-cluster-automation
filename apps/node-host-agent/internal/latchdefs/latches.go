@@ -265,6 +265,10 @@ const (
 	// P0-4 controllerhygiene event-only latch (no NodeCondition / SNR fencing):
 	// front-proxy-client.crt fails cryptographic verification against front-proxy-ca.crt.
 	LatchFrontProxyCADrift = "front-proxy-ca-drift"
+
+	// Wave 5 self-healing latches.
+	LatchKubeletCheckpointMismatch = "kubelet-checkpoint-mismatch" // P1-1 kubelet cpu/memory_manager_state checkpoint mismatch >=2 cycles
+	LatchCNIDataplaneConflict      = "cni-dataplane-conflict"      // P1-2 orphan kube-proxy iptables/nft/ipvs rules alongside Cilium KPR
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -485,6 +489,10 @@ var LatchDefs = []LatchDef{
 
 	// P0-4 front-proxy trust chain drift (event-only controllerhygiene).
 	{Name: LatchFrontProxyCADrift, Owner: "controllerhygiene"},
+
+	// Wave 5 self-healing latches.
+	{Name: LatchKubeletCheckpointMismatch, Owner: "workerhygiene"},
+	{Name: LatchCNIDataplaneConflict, Owner: "nethealth"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

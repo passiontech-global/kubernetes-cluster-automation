@@ -176,6 +176,9 @@ var conditionOrder = []string{
 	latchdefs.LatchDaemonFDPressure,
 	// Wave-16 / P0-2 self-healing wave — appended at the tail.
 	latchdefs.LatchNetworkMountStale,
+	// Wave 5 self-healing guards — appended at the tail.
+	latchdefs.LatchKubeletCheckpointMismatch,
+	latchdefs.LatchCNIDataplaneConflict,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

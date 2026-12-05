@@ -294,6 +294,9 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.CondDaemonFDPressure: {"DaemonFDHealthy", "watched daemon open-FD ratios below 85% and containerd meta.db healthy"},
 		// wave-16 / P0-2 self-healing latch→condition surface.
 		corev1.NodeConditionType(latchdefs.CondNetworkMountStale): {"NetworkMountsNotStale", "no probed network or FUSE mounts returning ESTALE/ENOTCONN"},
+		// Wave 5 self-healing latch→condition surface.
+		corev1.NodeConditionType(latchdefs.CondKubeletCheckpointMismatch): {"KubeletCheckpointValid", "kubelet cpu_manager_state and memory_manager_state match host hardware"},
+		corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      {"CNIDataplaneClean", "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {
@@ -1312,5 +1315,35 @@ func TestStateFileSinceDiskAndRegressionEdges(t *testing.T) {
 	}
 	if shouldFallbackToRAMState(syscall.EISDIR) {
 		t.Fatal("syscall.EISDIR squatting dir must NOT fall back to Store.Exists")
+	}
+}
+
+func TestCSIVolumeReadOnlyLogRuleEmitsWarningEvent(t *testing.T) {
+	e := fixture(t)
+	e.cycle()
+	line := "2026-12-06T00:00:00Z " + latchdefs.LogPrefixCSIVolumeReadOnly +
+		" pod_uid=pod-123 pv=pvc-456 fstype=ext4 mount=/var/lib/k0s/kubelet/pods/pod-123/volumes/kubernetes.io~csi/pvc-456/mount\n"
+	if err := os.WriteFile(e.log, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.cycle()
+
+	evs, err := e.cs.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range evs.Items {
+		if ev.Reason == latchdefs.ReasonCSIVolumeReadOnly && ev.Type == corev1.EventTypeWarning &&
+			strings.Contains(ev.Note, "pvc-456") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected Warning Event with Reason=%s, got %+v", latchdefs.ReasonCSIVolumeReadOnly, evs.Items)
+	}
+	if e.cond(t, "FilesystemReadOnly").Status != corev1.ConditionFalse {
+		t.Fatalf("FilesystemReadOnly unexpectedly latched True on isolated CSI PVC event")
 	}
 }

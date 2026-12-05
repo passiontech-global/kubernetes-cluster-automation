@@ -275,6 +275,14 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Help: "1 when k0scontroller cloud-controller-manager has hit " +
 			"repeated lease renewal failures inside the observation window.",
 	})
+	d.AuditBlockingMode = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_audit_blocking_mode",
+		Help: "1 when kube-apiserver is configured with --audit-webhook-mode=blocking or blocking-strict.",
+	})
+	d.AuditRotationUnbounded = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_apiserver_audit_rotation_unbounded",
+		Help: "1 when kube-apiserver configures --audit-log-path without bounded --audit-log-maxsize and --audit-log-maxbackup.",
+	})
 
 	h := &Hygiene{Deps: d}
 	if err := subframe.RegisterAll(reg,
@@ -283,7 +291,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.EtcdDBSize, d.EtcdDBUse, d.EtcdNospace,
 		d.EtcdCorrupt, d.EtcdWALFsyncP99, d.EtcdIsLearner,
 		d.TerminatedWatchers, d.EtcdSnapAge, d.KonnReadyBackends,
-		d.CCMLeaseLoss); err != nil {
+		d.CCMLeaseLoss, d.AuditBlockingMode, d.AuditRotationUnbounded); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
 	h.initChecks()

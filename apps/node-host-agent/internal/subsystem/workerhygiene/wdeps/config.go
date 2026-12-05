@@ -144,6 +144,9 @@ type Config struct {
 // own their own fields exactly like the old flat pass did.
 func (c *Config) ApplyDefaults() {
 	c.applyWiringDefaults()
+	if c.Kubelet.KubeletDir == "" {
+		c.Kubelet.KubeletDir = filepath.Join(c.K0sDataDir, "kubelet")
+	}
 	c.Kubelet.applyDefaults()
 	c.Teardown.applyDefaults()
 	c.Ctr.applyDefaults()

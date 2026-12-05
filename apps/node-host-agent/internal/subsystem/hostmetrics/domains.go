@@ -424,6 +424,12 @@ var domainTable = []domainEntry{
 			{descOrphanRBDDevices, "node_host_agent_orphan_rbd_devices",
 				"Mapped /sys/bus/rbd/devices/* entries unmounted and unreferenced >=30m."},
 		}},
+	{name: "storage-csi",
+		emit: (*Collector).collectReadonlyCSIVolumes,
+		families: []descMeta{
+			{descCSIVolumeReadonly, "node_host_agent_csi_volume_readonly",
+				"Isolated CSI PVC mount observed read-only for >=2 consecutive cycles while host rootfs and kubelet dir remain rw."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

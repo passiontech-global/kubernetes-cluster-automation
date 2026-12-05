@@ -126,6 +126,26 @@ func TestSysinfoHelpers(t *testing.T) {
 	if _, _, ok := ParsePSIFull(filepath.Join(dir, "missing.psi")); ok {
 		t.Fatal("missing psi returned ok=true")
 	}
+
+	// CiliumKPREnabled
+	for _, tc := range []struct {
+		body      string
+		wantEn    bool
+		wantKnown bool
+	}{
+		{`{"status":{"realized":{"kube-proxy-replacement":"true"}}}`, true, true},
+		{`{"realized":{"kube-proxy-replacement":"strict"}}`, true, true},
+		{`{"kube-proxy-replacement":true}`, true, true},
+		{`{"kube-proxy-replacement":"false"}`, false, true},
+		{`{"status":{"realized":{"kube-proxy-replacement":"partial"}}}`, false, true},
+		{`{"status":{"realized":{"enable-l7-proxy":true}}}`, false, false},
+		{`not-json`, false, false},
+	} {
+		en, known := CiliumKPREnabled([]byte(tc.body))
+		if en != tc.wantEn || known != tc.wantKnown {
+			t.Fatalf("CiliumKPREnabled(%s) = (%v,%v), want (%v,%v)", tc.body, en, known, tc.wantEn, tc.wantKnown)
+		}
+	}
 }
 
 func TestParsePSIMemory(t *testing.T) {

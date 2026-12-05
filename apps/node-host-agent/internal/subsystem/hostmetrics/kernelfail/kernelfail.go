@@ -382,6 +382,7 @@ type Runner struct {
 	gpuFabric           gpuFabricState
 	storageFabric       storageFabricState
 	orphanRBD           orphanRBDState
+	csiRO               csiReadonlyState
 	kmods               kernelModulesState
 	swapThrash          swapThrashState
 }

@@ -112,10 +112,11 @@ type Fixture struct {
 	// "<ns>/<name>" → backend count, rendered into the /v1/service
 	// wire shape by the UnixGet stub (SvcErr wins: an unreadable
 	// map probe).
-	SvcBackends map[string]int
-	SvcErr      error
-	MetricsBody string // kubelet /metrics canned body (PLEG)
-	MetricsErr  error  // kubelet /metrics canned error
+	SvcBackends   map[string]int
+	SvcBackendIPs map[string][]string
+	SvcErr        error
+	MetricsBody   string // kubelet /metrics canned body (PLEG)
+	MetricsErr    error  // kubelet /metrics canned error
 
 	TLSPeerCert     *x509.Certificate
 	TLSPeerCertErr  error
@@ -493,19 +494,35 @@ func (f *Fixture) serviceBody() ([]byte, error) {
 	if f.SvcErr != nil {
 		return nil, f.SvcErr
 	}
+	type backendAddr struct {
+		IP string `json:"ip,omitempty"`
+	}
 	type svcEntry struct {
 		Spec struct {
-			Name             string `json:"name"`
-			Namespace        string `json:"namespace"`
-			BackendAddresses []int  `json:"backend-addresses"`
+			Name             string        `json:"name"`
+			Namespace        string        `json:"namespace"`
+			BackendAddresses []backendAddr `json:"backend-addresses"`
 		} `json:"spec"`
 	}
 	list := []svcEntry{}
 	for key, n := range f.SvcBackends {
+		if _, hasExplicitIPs := f.SvcBackendIPs[key]; hasExplicitIPs {
+			continue
+		}
 		ns, name, _ := strings.Cut(key, "/")
 		var e svcEntry
 		e.Spec.Name, e.Spec.Namespace = name, ns
-		e.Spec.BackendAddresses = make([]int, n)
+		e.Spec.BackendAddresses = make([]backendAddr, n)
+		list = append(list, e)
+	}
+	for key, ips := range f.SvcBackendIPs {
+		ns, name, _ := strings.Cut(key, "/")
+		var e svcEntry
+		e.Spec.Name, e.Spec.Namespace = name, ns
+		e.Spec.BackendAddresses = make([]backendAddr, 0, len(ips))
+		for _, ip := range ips {
+			e.Spec.BackendAddresses = append(e.Spec.BackendAddresses, backendAddr{IP: ip})
+		}
 		list = append(list, e)
 	}
 	return json.Marshal(list)

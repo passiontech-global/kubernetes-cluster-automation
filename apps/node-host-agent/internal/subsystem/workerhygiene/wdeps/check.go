@@ -124,6 +124,10 @@ const (
 	// check labels keep their dispatch order.
 	CheckDaemonFDPressure = "daemon-fd-pressure" // P0-5 daemon open-FD ratio & containerd meta.db bloat guard
 	CheckEmptyDirMemory   = "emptydir-memory"    // P2-1 per-pod emptyDir {medium: Memory} tmpfs statfs guard
+
+	// Wave 5 self-healing guards — appended strictly at the tail.
+	CheckKubeletCheckpoint = "kubelet-checkpoint" // P1-1 cpu_manager_state/memory_manager_state checkpoint mismatch guard
+	CheckCiliumKPRStale    = "cilium-kpr-stale"   // P1-6 Cilium KPR critical Service stale-backend guard
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

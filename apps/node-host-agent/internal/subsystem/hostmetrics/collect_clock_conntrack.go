@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -284,7 +285,7 @@ func (c *Collector) collectConntrack(ch chan<- prometheus.Metric) {
 	}
 
 	// P1-4: IPVS conn_reuse_mode posture guard (strictly detect-only).
-	if c.cfg.IPVSConnReuseGuardMode != envx.ModeOff && hasActiveIPVSServices(c.cfg.IPVSFile) {
+	if c.cfg.IPVSConnReuseGuardMode != envx.ModeOff && netlinkx.HasActiveIPVSServices(c.cfg.IPVSFile) {
 		if mode, ok := fsx.ReadUintFile(c.cfg.IPVSConnReuseModeFile); ok {
 			switch mode {
 			case 0:

@@ -98,6 +98,12 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 		cfg.CPFreeze.KonnectivityMaxRSSMiB != 512 {
 		t.Errorf("CPFreeze konnectivity defaults: %+v", cfg.CPFreeze)
 	}
+	if cfg.AuditLogReliefEnabled {
+		t.Error("AuditLogReliefEnabled defaulted true, want false (Q10)")
+	}
+	if cfg.AuditLogDir != "" {
+		t.Errorf("AuditLogDir=%q, want empty default", cfg.AuditLogDir)
+	}
 	if cfg.KineRSS.MaxRSSMiB != 1536 || cfg.KineRSS.Cooldown != time.Hour {
 		t.Errorf("KineRSS defaults: %+v", cfg.KineRSS)
 	}

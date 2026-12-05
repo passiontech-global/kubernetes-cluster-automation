@@ -158,4 +158,8 @@ const (
 
 	// P0-2 stale NFS/CephFS/FUSE orphan mount unmount (opt-in, default false).
 	EnvStaleMountUmountEnabled = "NODE_HOST_AGENT_STALE_MOUNT_UMOUNT_ENABLED"
+
+	// P1-1 kubelet cpu_manager_state/memory_manager_state checkpoint mismatch heal (opt-in, default false).
+	EnvKubeletDir            = "NODE_HOST_AGENT_KUBELET_DIR"
+	EnvKubeletCheckpointHeal = "NODE_HOST_AGENT_KUBELET_CHECKPOINT_HEAL"
 )

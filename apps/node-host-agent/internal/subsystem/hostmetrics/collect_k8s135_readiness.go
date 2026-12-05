@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
@@ -291,38 +292,13 @@ func (c *Collector) auditKubeProxyIPVS(add func(reason, key string)) {
 	if explicitMode != "" {
 		return
 	}
-	if c.cfg.SysClassNet != "" {
-		if data, err := os.ReadFile(filepath.Join(c.cfg.SysClassNet, "kube-ipvs0", "operstate")); err == nil {
-			if state := strings.ToLower(strings.TrimSpace(string(data))); state != "" && state != "down" {
-				add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
-				return
-			}
-		}
+	if netlinkx.IPVSLinkOperActive(c.cfg.SysClassNet, "kube-ipvs0") {
+		add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
+		return
 	}
-	if hasActiveIPVSServices(c.cfg.IPVSFile) {
+	if netlinkx.HasActiveIPVSServices(c.cfg.IPVSFile) {
 		add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
 	}
-}
-
-func hasActiveIPVSServices(path string) bool {
-	if path == "" {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 3 {
-			continue
-		}
-		switch f[0] {
-		case "TCP", "UDP", "SCTP", "FWM":
-			return true
-		}
-	}
-	return false
 }
 
 func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {

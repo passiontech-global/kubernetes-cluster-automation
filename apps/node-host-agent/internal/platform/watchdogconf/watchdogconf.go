@@ -415,6 +415,22 @@ func (c *Config) SignalOptInEnabled(name string) bool {
 	return c.Enabled[norm] && !c.Disabled[norm]
 }
 
+// OptInActive reports whether a default-OFF remediation signal is
+// permitted: an explicit WD_SIG_<name>=off kill switch always wins,
+// WD_SIG_<name>=on explicitly opts in, and otherwise envFallback is
+// consulted.
+func (c *Config) OptInActive(name string, envFallback bool) bool {
+	if c != nil {
+		if !c.SignalEnabled(name) {
+			return false
+		}
+		if c.SignalOptInEnabled(name) {
+			return true
+		}
+	}
+	return envFallback
+}
+
 // APIBackendIPs returns the host part of every configured API backend
 // — module 06's upstream gate checks state-apiserver-backend-stale-
 // <ip-dashed>, which keys on the bare IP.
