@@ -114,6 +114,9 @@ type Deps struct {
 	// uses the default resolver — in-cluster CoreDNS via
 	// /etc/resolv.conf).
 	LookupHost func(ctx context.Context, host string) ([]string, error)
+	// ReadFile reads mounted controller files (e.g. ServiceAccount ca.crt)
+	// injected from cmd/manager so internal packages never import os.
+	ReadFile   func(string) ([]byte, error)
 	HTTPClient *http.Client
 	Now        timex.Clock
 

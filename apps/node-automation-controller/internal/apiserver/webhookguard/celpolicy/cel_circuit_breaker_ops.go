@@ -240,6 +240,15 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 			return false, true, nil
 		default:
 			log.Error(err, "CEL circuit-breaker trip patch failed", "kind", p.Kind, "policy", p.Name)
+			heal.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      "admission-webhook-guard",
+				Severity:          "critical",
+				GuardrailReason:   "cel_circuit_breaker_patch_failed",
+				TargetKind:        p.Kind,
+				TargetName:        p.Name,
+				EvidenceSummary:   fmt.Sprintf("Failed to trip CEL policy %s/%s to Ignore: %v", p.Kind, p.Name, err),
+				ManualRunbookHint: fmt.Sprintf("Inspect %s %s and its paramRef/webhook health immediately", p.Kind, p.Name),
+			})
 			return false, false, fmt.Errorf("trip CEL policy %s: %w", p.key(), err)
 		}
 	}

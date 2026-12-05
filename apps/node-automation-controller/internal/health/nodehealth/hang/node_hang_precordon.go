@@ -371,12 +371,30 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if meshWideNebulaIsolated {
 		log.Info("mesh-wide NebulaIsolated partition — ignoring NebulaIsolated for node-hang-precordon",
 			"nebulaIsolated", nebulaIsolated, "workers", workers)
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameNodeHang,
+			Severity:          "critical",
+			GuardrailReason:   "correlated_suppression_nebula_isolated",
+			TargetKind:        "Cluster",
+			TargetName:        "workers",
+			EvidenceSummary:   fmt.Sprintf("Correlated NebulaIsolated across %d/%d workers (>=50%%); suppressed node-hang precordon to avoid unnode fleet outage", nebulaIsolated, workers),
+			ManualRunbookHint: "Inspect Nebula mesh overlay connectivity across affected workers before manually cordoning nodes",
+		})
 	}
 	smallFleetNodeOverloaded := workers <= 2
 	fleetWideNodeOverloaded := nodeOverloaded >= 2 && nodeOverloaded*2 >= workers
 	if fleetWideNodeOverloaded {
 		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameNodeHang,
+			Severity:          "critical",
+			GuardrailReason:   "correlated_suppression_node_overloaded",
+			TargetKind:        "Cluster",
+			TargetName:        "workers",
+			EvidenceSummary:   fmt.Sprintf("Correlated NodeOverloaded across %d/%d workers (>=50%%); suppressed node-hang precordon", nodeOverloaded, workers),
+			ManualRunbookHint: "Check shared cluster load / upstream saturation across overloaded workers",
+		})
 	} else if smallFleetNodeOverloaded && nodeOverloaded > 0 {
 		log.Info("small fleet (<=2 workers) — ignoring NodeOverloaded for node-hang-precordon",
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
@@ -387,6 +405,15 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if fleetWideStorageFabric {
 		log.Info("fleet-wide StorageFabricDegraded — ignoring StorageFabricDegraded for node-hang-precordon",
 			"storageFabric", storageFabric, "workers", workers)
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameNodeHang,
+			Severity:          "critical",
+			GuardrailReason:   "correlated_suppression_storage_fabric",
+			TargetKind:        "Cluster",
+			TargetName:        "workers",
+			EvidenceSummary:   fmt.Sprintf("Correlated StorageFabricDegraded across %d/%d workers (>=50%%); suppressed node-hang precordon", storageFabric, workers),
+			ManualRunbookHint: "Inspect shared Ceph/NFS storage fabric health across affected workers",
+		})
 	} else if smallFleetStorageFabric && storageFabric > 0 {
 		log.Info("single-worker fleet (<=1 worker) — ignoring StorageFabricDegraded for node-hang-precordon",
 			"storageFabric", storageFabric, "workers", workers)
@@ -625,6 +652,15 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			float64(cordoned+1)/float64(workers) > nodeHangMaxCordonedRatio {
 			log.Info("skip precordon: cordoned-worker ratio at cap — refusing to unnode the fleet",
 				"cordoned", cordoned, "workers", workers)
+			heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameNodeHang,
+				Severity:          "critical",
+				GuardrailReason:   "fleet_cordon_cap_35pct",
+				TargetKind:        "Node",
+				TargetName:        name,
+				EvidenceSummary:   fmt.Sprintf("Refusing precordon on %s: %d/%d workers already cordoned (>35%% fleet cap)", name, cordoned, workers),
+				ManualRunbookHint: fmt.Sprintf("Inspect cordoned workers and clear hung node %s once capacity recovers", name),
+			})
 			continue
 		}
 		payload, err := kube.MergePatchAnnos(map[string]any{

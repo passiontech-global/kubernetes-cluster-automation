@@ -16,6 +16,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -175,6 +176,15 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 					nodeName, nodeName)
 				log.Info("SKIP: dead node holds stateful volumes/pods without medik8s SNR CR — fail closed against split-brain",
 					"node", nodeName, "stuckPods", count)
+				heal.Escalate(ctx, heal.EscalationEvent{
+					SourceModule:      s.queue,
+					Severity:          "critical",
+					GuardrailReason:   "unfenced_stateful_blocked",
+					TargetKind:        "Node",
+					TargetName:        nodeName,
+					EvidenceSummary:   fmt.Sprintf("Dead node %s holds %d stuck stateful volume/pod attachment(s) without medik8s SNR CR; out-of-service taint blocked to prevent split-brain", nodeName, count),
+					ManualRunbookHint: fmt.Sprintf("Verify host %s is powered off out-of-band via BMC/Fencing before creating SelfNodeRemediation or tainting node out-of-service", nodeName),
+				})
 				continue
 			}
 		}

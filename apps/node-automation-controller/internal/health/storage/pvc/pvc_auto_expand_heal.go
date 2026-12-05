@@ -79,10 +79,19 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 
 		if c.isRunawayPaused(key, now) {
-			c.emitPausedEvent(ctx, log, pvc, pvcAutoExpandRunawayReason,
-				fmt.Sprintf("PVC %s auto-expansion paused: >= %d expansions in %s while free space stayed <15%%",
-					key, pvcAutoExpandRunawayMax, pvcAutoExpandRunawayWindow),
-				now)
+			reasonMsg := fmt.Sprintf("PVC %s auto-expansion paused: >= %d expansions in %s while free space stayed <15%%",
+				key, pvcAutoExpandRunawayMax, pvcAutoExpandRunawayWindow)
+			c.emitPausedEvent(ctx, log, pvc, pvcAutoExpandRunawayReason, reasonMsg, now)
+			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNamePVCAutoExpand,
+				Severity:          "warning",
+				GuardrailReason:   pvcAutoExpandRunawayReason,
+				TargetKind:        "PersistentVolumeClaim",
+				TargetNamespace:   pvc.Namespace,
+				TargetName:        pvc.Name,
+				EvidenceSummary:   reasonMsg,
+				ManualRunbookHint: fmt.Sprintf("Inspect workload writing to PVC %s/%s and consider manual cleanup or increasing max capacity", pvc.Namespace, pvc.Name),
+			})
 			continue
 		}
 

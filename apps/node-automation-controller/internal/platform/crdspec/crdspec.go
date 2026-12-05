@@ -77,6 +77,7 @@ var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "remediation.medik8s.io", Version: "v1alpha1", Resource: "nodehealthchecks"}, Kind: "NodeHealthCheck", ListKind: "NodeHealthCheckList"},
 	{GVR: schema.GroupVersionResource{Group: "self-node-remediation.medik8s.io", Version: "v1alpha1", Resource: "selfnoderemediations"}, Kind: "SelfNodeRemediation", ListKind: "SelfNodeRemediationList"},
 	{GVR: schema.GroupVersionResource{Group: "fence-agents-remediation.medik8s.io", Version: "v1alpha1", Resource: "fenceagentsremediations"}, Kind: "FenceAgentsRemediation", ListKind: "FenceAgentsRemediationList"},
+	{GVR: schema.GroupVersionResource{Group: "fence-agents-remediation.medik8s.io", Version: "v1alpha1", Resource: "fenceagentsremediationtemplates"}, Kind: "FenceAgentsRemediationTemplate", ListKind: "FenceAgentsRemediationTemplateList"},
 	{GVR: schema.GroupVersionResource{Group: "nodemaintenance.medik8s.io", Version: "v1beta1", Resource: "nodemaintenances"}, Kind: "NodeMaintenance", ListKind: "NodeMaintenanceList"},
 	{GVR: schema.GroupVersionResource{Group: "autopilot.k0sproject.io", Version: "v1beta2", Resource: "plans"}, Kind: "Plan", ListKind: "PlanList"},
 	{GVR: schema.GroupVersionResource{Group: "scylla.scylladb.com", Version: "v1", Resource: "scyllaclusters"}, Kind: "ScyllaCluster", ListKind: "ScyllaClusterList"},

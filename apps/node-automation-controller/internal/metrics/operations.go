@@ -256,6 +256,13 @@ var HealPartitionGuardTripsTotal = prometheus.NewCounterVec(prometheus.CounterOp
 	Help: "Centralized platform/heal cluster partition guard freeze trips, by trigger reason.",
 }, []string{"reason"})
 
+// EscalationDroppedTotal counts non-blocking guardrail escalations dropped
+// by cooldown suppression, bounded queue saturation, or HTTP delivery failure.
+var EscalationDroppedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_escalation_dropped_total",
+	Help: "Total non-blocking guardrail escalations dropped by reason.",
+}, []string{"reason"})
+
 // operationsCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -276,6 +283,7 @@ var operationsCollectors = []prometheus.Collector{
 	PDBUnhealthyPolicyPatchedTotal, PDBOverlapping,
 	OrphanedRunsCancelledTotal, SucceededJobsCollectedTotal,
 	HealPartitionGuardFrozen, HealPartitionGuardTripsTotal,
+	EscalationDroppedTotal,
 }
 
 func init() {

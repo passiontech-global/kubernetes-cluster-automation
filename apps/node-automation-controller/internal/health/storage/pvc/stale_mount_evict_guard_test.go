@@ -1,0 +1,412 @@
+package pvc
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+)
+
+func staleMountNode(name string, stale bool) *corev1.Node {
+	condStatus := corev1.ConditionFalse
+	if stale {
+		condStatus = corev1.ConditionTrue
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				{Type: condNetworkMountStale, Status: condStatus, Message: "NFS mount ESTALE"},
+			},
+		},
+	}
+}
+
+func staleMountPod(ns, name, uid, node string, ownerUID types.UID, ready bool, lbls map[string]string, claim string) *corev1.Pod {
+	readyStatus := corev1.ConditionFalse
+	if ready {
+		readyStatus = corev1.ConditionTrue
+	}
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			UID:       types.UID(uid),
+			Labels:    lbls,
+		},
+		Spec: corev1.PodSpec{
+			NodeName: node,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: readyStatus},
+			},
+		},
+	}
+	if ownerUID != "" {
+		p.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: appsv1.SchemeGroupVersion.String(),
+				Kind:       "ReplicaSet",
+				Name:       name + "-7f9b",
+				UID:        ownerUID,
+				Controller: ptr.To(true),
+			},
+		}
+	}
+	if claim != "" {
+		p.Spec.Volumes = []corev1.Volume{{
+			Name: "data",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: claim,
+				},
+			},
+		}}
+	}
+	return p
+}
+
+func recordEvictions(cs *fake.Clientset) *[]string {
+	var mu sync.Mutex
+	var evicted []string
+	cs.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := act.(k8stesting.CreateAction)
+		if !ok || ca.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		ev, ok := ca.GetObject().(*policyv1.Eviction)
+		if !ok {
+			return false, nil, nil
+		}
+		mu.Lock()
+		evicted = append(evicted, ev.Namespace+"/"+ev.Name)
+		mu.Unlock()
+		return true, ev, nil
+	})
+	return &evicted
+}
+
+func TestStaleMountEvictGuardDetectOnlyByDefault(t *testing.T) {
+	staleMountDetectedGauge.Reset()
+	staleMountEvictedTotal.Reset()
+	t.Cleanup(func() {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+	})
+	t.Setenv(EnvStaleMountEvictEnabled, "")
+
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, staleMountPromQuery) {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"pod_uid": "uid-1", "node": "w1", "fstype": "nfs4"},
+				Value:  1,
+			}}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(
+		staleMountNode("w1", false),
+		staleMountNode("w2", false),
+		staleMountPod("apps", "web-1", "uid-1", "w1", "owner-web", true, nil, ""),
+	)
+	evicted := recordEvictions(cs)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	chk := NewStaleMountEvictGuardCheck(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL detection when stale mount sample is active")
+	}
+	if len(*evicted) != 0 {
+		t.Fatalf("detect-only default must not evict pods, got %v", *evicted)
+	}
+	if got := testutil.ToFloat64(staleMountDetectedGauge.WithLabelValues("apps", "web-1", "w1", "nfs4")); got != 1 {
+		t.Fatalf("detected gauge = %v, want 1", got)
+	}
+}
+
+func TestStaleMountEvictGuardPromAbsentFallbackNodeCondition(t *testing.T) {
+	staleMountDetectedGauge.Reset()
+	t.Cleanup(staleMountDetectedGauge.Reset)
+	t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+	cs := fake.NewSimpleClientset(
+		staleMountNode("w1", true),
+		staleMountNode("w2", false),
+		staleMountPod("apps", "web-1", "uid-1", "w1", "owner-web", true, nil, ""),
+	)
+	evicted := recordEvictions(cs)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	// Explicitly leave Prometheus unconfigured.
+	d.Cfg.HTTPContent.URL = ""
+
+	chk := NewStaleMountEvictGuardCheck(d)
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean detection FAIL with nil Infra when Prometheus absent, got %+v", res)
+	}
+	if len(*evicted) != 0 {
+		t.Fatalf("node condition without pod_uid proof must not blindly evict pods, got %v", *evicted)
+	}
+	if got := testutil.ToFloat64(staleMountDetectedGauge.WithLabelValues("", "", "w1", "node_condition")); got != 1 {
+		t.Fatalf("node_condition gauge = %v, want 1", got)
+	}
+}
+
+func TestStaleMountEvictGuardEvictsConfirmedControllerOwnedAndRespectsMaxCapAndGuardrails(t *testing.T) {
+	staleMountDetectedGauge.Reset()
+	staleMountEvictedTotal.Reset()
+	t.Cleanup(func() {
+		staleMountDetectedGauge.Reset()
+		staleMountEvictedTotal.Reset()
+	})
+	t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, staleMountPromQuery) {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"pod_uid": "uid-unowned", "node": "w1", "fstype": "nfs4"}, Value: 1},
+				{Labels: map[string]string{"pod_uid": "uid-db-bad", "node": "w1", "fstype": "ceph"}, Value: 1},
+				{Labels: map[string]string{"pod_uid": "uid-a", "node": "w1", "fstype": "nfs4"}, Value: 1},
+				{Labels: map[string]string{"pod_uid": "uid-b", "node": "w1", "fstype": "nfs4"}, Value: 1},
+				{Labels: map[string]string{"pod_uid": "uid-c", "node": "w1", "fstype": "nfs4"}, Value: 1},
+			}
+		}
+		return nil
+	})
+
+	dbLbls := map[string]string{kube.DBQuorumLabels[0]: "pg-main"}
+	cs := fake.NewSimpleClientset(
+		staleMountNode("w1", false),
+		staleMountNode("w2", false),
+		staleMountNode("w3", false),
+		staleMountPod("apps", "orphan-pod", "uid-unowned", "w1", "", true, nil, ""),
+		// DB quorum pod with only 1 sibling (<2 Ready siblings) -> skipped!
+		staleMountPod("apps", "pg-0", "uid-db-bad", "w1", "owner-pg", true, dbLbls, ""),
+		staleMountPod("apps", "pg-1", "uid-db-sib", "w2", "owner-pg", true, dbLbls, ""),
+		// 3 normal controller-owned pods -> capped at max 2/sweep!
+		staleMountPod("apps", "app-a", "uid-a", "w1", "owner-a", true, nil, ""),
+		staleMountPod("apps", "app-b", "uid-b", "w1", "owner-b", true, nil, ""),
+		staleMountPod("apps", "app-c", "uid-c", "w1", "owner-c", true, nil, ""),
+	)
+	evicted := recordEvictions(cs)
+
+	pol := heal.NewPolicy()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	base := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, base)
+
+	chk := NewStaleMountEvictGuardCheck(d)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
+	if res1.Pass {
+		t.Fatal("expected FAIL when stale mounts active")
+	}
+	if len(*evicted) != 2 || (*evicted)[0] != "apps/app-a" || (*evicted)[1] != "apps/app-b" {
+		t.Fatalf("evicted = %v, want [apps/app-a apps/app-b] (cap=2, unowned & unhealthy DB skipped)", *evicted)
+	}
+
+	// Sweep 2 at T+5m: app-a and app-b in 30m cooldown; app-c now gets evicted.
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if len(*evicted) != 3 || (*evicted)[2] != "apps/app-c" {
+		t.Fatalf("expected app-c evicted on second sweep while app-a/b stay cooled down, got %v", *evicted)
+	}
+
+	// Healthy DB quorum (>=2 Ready siblings) IS allowed to evict stale pg-0.
+	csDB := fake.NewSimpleClientset(
+		staleMountNode("w1", false),
+		staleMountNode("w2", false),
+		staleMountNode("w3", false),
+		staleMountPod("apps", "pg-0", "uid-db-ok", "w1", "owner-pg-7f9b", true, dbLbls, ""),
+		staleMountPod("apps", "pg-1", "uid-db-s1", "w2", "owner-pg-7f9b", true, dbLbls, ""),
+		staleMountPod("apps", "pg-2", "uid-db-s2", "w3", "owner-pg-7f9b", true, dbLbls, ""),
+	)
+	evDB := recordEvictions(csDB)
+	srvDB, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, staleMountPromQuery) {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"pod_uid": "uid-db-ok", "node": "w1", "fstype": "ceph"},
+				Value:  1,
+			}}
+		}
+		return nil
+	})
+	dDB := probetest.NewDeps(csDB, probetest.OpDyn())
+	dDB.Cfg.HTTPContent.URL = srvDB.URL
+	dDB.HTTPClient = srvDB.Client()
+	chkDB := NewStaleMountEvictGuardCheck(dDB)
+	_ = probetest.Drive(t, context.Background(), dDB, chkDB)
+	if len(*evDB) != 1 || (*evDB)[0] != "apps/pg-0" {
+		t.Fatalf("expected pg-0 with >=2 Ready siblings evicted safely, got %v", *evDB)
+	}
+}
+
+func TestStaleMountEvictGuardMultiNodeAndSharedExportHaltEscalates(t *testing.T) {
+	staleMountDetectedGauge.Reset()
+	t.Cleanup(func() { staleMountDetectedGauge.Reset() })
+	t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+	for _, tc := range []struct {
+		name   string
+		objs   []runtime.Object
+		sample []probetest.PromTestSample
+		want   string
+	}{
+		{
+			name: "two_nodes_simultaneous_halt",
+			objs: []runtime.Object{
+				staleMountNode("w1", false),
+				staleMountNode("w2", true),
+				staleMountPod("apps", "web-1", "uid-1", "w1", "own-1", true, nil, ""),
+			},
+			sample: []probetest.PromTestSample{
+				{Labels: map[string]string{"pod_uid": "uid-1", "node": "w1", "fstype": "nfs4"}, Value: 1},
+			},
+			want: "multi_node_stale_mount_correlation",
+		},
+		{
+			name: "shared_export_50pct_halt",
+			objs: []runtime.Object{
+				staleMountNode("w1", false),
+				staleMountNode("w2", false),
+				staleMountPod("apps", "web-1", "uid-1", "w1", "own-1", true, nil, "shared-nfs"),
+				staleMountPod("apps", "web-2", "uid-2", "w2", "own-2", true, nil, "shared-nfs"),
+			},
+			sample: []probetest.PromTestSample{
+				{Labels: map[string]string{"pod_uid": "uid-1", "node": "w1", "fstype": "nfs4", "export": "pvc:apps/shared-nfs"}, Value: 1},
+			},
+			want: "shared_export_stale_mount_storm",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu   sync.Mutex
+				evts []heal.EscalationEvent
+			)
+			escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var ev heal.EscalationEvent
+				if json.NewDecoder(r.Body).Decode(&ev) == nil {
+					mu.Lock()
+					evts = append(evts, ev)
+					mu.Unlock()
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer escSrv.Close()
+
+			pol := heal.NewPolicy()
+			if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL}); err != nil {
+				t.Fatalf("configure escalation: %v", err)
+			}
+
+			srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+				if strings.Contains(q, staleMountPromQuery) {
+					return tc.sample
+				}
+				return nil
+			})
+			cs := fake.NewSimpleClientset(tc.objs...)
+			evicted := recordEvictions(cs)
+			d := probetest.NewDeps(cs, probetest.OpDyn())
+			d.Policy = pol
+			d.Cfg.HTTPContent.URL = srv.URL
+			d.HTTPClient = srv.Client()
+
+			chk := NewStaleMountEvictGuardCheck(d)
+			res := probetest.Drive(t, context.Background(), d, chk)
+			pol.ShutdownEscalation(context.Background())
+
+			if res.Pass {
+				t.Fatal("expected FAIL")
+			}
+			if len(*evicted) != 0 {
+				t.Fatalf("correlated halt must execute 0 evictions, got %v", *evicted)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(evts) != 1 || evts[0].Severity != "error" || evts[0].GuardrailReason != tc.want {
+				t.Fatalf("expected 1 error escalation with reason=%q, got %+v", tc.want, evts)
+			}
+		})
+	}
+}
+
+func TestStaleMountEvictGuardRespectsDryRunAndMaintenance(t *testing.T) {
+	staleMountDetectedGauge.Reset()
+	t.Cleanup(func() { staleMountDetectedGauge.Reset() })
+	t.Setenv(EnvStaleMountEvictEnabled, "true")
+
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, staleMountPromQuery) {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"pod_uid": "uid-1", "node": "w1", "fstype": "nfs4"},
+				Value:  1,
+			}}
+		}
+		return nil
+	})
+	w1 := staleMountNode("w1", false)
+	w1.Spec.Unschedulable = true // Active drain maintenance hold on w1!
+	cs := fake.NewSimpleClientset(
+		w1,
+		staleMountNode("w2", false),
+		staleMountPod("apps", "web-1", "uid-1", "w1", "own-1", true, nil, ""),
+	)
+	var evictAttempts atomic.Int32
+	cs.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if ca, ok := act.(k8stesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+			evictAttempts.Add(1)
+		}
+		return false, nil, nil
+	})
+
+	pol := heal.NewPolicy()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	chk := NewStaleMountEvictGuardCheck(d)
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if evictAttempts.Load() != 0 {
+		t.Fatalf("maintenance hold must suppress eviction, got %d", evictAttempts.Load())
+	}
+
+	// Clear maintenance, arm dry-run on stale-mount-evict-guard -> still 0 evictions.
+	w1.Spec.Unschedulable = false
+	_, _ = cs.CoreV1().Nodes().Update(context.Background(), w1, metav1.UpdateOptions{})
+	pol.ConfigureDryRun(false, map[string]bool{CheckNameStaleMountEvictGuard: true})
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if evictAttempts.Load() != 0 {
+		t.Fatalf("dry-run mode must suppress eviction, got %d", evictAttempts.Load())
+	}
+}

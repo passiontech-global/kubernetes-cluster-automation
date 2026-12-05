@@ -161,6 +161,7 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 	// keeps the CS/Dyn fallback the test Deps shape relies on.
 	deps.Meta = d.Meta
 	deps.Census = d.Census
+	deps.ReadFile = d.ReadFile
 	p := &clusterHealthProber{
 		Deps:        deps,
 		boot:        deps.Now(),

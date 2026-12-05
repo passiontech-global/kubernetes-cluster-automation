@@ -26,7 +26,7 @@ var registryGVRs = []schema.GroupVersionResource{
 	GVVeleroPodVolumeBackup, GVVeleroRestore,
 	GVREverestDatabaseCluster, GVREverestDatabaseClusterBackup,
 	GVRPerconaXtraDBCluster, GVRPerconaPGCluster, GVRPerconaServerMongoDB,
-	GVRNodeHealthCheck, GVRSelfNodeRemediation, GVRFenceAgentsRemediation,
+	GVRNodeHealthCheck, GVRSelfNodeRemediation, GVRFenceAgentsRemediation, GVRFenceAgentsRemediationTemplate,
 	AutopilotPlanGVR,
 	GVRScyllaCluster, GVRDragonfly, GVRRabbitMQCluster,
 	GVRArgoCD, GVRArgoCDApplication, GVRKargoStage, GVRKargoWarehouse,

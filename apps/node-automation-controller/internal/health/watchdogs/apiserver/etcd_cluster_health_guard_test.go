@@ -2,23 +2,28 @@ package apiserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
@@ -232,8 +237,8 @@ func TestEtcdClusterHealthGuardPromQueryErrorReportsInfraWithoutPriorAlert(t *te
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Pass=false and Infra!=nil on PromQuery error with empty ledger, got %+v", res)
 	}
-	if queries.Load() != 6 {
-		t.Fatalf("expected all 6 independent PromQL queries to finish without cross-cancel, got %d", queries.Load())
+	if queries.Load() != 7 {
+		t.Fatalf("expected all 7 independent PromQL queries to finish without cross-cancel, got %d", queries.Load())
 	}
 }
 
@@ -293,5 +298,94 @@ func TestEtcdClusterHealthGuardB7LabelPrecedenceAndCircuitOpenInfra(t *testing.T
 	}
 	if apiQueries.Load() != beforeQueries {
 		t.Fatalf("expected 0 extra PromQL queries when circuit is open, got %d", apiQueries.Load()-beforeQueries)
+	}
+}
+
+func TestEtcdClusterHealthGuardEscalatesCorruptAndLeaderLearner(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	var (
+		mu   sync.Mutex
+		evts []heal.EscalationEvent
+	)
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			mu.Lock()
+			evts = append(evts, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	base := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: escSrv.URL,
+		Now:        func() time.Time { return base },
+	}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "etcd_server_has_alarm"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 1},
+			}
+		case strings.Contains(query, "etcd_server_leader_changes_seen_total"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 5},
+			}
+		case strings.Contains(query, "etcd_server_is_learner"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 1},
+			}
+		default:
+			return nil
+		}
+	})
+
+	cpNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cp-0",
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:    corev1.NodeConditionType(nodecond.EtcdQuorumDegraded),
+				Status:  corev1.ConditionTrue,
+				Reason:  "EtcdCorrupt",
+				Message: "member CORRUPT alarm raised",
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(cpNode)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	chk := NewEtcdClusterHealthGuardCheck(d)
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	probetest.FreezeNow(d, base.Add(16*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	pol.ShutdownEscalation(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	sevByReason := map[string]string{}
+	for _, ev := range evts {
+		sevByReason[ev.GuardrailReason] = ev.Severity
+	}
+	if sevByReason[etcdReasonCorrupt] != "critical" {
+		t.Fatalf("expected corrupt severity=critical, got %+v", evts)
+	}
+	if sevByReason[etcdReasonLeaderChurn] != "error" || sevByReason[etcdReasonLearnerStuck] != "error" {
+		t.Fatalf("expected leader_churn & learner_stuck severity=error, got %+v", evts)
 	}
 }

@@ -197,6 +197,15 @@ func WireDryRun(cs kubernetes.Interface) {
 	})
 }
 
+// WireEscalation installs the process-global drop-metric hook bridging
+// platform/heal's non-blocking escalation client to
+// node_automation_escalation_dropped_total{reason}.
+func WireEscalation() {
+	heal.SetEscalationDroppedHook(func(reason string) {
+		metrics.EscalationDroppedTotal.WithLabelValues(reason).Inc()
+	})
+}
+
 const (
 	eventReasonClusterPartitionFreeze = "ClusterPartitionFreeze"
 	partitionEventCooldown            = 15 * time.Minute

@@ -248,4 +248,8 @@ var healthRows = []shared.Module{
 	// existing check execution ordering stays byte-identical.
 	{Name: "k0smotron-hcp-guardian", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: k0smotron.CheckNameHCPGuardian, New: k0smotron.NewHCPGuardianCheck}},
 	{Name: "kine-cnpg-maint", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KINE_CNPG_MAINT_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: kinecnpg.CheckNameKineCNPGMaint, New: kinecnpg.NewKineCNPGMaintCheck}},
+	// P0-1 & P0-2 standalone checks — appended at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "fence-readiness-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_FENCE_READINESS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: lifecycle.CheckNameFenceReadinessGuard, New: lifecycle.NewFenceReadinessGuardCheck}},
+	{Name: "stale-mount-evict-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_STALE_MOUNT_EVICT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameStaleMountEvictGuard, New: pvc.NewStaleMountEvictGuardCheck}},
 }

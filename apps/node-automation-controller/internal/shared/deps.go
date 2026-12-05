@@ -84,7 +84,10 @@ type Deps struct {
 	// Census is the shared short-TTL singleflight read cache for Pods,
 	// Services, and EndpointSlices across periodic sweep modules. Nil in
 	// literally-constructed test Deps falls back to direct ListAll reads.
-	Census    *kube.SharedCensus
+	Census *kube.SharedCensus
+	// ReadFile reads controller-mounted files (e.g. ServiceAccount ca.crt)
+	// without importing os inside internal packages.
+	ReadFile  func(string) ([]byte, error)
 	Log       logr.Logger
 	Disabled  bool
 	CheckRegs []CheckReg

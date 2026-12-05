@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // crdConversionSweep carries one SweepCRDConversionBackends run's
@@ -150,7 +151,7 @@ func (s *crdConversionSweep) svcExists(svcKey, ns, name string) (missing, exists
 // zero_endpoints, tls_probe_failed. An unverifiable read (Service
 // get flap, monitor-blind probe source) carries that CRD's last
 // verdict forward instead of flapping.
-func (s *crdConversionSweep) evalCRDs() {
+func (s *crdConversionSweep) evalCRDs(ctx context.Context) {
 	// probeBlind — the same fleet-blind gate as the admission path:
 	// when every probed backend failed the handshake the monitor is
 	// the likely culprit, so the tls_probe_failed verdict must not
@@ -171,6 +172,15 @@ func (s *crdConversionSweep) evalCRDs() {
 			reason = CRDReasonMissingService
 			s.log.Info("UNHEALTHY: CRD conversion webhook backend Service missing",
 				"crd", crd.GetName(), "service", svcKey)
+			heal.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      "admission-webhook-guard",
+				Severity:          "critical",
+				GuardrailReason:   CRDReasonMissingService,
+				TargetKind:        "CustomResourceDefinition",
+				TargetName:        crd.GetName(),
+				EvidenceSummary:   fmt.Sprintf("CRD %s conversion webhook references missing backend Service %s", crd.GetName(), svcKey),
+				ManualRunbookHint: fmt.Sprintf("Restore Service %s or inspect CRD %s conversion webhook spec", svcKey, crd.GetName()),
+			})
 		case err != nil:
 			// Can't verify — carry this CRD's last verdict forward
 			// rather than flap; absorbed sub-failure, sweep

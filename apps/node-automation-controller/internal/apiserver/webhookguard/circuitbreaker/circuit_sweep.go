@@ -142,6 +142,15 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 			s.b.carryBrokenForward(job.Kind, job.Name, job.Hooks)
 			s.log.Error(err, "circuit breaker patch failed",
 				"kind", job.Kind, "config", job.Name)
+			heal.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      "admission-webhook-guard",
+				Severity:          "critical",
+				GuardrailReason:   "circuit_breaker_patch_failed",
+				TargetKind:        job.Kind,
+				TargetName:        job.Name,
+				EvidenceSummary:   fmt.Sprintf("Failed to patch %s %s for webhook circuit-breaker transition: %v", job.Kind, job.Name, err),
+				ManualRunbookHint: fmt.Sprintf("Inspect %s/%s and its webhook backend service endpoints immediately; admission fail-closed risk", job.Kind, job.Name),
+			})
 			s.failed = append(s.failed, job.Name)
 			continue
 		}

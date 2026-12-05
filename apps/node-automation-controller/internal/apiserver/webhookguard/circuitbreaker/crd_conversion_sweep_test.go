@@ -149,7 +149,7 @@ func TestCRDSweepEvalCRDsCountsSharedServicesErrOnce(t *testing.T) {
 	}
 
 	before := testutil.QueueErrorCount(t, queue)
-	s.evalCRDs()
+	s.evalCRDs(context.Background())
 	if delta := testutil.QueueErrorCount(t, queue) - before; delta != 1 {
 		t.Fatalf("ServicesErr incremented queue error %v times across 3 CRDs, want 1", delta)
 	}

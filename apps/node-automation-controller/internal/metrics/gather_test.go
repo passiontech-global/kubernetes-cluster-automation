@@ -69,6 +69,7 @@ func TestGatherFindsCounters(t *testing.T) {
 	VeleroWedgedObjectsCleanedTotal.WithLabelValues("ns", "a").Inc()
 	VeleroRepoUnhealthy.WithLabelValues("ns", "n", "r").Set(1)
 	VeleroDataMovementWedged.WithLabelValues("ns", "n", "k").Set(1)
+	EscalationDroppedTotal.WithLabelValues("cooldown").Inc()
 	fams, _ := ctrlmetrics.Registry.Gather()
 	names := map[string]bool{}
 	for _, f := range fams {
@@ -138,6 +139,7 @@ func TestGatherFindsCounters(t *testing.T) {
 		"node_automation_velero_wedged_objects_cleaned_total",
 		"node_automation_velero_repo_unhealthy",
 		"node_automation_velero_data_movement_wedged",
+		"node_automation_escalation_dropped_total",
 	} {
 		if !names[want] {
 			t.Fatalf("family %s not in registry", want)

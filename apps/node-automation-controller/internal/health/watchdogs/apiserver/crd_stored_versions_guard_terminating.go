@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -147,6 +148,15 @@ func (c *crdStoredVerCheck) auditTerminatingCRDs(
 			detail += " (" + listNote + ")"
 		}
 		summaryRep.Find(detail)
+		heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameCRDStoredVersionsGuard,
+			Severity:          "warning",
+			GuardrailReason:   "crd_terminating_wedged",
+			TargetKind:        "CustomResourceDefinition",
+			TargetName:        crd.Name,
+			EvidenceSummary:   detail,
+			ManualRunbookHint: fmt.Sprintf("Inspect blocking child CRs/finalizers on terminating CRD %s before removing stuck finalizers", crd.Name),
+		})
 
 		if !em.Capped() {
 			cdKey := "crdterm." + crd.Name

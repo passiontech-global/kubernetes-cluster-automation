@@ -86,4 +86,5 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"gatekeeper-health-guard":            {probefw.SliceUnstructReads},
 	"ingress-health-guard":               {probefw.SliceUnstructReads},
 	"k0smotron-hcp-guardian":             {probefw.SliceUnstructReads},
+	"fence-readiness-guard":              {probefw.SliceUnstructReads},
 }

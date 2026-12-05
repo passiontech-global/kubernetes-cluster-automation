@@ -719,6 +719,14 @@
     {
       "name": "kine-cnpg-maint",
       "group": "health"
+    },
+    {
+      "name": "fence-readiness-guard",
+      "group": "health"
+    },
+    {
+      "name": "stale-mount-evict-guard",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -868,7 +876,9 @@
     "gatekeeper-health-guard",
     "ingress-health-guard",
     "k0smotron-hcp-guardian",
-    "kine-cnpg-maint"
+    "kine-cnpg-maint",
+    "fence-readiness-guard",
+    "stale-mount-evict-guard"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -975,15 +985,18 @@
     "node_automation_env_secret_config_drift",
     "node_automation_ephemeral_reports_deleted_total",
     "node_automation_ephemeral_reports_orphaned",
+    "node_automation_escalation_dropped_total",
     "node_automation_eso_store_ratelimited",
     "node_automation_etcd_cluster_issue",
     "node_automation_externaldns_unhealthy",
     "node_automation_externalsecret_empty_key",
     "node_automation_externalsecret_short_refresh_interval",
     "node_automation_externalsecret_storm_suppressed",
+    "node_automation_fence_readiness_unhealthy",
     "node_automation_flux_image_automation_unhealthy",
     "node_automation_flux_kustomization_stuck",
     "node_automation_flux_source_reconciles_triggered_total",
+    "node_automation_front_proxy_ca_drift",
     "node_automation_gatekeeper_unhealthy",
     "node_automation_gateway_route_conflict",
     "node_automation_gateway_route_unhealthy",
@@ -1151,6 +1164,8 @@
     "node_automation_spot_termination_active",
     "node_automation_sprawl_history_deleted_total",
     "node_automation_ssa_field_manager_war",
+    "node_automation_stale_mount_detected",
+    "node_automation_stale_mount_evicted_total",
     "node_automation_stateful_master_site_skew",
     "node_automation_stateful_service_multiple_masters",
     "node_automation_stateful_service_zero_endpoints",

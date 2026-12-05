@@ -366,6 +366,25 @@ func run(sigCtx context.Context, args []string) error {
 			"raw", dryRunRaw)
 	}
 
+	shared.WireEscalation()
+	escalationURL := envx.Getenv("HOLMES_ESCALATION_WEBHOOK_URL", "")
+	escalationToken := envx.Getenv("HOLMES_ESCALATION_AUTH_TOKEN", "")
+	if err := heal.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: escalationURL,
+		AuthToken:  escalationToken,
+	}); err != nil {
+		log.Info("WARN: invalid HOLMES_ESCALATION_WEBHOOK_URL — guardrail escalation disabled (fail-open)",
+			"error", err)
+	} else if escalationURL != "" {
+		log.Info("guardrail escalation webhook enabled",
+			"hasAuthToken", escalationToken != "")
+	}
+	defer func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
+		defer dcancel()
+		heal.ShutdownEscalation(dctx)
+	}()
+
 	// NodeReader on the shared verdict: the maintenance mutex's node
 	// census (active-cordon signal) rides the manager's informer
 	// cache — the same CachedNodeReader posture clusterhealthprobes
@@ -379,9 +398,10 @@ func run(sigCtx context.Context, args []string) error {
 		Maintenance: &maintenance.Verdict{
 			NodeReader: kube.CachedNodeReader(mgr.GetClient()),
 		},
-		CRDSize: crdSize,
-		Census:  census,
-		Log:     ctrl.Log}
+		CRDSize:  crdSize,
+		Census:   census,
+		ReadFile: os.ReadFile,
+		Log:      ctrl.Log}
 	if err := registry.SetupModules(deps, mods); err != nil {
 		return err
 	}

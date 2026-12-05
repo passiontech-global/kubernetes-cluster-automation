@@ -49,6 +49,10 @@ type Policy struct {
 	dryRunHook         atomic.Pointer[func(DryRunSignal)]
 	dryRunEventCS      atomic.Pointer[kubernetes.Interface]
 	dryRunEventLimiter state.CooldownSet
+
+	escalationMu       sync.Mutex
+	escalation         atomic.Pointer[escalationClient]
+	escalationDropHook atomic.Pointer[func(reason string)]
 }
 
 var defaultPolicy Policy

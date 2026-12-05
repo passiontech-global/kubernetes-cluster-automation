@@ -199,6 +199,8 @@ var (
 		Group: "self-node-remediation.medik8s.io", Version: "v1alpha1", Resource: "selfnoderemediations"}
 	GVRFenceAgentsRemediation = schema.GroupVersionResource{
 		Group: "fence-agents-remediation.medik8s.io", Version: "v1alpha1", Resource: "fenceagentsremediations"}
+	GVRFenceAgentsRemediationTemplate = schema.GroupVersionResource{
+		Group: "fence-agents-remediation.medik8s.io", Version: "v1alpha1", Resource: "fenceagentsremediationtemplates"}
 	// GVRNodeMaintenance is the nodemaintenance.medik8s.io/v1beta1
 	// NodeMaintenance CR (NMO) — the object a remediation requester
 	// creates to cordon+drain a node; it lives for exactly as long as
