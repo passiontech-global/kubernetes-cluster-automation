@@ -41,8 +41,10 @@ tasks:
       - 'ENV.md'
       - 'internal/subsystem/hostconfig/templates/**'
       - 'internal/subsystem/hubsync/testdata/**'
-      # internal/releaseglob tests parse these workflows — a yaml-only
-      # edit must invalidate the test cache or CI skips the drift guard.
+      # internal/releaseglob tests parse these workflows and Dockerfile — a
+      # yaml/Dockerfile-only edit must invalidate the test cache or CI skips
+      # the drift guard.
+      - 'Dockerfile'
       - '/.github/workflows/ci.yml'
       - '/.github/workflows/release-app.yml'
       - '/.github/workflows/release-node-host-agent.yml'

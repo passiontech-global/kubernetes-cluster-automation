@@ -48,7 +48,7 @@ Env surface: `GITHUB_WEBHOOK_SECRET`, `CI_WEBHOOK_TOKEN`,
 `LOCAL_USERS` required (missing vars abort boot with a logged list);
 `CONCOURSE_URL`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
 `PPROF_ADDR` optional via `envx.String`. Env is read in exactly one
-place — `cmd/dispatcher/main.go`; the full operator-facing catalog
+place — `cmd/dispatcher/config.go`; the full operator-facing catalog
 lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 
 ## Directory map
@@ -58,7 +58,7 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
   (idle conns sized for 16 fan-out + 8 index workers sharing one
   client), both muxes, bind-then-serve, the signal select, and the
   ordered shutdown (drain → `wh.Wait(waitCtx)` →
-  `CloseIdleConnections`). `main.go` is the only file that reads env.
+  `CloseIdleConnections`). `config.go` is the only file that reads env.
 - `internal/verify` — the HMAC check: constant-time `sha256=` digest
   compare, empty-secret fails closed, `HasValidSignatureFormat` lets
   the handler reject malformed signatures before allocating for the

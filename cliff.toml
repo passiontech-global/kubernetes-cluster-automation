@@ -15,7 +15,7 @@ footer = ""
 conventional_commits = true
 filter_unconventional = false
 # Single shared config for every app: release-app.yml passes the app
-# name via --include-path, and this pattern admits all three app tag
+# name via --include-path, and this pattern admits all five app tag
 # prefixes plus legacy bare "vX.Y.Z" tags (pre-monorepo) so changelog
 # history stays continuous. The commit range handed to git-cliff is
 # always anchored at the app's own last tag by release-app.yml, so the
@@ -24,7 +24,7 @@ filter_unconventional = false
 # tags prereleases "<app>/vX.Y.Z-rc.N" and treats them as release
 # boundaries, so a pattern ending in [0-9]+$ would make git-cliff skip
 # them when it selects tags itself.
-tag_pattern = '^((node-automation-controller|node-host-agent|webhook-dispatcher)/)?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+tag_pattern = '^((fence-agents|holmesgpt-bridge|node-automation-controller|node-host-agent|webhook-dispatcher)/)?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 commit_parsers = [
   { message = "^feat", group = "Features" },
   { message = "^fix", group = "Bug Fixes" },

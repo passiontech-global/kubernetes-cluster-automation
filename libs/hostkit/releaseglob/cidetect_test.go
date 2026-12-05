@@ -11,6 +11,28 @@ func testWorkspaceGraph() WorkspaceGraph {
 	return WorkspaceGraph{
 		Libs: []string{"hostkit", "jinja"},
 		Apps: map[string]AppMeta{
+			"fence-agents": {
+				Name:          "fence-agents",
+				HasKo:         false,
+				HasDockerfile: true,
+				LibImports: map[string]bool{
+					"libs/hostkit/envx":  true,
+					"libs/hostkit/fsx":   true,
+					"libs/hostkit/httpx": true,
+					"libs/hostkit/logx":  true,
+				},
+			},
+			"holmesgpt-bridge": {
+				Name:          "holmesgpt-bridge",
+				HasKo:         false,
+				HasDockerfile: true,
+				LibImports: map[string]bool{
+					"libs/hostkit/envx":  true,
+					"libs/hostkit/fsx":   true,
+					"libs/hostkit/httpx": true,
+					"libs/hostkit/logx":  true,
+				},
+			},
 			"node-automation-controller": {
 				Name:          "node-automation-controller",
 				HasKo:         true,
@@ -60,11 +82,15 @@ func TestResolveAffected(t *testing.T) {
 	allModules := []string{
 		"libs/hostkit",
 		"libs/jinja",
+		"apps/fence-agents",
+		"apps/holmesgpt-bridge",
 		"apps/node-automation-controller",
 		"apps/node-host-agent",
 		"apps/webhook-dispatcher",
 	}
 	allDocker := []string{
+		"fence-agents",
+		"holmesgpt-bridge",
 		"node-automation-controller",
 		"node-host-agent",
 		"webhook-dispatcher",
@@ -105,14 +131,14 @@ func TestResolveAffected(t *testing.T) {
 			changed:    []string{"mise.toml"},
 			wantKo:     allKo,
 			wantDocker: allDocker,
-			wantMatrix: `{"app":["node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
 			wantVuln:   allModules,
 		},
 		{
 			name:       "dockerignore triggers docker only",
 			changed:    []string{".dockerignore"},
 			wantDocker: allDocker,
-			wantMatrix: `{"app":["node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
 		},
 		{
 			name:       "ci workflow triggers govulncheck on all modules",
@@ -121,11 +147,11 @@ func TestResolveAffected(t *testing.T) {
 			wantVuln:   allModules,
 		},
 		{
-			name:       "hostkit fsx affects only node-host-agent",
+			name:       "hostkit fsx affects fence-agents, holmesgpt-bridge, and node-host-agent",
 			changed:    []string{"libs/hostkit/fsx/fsx.go"},
-			wantDocker: []string{"node-host-agent"},
-			wantMatrix: `{"app":["node-host-agent"]}`,
-			wantVuln:   []string{"libs/hostkit", "apps/node-host-agent"},
+			wantDocker: []string{"fence-agents", "holmesgpt-bridge", "node-host-agent"},
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-host-agent"]}`,
+			wantVuln:   []string{"libs/hostkit", "apps/fence-agents", "apps/holmesgpt-bridge", "apps/node-host-agent"},
 		},
 		{
 			name:       "hostkit concourseauth affects nac and whd",
@@ -140,8 +166,8 @@ func TestResolveAffected(t *testing.T) {
 			changed:    []string{"libs/hostkit/httpx/pprofx/pprofx.go"},
 			wantKo:     allKo,
 			wantDocker: allDocker,
-			wantMatrix: `{"app":["node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
-			wantVuln:   []string{"libs/hostkit", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantVuln:   []string{"libs/hostkit", "apps/fence-agents", "apps/holmesgpt-bridge", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
 		},
 		{
 			name:       "test-only hostkit package releaseglob scans only hostkit",
@@ -160,8 +186,8 @@ func TestResolveAffected(t *testing.T) {
 			changed:    []string{"libs/hostkit/go.mod"},
 			wantKo:     allKo,
 			wantDocker: allDocker,
-			wantMatrix: `{"app":["node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
-			wantVuln:   []string{"libs/hostkit", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
+			wantMatrix: `{"app":["fence-agents","holmesgpt-bridge","node-automation-controller","node-host-agent","webhook-dispatcher"]}`,
+			wantVuln:   []string{"libs/hostkit", "apps/fence-agents", "apps/holmesgpt-bridge", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
 		},
 		{
 			name:       "libs/jinja affects only node-host-agent",

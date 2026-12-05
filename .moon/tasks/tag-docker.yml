@@ -1,6 +1,6 @@
 $schema: 'https://moonrepo.dev/schemas/tasks.json'
 
-# Tasks inherited by every project tagged `docker` (the three apps ship a
+# Tasks inherited by every project tagged `docker` (all five apps ship a
 # Dockerfile; hostkit does not). hadolint is pinned in mise.toml — part of
 # the `moon ci` PR gate.
 inheritedBy:

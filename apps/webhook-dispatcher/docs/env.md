@@ -1,7 +1,7 @@
 # Environment variables & CLI flags
 
 Operator-facing catalog of every env var the dispatcher reads. Hand-maintained
-and verified against `cmd/dispatcher/main.go` (the only place env is read —
+and verified against `cmd/dispatcher/config.go` (the only place env is read —
 `envx.String` for the optional knobs, `os.Getenv` + the required-var check for
 the rest). Update this file when adding a knob.
 

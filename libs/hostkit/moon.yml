@@ -36,3 +36,5 @@ tasks:
       - '/apps/*/cmd/**/*.go'
       - '/apps/*/internal/**/*.go'
       - '!/apps/**/*_test.go'
+      - '/libs/jinja/**'
+      - '/apps/node-host-agent/internal/subsystem/hostconfig/templates/**'

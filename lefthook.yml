@@ -89,8 +89,8 @@ post-merge:
         # workspace sums are not rewritten behind the `go work sync` drift
         # check in .github/actions/setup-workspace/action.yml.
         status=0
-        for m in libs/hostkit libs/jinja apps/webhook-dispatcher \
-                 apps/node-automation-controller apps/node-host-agent; do
+        for m in libs/hostkit libs/jinja apps/fence-agents apps/holmesgpt-bridge \
+                 apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
           (cd "$m" && GOWORK=off go mod download) || {
             status=1
           }

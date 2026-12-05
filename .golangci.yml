@@ -92,7 +92,7 @@ linters:
             - "**/webhook-dispatcher/internal/**"
             - "!**/webhook-dispatcher/internal/**/*_test.go"
           deny:
-            - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage); only cmd/dispatcher/main.go reads env"}
+            - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage); only cmd/dispatcher/config.go reads env"}
         nha-envnames-is-leaf:
           files:
             - "**/internal/envnames/**"

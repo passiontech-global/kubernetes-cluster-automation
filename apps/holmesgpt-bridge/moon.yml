@@ -20,6 +20,7 @@ tasks:
       - '/libs/hostkit/go.mod'
       - '/libs/hostkit/go.sum'
       - 'docs/env.md'
+      - 'Dockerfile'
       - '/.github/workflows/ci.yml'
       - '/.github/workflows/release-app.yml'
       - '/.github/workflows/release-holmesgpt-bridge.yml'
