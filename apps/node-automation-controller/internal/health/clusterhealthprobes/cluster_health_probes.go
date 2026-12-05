@@ -1,38 +1,26 @@
 // cluster_health_probes.go — the sweep module root: Setup and the
-// prober. The 142 checks it drives live in per-domain subpackages
-// under internal/health on top of the shared probefw framework; the
-// roster itself is a registry concern — every check is a CheckReg
-// row in internal/registry, collected into Deps.CheckRegs in registry
-// order, which IS the sweep order:
+// prober. The 147 checks it drives live in per-domain subpackages
+// under internal/health on top of the shared probefw framework (checks
+// needing longer deadlines such as kine-cnpg-maint implement
+// probefw.PerCheckTimeoutProvider); the roster itself is a registry
+// concern — every check is a CheckReg row in internal/registry,
+// collected into Deps.CheckRegs in registry order, which IS the sweep
+// order:
 //
-//   - ported — the five kuberhealthy "passive" HealthChecks that used
-//     to run as periodic checker Pods in the kuberhealthy namespace
-//     (infrastructure/base/kuberhealthy/checks/ in
-//     passiontech-fluxcd). The sixth check in that dir,
-//     cronjob-checker, is deliberately NOT ported — cronjob-catchup
-//     already sweeps CronJobs cluster-wide.
-//   - watchdogs — the workqueue/control-plane watchdogs:
-//     kcm-workqueue-watchdog (C6) detects a kube-controller-manager
-//     whose leader Lease still renews while its object controllers
-//     stop reconciling — a "gray" failure a dead-KCM check cannot
-//     see — plus operator-workqueue-watchdog (operator-workqueue-watchdog, which
-//     AUTO-HEALS: outside a maintenance window the stuck leader pod
-//     is deleted, 1h cooldown persisted on the Lease), the
-//     scheduler watchdog and the mesh control-plane watchdog.
-//   - nodehealth — node/pod/namespace wedge checks (node-hang
-//     pre-cordon, image-pull storm, stranded local-PV pods, wedged
-//     terminating namespaces).
-//   - nethealth — network control-plane checks (coredns upstream,
-//     linkerd endpoint sync + protocol-detection stall, cilium BPF
-//     map pressure + node IPAM exhaustion).
-//   - datastore — datastore operator health (scylla, rabbitmq
-//     quorum + suspended listener, dragonfly sync storm, percona
-//     quorum, stateful-masterless-services stateful-masterless-services, OLM subscriptions,
-//     PVC resize stalls pvc-resize).
-//   - gitops — argocd-app-stuck, flux-helmrelease-retries,
-//     kargo-promotion-health plus the three gated gitops rows
-//     (flux-kustomization-health, workload-scale-flapping,
-//     imagepull-secret-auditor).
+//   - ported — the kuberhealthy health checks ported to run in-process
+//     rather than as separate checker Pods.
+//   - watchdogs — the workqueue/control-plane/resource/rollout/k0smotron
+//     watchdogs (detecting wedged controllers, orphaned jobs/leases,
+//     stalled rollouts/HCPs, and delivering gated remediations).
+//   - nodehealth — node/pod/namespace/AI-workload wedge checks and
+//     gated pod/finalizer remediations.
+//   - nethealth — network control-plane checks (coredns, linkerd,
+//     cilium, liqo, cloudflared, gateway/ingress, routing/service LB).
+//   - datastore — datastore operator health and gated self-heals
+//     (scylla, rabbitmq, dragonfly, percona, cnpg/kine-cnpg-maint,
+//     nats, kafka, stateful-masterless-services).
+//   - storage — CSI/local-PV/PVC/VolumeSnapshot health and gated heals.
+//   - gitops — argocd, flux, OLM, and workload-scale checks/nudges.
 //
 // Layout: each check lives in its domain package alongside its state
 // maps and the NewXxxCheck constructor that builds it; the
@@ -217,18 +205,14 @@ func Setup(d shared.Deps) error {
 		p.parallelism = cfg.parallelism
 		waves := max(1, (len(p.checks)+p.parallelism-1)/p.parallelism)
 		maxTimeout := p.Cfg.Timeouts.PerCheck
-		var sumExtra time.Duration
 		for _, e := range p.checks {
 			if prov, ok := e.check.(probefw.PerCheckTimeoutProvider); ok {
-				if want := prov.PerCheckTimeout(); want > p.Cfg.Timeouts.PerCheck {
-					sumExtra += want - p.Cfg.Timeouts.PerCheck
-					if want > maxTimeout {
-						maxTimeout = want
-					}
+				if want := prov.PerCheckTimeout(); want > maxTimeout {
+					maxTimeout = want
 				}
 			}
 		}
-		runTimeout := max(2*cfg.interval, time.Duration(waves)*p.Cfg.Timeouts.PerCheck+sumExtra+time.Minute)
+		runTimeout := max(2*cfg.interval, max(time.Duration(waves)*p.Cfg.Timeouts.PerCheck, maxTimeout)+time.Minute)
 		// Bound /healthz liveness budget to 2*PerCheck + 1m (or max check
 		// timeout + PerCheck + 1m when a check declares PerCheckTimeoutProvider,
 		// e.g. 12m kine-cnpg-maint): run() emits shared.BeatLiveness(ctx) as

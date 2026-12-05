@@ -10,9 +10,13 @@ package promq
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"time"
+
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -165,6 +169,11 @@ func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey
 	settled := false
 	defer func() {
 		if rec := recover(); rec != nil {
+			logf.FromContext(ctx).Error(
+				fmt.Errorf("panic: %v\n%s", rec, debug.Stack()),
+				"observability endpoint resolve panicked",
+				"mode", mode,
+			)
 			r.mu.Lock()
 			if r.flights[key] == f {
 				delete(r.flights, key)
@@ -185,6 +194,7 @@ func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey
 		ep = target.QueryURL
 	}
 
+	now := nowFn()
 	r.mu.Lock()
 	if r.flights[key] == f {
 		delete(r.flights, key)
@@ -194,7 +204,8 @@ func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey
 			if r.negUntil == nil {
 				r.negUntil = map[negCacheKey]time.Time{}
 			}
-			r.negUntil[key] = nowFn().Add(ttl)
+			r.pruneNegCacheLocked(now, ttl)
+			r.negUntil[key] = now.Add(ttl)
 		}
 	}
 	r.mu.Unlock()
@@ -202,6 +213,26 @@ func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey
 	f.endpoint, f.ok = ep, ok
 	close(f.done)
 	settled = true
+}
+
+func (r *EndpointResolver) pruneNegCacheLocked(now time.Time, ttl time.Duration) {
+	for k, until := range r.negUntil {
+		rem := until.Sub(now)
+		if rem <= 0 || rem > ttl {
+			delete(r.negUntil, k)
+		}
+	}
+	for len(r.negUntil) >= maxDetectCacheEntries {
+		var oldestKey negCacheKey
+		var earliest time.Time
+		first := true
+		for k, until := range r.negUntil {
+			if first || until.Before(earliest) {
+				oldestKey, earliest, first = k, until, false
+			}
+		}
+		delete(r.negUntil, oldestKey)
+	}
 }
 
 // Invalidate clears any cached negative-probe entries and detaches any

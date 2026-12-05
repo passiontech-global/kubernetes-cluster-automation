@@ -206,6 +206,61 @@ func TestOrphanACMESolverGCFailsClosedAndToleratesIngress403AndCapsAt20(t *testi
 	}
 }
 
+func TestH5SolverGCNoDoubleIncErrorOnChallengeListFailure(t *testing.T) {
+	t.Run("counts loadNSChallenges scan error once even across multiple solvers", func(t *testing.T) {
+		now := time.Now()
+		p1 := solverPod("ns-err-scan", "cm-acme-http-solver-1", "gone", "u1")
+		p1.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
+		p2 := solverPod("ns-err-scan", "cm-acme-http-solver-2", "gone", "u2")
+		p2.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
+		cs := fake.NewSimpleClientset(p1, p2)
+		dyn := testutil.NewDynWithCRDs()
+		dyn.PrependReactor("list", "challenges", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("api timeout")
+		})
+		const queue = "certmanager-reaper-h5-scan"
+		r := &certManagerReaper{cs: cs, dyn: dyn, queue: queue, challengeCache: map[string]crListResult{}}
+		before := testutil.QueueErrorCount(t, queue)
+		r.sweepOrphanACMESolvers(context.Background(), now)
+		if delta := testutil.QueueErrorCount(t, queue) - before; delta != 1 {
+			t.Fatalf("scan Challenge list failure IncError delta = %v, want 1", delta)
+		}
+	})
+
+	t.Run("counts confirmSolverOrphan Challenge list error once without double IncError", func(t *testing.T) {
+		now := time.Now()
+		// Solver with no Challenge ownerReference/annotation hits confirmSolverOrphan's loadNSChallenges fallback.
+		unlinked := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ns-err-confirm",
+				Name:              "cm-acme-http-solver-unlinked",
+				UID:               "pod-unlinked",
+				Labels:            map[string]string{"acme.cert-manager.io/http01-solver": "true"},
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+		}
+		cs := fake.NewSimpleClientset(unlinked)
+		dyn := testutil.NewDynWithCRDs()
+		var listCalls int
+		dyn.PrependReactor("list", "challenges", func(clienttesting.Action) (bool, runtime.Object, error) {
+			listCalls++
+			if listCalls == 1 {
+				// First list succeeds (empty -> orphan candidate queued).
+				return false, nil, nil
+			}
+			// Second list inside confirmSolverOrphan fails.
+			return true, nil, errors.New("confirm challenge list timeout")
+		})
+		const queue = "certmanager-reaper-h5-confirm"
+		r := &certManagerReaper{cs: cs, dyn: dyn, queue: queue, challengeCache: map[string]crListResult{}}
+		before := testutil.QueueErrorCount(t, queue)
+		r.sweepOrphanACMESolvers(context.Background(), now)
+		if delta := testutil.QueueErrorCount(t, queue) - before; delta != 1 {
+			t.Fatalf("confirm Challenge list failure IncError delta = %v, want 1 (double IncError regression)", delta)
+		}
+	})
+}
+
 func TestH14SolverGCBypassStaleCacheConfirmLiveAndMinAge(t *testing.T) {
 	now := time.Now()
 	young := solverPod("ns-a", "cm-acme-http-solver-young", "gone-ch", "uid-gone")

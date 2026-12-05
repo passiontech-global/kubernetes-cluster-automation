@@ -82,7 +82,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 				instance = "velero-backup-auditor"
 			}
 			if evErr := k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
-				Name:      fmt.Sprintf("velero-restore-stuck.%s.%x", name, now.UnixNano()),
+				Name:      k8sevents.TruncatedEventName("velero-restore-stuck."+name, evKey, now),
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "velero.io/v1",

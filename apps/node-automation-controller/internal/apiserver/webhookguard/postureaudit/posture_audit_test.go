@@ -676,3 +676,59 @@ func TestPostureAuditReinvocationDisjointObjectSelectorAndMatchConditions(t *tes
 		t.Fatalf("expected 2 overlap gauges when ObjectSelectors overlap, got %d", n)
 	}
 }
+
+func TestH12PostureAuditReinvocationURLWebhookUsesDefaultEventNamespace(t *testing.T) {
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+	ifNeeded := admissionv1.IfNeededReinvocationPolicy
+	podRules := []admissionv1.RuleWithOperations{{
+		Operations: []admissionv1.OperationType{admissionv1.Create},
+		Rule:       admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}},
+	}}
+	urlA := "https://webhook-a.example.com/mutate"
+	urlB := "https://webhook-b.example.com/mutate"
+
+	mwcA := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-url-a", UID: "uid-url-a"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "url-a.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{URL: &urlA},
+		}},
+	}
+	mwcB := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-url-b", UID: "uid-url-b"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "url-b.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{URL: &urlB},
+		}},
+	}
+
+	cs := fake.NewSimpleClientset(mwcA, mwcB)
+	var eventNamespaces []string
+	cs.PrependReactor("create", "events", func(act ktesting.Action) (bool, runtime.Object, error) {
+		eventNamespaces = append(eventNamespaces, act.GetNamespace())
+		return false, nil, nil
+	})
+
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(eventNamespaces) != 2 {
+		t.Fatalf("expected 2 Warning Events for URL-based overlapping webhooks, got %d (%v)", len(eventNamespaces), eventNamespaces)
+	}
+	for _, ns := range eventNamespaces {
+		if ns != metav1.NamespaceDefault {
+			t.Fatalf("URL-based webhook Event emitted to namespace %q, want %q", ns, metav1.NamespaceDefault)
+		}
+	}
+}

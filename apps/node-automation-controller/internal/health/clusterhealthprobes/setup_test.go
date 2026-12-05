@@ -116,6 +116,26 @@ func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
 	t.Setenv("CLUSTER_HEALTH_PROBES_INTERVAL", "")
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
 	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
+
+	// Small subset carrying a 12m PerCheckTimeoutProvider expands RunTimeout beyond 2*interval (10m) to 13m.
+	mSingle := testutil.NewStubManager()
+	if err := Setup(shared.Deps{
+		Name: "cluster-health-probes",
+		Mgr:  mSingle,
+		CS:   fake.NewSimpleClientset(),
+		Dyn:  testutil.NewDynamicClient(),
+		CheckRegs: []shared.CheckReg{{
+			Name: "kine-cnpg-maint",
+			New:  func(*probefw.Deps) probefw.Check { return stubLongTimeoutCheck{d: 12 * time.Minute} },
+		}},
+	}); err != nil {
+		t.Fatalf("setup single: %v", err)
+	}
+	if pSingle := mSingle.Added[0].(*shared.Periodic); pSingle.RunTimeout != 13*time.Minute {
+		t.Fatalf("single PerCheckTimeoutProvider RunTimeout = %v, want 13m", pSingle.RunTimeout)
+	}
+
+	// Full 147-check fleet preserves the 39m RunTimeout contract.
 	m := testutil.NewStubManager()
 	regs := make([]shared.CheckReg, 147)
 	for i := range regs {
@@ -138,8 +158,8 @@ func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 	p := m.Added[0].(*shared.Periodic)
-	if p.RunTimeout != 49*time.Minute {
-		t.Fatalf("RunTimeout = %v, want 49m (39m + 10m extra for 12m check)", p.RunTimeout)
+	if p.RunTimeout != 39*time.Minute {
+		t.Fatalf("147-check RunTimeout = %v, want 39m", p.RunTimeout)
 	}
 }
 

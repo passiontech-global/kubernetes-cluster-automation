@@ -6,6 +6,7 @@ package velerobackupauditor
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -550,5 +551,49 @@ func TestVeleroAuditorRestorePreservesBackupPVBAndPVR(t *testing.T) {
 	}
 	if testutil.PodExists(t, cs, "velero", "velero-srv") {
 		t.Fatal("expected wedged velero server pod to be bounced by Restore")
+	}
+}
+
+func TestBugH9VeleroRestoreWarningEventNameTruncatedRFC1123(t *testing.T) {
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	longName := strings.Repeat("a-very-long-velero-restore-segment-", 8) + "end"
+	if len(longName) <= 253 {
+		t.Fatalf("test setup error: longName len=%d <= 253", len(longName))
+	}
+	resObj := testutil.Unstructured(
+		veleroRestoreGVR.GroupVersion().WithKind("Restore"),
+		"velero", longName,
+		map[string]any{
+			"status": map[string]any{
+				"phase":          "InProgress",
+				"startTimestamp": now.Add(-8 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		})
+	resObj.SetUID(types.UID("uid-long-restore"))
+
+	cs := kfake.NewSimpleClientset()
+	dyn := newDynFake(resObj)
+	a := newVeleroAuditor(dyn, now)
+	a.cs = cs
+	a.queue = "velero-backup-auditor"
+
+	if err := a.auditRestores(ctx); err != nil {
+		t.Fatalf("auditRestores: %v", err)
+	}
+	evs, err := cs.EventsV1().Events("velero").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 1 Warning Event, got %d", len(evs.Items))
+	}
+	evName := evs.Items[0].Name
+	if len(evName) > 253 {
+		t.Fatalf("Event name length %d exceeds 253 bytes: %q", len(evName), evName)
+	}
+	for _, lbl := range strings.Split(evName, ".") {
+		if len(lbl) > 63 {
+			t.Fatalf("Event name label %q exceeds 63 bytes in %q", lbl, evName)
+		}
 	}
 }

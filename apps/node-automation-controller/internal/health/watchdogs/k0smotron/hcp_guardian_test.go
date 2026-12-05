@@ -880,3 +880,60 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		}
 	})
 }
+
+type idleCloseTrackTransport struct {
+	closed atomic.Int32
+}
+
+func (*idleCloseTrackTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+
+func (t *idleCloseTrackTransport) CloseIdleConnections() {
+	t.closed.Add(1)
+}
+
+func TestBug16HCPProbeClosesIdleConnectionsOnSecretRotationAndPrune(t *testing.T) {
+	const key = "ns-a/cl-a"
+	oldTR := &idleCloseTrackTransport{}
+	oldClient := &http.Client{Transport: oldTR}
+	c := &HCPGuardianCheck{
+		Deps: probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs()),
+		clusterClient: map[string]cachedClusterClient{
+			key: {secretRV: "100", client: oldClient},
+		},
+	}
+
+	// Same secretRV -> reuses existing client without closing idle connections.
+	gotSame, err := c.httpClientForCluster(key, &rest.Config{Host: "https://127.0.0.1:6443", UserAgent: "100"})
+	if err != nil {
+		t.Fatalf("httpClientForCluster same RV: %v", err)
+	}
+	if gotSame != oldClient || oldTR.closed.Load() != 0 {
+		t.Fatalf("same RV unexpectedly rotated/closed idle connections: closed=%d", oldTR.closed.Load())
+	}
+
+	// Rotated secretRV -> creates new client and calls CloseIdleConnections on previous client.
+	gotNew, err := c.httpClientForCluster(key, &rest.Config{Host: "https://127.0.0.1:6443", UserAgent: "101"})
+	if err != nil {
+		t.Fatalf("httpClientForCluster rotated RV: %v", err)
+	}
+	if gotNew == oldClient || oldTR.closed.Load() != 1 {
+		t.Fatalf("rotated RV did not replace client and close idle connections: same=%v closed=%d",
+			gotNew == oldClient, oldTR.closed.Load())
+	}
+
+	// Pruning deleted cluster also closes idle connections on removed cached clients.
+	trPrune := &idleCloseTrackTransport{}
+	c.clusterClient["ns-b/cl-deleted"] = cachedClusterClient{
+		secretRV: "200",
+		client:   &http.Client{Transport: trPrune},
+	}
+	c.pruneClients(map[string]bool{key: true})
+	if _, stillCached := c.clusterClient["ns-b/cl-deleted"]; stillCached {
+		t.Fatal("deleted cluster remained in clusterClient cache")
+	}
+	if trPrune.closed.Load() != 1 {
+		t.Fatalf("pruneClients CloseIdleConnections count = %d, want 1", trPrune.closed.Load())
+	}
+}

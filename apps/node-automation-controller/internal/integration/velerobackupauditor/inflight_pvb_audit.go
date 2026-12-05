@@ -297,16 +297,18 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 	case !proceed:
 		return false, false
 	}
-	uid := obj.GetUID()
+	live, delOpts, ok := a.reverifyDeleteTarget(ctx, gvr, obj, "InProgress", kind, now)
+	if !ok {
+		return false, false
+	}
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            a.cs,
-		Obj:           obj,
+		Obj:           live,
 		Action:        "delete-wedged-velero-transfer",
 		Now:           now,
 		BudgetGranted: true,
 	}, func(ctx context.Context) error {
-		return a.dyn.Resource(gvr).Namespace(ns).Delete(ctx, name,
-			kube.UIDDeleteOptions(uid, ""))
+		return a.dyn.Resource(gvr).Namespace(ns).Delete(ctx, name, delOpts)
 	})
 	switch {
 	case err == nil && !executed:
@@ -327,7 +329,6 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 			"kind", kind, "object", ns+"/"+name,
 			"agentPod", agentPodName(agent))
 	}
-	objDeleted := executed && err == nil
 
 	// Bounce the node-agent pod ONLY when it is not already a fresh
 	// incarnation. pvbAgentWedged proves the wedge through evidence
@@ -370,7 +371,7 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 			log.Error(derr, "node-agent bounce failed",
 				"pod", agent.Namespace+"/"+agent.Name)
 			metrics.IncError(a.queue)
-			return objDeleted, false
+			return true, false
 		} else if bounced {
 			podBounced = true
 			metrics.VeleroWedgedObjectsCleanedTotal.
@@ -378,10 +379,6 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 			log.Info("ACTION: bounced node-agent pod",
 				"pod", agent.Namespace+"/"+agent.Name)
 		}
-	}
-	if !objDeleted && !podBounced {
-		heal.RefundGrant(now)
-		return false, false
 	}
 	return true, podBounced
 }

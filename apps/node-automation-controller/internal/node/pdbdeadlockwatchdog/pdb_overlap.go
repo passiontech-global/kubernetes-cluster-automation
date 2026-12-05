@@ -81,6 +81,7 @@ func (w *pdbDeadlockWatchdog) detectOverlappingPDBs(ctx context.Context,
 
 		pods, err := nsPods.get(ctx, ns)
 		if err != nil {
+			// nsPods.get already logged/counted at most one IncError for this failed LIST.
 			log.Error(err, "overlap PDB check pod list failed", "namespace", ns)
 			for k, lv := range w.overlapEmitted.Last() {
 				if k.ns == ns {

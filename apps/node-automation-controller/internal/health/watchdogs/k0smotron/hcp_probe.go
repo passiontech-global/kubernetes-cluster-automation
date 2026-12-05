@@ -96,8 +96,10 @@ func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Con
 	if c.clusterClient == nil {
 		c.clusterClient = map[string]cachedClusterClient{}
 	}
-	if existing, ok := c.clusterClient[clusterKey]; ok && existing.secretRV == cfg.UserAgent {
-		return existing.client, nil
+	if existing, ok := c.clusterClient[clusterKey]; ok {
+		if existing.secretRV == cfg.UserAgent {
+			return existing.client, nil
+		}
 	}
 	cfgCopy := *cfg
 	cfgCopy.TLSClientConfig.Insecure = false
@@ -107,6 +109,9 @@ func (c *HCPGuardianCheck) httpClientForCluster(clusterKey string, cfg *rest.Con
 	rt, err := rest.TransportFor(&cfgCopy)
 	if err != nil {
 		return nil, err
+	}
+	if prev, ok := c.clusterClient[clusterKey]; ok && prev.client != nil {
+		prev.client.CloseIdleConnections()
 	}
 	cli := &http.Client{Transport: rt, Timeout: hcpProbeTimeout}
 	c.clusterClient[clusterKey] = cachedClusterClient{secretRV: cfg.UserAgent, client: cli}

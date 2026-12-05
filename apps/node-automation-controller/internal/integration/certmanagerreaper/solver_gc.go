@@ -138,6 +138,10 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		st, ok := states[c.ns]
 		if !ok {
 			st = r.loadNSChallenges(ctx, c.ns, now)
+			if st.err != nil {
+				metrics.IncError(r.queue)
+				log.Error(st.err, "list ACME challenges failed — skipping namespace", "namespace", c.ns)
+			}
 			states[c.ns] = st
 		}
 		if st.err != nil {
@@ -217,7 +221,6 @@ func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now
 		r.dyn.Resource(challengeGVR).Namespace(ns),
 		metav1.ListOptions{Limit: kube.DefaultListPageSize})
 	if err != nil {
-		metrics.IncError(r.queue)
 		return nsChallengeState{err: err}
 	}
 	byName := make(map[string]*unstructured.Unstructured, len(list.Items))

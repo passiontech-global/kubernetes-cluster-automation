@@ -14,11 +14,15 @@ package promq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
+
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -215,9 +219,10 @@ func DetectBackendFromURL(endpoint string) BackendKind {
 }
 
 const (
-	defaultProbeTimeout = 2 * time.Second
-	defaultDetectTTL    = 2 * time.Minute
-	maxProbeBodyBytes   = 64 << 10
+	defaultProbeTimeout   = 2 * time.Second
+	defaultDetectTTL      = 2 * time.Minute
+	maxProbeBodyBytes     = 64 << 10
+	maxDetectCacheEntries = 64
 )
 
 type cacheKey struct {
@@ -301,9 +306,12 @@ func (d *TargetDetector) Detect(ctx context.Context, httpClient *http.Client, mo
 	key := cacheKey{mode: normalizedMode, client: httpClient}
 	d.mu.Lock()
 	if ttl > 0 {
-		if entry, found := d.cache[key]; found && nowFn().Before(entry.expiresAt) {
-			d.mu.Unlock()
-			return entry.target, true
+		if entry, found := d.cache[key]; found {
+			if nowFn().Before(entry.expiresAt) {
+				d.mu.Unlock()
+				return entry.target, true
+			}
+			delete(d.cache, key)
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -347,6 +355,11 @@ func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, http
 	settled := false
 	defer func() {
 		if r := recover(); r != nil {
+			logf.FromContext(ctx).Error(
+				fmt.Errorf("panic: %v\n%s", r, debug.Stack()),
+				"observability target detect panicked",
+				"mode", mode,
+			)
 			d.mu.Lock()
 			if d.flights[key] == f {
 				delete(d.flights, key)
@@ -373,6 +386,7 @@ func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, http
 		}
 	}
 
+	now := nowFn()
 	d.mu.Lock()
 	if d.flights[key] == f {
 		delete(d.flights, key)
@@ -380,9 +394,10 @@ func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, http
 			if d.cache == nil {
 				d.cache = map[cacheKey]cachedTarget{}
 			}
+			d.pruneCacheLocked(now)
 			d.cache[key] = cachedTarget{
 				target:    target,
-				expiresAt: nowFn().Add(ttl),
+				expiresAt: now.Add(ttl),
 			}
 		}
 	}
@@ -391,6 +406,25 @@ func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, http
 	f.target, f.detected = target, detected
 	close(f.done)
 	settled = true
+}
+
+func (d *TargetDetector) pruneCacheLocked(now time.Time) {
+	for k, e := range d.cache {
+		if !now.Before(e.expiresAt) {
+			delete(d.cache, k)
+		}
+	}
+	for len(d.cache) >= maxDetectCacheEntries {
+		var oldestKey cacheKey
+		var earliest time.Time
+		first := true
+		for k, e := range d.cache {
+			if first || e.expiresAt.Before(earliest) {
+				oldestKey, earliest, first = k, e.expiresAt, false
+			}
+		}
+		delete(d.cache, oldestKey)
+	}
 }
 
 func (d *TargetDetector) allTargets() []ObsTarget {

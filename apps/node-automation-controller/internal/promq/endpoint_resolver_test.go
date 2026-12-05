@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type erRTFunc func(*http.Request) (*http.Response, error)
@@ -269,5 +272,51 @@ func TestEndpointResolverNegativeCacheClockRollback(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected 2 DetectFn calls across rollback, got %d", calls.Load())
+	}
+}
+
+func TestH11EndpointResolverLogsPanicAndBoundsTransientClientNegCache(t *testing.T) {
+	sink := &captureLogSink{}
+	lctx := logf.IntoContext(t.Context(), logr.New(sink))
+
+	r := &EndpointResolver{
+		AutoDetect:  true,
+		Mode:        ObsBackendAuto,
+		NegativeTTL: 5 * time.Minute,
+		DetectFn: func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool) {
+			panic("boom-resolve")
+		},
+	}
+	if ep, ok := r.Resolve(lctx, nil); ok || ep != "" {
+		t.Fatalf("expected ('', false) on panicking detect, got (%q, %v)", ep, ok)
+	}
+	sink.mu.Lock()
+	errCount := len(sink.errors)
+	sink.mu.Unlock()
+	if errCount == 0 {
+		t.Fatal("expected recovered panic to be logged via Error log sink")
+	}
+
+	now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+	bounded := &EndpointResolver{
+		AutoDetect:  true,
+		Mode:        ObsBackendAuto,
+		NegativeTTL: 5 * time.Minute,
+		Now:         func() time.Time { return now },
+		DetectFn: func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool) {
+			return ObsTarget{}, false
+		},
+	}
+	for i := 0; i < maxDetectCacheEntries+20; i++ {
+		if ep, ok := bounded.Resolve(t.Context(), &http.Client{}); ok || ep != "" {
+			t.Fatalf("iteration %d: expected ('', false)", i)
+		}
+		now = now.Add(time.Second)
+	}
+	bounded.mu.Lock()
+	negLen := len(bounded.negUntil)
+	bounded.mu.Unlock()
+	if negLen > maxDetectCacheEntries {
+		t.Fatalf("negUntil grew to %d > cap %d across transient clients", negLen, maxDetectCacheEntries)
 	}
 }

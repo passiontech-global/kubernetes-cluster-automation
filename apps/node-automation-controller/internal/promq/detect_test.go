@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -443,5 +446,79 @@ func textResp(code int, body string) *http.Response {
 		StatusCode: code,
 		Body:       io.NopCloser(strings.NewReader(body)),
 		Header:     make(http.Header),
+	}
+}
+
+type captureLogSink struct {
+	mu     sync.Mutex
+	errors []string
+}
+
+func (s *captureLogSink) Init(logr.RuntimeInfo) {}
+func (s *captureLogSink) Enabled(int) bool      { return true }
+func (s *captureLogSink) Info(int, string, ...any) {
+}
+func (s *captureLogSink) Error(err error, msg string, _ ...any) {
+	s.mu.Lock()
+	s.errors = append(s.errors, msg+": "+err.Error())
+	s.mu.Unlock()
+}
+func (s *captureLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *captureLogSink) WithName(string) logr.LogSink   { return s }
+
+func TestH11TargetDetectorLogsPanicAndBoundsTransientClientCache(t *testing.T) {
+	sink := &captureLogSink{}
+	lctx := logf.IntoContext(t.Context(), logr.New(sink))
+
+	panickingClient := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic("boom-detect")
+		}),
+	}
+	detector := &TargetDetector{
+		Targets:      []ObsTarget{DefaultPrometheusTarget()},
+		ProbeTimeout: time.Second,
+		TTL:          time.Minute,
+	}
+	if _, ok := detector.Detect(lctx, panickingClient, ObsBackendAuto); ok {
+		t.Fatal("expected detected=false on panicking probe")
+	}
+	sink.mu.Lock()
+	errCount := len(sink.errors)
+	sink.mu.Unlock()
+	if errCount == 0 {
+		t.Fatal("expected recovered panic to be logged via Error log sink")
+	}
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer srv.Close()
+
+	boundedDetector := &TargetDetector{
+		Targets: []ObsTarget{{
+			Backend:      BackendVictoriaMetrics,
+			HealthURL:    srv.URL + "/health",
+			ExpectedBody: "OK",
+			QueryURL:     srv.URL + "/api/v1/query",
+		}},
+		ProbeTimeout: time.Second,
+		TTL:          5 * time.Minute,
+		Now:          func() time.Time { return now },
+	}
+	for i := 0; i < maxDetectCacheEntries+20; i++ {
+		c := &http.Client{Transport: srv.Client().Transport}
+		if _, ok := boundedDetector.Detect(t.Context(), c, ObsBackendAuto); !ok {
+			t.Fatalf("iteration %d: expected Detect=true", i)
+		}
+		now = now.Add(time.Second)
+	}
+	boundedDetector.mu.Lock()
+	cacheLen := len(boundedDetector.cache)
+	boundedDetector.mu.Unlock()
+	if cacheLen > maxDetectCacheEntries {
+		t.Fatalf("cache grew to %d > cap %d across transient clients", cacheLen, maxDetectCacheEntries)
 	}
 }

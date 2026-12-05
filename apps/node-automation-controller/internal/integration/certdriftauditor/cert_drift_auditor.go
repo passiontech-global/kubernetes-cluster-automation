@@ -1,54 +1,37 @@
-// cert-drift-auditor — C5 detect-only sweep for the two silent
-// certificate failure modes that take down admission and mTLS with no
-// warning until they fire:
+// cert-drift-auditor — C5 certificate, CA-bundle, and TLS sync sweep
+// covering both silent drift detection and targeted self-heals:
 //
-//  1. Webhook CA bundle drift. cert-manager's cainjector copies the
-//     issuing CA into EVERY webhook entry's clientConfig.caBundle on
-//     the MutatingWebhookConfiguration / ValidatingWebhookConfiguration
-//     objects annotated cert-manager.io/inject-ca-from (resolve the
-//     Certificate → spec.secretName) or
-//     cert-manager.io/inject-ca-from-secret (direct Secret ref). When
-//     the CA rotates but cainjector is down, crashlooping, or denied,
-//     the caBundle keeps the OLD CA — the apiserver then rejects every
-//     webhook call with x509 unknown-authority errors, and any
-//     failurePolicy:Fail webhook turns the cluster read-only for
-//     admission. The audit diffs each covered entry's caBundle against
-//     the live injection-source Secret (ca.crt, fallback tls.crt) and
-//     exports drift per sub-webhook. It never patches: admission
-//     config is Flux/cainjector-owned and writing it from here would
-//     fight the owning controller.
-//  2. TLS secret expiry. Every kubernetes.io/tls Secret's tls.crt is
-//     parsed and days-until-NotAfter exported as a gauge — catching
-//     the secrets cert-manager does NOT manage (hand-installed vendor
-//     certs, bootstrap PKI) that have no Certificate object to alert
-//     through. Negative days = already expired.
+//  1. Webhook & APIService/CRD CA bundle drift (webhook_ca_audit.go,
+//     cainjector_bounce.go). cert-manager's cainjector copies the issuing
+//     CA into webhook clientConfig.caBundle entries annotated
+//     cert-manager.io/inject-ca-from or inject-ca-from-secret. When
+//     cainjector lags or stalls, caBundle keeps the stale CA and breaks
+//     fail-closed admission/aggregated APIs; webhook caBundles themselves
+//     are never patched (Flux/cainjector-owned), and sustained cainjector
+//     wedges escalate to a gated cainjector pod restart.
+//  2. TLS secret expiry & live socket drift (tls_secret_audit.go,
+//     live_socket_audit.go, live_socket_rollout.go, nebula_pki_audit.go).
+//     Exports days-to-NotAfter gauges, triggers gated Nebula PKI rotator
+//     CronJobs before expiry, and restarts workloads whose live TLS
+//     handshake serves a stale cert past two scans.
 //  3. Webhook caBundle expiry — every clientConfig.caBundle of every
-//     webhook entry (annotated or not) feeds days-to-expiry, and an
-//     EMPTY bundle on a service-targeted entry with
-//     failurePolicy=Fail flags mismatch=1 (an apiserver that cannot
-//     verify TLS + fail-closed = admission outage).
-//  4. Linkerd trust bundles — ConfigMap
-//     linkerd/linkerd-identity-trust-roots (ca-bundle.crt) and any
-//     Secret in namespace linkerd carrying ca.crt/crt.pem (Opaque
-//     included, e.g. linkerd-identity-issuer) get days-to-expiry of
-//     the earliest cert in the bundle.
-//  5. kubernetes-replicator sync drift (replicator-cert-drift) — every TLS Secret
-//     carrying replicator.v1.mittwald.de/replicated-from has its
-//     tls.crt compared against the source Secret's. A mismatch that
-//     persists across >= 2 consecutive scans flags
-//     replicated_secret_drift=1 (the replicator missed a watch
-//     event or the copy was hand-edited); a single-scan mismatch is
-//     ignored because it catches the replicator mid-sync.
+//     webhook entry feeds days-to-expiry, and an empty bundle on a
+//     service-targeted entry with failurePolicy=Fail flags mismatch=1.
+//  4. Linkerd trust bundles (trust_bundle_audit.go) — ConfigMap
+//     linkerd/linkerd-identity-trust-roots and Secret roots in linkerd.
+//  5. kubernetes-replicator sync drift (replicated_secret_audit.go) —
+//     compares replicator.v1.mittwald.de/replicated-from TLS copies against
+//     source Secrets; sustained drift clears replicated-from-version (or
+//     escalates to gated direct data sync after 3+ scans) to force convergence.
 //
-// Series lifecycle: both gauges keep a seen-set — secrets deleted and
-// webhook entries/annotations removed since the last sweep get their
-// series pruned via DeleteLabelValues so /metrics cannot pin a stale
-// drift alert forever.
+// Series lifecycle: gauges keep seen-sets so deleted secrets/webhooks prune
+// stale series via DeleteLabelValues.
 //
-// Layout: this file holds the shared state/types, the Setup + run
-// entry point and the shared helpers; webhook_ca_audit.go Check A,
-// tls_secret_audit.go Check B (+ the issuer-serial-watch issuer-serial watch),
-// replicated_secret_audit.go Check E, trust_bundle_audit.go Check D.
+// Layout: this file holds shared state/types and Setup/run; webhook_ca_audit.go,
+// cainjector_bounce.go, issuer_audit.go, tls_secret_audit.go,
+// live_socket_audit.go, live_socket_rollout.go, replicated_secret_audit.go,
+// trust_bundle_audit.go, and nebula_pki_audit.go implement the individual
+// audits and gated remediations.
 package certdriftauditor
 
 import (

@@ -9,6 +9,7 @@ package certdriftauditor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"strings"
@@ -116,6 +117,7 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 			case apierrors.IsNotFound(err):
 				continue // source gone — the replica's problem, not drift
 			default:
+				metrics.IncError(cmp.Or(a.queue, "cert-drift-auditor"))
 				log.Error(err, "replicated source get failed — verdict carried forward",
 					"secret", d.namespace+"/"+d.name, "source", d.source)
 				if lv, ok := a.seenReplication.Last()[k]; ok {

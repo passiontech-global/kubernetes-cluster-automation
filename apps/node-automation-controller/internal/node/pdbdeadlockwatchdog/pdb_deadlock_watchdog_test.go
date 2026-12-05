@@ -1455,6 +1455,14 @@ func TestPDBOverlappingDetection(t *testing.T) {
 		if v, ok := pdwOverlapCount(t, "ns2", "pdb-a,pdb-b"); !ok || v != 1 {
 			t.Fatalf("ns2 overlap dropped during transient error = (%v, %v), want (1, true)", v, ok)
 		}
+		// H7: transient pod list error in detectOverlappingPDBs must increment queue errors.
+		beforeErr := testutil.QueueErrorCount(t, w.queue)
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if delta := testutil.QueueErrorCount(t, w.queue) - beforeErr; delta != 1 {
+			t.Fatalf("expected +1 IncError on overlap pod list failure, got %v", delta)
+		}
 	})
 }
 

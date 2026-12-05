@@ -156,3 +156,100 @@ func TestM21EverestSchedulesEnabledField(t *testing.T) {
 		t.Fatalf("DBBackupUnhealthy{data,db-sched,failed} = (%v,%v), want (1,true)", v, ok)
 	}
 }
+
+func TestBug14VeleroLiveReverifyPhaseUIDAndRVPreconditions(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("cleanWedgedTransfer aborts and refunds grant when live PVB transitioned out of InProgress", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		stalePVB := testutil.Unstructured(
+			veleroPVBGVR.GroupVersion().WithKind("PodVolumeBackup"),
+			"apps", "pvb-completed",
+			map[string]any{
+				"spec":   map[string]any{"node": "node-1"},
+				"status": map[string]any{"phase": "InProgress"},
+			})
+		stalePVB.SetUID(types.UID("uid-pvb-1"))
+		stalePVB.SetResourceVersion("10")
+
+		livePVB := stalePVB.DeepCopy()
+		livePVB.Object["status"] = map[string]any{"phase": "Completed"}
+		livePVB.SetResourceVersion("11")
+
+		cs := kfake.NewSimpleClientset()
+		dyn := newDynFake(livePVB)
+		var deletes int
+		dyn.PrependReactor("delete", "podvolumebackups", func(ktesting.Action) (bool, runtime.Object, error) {
+			deletes++
+			return false, nil, nil
+		})
+		a := newVeleroAuditor(dyn, now)
+		a.cs = cs
+
+		acted, bounced := a.cleanWedgedTransfer(ctx, veleroPVBGVR, stalePVB, now.Add(-8*time.Hour), now, "pvb")
+		if acted || bounced {
+			t.Fatalf("cleanWedgedTransfer = (%v,%v), want (false,false)", acted, bounced)
+		}
+		if deletes != 0 {
+			t.Fatalf("deletes = %d, want 0 when live phase transitioned to Completed", deletes)
+		}
+		if proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-pvb-abort", now.Add(time.Second)); !proceed || unver {
+			t.Fatalf("budget grant leaked on live PVB abort: (%v,%v)", proceed, unver)
+		}
+	})
+
+	t.Run("reinitStaleRepo aborts when live repo became Ready or UID changed and passes RV+UID on NotReady match", func(t *testing.T) {
+		heal.ConfigureBudget(2, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		staleRepo := testutil.Unstructured(
+			veleroRepoGVR.GroupVersion().WithKind("BackupRepository"),
+			"velero", "repo-1",
+			map[string]any{"status": map[string]any{"phase": "NotReady"}})
+		staleRepo.SetUID(types.UID("uid-repo-1"))
+		staleRepo.SetResourceVersion("42")
+
+		liveReady := staleRepo.DeepCopy()
+		liveReady.Object["status"] = map[string]any{"phase": "Ready"}
+		liveReady.SetResourceVersion("43")
+
+		cs := kfake.NewSimpleClientset()
+		dyn := newDynFake(liveReady)
+		var deletes int
+		dyn.PrependReactor("delete", "backuprepositories", func(ktesting.Action) (bool, runtime.Object, error) {
+			deletes++
+			return false, nil, nil
+		})
+		a := newVeleroAuditor(dyn, now)
+		a.cs = cs
+		a.reinitStaleRepo(ctx, staleRepo, "velero", "repo-1")
+		if deletes != 0 {
+			t.Fatalf("deletes = %d, want 0 when live repo became Ready", deletes)
+		}
+
+		// Update live object to NotReady + UID match -> DeleteOptions must carry both UID & RV.
+		if err := dyn.Tracker().Update(veleroRepoGVR, staleRepo, "velero"); err != nil {
+			t.Fatal(err)
+		}
+		var gotUID types.UID
+		var gotRV string
+		dyn.PrependReactor("delete", "backuprepositories", func(act ktesting.Action) (bool, runtime.Object, error) {
+			da := act.(ktesting.DeleteAction)
+			if pre := da.GetDeleteOptions().Preconditions; pre != nil {
+				if pre.UID != nil {
+					gotUID = *pre.UID
+				}
+				if pre.ResourceVersion != nil {
+					gotRV = *pre.ResourceVersion
+				}
+			}
+			return false, nil, nil
+		})
+		a.reinitStaleRepo(ctx, staleRepo, "velero", "repo-1")
+		if gotUID != "uid-repo-1" || gotRV != "42" {
+			t.Fatalf("DeleteOptions Preconditions = (UID=%q, RV=%q), want (uid-repo-1, 42)", gotUID, gotRV)
+		}
+	})
+}

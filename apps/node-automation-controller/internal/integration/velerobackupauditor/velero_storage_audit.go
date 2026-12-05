@@ -13,7 +13,9 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -140,15 +142,19 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 	case !proceed:
 		return // cooldown or maintenance — detection already flagged
 	}
+	live, delOpts, ok := a.reverifyDeleteTarget(ctx, veleroRepoGVR, repo, "NotReady", "BackupRepository", now)
+	if !ok {
+		return
+	}
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            a.cs,
-		Obj:           repo,
+		Obj:           live,
 		Action:        "reinit-velero-backup-repo",
 		Now:           now,
 		BudgetGranted: true,
 	}, func(ctx context.Context) error {
 		return a.dyn.Resource(veleroRepoGVR).Namespace(ns).Delete(ctx,
-			name, kube.UIDDeleteOptions(repo.GetUID(), ""))
+			name, delOpts)
 	})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -167,4 +173,46 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 		WithLabelValues(ns, "repo_reinitialized").Inc()
 	log.Info("ACTION: deleted stale BackupRepository — velero will re-init the repo",
 		"repo", ns+"/"+name)
+}
+
+// reverifyDeleteTarget performs a live consistent Get before deleting a
+// Velero BackupRepository or transfer object, confirming UID match and expected
+// status.phase and attaching both UID and ResourceVersion preconditions. On any
+// mismatch, transition, NotFound, or API error it refunds the already-granted
+// fleet heal budget token at now and returns ok=false.
+func (a *veleroBackupAuditor) reverifyDeleteTarget(ctx context.Context,
+	gvr schema.GroupVersionResource, obj *unstructured.Unstructured,
+	wantPhase, kind string, now time.Time) (*unstructured.Unstructured, metav1.DeleteOptions, bool) {
+
+	log := logf.FromContext(ctx)
+	ns, name := obj.GetNamespace(), obj.GetName()
+	live, err := a.dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		heal.RefundGrant(now)
+		if apierrors.IsNotFound(err) {
+			return nil, metav1.DeleteOptions{}, false
+		}
+		log.Error(err, "live re-get before delete failed — skipping",
+			"kind", kind, "object", ns+"/"+name)
+		metrics.IncError(a.queue)
+		return nil, metav1.DeleteOptions{}, false
+	}
+	if live.GetUID() != obj.GetUID() {
+		heal.RefundGrant(now)
+		log.Info("skip: live UID changed before delete",
+			"kind", kind, "object", ns+"/"+name, "wantUID", obj.GetUID(), "liveUID", live.GetUID())
+		return nil, metav1.DeleteOptions{}, false
+	}
+	livePhase, _ := k8smeta.NestedString(live.Object, "status", "phase")
+	if livePhase != wantPhase {
+		heal.RefundGrant(now)
+		log.Info("skip: live phase transitioned before delete",
+			"kind", kind, "object", ns+"/"+name, "wantPhase", wantPhase, "livePhase", livePhase)
+		return nil, metav1.DeleteOptions{}, false
+	}
+	delOpts := kube.UIDDeleteOptions(live.GetUID(), "")
+	if rv := live.GetResourceVersion(); rv != "" {
+		delOpts.Preconditions.ResourceVersion = &rv
+	}
+	return live, delOpts, true
 }

@@ -131,11 +131,12 @@ func (s *Sweeper) auditReinvocationIfNeededOverlaps(
 		if s.eventCooldown.CooledDown(cdKey, postureEventCooldown, now) {
 			continue
 		}
+		eventNS := cmp.Or(e.svcNS, metav1.NamespaceDefault)
 		note := fmt.Sprintf("MutatingWebhook %q (%s) has reinvocationPolicy=IfNeeded overlapping on (%s) with %s",
 			e.hookName, e.cfgName, sampleRule[i], strings.Join(peers[i], ", "))
 		if err := k8sevents.EmitWarningEvent(ctx, g.CS, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("webhook-reinvocation."+e.cfgName, cdKey, now),
-			Namespace: e.svcNS,
+			Namespace: eventNS,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "admissionregistration.k8s.io/v1",
 				Kind:       "MutatingWebhookConfiguration",

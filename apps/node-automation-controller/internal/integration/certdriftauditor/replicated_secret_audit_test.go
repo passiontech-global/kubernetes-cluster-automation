@@ -518,3 +518,24 @@ func TestReplicatedSecretAuditGatesAndDryRun(t *testing.T) {
 		}
 	})
 }
+
+func TestH7ReplicatedSourceGetErrorIncErrors(t *testing.T) {
+	copySec := replicatedSecret("apps", "tls-copy", "ca/ca-src", "OLD")
+	cs := fake.NewSimpleClientset(copySec)
+	cs.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+		ga := a.(ktesting.GetAction)
+		if ga.GetNamespace() == "ca" && ga.GetName() == "ca-src" {
+			return true, nil, errors.New("apiserver transient 503")
+		}
+		return false, nil, nil
+	})
+	a := newCertDriftAuditor(cs, cdaDyn(), time.Now())
+	a.queue = "cert-drift-auditor-h7"
+	before := testutil.QueueErrorCount(t, a.queue)
+	if err := a.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if delta := testutil.QueueErrorCount(t, a.queue) - before; delta != 1 {
+		t.Fatalf("expected +1 IncError on replicated source secret Get error, got %v", delta)
+	}
+}
