@@ -66,50 +66,69 @@ type emittedEvent struct {
 // log file is not an error (nodes without the watchdog simply have
 // nothing to report).
 //
-// The log offset commits ONLY when every Event write in the batch
-// succeeded: readNewLogLines advances r.logOffset while reading, so
-// a failed emit would otherwise lose those lines permanently (the
-// next scan resumes past them). On any emit failure the pre-read
-// offset/pending/scanned state is restored and the whole window
-// replays next cycle — emitEvent's reason+message dedup absorbs the
-// re-emission, and problem_counter recounts the replayed matches
-// (a counter of observed problems, not delivered events).
+// The log offset commits up to the last contiguous line whose Event
+// writes all succeeded: readNewLogLines advances r.logOffset while
+// reading, so on a partial-batch failure we stop at the first failed
+// line and advance the offset/pending state only past the lines that
+// already succeeded (never replaying already-committed lines, so neither
+// K8s Event series.count nor problem_counter is double-counted).
 func (r *Reporter) syncLogEvents(ctx context.Context) error {
 	// Prune emittedEvts unconditionally so NPD/spot events cannot grow
 	// the dedup map unboundedly if WatchdogLogFile returns read errors.
 	r.pruneEmitted()
 	savedOffset, savedPending := r.logOffset, r.logPending
 	savedScanned, savedFi := r.logScanned, r.logFi
-	lines, replayCount, err := r.readNewLogLines()
+	batch, err := r.readNewLogLines()
 	if err != nil {
 		return err
 	}
-	allEmitted := true
-	for i, line := range lines {
-		if ctx.Err() != nil {
-			// Context dead — stop mid-window and roll the offset
-			// back so the unprocessed tail replays next cycle
-			// instead of being silently consumed.
-			allEmitted = false
+	if batch == nil {
+		return nil
+	}
+	if batch.rotated && batch.noTail {
+		r.stalledLineRules = nil
+	}
+	failIdx := len(batch.lines)
+	for i, line := range batch.lines {
+		if ctx.Err() != nil || !r.processLogLine(ctx, line, i < batch.replayCount) {
+			failIdx = i
 			break
 		}
-		if !r.processLogLine(ctx, line, i < replayCount) {
-			allEmitted = false
-		}
 	}
-	if !allEmitted {
-		r.logOffset, r.logPending = savedOffset, savedPending
-		r.logScanned, r.logFi = savedScanned, savedFi
+	if failIdx < len(batch.lines) {
+		consumedBuf := 0
+		for j := range failIdx {
+			consumedBuf += len(batch.lines[j]) + 1
+		}
+		nonLivePrefix := batch.pendingLen + batch.oldGenTail
+		switch {
+		case failIdx == 0:
+			r.logOffset, r.logPending = savedOffset, savedPending
+			r.logScanned, r.logFi = savedScanned, savedFi
+		case consumedBuf >= nonLivePrefix:
+			r.logOffset = batch.liveStartOffset + int64(consumedBuf-nonLivePrefix)
+			r.logPending = nil
+			r.logScanned = savedScanned
+		case consumedBuf > batch.pendingLen:
+			// Partial progress inside rotated .1 tail: advance within .1
+			// and keep savedFi so the remainder of .1 drains next cycle.
+			r.logOffset = savedOffset + int64(consumedBuf-batch.pendingLen)
+			r.logPending = nil
+			r.logScanned, r.logFi = savedScanned, savedFi
+		default:
+			r.logOffset, r.logPending = savedOffset, savedPending
+			r.logScanned, r.logFi = savedScanned, savedFi
+		}
 	}
 	return nil
 }
 
 // processLogLine applies all rules to one line and reports whether
 // every matched Event write succeeded — false tells syncLogEvents to
-// roll the log offset back so the line replays next cycle. On the
-// first scan (replay) only lines inside LogLookback with a parseable
-// timestamp are emitted — unparseable/older lines are skipped so a
-// restart doesn't re-report ancient history.
+// pause the log offset right before this line so it replays next cycle.
+// On the first scan (replay) only lines inside LogLookback with a
+// parseable timestamp are emitted — unparseable/older lines are skipped
+// so a restart doesn't re-report ancient history.
 func (r *Reporter) processLogLine(ctx context.Context, line []byte, replay bool) bool {
 	if len(line) == 0 {
 		return true
@@ -118,10 +137,16 @@ func (r *Reporter) processLogLine(ctx context.Context, line []byte, replay bool)
 	if replay && (ts.IsZero() || r.cfg.Clock.Now().Sub(ts) > r.cfg.LogLookback) {
 		return true
 	}
+	var ok bool
 	if strings.HasPrefix(msg, latchdefs.StateExitPrefix) {
-		return r.applyRules(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed")
+		ok = r.applyRules(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed")
+	} else {
+		ok = r.applyRules(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
 	}
-	return r.applyRules(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
+	if ok {
+		r.stalledLineRules = nil
+	}
+	return ok
 }
 
 func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventType, errMsg string) bool {
@@ -133,6 +158,9 @@ func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventTy
 		if !rule.re.MatchString(msg) {
 			continue
 		}
+		if r.stalledLineRules[rule.reason] {
+			continue
+		}
 		// problem_counter counts DELIVERED problems: bump only
 		// after the Event write lands, so a failed emit doesn't
 		// inflate the gauge for a line that will replay.
@@ -141,6 +169,10 @@ func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventTy
 			ok = false
 			continue
 		}
+		if r.stalledLineRules == nil {
+			r.stalledLineRules = map[string]bool{}
+		}
+		r.stalledLineRules[rule.reason] = true
 		r.problemCounter.WithLabelValues(rule.reason).Inc()
 	}
 	return ok

@@ -436,14 +436,14 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 					continue
 				}
 			}
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION netfilter-hung-kill: pid=%d comm=%s state=%s age=%s",
-				sp.pid, sp.comm, curState, sp.age.Round(time.Second)))
 			if err := c.d.Cfg.Seams.Host.KillFn(sp.pid, syscall.SIGKILL); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: netfilter-guard kill pid=%d failed: %v", sp.pid, err))
 				continue
 			}
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION netfilter-hung-kill: pid=%d comm=%s state=%s age=%s",
+				sp.pid, sp.comm, curState, sp.age.Round(time.Second)))
 			killed++
 			c.emitNetfilterEvent(ctx, sp)
 		}

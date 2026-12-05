@@ -258,6 +258,7 @@ func TestAPILBRestartsOnUnitDrift(t *testing.T) {
 	c.groupAPILB()
 	// Hand-edit the unit out-of-band; nothing else changed.
 	hostWrite(t, r, "/etc/systemd/system/api-local-lb.service", "[Unit]\n# hand-edited\n")
+	sr.On("is-active api-local-lb.service", "active")
 	sr.ClearLog()
 	c2 := loadCyc(t, r, vars, "node-b")
 	c2.groupAPILB()
@@ -949,4 +950,19 @@ func TestAPILBRetainsDirectZonePinUntilReadyAndStripsAfterPinHosts(t *testing.T)
 			t.Fatalf("api-local-lb localhost pin missing:\n%s", hosts)
 		}
 	})
+}
+
+func TestAPILBStoppedUnitStartsWithoutDoubleBounce(t *testing.T) {
+	vars := lbVars(t)
+	sr := lbRunner() // is-active returns "" (stopped)
+	r := newLBHost(t, vars, sr)
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupAPILB()
+
+	if len(sr.CallsMatching("systemctl start api-local-lb.service")) != 1 {
+		t.Fatalf("expected 1 start for stopped api-local-lb, calls=%v", sr.CallsMatching("api-local-lb"))
+	}
+	if len(sr.CallsMatching("systemctl restart api-local-lb.service")) != 0 {
+		t.Fatalf("stopped api-local-lb double-bounced with restart: %v", sr.CallsMatching("api-local-lb"))
+	}
 }

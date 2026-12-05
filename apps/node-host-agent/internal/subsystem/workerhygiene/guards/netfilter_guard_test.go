@@ -693,3 +693,26 @@ func TestR15NftMonitorClassifiesStatesAndStat0000WithoutFIFO(t *testing.T) {
 		t.Fatalf("nft -j list ruleset nftMonitor=%v want nftCmdNonMonitor", got)
 	}
 }
+
+func TestNetfilterGuardKillFailureDoesNotLogAction(t *testing.T) {
+	d, f := gDeps(t)
+	mkNetfilterProc(t, d, 6424, "iptables", "S", nil, 5*time.Minute)
+	c := nfCheck(t, d)
+	d.Cfg.Wave2.NetfilterGuardStuckCycles = 1
+	d.Cfg.Seams.Host.KillFn = func(int, syscall.Signal) error {
+		return errors.New("operation not permitted")
+	}
+
+	c.Run(context.Background(), nfEnv(6424))
+
+	logs := f.LogLines(t)
+	if strings.Contains(logs, "ACTION netfilter-hung-kill") {
+		t.Fatalf("ACTION logged despite KillFn failure:\n%s", logs)
+	}
+	if !strings.Contains(logs, "suspect: netfilter-guard kill pid=6424 failed") {
+		t.Fatalf("missing suspect kill-failure log:\n%s", logs)
+	}
+	if got := testutil.ToFloat64(d.Actions.WithLabelValues(wdeps.CheckNetfilterGuard, "cmd_kill")); got != 0 {
+		t.Fatalf("cmd_kill metric = %v, want 0", got)
+	}
+}

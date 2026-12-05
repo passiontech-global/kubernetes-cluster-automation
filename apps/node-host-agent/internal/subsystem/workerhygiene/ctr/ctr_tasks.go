@@ -297,13 +297,14 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				pid))
 			continue
 		}
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: kill orphan shim pid=%d id=%.12s ns=%s - task dir missing",
-			pid, sid, ns))
 		if err := c.d.Cfg.Seams.Host.KillFn(pid, syscall.SIGKILL); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: kill orphan shim pid=%d failed: %v", pid, err))
+			continue
 		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: kill orphan shim pid=%d id=%.12s ns=%s - task dir missing",
+			pid, sid, ns))
 		nShim++
 		c.d.Actions.WithLabelValues(wdeps.CheckCtrTasks, "shim_kill").Inc()
 	}

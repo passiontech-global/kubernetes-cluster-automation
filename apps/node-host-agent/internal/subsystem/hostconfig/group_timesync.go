@@ -82,7 +82,7 @@ func (c *cyc) groupTimesync() {
 	// enable+start like the systemd_service tasks did. The unit file
 	// gate keeps hosts without timesyncd (containers, minimal
 	// images) out of systemctl's not-found error path.
-	if r.fileExists("/usr/lib/systemd/system/" + timesyncUnit) {
+	if r.fileExists("/usr/lib/systemd/system/"+timesyncUnit) || r.fileExists("/lib/systemd/system/"+timesyncUnit) {
 		if err := r.sysd().EnsureService(ctx, timesyncUnit, true, true); err != nil {
 			c.err("hostconfig: timesyncd converge failed", "unit", timesyncUnit, "error", err)
 		}

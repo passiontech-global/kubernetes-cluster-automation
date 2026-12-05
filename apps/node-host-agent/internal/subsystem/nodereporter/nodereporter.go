@@ -95,12 +95,13 @@ type Reporter struct {
 	// last successful scan's stat — os.SameFile against it detects a
 	// rename rotation even when the fresh file already grew past the
 	// old offset (a size shrink would never be seen).
-	logOffset   int64
-	logPending  []byte
-	logScanned  bool
-	logFi       os.FileInfo
-	evSeq       atomic.Uint64            // event-name uniqueness suffix
-	emittedEvts map[string]*emittedEvent // dedup key → created/aggregated Event
+	logOffset        int64
+	logPending       []byte
+	logScanned       bool
+	logFi            os.FileInfo
+	stalledLineRules map[string]bool          // rules already emitted on a partially failed line
+	evSeq            atomic.Uint64            // event-name uniqueness suffix
+	emittedEvts      map[string]*emittedEvent // dedup key → created/aggregated Event
 
 	// monitors is the NPD-monitor family (kernel/kmsg, kubelet
 	// journald, readonly mounts) — own subpackage, wired through

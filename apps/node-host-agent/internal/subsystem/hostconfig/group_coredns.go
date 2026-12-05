@@ -220,13 +220,14 @@ WantedBy=multi-user.target
 	if uch {
 		r.daemonReload(ctx)
 	}
+	wasActive := r.isActive(ctx, "coredns.service")
 	r.ensureService(ctx, "coredns.service", true, true)
 	// binStale: same skew probe as nebula — a binary newer than the
 	// running daemon must restart even with an unchanged Corefile
 	// (monoUS=0 on an inactive unit answers false; ensureService
-	// already started it on the on-disk binary).
-	binStale := c.binaryNewerThanService("/usr/local/bin/coredns", "coredns.service")
-	if cfgChanged || binChanged || binStale {
+	// already started stopped units on the on-disk binary).
+	binStale := wasActive && c.binaryNewerThanService("/usr/local/bin/coredns", "coredns.service")
+	if wasActive && (cfgChanged || binChanged || binStale) {
 		r.restartService(ctx, "coredns.service")
 	}
 

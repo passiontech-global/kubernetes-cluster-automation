@@ -15,7 +15,7 @@ import (
 // controllers are healthy again, or when primaryFresh == 0
 // (least-bad). primaryFresh here is the post-drain remainder, used
 // for log fields only — the gate reads usablePrimaryFresh.
-func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
+func (p *Prober) syncVIP(ctx context.Context, backends []backend,
 	stale map[string]bool, usablePrimaryFresh, primaryFresh int) {
 
 	log := logger()
@@ -29,7 +29,11 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 		}
 	}
 	wantVIPDisable := staleCtrlCount > 0 && usablePrimaryFresh > 0
-	for _, vip := range vips {
+	for i := range backends {
+		vip := &backends[i]
+		if !vip.vip() {
+			continue
+		}
 		st := p.states[vip.Name]
 		if wantVIPDisable {
 			if p.eff.mode == ModeEnforce {
@@ -62,6 +66,7 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 					continue
 				}
 				st.drained = false
+				vip.Status = "UP"
 				p.actions.WithLabelValues(vip.Name, "enable").Inc()
 				log.Info("ACTION: enabled VIP backend",
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)

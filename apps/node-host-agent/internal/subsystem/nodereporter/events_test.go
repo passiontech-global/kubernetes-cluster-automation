@@ -1330,3 +1330,90 @@ func TestWave2ActionEntryRules(t *testing.T) {
 		t.Fatalf("CSIRegistrationBounced events = %d, want 1", len(eventsByReason(t, e, "CSIRegistrationBounced")))
 	}
 }
+
+func TestSyncLogEventsPartialBatchAdvancesOffsetWithoutDoubleCount(t *testing.T) {
+	e := fixture(t)
+	var failReason string
+	e.cs.Fake.PrependReactor("create", "events",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			ev := ca.GetObject().(*eventsv1.Event)
+			if ev.Reason == failReason {
+				return true, nil, errors.New("transient apiserver 503")
+			}
+			return false, nil, nil
+		})
+
+	e.appendLog(t, "ACTION: restarting k0sworker - line1")
+	e.appendLog(t, "STATE-ENTER: inode-pressure mount=/var/openebs/local ratio=0.97")
+	e.appendLog(t, "ACTION: restarting nebula@interdc - line3")
+
+	// Line 2 fails while line 1 already succeeded -> line 1 must commit and
+	// not replay on the next cycle.
+	failReason = "InodePressure"
+	e.cycle()
+
+	if got := e.counter("K0sworkerRestarted"); got != 1 {
+		t.Fatalf("after partial fail: K0sworkerRestarted=%v, want 1", got)
+	}
+	if got := e.counter("InodePressure"); got != 0 {
+		t.Fatalf("after partial fail: InodePressure=%v, want 0", got)
+	}
+	if got := e.counter("NebulaRestarted"); got != 0 {
+		t.Fatalf("after partial fail: NebulaRestarted=%v, want 0 (stopped at failed line)", got)
+	}
+
+	// Recover apiserver and run next cycle: line 1 must NOT be re-counted or
+	// series-patched; line 2 and line 3 emit once.
+	failReason = ""
+	e.cycle()
+
+	if got := e.counter("K0sworkerRestarted"); got != 1 {
+		t.Fatalf("after recovery: K0sworkerRestarted=%v, want 1 (no double-count)", got)
+	}
+	evs1 := eventsByReason(t, e, "K0sworkerRestarted")
+	if len(evs1) != 1 || evs1[0].Series != nil {
+		t.Fatalf("K0sworkerRestarted events=%+v, want 1 event with nil series (no replay patch)", evs1)
+	}
+	if got := e.counter("InodePressure"); got != 1 {
+		t.Fatalf("after recovery: InodePressure=%v, want 1", got)
+	}
+	if got := e.counter("NebulaRestarted"); got != 1 {
+		t.Fatalf("after recovery: NebulaRestarted=%v, want 1", got)
+	}
+}
+
+func TestSyncLogEventsMultiRuleSingleLinePartialFailure(t *testing.T) {
+	e := fixture(t)
+	failSecond := true
+	e.cs.Fake.PrependReactor("create", "events",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			ev := ca.GetObject().(*eventsv1.Event)
+			if failSecond && ev.Reason == "CiliumWireGuardPeerDrift" {
+				return true, nil, errors.New("transient 503")
+			}
+			return false, nil, nil
+		})
+
+	// Matches both CiliumAgentDown and CiliumWireGuardPeerDrift.
+	e.appendLog(t, latchdefs.ActionCiliumWGKill+" 3 allowed-ip peers while expected 2")
+	e.cycle()
+
+	if got := e.counter(nodecond.CiliumAgentDown); got != 1 {
+		t.Fatalf("CiliumAgentDown=%v, want 1", got)
+	}
+	if got := e.counter("CiliumWireGuardPeerDrift"); got != 0 {
+		t.Fatalf("CiliumWireGuardPeerDrift=%v, want 0", got)
+	}
+
+	failSecond = false
+	e.cycle()
+
+	if got := e.counter(nodecond.CiliumAgentDown); got != 1 {
+		t.Fatalf("after recovery CiliumAgentDown=%v, want 1 (no double-count)", got)
+	}
+	if got := e.counter("CiliumWireGuardPeerDrift"); got != 1 {
+		t.Fatalf("after recovery CiliumWireGuardPeerDrift=%v, want 1", got)
+	}
+}

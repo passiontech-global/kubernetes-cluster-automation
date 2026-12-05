@@ -179,3 +179,14 @@ func seedRTC(t *testing.T, c *cyc, r *Reconciler, localRTC, synced bool) {
 		return 0, nil
 	}
 }
+
+func TestTimesyncDetectsUnitUnderLibSystemd(t *testing.T) {
+	c, r, sr := timesyncEnv(t, "", nil)
+	hostWrite(t, r, "/lib/systemd/system/systemd-timesyncd.service", "[Unit]\n")
+	c.groupTimesync()
+
+	if len(sr.CallsMatching("systemctl enable systemd-timesyncd.service")) != 1 ||
+		len(sr.CallsMatching("systemctl start systemd-timesyncd.service")) != 1 {
+		t.Fatalf("timesyncd under /lib/systemd/system was not enabled+started: %v", sr.CallsMatching("systemd-timesyncd"))
+	}
+}

@@ -190,7 +190,10 @@ var systemdScrubPrefixes = []string{
 // when Config.ScrubSystemdEnv is set (and by callers that build a
 // child env themselves, e.g. kine_storage's sqlite3).
 func ScrubSystemdEnv(env []string) []string {
-	out := env[:0]
+	if env == nil {
+		return nil
+	}
+	out := make([]string, 0, len(env))
 	for _, e := range env {
 		scrub := false
 		for _, p := range systemdScrubPrefixes {
@@ -203,7 +206,6 @@ func ScrubSystemdEnv(env []string) []string {
 			out = append(out, e)
 		}
 	}
-	clear(env[len(out):]) // drop refs held by the filtered tail
 	return out
 }
 

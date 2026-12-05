@@ -1359,3 +1359,58 @@ func TestStaleRVZeroSameUIDPVProtected(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoveDirOneFilesystemRefusesCrossDeviceAndSymlinks(t *testing.T) {
+	base := t.TempDir()
+	name := pvcUUID
+	dir := filepath.Join(base, name)
+	nestedFile := filepath.Join(dir, "sub", "data.txt")
+	if err := os.MkdirAll(filepath.Dir(nestedFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedFile, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-device mismatch: must refuse removal and leave nestedFile intact.
+	baseFD, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = removeDirWithDev(int(baseFD.Fd()), name, ^uint64(0))
+	_ = baseFD.Close()
+	if err == nil || !strings.Contains(err.Error(), "cross-device mount") {
+		t.Fatalf("expected cross-device mount refusal, got err=%v", err)
+	}
+	if _, statErr := os.Stat(nestedFile); statErr != nil {
+		t.Fatalf("nested file was deleted across simulated device boundary: %v", statErr)
+	}
+
+	// Symlink at candidate path: O_NOFOLLOW must refuse without deleting target.
+	symTarget := filepath.Join(base, "victim-target")
+	if err := os.MkdirAll(symTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(symTarget, "secret.txt")
+	if err := os.WriteFile(symFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symName := "pvc-11111111-1111-1111-1111-111111111111"
+	if err := os.Symlink(symTarget, filepath.Join(base, symName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeDirOneFilesystem(base, symName); err == nil {
+		t.Fatal("expected symlink candidate removal to fail")
+	}
+	if _, statErr := os.Stat(symFile); statErr != nil {
+		t.Fatalf("symlink target contents were deleted: %v", statErr)
+	}
+
+	// Happy path on same device removes nested subdirs and files cleanly.
+	if err := removeDirOneFilesystem(base, name); err != nil {
+		t.Fatalf("removeDirOneFilesystem failed: %v", err)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("dir still exists after removeDirOneFilesystem: %v", statErr)
+	}
+}

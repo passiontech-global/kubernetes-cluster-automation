@@ -144,7 +144,7 @@ func readMemTotalBytes(procRoot string) (uint64, bool) {
 	return 0, false
 }
 
-func (r *Runner) maybeBumpBPFJITLimit(alloc, limit uint64) {
+func (r *Runner) maybeBumpBPFJITLimit(ctx context.Context, alloc, limit uint64) {
 	if r.deps.ProcRoot == "" || r.deps.Store == nil {
 		return
 	}
@@ -169,7 +169,7 @@ func (r *Runner) maybeBumpBPFJITLimit(alloc, limit uint64) {
 		ProcRoot:   r.deps.ProcRoot,
 		RunHostCmd: r.deps.RunHostCmd,
 	}
-	if err := w.Write(context.Background(), target, strconv.FormatUint(next, 10)+"\n"); err != nil {
+	if err := w.Write(ctx, target, strconv.FormatUint(next, 10)+"\n"); err != nil {
 		logger().Warn("hostmetrics: bpf_jit_limit bump failed",
 			"path", target, "from", limit, "to", next, "error", err)
 		return
@@ -179,7 +179,7 @@ func (r *Runner) maybeBumpBPFJITLimit(alloc, limit uint64) {
 			limit, next, alloc, limit, ceiling))
 }
 
-func (r *Runner) updateEBPFPressure() {
+func (r *Runner) updateEBPFPressure(ctx context.Context) {
 	var progs, maps int
 	var scanned, progsFresh bool
 	if r.deps.EBPFSnapshot != nil {
@@ -269,7 +269,7 @@ func (r *Runner) updateEBPFPressure() {
 	case len(evidence) > 0:
 		r.ensureStateLatch(latchPath, latchName, strings.Join(evidence, " "))
 		if jitHot && r.ebpfJITStreak >= ebpfConfirmTicks {
-			r.maybeBumpBPFJITLimit(jitAlloc, jitLimit)
+			r.maybeBumpBPFJITLimit(ctx, jitAlloc, jitLimit)
 		}
 	case mapsHealthy && jitHealthy:
 		if r.deps.Store != nil {

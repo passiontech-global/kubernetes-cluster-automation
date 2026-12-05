@@ -7,10 +7,14 @@ package sweeper
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -221,7 +225,7 @@ func (s *Sweeper) sweepCandidate(
 	u0, _ := s.cfg.statfsFn(s.cfg.BaseDir)
 	log.Info("DELETE: PV absent, dir older than min age",
 		"dir", dirPath, "pv", name)
-	if err := os.RemoveAll(dirPath); err != nil {
+	if err := removeDirOneFilesystem(s.cfg.BaseDir, name); err != nil {
 		log.Error("rm dir failed", "dir", name, "error", err)
 		return false
 	}
@@ -445,7 +449,104 @@ func (s *Sweeper) pvGoneAndUnmounted(
 		s.skips.WithLabelValues(skipMounted).Inc()
 		return false
 	}
+	var baseSt, dirSt unix.Stat_t
+	if err := unix.Lstat(s.cfg.BaseDir, &baseSt); err != nil {
+		log.Info("SKIP: cannot lstat base dir before rm",
+			"dir", name, "error", err)
+		s.skips.WithLabelValues(skipStatError).Inc()
+		return false
+	}
+	if err := unix.Lstat(dirPath, &dirSt); err != nil {
+		log.Info("SKIP: cannot lstat dir before rm",
+			"dir", name, "error", err)
+		s.skips.WithLabelValues(skipStatError).Inc()
+		return false
+	}
+	if dirSt.Mode&unix.S_IFMT == unix.S_IFLNK || dirSt.Mode&unix.S_IFMT != unix.S_IFDIR {
+		log.Info("SKIP: candidate is not a real directory",
+			"dir", name)
+		s.skips.WithLabelValues(skipStatError).Inc()
+		return false
+	}
+	if dirSt.Dev != baseSt.Dev {
+		log.Info("SKIP: dir device differs from base dir (mountpoint)",
+			"dir", name, "baseDev", baseSt.Dev, "dirDev", dirSt.Dev)
+		s.skips.WithLabelValues(skipMounted).Inc()
+		return false
+	}
 	return true
+}
+
+// removeDirOneFilesystem removes baseDir/name without following symlinks
+// (O_NOFOLLOW) and without crossing filesystem device boundaries (st_dev
+// must match baseDir on every directory visited), preventing a raced
+// mountpoint or symlink swap from unlinking files inside another mount.
+func removeDirOneFilesystem(baseDir, name string) error {
+	baseFD, err := unix.Open(baseDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(baseFD) }()
+
+	var baseSt unix.Stat_t
+	if err := unix.Fstat(baseFD, &baseSt); err != nil {
+		return err
+	}
+	return removeDirWithDev(baseFD, name, baseSt.Dev)
+}
+
+func removeDirWithDev(parentFD int, name string, expectedDev uint64) error {
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	if st.Dev != expectedDev {
+		_ = unix.Close(fd)
+		return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", name, st.Dev, expectedDev)
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer func() { _ = f.Close() }()
+	for {
+		entries, rerr := f.ReadDir(256)
+		for _, ent := range entries {
+			ename := ent.Name()
+			if ename == "." || ename == ".." {
+				continue
+			}
+			var est unix.Stat_t
+			if err := unix.Fstatat(fd, ename, &est, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return err
+			}
+			if est.Mode&unix.S_IFMT == unix.S_IFDIR {
+				if est.Dev != expectedDev {
+					return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", ename, est.Dev, expectedDev)
+				}
+				if err := removeDirWithDev(fd, ename, expectedDev); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := unix.Unlinkat(fd, ename, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return err
+			}
+		}
+		if errors.Is(rerr, io.EOF) || len(entries) == 0 {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	_ = f.Close()
+	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
 }
 
 func orDash(s string) string {

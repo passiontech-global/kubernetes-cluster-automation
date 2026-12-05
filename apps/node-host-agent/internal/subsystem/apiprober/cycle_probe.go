@@ -26,15 +26,16 @@ type probeVerdict struct {
 func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh int,
 	stale map[string]bool, statusByName map[string]backend,
-	vips []backend, aborted bool) {
+	aborted bool) {
 
 	stale = map[string]bool{}
 	statusByName = make(map[string]backend, len(backends))
-	for _, b := range backends {
+	for i := range backends {
 		if ctx.Err() != nil {
-			return 0, 0, nil, nil, nil, true
+			return 0, 0, nil, nil, true
 		}
-		statusByName[b.Name] = b
+		b := &backends[i]
+		statusByName[b.Name] = *b
 		st := p.stateFor(b.Name)
 		if wdir != "" && !st.loaded {
 			// Restart witness: fold the persisted apibe-* counters
@@ -44,10 +45,10 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 			p.loadState(wdir, b.Name, st)
 		}
 		if b.vip() {
-			vips = append(vips, b)
 			continue
 		}
 		v := p.probeOne(ctx, b, st, wdir, svnameByAddr)
+		statusByName[b.Name] = *b
 		if v.stale {
 			stale[b.Name] = true
 		}
@@ -58,7 +59,7 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 			}
 		}
 	}
-	return fresh, primaryFresh, stale, statusByName, vips, false
+	return fresh, primaryFresh, stale, statusByName, false
 }
 
 // probeOne runs one backend's probe round: TCP preflight, the
@@ -66,7 +67,7 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 // bookkeeping. The recovery tail may re-enable a drained/maint
 // backend through the HAProxy socket — the only action this phase
 // takes; drains belong to drainStale.
-func (p *Prober) probeOne(ctx context.Context, b backend,
+func (p *Prober) probeOne(ctx context.Context, b *backend,
 	st *backendState, wdir string,
 	svnameByAddr map[string]string) probeVerdict {
 
@@ -165,7 +166,7 @@ func (p *Prober) probeOne(ctx context.Context, b backend,
 	gap := rvNow - rvCache
 	p.rvGap.WithLabelValues(b.Name).Set(float64(gap))
 	if wdir != "" {
-		p.writeGapFile(wdir, b, gap)
+		p.writeGapFile(wdir, *b, gap)
 	}
 
 	// Frozen signal: rv_cache bit-identical while rv_now advances
@@ -220,7 +221,7 @@ func (p *Prober) probeOne(ctx context.Context, b backend,
 		// same way. A healthy backend with nothing to recover
 		// holds ok=0 — saveState's zero-means-absent rule then
 		// leaves no apibe-ok file to rewrite every cycle.
-		latched := wdir != "" && p.staleLatched(wdir, b)
+		latched := wdir != "" && p.staleLatched(wdir, *b)
 		if st.drained || b.maint() || latched {
 			st.ok++
 		} else {
@@ -234,7 +235,7 @@ func (p *Prober) probeOne(ctx context.Context, b backend,
 			// inconclusive paths above (TCP-unreachable,
 			// under-threshold qfail/frozen/gap) keep whatever
 			// latch exists.
-			p.clearStale(wdir, b)
+			p.clearStale(wdir, *b)
 		}
 		if st.drained || b.maint() {
 			// Re-enable only after RecoverCycles consecutive
@@ -242,7 +243,7 @@ func (p *Prober) probeOne(ctx context.Context, b backend,
 			// externally — reconciled the same way).
 			if st.ok >= p.eff.recoverC {
 				if p.eff.mode == ModeEnforce {
-					svname, inPrimary := actionTarget(b, svnameByAddr)
+					svname, inPrimary := actionTarget(*b, svnameByAddr)
 					if err := p.haproxyServer(ctx, "enable",
 						svname, !inPrimary); err != nil {
 						log.Error("enable via HAProxy socket failed",
@@ -250,6 +251,7 @@ func (p *Prober) probeOne(ctx context.Context, b backend,
 					} else {
 						st.drained = false
 						st.ok = 0
+						b.Status = "UP"
 						p.actions.WithLabelValues(b.Name, "enable").Inc()
 						if b.up() {
 							v.fresh = true

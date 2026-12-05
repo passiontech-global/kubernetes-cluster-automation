@@ -1,6 +1,7 @@
 package kernelfail
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,16 +38,16 @@ func TestEBPFPressureLatchAndHysteresis(t *testing.T) {
 	latchFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchEBPFPressure)
 
 	// Tick 1 and 2: not yet latched (needs 3 consecutive fresh scans).
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	scanAt = scanAt.Add(time.Minute)
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("latched before 3 consecutive fresh scans")
 	}
 
 	// Tick 3 (new stamp): enters LatchEBPFPressure.
 	scanAt = scanAt.Add(time.Minute)
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); err != nil {
 		t.Fatalf("expected latch file after 3 fresh scans: %v", err)
 	}
@@ -55,7 +56,7 @@ func TestEBPFPressureLatchAndHysteresis(t *testing.T) {
 	// exclusive on the low side): latch remains held.
 	progs = DefaultEBPFProgsMax * 3 / 4
 	scanAt = scanAt.Add(time.Minute)
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); err != nil {
 		t.Fatalf("latch cleared inside hysteresis band: %v", err)
 	}
@@ -64,7 +65,7 @@ func TestEBPFPressureLatchAndHysteresis(t *testing.T) {
 	scanned = false
 	progs = 0
 	scanAt = scanAt.Add(time.Minute)
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); err != nil {
 		t.Fatalf("latch cleared on unscanned tick: %v", err)
 	}
@@ -74,7 +75,7 @@ func TestEBPFPressureLatchAndHysteresis(t *testing.T) {
 	progs = DefaultEBPFProgsMax*3/4 - 1
 	maps = DefaultEBPFMapsMax*3/4 - 1
 	scanAt = scanAt.Add(time.Minute)
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("expected latch to exit below hysteresis clear threshold")
 	}
@@ -95,7 +96,7 @@ func TestEBPFPressureCachedReadDoesNotAdvanceStreak(t *testing.T) {
 
 	// Four re-reads of an unchanged stamp (the ticker outruns the cache).
 	for i := 0; i < 4; i++ {
-		r.updateEBPFPressure()
+		r.updateEBPFPressure(t.Context())
 	}
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("latched from repeated reads of one cached snapshot")
@@ -104,7 +105,7 @@ func TestEBPFPressureCachedReadDoesNotAdvanceStreak(t *testing.T) {
 	// Three genuinely new scans reach the confirmation threshold.
 	for i := 0; i < ebpfConfirmTicks; i++ {
 		scanAt = scanAt.Add(time.Minute)
-		r.updateEBPFPressure()
+		r.updateEBPFPressure(t.Context())
 	}
 	if _, err := os.Stat(latchFile); err != nil {
 		t.Fatalf("expected latch after %d fresh scans: %v", ebpfConfirmTicks, err)
@@ -125,7 +126,7 @@ func TestEBPFPressureHysteresisTouchesHeldMtime(t *testing.T) {
 	latchFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchEBPFPressure)
 
 	// Absent latch must NOT be materialized in the hysteresis band.
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("absent latch materialized inside hysteresis band")
 	}
@@ -140,7 +141,7 @@ func TestEBPFPressureHysteresisTouchesHeldMtime(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	scanAt = now
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 
 	fi, err := os.Stat(latchFile)
 	if err != nil {
@@ -180,14 +181,14 @@ func TestEBPFJITPressureBumpCooldownRAMCapAndRecovery(t *testing.T) {
 	latchFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchEBPFPressure)
 
 	// Ticks 1-2: not latched yet, no bump yet.
-	r.updateEBPFPressure()
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("latched before 3 consecutive ticks")
 	}
 
 	// Tick 3: enters LatchEBPFPressure and bumps bpf_jit_limit capped at RAM/16 (512 MiB).
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); err != nil {
 		t.Fatalf("expected LatchEBPFPressure after 3 ticks: %v", err)
 	}
@@ -206,7 +207,7 @@ func TestEBPFJITPressureBumpCooldownRAMCapAndRecovery(t *testing.T) {
 	// Cooldown prevents immediate re-bump even if limit drops below ceiling within 1h.
 	now = now.Add(10 * time.Minute)
 	writePrefailFile(t, limitFile, fmt.Sprintf("%d\n", initLimit))
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	gotLim2, _ := os.ReadFile(limitFile)
 	if strings.TrimSpace(string(gotLim2)) != fmt.Sprintf("%d", initLimit) {
 		t.Fatalf("re-bumped inside 1h cooldown: %q", strings.TrimSpace(string(gotLim2)))
@@ -221,7 +222,7 @@ func TestEBPFJITPressureBumpCooldownRAMCapAndRecovery(t *testing.T) {
 	writePrefailFile(t, vmallocFile, fmt.Sprintf(
 		"0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n",
 		uint64(700<<20)))
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	gotLim3, _ := os.ReadFile(limitFile)
 	if strings.TrimSpace(string(gotLim3)) != fmt.Sprintf("%d", bpfJITMaxCeilingBytes) {
 		t.Fatalf("large-RAM bump = %q, want 1 GiB cap (%d)", strings.TrimSpace(string(gotLim3)), bpfJITMaxCeilingBytes)
@@ -231,8 +232,39 @@ func TestEBPFJITPressureBumpCooldownRAMCapAndRecovery(t *testing.T) {
 	writePrefailFile(t, vmallocFile, fmt.Sprintf(
 		"0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n",
 		uint64(100<<20)))
-	r.updateEBPFPressure()
+	r.updateEBPFPressure(t.Context())
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("expected LatchEBPFPressure to exit once JIT utilization < 60%")
+	}
+}
+
+func TestEBPFJITPressureThreadsContext(t *testing.T) {
+	f := kfixture(t)
+	f.deps.HostRoot = "/host"
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+
+	memKB := uint64(8 * 1024 * 1024)
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "meminfo"),
+		fmt.Sprintf("MemTotal:       %d kB\n", memKB))
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "sys", "net", "core", "bpf_jit_limit"),
+		fmt.Sprintf("%d\n", uint64(400<<20)))
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "vmallocinfo"),
+		fmt.Sprintf("0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n", uint64(340<<20)))
+
+	type ctxKey struct{}
+	var gotVal any
+	f.deps.RunHostCmd = func(ctx context.Context, _ ...string) (string, error) {
+		gotVal = ctx.Value(ctxKey{})
+		return "", nil
+	}
+
+	r := New(f.deps)
+	ctx := context.WithValue(t.Context(), ctxKey{}, "sentinel")
+	for range ebpfConfirmTicks {
+		r.Refresh(ctx)
+	}
+	if gotVal != "sentinel" {
+		t.Fatalf("RunHostCmd ctx value = %v, want %q (caller ctx not threaded)", gotVal, "sentinel")
 	}
 }

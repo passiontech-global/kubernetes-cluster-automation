@@ -102,7 +102,7 @@ func (p *Prober) Cycle(ctx context.Context) {
 		}
 	}()
 
-	fresh, primaryFresh, stale, statusByName, vips, aborted := p.probeBackends(ctx,
+	fresh, primaryFresh, stale, statusByName, aborted := p.probeBackends(ctx,
 		backends, wdir, svnameByAddr)
 	if aborted {
 		return
@@ -132,7 +132,7 @@ func (p *Prober) Cycle(ctx context.Context) {
 	// traffic goes straight to the healthy controller(s). Re-enable
 	// when all direct controllers are healthy again, or when
 	// primaryFresh == 0 (least-bad).
-	p.syncVIP(ctx, backends, vips, stale, usablePrimaryFresh, primaryFresh)
+	p.syncVIP(ctx, backends, stale, usablePrimaryFresh, primaryFresh)
 
 	// Export per-backend enabled state after all transitions.
 	p.exportEnabled(backends)

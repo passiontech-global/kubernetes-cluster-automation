@@ -57,7 +57,7 @@ func (c *ConntrackLiberalCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if err := c.d.WriteSysctl(ctx, p, "1\n"); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: conntrack-tcp-liberal-guard write %s failed: %v", p, err))
-		c.d.CycleResult(wdeps.CheckConntrackLiberal, "ok")
+		c.d.CycleResult(wdeps.CheckConntrackLiberal, "abort")
 		return
 	}
 	c.d.State.AppendLog(

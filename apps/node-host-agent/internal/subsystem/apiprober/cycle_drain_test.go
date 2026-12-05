@@ -445,3 +445,77 @@ func TestVIPDryRunTransitions(t *testing.T) {
 		}
 	}
 }
+
+func TestReapplyDrainsSkipsVIPOnHAProxyRestart(t *testing.T) {
+	// A VIP previously drained while a controller was wedged must NOT be
+	// re-disabled by reapplyDrains after HAProxy restarts when controllers
+	// are healthy again — syncVIP handles the VIP transition without flapping.
+	ctrl1 := newAPIStub(t)
+	ctrl2 := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"api_datahub_ctrl1", ctrl1.addr()},
+		[2]string{"api_datahub_ctrl2", ctrl2.addr()},
+		[2]string{"api_datahub_lb", "127.0.0.1:1"},
+	)
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	ctrl1.set(500, 500)
+	ctrl2.set(100, 3000)
+	for range 2 {
+		p.Cycle(context.Background())
+	}
+	if !p.states["api_datahub_lb"].drained {
+		t.Fatal("expected VIP to be drained")
+	}
+
+	// Simulate controllers already healthy (drained=false) while VIP still
+	// carries st.drained=true from the previous cycle and HAProxy restarted
+	// (so VIP shows UP in show stat). reapplyDrains must NOT disable the VIP
+	// right before syncVIP enables it.
+	p.states["api_datahub_ctrl2"].drained = false
+	p.states["api_datahub_ctrl2"].qfail = 0
+	p.states["api_datahub_ctrl2"].frozen = 0
+	p.states["api_datahub_ctrl2"].fail = 0
+	ha.mu.Lock()
+	ha.disabled["api_datahub_ctrl2"] = false
+	ha.disabled["api_datahub_lb"] = false
+	ha.mu.Unlock()
+	ctrl2.set(500, 500)
+	beforeCmds := len(ha.commands())
+	p.Cycle(context.Background())
+
+	cmds := ha.commands()[beforeCmds:]
+	for _, cmd := range cmds {
+		if strings.Contains(cmd, "disable server kube_apiserver/api_datahub_lb") {
+			t.Fatalf("reapplyDrains flapped VIP with disable before syncVIP: %v", cmds)
+		}
+	}
+	if !hasCmd(cmds, "enable server kube_apiserver/api_datahub_lb") {
+		t.Fatalf("expected syncVIP to enable VIP without disable flap, cmds=%v", cmds)
+	}
+}
+
+func TestEnableUpdatesStatusAndEnabledGaugeSameCycle(t *testing.T) {
+	// Re-enabling a MAINT backend must update b.Status immediately so
+	// exportEnabled and primaryFresh do not lag by one cycle.
+	fresh1 := newAPIStub(t)
+	fresh2 := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"hub1", fresh1.addr()},
+		[2]string{"hub2", fresh2.addr()},
+	)
+	ha.disabled["hub1"] = true // MAINT
+	p := fixture(t, ha, ModeEnforce, nil)
+
+	fresh1.set(50, 50)
+	fresh2.set(60, 60)
+	for range 3 { // RecoverCycles=3
+		p.Cycle(context.Background())
+	}
+	if !hasCmd(ha.commands(), "enable server kube_apiserver/hub1") {
+		t.Fatalf("expected enable for hub1, cmds=%v", ha.commands())
+	}
+	if got := promtest.ToFloat64(p.enabled.WithLabelValues("hub1")); got != 1 {
+		t.Fatalf("enabled{hub1}=%v want 1 in the same cycle enable succeeded", got)
+	}
+}

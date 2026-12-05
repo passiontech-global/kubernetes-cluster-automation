@@ -2,6 +2,7 @@ package ctr_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1208,4 +1209,38 @@ func TestCtrTasksH9MountSafetyAndM20SandboxGuards(t *testing.T) {
 			t.Fatalf("sandbox dir %s with active submount was removed: %v", mountedSB, err)
 		}
 	})
+}
+
+func TestCtrTasksOrphanShimKillFailureSkipsActionAndMetric(t *testing.T) {
+	e := fixture(t)
+	id := "0a0d0b00" + strings.Repeat("e", 56)
+	e.MkProc(t, 9806, "S",
+		"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+			"\x00-address\x00/run/k0s/containerd.sock\x00", "")
+	seedHostRootShim(t, e, 9806)
+	old := e.Now.Add(-10 * time.Minute)
+	if err := os.Chtimes(filepath.Join(e.ProcDir, "9806"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	e.Live[9806] = true
+	e.H.Cfg.Seams.Host.KillFn = func(int, syscall.Signal) error {
+		return errors.New("EPERM")
+	}
+
+	e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{9806} },
+		PidsOK:       func() bool { return true },
+	})
+
+	logs := e.LogLines(t)
+	if strings.Contains(logs, "ACTION: kill orphan shim") {
+		t.Fatalf("ACTION logged despite KillFn failure:\n%s", logs)
+	}
+	if !strings.Contains(logs, "suspect: kill orphan shim pid=9806 failed") {
+		t.Fatalf("missing suspect kill failure log:\n%s", logs)
+	}
+	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCtrTasks, "shim_kill")); got != 0 {
+		t.Fatalf("shim_kill metric = %v, want 0", got)
+	}
 }

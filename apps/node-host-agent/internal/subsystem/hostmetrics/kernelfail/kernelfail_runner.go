@@ -217,7 +217,7 @@ func (r *Runner) initGroups() {
 			{Name: "hardware-health", Run: func(context.Context) { r.updateHardwareHealth() }},
 			{Name: "neighbor-table", Run: r.updateNeighborTable},
 			{Name: "nic-health", Run: func(context.Context) { r.updateNICHealth() }},
-			{Name: "ebpf-pressure", Run: func(context.Context) { r.updateEBPFPressure() }},
+			{Name: "ebpf-pressure", Run: r.updateEBPFPressure},
 			{Name: "kernel-drift", Run: r.updateKernelDrift},
 			{Name: "thermal", Run: func(context.Context) { r.updateThermal() }},
 			{Name: "netstack-drop-pressure", Run: func(context.Context) { r.updateNetstackDropPressure() }},

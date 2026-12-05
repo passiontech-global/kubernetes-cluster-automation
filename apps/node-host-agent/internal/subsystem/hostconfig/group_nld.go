@@ -328,8 +328,15 @@ func (c *cyc) convergeHostPortsGuard() {
 		}
 		// Drop the LIVE table too — disabling must actually reopen
 		// the ports, not only stop the oneshot.
-		_, _ = r.run(ctx, "sh", "-c",
-			"nft delete table inet host_internal_ports_guard 2>/dev/null; nft delete table ip host_internal_ports_guard 2>/dev/null; true")
+		for _, fam := range []string{"inet", "ip"} {
+			if out, err := r.run(ctx, "nft", "delete", "table", fam, "host_internal_ports_guard"); err != nil {
+				msg := strings.ToLower(out + " " + err.Error())
+				if !strings.Contains(msg, "no such file or directory") &&
+					!strings.Contains(msg, "not found") {
+					c.err("T15: nft delete table failed", "family", fam, "error", err, "output", strings.TrimSpace(out))
+				}
+			}
+		}
 		return
 	}
 	var ports strings.Builder

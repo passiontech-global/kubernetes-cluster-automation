@@ -408,6 +408,7 @@ func TestCoreDNSBinarySwapRestartsService(t *testing.T) {
 	srB := newScripted(map[string]string{
 		"/usr/local/bin/coredns -version": "CoreDNS-1.13.0",
 		"dig @127.0.0.1":                  "10.0.1.10",
+		"is-active coredns.service":       "active",
 	}, nil)
 	rB, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
 		VarsDir: vars, Runner: srB, DownloadDir: dl, DNSProbe: dnsProbeAnyOK()}, nil)
@@ -787,5 +788,26 @@ node_records: true
 	hostsC := hostRead(t, rC, "/etc/hosts")
 	if !strings.Contains(hostsC, "10.0.1.10 api.test.internal") {
 		t.Fatalf("controller hub lost api.test.internal zone pin:\n%s", hostsC)
+	}
+}
+
+func TestCoreDNSStoppedUnitStartsWithoutDoubleBounce(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_coredns_version: \"\"\n")
+	sr := newScripted(map[string]string{
+		"dig @127.0.0.1": "10.0.1.10",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr, DownloadDir: t.TempDir(), DNSProbe: dnsProbeAnyOK()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupCoreDNS()
+
+	if len(sr.CallsMatching("systemctl start coredns.service")) != 1 {
+		t.Fatalf("expected 1 start for stopped coredns, calls=%v", sr.CallsMatching("coredns"))
+	}
+	if len(sr.CallsMatching("systemctl restart coredns.service")) != 0 {
+		t.Fatalf("stopped coredns double-bounced with restart: %v", sr.CallsMatching("coredns"))
 	}
 }

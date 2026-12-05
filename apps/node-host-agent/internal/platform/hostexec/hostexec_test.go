@@ -460,3 +460,27 @@ func TestCappedBufferKeepsHeadAcrossBoundary(t *testing.T) {
 		t.Fatal("past-cap write must not change the retained buffer")
 	}
 }
+
+func TestScrubSystemdEnvDoesNotMutateCallerSlice(t *testing.T) {
+	if got := ScrubSystemdEnv(nil); got != nil {
+		t.Fatalf("ScrubSystemdEnv(nil) = %v, want nil", got)
+	}
+	orig := []string{
+		"PATH=/usr/bin",
+		"NOTIFY_SOCKET=/run/systemd/notify",
+		"HOME=/root",
+		"WATCHDOG_PID=123",
+		"WATCHDOG_USEC=5000000",
+		"LANG=C.UTF-8",
+	}
+	snapshot := append([]string(nil), orig...)
+
+	got := ScrubSystemdEnv(orig)
+	want := []string{"PATH=/usr/bin", "HOME=/root", "LANG=C.UTF-8"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("ScrubSystemdEnv = %v, want %v", got, want)
+	}
+	if strings.Join(orig, "|") != strings.Join(snapshot, "|") {
+		t.Fatalf("caller slice was mutated in place: got %v, want %v", orig, snapshot)
+	}
+}

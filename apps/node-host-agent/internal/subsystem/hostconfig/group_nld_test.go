@@ -251,3 +251,34 @@ func TestNLDHostPortsGuardDisabledSweep(t *testing.T) {
 		t.Fatal("live-table delete missing on the idempotent pass (disabling must reopen the ports)")
 	}
 }
+
+func TestNLDHostPortsGuardDeleteTableHandlesNotFoundAndRealErrors(t *testing.T) {
+	vars := writeVarsDir(t, "host_internal_ports_guard_enabled: false\n")
+
+	// Missing table ("No such file or directory") is idempotent -> 0 errors.
+	srNotFound := newScripted(nil, nil)
+	srNotFound.FailOn("nft delete table inet host_internal_ports_guard", errors.New("Error: Could not process rule: No such file or directory"))
+	srNotFound.FailOn("nft delete table ip host_internal_ports_guard", errors.New("Error: Could not process rule: No such file or directory"))
+	r1, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(), VarsDir: vars, Runner: srNotFound}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := loadCyc(t, r1, vars, "node-b")
+	c1.groupNLD()
+	if c1.errs != 0 {
+		t.Fatalf("not-found nft delete counted %d error(s), want 0", c1.errs)
+	}
+
+	// Real nft failure (EPERM) is logged and increments c.errs.
+	srErr := newScripted(nil, nil)
+	srErr.FailOn("nft delete table inet host_internal_ports_guard", errors.New("operation not permitted"))
+	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(), VarsDir: vars, Runner: srErr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := loadCyc(t, r2, vars, "node-b")
+	c2.groupNLD()
+	if c2.errs == 0 {
+		t.Fatal("real nft delete error was swallowed (c.errs == 0)")
+	}
+}

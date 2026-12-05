@@ -41,18 +41,31 @@ import (
 // shrink the unread tail is drained from .1 FIRST and prepended to
 // the fresh file's bytes, preserving both order and the carried
 // partial line (the .1 tail continues it).
-func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
+// logReadBatch is one readNewLogLines window plus the byte coordinates
+// syncLogEvents needs to advance offset cleanly after partial-batch
+// emit failures without replaying lines that already succeeded.
+type logReadBatch struct {
+	lines           [][]byte
+	replayCount     int
+	pendingLen      int
+	oldGenTail      int
+	liveStartOffset int64
+	rotated         bool
+	noTail          bool
+}
+
+func (r *Reporter) readNewLogLines() (*logReadBatch, error) {
 	replayAll := !r.logScanned
 	win, err := r.readLogWindow()
 	if err != nil || win == nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	pending := r.logPending
 	r.logPending = nil
 	buf := append(pending, win.data...)
 	if len(buf) == 0 {
-		return nil, 0, nil
+		return nil, nil
 	}
 	last := bytes.LastIndexByte(buf, '\n')
 	if last < 0 {
@@ -63,7 +76,7 @@ func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
 			buf = buf[len(buf)-maxLogPendingBytes:]
 		}
 		r.logPending = buf
-		return nil, 0, nil
+		return nil, nil
 	}
 	if rem := buf[last+1:]; len(rem) > 0 {
 		if len(rem) > maxLogPendingBytes {
@@ -83,6 +96,14 @@ func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
 		lines = append(lines, rest[:i])
 		rest = rest[i+1:]
 	}
+	batch := &logReadBatch{
+		lines:           lines,
+		pendingLen:      len(pending),
+		oldGenTail:      win.oldGenTail,
+		liveStartOffset: win.liveStartOffset,
+		rotated:         win.rotated,
+		noTail:          win.noTail,
+	}
 	// The replay prefix: everything on the first scan, everything
 	// after an unattributed rewrite, and otherwise exactly the lines
 	// STARTING inside the old-generation prefix (a line straddling
@@ -90,7 +111,8 @@ func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
 	// rides the fresh bytes, but it is still old-gen content).
 	switch {
 	case replayAll, win.noTail:
-		return lines, len(lines), nil
+		batch.replayCount = len(lines)
+		return batch, nil
 	default:
 		// oldGenBuf is the length of the OLD-generation prefix of
 		// buf: the carried partial line (it began in the old
@@ -111,7 +133,8 @@ func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
 			replayCount++
 			pos += len(ln) + 1
 		}
-		return lines, replayCount, nil
+		batch.replayCount = replayCount
+		return batch, nil
 	}
 }
 
@@ -120,10 +143,11 @@ func (r *Reporter) readNewLogLines() ([][]byte, int, error) {
 // prepended to the fresh file's bytes, oldGenTail the drained
 // tail's length, rotated/noTail the shrink classification.
 type logWindow struct {
-	data       []byte
-	oldGenTail int
-	rotated    bool
-	noTail     bool
+	data            []byte
+	oldGenTail      int
+	liveStartOffset int64
+	rotated         bool
+	noTail          bool
 }
 
 // readLogWindow performs the stat/rotate/mid-seek/open/read half of
@@ -210,12 +234,15 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 	// tail-prepend mangles data (the mid-file seek's discarded head
 	// WAS consumed; the .1 tail was not).
 	rawLen := int64(len(data))
+	liveStartOffset := r.logOffset
 	// A mid-file seek lands inside a line — discard everything up to
 	// the first newline; the head of that line was never read.
 	if midSeek {
 		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			liveStartOffset += int64(i + 1)
 			data = data[i+1:]
 		} else {
+			liveStartOffset += int64(len(data))
 			data = nil
 		}
 	}
@@ -226,6 +253,7 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 	}
 	win.data = data
 	win.oldGenTail = len(tail)
+	win.liveStartOffset = liveStartOffset
 	// The tail was fully read — this successful pass counts as the
 	// replay scan even if it yielded no complete lines yet.
 	r.logScanned = true

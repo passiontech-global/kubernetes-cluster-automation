@@ -193,10 +193,13 @@ table ip api_local_dnat {
 	if uch {
 		r.daemonReload(ctx)
 	}
+	wasActive := r.isActive(ctx, "api-local-lb.service")
 	r.ensureService(ctx, "api-local-lb.service", true, true)
 	// Unit drift restarts too — daemon-reload alone leaves haproxy
-	// running the OLD unit definition (kine.service parity).
-	if cfgChanged || nftChanged || uch {
+	// running the OLD unit definition (kine.service parity). Only restart
+	// if the unit was already active (ensureService just started stopped
+	// units with the newly written config/nft/unit).
+	if wasActive && (cfgChanged || nftChanged || uch) {
 		r.restartService(ctx, "api-local-lb.service")
 	}
 	// Gate: LB must accept on 127.0.0.1:6443 before /etc/hosts pin —

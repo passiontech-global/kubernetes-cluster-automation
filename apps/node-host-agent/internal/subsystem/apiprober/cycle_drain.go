@@ -31,7 +31,7 @@ func (p *Prober) reapplyDrains(ctx context.Context, stale map[string]bool,
 			continue // the stale loop below re-applies these
 		}
 		b := statusByName[name]
-		if !b.discovered || !b.up() {
+		if !b.discovered || b.vip() || !b.up() {
 			continue
 		}
 		svname, inPrimary := actionTarget(b, svnameByAddr)
