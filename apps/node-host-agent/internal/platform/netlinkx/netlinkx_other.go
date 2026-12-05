@@ -67,6 +67,12 @@ func FlushNeighbors(int, bool, string) (int, error) { return 0, errNotLinux }
 // LinkExists refuses off Linux.
 func LinkExists(int, string) (bool, error) { return false, errNotLinux }
 
+// LinkIndex refuses off Linux.
+func LinkIndex(int, string) (int, error) { return 0, errNotLinux }
+
+// Routes refuses off Linux.
+func Routes(int) ([]netlink.Route, error) { return nil, errNotLinux }
+
 // RuleAdd refuses off Linux.
 func RuleAdd(int, netlink.Rule) error { return errNotLinux }
 

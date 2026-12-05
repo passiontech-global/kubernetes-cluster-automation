@@ -18,9 +18,19 @@ import (
 // LinkExists reports whether a network interface named name exists in
 // pid's network namespace.
 func LinkExists(pid int, name string) (bool, error) {
-	exists := false
+	idx, err := LinkIndex(pid, name)
+	return idx > 0, err
+}
+
+// LinkIndex returns the kernel interface index of name in pid's network
+// namespace, or (0, nil) when the link does not exist.
+func LinkIndex(pid int, name string) (int, error) {
+	if name == "" {
+		return 0, nil
+	}
+	idx := 0
 	err := withRouteHandle(pid, func(h *netlink.Handle) error {
-		_, lerr := h.LinkByName(name)
+		l, lerr := h.LinkByName(name)
 		if lerr != nil {
 			var notFound netlink.LinkNotFoundError
 			if errors.As(lerr, &notFound) {
@@ -28,10 +38,23 @@ func LinkExists(pid int, name string) (bool, error) {
 			}
 			return lerr
 		}
-		exists = true
+		idx = l.Attrs().Index
 		return nil
 	})
-	return exists, err
+	return idx, err
+}
+
+// Routes returns all IPv4 routes across all routing tables in pid's netns.
+func Routes(pid int) ([]netlink.Route, error) {
+	var out []netlink.Route
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		var rerr error
+		out, rerr = h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
+			netlink.RT_FILTER_TABLE)
+		return rerr
+	})
+	return out, err
 }
 
 // RuleAdd installs a policy routing rule in pid's netns (ignoring EEXIST).
@@ -115,13 +138,20 @@ func RouteDelHost(pid int, dst net.IP, table int) error {
 }
 
 // RouteReplaceDefault replaces the IPv4 default route in table via dev with src.
+// Refuses reserved tables, empty/loopback interface ("lo"), 0.0.0.0, and loopback IPs.
 func RouteReplaceDefault(pid int, dev string, src net.IP, table int) error {
 	if IsReservedRouteTable(table) {
 		return fmt.Errorf("route replace default: refusing to write kernel reserved table %d", table)
 	}
+	if dev == "" || dev == "lo" {
+		return fmt.Errorf("route replace default: refusing to write protected interface %q", dev)
+	}
 	ip4 := src.To4()
 	if ip4 == nil {
 		return fmt.Errorf("route replace default: invalid IPv4 src %v", src)
+	}
+	if ip4.Equal(net.IPv4zero) || ip4.IsLoopback() {
+		return fmt.Errorf("route replace default: refusing protected IPv4 src %s", ip4)
 	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		link, lerr := h.LinkByName(dev)

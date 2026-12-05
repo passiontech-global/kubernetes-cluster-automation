@@ -15,6 +15,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 )
 
 const (
@@ -35,7 +37,25 @@ func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 	if !n.cfg.ConntrackDeadPodUDPFlush || (n.cfg.Client == nil && n.cfg.Census == nil) {
 		return
 	}
-	dnatTargets, ok := n.readUDPConntrackDNATTargets(ctx)
+	var (
+		dnatTargets map[string]bool
+		nlFlows     []netlinkx.ConntrackFlow
+		ok          bool
+	)
+	useNetlink := n.netlinkConntrackEnabled()
+	if useNetlink {
+		flows, err := n.cfg.conntrackListFn(1)
+		if err != nil {
+			n.state.SuspectLog(checkCT+"-dead-pod-netlink",
+				fmt.Sprintf("suspect: netlink conntrack dump failed: %v", err), suspectLogCadence)
+			return
+		}
+		nlFlows = flows
+		dnatTargets = ExtractUDPConntrackDNATTargets(flows)
+		ok = true
+	} else {
+		dnatTargets, ok = n.readUDPConntrackDNATTargets(ctx)
+	}
 	if !ok {
 		return
 	}
@@ -81,6 +101,23 @@ func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 		}
 		budgetKey := "last-conntrack-dead-pod-" + sanitizeConntrackPeerKey(ip)
 		if !n.state.RateTrySpend(budgetKey, conntrackFlushCooldown) {
+			continue
+		}
+		if useNetlink {
+			matches := SelectDeadPodUDPFlows(nlFlows, []string{ip})
+			deleted, derr := n.deleteSelectedConntrack(1, matches)
+			if derr != nil {
+				n.state.AppendLog(fmt.Sprintf("conntrack dead-pod udp flush %s skipped: %v (netlink)",
+					ip, derr))
+				continue
+			}
+			if deleted == 0 {
+				continue
+			}
+			flushed++
+			n.actions.WithLabelValues(checkCT, "flush_dead_pod").Inc()
+			n.state.AppendLog(
+				"ACTION: flushed dead-pod udp conntrack DNAT entries for " + ip)
 			continue
 		}
 		args := []string{"conntrack", "-D", "-p", "udp", "--reply-src", ip}

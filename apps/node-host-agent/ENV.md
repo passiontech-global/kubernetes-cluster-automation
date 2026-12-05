@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (274 knobs
+source location of every reference in that package (276 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -241,25 +241,27 @@ subsystem has no env gate.
 
 ### `internal/subsystem/nethealth`
 
-- `NODE_HOST_AGENT_CILIUM_RUNTIME_CONFIG` — `config_env.go:82`
-- `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_env.go:63`
-- `NODE_HOST_AGENT_CNI_PMTU_CONSEC_FAILS` — `config_env.go:76`
-- `NODE_HOST_AGENT_CNI_PMTU_GUARD_ENABLED` — `config_env.go:71`
-- `NODE_HOST_AGENT_CNI_PMTU_PROBE_INTERVAL` — `config_env.go:74`
-- `NODE_HOST_AGENT_CONNTRACK_DEAD_POD_UDP_FLUSH` — `config_env.go:68`
-- `NODE_HOST_AGENT_CONNTRACK_POD_CIDRS` — `config_env.go:70`
-- `NODE_HOST_AGENT_HOSTS_FILE` — `config_env.go:53`
-- `NODE_HOST_AGENT_HOST_RESOLV_CONF` — `config_env.go:51`
-- `NODE_HOST_AGENT_NEBULA_DIRECT_TCP_PORTS` — `config_env.go:62`
-- `NODE_HOST_AGENT_NETHEALTH_CONSEC_NEEDED` — `config_env.go:58`
-- `NODE_HOST_AGENT_NETHEALTH_INTERVAL` — `config_env.go:47`
-- `NODE_HOST_AGENT_NETHEALTH_MIN_RESTART` — `config_env.go:59`
-- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_BACKUP_DIR` — `config_env.go:80`
-- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_CLEANUP` — `config_env.go:78`
-- `NODE_HOST_AGENT_PROC_NET_UDP` — `config_env.go:55`
-- `NODE_HOST_AGENT_PROC_NET_UDP6` — `config_env.go:56`
-- `NODE_HOST_AGENT_SYS_CLASS_NET` — `config_env.go:65`
-- `NODE_HOST_AGENT_UPTIME_FILE` — `config_env.go:57`
+- `NODE_HOST_AGENT_CILIUM_RUNTIME_CONFIG` — `config_env.go:83`
+- `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_env.go:64`
+- `NODE_HOST_AGENT_CNI_PMTU_CONSEC_FAILS` — `config_env.go:77`
+- `NODE_HOST_AGENT_CNI_PMTU_GUARD_ENABLED` — `config_env.go:72`
+- `NODE_HOST_AGENT_CNI_PMTU_PROBE_INTERVAL` — `config_env.go:75`
+- `NODE_HOST_AGENT_CONNTRACK_DEAD_POD_UDP_FLUSH` — `config_env.go:69`
+- `NODE_HOST_AGENT_CONNTRACK_POD_CIDRS` — `config_env.go:71`
+- `NODE_HOST_AGENT_HOSTS_FILE` — `config_env.go:54`
+- `NODE_HOST_AGENT_HOST_RESOLV_CONF` — `config_env.go:52`
+- `NODE_HOST_AGENT_NEBULA_DIRECT_TCP_PORTS` — `config_env.go:63`
+- `NODE_HOST_AGENT_NETHEALTH_CONSEC_NEEDED` — `config_env.go:59`
+- `NODE_HOST_AGENT_NETHEALTH_INTERVAL` — `config_env.go:48`
+- `NODE_HOST_AGENT_NETHEALTH_MIN_RESTART` — `config_env.go:60`
+- `NODE_HOST_AGENT_NETLINK_CONNTRACK` — `config_env.go:87`
+- `NODE_HOST_AGENT_NETLINK_ROUTEGUARD` — `config_env.go:85`
+- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_BACKUP_DIR` — `config_env.go:81`
+- `NODE_HOST_AGENT_ORPHAN_KUBEPROXY_CLEANUP` — `config_env.go:79`
+- `NODE_HOST_AGENT_PROC_NET_UDP` — `config_env.go:56`
+- `NODE_HOST_AGENT_PROC_NET_UDP6` — `config_env.go:57`
+- `NODE_HOST_AGENT_SYS_CLASS_NET` — `config_env.go:66`
+- `NODE_HOST_AGENT_UPTIME_FILE` — `config_env.go:58`
 
 ### `internal/subsystem/nodereporter`
 

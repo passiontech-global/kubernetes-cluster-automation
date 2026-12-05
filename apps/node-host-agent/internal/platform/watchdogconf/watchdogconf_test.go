@@ -420,3 +420,46 @@ API_PROBER_TLS_SERVER_NAME="k8s-nonprod.passiontech.dev"
 		t.Fatalf("APIProberTLSServerName=%q want k8s-nonprod.passiontech.dev", c.APIProberTLSServerName)
 	}
 }
+
+func TestParseNetlinkCanaryToggles(t *testing.T) {
+	var nilCfg *Config
+	if nilCfg.NetlinkRouteGuardActive(false) || !nilCfg.NetlinkRouteGuardActive(true) {
+		t.Fatal("nil Config NetlinkRouteGuardActive did not reflect envFallback")
+	}
+	if nilCfg.NetlinkConntrackActive(false) || !nilCfg.NetlinkConntrackActive(true) {
+		t.Fatal("nil Config NetlinkConntrackActive did not reflect envFallback")
+	}
+
+	cOn, err := Parse([]byte("WD_NETLINK_ROUTEGUARD=on\nWD_NETLINK_CONNTRACK=true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cOn.NetlinkRouteGuardActive(false) {
+		t.Fatal("WD_NETLINK_ROUTEGUARD=on did not enable")
+	}
+	if !cOn.NetlinkConntrackActive(false) {
+		t.Fatal("WD_NETLINK_CONNTRACK=true did not enable")
+	}
+
+	cOff, err := Parse([]byte("WD_NETLINK_ROUTEGUARD=off\nWD_NETLINK_CONNTRACK=0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cOff.NetlinkRouteGuardActive(true) {
+		t.Fatal("WD_NETLINK_ROUTEGUARD=off did not veto envFallback=true")
+	}
+	if cOff.NetlinkConntrackActive(true) {
+		t.Fatal("WD_NETLINK_CONNTRACK=0 did not veto envFallback=true")
+	}
+
+	cUnset, err := Parse([]byte(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cUnset.NetlinkRouteGuardActive(false) || !cUnset.NetlinkRouteGuardActive(true) {
+		t.Fatal("unset WD_NETLINK_ROUTEGUARD did not preserve envFallback")
+	}
+	if cUnset.NetlinkConntrackActive(false) || !cUnset.NetlinkConntrackActive(true) {
+		t.Fatal("unset WD_NETLINK_CONNTRACK did not preserve envFallback")
+	}
+}

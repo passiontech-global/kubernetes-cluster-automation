@@ -111,6 +111,11 @@ type Config struct {
 	// WD_SIG_<NAME>=on|1|true|yes|enabled for opt-in features such as
 	// WD_SIG_STALE_MOUNT_UMOUNT.
 	Enabled map[string]bool
+
+	// Canary toggles for Tier-2 netlink ports in nethealth:
+	// WD_NETLINK_ROUTEGUARD and WD_NETLINK_CONNTRACK ("on"|"off"|"").
+	NetlinkRouteGuard string
+	NetlinkConntrack  string
 }
 
 func wordList(v string) []string {
@@ -204,6 +209,8 @@ func Parse(data []byte) (*Config, error) {
 	parseNebulaBlock(vars, c)
 	parseControllerBlock(vars, c)
 	parseSigKillSwitches(vars, c)
+	c.NetlinkRouteGuard = strings.TrimSpace(vars["WD_NETLINK_ROUTEGUARD"])
+	c.NetlinkConntrack = strings.TrimSpace(vars["WD_NETLINK_CONNTRACK"])
 	c.Normalize()
 	return c, nil
 }
@@ -335,6 +342,17 @@ func parseControllerBlock(vars map[string]string, c *Config) {
 	c.CCMLeaseLossAutofix = strings.TrimSpace(vars["CCM_LEASE_LOSS_AUTOFIX"])
 }
 
+func parseToggleWord(v string) (on, set bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "0", "false", "disabled":
+		return false, true
+	case "on", "1", "true", "yes", "enabled":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
 // parseSigKillSwitches scans every WD_SIG_<NAME> key: a value of
 // "off"/"0"/"false"/"disabled" (case/space-insensitive) records the
 // normalized signal name — lowercase with '-' separators — in
@@ -348,11 +366,12 @@ func parseSigKillSwitches(vars map[string]string, c *Config) {
 			continue
 		}
 		norm := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
-		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "off", "0", "false", "disabled":
-			c.Disabled[norm] = true
-		case "on", "1", "true", "yes", "enabled":
-			c.Enabled[norm] = true
+		if on, set := parseToggleWord(v); set {
+			if on {
+				c.Enabled[norm] = true
+			} else {
+				c.Disabled[norm] = true
+			}
 		}
 	}
 }
@@ -429,6 +448,35 @@ func (c *Config) OptInActive(name string, envFallback bool) bool {
 		}
 	}
 	return envFallback
+}
+
+func (c *Config) toggleOptInActive(raw, sigName string, envFallback bool) bool {
+	if c != nil {
+		if on, set := parseToggleWord(raw); set {
+			return on
+		}
+	}
+	return c.OptInActive(sigName, envFallback)
+}
+
+// NetlinkRouteGuardActive reports whether the idempotent netlinkx routeguard
+// restore path is enabled: WD_NETLINK_ROUTEGUARD=off (or WD_SIG_NETLINK_ROUTEGUARD=off)
+// vetoes envFallback, =on enables, and unset falls back to envFallback.
+func (c *Config) NetlinkRouteGuardActive(envFallback bool) bool {
+	if c == nil {
+		return envFallback
+	}
+	return c.toggleOptInActive(c.NetlinkRouteGuard, "netlink-routeguard", envFallback)
+}
+
+// NetlinkConntrackActive reports whether the netlink conntrack list/delete
+// canary path is enabled: WD_NETLINK_CONNTRACK=off (or WD_SIG_NETLINK_CONNTRACK=off)
+// vetoes envFallback, =on enables, and unset falls back to envFallback.
+func (c *Config) NetlinkConntrackActive(envFallback bool) bool {
+	if c == nil {
+		return envFallback
+	}
+	return c.toggleOptInActive(c.NetlinkConntrack, "netlink-conntrack", envFallback)
 }
 
 // APIBackendIPs returns the host part of every configured API backend

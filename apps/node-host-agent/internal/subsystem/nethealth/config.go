@@ -138,6 +138,20 @@ type Config struct {
 	CNIPMTUPeersFn       func(ctx context.Context) []string
 	NodeName             string
 	RouteFile            string
+	// VarsDir is the host cluster/node vars directory (via hostctx) used
+	// to derive the desired Nebula netlink restore spec from
+	// interdc_nodes.yaml + cluster.yaml + egress-state-* before falling
+	// back to rendered nebula-up.sh parsing.
+	VarsDir string
+	// NetlinkRouteGuard enables idempotent netlinkx restore (computing
+	// only missing Nebula routes/rules instead of re-executing
+	// nebula-up.sh) when enabled via env or WD_NETLINK_ROUTEGUARD=on.
+	// Falls back to nebula-up.sh if the desired spec cannot be resolved.
+	NetlinkRouteGuard bool
+	// NetlinkConntrack enables netlinkx ctnetlink queries/deletes in place
+	// of `conntrack -L/-D` CLI forks when enabled via env or
+	// WD_NETLINK_CONNTRACK=on (canary opt-in; default false).
+	NetlinkConntrack bool
 	// P1-2: Orphan kube-proxy vs Cilium KPR conflict guard & opt-in cleanup.
 	orphanKubeProxyCleanupEnabled bool
 	orphanKubeProxyBackupDir      string
@@ -208,6 +222,15 @@ type Config struct {
 	// `ip -o addr show dev` fork replacement). Same rulesFn
 	// contract: reads only, pid 1 = host netns.
 	linkAddrsFn func(pid int, name string) ([]netlink.Addr, error)
+	// routesFn / routeReplaceDefaultFn / linkIndexFn / conntrack*Fn back
+	// Wave-7 host-netns netlink ports (idempotent Nebula route-guard
+	// restore + canary netlink conntrack table list/delete). Tests
+	// inject deterministic fixtures; applyDefaults fills netlinkx seams.
+	routesFn              func(pid int) ([]netlink.Route, error)
+	routeReplaceDefaultFn func(pid int, dev string, src net.IP, table int) error
+	linkIndexFn           func(pid int, name string) (int, error)
+	conntrackListFn       func(pid int) ([]netlinkx.ConntrackFlow, error)
+	conntrackDeleteFn     func(pid int, flows []netlinkx.ConntrackFlow) (int, error)
 	// adjtimexFn reads the kernel clock discipline — a modes==0
 	// (read-only) adjtimex(2) needs no CAP_SYS_TIME. Tests inject.
 	adjtimexFn func(buf *unix.Timex) (int, error)
@@ -402,6 +425,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.linkAddrsFn == nil {
 		c.linkAddrsFn = netlinkx.LinkAddrs
+	}
+	if c.routesFn == nil {
+		c.routesFn = netlinkx.Routes
+	}
+	if c.routeReplaceDefaultFn == nil {
+		c.routeReplaceDefaultFn = netlinkx.RouteReplaceDefault
+	}
+	if c.linkIndexFn == nil {
+		c.linkIndexFn = netlinkx.LinkIndex
+	}
+	if c.conntrackListFn == nil {
+		c.conntrackListFn = netlinkx.ConntrackList
+	}
+	if c.conntrackDeleteFn == nil {
+		c.conntrackDeleteFn = netlinkx.ConntrackDeleteFlows
 	}
 	if c.adjtimexFn == nil {
 		c.adjtimexFn = unix.Adjtimex

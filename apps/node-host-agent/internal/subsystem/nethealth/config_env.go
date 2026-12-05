@@ -41,6 +41,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Client:      d.Client,
 		Census:      d.Census,
 		NodeName:    d.NodeName,
+		VarsDir:     d.VarsDir,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{
@@ -81,6 +82,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 			&cfg.orphanKubeProxyBackupDir, d.PathJoin("/var/lib/node-watchdog/backups")),
 		envx.StringKnob(envnames.EnvCiliumRuntimeConfig,
 			&cfg.ciliumRuntimeConfig, d.PathJoin(defaultCiliumRuntimeConfig)),
+		envx.BoolKnob(envnames.EnvNetlinkRouteGuard,
+			&cfg.NetlinkRouteGuard, false),
+		envx.BoolKnob(envnames.EnvNetlinkConntrack,
+			&cfg.NetlinkConntrack, false),
 	})
 	return cfg
 }

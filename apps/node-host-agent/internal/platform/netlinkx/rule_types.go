@@ -65,6 +65,10 @@ func IsProtectedKernelRule(rule Rule) bool {
 // through netlinkx without importing vishvananda/netlink directly.
 type Rule = netlink.Rule
 
+// Route aliases netlink.Route so subsystems inspect routing dumps
+// through netlinkx without duplicating netlink types.
+type Route = netlink.Route
+
 // RulePortRange aliases netlink.RulePortRange.
 type RulePortRange = netlink.RulePortRange
 

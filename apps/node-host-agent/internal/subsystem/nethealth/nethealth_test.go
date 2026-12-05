@@ -453,10 +453,14 @@ func TestApplyDefaultsZeroConfig(t *testing.T) {
 			c.tcpProbe != nil, c.ping != nil, c.probeHTTP != nil, c.unixGet != nil)
 	}
 	if c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
-		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil {
-		t.Fatalf("default netlink seam missing: rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v",
+		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil ||
+		c.routesFn == nil || c.routeReplaceDefaultFn == nil || c.linkIndexFn == nil ||
+		c.conntrackListFn == nil || c.conntrackDeleteFn == nil {
+		t.Fatalf("default netlink seam missing: rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
 			c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
-			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil)
+			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil,
+			c.routesFn != nil, c.routeReplaceDefaultFn != nil, c.linkIndexFn != nil,
+			c.conntrackListFn != nil, c.conntrackDeleteFn != nil)
 	}
 	if c.adjtimexFn == nil {
 		t.Fatal("adjtimexFn default missing")

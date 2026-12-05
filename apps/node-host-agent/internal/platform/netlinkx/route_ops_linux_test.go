@@ -5,6 +5,7 @@ package netlinkx
 
 import (
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -220,5 +221,52 @@ func TestRuleAddRefusesProtectedAndReservedTables(t *testing.T) {
 		if err := RuleAdd(1, tc.rule); err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("%s: RuleAdd = %v, want refusal error", tc.name, err)
 		}
+	}
+}
+
+func TestRouteReplaceDefaultRefusesProtectedTargets(t *testing.T) {
+	cases := []struct {
+		name  string
+		dev   string
+		src   net.IP
+		table int
+	}{
+		{"empty dev", "", net.ParseIP("10.0.0.1"), 100},
+		{"loopback dev", "lo", net.ParseIP("10.0.0.1"), 100},
+		{"zero ip", "neb1", net.IPv4zero, 100},
+		{"loopback ip", "neb1", net.ParseIP("127.0.0.1"), 100},
+		{"nil ip", "neb1", nil, 100},
+		{"ipv6 src", "neb1", net.ParseIP("fd00::1"), 100},
+	}
+	for _, tc := range cases {
+		if err := RouteReplaceDefault(1, tc.dev, tc.src, tc.table); err == nil {
+			t.Errorf("%s: RouteReplaceDefault(%q, %v, %d) = nil, want error", tc.name, tc.dev, tc.src, tc.table)
+		}
+	}
+}
+
+func TestRoutesAndLinkIndexSelf(t *testing.T) {
+	pid := os.Getpid()
+	idx, err := LinkIndex(pid, "lo")
+	if err != nil || idx <= 0 {
+		t.Fatalf("LinkIndex(%d, lo) = (%d, %v), want >0 nil", pid, idx, err)
+	}
+	missingIdx, err := LinkIndex(pid, "nonexistent-if-xyz")
+	if err != nil || missingIdx != 0 {
+		t.Fatalf("LinkIndex(%d, nonexistent) = (%d, %v), want (0, nil)", pid, missingIdx, err)
+	}
+	routes, err := Routes(pid)
+	if err != nil {
+		t.Fatalf("Routes(%d): %v", pid, err)
+	}
+	foundLocal := false
+	for _, r := range routes {
+		if r.Table == unix.RT_TABLE_LOCAL {
+			foundLocal = true
+			break
+		}
+	}
+	if !foundLocal {
+		t.Fatalf("Routes(%d) missing RT_TABLE_LOCAL (255) entries; got %d routes", pid, len(routes))
 	}
 }

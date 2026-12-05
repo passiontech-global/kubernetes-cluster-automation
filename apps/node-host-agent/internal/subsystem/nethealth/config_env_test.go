@@ -78,6 +78,12 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.ciliumRuntimeConfig != "/host/run/cilium/state/agent-runtime-config.json" {
 		t.Fatalf("ciliumRuntimeConfig = %q", cfg.ciliumRuntimeConfig)
 	}
+	if cfg.NetlinkRouteGuard {
+		t.Fatal("NetlinkRouteGuard defaulted true, want false (canary opt-in)")
+	}
+	if cfg.NetlinkConntrack {
+		t.Fatal("NetlinkConntrack defaulted true, want false (canary opt-in)")
+	}
 }
 
 // TestConfigFromEnvOverrides sets every knob and verifies env wins,
@@ -140,8 +146,10 @@ func TestConfigFromEnvStandalonePaths(t *testing.T) {
 	t.Setenv(envnames.EnvOrphanKubeProxyCleanup, "true")
 	t.Setenv(envnames.EnvOrphanKubeProxyBackupDir, "/tmp/backups")
 	t.Setenv(envnames.EnvCiliumRuntimeConfig, "/tmp/cilium.json")
+	t.Setenv(envnames.EnvNetlinkRouteGuard, "true")
+	t.Setenv(envnames.EnvNetlinkConntrack, "true")
 	cfg2 := ConfigFromEnv(EnvDeps{HostRoot: "/"})
-	if !cfg2.orphanKubeProxyCleanupEnabled || cfg2.orphanKubeProxyBackupDir != "/tmp/backups" || cfg2.ciliumRuntimeConfig != "/tmp/cilium.json" {
+	if !cfg2.orphanKubeProxyCleanupEnabled || cfg2.orphanKubeProxyBackupDir != "/tmp/backups" || cfg2.ciliumRuntimeConfig != "/tmp/cilium.json" || !cfg2.NetlinkRouteGuard || !cfg2.NetlinkConntrack {
 		t.Fatalf("env overrides failed: %+v", cfg2)
 	}
 }

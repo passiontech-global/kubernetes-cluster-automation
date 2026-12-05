@@ -3,11 +3,15 @@ package nethealth
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -157,6 +161,25 @@ const conntrackFlushCooldown = 15 * time.Minute
 // the stale NAT tuples the inserts were colliding with. Same
 // best-effort contract as flushStaleUDPConntrack: runHostCmd seam,
 // a missing conntrack binary logs and moves on.
+func (n *NetHealth) netlinkConntrackEnabled() bool {
+	return n.watchdogConf().NetlinkConntrackActive(n.cfg.NetlinkConntrack)
+}
+
+func (n *NetHealth) deleteSelectedConntrack(pid int, flows []netlinkx.ConntrackFlow) (int, error) {
+	if len(flows) == 0 {
+		return 0, nil
+	}
+	return n.cfg.conntrackDeleteFn(pid, flows)
+}
+
+func (n *NetHealth) flushConntrackFilter(pid int, filter PressureFlowFilter) (int, error) {
+	flows, err := n.cfg.conntrackListFn(pid)
+	if err != nil {
+		return 0, err
+	}
+	return n.deleteSelectedConntrack(pid, SelectPressureFlows(flows, filter))
+}
+
 func (n *NetHealth) flushStaleUDPConntrackAll(ctx context.Context, check string) {
 	if n.holdEmergencyHeal(ctx) {
 		n.state.SuspectLog(check,
@@ -166,6 +189,20 @@ func (n *NetHealth) flushStaleUDPConntrackAll(ctx context.Context, check string)
 	if !n.state.RateTrySpend("last-conntrack-flush", conntrackFlushCooldown) {
 		logger().Debug("conntrack udp flush skipped — cooldown (last-conntrack-flush <" +
 			conntrackFlushCooldown.String() + ")")
+		return
+	}
+	if n.netlinkConntrackEnabled() {
+		deleted, err := n.flushConntrackFilter(1, PressureFlowFilter{Proto: unix.IPPROTO_UDP})
+		if err != nil {
+			n.state.AppendLog(fmt.Sprintf("conntrack udp flush skipped: %v (netlink)", err))
+			return
+		}
+		if deleted == 0 {
+			n.state.AppendLog("conntrack udp flush skipped: 0 entries matched (netlink)")
+			return
+		}
+		n.actions.WithLabelValues(check, "flush_udp").Inc()
+		n.state.AppendLog("ACTION: flushed all stale udp conntrack entries")
 		return
 	}
 	// runHostCmd (nsenter -t 1 -n) runs the container-shipped
@@ -210,11 +247,14 @@ func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, 
 			"suspect: conntrack nebula-peer flush held during cluster maintenance", suspectLogCadence)
 		return
 	}
-	port := n.cfg.Watchdog.NebulaPort
-	if port <= 0 {
-		port = 45670
+	port := 45670
+	if wd := n.watchdogConf(); wd != nil && wd.NebulaPort > 0 {
+		port = wd.NebulaPort
 	}
 	dport := strconv.Itoa(port)
+	useNetlink := n.netlinkConntrackEnabled()
+	var cachedFlows []netlinkx.ConntrackFlow
+	flowsLoaded := false
 	seen := map[string]bool{}
 	for _, p := range peers {
 		p = strings.TrimSpace(p)
@@ -223,6 +263,40 @@ func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, 
 		}
 		seen[p] = true
 		if !n.state.RateTrySpend("last-conntrack-nebula-peer-"+sanitizeConntrackPeerKey(p), conntrackFlushCooldown) {
+			continue
+		}
+		if useNetlink {
+			peerIP := net.ParseIP(p)
+			if peerIP == nil {
+				n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: invalid peer IP", p))
+				continue
+			}
+			if !flowsLoaded {
+				flows, err := n.cfg.conntrackListFn(1)
+				if err != nil {
+					n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: %v (netlink)", p, err))
+					return
+				}
+				cachedFlows = flows
+				flowsLoaded = true
+			}
+			matches := SelectPressureFlows(cachedFlows, PressureFlowFilter{
+				Proto:   unix.IPPROTO_UDP,
+				DstPort: uint16(port),
+				PeerIPs: []net.IP{peerIP},
+			})
+			deleted, err := n.deleteSelectedConntrack(1, matches)
+			if err != nil {
+				n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: %v (netlink)", p, err))
+				continue
+			}
+			if deleted == 0 {
+				n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: 0 entries matched (netlink)", p))
+				continue
+			}
+			n.actions.WithLabelValues(check, "flush_peer").Inc()
+			n.state.AppendLog(fmt.Sprintf(
+				"ACTION: flushed stale udp/%d conntrack entries for peer %s", port, p))
 			continue
 		}
 		// Both tuple directions must go: `-d <peer>` evicts flows WE
@@ -267,6 +341,20 @@ func (n *NetHealth) flushStaleUDPConntrack(ctx context.Context, check string) {
 			conntrackFlushCooldown.String() + ")")
 		return
 	}
+	if n.netlinkConntrackEnabled() {
+		deleted, err := n.flushConntrackFilter(1, PressureFlowFilter{Proto: unix.IPPROTO_UDP, DstPort: 53})
+		if err != nil {
+			n.state.AppendLog(fmt.Sprintf("conntrack udp/53 flush skipped: %v (netlink)", err))
+			return
+		}
+		if deleted == 0 {
+			n.state.AppendLog("conntrack udp/53 flush skipped: 0 entries matched (netlink)")
+			return
+		}
+		n.actions.WithLabelValues(check, "flush").Inc()
+		n.state.AppendLog("ACTION: flushed stale udp/53 conntrack entries")
+		return
+	}
 	// runHostCmd (nsenter -t 1 -n) runs the container-shipped
 	// conntrack-tools binary directly against the host network
 	// namespace's netfilter conntrack table.
@@ -296,6 +384,44 @@ func (n *NetHealth) flushUnrepliedUDPConntrack(ctx context.Context, check string
 	if !n.state.RateTrySpend("last-conntrack-unreplied-flush", conntrackFlushCooldown) {
 		logger().Debug("conntrack unreplied udp flush skipped — cooldown (last-conntrack-unreplied-flush <" +
 			conntrackFlushCooldown.String() + ")")
+		return
+	}
+	if n.netlinkConntrackEnabled() {
+		flows, err := n.cfg.conntrackListFn(1)
+		if err != nil {
+			n.state.AppendLog(fmt.Sprintf("conntrack unreplied udp flush skipped: %v (netlink)", err))
+			return
+		}
+		allUnreplied := SelectPressureFlows(flows, PressureFlowFilter{
+			Proto:         unix.IPPROTO_UDP,
+			UnrepliedOnly: true,
+		})
+		var dnsUnreplied, otherUnreplied []netlinkx.ConntrackFlow
+		for _, fl := range allUnreplied {
+			if fl.Forward.DstPort == 53 {
+				dnsUnreplied = append(dnsUnreplied, fl)
+			} else {
+				otherUnreplied = append(otherUnreplied, fl)
+			}
+		}
+		flushed := false
+		for _, batch := range [][]netlinkx.ConntrackFlow{dnsUnreplied, otherUnreplied} {
+			if len(batch) == 0 {
+				continue
+			}
+			deleted, derr := n.deleteSelectedConntrack(1, batch)
+			if derr != nil {
+				n.state.AppendLog(fmt.Sprintf("conntrack unreplied udp flush skipped: %v (netlink)", derr))
+				continue
+			}
+			if deleted > 0 {
+				flushed = true
+				n.actions.WithLabelValues(check, "flush_unreplied").Inc()
+			}
+		}
+		if flushed {
+			n.state.AppendLog("ACTION: flushed unreplied udp conntrack entries")
+		}
 		return
 	}
 	// runHostCmd (nsenter -t 1 -n) runs the container-shipped

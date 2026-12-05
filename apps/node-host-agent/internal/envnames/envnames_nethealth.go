@@ -19,4 +19,6 @@ const (
 	EnvOrphanKubeProxyCleanup   = "NODE_HOST_AGENT_ORPHAN_KUBEPROXY_CLEANUP"
 	EnvOrphanKubeProxyBackupDir = "NODE_HOST_AGENT_ORPHAN_KUBEPROXY_BACKUP_DIR"
 	EnvCiliumRuntimeConfig      = "NODE_HOST_AGENT_CILIUM_RUNTIME_CONFIG"
+	EnvNetlinkRouteGuard        = "NODE_HOST_AGENT_NETLINK_ROUTEGUARD"
+	EnvNetlinkConntrack         = "NODE_HOST_AGENT_NETLINK_CONNTRACK"
 )
