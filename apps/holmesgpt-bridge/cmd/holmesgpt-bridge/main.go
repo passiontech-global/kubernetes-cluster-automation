@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -95,28 +96,13 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func installBinary(dir string, stdout io.Writer) error {
-	exe, err := os.Executable()
-	if err != nil {
+	aliases := []string{"search_runbook", "search-runbook"}
+	if err := fsx.InstallMultiCall(dir, "holmesgpt-bridge", aliases, 0o755); err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(exe)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	for _, name := range []string{"holmesgpt-bridge", "search_runbook", "search-runbook"} {
-		dst := filepath.Join(dir, name)
-		if err := fsx.WriteFile(dst, raw, fsx.Opts{
-			Mode: 0o755,
-			Stage: func(d string) (*os.File, error) {
-				return os.CreateTemp(d, "."+name+"-*.tmp")
-			},
-		}); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(stdout, "installed %s\n", dst)
+	_, _ = fmt.Fprintf(stdout, "installed %s\n", filepath.Join(dir, "holmesgpt-bridge"))
+	for _, alias := range aliases {
+		_, _ = fmt.Fprintf(stdout, "installed %s -> %s\n", filepath.Join(dir, alias), "holmesgpt-bridge")
 	}
 	return nil
 }
@@ -158,18 +144,20 @@ func runCLI(argv []string, stdout, stderr io.Writer) (int, bool) {
 }
 
 func main() {
-	_ = logx.For("holmesgpt-bridge")
-
 	code, serve := runCLI(os.Args, os.Stdout, os.Stderr)
 	if !serve {
 		os.Exit(code)
 	}
+
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	log := logx.For("holmesgpt-bridge")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	cfg := bridge.ConfigFromEnv()
 	if err := bridge.Run(ctx, cfg); err != nil {
+		log.Error("holmesgpt-bridge exited with error", "error", err)
 		fmt.Fprintf(os.Stderr, "holmesgpt-bridge: %v\n", err)
 		os.Exit(1)
 	}

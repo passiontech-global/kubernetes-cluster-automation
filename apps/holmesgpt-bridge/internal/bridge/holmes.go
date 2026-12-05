@@ -1,0 +1,188 @@
+// holmes.go — HolmesGPT /api/chat client, 429 cooldown circuit breaker, and
+// queued investigation worker processing.
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
+)
+
+const maxRateLimitCooldownSec = 3600.0
+
+func (b *Bridge) activeRateLimit() (time.Duration, time.Time) {
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rateLimitedUntil.After(now) {
+		return b.rateLimitedUntil.Sub(now), b.rateLimitedUntil
+	}
+	return 0, time.Time{}
+}
+
+func (b *Bridge) openRateLimitCooldown(retryAfter time.Duration) (time.Duration, time.Time) {
+	now := b.now()
+	cooldown := b.cfg.RateLimitCooldown
+	if retryAfter > 0 {
+		maxCap := time.Duration(maxRateLimitCooldownSec * float64(time.Second))
+		ra := min(retryAfter, maxCap)
+		if ra > cooldown {
+			cooldown = ra
+		}
+	}
+	var until time.Time
+	if cooldown > 0 {
+		until = now.Add(cooldown)
+		b.mu.Lock()
+		if until.After(b.rateLimitedUntil) {
+			b.rateLimitedUntil = until
+		}
+		until = b.rateLimitedUntil
+		b.mu.Unlock()
+	} else {
+		b.mu.Lock()
+		if b.rateLimitedUntil.After(now) {
+			until = b.rateLimitedUntil
+		}
+		b.mu.Unlock()
+	}
+	return cooldown, until
+}
+
+func (b *Bridge) callHolmes(ctx context.Context, prompt string) (string, error) {
+	payload, _ := json.Marshal(map[string]string{"ask": prompt})
+	reqCtx, cancel := context.WithTimeout(ctx, b.cfg.HolmesTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, b.cfg.HolmesURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", httpx.StripURLError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return "", httpx.StripURLError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _, err := httpx.ReadBounded(resp.Body, 4<<20)
+	if err != nil {
+		return "", err
+	}
+	text := string(raw)
+	if resp.StatusCode >= 400 {
+		ra := parseRetryAfterHeader(resp.Header, b.now())
+		detail := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(text), 200))
+		if resp.StatusCode == http.StatusTooManyRequests || httpx.IsRateLimitMessage(text) {
+			return "", &RateLimitError{Msg: detail, RetryAfter: ra}
+		}
+		return "", errors.New(detail)
+	}
+	var parsed struct {
+		Analysis string `json:"analysis"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	analysis := strings.TrimSpace(parsed.Analysis)
+	if analysis == "" {
+		return "", errors.New("holmes response missing non-empty 'analysis'")
+	}
+	return analysis, nil
+}
+
+func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
+	b.incInvestigation(job.Source, "rate_limited")
+	b.shortenDedupToCooldown(job.DedupKeys, cooldownUntil)
+	if isCriticalOrErrorSeverity(job.Severity) {
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
+		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+			b.incInvestigation(job.Source, "telegram_error")
+			logx.For("holmesgpt-bridge").Warn("telegram fallback delivery failed during rate-limit cooldown",
+				"source", job.Source,
+				"title", job.Title,
+				"error", RedactSensitiveText(serr.Error()),
+			)
+		}
+	}
+}
+
+// ProcessJob investigates a queued webhook job via HolmesGPT and sends Telegram RCA.
+func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
+	log := logx.For("holmesgpt-bridge")
+
+	if rem, until := b.activeRateLimit(); rem > 0 {
+		b.handleHolmesRateLimited(ctx, job, until, fmt.Sprintf("rate limit cooldown active (%s remaining)", rem.Round(time.Second)))
+		return
+	}
+
+	if b.cfg.MinInvestigationInterval > 0 {
+		b.mu.Lock()
+		lastCall := b.lastHolmesCallAt
+		b.mu.Unlock()
+		if !lastCall.IsZero() {
+			if wait := b.cfg.MinInvestigationInterval - b.now().Sub(lastCall); wait > 0 {
+				if err := sleepWithContext(ctx, wait); err != nil {
+					return
+				}
+			}
+		}
+		if rem, until := b.activeRateLimit(); rem > 0 {
+			b.handleHolmesRateLimited(ctx, job, until, fmt.Sprintf("rate limit cooldown active (%s remaining)", rem.Round(time.Second)))
+			return
+		}
+	}
+
+	analysis, err := b.callHolmes(ctx, RedactSensitiveText(job.Prompt))
+	b.mu.Lock()
+	b.lastHolmesCallAt = b.now()
+	b.mu.Unlock()
+
+	if err != nil {
+		var rlErr *RateLimitError
+		if errors.As(err, &rlErr) {
+			cooldown, until := b.openRateLimitCooldown(rlErr.RetryAfter)
+			log.Warn("holmesgpt rate limited; cooldown active",
+				"source", job.Source,
+				"cooldown", cooldown.String(),
+				"detail", RedactSensitiveText(rlErr.Error()),
+			)
+			b.handleHolmesRateLimited(ctx, job, until, rlErr.Error())
+			return
+		}
+		b.incInvestigation(job.Source, "error")
+		log.Warn("holmesgpt investigation failed",
+			"source", job.Source,
+			"title", job.Title,
+			"error", RedactSensitiveText(err.Error()),
+		)
+		fallbackBody := buildFallbackBody(err.Error(), job.FallbackSummary)
+		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+			b.incInvestigation(job.Source, "telegram_error")
+			log.Warn("telegram error-fallback delivery failed",
+				"source", job.Source,
+				"title", job.Title,
+				"error", RedactSensitiveText(serr.Error()),
+			)
+		}
+		return
+	}
+
+	redactedAnalysis := RedactSensitiveText(analysis)
+	if serr := b.sendTelegramWithFallback(ctx, job.Title, redactedAnalysis, false); serr != nil {
+		b.incInvestigation(job.Source, "telegram_error")
+		log.Warn("telegram delivery failed",
+			"source", job.Source,
+			"title", job.Title,
+			"error", RedactSensitiveText(serr.Error()),
+		)
+		return
+	}
+	b.incInvestigation(job.Source, "ok")
+}

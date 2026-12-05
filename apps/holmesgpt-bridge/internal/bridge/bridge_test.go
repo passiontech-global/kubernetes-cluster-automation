@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -540,8 +541,11 @@ func TestRunStartupWarningAndSeparateMetricsPort(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run returned error on clean shutdown: %v", err)
 	}
-	if !strings.Contains(logBuf.String(), "WEBHOOK_AUTH_TOKEN is unset") {
-		t.Fatalf("expected startup warning when WEBHOOK_AUTH_TOKEN is unset, got logs:\n%s", logBuf.String())
+	if !strings.Contains(logBuf.String(), "WEBHOOK_AUTH_TOKEN is unset") ||
+		!strings.Contains(logBuf.String(), "webhook server started") ||
+		!strings.Contains(logBuf.String(), "metrics server started") ||
+		!strings.Contains(logBuf.String(), "shutting down bridge servers") {
+		t.Fatalf("expected structured startup/shutdown logs when WEBHOOK_AUTH_TOKEN is unset, got logs:\n%s", logBuf.String())
 	}
 }
 
@@ -555,7 +559,7 @@ func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
 		IgnoredAlertnames: map[string]bool{},
 	}
 	b := New(cfg, &http.Client{Timeout: time.Second})
-	b.maxDedupEntries = 3
+	b.dedup.setMaxEntries(3)
 	mux := b.ServeMux()
 
 	// 1. Concurrent HA Alertmanager burst: exactly 1 queued, remaining deduplicated.
@@ -621,11 +625,9 @@ func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
 			strings.NewReader(fmt.Sprintf(`{"alerts":[{"status":"firing","fingerprint":%q,"labels":{"alertname":"A","severity":"warning"}}]}`, fp)))
 		mux.ServeHTTP(rec, req)
 	}
-	b.mu.Lock()
-	dedupLen := len(b.dedup)
-	b.mu.Unlock()
+	dedupLen := b.dedup.len()
 	if dedupLen > 3 {
-		t.Fatalf("dedup map exceeded bounded cap 3: got %d", dedupLen)
+		t.Fatalf("dedup cache exceeded bounded cap 3: got %d", dedupLen)
 	}
 }
 
@@ -909,5 +911,138 @@ func TestHandleWebhookOversizedBodyReturns413(t *testing.T) {
 	bUnauth.ServeMux().ServeHTTP(recUnauth, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", bytes.NewReader(oversized)))
 	if recUnauth.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 Request Entity Too Large for unauthenticated oversized body, got %d %s", recUnauth.Code, recUnauth.Body.String())
+	}
+}
+
+func TestFormatTelegramHTMLSinglePassLongBlocksAndUTF16(t *testing.T) {
+	// 1. Multi-block markdown exceeding 4096 UTF-16 units keeps leading blocks,
+	// truncates the overflowing <pre><code> block cleanly with valid closing tags,
+	// and drops trailing blocks entirely.
+	var sb strings.Builder
+	sb.WriteString("1. Root Cause Analysis (RCA)\n")
+	sb.WriteString("Pod **api-server** failed with `OOMKilled` & `<err>`.\n\n")
+	sb.WriteString("2. Suspected Commit / Live Drift\n")
+	sb.WriteString("> Drift detected on [commit abc](https://example.com/commit/abc?x=1&y=2)\n\n")
+	sb.WriteString("3. Matched Runbook Section\n")
+	sb.WriteString("- Section 3.1 Memory Guard\n\n")
+	sb.WriteString("4. Suggested Manual Rollback Commands\n")
+	sb.WriteString("```\n")
+	for i := range 180 {
+		fmt.Fprintf(&sb, "kubectl -n prod logs pod-%03d --previous # 🔥 & <check>\n", i)
+	}
+	sb.WriteString("```\n\n")
+	sb.WriteString("### Trailing Dropped Section\nShould never appear in truncated output\n")
+
+	out := FormatTelegramHTML("NodePressure", "production", sb.String(), false)
+	if u := UTF16Len(out); u > telegramMaxUTF16 {
+		t.Fatalf("FormatTelegramHTML exceeded 4096 UTF-16 units: got %d", u)
+	}
+	if !strings.Contains(out, "<b>1. Root Cause Analysis (RCA)</b>") ||
+		!strings.Contains(out, "<b>4. Suggested Manual Rollback Commands</b>") {
+		t.Fatalf("expected leading sections to be preserved:\n%s", out)
+	}
+	if strings.Contains(out, "Trailing Dropped Section") {
+		t.Fatalf("expected trailing block after overflowing code block to be dropped:\n%s", out)
+	}
+	if strings.Count(out, "<pre><code>") != 1 || strings.Count(out, "</code></pre>") != 1 {
+		t.Fatalf("expected cleanly closed <pre><code>...</code></pre> block:\n%s", out)
+	}
+	if !strings.HasSuffix(out, "\n…") {
+		t.Fatalf("expected truncation ellipsis suffix, got tail %q", out[max(0, len(out)-20):])
+	}
+
+	// 2. Surrogate-pair heavy input + inline links & entities must never split
+	// UTF-16 surrogate pairs, HTML tags, or HTML entities.
+	emojiLine := strings.Repeat("🔥 **alert** & `cmd` [runbook](https://example.com/a?b=1&c=2) ", 250)
+	outEmoji := FormatTelegramHTML("🔥 EmojiTitle 🔥", "prod-eu", emojiLine, true)
+	if u := UTF16Len(outEmoji); u > telegramMaxUTF16 {
+		t.Fatalf("surrogate-heavy FormatTelegramHTML exceeded 4096 UTF-16 units: got %d", u)
+	}
+	if strings.Count(outEmoji, "<a ") != strings.Count(outEmoji, "</a>") ||
+		strings.Count(outEmoji, "<b>") != strings.Count(outEmoji, "</b>") ||
+		strings.Count(outEmoji, "<code>") != strings.Count(outEmoji, "</code>") {
+		t.Fatalf("mismatched HTML tags in truncated output:\n%s", outEmoji)
+	}
+	// Verify no broken trailing entity fragment before "\n…".
+	trimmed := strings.TrimSuffix(outEmoji, "\n…")
+	if lastAmp := strings.LastIndexByte(trimmed, '&'); lastAmp >= 0 {
+		tail := trimmed[lastAmp:]
+		if !strings.Contains(tail, ";") {
+			t.Fatalf("truncated output broke an HTML entity: tail=%q", tail)
+		}
+	}
+
+	// 3. Blockquote-heavy body overflowing mid-blockquote closes </blockquote> cleanly.
+	var quoteBody strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&quoteBody, "> diagnostic line %03d with <tag> & details\n", i)
+	}
+	outQuote := FormatTelegramHTML("QuoteOverflow", "prod", quoteBody.String(), false)
+	if u := UTF16Len(outQuote); u > telegramMaxUTF16 {
+		t.Fatalf("quote FormatTelegramHTML exceeded 4096 UTF-16 units: got %d", u)
+	}
+	if strings.Count(outQuote, "<blockquote>") != 1 || strings.Count(outQuote, "</blockquote>") != 1 {
+		t.Fatalf("expected balanced <blockquote>...</blockquote>:\n%s", outQuote)
+	}
+
+	// 4. Short body matches MarkdownToTelegramHTML output verbatim.
+	shortMD := "1. Root Cause Analysis (RCA)\nAll good\n```\necho ok\n```"
+	shortOut := FormatTelegramHTML("Short", "prod", shortMD, false)
+	if !strings.Contains(shortOut, MarkdownToTelegramHTML(shortMD)) {
+		t.Fatalf("short FormatTelegramHTML diverged from MarkdownToTelegramHTML:\n%s", shortOut)
+	}
+}
+
+func TestDedupCacheTimedSeenSetEdgeCases(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	var cache dedupCache
+	cache.configure(30*time.Minute, 2)
+
+	// 1. Batch deduplication inside a single Alertmanager payload.
+	freshIdx, keys, ts := cache.reserveMany([]string{"k1", "k1", "k2"}, now)
+	if len(freshIdx) != 2 || len(keys) != 2 || keys[0] != "k1" || keys[1] != "k2" {
+		t.Fatalf("unexpected reserveMany result: idx=%v keys=%v", freshIdx, keys)
+	}
+
+	// 2. Shorten k1 to 60s, then force capacity eviction of k1 by inserting k3 & k4.
+	cache.shorten([]string{"k1"}, now.Add(60*time.Second), now)
+	_, _, _ = cache.reserveMany([]string{"k3", "k4"}, now.Add(5*time.Second))
+	if cache.len() > 2 {
+		t.Fatalf("expected bounded len <= 2, got %d", cache.len())
+	}
+
+	// 3. Stale rollback timestamp must NOT evict newer reservation.
+	ok, tsNew := cache.reserveOne("k4", now.Add(35*time.Minute))
+	if !ok {
+		t.Fatal("expected k4 to be fresh after DedupTTL elapsed")
+	}
+	cache.rollback([]string{"k4"}, ts) // old ts != tsNew
+	if okDup, _ := cache.reserveOne("k4", now.Add(35*time.Minute+time.Second)); okDup {
+		t.Fatal("stale rollback deleted newer reservation for k4")
+	}
+	// Matching rollback removes k4 cleanly.
+	cache.rollback([]string{"k4"}, tsNew)
+	if okRetry, _ := cache.reserveOne("k4", now.Add(35*time.Minute+time.Second)); !okRetry {
+		t.Fatal("matching rollback should allow immediate retry of k4")
+	}
+
+	// 4. Non-rate-limit HTTP 500 error body containing "14290" or "429ms" must not trigger RateLimitError.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("query id 14290 failed after 429ms"))
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		HolmesURL:     srv.URL,
+		HolmesTimeout: 5 * time.Second,
+	}, srv.Client())
+	_, err := b.callHolmes(t.Context(), "test")
+	if err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+	var rlErr *RateLimitError
+	if errors.As(err, &rlErr) {
+		t.Fatalf("non-429 substring triggered RateLimitError: %v", err)
 	}
 }

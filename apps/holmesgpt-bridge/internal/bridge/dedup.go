@@ -1,0 +1,256 @@
+// dedup.go — atomic bounded TTL alert/event deduplication backed by
+// libs/hostkit/ledger.TimedSeenSet, with queue-full rollback and 429 cooldown
+// TTL shortening.
+package bridge
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
+)
+
+const defaultMaxDedupEntries = ledger.DefaultMaxEntries
+
+// dedupCache wraps ledger.TimedSeenSet to preserve atomic batch check-and-reserve,
+// queue-full reservation rollback, bounded capacity, and per-key shortened TTLs
+// when HolmesGPT returns HTTP 429 cooldowns.
+type dedupCache struct {
+	mu          sync.Mutex
+	ttl         time.Duration
+	seen        ledger.TimedSeenSet
+	shortExpiry map[string]time.Time
+}
+
+func (d *dedupCache) configure(ttl time.Duration, maxEntries int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ttl = ttl
+	d.seen.SetTTL(ttl)
+	d.seen.SetMaxEntries(maxEntries)
+}
+
+func (d *dedupCache) setMaxEntries(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.seen.SetMaxEntries(n)
+	d.gcShortMissingLocked()
+}
+
+func (d *dedupCache) len() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return 0
+	}
+	return d.seen.Len()
+}
+
+func (d *dedupCache) pruneAndLen(now time.Time) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return 0
+	}
+	now = now.Round(0)
+	d.pruneShortExpiredLocked(now)
+	d.seen.PruneExpired(now, d.ttl)
+	d.gcShortMissingLocked()
+	return d.seen.Len()
+}
+
+func (d *dedupCache) pruneShortExpiredLocked(now time.Time) {
+	for k, exp := range d.shortExpiry {
+		if !exp.After(now) {
+			d.seen.Forget(k)
+			delete(d.shortExpiry, k)
+		}
+	}
+}
+
+func (d *dedupCache) gcShortMissingLocked() {
+	for k := range d.shortExpiry {
+		if !d.seen.Has(k) {
+			delete(d.shortExpiry, k)
+		}
+	}
+}
+
+func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, reservedKeys []string, reservedAt time.Time) {
+	if len(keys) == 0 {
+		return nil, nil, time.Time{}
+	}
+	now = now.Round(0)
+	seenBatch := make(map[string]bool, len(keys))
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return nil, nil, time.Time{}
+	}
+	d.pruneShortExpiredLocked(now)
+	for i, k := range keys {
+		if seenBatch[k] {
+			continue
+		}
+		seenBatch[k] = true
+		if d.seen.AddWithPrune(k, now) {
+			freshIdx = append(freshIdx, i)
+			reservedKeys = append(reservedKeys, k)
+		}
+	}
+	d.gcShortMissingLocked()
+	if len(reservedKeys) == 0 {
+		return nil, nil, time.Time{}
+	}
+	return freshIdx, reservedKeys, now
+}
+
+func (d *dedupCache) reserveOne(key string, now time.Time) (bool, time.Time) {
+	now = now.Round(0)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return true, time.Time{}
+	}
+	d.pruneShortExpiredLocked(now)
+	added := d.seen.AddWithPrune(key, now)
+	d.gcShortMissingLocked()
+	if !added {
+		return false, time.Time{}
+	}
+	return true, now
+}
+
+func (d *dedupCache) rollback(keys []string, reservedAt time.Time) {
+	if len(keys) == 0 || reservedAt.IsZero() {
+		return
+	}
+	reservedAt = reservedAt.Round(0)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return
+	}
+	for _, k := range keys {
+		if cur, ok := d.seen.At(k); ok && cur.Equal(reservedAt) {
+			d.seen.Forget(k)
+			delete(d.shortExpiry, k)
+		}
+	}
+}
+
+func (d *dedupCache) shorten(keys []string, cooldownUntil, now time.Time) {
+	if len(keys) == 0 {
+		return
+	}
+	now = now.Round(0)
+	cooldownUntil = cooldownUntil.Round(0)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return
+	}
+	for _, k := range keys {
+		addedAt, ok := d.seen.At(k)
+		if !ok {
+			continue
+		}
+		if !cooldownUntil.After(now) {
+			d.seen.Forget(k)
+			delete(d.shortExpiry, k)
+			continue
+		}
+		normalExp := addedAt.Add(d.ttl)
+		if cooldownUntil.Before(normalExp) {
+			if curShort, hasShort := d.shortExpiry[k]; !hasShort || curShort.After(cooldownUntil) {
+				if d.shortExpiry == nil {
+					d.shortExpiry = map[string]time.Time{}
+				}
+				d.shortExpiry[k] = cooldownUntil
+			}
+		}
+	}
+}
+
+func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any) (fresh []map[string]any, reservedKeys []string, reservedAt time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		seenBatch := make(map[string]bool, len(kept))
+		for _, a := range kept {
+			k := AlertmanagerDedupKey(a)
+			if seenBatch[k] {
+				continue
+			}
+			seenBatch[k] = true
+			fresh = append(fresh, a)
+			reservedKeys = append(reservedKeys, k)
+		}
+		return fresh, reservedKeys, time.Time{}
+	}
+
+	keys := make([]string, len(kept))
+	for i, a := range kept {
+		keys[i] = AlertmanagerDedupKey(a)
+	}
+	freshIdx, reservedKeys, reservedAt := b.dedup.reserveMany(keys, b.now())
+	if len(freshIdx) == 0 {
+		return nil, nil, time.Time{}
+	}
+	fresh = make([]map[string]any, 0, len(freshIdx))
+	for _, idx := range freshIdx {
+		fresh = append(fresh, kept[idx])
+	}
+	return fresh, reservedKeys, reservedAt
+}
+
+func (b *Bridge) reserveFluxKey(key string) (reserved bool, reservedAt time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		return true, time.Time{}
+	}
+	return b.dedup.reserveOne(key, b.now())
+}
+
+func (b *Bridge) rollbackDedup(keys []string, reservedAt time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		return
+	}
+	b.dedup.rollback(keys, reservedAt)
+}
+
+func (b *Bridge) shortenDedupToCooldown(keys []string, cooldownUntil time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		return
+	}
+	b.dedup.shorten(keys, cooldownUntil, b.now())
+}
+
+// AlertmanagerDedupKey returns fingerprint or canonical sorted-labels hash key.
+func AlertmanagerDedupKey(alert map[string]any) string {
+	if fp := strings.TrimSpace(strVal(alert["fingerprint"])); fp != "" {
+		return "am:fp:" + fp
+	}
+	labels, _ := alert["labels"].(map[string]any)
+	strMap := make(map[string]string, len(labels))
+	for k, v := range labels {
+		strMap[k] = strVal(v)
+	}
+	canon, _ := json.Marshal(strMap) // Go encoding/json sorts map keys deterministically
+	sum := sha256.Sum256(canon)
+	return fmt.Sprintf("am:labels:%s:%s", strVal(labels["alertname"]), hex.EncodeToString(sum[:])[:16])
+}
+
+// FluxDedupKey returns flux:<kind>:<ns>:<name>:<reason>.
+func FluxDedupKey(ev map[string]any) string {
+	involved, _ := ev["involvedObject"].(map[string]any)
+	return fmt.Sprintf("flux:%s:%s:%s:%s",
+		strVal(involved["kind"]),
+		strVal(involved["namespace"]),
+		strVal(involved["name"]),
+		strVal(ev["reason"]),
+	)
+}

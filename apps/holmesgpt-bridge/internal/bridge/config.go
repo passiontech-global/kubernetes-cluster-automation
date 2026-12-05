@@ -1,0 +1,98 @@
+// config.go — environment-driven configuration for holmesgpt-bridge.
+package bridge
+
+import (
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+)
+
+// Config holds all bridge runtime configuration.
+type Config struct {
+	Host                     string
+	Port                     int
+	MetricsPort              string
+	WebhookAuthToken         string
+	ClusterName              string
+	TelegramChatID           string
+	TelegramThreadID         string
+	TelegramBotToken         string
+	TelegramAPIBase          string
+	HolmesURL                string
+	HolmesTimeout            time.Duration
+	DedupTTL                 time.Duration
+	QueueMaxSize             int
+	MinInvestigationInterval time.Duration
+	RateLimitCooldown        time.Duration
+	TelegramMinInterval      time.Duration
+	TelegramMaxRetryAfter    time.Duration
+	IgnoredAlertnames        map[string]bool
+	MinSeverity              string
+}
+
+// ConfigFromEnv populates Config from standard holmes-alert-bridge env vars.
+func ConfigFromEnv() Config {
+	host := envx.String("HOST", "0.0.0.0")
+	port := envx.Int("PORT", 8080)
+	metricsPort := strings.TrimSpace(envx.String("METRICS_PORT", ""))
+	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
+	cluster := strings.TrimSpace(envx.String("CLUSTER_NAME", "nonprod"))
+	if cluster == "" {
+		cluster = "nonprod"
+	}
+	chatID := strings.TrimSpace(envx.String("TELEGRAM_CHAT_ID", "-1002344134363"))
+	threadID := strings.TrimSpace(envx.String("TELEGRAM_THREAD_ID", "109"))
+	botToken := strings.TrimSpace(envx.String("TELEGRAM_BOT_TOKEN", ""))
+	tgBase := strings.TrimRight(envx.String("TELEGRAM_API_BASE", "https://api.telegram.org"), "/")
+	holmesURL := strings.TrimSpace(envx.String("HOLMES_URL", "http://holmesgpt-holmes.holmesgpt.svc.cluster.local/api/chat"))
+
+	holmesTimeoutSec := max(5, envx.Int("HOLMES_TIMEOUT_SEC", 90))
+	dedupTTLSec := max(0, envx.Int("DEDUP_TTL_SEC", 1800))
+	queueSize := max(1, envx.Int("QUEUE_MAXSIZE", 100))
+
+	parseFloatSec := func(raw string, def float64, floor float64) time.Duration {
+		raw = strings.TrimSpace(raw)
+		val := def
+		if raw != "" {
+			if f, err := strconv.ParseFloat(raw, 64); err == nil {
+				val = f
+			}
+		}
+		if val < floor {
+			val = floor
+		}
+		return time.Duration(val * float64(time.Second))
+	}
+
+	ignored := map[string]bool{
+		"Watchdog":      true,
+		"InfoInhibitor": true,
+	}
+	for _, extra := range envx.List("IGNORED_ALERTNAMES") {
+		ignored[extra] = true
+	}
+
+	return Config{
+		Host:                     host,
+		Port:                     port,
+		MetricsPort:              metricsPort,
+		WebhookAuthToken:         webhookAuthToken,
+		ClusterName:              cluster,
+		TelegramChatID:           chatID,
+		TelegramThreadID:         threadID,
+		TelegramBotToken:         botToken,
+		TelegramAPIBase:          tgBase,
+		HolmesURL:                holmesURL,
+		HolmesTimeout:            time.Duration(holmesTimeoutSec) * time.Second,
+		DedupTTL:                 time.Duration(dedupTTLSec) * time.Second,
+		QueueMaxSize:             queueSize,
+		MinInvestigationInterval: parseFloatSec(envx.String("MIN_INVESTIGATION_INTERVAL_SEC", ""), 0, 0),
+		RateLimitCooldown:        parseFloatSec(envx.String("RATE_LIMIT_COOLDOWN_SEC", ""), 120, 0),
+		TelegramMinInterval:      parseFloatSec(envx.String("TELEGRAM_MIN_INTERVAL_SEC", ""), 0, 0),
+		TelegramMaxRetryAfter:    parseFloatSec(envx.String("TELEGRAM_MAX_RETRY_AFTER_SEC", ""), 30, 1),
+		IgnoredAlertnames:        ignored,
+		MinSeverity:              strings.ToLower(strings.TrimSpace(envx.String("MIN_SEVERITY", ""))),
+	}
+}

@@ -58,13 +58,41 @@ func TestInstallBinary(t *testing.T) {
 	if serve || code != 0 {
 		t.Fatalf("install failed: code=%d serve=%v err=%q", code, serve, errBuf.String())
 	}
-	for _, name := range []string{"holmesgpt-bridge", "search_runbook", "search-runbook"} {
-		info, err := os.Stat(filepath.Join(dir, name))
+
+	primaryPath := filepath.Join(dir, "holmesgpt-bridge")
+	primaryLstat, err := os.Lstat(primaryPath)
+	if err != nil {
+		t.Fatalf("missing primary binary: %v", err)
+	}
+	if !primaryLstat.Mode().IsRegular() {
+		t.Fatalf("expected primary binary to be regular file, got mode %v", primaryLstat.Mode())
+	}
+	if primaryLstat.Mode()&0o111 == 0 {
+		t.Fatalf("primary binary not executable: %v", primaryLstat.Mode())
+	}
+
+	for _, alias := range []string{"search_runbook", "search-runbook"} {
+		linkPath := filepath.Join(dir, alias)
+		linfo, err := os.Lstat(linkPath)
 		if err != nil {
-			t.Fatalf("missing installed binary %s: %v", name, err)
+			t.Fatalf("missing alias %s: %v", alias, err)
 		}
-		if info.Mode()&0o111 == 0 {
-			t.Fatalf("%s not executable: %v", name, info.Mode())
+		if linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected %s to be a symlink, got mode %v", alias, linfo.Mode())
+		}
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			t.Fatalf("readlink %s: %v", alias, err)
+		}
+		if target != "holmesgpt-bridge" {
+			t.Fatalf("expected relative symlink target holmesgpt-bridge for %s, got %q", alias, target)
+		}
+		resolved, err := os.Stat(linkPath)
+		if err != nil {
+			t.Fatalf("stat resolved alias %s: %v", alias, err)
+		}
+		if resolved.Mode()&0o111 == 0 {
+			t.Fatalf("resolved %s not executable: %v", alias, resolved.Mode())
 		}
 	}
 }
