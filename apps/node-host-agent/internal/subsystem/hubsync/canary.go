@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,7 +41,10 @@ const (
 	breakerResetAnnotationKey  = "hubsync.node-ops.io/rollout-breaker-reset"
 )
 
-var errCanaryAborted = errors.New("canary verification aborted")
+var (
+	errCanaryAborted          = errors.New("canary verification aborted")
+	errHostconfigCyclePending = errors.New("canary journal missing 'hostconfig: cycle done' with errors=0")
+)
 
 const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); printf '%s\n' "$code"`
 
@@ -48,19 +52,45 @@ func journalProbeScript(svc string) string {
 	return journalProbeScriptSince(svc, "")
 }
 
+func validEpoch(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || n <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(n, 10)
+}
+
 func journalProbeScriptSince(svc, preSyncEpoch string) string {
+	return buildJournalProbeScript(svc, preSyncEpoch, false)
+}
+
+func journalProbeScriptBounded(svc, preSyncEpoch string) string {
+	return buildJournalProbeScript(svc, preSyncEpoch, true)
+}
+
+func buildJournalProbeScript(svc, preSyncEpoch string, requireSince bool) string {
 	qSvc := fsx.ShellQuote(svc)
-	if sinceEpoch := strings.TrimSpace(preSyncEpoch); sinceEpoch != "" {
-		if n, err := strconv.ParseInt(sinceEpoch, 10, 64); err == nil && n > 0 {
-			qSince := fsx.ShellQuote("@" + strconv.FormatInt(n, 10))
-			return fmt.Sprintf(
-				`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
-					`{ if [ -n "$inv" ] && [ "$inv" != "00000000000000000000000000000000" ]; then `+
-					`journalctl -u %s _SYSTEMD_INVOCATION_ID="$inv" --since %s --no-pager; `+
-					`else journalctl -u %s --since %s --no-pager; fi; } | `+
-					`grep -E 'panic:|fatal error:|level=FATAL|"level":"FATAL"|status=1/FAILURE|level=ERROR|"level":"ERROR"| ERROR |hostconfig: cycle done|starting node-host-agent' || true`,
-				qSvc, qSvc, qSince, qSvc, qSince)
-		}
+	sinceExpr := ""
+	if sinceEpoch := validEpoch(preSyncEpoch); sinceEpoch != "" {
+		sinceExpr = "@" + sinceEpoch
+	} else if requireSince {
+		// Non-restarted verification must NEVER run journalctl without --since,
+		// even if remote epoch capture failed or returned empty.
+		sinceExpr = "2 minutes ago"
+	}
+	if sinceExpr != "" {
+		qSince := fsx.ShellQuote(sinceExpr)
+		return fmt.Sprintf(
+			`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
+				`{ if [ -n "$inv" ] && [ "$inv" != "00000000000000000000000000000000" ]; then `+
+				`journalctl -u %s _SYSTEMD_INVOCATION_ID="$inv" --since %s --no-pager; `+
+				`else journalctl -u %s --since %s --no-pager; fi; } | `+
+				`grep -E 'panic:|fatal error:|level=FATAL|"level":"FATAL"|status=1/FAILURE|level=ERROR|"level":"ERROR"| ERROR |hostconfig: cycle done|starting node-host-agent' || true`,
+			qSvc, qSvc, qSince, qSvc, qSince)
 	}
 	return fmt.Sprintf(
 		`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
@@ -87,6 +117,9 @@ type canaryVerifyExpect struct {
 	preSyncEpoch        string
 	localSum            string
 	remoteBinary        string
+	journalGrace        time.Duration
+	journalPoll         time.Duration
+	sleepFn             func(context.Context, time.Duration) error
 }
 
 type canaryRuntimeProbe struct {
@@ -265,7 +298,13 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, out syncOutcome, lo
 		return fmt.Errorf("%w: lease lost during canary soak", errCanaryAborted)
 	}
 
-	vctx, cancel := context.WithTimeout(ctx, defaultCanaryVerifyTimeout)
+	grace := s.cfg.canaryJournalGrace()
+	poll := s.cfg.canaryJournalPoll()
+	verifyTimeout := defaultCanaryVerifyTimeout
+	if !out.restarted && grace > 0 {
+		verifyTimeout += grace
+	}
+	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 
 	// Fresh SSH dial proves host networking/routing survived restart.
@@ -290,12 +329,27 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, out syncOutcome, lo
 	if envOut, envErr := conn.Run(vctx, "systemctl show -p Environment --value "+fsx.ShellQuote(svc)); envErr == nil && strings.TrimSpace(envOut) != "" {
 		hostconfigEnabled = resolveHostconfigFromEnv(hostconfigEnabled, envOut)
 	}
+	sleep := func(sctx context.Context, d time.Duration) error {
+		if err := s.cfg.SleepFn(sctx, d); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !s.leaseHeld() {
+			return fmt.Errorf("%w: lease lost during canary journal poll", errCanaryAborted)
+		}
+		return nil
+	}
 	verr := verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true, canaryVerifyExpect{
 		restarted:           out.restarted,
 		preSoakInvocationID: out.invocationID,
 		preSyncEpoch:        out.preSyncEpoch,
 		localSum:            localSum,
 		remoteBinary:        s.cfg.RemoteBinary,
+		journalGrace:        grace,
+		journalPoll:         poll,
+		sleepFn:             sleep,
 	})
 	if verr != nil && (ctx.Err() != nil || !s.leaseHeld()) {
 		return fmt.Errorf("%w: %w", errCanaryAborted, verr)
@@ -365,6 +419,43 @@ func verifyCanaryRuntime(ctx context.Context, conn Conn, svc string, expect cana
 }
 
 func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEnabled, requireHostconfigCycle bool, expect canaryVerifyExpect) error {
+	sinceEpoch := ""
+	if !expect.restarted {
+		sinceEpoch = validEpoch(expect.preSyncEpoch)
+		if sinceEpoch == "" {
+			sinceEpoch = captureRemoteEpoch(ctx, conn)
+		}
+	}
+	sleepFn := expect.sleepFn
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
+	}
+	grace := expect.journalGrace
+	poll := expect.journalPoll
+	if grace > 0 && poll <= 0 {
+		poll = grace
+	}
+	var waited time.Duration
+	for {
+		err := verifyTargetOnceOnConn(ctx, conn, svc, hostconfigEnabled, requireHostconfigCycle, expect, sinceEpoch)
+		if err == nil || expect.restarted || !errors.Is(err, errHostconfigCyclePending) {
+			return err
+		}
+		if grace <= 0 || waited >= grace {
+			return err
+		}
+		step := min(poll, grace-waited)
+		if step <= 0 {
+			return err
+		}
+		if serr := sleepFn(ctx, step); serr != nil {
+			return serr
+		}
+		waited += step
+	}
+}
+
+func verifyTargetOnceOnConn(ctx context.Context, conn Conn, svc string, hostconfigEnabled, requireHostconfigCycle bool, expect canaryVerifyExpect, sinceEpoch string) error {
 	activeOut, err := conn.Run(ctx, "systemctl is-active "+fsx.ShellQuote(svc))
 	if err != nil {
 		return fmt.Errorf("canary systemctl is-active failed: %w (%s)", err, strings.TrimSpace(activeOut))
@@ -385,11 +476,11 @@ func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEn
 		return fmt.Errorf("canary /readyz HTTP %q, want 200", code)
 	}
 
-	sinceEpoch := ""
+	script := journalProbeScriptSince(svc, "")
 	if !expect.restarted {
-		sinceEpoch = expect.preSyncEpoch
+		script = journalProbeScriptBounded(svc, sinceEpoch)
 	}
-	journalOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(journalProbeScriptSince(svc, sinceEpoch)))
+	journalOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(script))
 	if err != nil {
 		return fmt.Errorf("canary journal probe failed: %w", err)
 	}
@@ -447,7 +538,7 @@ func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
 		return fmt.Errorf("canary journal contains %d error lines (fatal error loop)", errorLines)
 	}
 	if hostconfigEnabled && !hostconfigClean {
-		return errors.New("canary journal missing 'hostconfig: cycle done' with errors=0")
+		return errHostconfigCyclePending
 	}
 	return nil
 }

@@ -106,6 +106,7 @@ func TestApplyDefaultsFullTable(t *testing.T) {
 		c.EtcdGuard.DefragMinSizeMiB != 512 ||
 		c.EtcdGuard.DefragFragRatio != 0.50 ||
 		c.EtcdGuard.DefragCooldown != 6*time.Hour ||
+		c.EtcdGuard.DefragLeaseRenewInterval != cdeps.DefaultEtcdDefragLeaseRenewInterval ||
 		c.EtcdBackupDir != "/var/backups/etcd" {
 		t.Errorf("EtcdGuard=%+v backup=%s", c.EtcdGuard, c.EtcdBackupDir)
 	}

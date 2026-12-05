@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1640,6 +1642,260 @@ func TestEtcdGuardHANospaceSlotStaggerNoLeaseBlock(t *testing.T) {
 		e.H.Cycle(context.Background())
 		if len(g.rescues) != 1 {
 			t.Fatalf("slot 2 NOSPACE did not run after 180s stagger: rescues=%d", len(g.rescues))
+		}
+	})
+}
+
+// R2-NHA-02: HA proactive defrag Lease must renew periodically while held
+// so defrags exceeding the 5m TTL (up to DefaultEtcdGuardBudget 10m) cannot be
+// stolen by peers, must cancel gctx immediately when Lease ownership is lost,
+// and must stop + join renewal deterministically before releaseDefragLease.
+func TestEtcdGuardHADefragLeaseRenewalOwnershipLossAndCleanStop(t *testing.T) {
+	t.Run("long_running_defrag_renews_lease_past_ttl", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		var clockMu sync.Mutex
+		now := e.Now
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advanceClock := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.Clock.Set(getNow)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = cs
+		e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 5 * time.Millisecond
+
+		renewCh := make(chan time.Time, 32)
+		cs.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ua := action.(k8stesting.UpdateAction)
+			l := ua.GetObject().(*coordinationv1.Lease)
+			if ptr.Deref(l.Spec.HolderIdentity, "") == "ctrl-2" &&
+				l.Annotations["node-host-agent/defrag-state"] == "active" &&
+				l.Spec.RenewTime != nil {
+				select {
+				case renewCh <- l.Spec.RenewTime.Time:
+				default:
+				}
+			}
+			return false, nil, nil
+		})
+
+		t0 := getNow()
+		var rescueCtxErr error
+		e.H.Cfg.EtcdRescueFn = func(ctx context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+			g.rescues = append(g.rescues, cfg)
+			// Advance clock past the 5m Lease TTL across multiple renewal ticks
+			// and verify another node still sees the Lease as busy.
+			for range 3 {
+				advanceClock(2 * time.Minute)
+				select {
+				case <-renewCh:
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for Lease renewal tick")
+				}
+			}
+			// At T0 + 6m (> 5m TTL), competing ctrl-3 must still see ctrl-2 holding active Lease.
+			lease, lerr := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+			if lerr != nil {
+				return lerr
+			}
+			if lease.Spec.RenewTime == nil || !lease.Spec.RenewTime.Time.After(t0.Add(5*time.Minute)) {
+				return fmt.Errorf("RenewTime=%v not renewed past TTL (%v)", lease.Spec.RenewTime, t0.Add(5*time.Minute))
+			}
+			ePeer := fixture(t)
+			gPeer := &etcdGuardFake{
+				status:  haStatusJSON(303, 101, 824<<20, 197<<20),
+				members: ha3MembersJSON,
+				health:  ha3HealthyJSON,
+			}
+			ePeer.Now = getNow()
+			ePeer.wireEtcdGuard(t, gPeer)
+			ePeer.H.Cfg.NodeName = "ctrl-3"
+			ePeer.H.Cfg.KubeClient = cs
+			ePeer.H.Cycle(context.Background())
+			if len(gPeer.rescues) != 0 {
+				return errors.New("ctrl-3 stole Lease despite active renewal past TTL")
+			}
+			rescueCtxErr = ctx.Err()
+			return nil
+		}
+
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("rescues=%d want 1", len(g.rescues))
+		}
+		if rescueCtxErr != nil {
+			t.Fatalf("gctx unexpectedly cancelled during renewed defrag: %v", rescueCtxErr)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ok")); got != 1 {
+			t.Fatalf("cycles{ok}=%v want 1 (logs: %s)", got, e.LogLines())
+		}
+	})
+
+	for _, tc := range []struct {
+		name           string
+		stealHolder    string
+		newDefragState string
+	}{
+		{name: "holder_changed_cancels_gctx", stealHolder: "ctrl-3", newDefragState: "active"},
+		{name: "state_non_active_cancels_gctx", stealHolder: "ctrl-2", newDefragState: "idle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			cs := fake.NewClientset()
+			var clockMu sync.Mutex
+			now := e.Now
+			e.H.Cfg.Clock.Set(func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			})
+
+			g := &etcdGuardFake{
+				status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+				members: ha3MembersJSON,
+				health:  ha3HealthyJSON,
+			}
+			e.wireEtcdGuard(t, g)
+			e.H.Cfg.NodeName = "ctrl-2"
+			e.H.Cfg.KubeClient = cs
+			e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 5 * time.Millisecond
+
+			var rescueCtxErr error
+			e.H.Cfg.EtcdRescueFn = func(ctx context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+				g.rescues = append(g.rescues, cfg)
+				cur, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				mut := cur.DeepCopy()
+				mut.Spec.HolderIdentity = ptr.To(tc.stealHolder)
+				if mut.Annotations == nil {
+					mut.Annotations = map[string]string{}
+				}
+				mut.Annotations["node-host-agent/defrag-state"] = tc.newDefragState
+				if _, err := cs.CoordinationV1().Leases("kube-system").Update(context.Background(), mut, metav1.UpdateOptions{}); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					rescueCtxErr = ctx.Err()
+					return rescueCtxErr
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for gctx cancel on Lease ownership loss")
+				}
+			}
+
+			e.H.Cycle(context.Background())
+			if !errors.Is(rescueCtxErr, context.Canceled) {
+				t.Fatalf("rescueCtxErr=%v want context.Canceled", rescueCtxErr)
+			}
+			// releaseDefragLease must NOT clobber the external holder/state mutation.
+			after, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ptr.Deref(after.Spec.HolderIdentity, "") != tc.stealHolder ||
+				after.Annotations["node-host-agent/defrag-state"] != tc.newDefragState {
+				t.Fatalf("releaseDefragLease clobbered external Lease state: holder=%q annos=%v",
+					ptr.Deref(after.Spec.HolderIdentity, ""), after.Annotations)
+			}
+		})
+	}
+
+	t.Run("renewal_stops_and_joins_before_release_update", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		var clockMu sync.Mutex
+		now := e.Now
+		e.H.Cfg.Clock.Set(func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		})
+
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = cs
+		e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 5 * time.Millisecond
+
+		renewStarted := make(chan struct{})
+		releaseGate := make(chan struct{})
+		var renewOnce sync.Once
+		var renewInFlight atomic.Int32
+		var released atomic.Bool
+		var overlapDetected atomic.Bool
+		var renewAfterRelease atomic.Bool
+
+		cs.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ua := action.(k8stesting.UpdateAction)
+			l := ua.GetObject().(*coordinationv1.Lease)
+			state := l.Annotations["node-host-agent/defrag-state"]
+			holder := ptr.Deref(l.Spec.HolderIdentity, "")
+
+			if holder == "ctrl-2" && state == "active" {
+				if released.Load() {
+					renewAfterRelease.Store(true)
+				}
+				renewInFlight.Add(1)
+				renewOnce.Do(func() {
+					close(renewStarted)
+					<-releaseGate
+				})
+				renewInFlight.Add(-1)
+			} else if holder == "" && state == "settling" {
+				if renewInFlight.Load() != 0 {
+					overlapDetected.Store(true)
+				}
+				released.Store(true)
+			}
+			return false, nil, nil
+		})
+
+		e.H.Cfg.EtcdRescueFn = func(_ context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+			g.rescues = append(g.rescues, cfg)
+			// Wait until a renew Update is actively in flight inside the reactor,
+			// then release the gate slightly after EtcdRescueFn returns so defer's
+			// <-renewDone must actually wait for the in-flight renew to drain before
+			// calling releaseDefragLease.
+			select {
+			case <-renewStarted:
+			case <-time.After(2 * time.Second):
+				return errors.New("timed out waiting for in-flight renew")
+			}
+			time.AfterFunc(25*time.Millisecond, func() {
+				close(releaseGate)
+			})
+			return nil
+		}
+
+		e.H.Cycle(context.Background())
+		if overlapDetected.Load() {
+			t.Fatal("releaseDefragLease ran while renew update was still in flight")
+		}
+		if renewAfterRelease.Load() {
+			t.Fatal("renew update ran after releaseDefragLease")
+		}
+		if !released.Load() {
+			t.Fatal("releaseDefragLease update never ran")
 		}
 	})
 }

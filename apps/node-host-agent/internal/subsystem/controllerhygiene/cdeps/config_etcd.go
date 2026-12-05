@@ -47,9 +47,10 @@ const (
 	defaultEtcdFsyncP99MaxSec = 0.10
 
 	// Fragmentation-ratio auto-defrag defaults.
-	DefaultEtcdDefragMinSizeMiB = int64(512)
-	DefaultEtcdDefragFragRatio  = 0.50
-	DefaultEtcdDefragCooldown   = 6 * time.Hour
+	DefaultEtcdDefragMinSizeMiB         = int64(512)
+	DefaultEtcdDefragFragRatio          = 0.50
+	DefaultEtcdDefragCooldown           = 6 * time.Hour
+	DefaultEtcdDefragLeaseRenewInterval = time.Minute
 )
 
 // EtcdGuardConfig is the embedded-etcd quota self-defence (k0s
@@ -70,10 +71,11 @@ type EtcdGuardConfig struct {
 	FsyncP99MaxSeconds float64       // <=0 → 0.10s
 	MetricsURL         string        // "" → https://127.0.0.1:2379/metrics (mTLS)
 	// Fragmentation-ratio auto-defrag knobs (0 MinSizeMiB = disabled).
-	DefragMinSizeMiB int64         // default 512 MiB; 0 = disabled
-	defragMinSizeSet bool          // true once resolved by ConfigFromEnv
-	DefragFragRatio  float64       // default 0.50 (>=50% unused)
-	DefragCooldown   time.Duration // default 6h (last-etcd-frag-defrag)
+	DefragMinSizeMiB         int64         // default 512 MiB; 0 = disabled
+	defragMinSizeSet         bool          // true once resolved by ConfigFromEnv
+	DefragFragRatio          float64       // default 0.50 (>=50% unused)
+	DefragCooldown           time.Duration // default 6h (last-etcd-frag-defrag)
+	DefragLeaseRenewInterval time.Duration // default 1m (TTL/5); injectable for fast tests
 }
 
 func (c *Config) applyEtcdGuardDefaults() {
@@ -103,6 +105,9 @@ func (c *Config) applyEtcdGuardDefaults() {
 	}
 	if c.EtcdGuard.DefragCooldown <= 0 {
 		c.EtcdGuard.DefragCooldown = DefaultEtcdDefragCooldown
+	}
+	if c.EtcdGuard.DefragLeaseRenewInterval <= 0 {
+		c.EtcdGuard.DefragLeaseRenewInterval = DefaultEtcdDefragLeaseRenewInterval
 	}
 	if c.EtcdBackupDir == "" {
 		c.EtcdBackupDir = defaultEtcdBackupDir

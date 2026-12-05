@@ -44,8 +44,10 @@ const (
 	defaultSecretNamespace = "kube-system"
 	defaultSecretName      = "api-backend-guard-token"
 
-	defaultCanarySoak          = 45 * time.Second
-	defaultCanaryVerifyTimeout = 30 * time.Second
+	defaultCanarySoak                = 45 * time.Second
+	defaultCanaryVerifyTimeout       = 30 * time.Second
+	defaultCanaryJournalGrace        = 30 * time.Second
+	defaultCanaryJournalPollInterval = 5 * time.Second
 )
 
 // Watcher is the change-edge contract fileconf.DirWatcher implements —
@@ -120,9 +122,11 @@ type Config struct {
 
 	// P0-1 3-layer rollout safety: Canary-1 soak + Lease breaker + .prev rollback.
 	// CanaryMode defaults to envx.ModeOn ("auto"/"on" enable; "off" disables).
-	CanaryMode   envx.Mode
-	CanarySoak   time.Duration // default 45s post-restart soak before fresh-SSH verify
-	RollbackMode envx.Mode     // defaults to envx.ModeOn (.prev backup + unit self-rollback)
+	CanaryMode         envx.Mode
+	CanarySoak         time.Duration // default 45s post-restart soak before fresh-SSH verify
+	CanaryJournalGrace time.Duration // extra retry grace for !restarted hostconfig cycle (default 30s; <0 disables)
+	CanaryJournalPoll  time.Duration // poll interval during CanaryJournalGrace (default 5s)
+	RollbackMode       envx.Mode     // defaults to envx.ModeOn (.prev backup + unit self-rollback)
 	// SleepFn overrides ctx-aware soak sleep — test seam.
 	SleepFn func(ctx context.Context, d time.Duration) error
 }
@@ -226,6 +230,36 @@ func (c Config) canaryEnabled() bool {
 
 func (c Config) rollbackEnabled() bool {
 	return c.RollbackMode != envx.ModeOff
+}
+
+func (c Config) canaryJournalGrace() time.Duration {
+	if c.CanaryJournalGrace < 0 {
+		return 0
+	}
+	if c.CanaryJournalGrace > 0 {
+		return c.CanaryJournalGrace
+	}
+	if c.CanarySoak <= 0 || c.CanarySoak >= defaultCanarySoak {
+		return defaultCanaryJournalGrace
+	}
+	grace := max((c.CanarySoak*2)/3, time.Millisecond)
+	return min(grace, defaultCanaryJournalGrace)
+}
+
+func (c Config) canaryJournalPoll() time.Duration {
+	grace := c.canaryJournalGrace()
+	if grace <= 0 {
+		return 0
+	}
+	poll := c.CanaryJournalPoll
+	if poll <= 0 {
+		if c.CanarySoak <= 0 || c.CanarySoak >= defaultCanarySoak {
+			poll = defaultCanaryJournalPollInterval
+		} else {
+			poll = min(max(grace/6, time.Millisecond), defaultCanaryJournalPollInterval)
+		}
+	}
+	return min(poll, grace)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

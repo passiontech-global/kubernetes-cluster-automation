@@ -7,6 +7,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
@@ -22,14 +24,15 @@ import (
 )
 
 const (
-	etcdDefragLeaseNamespace    = "kube-system"
-	etcdDefragLeaseName         = "node-host-agent-etcd-defrag"
-	etcdDefragLeaseTTL          = 5 * time.Minute
-	etcdDefragLeaseTTLSeconds   = int32(300)
-	etcdDefragSettleGap         = 2 * time.Minute
-	etcdDefragLeaseStateAnno    = "node-host-agent/defrag-state"
-	etcdDefragLeaseFinishedAnno = "node-host-agent/defrag-finished-at"
-	etcdDefragLeaseCallTimeout  = 10 * time.Second
+	etcdDefragLeaseNamespace     = "kube-system"
+	etcdDefragLeaseName          = "node-host-agent-etcd-defrag"
+	etcdDefragLeaseTTL           = 5 * time.Minute
+	etcdDefragLeaseTTLSeconds    = int32(300)
+	etcdDefragLeaseRenewInterval = etcdDefragLeaseTTL / 5
+	etcdDefragSettleGap          = 2 * time.Minute
+	etcdDefragLeaseStateAnno     = "node-host-agent/defrag-state"
+	etcdDefragLeaseFinishedAnno  = "node-host-agent/defrag-finished-at"
+	etcdDefragLeaseCallTimeout   = 10 * time.Second
 
 	etcdLeaderDeferCycles  = 2
 	etcdNospaceSlotWidth   = 90 * time.Second
@@ -307,7 +310,8 @@ func (c *GuardCheck) releaseDefragLease(ctx context.Context, enforceSettle bool)
 		c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: get defrag Lease for release failed: %v", err))
 		return
 	}
-	if ptr.Deref(existing.Spec.HolderIdentity, "") != nodeName {
+	if ptr.Deref(existing.Spec.HolderIdentity, "") != nodeName ||
+		existing.Annotations[etcdDefragLeaseStateAnno] != "active" {
 		return
 	}
 	now := c.d.Cfg.Clock.Now()
@@ -328,6 +332,95 @@ func (c *GuardCheck) releaseDefragLease(ctx context.Context, enforceSettle bool)
 	if _, uerr := leases.Update(rctx, updated, metav1.UpdateOptions{}); uerr != nil {
 		c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: release defrag Lease failed: %v", uerr))
 	}
+}
+
+// renewDefragLeaseLoop periodically refreshes Spec.RenewTime while this node
+// still actively holds the HA defrag Lease (HolderIdentity == nodeName and
+// defrag-state == "active"). Losing ownership cancels gcancel so the in-flight
+// local defrag aborts immediately. Exiting closes done so callers join before
+// calling releaseDefragLease.
+func (c *GuardCheck) renewDefragLeaseLoop(
+	rctx context.Context,
+	gcancel context.CancelFunc,
+	done chan struct{},
+	cs kubernetes.Interface,
+	nodeName string,
+	interval time.Duration,
+) {
+	defer close(done)
+	if interval <= 0 {
+		interval = etcdDefragLeaseRenewInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-rctx.Done():
+			return
+		case <-ticker.C:
+			lost, err := c.renewDefragLeaseOnce(rctx, cs, nodeName)
+			if rctx.Err() != nil {
+				return
+			}
+			if lost {
+				c.d.State.AppendLogWarn("etcdguard: HA defrag Lease ownership lost — cancelling local defrag")
+				gcancel()
+				return
+			}
+			if err != nil {
+				c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: renew defrag Lease failed (retrying): %v", err))
+			}
+		}
+	}
+}
+
+func (c *GuardCheck) renewDefragLeaseOnce(
+	ctx context.Context,
+	cs kubernetes.Interface,
+	nodeName string,
+) (lost bool, err error) {
+	if nodeName == "" {
+		return true, nil
+	}
+	leases := cs.CoordinationV1().Leases(etcdDefragLeaseNamespace)
+	const maxRetries = 3
+	for range maxRetries {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		lctx, cancel := context.WithTimeout(ctx, etcdDefragLeaseCallTimeout)
+		existing, gerr := leases.Get(lctx, etcdDefragLeaseName, metav1.GetOptions{})
+		if gerr != nil {
+			cancel()
+			if apierrors.IsNotFound(gerr) {
+				return true, nil
+			}
+			return false, gerr
+		}
+		if ptr.Deref(existing.Spec.HolderIdentity, "") != nodeName ||
+			existing.Annotations[etcdDefragLeaseStateAnno] != "active" {
+			cancel()
+			return true, nil
+		}
+		nowMT := metav1.NewMicroTime(c.d.Cfg.Clock.Now())
+		updated := existing.DeepCopy()
+		updated.Spec.RenewTime = &nowMT
+		updated.Spec.LeaseDurationSeconds = ptr.To(etcdDefragLeaseTTLSeconds)
+		_, uerr := leases.Update(lctx, updated, metav1.UpdateOptions{})
+		cancel()
+		if uerr == nil {
+			return false, nil
+		}
+		if apierrors.IsNotFound(uerr) {
+			return true, nil
+		}
+		if apierrors.IsConflict(uerr) {
+			continue
+		}
+		return false, uerr
+	}
+	return false, errors.New("renew defrag Lease: conflict retries exhausted")
 }
 
 // waitNospaceHAStagger returns true if this member's deterministic sorted

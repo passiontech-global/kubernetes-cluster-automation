@@ -317,13 +317,28 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		c.resetLeaderDeferCycle()
 	}
 
+	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
 	rescueAttempted := false
 	if haMode {
-		defer func() { c.releaseDefragLease(ctx, rescueAttempted) }()
+		rctx, rcancel := context.WithCancel(gctx)
+		renewDone := make(chan struct{})
+		nodeName := strings.TrimSpace(c.d.Cfg.NodeName)
+		interval := c.d.Cfg.EtcdGuard.DefragLeaseRenewInterval
+		if cs, cerr := c.d.EnsureKubeClient(); cerr != nil {
+			close(renewDone)
+		} else {
+			go c.renewDefragLeaseLoop(rctx, gcancel, renewDone, cs, nodeName, interval)
+		}
+		defer func() {
+			// Deterministically stop and join renewal before releasing the Lease.
+			rcancel()
+			<-renewDone
+			c.releaseDefragLease(ctx, rescueAttempted)
+			gcancel()
+		}()
+	} else {
+		defer gcancel()
 	}
-
-	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
-	defer gcancel()
 
 	if haMode && st.memberID != 0 && st.memberID == st.leader && healthyFollowerID != 0 {
 		followerHex := etcdmaint.FormatMemberID(healthyFollowerID)

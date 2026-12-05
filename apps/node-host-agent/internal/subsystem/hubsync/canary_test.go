@@ -1983,3 +1983,525 @@ func TestSyncAtomicPrevBackupAndRollbackMarker(t *testing.T) {
 		t.Fatalf("expected atomic .prev.tmp.$$ backup script in ops:\n%s", ops)
 	}
 }
+
+// R2-NHA-01: when varsFPChanged == true (e.g., InterDC nebula cert change)
+// and Canary-1 (api-lb) has zero drift, Canary-1 must NOT run unbounded
+// journal verification or trip the persistent rollout breaker even if
+// Canary-1 has >=3 historical ERROR lines in its invocation journal; only
+// targets that actually mutated/restarted soak (with bounded --since).
+func TestCanaryZeroDriftVarsFPChangedSkipsUnboundedVerifyAndBreaker(t *testing.T) {
+	t.Run("interdc_cert_change_skips_zero_drift_apilb_canary_and_soaks_interdc_tail", func(t *testing.T) {
+		varsDir := t.TempDir()
+		certsDir := t.TempDir()
+		for k, v := range map[string]string{
+			"defaults.yaml": "interdc_ssh_default_user: root\n",
+			"cluster.yaml": "node_exporter_extra_hosts: []\n" +
+				"api_lb_guard_vms:\n  - name: api-lb\n    ip: \"10.0.3.1\"\n    hubsync_canary: true\n",
+			"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.3.2\"\n  agent: false\n",
+		} {
+			if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("cert-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		binBytes := []byte("steady-bin")
+		dialer := newFakeDialer()
+		var apiLBJournalCmds, ctrlJournalCmds []string
+		var apiLBJournalCalls atomic.Int32
+
+		fcAPILB := newFakeConn()
+		fcAPILB.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.TrimSpace(cmd) == "date -u +%s":
+				return "1733400100\n", nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				apiLBJournalCalls.Add(1)
+				apiLBJournalCmds = append(apiLBJournalCmds, cmd)
+				if !strings.Contains(cmd, "--since") {
+					// Simulate >=3 historical ERROR lines in multi-day invocation journal.
+					return strings.Join([]string{
+						`level=ERROR msg="historical error 1"`,
+						`level=ERROR msg="historical error 2"`,
+						`level=ERROR msg="historical error 3"`,
+					}, "\n"), nil
+				}
+				return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+			default:
+				fcAPILB.mu.Unlock()
+				defer fcAPILB.mu.Lock()
+				saved := fcAPILB.runHook
+				fcAPILB.runHook = nil
+				out, err := fcAPILB.Run(context.Background(), cmd)
+				fcAPILB.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.3.1"] = fcAPILB
+
+		fcCtrl := newFakeConn()
+		fcCtrl.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.TrimSpace(cmd) == "date -u +%s":
+				return "1733400200\n", nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				ctrlJournalCmds = append(ctrlJournalCmds, cmd)
+				return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+			default:
+				fcCtrl.mu.Unlock()
+				defer fcCtrl.mu.Lock()
+				saved := fcCtrl.runHook
+				fcCtrl.runHook = nil
+				out, err := fcCtrl.Run(context.Background(), cmd)
+				fcCtrl.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.3.2"] = fcCtrl
+
+		cs := newClientsetWithSecret()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig(t, cs, dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.NebulaCertsDir = certsDir
+		cfg.CanaryMode = envx.ModeOn
+		var soaks atomic.Int32
+		cfg.SleepFn = func(context.Context, time.Duration) error {
+			soaks.Add(1)
+			return nil
+		}
+		s, err := New(cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+
+		// Cycle 1: baseline convergence so lastVarsFP is recorded.
+		s.Cycle(context.Background())
+		soaks.Store(0)
+		apiLBJournalCalls.Store(0)
+		fcAPILB.mu.Lock()
+		apiLBJournalCmds = nil
+		fcAPILB.mu.Unlock()
+		fcCtrl.mu.Lock()
+		ctrlJournalCmds = nil
+		fcCtrl.mu.Unlock()
+		dialer.mu.Lock()
+		dialer.dialSeq = nil
+		dialer.mu.Unlock()
+
+		// Rotate Nebula cert in certsDir -> varsFPChanged == true, while api-lb has ZERO drift.
+		if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("cert-v2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s.Cycle(context.Background())
+
+		if apiLBJournalCalls.Load() != 0 {
+			t.Fatalf("zero-drift Canary-1 ran journal probe unexpectedly: %v", apiLBJournalCmds)
+		}
+		if got := soaks.Load(); got != 1 {
+			t.Fatalf("soaks=%d want 1 (only mutated InterDC tail ctrl-01)", got)
+		}
+		wantDials := []string{"10.0.3.1", "10.0.3.2", "10.0.3.2"}
+		if got := dialer.dials(); !slices.Equal(got, wantDials) {
+			t.Fatalf("dials=%v want %v", got, wantDials)
+		}
+		if len(ctrlJournalCmds) == 0 || !strings.Contains(ctrlJournalCmds[len(ctrlJournalCmds)-1], "@1733400200") {
+			t.Fatalf("ctrl-01 journal probe missing --since '@1733400200': %v", ctrlJournalCmds)
+		}
+		halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+		if halted[labelKey("sha256", sha256Hex(binBytes))] != 0 {
+			t.Fatalf("rollout breaker falsely tripped: %v", halted)
+		}
+		leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+		if err == nil && leaseObj.Annotations[breakerAnnotationKey] != "" {
+			t.Fatalf("breaker annotation unexpectedly set: %v", leaseObj.Annotations)
+		}
+	})
+
+	t.Run("varsFPChanged_with_all_targets_already_converged_skips_soak_and_breaker", func(t *testing.T) {
+		varsDir := t.TempDir()
+		certsDir := t.TempDir()
+		for k, v := range map[string]string{
+			"defaults.yaml": "interdc_ssh_default_user: root\n",
+			"cluster.yaml": "node_exporter_extra_hosts: []\n" +
+				"api_lb_guard_vms:\n  - name: api-lb\n    ip: \"10.0.3.1\"\n    hubsync_canary: true\n",
+			"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.3.2\"\n  agent: false\n",
+		} {
+			if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("cert-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		binBytes := []byte("steady-bin")
+		dialer := newFakeDialer()
+		var anyJournalCalls atomic.Int32
+		var simulateHistoricalErrors atomic.Bool
+		for _, ip := range []string{"10.0.3.1", "10.0.3.2"} {
+			fc := newFakeConn()
+			fc.runHook = func(cmd string) (string, error) {
+				switch {
+				case strings.Contains(cmd, "systemctl is-active"):
+					return "active\n", nil
+				case strings.Contains(cmd, "/readyz"):
+					return "200\n", nil
+				case strings.Contains(cmd, "journalctl"):
+					anyJournalCalls.Add(1)
+					if simulateHistoricalErrors.Load() {
+						return "level=ERROR err=1\nlevel=ERROR err=2\nlevel=ERROR err=3\n", nil
+					}
+					return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+				default:
+					fc.mu.Unlock()
+					defer fc.mu.Lock()
+					saved := fc.runHook
+					fc.runHook = nil
+					out, err := fc.Run(context.Background(), cmd)
+					fc.runHook = saved
+					return out, err
+				}
+			}
+			dialer.conns[ip] = fc
+		}
+
+		cs := newClientsetWithSecret()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig(t, cs, dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.NebulaCertsDir = certsDir
+		cfg.CanaryMode = envx.ModeOn
+		var soaks atomic.Int32
+		cfg.SleepFn = func(context.Context, time.Duration) error {
+			soaks.Add(1)
+			return nil
+		}
+		s, err := New(cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		// Cycle 1: clean baseline convergence.
+		s.Cycle(context.Background())
+
+		// Pre-seed cert-v2 onto ctrl-01 and update local certsDir too -> varsFPChanged == true, zero target drift.
+		if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("cert-v2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dialer.conns["10.0.3.2"].seedFile("/etc/node-host-agent/nebula-certs/nebula-ca.crt", []byte("cert-v2"))
+		simulateHistoricalErrors.Store(true)
+		soaks.Store(0)
+		anyJournalCalls.Store(0)
+
+		s.Cycle(context.Background())
+		if soaks.Load() != 0 {
+			t.Fatalf("zero-drift cycle ran %d soaks, want 0", soaks.Load())
+		}
+		if anyJournalCalls.Load() != 0 {
+			t.Fatalf("zero-drift cycle ran %d journal probes, want 0", anyJournalCalls.Load())
+		}
+		halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+		if halted[labelKey("sha256", sha256Hex(binBytes))] != 0 {
+			t.Fatalf("rollout breaker falsely tripped: %v", halted)
+		}
+	})
+}
+
+// R2-NHA-01 (b): verifyTargetOnConn on !restarted MUST never execute
+// journalctl without --since, even when preSyncEpoch is empty and even if
+// remote date -u +%s fails/returns empty.
+func TestVerifyTargetOnConnNonRestartedAlwaysBoundsJournalSince(t *testing.T) {
+	runScriptArgs := func(t *testing.T, script string) string {
+		t.Helper()
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		argsFile := filepath.Join(dir, "journalctl.args")
+		systemctl := "#!/bin/sh\necho 'inv-steady-123'\n"
+		journalctl := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" > %q\nprintf '{\"msg\":\"hostconfig: cycle done\",\"errors\":0}\\n'\n", argsFile)
+		if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(systemctl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(journalctl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", strings.TrimPrefix(script, "sh -c "))
+		// Strip outer single quotes if invoked via sh -c '...'.
+		if strings.HasPrefix(script, "sh -c ") {
+			if inner, ok := unshqShell(strings.TrimPrefix(script, "sh -c ")); ok {
+				cmd = exec.CommandContext(t.Context(), "/bin/sh", "-c", inner)
+			}
+		}
+		cmd.Env = []string{"PATH=" + binDir + ":" + os.Getenv("PATH")}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("journal probe script failed: %v\n%s", err, string(out))
+		}
+		args, _ := os.ReadFile(argsFile)
+		return strings.TrimSpace(string(args))
+	}
+
+	for _, tc := range []struct {
+		name         string
+		preSyncEpoch string
+		dateOut      string
+		dateErr      error
+		wantSinceSub string
+	}{
+		{
+			name:         "uses_preSyncEpoch_when_provided",
+			preSyncEpoch: "1733400111",
+			wantSinceSub: "--since @1733400111",
+		},
+		{
+			name:         "captures_remote_epoch_when_preSyncEpoch_empty",
+			preSyncEpoch: "",
+			dateOut:      "1733400555\n",
+			wantSinceSub: "--since @1733400555",
+		},
+		{
+			name:         "falls_back_to_2_minutes_ago_when_date_unavailable",
+			preSyncEpoch: "",
+			dateErr:      errors.New("date failed"),
+			wantSinceSub: "--since 2 minutes ago",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeConn()
+			var jCmd string
+			fc.runHook = func(cmd string) (string, error) {
+				switch {
+				case strings.TrimSpace(cmd) == "date -u +%s":
+					return tc.dateOut, tc.dateErr
+				case strings.Contains(cmd, "systemctl is-active"):
+					return "active\n", nil
+				case strings.Contains(cmd, "NRestarts"):
+					return "nrestarts=0\ninv=inv-steady-123\nexe=/usr/local/bin/node-host-agent\n", nil
+				case strings.Contains(cmd, "/readyz"):
+					return "200\n", nil
+				case strings.Contains(cmd, "journalctl"):
+					jCmd = cmd
+					return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+				default:
+					return "", nil
+				}
+			}
+
+			err := verifyTargetOnConn(context.Background(), fc, "node-host-agent.service", true, true, canaryVerifyExpect{
+				restarted:    false,
+				preSyncEpoch: tc.preSyncEpoch,
+			})
+			if err != nil {
+				t.Fatalf("verifyTargetOnConn failed: %v", err)
+			}
+			if !strings.Contains(jCmd, "--since") {
+				t.Fatalf("journal command missing --since: %q", jCmd)
+			}
+			args := runScriptArgs(t, jCmd)
+			if !strings.Contains(args, tc.wantSinceSub) {
+				t.Fatalf("executed journalctl args=%q want %q", args, tc.wantSinceSub)
+			}
+		})
+	}
+}
+
+// R2-NHA-03: non-restarted vars/certs soak retries polling when
+// "hostconfig: cycle done" is not yet present on the first probe (two 15s
+// polling loops + converge > 45s) and succeeds cleanly when it arrives on a
+// subsequent poll, while remaining bounded and fast in unit tests.
+func TestCanaryNonRestartedJournalGraceRetrySucceedsAndBoundsFailure(t *testing.T) {
+	t.Run("succeeds_when_hostconfig_cycle_done_appears_on_retry_poll", func(t *testing.T) {
+		varsDir := makeCanaryVarsDir(t, false)
+		binBytes := []byte("steady-bin")
+		u, err := systemdUnit(Target{Name: "node-a"}, "/usr/local/bin/node-host-agent", "/etc/node-host-agent/vars", "/etc/node-host-agent/nebula-certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dialer := newFakeDialer()
+		fc1 := newFakeConn()
+		fc1.seedFile("/usr/local/bin/node-host-agent", binBytes)
+		fc1.seedFile("/etc/systemd/system/node-host-agent.service", []byte(u))
+		var journalPolls atomic.Int32
+		fc1.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.TrimSpace(cmd) == "date -u +%s":
+				return "1733400900\n", nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "NRestarts"):
+				return "nrestarts=0\ninv=inv-1\nexe=/usr/local/bin/node-host-agent\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				n := journalPolls.Add(1)
+				if n < 3 {
+					// First two probes: hostconfig still mid-cycle, 1 benign error < 3.
+					return `level=INFO msg="hostconfig: vars/certs changed — converging"`, nil
+				}
+				return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+			default:
+				fc1.mu.Unlock()
+				defer fc1.mu.Lock()
+				saved := fc1.runHook
+				fc1.runHook = nil
+				out, err := fc1.Run(context.Background(), cmd)
+				fc1.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.1.1"] = fc1
+		for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+			fc := newFakeConn()
+			installCanaryVerifyHook(fc, "active\n", "200\n", `{"msg":"hostconfig: cycle done","errors":0}`)
+			dialer.conns[ip] = fc
+		}
+
+		cs := newClientsetWithSecret()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig(t, cs, dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.CanaryMode = envx.ModeOn
+		cfg.CanarySoak = 45 * time.Second
+		var sleeps []time.Duration
+		cfg.SleepFn = func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}
+		s, err := New(cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		s.Cycle(context.Background())
+
+		if got := journalPolls.Load(); got != 3 {
+			t.Fatalf("journalPolls=%d want 3 (initial + 2 retries)", got)
+		}
+		wantSleeps := []time.Duration{45 * time.Second, 5 * time.Second, 5 * time.Second}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("sleeps=%v want %v", sleeps, wantSleeps)
+		}
+		wantDials := []string{"10.0.1.1", "10.0.1.1", "10.0.1.2", "10.0.1.3"}
+		if got := dialer.dials(); !slices.Equal(got, wantDials) {
+			t.Fatalf("dials=%v want %v", got, wantDials)
+		}
+		halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+		if halted[labelKey("sha256", sha256Hex(binBytes))] != 0 {
+			t.Fatalf("unexpected rollout halt: %v", halted)
+		}
+	})
+
+	t.Run("fails_after_bounded_grace_when_cycle_done_never_arrives_and_scales_tiny_soak", func(t *testing.T) {
+		varsDir := makeCanaryVarsDir(t, false)
+		binBytes := []byte("steady-bin")
+		u, err := systemdUnit(Target{Name: "node-a"}, "/usr/local/bin/node-host-agent", "/etc/node-host-agent/vars", "/etc/node-host-agent/nebula-certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dialer := newFakeDialer()
+		fc1 := newFakeConn()
+		fc1.seedFile("/usr/local/bin/node-host-agent", binBytes)
+		fc1.seedFile("/etc/systemd/system/node-host-agent.service", []byte(u))
+		var journalPolls atomic.Int32
+		fc1.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.TrimSpace(cmd) == "date -u +%s":
+				return "1733400901\n", nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "NRestarts"):
+				return "nrestarts=0\ninv=inv-1\nexe=/usr/local/bin/node-host-agent\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				journalPolls.Add(1)
+				return "", nil // never completes hostconfig cycle
+			default:
+				fc1.mu.Unlock()
+				defer fc1.mu.Lock()
+				saved := fc1.runHook
+				fc1.runHook = nil
+				out, err := fc1.Run(context.Background(), cmd)
+				fc1.runHook = saved
+				return out, err
+			}
+		}
+		dialer.conns["10.0.1.1"] = fc1
+
+		cs := newClientsetWithSecret()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig(t, cs, dialer, binBytes)
+		cfg.VarsDir = varsDir
+		cfg.CanaryMode = envx.ModeOn
+		// Real SleepFn (nil -> sleepWithContext) with tiny CanarySoak must remain millisecond-fast!
+		cfg.CanarySoak = 15 * time.Millisecond
+		start := time.Now()
+		s, err := New(cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdLease(s)
+		s.Cycle(context.Background())
+		elapsed := time.Since(start)
+
+		if elapsed > 2*time.Second {
+			t.Fatalf("tiny-CanarySoak verification took %v (expected millisecond-fast scaled grace)", elapsed)
+		}
+		if got := journalPolls.Load(); got < 2 {
+			t.Fatalf("expected bounded retry polls, got %d", got)
+		}
+		halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+		if halted[labelKey("sha256", sha256Hex(binBytes))] != 1 {
+			t.Fatalf("expected rollout_halted=1 when hostconfig cycle never completes, got %v", halted)
+		}
+	})
+
+	t.Run("does_not_retry_on_fatal_or_error_loop", func(t *testing.T) {
+		fc := newFakeConn()
+		var journalPolls atomic.Int32
+		fc.runHook = func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "active\n", nil
+			case strings.Contains(cmd, "NRestarts"):
+				return "nrestarts=0\ninv=inv-1\nexe=/usr/local/bin/node-host-agent\n", nil
+			case strings.Contains(cmd, "/readyz"):
+				return "200\n", nil
+			case strings.Contains(cmd, "journalctl"):
+				journalPolls.Add(1)
+				return "level=ERROR e1\nlevel=ERROR e2\nlevel=ERROR e3\n", nil
+			default:
+				return "", nil
+			}
+		}
+		err := verifyTargetOnConn(context.Background(), fc, "node-host-agent.service", true, true, canaryVerifyExpect{
+			restarted:    false,
+			preSyncEpoch: "1733400902",
+			journalGrace: 30 * time.Second,
+			journalPoll:  5 * time.Second,
+			sleepFn:      func(context.Context, time.Duration) error { return nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "fatal error loop") {
+			t.Fatalf("err=%v want fatal error loop", err)
+		}
+		if got := journalPolls.Load(); got != 1 {
+			t.Fatalf("journalPolls=%d want 1 (must not retry when errorLines >= 3)", got)
+		}
+	})
+}

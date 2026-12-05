@@ -169,7 +169,6 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		certsDir = s.cfg.NebulaCertsDir
 	}
 	varsFP := localVarsFingerprint(s.cfg.VarsDir, certsDir)
-	varsFPChanged := s.lastVarsFP != "" && s.lastVarsFP != varsFP
 	driftPending := s.lastConvergedSum != localSum || s.lastVarsFP != varsFP
 
 	// Converge Canary-1 target first.
@@ -236,7 +235,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 			}
 		} else {
 			if outcome.binaryUpdated || outcome.varsUpdated || outcome.certsUpdated ||
-				outcome.unitUpdated || outcome.restarted || varsFPChanged {
+				outcome.unitUpdated || outcome.restarted {
 				if verr := s.verifyCanary(ctx, canary, outcome, localSum); verr != nil {
 					if errors.Is(verr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
 						if !s.leaseHeld() {
@@ -245,18 +244,24 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 						}
 						return
 					}
-					s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
-						"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
-						"halted_targets", len(ordered)-1, "error", verr)
-					if berr := s.tripRolloutBreaker(ctx, localSum, verr.Error()); berr != nil {
-						if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
-							return
+					if drifted {
+						if berr := s.tripRolloutBreaker(ctx, localSum, verr.Error()); berr != nil {
+							if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+								return
+							}
+							s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
+								"sha256", localSum, "error", berr)
 						}
-						s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
-							"sha256", localSum, "error", berr)
+						s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
+							"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
+							"halted_targets", len(ordered)-1, "error", verr)
+						s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+					} else {
+						s.cfg.Log.Error("hubsync: canary verification failed without target drift — halting targets 2..N for this cycle",
+							"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
+							"halted_targets", len(ordered)-1, "error", verr)
 					}
 					s.cycles.WithLabelValues(canary.Name, "error").Inc()
-					s.cycles.WithLabelValues("all", "rollout_halted").Inc()
 					s.targetUp.WithLabelValues(canary.Name).Set(0)
 					failed++
 					complete = true
@@ -276,7 +281,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		}
 	}
 
-	c2, s2, f2, comp2 := s.convergeVerifiedTail(ctx, ordered[1:], token, ca, localSum, guardOK, varsFPChanged, interDCSoaked)
+	c2, s2, f2, comp2 := s.convergeVerifiedTail(ctx, ordered[1:], token, ca, localSum, guardOK, interDCSoaked)
 	converged += c2
 	skipped += s2
 	failed += f2
@@ -289,7 +294,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 }
 
 func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
-	token, ca []byte, localSum string, guardOK, varsFPChanged, interDCSoaked bool) (converged, skipped, failed int, complete bool) {
+	token, ca []byte, localSum string, guardOK, interDCSoaked bool) (converged, skipped, failed int, complete bool) {
 	for i, t := range targets {
 		if ctx.Err() != nil {
 			return
@@ -319,7 +324,7 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 			return
 		}
 		if cerr == nil && t.InterDC && !interDCSoaked &&
-			(out.binaryUpdated || out.unitUpdated || out.restarted || out.certsUpdated || out.varsUpdated || varsFPChanged) {
+			(out.binaryUpdated || out.unitUpdated || out.restarted || out.certsUpdated || out.varsUpdated) {
 			if verr := s.verifyCanary(ctx, t, out, localSum); verr != nil {
 				if errors.Is(verr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
 					if !s.leaseHeld() {
