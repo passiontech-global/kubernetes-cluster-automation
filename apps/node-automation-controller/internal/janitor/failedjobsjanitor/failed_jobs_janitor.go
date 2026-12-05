@@ -73,11 +73,13 @@ type failedJobsJanitor struct {
 	// vanished) gets its series deleted so /metrics never leaks a
 	// stale "stuck" series.
 	stuckEmitted state.GaugeLedger[stuckTerminatingKey]
-	// verdict, orphanHeals, and orphanFirstSeen gate orphaned
-	// Tekton/Shipwright run cancellations (orphaned_run_heal.go).
-	verdict         *maintenance.Verdict
-	orphanHeals     state.CooldownSet
-	orphanFirstSeen state.FirstSeenLedger
+	// verdict, orphanHeals, stuckPVCReapHeals, and orphanFirstSeen gate
+	// orphaned Tekton/Shipwright run cancellations (orphaned_run_heal.go)
+	// and P1-4 blocking terminal-pod reaps (stuck_terminating.go).
+	verdict           *maintenance.Verdict
+	orphanHeals       state.CooldownSet
+	stuckPVCReapHeals state.CooldownSet
+	orphanFirstSeen   state.FirstSeenLedger
 	// succeededJobGCDisabled opts out of the default-ON Wave 8 #6b
 	// Complete-Job >7d TTL GC (NODE_AUTOMATION_SUCCEEDED_JOB_GC_ENABLED=false).
 	succeededJobGCDisabled bool

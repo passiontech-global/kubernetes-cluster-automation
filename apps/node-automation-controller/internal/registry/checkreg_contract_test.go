@@ -146,7 +146,7 @@ func TestSetupModulesCheckRegGate(t *testing.T) {
 	})
 }
 
-// TestFullFleetClusterHealthProberWiring verifies the entire live 149-check
+// TestFullFleetClusterHealthProberWiring verifies the entire live 151-check
 // @health registry wires into cluster-health-probes cleanly, computes the
 // expected worst-case RunTimeout, and executes one full sweep against the
 // shared CRD-aware dynamic fake without errors or unregistered-GVR panics.
@@ -183,9 +183,9 @@ func TestFullFleetClusterHealthProberWiring(t *testing.T) {
 		t.Fatalf("runnable type = %T, want *shared.Periodic", mgr.Added[0])
 	}
 	if per.RunTimeout != 39*time.Minute {
-		t.Fatalf("149-check RunTimeout = %v, want 39m", per.RunTimeout)
+		t.Fatalf("151-check RunTimeout = %v, want 39m", per.RunTimeout)
 	}
 	if err := per.Fn(t.Context()); err != nil {
-		t.Fatalf("full 149-check fleet sweep failed: %v", err)
+		t.Fatalf("full 151-check fleet sweep failed: %v", err)
 	}
 }

@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 func stReadyNode(name string, conds ...corev1.NodeCondition) *corev1.Node {
@@ -522,5 +527,272 @@ func TestPVCCensusSharesNamespacePodScanAcrossPVCsAndPVs(t *testing.T) {
 	}
 	if got := podLists.Load(); got != 1 {
 		t.Fatalf("Pod list calls = %d, want 1 across 3 probes sharing pvcCensus", got)
+	}
+}
+
+func stFinishedTerminalPod(ns, name, nodeName string, phase corev1.PodPhase, finishedAt time.Time, claimName string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       ns,
+			Name:            name,
+			UID:             types.UID("uid-" + name),
+			ResourceVersion: "rv-" + name,
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeName,
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: phase,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "job",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						FinishedAt: metav1.NewTime(finishedAt),
+					},
+				},
+			}},
+		},
+	}
+}
+
+func stTerminatingPVC(ns, name, pvName string, deletedAt time.Time) *corev1.PersistentVolumeClaim {
+	del := metav1.NewTime(deletedAt)
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			UID:               types.UID("uid-" + name),
+			ResourceVersion:   "77",
+			DeletionTimestamp: &del,
+			Finalizers:        []string{pvcProtectionFinalizer},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
+	}
+}
+
+func TestReapBlockingTerminalPVCPodsGuardsAndUIDRVPrecondition(t *testing.T) {
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+
+	readyNode := stReadyNode("n-ready", corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue})
+	notReadyNode := stReadyNode("n-notready", corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionFalse})
+
+	// 1. Succeeded pod >=15m on >=10m Terminating PVC -> REAPED (pvc-protection stays intact for KCM).
+	pvcSucc := stTerminatingPVC("apps", "pvc-succ", "pv-succ", now.Add(-12*time.Minute))
+	podSucc := stFinishedTerminalPod("apps", "job-succ", "n-ready", corev1.PodSucceeded, now.Add(-20*time.Minute), "pvc-succ")
+
+	// 2. Failed pod on Ready node >=15m on >=10m Terminating PVC -> REAPED.
+	pvcFailedReady := stTerminatingPVC("apps", "pvc-failed-ready", "pv-failed-ready", now.Add(-15*time.Minute))
+	podFailedReady := stFinishedTerminalPod("apps", "job-failed-ready", "n-ready", corev1.PodFailed, now.Add(-16*time.Minute), "pvc-failed-ready")
+
+	// 3. HARD GUARD: Failed pod on NotReady node >=15m -> NEVER REAPED.
+	pvcFailedNotReady := stTerminatingPVC("apps", "pvc-failed-notready", "pv-failed-notready", now.Add(-25*time.Minute))
+	podFailedNotReady := stFinishedTerminalPod("apps", "job-failed-notready", "n-notready", corev1.PodFailed, now.Add(-45*time.Minute), "pvc-failed-notready")
+
+	// 4. HARD GUARD: Failed pod on missing node -> NEVER REAPED.
+	pvcFailedMissing := stTerminatingPVC("apps", "pvc-failed-missing", "pv-failed-missing", now.Add(-25*time.Minute))
+	podFailedMissing := stFinishedTerminalPod("apps", "job-failed-missing", "n-deleted", corev1.PodFailed, now.Add(-45*time.Minute), "pvc-failed-missing")
+
+	// 5. Failed pod unscheduled (NodeName == "") -> NEVER REAPED.
+	pvcFailedUnsched := stTerminatingPVC("apps", "pvc-failed-unsched", "", now.Add(-25*time.Minute))
+	podFailedUnsched := stFinishedTerminalPod("apps", "job-failed-unsched", "", corev1.PodFailed, now.Add(-45*time.Minute), "pvc-failed-unsched")
+
+	// 6. Succeeded pod aged <15m -> KEPT.
+	pvcTooFreshPod := stTerminatingPVC("apps", "pvc-fresh-pod", "pv-fresh-pod", now.Add(-20*time.Minute))
+	podTooFresh := stFinishedTerminalPod("apps", "job-fresh", "n-ready", corev1.PodSucceeded, now.Add(-10*time.Minute), "pvc-fresh-pod")
+
+	// 7. PVC terminating <10m even with old Succeeded pod -> KEPT.
+	pvcTooFreshTerm := stTerminatingPVC("apps", "pvc-young-term", "pv-young-term", now.Add(-5*time.Minute))
+	podOnYoungTerm := stFinishedTerminalPod("apps", "job-on-young", "n-ready", corev1.PodSucceeded, now.Add(-30*time.Minute), "pvc-young-term")
+
+	// 8. Live Running pod referencing same PVC -> terminal pod KEPT.
+	pvcWithLivePod := stTerminatingPVC("apps", "pvc-live-pod", "pv-live-pod", now.Add(-20*time.Minute))
+	podTermWithLive := stFinishedTerminalPod("apps", "job-term-live", "n-ready", corev1.PodSucceeded, now.Add(-30*time.Minute), "pvc-live-pod")
+	podRunning := stClaimPod("apps", "app-running", "n-ready", corev1.PodRunning, corev1.Volume{
+		Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-live-pod"}},
+	})
+
+	// 9. Attached VolumeAttachment on bound PV -> terminal pod KEPT.
+	pvAttName := "pv-attached"
+	pvcAttachedVA := stTerminatingPVC("apps", "pvc-attached", pvAttName, now.Add(-20*time.Minute))
+	podOnAttached := stFinishedTerminalPod("apps", "job-attached", "n-ready", corev1.PodSucceeded, now.Add(-30*time.Minute), "pvc-attached")
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-att"},
+		Spec:       storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvAttName}},
+		Status:     storagev1.VolumeAttachmentStatus{Attached: true},
+	}
+
+	// 10. >2h fallback raw finalizer strip must NOT fire while a <15m Succeeded pod exists.
+	pvcOldWithFreshPod := stTerminatingPVC("apps", "pvc-2h-with-pod", "pv-2h-pod", now.Add(-3*time.Hour))
+	pod2hFresh := stFinishedTerminalPod("apps", "job-2h-fresh", "n-ready", corev1.PodSucceeded, now.Add(-5*time.Minute), "pvc-2h-with-pod")
+
+	cs := fake.NewSimpleClientset(
+		readyNode, notReadyNode,
+		pvcSucc, podSucc,
+		pvcFailedReady, podFailedReady,
+		pvcFailedNotReady, podFailedNotReady,
+		pvcFailedMissing, podFailedMissing,
+		pvcFailedUnsched, podFailedUnsched,
+		pvcTooFreshPod, podTooFresh,
+		pvcTooFreshTerm, podOnYoungTerm,
+		pvcWithLivePod, podTermWithLive, podRunning,
+		pvcAttachedVA, podOnAttached, va,
+		pvcOldWithFreshPod, pod2hFresh,
+	)
+
+	type delMeta struct {
+		uid string
+		rv  string
+	}
+	deletedPods := map[string]delMeta{}
+	cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		da := a.(ktesting.DeleteAction)
+		opts := da.GetDeleteOptions()
+		var dm delMeta
+		if opts.Preconditions != nil {
+			if opts.Preconditions.UID != nil {
+				dm.uid = string(*opts.Preconditions.UID)
+			}
+			if opts.Preconditions.ResourceVersion != nil {
+				dm.rv = *opts.Preconditions.ResourceVersion
+			}
+		}
+		deletedPods[da.GetName()] = dm
+		return false, nil, nil
+	})
+
+	j := &failedJobsJanitor{
+		cs:           cs,
+		dyn:          fjjDynFake(),
+		now:          func() time.Time { return now },
+		queue:        "failed-jobs-janitor",
+		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+	}
+
+	if err := j.auditStuckTerminating(t.Context(), nil); err != nil {
+		t.Fatalf("auditStuckTerminating: %v", err)
+	}
+
+	// Exactly the 2 eligible pods must be deleted, carrying BOTH UID and RV preconditions.
+	if len(deletedPods) != 2 {
+		t.Fatalf("expected 2 reaped pods, got %+v", deletedPods)
+	}
+	for _, tc := range []struct {
+		name string
+		uid  string
+		rv   string
+	}{
+		{"job-succ", "uid-job-succ", "rv-job-succ"},
+		{"job-failed-ready", "uid-job-failed-ready", "rv-job-failed-ready"},
+	} {
+		dm, ok := deletedPods[tc.name]
+		if !ok {
+			t.Fatalf("expected pod %s to be deleted", tc.name)
+		}
+		if dm.uid != tc.uid || dm.rv != tc.rv {
+			t.Fatalf("pod %s delete preconditions = %+v, want uid=%q rv=%q", tc.name, dm, tc.uid, tc.rv)
+		}
+	}
+
+	// Hard guard & negative conditions must remain alive.
+	for _, keptPod := range []string{
+		"job-failed-notready", "job-failed-missing", "job-failed-unsched",
+		"job-fresh", "job-on-young", "job-term-live", "app-running",
+		"job-attached", "job-2h-fresh",
+	} {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), keptPod, metav1.GetOptions{}); err != nil {
+			t.Fatalf("pod %s MUST survive, got err=%v", keptPod, err)
+		}
+	}
+
+	// pvc-protection finalizer was NOT raw-stripped on any of these PVCs (including 2h PVC with pod).
+	for _, pvcName := range []string{"pvc-succ", "pvc-failed-ready", "pvc-2h-with-pod"} {
+		got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), pvcName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get %s: %v", pvcName, err)
+		}
+		if len(got.Finalizers) != 1 || got.Finalizers[0] != pvcProtectionFinalizer {
+			t.Fatalf("expected %s to keep pvc-protection for KCM (or non-empty pods), got %v", pvcName, got.Finalizers)
+		}
+	}
+}
+
+func TestReapBlockingTerminalPVCPodsCapDryRunAndMaintenance(t *testing.T) {
+	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+	readyNode := stReadyNode("n-ready", corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue})
+
+	pvc := stTerminatingPVC("apps", "pvc-many", "pv-many", now.Add(-20*time.Minute))
+	objs := []runtime.Object{readyNode, pvc}
+	for i := range 12 {
+		objs = append(objs, stFinishedTerminalPod("apps", fmt.Sprintf("job-%02d", i), "n-ready", corev1.PodSucceeded, now.Add(-30*time.Minute), "pvc-many"))
+	}
+
+	// 1. DRY_RUN=true -> 0 deletions.
+	csDry := fake.NewSimpleClientset(objs...)
+	polDry := heal.NewPolicy()
+	polDry.ConfigureDryRun(true, nil)
+	ctxDry := heal.WithPolicy(t.Context(), polDry)
+	jDry := &failedJobsJanitor{
+		cs:           csDry,
+		dyn:          fjjDynFake(),
+		now:          func() time.Time { return now },
+		queue:        "failed-jobs-janitor",
+		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+	}
+	if err := jDry.auditStuckTerminating(ctxDry, nil); err != nil {
+		t.Fatalf("dry-run audit: %v", err)
+	}
+	podsDry, _ := csDry.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
+	if len(podsDry.Items) != 12 {
+		t.Fatalf("DRY_RUN must leave all 12 pods untouched, got %d", len(podsDry.Items))
+	}
+
+	// 2. Maintenance mutex active (fresh cordon on readyNode triggers cluster maintenance active) -> 0 deletions.
+	cordoned := stReadyNode("n-cordoned", corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue})
+	cordoned.Spec.Unschedulable = true
+	objsMaint := append([]runtime.Object{cordoned}, objs...)
+	csMaint := fake.NewSimpleClientset(objsMaint...)
+	jMaint := &failedJobsJanitor{
+		cs:           csMaint,
+		dyn:          fjjDynFake(),
+		now:          func() time.Time { return now },
+		queue:        "failed-jobs-janitor",
+		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+	}
+	if err := jMaint.auditStuckTerminating(t.Context(), nil); err != nil {
+		t.Fatalf("maintenance audit: %v", err)
+	}
+	podsMaint, _ := csMaint.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
+	if len(podsMaint.Items) != 12 {
+		t.Fatalf("maintenance mutex must block deletions, got %d pods", len(podsMaint.Items))
+	}
+
+	// 3. Normal sweep with 12 eligible pods -> caps at 10 on sweep 1, finishes remaining 2 on sweep 2.
+	csCap := fake.NewSimpleClientset(objs...)
+	jCap := &failedJobsJanitor{
+		cs:           csCap,
+		dyn:          fjjDynFake(),
+		now:          func() time.Time { return now },
+		queue:        "failed-jobs-janitor",
+		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+	}
+	if err := jCap.auditStuckTerminating(t.Context(), nil); err != nil {
+		t.Fatalf("capped audit sweep 1: %v", err)
+	}
+	podsAfter1, _ := csCap.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
+	if len(podsAfter1.Items) != 2 {
+		t.Fatalf("expected 10 pods reaped (2 left) after sweep 1 cap, got %d left", len(podsAfter1.Items))
+	}
+	if err := jCap.auditStuckTerminating(t.Context(), nil); err != nil {
+		t.Fatalf("capped audit sweep 2: %v", err)
+	}
+	podsAfter2, _ := csCap.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
+	if len(podsAfter2.Items) != 0 {
+		t.Fatalf("expected remaining 2 pods reaped on sweep 2, got %d", len(podsAfter2.Items))
 	}
 }

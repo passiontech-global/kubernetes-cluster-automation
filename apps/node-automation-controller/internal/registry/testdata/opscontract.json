@@ -727,6 +727,14 @@
     {
       "name": "stale-mount-evict-guard",
       "group": "health"
+    },
+    {
+      "name": "apiserver-audit-pipeline-guard",
+      "group": "health"
+    },
+    {
+      "name": "csi-readonly-volume-guard",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -878,7 +886,9 @@
     "k0smotron-hcp-guardian",
     "kine-cnpg-maint",
     "fence-readiness-guard",
-    "stale-mount-evict-guard"
+    "stale-mount-evict-guard",
+    "apiserver-audit-pipeline-guard",
+    "csi-readonly-volume-guard"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -892,6 +902,7 @@
     "node_automation_api_object_count",
     "node_automation_api_object_sprawl_count",
     "node_automation_apiserver_admission_token_anomaly",
+    "node_automation_apiserver_audit_degraded",
     "node_automation_apiserver_cluster_events_total",
     "node_automation_apiserver_event_flooder",
     "node_automation_apiserver_jwks_kid_skew",
@@ -934,6 +945,7 @@
     "node_automation_cilium_linkerd_socklb_conflict",
     "node_automation_cilium_missing_cep_pods",
     "node_automation_cilium_policy_error",
+    "node_automation_cilium_service_id_pressure",
     "node_automation_cloud_cni_nat_degraded",
     "node_automation_cloud_network_quota_exhausted",
     "node_automation_cloud_node_lifecycle_issue",
@@ -963,6 +975,8 @@
     "node_automation_cronjob_too_many_missed_starts",
     "node_automation_crossplane_mass_delete_detected",
     "node_automation_crossplane_provider_degraded",
+    "node_automation_csi_readonly_evicted_total",
+    "node_automation_csi_readonly_volume_detected",
     "node_automation_csi_stale_volume_inuse",
     "node_automation_csi_storage_capacity_issue",
     "node_automation_csinode_volume_pressure",

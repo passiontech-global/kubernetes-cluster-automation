@@ -7,10 +7,12 @@
 package routing
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -581,5 +583,187 @@ func TestKubeProxySyncGuardDeletePodHealOnNodeIgnoresOtherNodeCordon(t *testing.
 
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("cordon on worker-2 must NOT block DeletePodHealOnNode on worker-1, got err=%v", err)
+	}
+}
+
+func TestKubeProxyNFTSegfaultSuppressesBounceAndRateLimitsLogs(t *testing.T) {
+	kubeProxySyncDegradedGauge.Reset()
+	kubeProxyNFTCommentRiskGauge.Reset()
+	t.Cleanup(func() {
+		kubeProxySyncDegradedGauge.Reset()
+		kubeProxyNFTCommentRiskGauge.Reset()
+	})
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	w1 := probetest.ReadyWorkerNode("worker-1", "", 0, false)
+	w2 := probetest.ReadyWorkerNode("worker-2", "", 0, false)
+	kp1 := kubeProxyTestPod("kube-proxy-w1", "worker-1", "10.244.1.2", true)
+	kp2 := kubeProxyTestPod("kube-proxy-w2", "worker-2", "10.244.2.2", true)
+
+	var nftFailActive atomic.Bool
+	nftFailActive.Store(true)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "nftables_sync_failures_total"):
+			if !nftFailActive.Load() {
+				return nil
+			}
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "worker-1"},
+				Value:  2,
+			}}
+		case strings.Contains(query, "last_timestamp_seconds"):
+			if !nftFailActive.Load() {
+				return nil
+			}
+			// Both worker-1 (segfaulting) and worker-2 (merely wedged sync) show sync_stale.
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "worker-1"}, Value: 450},
+				{Labels: map[string]string{"node": "worker-2"}, Value: 450},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(w1, w2, kp1, kp2)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	rawChk := NewKubeProxySyncGuardCheck(p).(*kubeProxySyncGuardCheck)
+	var logCalls atomic.Int32
+	rawChk.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+		logCalls.Add(1)
+		if pod.Name == kp1.Name {
+			return "E1201 12:00:00.123 proxier.go:512] failed to run nft: signal: segmentation fault\n", nil
+		}
+		return "normal sync logs\n", nil
+	}
+
+	// Sweep 1 at t=0: inspects kp1 log once, emits nft_segfault + Warning Event, does not bounce yet.
+	probetest.FreezeNow(p, now)
+	res1 := probetest.Drive(t, t.Context(), p, rawChk)
+	if res1.Pass || !strings.Contains(res1.Why, "worker-1 (nft_segfault)") {
+		t.Fatalf("expected FAIL mentioning worker-1 (nft_segfault), got %+v", res1)
+	}
+	if got := logCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 bounded pod log scan on sweep 1, got %d", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-1", "reason": kubeProxyReasonNFTSegfault,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected nft_segfault metric=1 on worker-1, got %v", m)
+	}
+	evList, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	var sawSegfaultEvent bool
+	for i := range evList.Items {
+		if evList.Items[i].Reason == kubeProxyEventNFTSegfault && evList.Items[i].Regarding.Name == kp1.Name {
+			sawSegfaultEvent = true
+		}
+	}
+	if !sawSegfaultEvent {
+		t.Fatalf("expected Warning Event %s for %s, got %#v", kubeProxyEventNFTSegfault, kp1.Name, evList.Items)
+	}
+
+	// Sweep 2 at t=+2m (inside 5m log scan cooldown): must NOT re-read logs,
+	// MUST continue emitting nft_segfault, MUST suppress bouncing kp1,
+	// while still bouncing non-segfaulting wedged kp2 on worker-2!
+	probetest.FreezeNow(p, now.Add(2*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, rawChk)
+	if res2.Pass {
+		t.Fatalf("expected FAIL on sweep 2, got Pass")
+	}
+	if got := logCalls.Load(); got != 1 {
+		t.Fatalf("expected log reader to remain rate-limited inside 5m (1 call), got %d", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-1", "reason": kubeProxyReasonNFTSegfault,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected nft_segfault metric=1 carried across rate-limited sweep, got %v", m)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("segfaulting kube-proxy pod kp1 must NOT be bounced, got err=%v", err)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("non-segfaulting wedged kube-proxy pod kp2 should be bounced, got err=%v", err)
+	}
+
+	// Sweep 3 at t=+6m (after 5m cooldown): scans again; after nft failures clear on sweep 4, gauge cleans up.
+	probetest.FreezeNow(p, now.Add(6*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, rawChk)
+	if got := logCalls.Load(); got != 2 {
+		t.Fatalf("expected 2nd log scan after 5m rate-limit elapsed, got %d", got)
+	}
+
+	nftFailActive.Store(false)
+	probetest.FreezeNow(p, now.Add(12*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, rawChk)
+	if !res4.Pass {
+		t.Fatalf("expected Pass after nftables_sync_failures and sync_stale clear, got %+v", res4)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-1", "reason": kubeProxyReasonNFTSegfault,
+	}); m != nil {
+		t.Fatalf("expected nft_segfault metric deleted after recovery, got %v", m)
+	}
+}
+
+func TestKubeProxySurfacesCNIDataplaneConflictNodeCondition(t *testing.T) {
+	kubeProxySyncDegradedGauge.Reset()
+	kubeProxyNFTCommentRiskGauge.Reset()
+	t.Cleanup(func() {
+		kubeProxySyncDegradedGauge.Reset()
+		kubeProxyNFTCommentRiskGauge.Reset()
+	})
+
+	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+	n := probetest.ReadyWorkerNode("worker-conflict", "", 0, false)
+	n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+		Type:    kubeProxyCNIConflictCond,
+		Status:  corev1.ConditionTrue,
+		Reason:  "KubeProxyAndCiliumBothActive",
+		Message: "kube-proxy nftables chains active alongside Cilium BPF",
+	})
+
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+
+	// Even with 0 kube-proxy pods, CNIDataplaneConflict NodeCondition surfaces without PromQL calls.
+	cs := fake.NewSimpleClientset(n)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	chk := NewKubeProxySyncGuardCheck(p)
+	probetest.FreezeNow(p, now)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass || !strings.Contains(res.Why, "cni_dataplane_conflict") {
+		t.Fatalf("expected FAIL mentioning cni_dataplane_conflict, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL calls when len(kubeProxyPods)==0, got %d", promHits.Load())
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-conflict", "reason": kubeProxyReasonCNIDataplaneConflict,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected cni_dataplane_conflict gauge=1, got %v", m)
+	}
+	evList, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	var sawEv bool
+	for i := range evList.Items {
+		if evList.Items[i].Reason == kubeProxyEventCNIDataplaneConflict {
+			sawEv = true
+		}
+	}
+	if !sawEv {
+		t.Fatalf("expected CNIDataplaneConflict warning event, got %#v", evList.Items)
 	}
 }

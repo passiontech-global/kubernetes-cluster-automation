@@ -252,4 +252,8 @@ var healthRows = []shared.Module{
 	// execution ordering stays byte-identical.
 	{Name: "fence-readiness-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_FENCE_READINESS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: lifecycle.CheckNameFenceReadinessGuard, New: lifecycle.NewFenceReadinessGuardCheck}},
 	{Name: "stale-mount-evict-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_STALE_MOUNT_EVICT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameStaleMountEvictGuard, New: pvc.NewStaleMountEvictGuardCheck}},
+	// P1-3 & P1-5 standalone checks — appended at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "apiserver-audit-pipeline-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_AUDIT_PIPELINE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerAuditPipelineGuard, New: apiserver.NewAPIServerAuditPipelineGuardCheck}},
+	{Name: "csi-readonly-volume-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CSI_READONLY_VOLUME_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameCSIReadonlyVolumeGuard, New: pvc.NewCSIReadonlyVolumeGuardCheck}},
 }

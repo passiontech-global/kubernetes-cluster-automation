@@ -21,8 +21,10 @@
 package failedjobsjanitor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +36,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -44,6 +47,17 @@ const (
 	// PVC unprotect, resourcequota reconcile) finishes in seconds to
 	// a couple of minutes.
 	stuckTerminatingMaxAge = 2 * time.Hour
+
+	// P1-4: fast unblock via blocking terminal Job/workload pod reap.
+	// When a claim has been Terminating >=10m with pvc-protection and all
+	// remaining references are finished terminal pods (>=15m since exit,
+	// never Failed pods on NotReady/missing nodes) with zero attached VAs,
+	// reaping those terminal pods lets KCM drop pvc-protection organically.
+	pvcFastUnblockMinAge          = 10 * time.Minute
+	pvcTerminalPodMinAge          = 15 * time.Minute
+	pvcTerminalPodReapCap         = 10
+	pvcTerminalPodReapCooldown    = 30 * time.Minute
+	pvcTerminalPodReapEventReason = "StuckPVCTerminalPodReaped"
 
 	// pvcProtectionFinalizer is the in-tree claim-protection finalizer —
 	// it drains only after the pvc-protection-controller verifies no pod
@@ -134,22 +148,33 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	// per-namespace reference scan rides the run-shared census — the
 	// orphan-PVC pass runs the identical pod scan in the same run.
 	census.batchUnstickFresh = true
+	reapedTerminalPods := 0
 	for i := range pvcs {
 		p := &pvcs[i]
-		// va-stuck-terminating: a PVC wedged past the threshold whose ONLY finalizer is
-		// kubernetes.io/pvc-protection is stuck waiting on the protection
-		// controller to prove no pod uses it — when zero pods in the
-		// namespace still reference it, the finalizer is stripped. The
-		// per-namespace reference scan rides the run-shared census — the
-		// orphan-PVC pass runs the identical pod scan in the same run.
-		// The unstick runs BEFORE mark: a PVC whose finalizer just came
-		// off is draining normally — emitting StuckTerminatingResources=1
-		// for it would hold a false warning for the rest of the hour.
+		// P1-4 (default-ON): for any Terminating PVC aged >=10m carrying
+		// kubernetes.io/pvc-protection, reap eligible blocking terminal pods
+		// (Succeeded, or Failed on a Ready node, aged >=15m since completion)
+		// first so KCM drops pvc-protection organically.
 		if p.DeletionTimestamp != nil &&
-			now.Sub(p.DeletionTimestamp.Time) > stuckTerminatingMaxAge &&
-			len(p.Finalizers) == 1 && p.Finalizers[0] == pvcProtectionFinalizer &&
-			j.unstickPVCProtectionWithCensus(ctx, p, census) {
-			continue
+			slices.Contains(p.Finalizers, pvcProtectionFinalizer) {
+			if now.Sub(p.DeletionTimestamp.Time) >= pvcFastUnblockMinAge &&
+				reapedTerminalPods < pvcTerminalPodReapCap {
+				reapedTerminalPods += j.reapBlockingTerminalPVCPodsWithCensus(
+					ctx, p, census, now, pvcTerminalPodReapCap-reapedTerminalPods)
+			}
+			// Fallback strictly when >2h Terminating AND zero pods of ANY
+			// phase reference the claim: strip sole pvc-protection finalizer.
+			if now.Sub(p.DeletionTimestamp.Time) > stuckTerminatingMaxAge &&
+				len(p.Finalizers) == 1 && p.Finalizers[0] == pvcProtectionFinalizer {
+				pr, perr, cached := census.probeNamespacePodClaims(ctx, j, p.Namespace)
+				if perr != nil && !cached {
+					metrics.IncError(j.queue)
+				}
+				if perr == nil && !pr.anyClaims[p.Name] &&
+					j.unstickPVCProtectionWithCensus(ctx, p, census) {
+					continue
+				}
+			}
 		}
 		mark("PersistentVolumeClaim", p.Namespace, p.Name, p.DeletionTimestamp, p.Finalizers)
 	}
@@ -214,7 +239,11 @@ type pvcCensus struct {
 
 type nsPodClaimsProbe struct {
 	inUseClaims        map[string]bool
-	deadFailedPodByPVC map[string]string
+	liveClaims         map[string]bool          // Pending / Running / Unknown pods
+	anyClaims          map[string]bool          // any Pod phase referencing the claim
+	deadFailedPodByPVC map[string]string        // first Failed pod on NotReady/missing node
+	terminalPodsByPVC  map[string][]*corev1.Pod // Succeeded OR Failed on Ready node
+	readyNodes         map[string]bool
 	err                error
 }
 
@@ -549,6 +578,225 @@ func (j *failedJobsJanitor) failedPodOnDeadNode(ctx context.Context,
 // both the live/dead-node PVC in-use set and the first Failed pod on a
 // dead/unknown node per PVC so N stuck PVCs/PVs in one namespace pay O(1)
 // Pod lists instead of O(K).
+func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
+	ctx context.Context,
+	pvc *metav1.PartialObjectMetadata,
+	census *pvcCensus,
+	now time.Time,
+	remainingCap int,
+) int {
+	if remainingCap <= 0 || pvc.DeletionTimestamp == nil ||
+		now.Sub(pvc.DeletionTimestamp.Time) < pvcFastUnblockMinAge ||
+		!slices.Contains(pvc.Finalizers, pvcProtectionFinalizer) {
+		return 0
+	}
+	if census == nil {
+		census = &pvcCensus{}
+	}
+	log := logf.FromContext(ctx)
+
+	pr, err, cached := census.probeNamespacePodClaims(ctx, j, pvc.Namespace)
+	if err != nil {
+		if !cached {
+			metrics.IncError(j.queue)
+		}
+		log.Error(err, "pod census failed — keeping terminal pods (fail closed)",
+			"pvc", pvc.Namespace+"/"+pvc.Name, "cached", cached)
+		return 0
+	}
+	if pr.liveClaims[pvc.Name] {
+		return 0
+	}
+
+	rawCandidates := pr.terminalPodsByPVC[pvc.Name]
+	if len(rawCandidates) == 0 {
+		return 0
+	}
+
+	var agedCandidates []*corev1.Pod
+	for _, cand := range rawCandidates {
+		if cand.DeletionTimestamp != nil {
+			continue
+		}
+		finishedAt, ok := terminalPodFinishedAt(cand)
+		if !ok || finishedAt.After(now) || now.Sub(finishedAt) < pvcTerminalPodMinAge {
+			continue
+		}
+		agedCandidates = append(agedCandidates, cand)
+	}
+	if len(agedCandidates) == 0 {
+		return 0
+	}
+
+	// Confirm PVC still exists, is Terminating, carries pvc-protection, and
+	// resolve its bound PV name before querying VolumeAttachments or pods.
+	fullPVC, err := j.cs.CoreV1().PersistentVolumeClaims(pvc.Namespace).
+		Get(ctx, pvc.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0
+	}
+	if err != nil {
+		metrics.IncError(j.queue)
+		log.Error(err, "full pvc read failed — skipping terminal pod reap (fail closed)",
+			"pvc", pvc.Namespace+"/"+pvc.Name)
+		return 0
+	}
+	if fullPVC.DeletionTimestamp == nil ||
+		!slices.Contains(fullPVC.Finalizers, pvcProtectionFinalizer) {
+		return 0
+	}
+
+	if pvName := fullPVC.Spec.VolumeName; pvName != "" {
+		attached, vaErr, vaCached := j.vaAttachedToPVWithCensus(ctx, census, pvName)
+		if vaErr != nil {
+			if !vaCached {
+				metrics.IncError(j.queue)
+			}
+			log.Error(vaErr, "volumeattachment check failed — skipping terminal pod reap (fail closed)",
+				"pvc", pvc.Namespace+"/"+pvc.Name, "pv", pvName)
+			return 0
+		}
+		if attached {
+			log.Info("SKIP: volumeattachment still attached to bound PV — keeping blocking terminal pod(s)",
+				"pvc", pvc.Namespace+"/"+pvc.Name, "pv", pvName)
+			return 0
+		}
+	}
+
+	// Live quorum check against namespace pods right before deleting: any
+	// non-terminal pod scheduled since the census aborts the reap.
+	freshLive, err := j.claimedPVCNames(ctx, pvc.Namespace)
+	if err != nil {
+		metrics.IncError(j.queue)
+		log.Error(err, "fresh live-pod check failed — skipping terminal pod reap (fail closed)",
+			"pvc", pvc.Namespace+"/"+pvc.Name)
+		return 0
+	}
+	if freshLive[pvc.Name] {
+		log.Info("SKIP: live pod now references Terminating PVC — keeping terminal pod(s)",
+			"pvc", pvc.Namespace+"/"+pvc.Name)
+		return 0
+	}
+
+	slices.SortFunc(agedCandidates, func(a, b *corev1.Pod) int {
+		if x := cmp.Compare(a.Namespace, b.Namespace); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	deleted := 0
+	for _, cand := range agedCandidates {
+		if deleted >= remainingCap {
+			break
+		}
+		live, err := j.cs.CoreV1().Pods(cand.Namespace).Get(ctx, cand.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			metrics.IncError(j.queue)
+			log.Error(err, "live pod Get failed — skipping terminal pod reap",
+				"pod", cand.Namespace+"/"+cand.Name, "pvc", pvc.Namespace+"/"+pvc.Name)
+			continue
+		}
+		if live.DeletionTimestamp != nil || !slices.Contains(kube.PodClaimedPVCs(live), pvc.Name) {
+			continue
+		}
+
+		// HARD GUARD: ONLY delete Succeeded pods OR Failed pods whose node
+		// currently exists AND is NodeReady=True. NEVER delete a Failed pod on
+		// a NotReady, unscheduled, or missing node.
+		switch live.Status.Phase {
+		case corev1.PodSucceeded:
+		case corev1.PodFailed:
+			if live.Spec.NodeName == "" || !pr.readyNodes[live.Spec.NodeName] {
+				continue
+			}
+			nodeObj, nerr := j.cs.CoreV1().Nodes().Get(ctx, live.Spec.NodeName, metav1.GetOptions{})
+			if nerr != nil || !kube.NodeReady(nodeObj) {
+				log.Info("SKIP: Failed pod's node is no longer Ready — keeping pod (hard guard)",
+					"pod", live.Namespace+"/"+live.Name, "node", live.Spec.NodeName,
+					"pvc", pvc.Namespace+"/"+pvc.Name)
+				continue
+			}
+		default:
+			continue
+		}
+
+		finishedAt, ok := terminalPodFinishedAt(live)
+		if !ok || finishedAt.After(now) || now.Sub(finishedAt) < pvcTerminalPodMinAge {
+			continue
+		}
+
+		ledgerKey := "pvc-term-pod/" + live.Namespace + "/" + live.Name + "/" + string(live.UID)
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+			Verdict:  j.verdict,
+			CS:       j.cs,
+			Dyn:      j.dyn,
+			Heals:    &j.stuckPVCReapHeals,
+			Key:      ledgerKey,
+			Cooldown: pvcTerminalPodReapCooldown,
+			Now:      now,
+		})
+		if unverifiable {
+			metrics.IncError(j.queue)
+			return deleted
+		}
+		if !proceed {
+			continue
+		}
+
+		delOpts := kube.UIDDeleteOptions(live.UID, "")
+		if rv := live.ResourceVersion; rv != "" {
+			delOpts.Preconditions.ResourceVersion = &rv
+		}
+		executed, delErr := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:            j.cs,
+			Obj:           live,
+			Action:        "reap-blocking-terminal-pvc-pod",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(ctx context.Context) error {
+			return j.cs.CoreV1().Pods(live.Namespace).Delete(ctx, live.Name, delOpts)
+		})
+		if delErr != nil {
+			if apierrors.IsNotFound(delErr) || apierrors.IsConflict(delErr) {
+				continue
+			}
+			metrics.IncError(j.queue)
+			log.Error(delErr, "terminal pod reap failed",
+				"pod", live.Namespace+"/"+live.Name, "pvc", pvc.Namespace+"/"+pvc.Name)
+			continue
+		}
+		if !executed {
+			continue
+		}
+
+		j.stuckPVCReapHeals.Stamp(ledgerKey, now)
+		deleted++
+		log.Info("REAP: deleted blocking terminal pod on Terminating PVC",
+			"pod", live.Namespace+"/"+live.Name, "phase", live.Status.Phase,
+			"pvc", pvc.Namespace+"/"+pvc.Name,
+			"finishedFor", now.Sub(finishedAt).Truncate(time.Minute))
+		_ = k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("pvc-term-pod."+live.Name, ledgerKey, now),
+			Namespace: live.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "PersistentVolumeClaim",
+				Namespace:  fullPVC.Namespace,
+				Name:       fullPVC.Name,
+				UID:        fullPVC.UID,
+			},
+			Reason: pvcTerminalPodReapEventReason,
+			Note: fmt.Sprintf("Reaped blocking %s pod %s/%s (finished %s ago) holding kubernetes.io/pvc-protection on Terminating PVC %s/%s",
+				live.Status.Phase, live.Namespace, live.Name, now.Sub(finishedAt).Truncate(time.Minute), fullPVC.Namespace, fullPVC.Name),
+		})
+	}
+	return deleted
+}
+
 func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 	j *failedJobsJanitor, ns string) (nsPodClaimsProbe, error, bool) {
 
@@ -562,27 +810,55 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 		}
 	}
 	inUse := map[string]bool{}
+	liveClaims := map[string]bool{}
+	anyClaims := map[string]bool{}
 	deadFailed := map[string]string{}
+	terminalPods := map[string][]*corev1.Pod{}
 	listErr := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
 		kube.Pods(j.cs, ns),
 		func(page []corev1.Pod) error {
 			for i := range page {
 				p := &page[i]
-				if p.Status.Phase == corev1.PodSucceeded {
+				claims := kube.PodClaimedPVCs(p)
+				if len(claims) == 0 {
 					continue
 				}
-				isDeadFailed := false
-				if p.Status.Phase == corev1.PodFailed {
-					if p.Spec.NodeName == "" || ready[p.Spec.NodeName] {
-						continue
+				var isInUse, isLive, isDeadFailed, isTerminalEligible bool
+				switch p.Status.Phase {
+				case corev1.PodSucceeded:
+					isTerminalEligible = true
+				case corev1.PodFailed:
+					if p.Spec.NodeName != "" {
+						if !ready[p.Spec.NodeName] {
+							isInUse = true
+							isDeadFailed = true
+						} else {
+							isTerminalEligible = true
+						}
 					}
-					isDeadFailed = true
+				default:
+					isInUse = true
+					isLive = true
 				}
-				for _, claim := range kube.PodClaimedPVCs(p) {
-					inUse[claim] = true
+				var pCopy *corev1.Pod
+				if isTerminalEligible {
+					cObj := *p
+					pCopy = &cObj
+				}
+				for _, claim := range claims {
+					anyClaims[claim] = true
+					if isInUse {
+						inUse[claim] = true
+					}
+					if isLive {
+						liveClaims[claim] = true
+					}
 					if isDeadFailed && deadFailed[claim] == "" {
 						deadFailed[claim] = p.Name
+					}
+					if pCopy != nil {
+						terminalPods[claim] = append(terminalPods[claim], pCopy)
 					}
 				}
 			}
@@ -590,7 +866,11 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 		})
 	pr := nsPodClaimsProbe{
 		inUseClaims:        inUse,
+		liveClaims:         liveClaims,
+		anyClaims:          anyClaims,
 		deadFailedPodByPVC: deadFailed,
+		terminalPodsByPVC:  terminalPods,
+		readyNodes:         ready,
 		err:                listErr,
 	}
 	if c.nsPodClaims == nil {

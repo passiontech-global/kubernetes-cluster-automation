@@ -1,16 +1,30 @@
 package cilium
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -253,4 +267,327 @@ func TestCiliumDatapathMapGuardDropReasons(t *testing.T) {
 			t.Fatal("sum 1.2 > 1 must fail invalid_identity_drops")
 		}
 	})
+}
+
+func makeCiliumWorkersAndAgents(count int) ([]runtime.Object, []*corev1.Pod) {
+	objs := make([]runtime.Object, 0, count*2)
+	pods := make([]*corev1.Pod, 0, count)
+	for i := range count {
+		name := fmt.Sprintf("w%d", i+1)
+		objs = append(objs, probetest.ReadyWorkerNode(name, "", 0, false))
+		ap := ciliumAgentPod(name, time.Hour)
+		objs = append(objs, ap)
+		pods = append(pods, ap)
+	}
+	return objs, pods
+}
+
+func makeEstablishedBGPConfig(node string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumBGPNodeConfig",
+			"metadata": map[string]any{
+				"name": node,
+			},
+			"status": map[string]any{
+				"bgpInstances": []any{
+					map[string]any{
+						"localASN": int64(64512),
+						"peers": []any{
+							map[string]any{
+								"peerAddress":  "10.0.0.1",
+								"sessionState": "established",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestCiliumDatapathQueriesUseNodeGrouping(t *testing.T) {
+	if !strings.Contains(ciliumDatapathQueries[0].query, "sum by (node)") {
+		t.Fatalf("bpf_map_ops_fail query must aggregate sum by (node), got %q", ciliumDatapathQueries[0].query)
+	}
+	if !strings.Contains(ciliumDatapathQueries[1].query, "sum by (node)") {
+		t.Fatalf("endpoint_regeneration_fail query must aggregate sum by (node), got %q", ciliumDatapathQueries[1].query)
+	}
+}
+
+func TestCiliumDatapathHealDefaultOffAndOptInSustainedSingleNode(t *testing.T) {
+	testutil.CleanupMetric(t, ciliumDatapathDegradedGauge, "endpoint_regeneration_fail", "invalid_identity_drops")
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "endpoint_regeneration_total") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1"},
+				Value:  1,
+			}}
+		}
+		return nil
+	})
+
+	// 1. Default OFF: 3 consecutive sweeps on 1 of 8 Ready workers -> 0 restarts.
+	objsOff, _ := makeCiliumWorkersAndAgents(8)
+	csOff := fake.NewSimpleClientset(objsOff...)
+	dOff := probetest.NewDeps(csOff, probetest.OpDyn())
+	dOff.Cfg.HTTPContent.URL = srv.URL
+	dOff.HTTPClient = srv.Client()
+	chkOff := NewCiliumDatapathMapGuardCheck(dOff)
+	for step := range 3 {
+		probetest.FreezeNow(dOff, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dOff, chkOff)
+	}
+	if _, err := csOff.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("opt-in default=false must not delete cilium-w1, got err=%v", err)
+	}
+
+	// 2. Opt-in ENABLED: sweeps 1 & 2 do NOT delete; sweep 3 (>=3 consecutive) gracefully deletes w1 with UID precondition;
+	// 1h cooldown prevents re-delete on recreated pod within 1h.
+	t.Setenv(EnvCiliumDatapathHealEnabled, "true")
+	objsOn, _ := makeCiliumWorkersAndAgents(8)
+	csOn := fake.NewSimpleClientset(objsOn...)
+	var deletedUID string
+	csOn.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		da := a.(k8stesting.DeleteAction)
+		if opts := da.GetDeleteOptions(); opts.Preconditions != nil && opts.Preconditions.UID != nil {
+			deletedUID = string(*opts.Preconditions.UID)
+		}
+		return false, nil, nil
+	})
+	dOn := probetest.NewDeps(csOn, probetest.OpDyn())
+	dOn.Cfg.HTTPContent.URL = srv.URL
+	dOn.HTTPClient = srv.Client()
+	chkOn := NewCiliumDatapathMapGuardCheck(dOn)
+
+	// Sweep 1 & 2: below >=3 threshold -> pod stays alive.
+	for step := range 2 {
+		probetest.FreezeNow(dOn, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dOn, chkOn)
+		if _, err := csOn.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("sweep %d (<3) must not delete cilium-w1, got err=%v", step+1, err)
+		}
+	}
+
+	// Sweep 3: >=3 sustained sweeps -> deletes cilium-w1 with UID precondition.
+	probetest.FreezeNow(dOn, now.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), dOn, chkOn)
+	if _, err := csOn.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("sweep 3 must delete cilium-w1, got err=%v", err)
+	}
+	if deletedUID != "uid-cilium-w1" {
+		t.Fatalf("expected UID precondition uid-cilium-w1, got %q", deletedUID)
+	}
+
+	// Recreate cilium-w1 and run 3 more sweeps inside 1h cooldown -> 1h per-node cooldown blocks repeat restart.
+	recreated := ciliumAgentPod("w1", time.Minute)
+	recreated.UID = "uid-cilium-w1-new"
+	_, _ = csOn.CoreV1().Pods("kube-system").Create(t.Context(), recreated, metav1.CreateOptions{})
+	for step := range 3 {
+		probetest.FreezeNow(dOn, now.Add(30*time.Minute+time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dOn, chkOn)
+	}
+	if _, err := csOn.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("1h per-node cooldown must prevent second delete of recreated pod, got err=%v", err)
+	}
+}
+
+func TestCiliumDatapathHealVetosBlastRadiusSoleVIPAndMultiNode(t *testing.T) {
+	testutil.CleanupMetric(t, ciliumDatapathDegradedGauge, "endpoint_regeneration_fail", "invalid_identity_drops")
+	t.Setenv(EnvCiliumDatapathHealEnabled, "true")
+
+	now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+
+	// 1. Blast-radius <15% guard: 5 nodes total -> 1/5 = 20% >= 15% -> VETO restart.
+	srvOne, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "endpoint_regeneration_total") {
+			return []probetest.PromTestSample{{Labels: map[string]string{"node": "w1"}, Value: 1}}
+		}
+		return nil
+	})
+	objs5, _ := makeCiliumWorkersAndAgents(5)
+	cs5 := fake.NewSimpleClientset(objs5...)
+	d5 := probetest.NewDeps(cs5, probetest.OpDyn())
+	d5.Cfg.HTTPContent.URL = srvOne.URL
+	d5.HTTPClient = srvOne.Client()
+	chk5 := NewCiliumDatapathMapGuardCheck(d5)
+	for step := range 3 {
+		probetest.FreezeNow(d5, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d5, chk5)
+	}
+	if _, err := cs5.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("<15%% blast-radius guard must block delete on 5-node cluster, got err=%v", err)
+	}
+
+	// 2. Control-plane node skipped even with >=8 nodes and sustained errors.
+	objsCP, _ := makeCiliumWorkersAndAgents(8)
+	objsCP[0].(*corev1.Node).Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
+	csCP := fake.NewSimpleClientset(objsCP...)
+	dCP := probetest.NewDeps(csCP, probetest.OpDyn())
+	dCP.Cfg.HTTPContent.URL = srvOne.URL
+	dCP.HTTPClient = srvOne.Client()
+	chkCP := NewCiliumDatapathMapGuardCheck(dCP)
+	for step := range 3 {
+		probetest.FreezeNow(dCP, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dCP, chkCP)
+	}
+	if _, err := csCP.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("control-plane node must NOT be restarted, got err=%v", err)
+	}
+
+	// 3. Sole active L2 VIP Lease holder -> VETO restart.
+	objsL2, _ := makeCiliumWorkersAndAgents(8)
+	l2Lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium-l2announce-vip-apps"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       ptr.To("w1"),
+			LeaseDurationSeconds: ptr.To(int32(30)),
+			RenewTime:            &metav1.MicroTime{Time: now.Add(15 * time.Minute)},
+		},
+	}
+	csL2 := fake.NewSimpleClientset(append(objsL2, l2Lease)...)
+	dL2 := probetest.NewDeps(csL2, probetest.OpDyn())
+	dL2.Cfg.HTTPContent.URL = srvOne.URL
+	dL2.HTTPClient = srvOne.Client()
+	chkL2 := NewCiliumDatapathMapGuardCheck(dL2)
+	for step := range 3 {
+		probetest.FreezeNow(dL2, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dL2, chkL2)
+	}
+	if _, err := csL2.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("sole active L2 VIP holder must NOT be restarted, got err=%v", err)
+	}
+
+	// 4. Sole active BGP speaker -> VETO restart; redundant BGP peers -> restart allowed.
+	objsBGP, _ := makeCiliumWorkersAndAgents(8)
+	csBGPSole := fake.NewSimpleClientset(objsBGP...)
+	dBGPSole := probetest.NewDeps(csBGPSole, probetest.OpDyn(makeEstablishedBGPConfig("w1")))
+	dBGPSole.Cfg.HTTPContent.URL = srvOne.URL
+	dBGPSole.HTTPClient = srvOne.Client()
+	chkBGPSole := NewCiliumDatapathMapGuardCheck(dBGPSole)
+	for step := range 3 {
+		probetest.FreezeNow(dBGPSole, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dBGPSole, chkBGPSole)
+	}
+	if _, err := csBGPSole.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("sole active BGP speaker must NOT be restarted, got err=%v", err)
+	}
+
+	objsBGPMulti, _ := makeCiliumWorkersAndAgents(8)
+	csBGPMulti := fake.NewSimpleClientset(objsBGPMulti...)
+	dBGPMulti := probetest.NewDeps(csBGPMulti, probetest.OpDyn(makeEstablishedBGPConfig("w1"), makeEstablishedBGPConfig("w2")))
+	dBGPMulti.Cfg.HTTPContent.URL = srvOne.URL
+	dBGPMulti.HTTPClient = srvOne.Client()
+	chkBGPMulti := NewCiliumDatapathMapGuardCheck(dBGPMulti)
+	for step := range 3 {
+		probetest.FreezeNow(dBGPMulti, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dBGPMulti, chkBGPMulti)
+	}
+	if _, err := csBGPMulti.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("node with redundant BGP peer w2 SHOULD restart safely, got err=%v", err)
+	}
+
+	// 5. >=2 nodes simultaneous errors -> VETO restart AND escalate via heal.Escalate!
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	srvTwo, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "endpoint_regeneration_total") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w1"}, Value: 1},
+				{Labels: map[string]string{"node": "w2"}, Value: 1},
+			}
+		}
+		return nil
+	})
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+	objsMulti, _ := makeCiliumWorkersAndAgents(8)
+	csMulti := fake.NewSimpleClientset(objsMulti...)
+	dMulti := probetest.NewDeps(csMulti, probetest.OpDyn())
+	dMulti.Policy = pol
+	dMulti.Cfg.HTTPContent.URL = srvTwo.URL
+	dMulti.HTTPClient = srvTwo.Client()
+	chkMulti := NewCiliumDatapathMapGuardCheck(dMulti)
+	for step := range 3 {
+		probetest.FreezeNow(dMulti, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dMulti, chkMulti)
+	}
+	pol.ShutdownEscalation(context.Background())
+
+	for _, name := range []string{"cilium-w1", "cilium-w2"} {
+		if _, err := csMulti.CoreV1().Pods("kube-system").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("multi-node error must VETO restarts (%s kept), got err=%v", name, err)
+		}
+	}
+	escMu.Lock()
+	defer escMu.Unlock()
+	if len(escEvts) != 1 || escEvts[0].GuardrailReason != "cilium_datapath_multi_node_veto" {
+		t.Fatalf("expected 1 multi-node veto escalation, got %+v", escEvts)
+	}
+}
+
+func TestCiliumDatapathHealRespectsDryRunAndMaintenance(t *testing.T) {
+	testutil.CleanupMetric(t, ciliumDatapathDegradedGauge, "invalid_identity_drops")
+	t.Setenv(EnvCiliumDatapathHealEnabled, "true")
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	srvID, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "cilium_drop_count_total") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1", "reason": "Invalid identity"},
+				Value:  3,
+			}}
+		}
+		return nil
+	})
+
+	// DRY_RUN=true -> 0 deletes after 3 sustained sweeps of invalid_identity_drops.
+	objsDry, _ := makeCiliumWorkersAndAgents(8)
+	csDry := fake.NewSimpleClientset(objsDry...)
+	polDry := heal.NewPolicy()
+	polDry.ConfigureDryRun(true, nil)
+	dDry := probetest.NewDeps(csDry, probetest.OpDyn())
+	dDry.Policy = polDry
+	dDry.Cfg.HTTPContent.URL = srvID.URL
+	dDry.HTTPClient = srvID.Client()
+	chkDry := NewCiliumDatapathMapGuardCheck(dDry)
+	for step := range 3 {
+		probetest.FreezeNow(dDry, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dDry, chkDry)
+	}
+	if _, err := csDry.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("DRY_RUN must preserve cilium-w1, got err=%v", err)
+	}
+
+	// Node maintenance cordon on w1 -> ScopeNode blocks delete.
+	objsMaint, _ := makeCiliumWorkersAndAgents(8)
+	objsMaint[0].(*corev1.Node).Spec.Unschedulable = true
+	csMaint := fake.NewSimpleClientset(objsMaint...)
+	dMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
+	dMaint.Cfg.HTTPContent.URL = srvID.URL
+	dMaint.HTTPClient = srvID.Client()
+	chkMaint := NewCiliumDatapathMapGuardCheck(dMaint)
+	for step := range 3 {
+		probetest.FreezeNow(dMaint, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), dMaint, chkMaint)
+	}
+	if _, err := csMaint.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("node-scoped maintenance must block delete on w1, got err=%v", err)
+	}
 }

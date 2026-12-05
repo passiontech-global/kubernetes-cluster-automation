@@ -65,7 +65,7 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
 	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
 	m := testutil.NewStubManager()
-	regs := make([]shared.CheckReg, 149)
+	regs := make([]shared.CheckReg, 151)
 	for i := range regs {
 		regs[i] = shared.CheckReg{
 			Name: fmt.Sprintf("synthetic-check-%d", i),
@@ -84,7 +84,7 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	testutil.ExpectPeriodic(t, m, "cluster-health-probes", 5*time.Minute)
 	p := m.Added[0].(*shared.Periodic)
 	if p.RunTimeout != 39*time.Minute {
-		t.Fatalf("149-check RunTimeout = %v, want 39m (19 waves * 2m + 1m)", p.RunTimeout)
+		t.Fatalf("151-check RunTimeout = %v, want 39m (19 waves * 2m + 1m)", p.RunTimeout)
 	}
 
 	mEmpty := testutil.NewStubManager()
@@ -135,9 +135,9 @@ func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
 		t.Fatalf("single PerCheckTimeoutProvider RunTimeout = %v, want 13m", pSingle.RunTimeout)
 	}
 
-	// Full 149-check fleet preserves the 39m RunTimeout contract.
+	// Full 151-check fleet preserves the 39m RunTimeout contract.
 	m := testutil.NewStubManager()
-	regs := make([]shared.CheckReg, 149)
+	regs := make([]shared.CheckReg, 151)
 	for i := range regs {
 		regs[i] = shared.CheckReg{
 			Name: fmt.Sprintf("synthetic-check-%d", i),
@@ -159,7 +159,7 @@ func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
 	}
 	p := m.Added[0].(*shared.Periodic)
 	if p.RunTimeout != 39*time.Minute {
-		t.Fatalf("149-check RunTimeout = %v, want 39m", p.RunTimeout)
+		t.Fatalf("151-check RunTimeout = %v, want 39m", p.RunTimeout)
 	}
 }
 
