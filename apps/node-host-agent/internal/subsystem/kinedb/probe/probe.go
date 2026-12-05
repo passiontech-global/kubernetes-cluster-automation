@@ -80,12 +80,12 @@ type Probe struct {
 }
 
 // New returns the probe loop over d, filling the wire-probe seam
-// default (the Go-native PG v3 StartupMessage) when the config
-// left it unset.
+// default (the Go-native PG v3 SSLRequest+StartupMessage probe) when
+// the config left it unset.
 func New(d *kdeps.Deps) *Probe {
 	if d.Cfg.WireFn == nil {
 		d.Cfg.WireFn = func(ctx context.Context, addr string) bool {
-			return pgWireProbe(ctx, addr, pgWireTimeout)
+			return probee.PGWireProbeWithTLS(ctx, addr, pgWireTimeout, d.PoolerSSLMode())
 		}
 	}
 	return &Probe{d: d}

@@ -1076,3 +1076,45 @@ func TestMaintSkipsUrgentReindexRightAfterHeavyReindex(t *testing.T) {
 		t.Fatalf("expected exactly 1 heavy REINDEX (no back-to-back urgentReindex), got %d", reindexCount)
 	}
 }
+
+func TestMaintRepackPropagatesPGSSLMODE(t *testing.T) {
+	k, fr, _ := fixture(t, maintBloatRules)
+	res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+	k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res, func(string) {})
+	if res.repackState != "done" {
+		t.Fatalf("repackState=%q notes=%v", res.repackState, res.notes)
+	}
+	var sawArg, sawPrefer bool
+	for i, argv := range fr.Cmds() {
+		if strings.Contains(strings.Join(argv, " "), "pg_repack -h 127.0.0.1") {
+			sawArg = strings.Contains(strings.Join(argv, " "), "-e PGSSLMODE")
+			for _, kv := range fr.Envs()[i] {
+				if kv == "PGSSLMODE=prefer" {
+					sawPrefer = true
+				}
+			}
+		}
+	}
+	if !sawArg || !sawPrefer {
+		t.Fatalf("pg_repack missing PGSSLMODE=prefer propagation: sawArg=%v sawPrefer=%v cmds=%v envs=%v",
+			sawArg, sawPrefer, fr.Cmds(), fr.Envs())
+	}
+
+	t.Setenv("PGSSLMODE", "require")
+	fr.ClearLog()
+	res2 := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+	k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res2, func(string) {})
+	var sawRequire bool
+	for i, argv := range fr.Cmds() {
+		if strings.Contains(strings.Join(argv, " "), "pg_repack -h 127.0.0.1") {
+			for _, kv := range fr.Envs()[i] {
+				if kv == "PGSSLMODE=require" {
+					sawRequire = true
+				}
+			}
+		}
+	}
+	if !sawRequire {
+		t.Fatalf("pg_repack missing PGSSLMODE=require propagation: envs=%v", fr.Envs())
+	}
+}

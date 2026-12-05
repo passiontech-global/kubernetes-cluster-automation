@@ -314,16 +314,29 @@ func (p *Probe) checkPGBWedge(ctx context.Context, pg, pgb, user, pass string,
 	// restart` would kill. Saturation/auth wedges skip it: a queue
 	// past WaitMax or a broken auth path wants the full bounce.
 	if starveFire && !saturated && fails < fires {
-		_, err := p.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{p.d.Cfg.Runtime, "exec",
-			"-e", "PGPASSWORD", pg,
+		poolerSSL := p.d.ExplicitPoolerSSLMode()
+		execArgv := []string{p.d.Cfg.Runtime, "exec"}
+		execEnv := kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)
+		if poolerSSL != "" {
+			execArgv = append(execArgv, "-e", "PGSSLMODE")
+			execEnv = kdeps.WithPGSSLMode(execEnv, poolerSSL)
+		}
+		execArgv = append(execArgv, "-e", "PGPASSWORD", pg,
 			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT"}, "")
+			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT")
+		_, err := p.d.ExecEnv(ctx, execEnv, execArgv, "")
 		if err != nil {
 			if u, pw, ok := p.pgbouncerCreds(ctx, pgb, "admin_users"); ok {
-				_, err = p.d.ExecEnv(ctx, []string{"PGPASSWORD=" + pw},
-					[]string{p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
-						"psql", "-h", "127.0.0.1", "-p", "5432",
-						"-U", u, "-d", pgbAdminDB, "-Aqc", "RECONNECT"}, "")
+				fbArgv := []string{p.d.Cfg.Runtime, "exec"}
+				fbEnv := []string{"PGPASSWORD=" + pw}
+				if poolerSSL != "" {
+					fbArgv = append(fbArgv, "-e", "PGSSLMODE")
+					fbEnv = append(fbEnv, "PGSSLMODE="+poolerSSL)
+				}
+				fbArgv = append(fbArgv, "-e", "PGPASSWORD", pgb,
+					"psql", "-h", "127.0.0.1", "-p", "5432",
+					"-U", u, "-d", pgbAdminDB, "-Aqc", "RECONNECT")
+				_, err = p.d.ExecEnv(ctx, fbEnv, fbArgv, "")
 			}
 		}
 		if err == nil {

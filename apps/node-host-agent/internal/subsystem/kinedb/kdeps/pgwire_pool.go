@@ -5,9 +5,11 @@ package kdeps
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -34,8 +36,84 @@ type pgPoolKey struct {
 }
 
 type pgPoolEntry struct {
-	pass string
-	pool *pgxpool.Pool
+	pass    string
+	sslMode string
+	pool    *pgxpool.Pool
+}
+
+func normalizeSSLMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return ""
+	}
+}
+
+func (d *Deps) envFileValue(key string) string {
+	if d == nil || d.Cfg.EnvFile == "" {
+		return ""
+	}
+	data, err := os.ReadFile(d.Cfg.EnvFile)
+	if err != nil {
+		return ""
+	}
+	return EnvValue(string(data), key)
+}
+
+func (d *Deps) explicitPGSSLMode() string {
+	if m := normalizeSSLMode(os.Getenv("PGSSLMODE")); m != "" {
+		return m
+	}
+	return normalizeSSLMode(d.envFileValue("PGSSLMODE"))
+}
+
+// DirectSSLMode returns the effective libpq sslmode for direct Postgres
+// connections (PGSSLMODE env > stack .env PGSSLMODE > "prefer").
+func (d *Deps) DirectSSLMode() string {
+	if m := d.explicitPGSSLMode(); m != "" {
+		return m
+	}
+	return "prefer"
+}
+
+// ExplicitPoolerSSLMode returns the configured libpq sslmode for PgBouncer
+// client connections when explicitly set via PGSSLMODE (process env or stack
+// .env) or PGBOUNCER_CLIENT_TLS_SSLMODE (stack .env), or "" if unset.
+func (d *Deps) ExplicitPoolerSSLMode() string {
+	if m := d.explicitPGSSLMode(); m != "" {
+		return m
+	}
+	return normalizeSSLMode(d.envFileValue("PGBOUNCER_CLIENT_TLS_SSLMODE"))
+}
+
+// PoolerSSLMode returns the effective libpq sslmode for PgBouncer client
+// connections (ExplicitPoolerSSLMode, falling back to "prefer").
+func (d *Deps) PoolerSSLMode() string {
+	if m := d.ExplicitPoolerSSLMode(); m != "" {
+		return m
+	}
+	return "prefer"
+}
+
+func (d *Deps) sslMode(isDirect bool) string {
+	if isDirect {
+		return d.DirectSSLMode()
+	}
+	return d.PoolerSSLMode()
+}
+
+func (d *Deps) explicitPGSSLRootCert() string {
+	if v := strings.TrimSpace(os.Getenv("PGSSLROOTCERT")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(d.envFileValue("PGSSLROOTCERT"))
+}
+
+func libpqQuote(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `'`, `\'`)
+	return "'" + v + "'"
 }
 
 func (d *Deps) wireEnabled() bool {
@@ -140,10 +218,10 @@ func (d *Deps) maintTimeoutsMS() (stmtMS, lockMS int64) {
 }
 
 func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfig, error) {
-	return d.buildConnConfigDB(addr, pgWireDatabase, user, pass, appName)
+	return d.buildConnConfigDB(addr, pgWireDatabase, user, pass, appName, true)
 }
 
-func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string) (*pgx.ConnConfig, error) {
+func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string, isDirect bool) (*pgx.ConnConfig, error) {
 	if db == "" {
 		db = pgWireDatabase
 	}
@@ -155,15 +233,33 @@ func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string) (*pgx.Con
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := pgx.ParseConfig("")
+	sslMode := d.sslMode(isDirect)
+	connStr := fmt.Sprintf("host=%s port=%d dbname=%s user=%s sslmode=%s",
+		libpqQuote(host), port, libpqQuote(db), libpqQuote(user), libpqQuote(sslMode))
+	cfg, err := pgx.ParseConfig(connStr)
 	if err != nil {
 		return nil, err
 	}
-	cfg.Host = host
-	cfg.Port = uint16(port)
-	cfg.User = user
+	// Self-signed/internal PgBouncer & Postgres certs use sslmode=require/prefer
+	// without CA verification unless PGSSLROOTCERT is explicitly configured.
+	if (sslMode == "prefer" || sslMode == "allow" || sslMode == "require") &&
+		d.explicitPGSSLRootCert() == "" {
+		clearRootCAVerify := func(tc *tls.Config) {
+			if tc == nil {
+				return
+			}
+			tc.InsecureSkipVerify = true
+			tc.VerifyPeerCertificate = nil
+			tc.RootCAs = nil
+		}
+		clearRootCAVerify(cfg.TLSConfig)
+		for _, fb := range cfg.Fallbacks {
+			if fb != nil {
+				clearRootCAVerify(fb.TLSConfig)
+			}
+		}
+	}
 	cfg.Password = pass
-	cfg.Database = db
 	cfg.ConnectTimeout = pgWireDialTimeout
 	// Simple protocol matches `psql -tAc`: no server prepared statement
 	// state (PgBouncer transaction-pool safe) and raw PostgreSQL wire
@@ -183,6 +279,7 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	if db == "" {
 		db = pgWireDatabase
 	}
+	sslMode := d.sslMode(isDirect)
 	key := pgPoolKey{
 		addr:     addr,
 		user:     user,
@@ -194,7 +291,7 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	var superseded *pgxpool.Pool
 	d.pgMu.Lock()
 	if entry, ok := d.pgPools[key]; ok {
-		if entry.pass == pass {
+		if entry.pass == pass && entry.sslMode == sslMode {
 			d.pgMu.Unlock()
 			return entry.pool, nil
 		}
@@ -210,7 +307,7 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 		superseded = nil
 	}
 
-	connCfg, err := d.buildConnConfigDB(addr, db, user, pass, appName)
+	connCfg, err := d.buildConnConfigDB(addr, db, user, pass, appName, isDirect)
 	if err != nil {
 		return nil, err
 	}
@@ -247,14 +344,14 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 		d.pgPools = make(map[pgPoolKey]pgPoolEntry)
 	}
 	if existing, ok := d.pgPools[key]; ok {
-		if existing.pass == pass {
+		if existing.pass == pass && existing.sslMode == sslMode {
 			d.pgMu.Unlock()
 			go pool.Close()
 			return existing.pool, nil
 		}
 		superseded = existing.pool
 	}
-	d.pgPools[key] = pgPoolEntry{pass: pass, pool: pool}
+	d.pgPools[key] = pgPoolEntry{pass: pass, sslMode: sslMode, pool: pool}
 	d.pgMu.Unlock()
 	if superseded != nil {
 		go superseded.Close()

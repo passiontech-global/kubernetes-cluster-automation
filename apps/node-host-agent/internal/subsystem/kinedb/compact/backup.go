@@ -114,8 +114,9 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 			}
 			tmp = tmpDir + "/kine.dump"
 			t0 = g.d.Cfg.Clock.Now()
-			_, dumpErr = g.d.ExecLongEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameCompact), []string{g.d.Cfg.Runtime,
-				"exec", "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
+			dumpEnv := kdeps.WithPGSSLMode(kdeps.PsqlPassEnv(pass, kdeps.AppNameCompact), g.d.DirectSSLMode())
+			_, dumpErr = g.d.ExecLongEnv(ctx, dumpEnv, []string{g.d.Cfg.Runtime,
+				"exec", "-e", "PGSSLMODE", "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
 				"sh", "-c", `umask 077 && exec pg_dump -Fc -h 127.0.0.1 -U "$1" -d postgres -f "$2"`,
 				"pg_dump", user, tmp}, "")
 			return nil

@@ -55,6 +55,9 @@ func (d *Deps) psqlExecArgsDB(pg, user, db string, interactive bool,
 	for _, v := range envForward {
 		argv = append(argv, "-e", v)
 	}
+	if d.explicitPGSSLMode() != "" {
+		argv = append(argv, "-e", "PGSSLMODE")
+	}
 	argv = append(argv, pg,
 		"psql", "-h", "127.0.0.1", "-U", user, "-d", db)
 	return append(argv, extra...)
@@ -117,10 +120,26 @@ func (d *Deps) queryPGOptions() string {
 	return fmt.Sprintf("-c statement_timeout=%d", stmt.Milliseconds())
 }
 
+// WithPGSSLMode returns a copy of env with PGSSLMODE=mode set (replacing any
+// prior PGSSLMODE entry so child processes never see duplicates).
+func WithPGSSLMode(env []string, mode string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "PGSSLMODE=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "PGSSLMODE="+mode)
+}
+
 // PsqlQueryEnv is PsqlPassEnv plus the query PGOPTIONS statement_timeout
-// bound derived from CmdTimeout.
+// bound derived from CmdTimeout (and PGSSLMODE when explicitly configured).
 func (d *Deps) PsqlQueryEnv(pass, appName string) []string {
-	return append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.queryPGOptions())
+	env := append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.queryPGOptions())
+	if m := d.explicitPGSSLMode(); m != "" {
+		env = append(env, "PGSSLMODE="+m)
+	}
+	return env
 }
 
 // maintPGOptions renders the PGOPTIONS value every long-budget
@@ -141,11 +160,15 @@ func (d *Deps) maintPGOptions() string {
 
 // PsqlMaintEnv is PsqlPassEnv plus the PGOPTIONS maintenance psql
 // sessions carry (statement/lock timeouts — the kinedb statement-
-// timeout hardening). Restricted to psql: pg_dump is also a libpq
-// client but its per-table COPY streams must not inherit a
-// statement cap, so backup.go keeps PsqlPassEnv.
+// timeout hardening) and PGSSLMODE when explicitly configured.
+// Restricted to psql: pg_dump is also a libpq client but its per-table
+// COPY streams must not inherit a statement cap, so backup.go keeps PsqlPassEnv.
 func (d *Deps) PsqlMaintEnv(pass, appName string) []string {
-	return append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.maintPGOptions())
+	env := append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.maintPGOptions())
+	if m := d.explicitPGSSLMode(); m != "" {
+		env = append(env, "PGSSLMODE="+m)
+	}
+	return env
 }
 
 // ensureSQLStdin terminates sql with a semicolon and newline so `psql -f -`
@@ -350,9 +373,13 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 			d.Cfg.LongCmdTimeout+holdStmtTimeoutMargin)
 		defer ccancel()
 		cycle.RunWithHeartbeat(cctx, time.Minute, func(hctx context.Context) {
+			holdEnv := append(PsqlPassEnv(pass, holdApp),
+				"PGOPTIONS="+d.holdPGOptions())
+			if m := d.explicitPGSSLMode(); m != "" {
+				holdEnv = append(holdEnv, "PGSSLMODE="+m)
+			}
 			holdOut, holdErr = d.Cfg.Run(hctx,
-				append(PsqlPassEnv(pass, holdApp),
-					"PGOPTIONS="+d.holdPGOptions()),
+				holdEnv,
 				d.PsqlMaintArgs(pg, user, true, "-f", "-"), script)
 		})
 	}()

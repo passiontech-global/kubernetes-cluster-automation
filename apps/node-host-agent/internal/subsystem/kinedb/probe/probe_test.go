@@ -2,10 +2,18 @@ package probe
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"strings"
@@ -48,7 +56,8 @@ func TestPGFirstByteOK(t *testing.T) {
 	}
 }
 
-// wireListener answers every conn with resp after reading one write.
+// wireListener answers every conn with resp after handling SSLRequest ('N')
+// and reading the StartupMessage.
 func wireListener(t *testing.T, resp byte) string {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -64,9 +73,27 @@ func wireListener(t *testing.T, resp byte) string {
 			}
 			go func(c net.Conn) {
 				defer func() { _ = c.Close() }()
-				buf := make([]byte, 64)
-				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{resp})
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				for {
+					var lenBuf [4]byte
+					if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lenBuf[:]))
+					if n < 8 || n > 4096 {
+						return
+					}
+					payload := make([]byte, n-4)
+					if _, err := io.ReadFull(c, payload); err != nil {
+						return
+					}
+					if bytes.Equal(payload, []byte{0x04, 0xd2, 0x16, 0x2f}) {
+						_, _ = c.Write([]byte{'N'})
+						continue
+					}
+					_, _ = c.Write([]byte{resp})
+					return
+				}
 			}(c)
 		}
 	}()
@@ -83,6 +110,113 @@ func TestPGWireProbe(t *testing.T) {
 	// Closed port → dial refused → fail.
 	if pgWireProbe(context.Background(), "127.0.0.1:1", testWireTO) {
 		t.Fatal("accepted a refused connection")
+	}
+}
+
+func TestProbeWireFnRespectsEnvFileSSLMode(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "pgbouncer-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no loopback")
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				var lenBuf [4]byte
+				if _, rerr := io.ReadFull(conn, lenBuf[:]); rerr != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint32(lenBuf[:]))
+				if n < 8 || n > 4096 {
+					return
+				}
+				payload := make([]byte, n-4)
+				if _, rerr := io.ReadFull(conn, payload); rerr != nil {
+					return
+				}
+				if !bytes.Equal(payload, []byte{0x04, 0xd2, 0x16, 0x2f}) {
+					return
+				}
+				_, _ = conn.Write([]byte{'S'})
+				tc := tls.Server(conn, tlsCfg)
+				if herr := tc.HandshakeContext(t.Context()); herr != nil {
+					return
+				}
+				defer func() { _ = tc.Close() }()
+				if _, rerr := io.ReadFull(tc, lenBuf[:]); rerr != nil {
+					return
+				}
+				sn := int(binary.BigEndian.Uint32(lenBuf[:]))
+				if sn < 8 || sn > 4096 {
+					return
+				}
+				spayload := make([]byte, sn-4)
+				if _, rerr := io.ReadFull(tc, spayload); rerr != nil {
+					return
+				}
+				_, _ = tc.Write([]byte{'R'})
+			}(c)
+		}
+	}()
+
+	cfg, fr, _ := kdepstest.Config(t, kdepstest.ProbeOKRules)
+	cfg.WireFn = nil
+	if werr := os.WriteFile(cfg.EnvFile, []byte("POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=secret\nPGBOUNCER_CLIENT_TLS_SSLMODE=require\n"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	p := New(kdepstest.Deps(t, cfg))
+	if !p.d.Cfg.WireFn(context.Background(), ln.Addr().String()) {
+		t.Fatal("WireFn failed TLS 'S' handshake with PGBOUNCER_CLIENT_TLS_SSLMODE=require")
+	}
+	// Plaintext 'N' must be rejected when PGBOUNCER_CLIENT_TLS_SSLMODE=require.
+	if p.d.Cfg.WireFn(context.Background(), wireListener(t, 'R')) {
+		t.Fatal("WireFn accepted plaintext 'N' when PGBOUNCER_CLIENT_TLS_SSLMODE=require")
+	}
+
+	// Probe cycle also forwards PGSSLMODE=require to e2e_auth & pools psql execs.
+	p.d.Cfg.WireAddr = ln.Addr().String()
+	res := p.Cycle(context.Background())
+	if res.Checks[CheckWire] != 1 || res.Checks[CheckE2EAuth] != 1 || res.Checks[CheckPools] != 1 {
+		t.Fatalf("checks=%v notes=%v", res.Checks, res.notes)
+	}
+	if !strings.Contains(fr.Joined(), "-e PGSSLMODE -e PGPASSWORD") {
+		t.Fatalf("expected -e PGSSLMODE in probe pooler psql argv:\n%s", fr.Joined())
+	}
+	sawRequire := false
+	for _, env := range fr.Envs() {
+		for _, kv := range env {
+			if kv == "PGSSLMODE=require" {
+				sawRequire = true
+			}
+		}
+	}
+	if !sawRequire {
+		t.Fatalf("expected PGSSLMODE=require in probe pooler psql env: %v", fr.Envs())
 	}
 }
 
@@ -356,8 +490,15 @@ func TestPGWireProbeReadFail(t *testing.T) {
 		}
 		defer func() { _ = conn.Close() }()
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		// Drain the exact StartupMessage (41 bytes for
-		// postgres/postgres), then close with no answer.
+		// Handle SSLRequest ('N'), then drain the exact StartupMessage
+		// (41 bytes for postgres/postgres), then close with no answer.
+		sslBuf := make([]byte, len(probee.PGSSLRequest()))
+		if _, err := io.ReadFull(conn, sslBuf); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte{'N'}); err != nil {
+			return
+		}
 		buf := make([]byte, len(probee.PGStartupMessage("postgres", "postgres")))
 		if _, err := io.ReadFull(conn, buf); err != nil {
 			return

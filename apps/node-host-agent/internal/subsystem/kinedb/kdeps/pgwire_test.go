@@ -6,10 +6,19 @@ package kdeps
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -32,23 +41,35 @@ type fakePGReply struct {
 }
 
 type fakePGServer struct {
-	lis     net.Listener
-	stopCh  chan struct{}
-	mu      sync.Mutex
-	appName []string
-	queries []string
-	handler func(app, sql string) fakePGReply
-	wg      sync.WaitGroup
+	lis       net.Listener
+	stopCh    chan struct{}
+	mu        sync.Mutex
+	appName   []string
+	queries   []string
+	tlsConfig *tls.Config
+	requireTL bool
+	handler   func(app, sql string) fakePGReply
+	wg        sync.WaitGroup
 }
 
 func startFakePG(t *testing.T, handler func(app, sql string) fakePGReply) *fakePGServer {
+	return startFakePGWithTLS(t, nil, false, handler)
+}
+
+func startFakePGWithTLS(t *testing.T, tlsCfg *tls.Config, requireTLS bool, handler func(app, sql string) fakePGReply) *fakePGServer {
 	t.Helper()
 	var lc net.ListenConfig
 	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &fakePGServer{lis: lis, stopCh: make(chan struct{}), handler: handler}
+	s := &fakePGServer{
+		lis:       lis,
+		stopCh:    make(chan struct{}),
+		tlsConfig: tlsCfg,
+		requireTL: requireTLS,
+		handler:   handler,
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -74,10 +95,12 @@ func startFakePG(t *testing.T, handler func(app, sql string) fakePGReply) *fakeP
 
 func (s *fakePGServer) serveConn(c net.Conn) {
 	defer func() { _ = c.Close() }()
-	r := bufio.NewReader(c)
+	wireConn := c
+	r := bufio.NewReader(wireConn)
 
 	// Read startup packet (SSLRequest 80877103 first if pgx sends it, else StartupMessage).
 	var appName string
+	usingTLS := false
 	for {
 		var lenBuf [4]byte
 		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
@@ -93,12 +116,37 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 		}
 		code := binary.BigEndian.Uint32(payload[:4])
 		if code == 80877103 {
+			if s.tlsConfig != nil {
+				if _, err := wireConn.Write([]byte{'S'}); err != nil {
+					return
+				}
+				tc := tls.Server(wireConn, s.tlsConfig)
+				if err := tc.HandshakeContext(context.Background()); err != nil {
+					return
+				}
+				wireConn = tc
+				r = bufio.NewReader(wireConn)
+				usingTLS = true
+				continue
+			}
 			// SSLRequest -> decline SSL ('N').
-			_, _ = c.Write([]byte{'N'})
+			_, _ = wireConn.Write([]byte{'N'})
 			continue
 		}
 		if code == 80877102 {
 			// CancelRequest -> server closes connection without response.
+			return
+		}
+		if s.requireTL && !usingTLS {
+			var eb []byte
+			eb = append(eb, 'S')
+			eb = append(eb, "FATAL\x00"...)
+			eb = append(eb, 'C')
+			eb = append(eb, "08P01\x00"...)
+			eb = append(eb, 'M')
+			eb = append(eb, "SSL required\x00"...)
+			eb = append(eb, 0)
+			_, _ = wireConn.Write(appendPGMsg(nil, 'E', eb))
 			return
 		}
 		params := strings.Split(strings.TrimRight(string(payload[4:]), "\x00"), "\x00")
@@ -118,7 +166,7 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 	hello = appendPGMsg(hello, 'R', []byte{0, 0, 0, 0}) // AuthenticationOk
 	hello = appendParamStatus(hello, "server_version", "16.0")
 	hello = appendPGMsg(hello, 'Z', []byte{'I'}) // ReadyForQuery Idle
-	if _, err := c.Write(hello); err != nil {
+	if _, err := wireConn.Write(hello); err != nil {
 		return
 	}
 
@@ -204,7 +252,7 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 			}
 		}
 		resp = appendPGMsg(resp, 'Z', []byte{txStatus})
-		if _, err := c.Write(resp); err != nil {
+		if _, err := wireConn.Write(resp); err != nil {
 			return
 		}
 	}
@@ -836,5 +884,83 @@ func TestPGPoolRotationDoesNotBlockSlowQueryAndRetriesErrClosedPool(t *testing.T
 	wg.Wait()
 	if failCount.Load() != 0 || fr.Count() != 0 {
 		t.Fatalf("concurrent rotation failures=%d cliFallbacks=%d", failCount.Load(), fr.Count())
+	}
+}
+
+func TestPGWireTLSNegotiationAndPlaintextFallback(t *testing.T) {
+	ctx := context.Background()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "pgbouncer-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+
+	// 1. Server requiring TLS ('S' + TLSv1.3/self-signed cert) works both with default
+	//    sslmode=prefer AND with PGBOUNCER_CLIENT_TLS_SSLMODE=require in .env.
+	tlsSrv := startFakePGWithTLS(t, tlsCfg, true, func(_, sql string) fakePGReply {
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"tls-ok"}}}
+	})
+
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, tlsSrv.lis.Addr().String(), fr)
+
+	out, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "tls-ok\n" {
+		t.Fatalf("default prefer over TLS server = (%q, %v), want ('tls-ok\\n', nil)", out, err)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("unexpected CLI fallback over TLS server: %v", fr.Cmds())
+	}
+
+	// Now point EnvFile to one declaring PGBOUNCER_CLIENT_TLS_SSLMODE=require (like .160).
+	envPath := filepath.Join(t.TempDir(), ".env")
+	if werr := os.WriteFile(envPath, []byte("POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\nPGBOUNCER_CLIENT_TLS_SSLMODE=require\n"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	d.Cfg.EnvFile = envPath
+	out, err = d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "tls-ok\n" {
+		t.Fatalf("require mode over TLS server = (%q, %v)", out, err)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("unexpected CLI fallback in require mode: %v", fr.Cmds())
+	}
+
+	// 2. Plaintext server ('N') works under default "prefer", and triggers fallback
+	//    without plaintext wire query when EnvFile demands "require".
+	plainSrv := startFakePG(t, func(_, sql string) fakePGReply {
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"plain-ok"}}}
+	})
+	frPlain := testutil.NewFakeExec(testutil.ExecRule{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "cli-fallback\n"})
+	dPlain := wireDepsFixture(t, plainSrv.lis.Addr().String(), frPlain)
+	out, err = dPlain.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "plain-ok\n" || frPlain.Count() != 0 {
+		t.Fatalf("prefer mode over plaintext server = (%q, %v) cli=%d", out, err, frPlain.Count())
+	}
+
+	// Switch EnvFile to require -> pool evicts and refuses plaintext 'N'.
+	dPlain.Cfg.EnvFile = envPath
+	pReq, err := dPlain.pgPool(dPlain.Cfg.WireAddr, "postgres", "pw", AppNameProbe, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pReq
+	out, err = dPlain.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+	if err != nil || out != "cli-fallback\n" || frPlain.Count() != 1 {
+		t.Fatalf("require mode over plaintext server should reject wire and fallback: out=%q err=%v cli=%d", out, err, frPlain.Count())
 	}
 }

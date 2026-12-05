@@ -7,6 +7,7 @@ package probee
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
@@ -17,6 +18,12 @@ import (
 // pgAuthOK is the first-response-byte healthy set: 'R' auth request
 // / 'S' param status / 'N' notice / 'K' backend key.
 const pgAuthOK = "RSNK"
+
+// PGSSLRequest returns the 8-byte PostgreSQL SSLRequest packet
+// (length=8, code=80877103).
+func PGSSLRequest() []byte {
+	return []byte{0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f}
+}
 
 // PGStartupMessage builds the Postgres protocol-3.0 StartupMessage.
 func PGStartupMessage(user, db string) []byte {
@@ -36,19 +43,33 @@ func PGFirstByteOK(b byte) bool {
 
 // PGWireProbe is the native-Go port of lib.sh pg_wire_ok: send a
 // Postgres StartupMessage (user=postgres db=postgres, protocol 3.0)
-// and check the first response byte — 'R' auth request / 'S' param
-// status / 'N' notice / 'K' backend key = healthy; 'E' error, RST or
-// timeout = broken (pgbouncer "server login has been failing").
-// The 8s dial+deadline budget matches the shell `timeout 8` parity.
+// after SSLRequest negotiation and check the first response byte — 'R'
+// auth request / 'S' param status / 'N' notice / 'K' backend key =
+// healthy; 'E' error, RST or timeout = broken (pgbouncer "server login
+// has been failing"). The 8s dial+deadline budget matches the shell
+// `timeout 8` parity.
 func PGWireProbe(ctx context.Context, hostport string) bool {
 	return PGWireProbeWithTimeout(ctx, hostport, 8*time.Second)
 }
 
-// PGWireProbeWithTimeout is PGWireProbe with an explicit dial+IO timeout.
+// PGWireProbeWithTimeout is PGWireProbe with an explicit dial+IO timeout
+// (auto-negotiates TLS via SSLRequest and falls back to plaintext on 'N').
 func PGWireProbeWithTimeout(ctx context.Context, hostport string, timeout time.Duration) bool {
+	return PGWireProbeWithTLS(ctx, hostport, timeout, "prefer")
+}
+
+// PGWireProbeWithTLS is PGWireProbeWithTimeout with explicit sslmode control
+// ("disable", "allow", "prefer", "require", "verify-ca", "verify-full").
+// Empty sslMode defaults to "prefer" (auto-upgrade to TLS on 'S' with
+// InsecureSkipVerify for self-signed/internal certs; plaintext fallback on 'N').
+func PGWireProbeWithTLS(ctx context.Context, hostport string, timeout time.Duration, sslMode string) bool {
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host, port = hostport, "5432"
+	}
+	mode := strings.ToLower(strings.TrimSpace(sslMode))
+	if mode == "" {
+		mode = "prefer"
 	}
 	dl := probeDeadline(ctx, timeout)
 	d := net.Dialer{Deadline: dl}
@@ -60,11 +81,45 @@ func PGWireProbeWithTimeout(ctx context.Context, hostport string, timeout time.D
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	_ = conn.SetDeadline(dl)
-	if _, err := conn.Write(PGStartupMessage("postgres", "postgres")); err != nil {
+
+	ioConn := conn
+	if mode != "disable" {
+		if _, err := conn.Write(PGSSLRequest()); err != nil {
+			return false
+		}
+		var sslReply [1]byte
+		if _, err := io.ReadFull(conn, sslReply[:]); err != nil {
+			return false
+		}
+		switch sslReply[0] {
+		case 'S':
+			// sslmode=require/prefer/allow/verify-ca accept self-signed/internal
+			// PgBouncer/Postgres certs (mirrors libpq sslmode=require without CA).
+			tlsCfg := &tls.Config{
+				InsecureSkipVerify: mode != "verify-full",
+			}
+			if net.ParseIP(host) == nil {
+				tlsCfg.ServerName = host
+			}
+			tlsConn := tls.Client(conn, tlsCfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				return false
+			}
+			ioConn = tlsConn
+		case 'N':
+			if mode == "require" || mode == "verify-ca" || mode == "verify-full" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	if _, err := ioConn.Write(PGStartupMessage("postgres", "postgres")); err != nil {
 		return false
 	}
 	b := make([]byte, 1)
-	if _, err := io.ReadFull(conn, b); err != nil {
+	if _, err := io.ReadFull(ioConn, b); err != nil {
 		return false
 	}
 	return PGFirstByteOK(b[0])

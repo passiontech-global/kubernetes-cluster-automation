@@ -733,4 +733,34 @@ func TestBackupVerifyRejectsInvalidMktempAndUsesUmaskAndWithoutCancelCleanup(t *
 			t.Fatalf("cleanup rmRan=%v rmCtxAlive=%v rmTarget=%q", rmRan, rmCtxAlive, rmTarget)
 		}
 	})
+
+	t.Run("pg_dump_propagates_PGSSLMODE", func(t *testing.T) {
+		k, fr, dir := fixture(t, []testutil.ExecRule{
+			{Substr: "mktemp -d", Out: "/tmp/kine-backup.AbC123\n"},
+			{Substr: "pg_locks", Out: "1\n"},
+			{Substr: "pg_dump", Out: ""},
+			{Substr: "pg_restore", Out: "; Archive created\n"},
+			{Substr: "cp pg:", Out: ""},
+			{Substr: "rm -rf", Out: ""},
+		})
+		bdir := filepath.Join(dir, "backups-ssl")
+		k.d.Cfg.BackupDir = bdir
+		k.d.Cfg.StatFSFn = func(string) (float64, error) { return 0.9, nil }
+		k.backupVerify(context.Background(), "pg", "postgres", "secret", &Result{}, func(string) {})
+
+		var sawArg, sawPrefer bool
+		for i, argv := range fr.Cmds() {
+			if strings.Contains(strings.Join(argv, " "), "pg_dump -Fc") {
+				sawArg = strings.Contains(strings.Join(argv, " "), "-e PGSSLMODE -e PGPASSWORD -e PGAPPNAME")
+				for _, kv := range fr.Envs()[i] {
+					if kv == "PGSSLMODE=prefer" {
+						sawPrefer = true
+					}
+				}
+			}
+		}
+		if !sawArg || !sawPrefer {
+			t.Fatalf("pg_dump missing PGSSLMODE=prefer propagation: sawArg=%v sawPrefer=%v", sawArg, sawPrefer)
+		}
+	})
 }

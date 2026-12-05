@@ -26,20 +26,34 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	// in-container port 5432 with credentials in pgbouncer.ini +
 	// userlist.txt (edoburu/pgbouncer compose stack), fall back to
 	// querying 127.0.0.1:5432 inside the pgbouncer container.
-	out, err := p.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{p.d.Cfg.Runtime, "exec",
+	poolerSSL := p.d.ExplicitPoolerSSLMode()
+	execSSLFlags := func(args ...string) []string {
+		if poolerSSL == "" {
+			return args
+		}
+		// Insert -e PGSSLMODE before -e PGPASSWORD when explicit TLS mode is set.
+		return append([]string{p.d.Cfg.Runtime, "exec", "-e", "PGSSLMODE"}, args[2:]...)
+	}
+	envWithPoolerSSL := func(base []string) []string {
+		if poolerSSL == "" {
+			return base
+		}
+		return kdeps.WithPGSSLMode(base, poolerSSL)
+	}
+	out, err := p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
 		"-e", "PGPASSWORD", pg,
 		"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-		"-U", user, "-d", "postgres", "-tAc", "select 1"}, "")
+		"-U", user, "-d", "postgres", "-tAc", "select 1"), "")
 	if err != nil || strings.TrimSpace(out) != "1" {
 		// The pgbouncer-container fallback — pgbouncer.go's
 		// Go-native port of the old in-container sh -c pipeline
 		// (admin_users → stats_users → userlist.txt password).
 		if u, pw, ok := p.pgbouncerCreds(ctx, pgb,
 			"admin_users", "stats_users"); ok {
-			out, err = p.d.ExecEnv(ctx, []string{"PGPASSWORD=" + pw},
-				[]string{p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
+			out, err = p.d.ExecEnv(ctx, envWithPoolerSSL([]string{"PGPASSWORD=" + pw}),
+				execSSLFlags(p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
 					"psql", "-h", "127.0.0.1", "-p", "5432",
-					"-U", u, "postgres", "-tAc", "select 1"}, "")
+					"-U", u, "postgres", "-tAc", "select 1"), "")
 		} else {
 			err = errPGBCredsUnavailable
 		}
@@ -55,19 +69,19 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	// depth (client spiral leading indicator). Falls back to
 	// in-container :5432 with stats_users from pgbouncer.ini when
 	// the direct .env credential/port path is unavailable.
-	pools, err := p.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{p.d.Cfg.Runtime, "exec",
+	pools, err := p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
 		"-e", "PGPASSWORD", pg,
 		"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-		"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"}, "")
+		"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"), "")
 	st, ok := parseShowPools(pools, poolDatabase)
 	if err != nil || !ok {
 		// stats_users ONLY here — the shell's second fallback never
 		// tried admin_users (pgbouncer.go documents the asymmetry).
 		if u, pw, ok2 := p.pgbouncerCreds(ctx, pgb, "stats_users"); ok2 {
-			if pools2, err2 := p.d.ExecEnv(ctx, []string{"PGPASSWORD=" + pw},
-				[]string{p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
+			if pools2, err2 := p.d.ExecEnv(ctx, envWithPoolerSSL([]string{"PGPASSWORD=" + pw}),
+				execSSLFlags(p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
 					"psql", "-h", "127.0.0.1", "-p", "5432",
-					"-U", u, "pgbouncer", "-Aqc", "SHOW POOLS"}, ""); err2 == nil {
+					"-U", u, "pgbouncer", "-Aqc", "SHOW POOLS"), ""); err2 == nil {
 				err = nil
 				st, ok = parseShowPools(pools2, poolDatabase)
 			}

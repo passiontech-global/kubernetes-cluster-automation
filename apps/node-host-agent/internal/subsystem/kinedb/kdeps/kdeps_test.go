@@ -921,3 +921,53 @@ func TestApplyDefaultsRunEmptyArgv(t *testing.T) {
 		t.Fatal("expected error for empty argv")
 	}
 }
+
+func TestSSLModeResolutionAndPsqlPropagation(t *testing.T) {
+	d, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "1\n"},
+	})
+	if got := d.PoolerSSLMode(); got != "prefer" {
+		t.Fatalf("default PoolerSSLMode = %q, want prefer", got)
+	}
+	if got := d.DirectSSLMode(); got != "prefer" {
+		t.Fatalf("default DirectSSLMode = %q, want prefer", got)
+	}
+
+	// PGBOUNCER_CLIENT_TLS_SSLMODE in EnvFile applies to PoolerSSLMode, not DirectSSLMode.
+	if err := os.WriteFile(d.Cfg.EnvFile, []byte("POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\nPGBOUNCER_CLIENT_TLS_SSLMODE=require\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.PoolerSSLMode(); got != "require" {
+		t.Fatalf("PoolerSSLMode with PGBOUNCER_CLIENT_TLS_SSLMODE=require = %q, want require", got)
+	}
+	if got := d.DirectSSLMode(); got != "prefer" {
+		t.Fatalf("DirectSSLMode with only PGBOUNCER_CLIENT_TLS_SSLMODE=require = %q, want prefer", got)
+	}
+
+	// Explicit PGSSLMODE in EnvFile propagates to psql argv/env for direct commands too.
+	if err := os.WriteFile(d.Cfg.EnvFile, []byte("POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=pw\nPGSSLMODE=require\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.DirectSSLMode(); got != "require" {
+		t.Fatalf("DirectSSLMode with PGSSLMODE=require = %q, want require", got)
+	}
+	if _, err := d.PsqlDirectQuery(context.Background(), "pg", "postgres", "pw", AppNameProbe, "SELECT 1"); err != nil {
+		t.Fatalf("PsqlDirectQuery failed: %v", err)
+	}
+	if !strings.Contains(fr.Last(), "-e PGSSLMODE") {
+		t.Fatalf("expected -e PGSSLMODE in PsqlDirectQuery argv: %s", fr.Last())
+	}
+	envs := fr.Envs()
+	if len(envs) == 0 || !strings.Contains(strings.Join(envs[len(envs)-1], " "), "PGSSLMODE=require") {
+		t.Fatalf("expected PGSSLMODE=require in PsqlDirectQuery env: %v", envs)
+	}
+
+	// Process env PGSSLMODE overrides EnvFile.
+	t.Setenv("PGSSLMODE", "verify-full")
+	if got := d.PoolerSSLMode(); got != "verify-full" {
+		t.Fatalf("env PGSSLMODE override PoolerSSLMode = %q, want verify-full", got)
+	}
+	if got := d.DirectSSLMode(); got != "verify-full" {
+		t.Fatalf("env PGSSLMODE override DirectSSLMode = %q, want verify-full", got)
+	}
+}
