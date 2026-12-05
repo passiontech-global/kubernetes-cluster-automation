@@ -28,6 +28,10 @@ import (
 // from the conf fall through to Config. A garbage MODE degrades to
 // the non-enforce (dry-run) paths — fail-safe.
 func (p *Prober) refreshGuard() {
+	_, _ = p.refreshGuardWithWatchdog()
+}
+
+func (p *Prober) refreshGuardWithWatchdog() (wdStatics []StaticBackend, hasWD bool) {
 	var g GuardDefaults
 	if p.cfg.GuardSrc != nil {
 		g = p.cfg.GuardSrc.Get()
@@ -57,7 +61,15 @@ func (p *Prober) refreshGuard() {
 	e.caFile = str(s.caFile, p.cfg.CAFile, g.CAFile)
 	wdSN := p.cfg.watchdogTLSServerName
 	if p.cfg.WatchdogSrc != nil {
-		wdSN = p.cfg.WatchdogSrc.Get().APIProberTLSServerName
+		wdCfg := p.cfg.WatchdogSrc.Get()
+		wdSN = wdCfg.APIProberTLSServerName
+		hasWD = true
+		if len(wdCfg.APIBackends) > 0 {
+			wdStatics = make([]StaticBackend, 0, len(wdCfg.APIBackends))
+			for _, b := range wdCfg.APIBackends {
+				wdStatics = append(wdStatics, StaticBackend{Name: b.Name, Addr: b.Addr})
+			}
+		}
 	}
 	e.tlsServerName = p.cfg.TLSServerName
 	if !s.tlsServerName {
@@ -85,6 +97,7 @@ func (p *Prober) refreshGuard() {
 	e.frozen = int(num(s.frozen, int64(p.cfg.FrozenCycles), int64(g.FrozenCycles)))
 	e.recoverC = int(num(s.recoverC, int64(p.cfg.RecoverCycles), int64(g.RecoverCycles)))
 	p.refreshClient()
+	return wdStatics, hasWD
 }
 
 // refreshClient rebuilds the TLS client when the effective CA or

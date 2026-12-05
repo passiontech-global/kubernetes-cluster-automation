@@ -18,6 +18,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -109,7 +110,6 @@ type Deps struct {
 	ProbeHTTP   func(ctx context.Context, url string, timeout time.Duration) error
 
 	// Parent-side helpers the nebula checks compose.
-	IP func(ctx context.Context, args ...string) (string, error)
 	// LinkAddrs lists the addresses on one netns link — the
 	// netlinkx read behind hasIPv4Addr (the `ip -o addr show dev`
 	// replacement; callers pass pid 1 for the host netns).
@@ -117,8 +117,12 @@ type Deps struct {
 	// Rules dumps pid's policy-routing rules — the netlinkx.Rules
 	// read behind CheckNebulaDirectTCP (the per-cycle
 	// `ip rule list pref 1499` fork replacement; pid 1 = host
-	// netns). Writes stay on the IP seam — netlinkx is read-only.
-	Rules                    func(pid int) ([]netlink.Rule, error)
+	// netns).
+	Rules func(pid int) ([]netlink.Rule, error)
+	// RuleAdd / LinkSetTxQLen drive host-netns netlink mutations
+	// through netlinkx (pid 1 = host netns).
+	RuleAdd                  func(pid int, rule netlinkx.Rule) error
+	LinkSetTxQLen            func(pid int, name string, qlen int) error
 	StateExit                func(name string)
 	UnitEnabledActive        func(ctx context.Context, unit string) bool
 	NebulaUpExists           func(wd *watchdogconf.Config) bool

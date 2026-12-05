@@ -337,3 +337,14 @@ func (d *Deps) WriteSysctl(ctx context.Context, targetPath, value string) error 
 		RunHostCmd: runCmd,
 	}).Write(ctx, targetPath, value)
 }
+
+// ErrNoHostExec is returned by LazyUmount when Config.HostExec is nil.
+var ErrNoHostExec = errors.New("workerhygiene: no hostexec runner configured")
+
+// LazyUmount executes `umount -l <target>` in all host PID-1 namespaces.
+func (d *Deps) LazyUmount(ctx context.Context, target string) (string, error) {
+	if d.Cfg.HostExec == nil {
+		return "", ErrNoHostExec
+	}
+	return d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", target)
+}

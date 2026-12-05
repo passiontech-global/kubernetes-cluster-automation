@@ -6,10 +6,12 @@ package nebula
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 )
 
 type tcpPortDirection struct {
@@ -34,6 +36,47 @@ var directTCPDirections = []tcpPortDirection{
 	},
 }
 
+type missingDirectTCPRule struct {
+	dir  string
+	port int
+	rule netlinkx.Rule
+}
+
+func directTCPRule(port int, setPort func(*netlink.Rule, *netlink.RulePortRange)) netlinkx.Rule {
+	ru := *netlinkx.NewRule()
+	ru.Family = unix.AF_INET
+	ru.Priority = 1499
+	ru.IPProto = unix.IPPROTO_TCP
+	ru.Table = unix.RT_TABLE_MAIN
+	setPort(&ru, netlinkx.NewRulePortRange(uint16(port), uint16(port)))
+	return ru
+}
+
+// planMissingDirectTCPRules selects the exact missing pref-1499
+// direct-underlay TCP bypass rules from rules for valid ports in 1..65535.
+func planMissingDirectTCPRules(rules []netlink.Rule, ports []int) []missingDirectTCPRule {
+	snapshot := slices.Clone(rules)
+	var missing []missingDirectTCPRule
+	for _, port := range ports {
+		if port <= 0 || port > 65535 {
+			continue
+		}
+		for _, spec := range directTCPDirections {
+			if hasDirectTCPRule(snapshot, port, spec.getPort, spec.getOtherPort) {
+				continue
+			}
+			ru := directTCPRule(port, spec.setPort)
+			missing = append(missing, missingDirectTCPRule{
+				dir:  spec.dir,
+				port: port,
+				rule: ru,
+			})
+			snapshot = append(snapshot, ru)
+		}
+	}
+	return missing
+}
+
 // CheckNebulaDirectTCP enforces the pref-1499 Direct-Underlay TCP
 // bypass rules (ipproto tcp dport/sport <port> lookup main) for every
 // nebula_direct_tcp_ports entry — hostconfig installs them via
@@ -49,46 +92,29 @@ func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 		return
 	}
 	// One netlink dump per cycle replaces the per-cycle
-	// `ip rule list pref 1499` nsenter fork — the same read-only
-	// netlinkx.Rules reader the overlay-egress check already drives
-	// (the handle binds inside the host netns; writes below stay on
-	// the IP seam). The restore folds each rule it adds into the
-	// snapshot, so a duplicated port entry never attempts a second
-	// add (the old per-iteration re-list saw it for free).
+	// `ip rule list pref 1499` nsenter fork — the same netlinkx.Rules
+	// reader the overlay-egress check drives; missing rules are added
+	// directly via netlinkx.RuleAdd.
 	rules, err := n.Rules(1)
 	if err != nil {
 		n.Cycles.WithLabelValues(checkNebTCP, "open_error").Inc()
 		return
 	}
-	for _, port := range n.NebulaDirectTCPPorts() {
-		if port <= 0 || port > 65535 {
+	if n.RuleAdd == nil {
+		n.Cycles.WithLabelValues(checkNebTCP, "open_error").Inc()
+		return
+	}
+	for _, item := range planMissingDirectTCPRules(rules, n.NebulaDirectTCPPorts()) {
+		if err := n.RuleAdd(1, item.rule); err != nil {
+			n.State.AppendLog(fmt.Sprintf(
+				"nebula-direct-tcp: netlink rule add pref 1499 %s %d failed: %v",
+				item.dir, item.port, err))
+			n.Cycles.WithLabelValues(checkNebTCP, "restore_error").Inc()
 			continue
 		}
-		p := strconv.Itoa(port)
-		for _, spec := range directTCPDirections {
-			if hasDirectTCPRule(rules, port, spec.getPort, spec.getOtherPort) {
-				continue
-			}
-			if _, err := n.IP(ctx, "rule", "add", "pref", "1499",
-				"ipproto", "tcp", spec.dir, p, "lookup", "main"); err != nil {
-				n.State.AppendLog(fmt.Sprintf(
-					"nebula-direct-tcp: ip rule add pref 1499 %s %s failed: %v",
-					spec.dir, p, err))
-				n.Cycles.WithLabelValues(checkNebTCP, "restore_error").Inc()
-				continue
-			}
-			n.Actions.WithLabelValues(checkNebTCP, "rule_add").Inc()
-			n.State.AppendLog(fmt.Sprintf(
-				"ACTION: re-added pref-1499 direct-underlay tcp %s %s rule", spec.dir, p))
-			// Fold the new rule into the snapshot.
-			added := netlink.Rule{
-				Priority: 1499,
-				IPProto:  unix.IPPROTO_TCP,
-				Table:    unix.RT_TABLE_MAIN,
-			}
-			spec.setPort(&added, &netlink.RulePortRange{Start: uint16(port), End: uint16(port)})
-			rules = append(rules, added)
-		}
+		n.Actions.WithLabelValues(checkNebTCP, "rule_add").Inc()
+		n.State.AppendLog(fmt.Sprintf(
+			"ACTION: re-added pref-1499 direct-underlay tcp %s %d rule", item.dir, item.port))
 	}
 	n.Cycles.WithLabelValues(checkNebTCP, "ok").Inc()
 }

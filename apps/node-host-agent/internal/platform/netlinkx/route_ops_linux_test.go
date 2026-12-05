@@ -165,3 +165,60 @@ func TestLinkDelRefusesLoopbackAndEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkSetTxQLenGuards(t *testing.T) {
+	for _, name := range []string{"", "lo"} {
+		if err := LinkSetTxQLen(1, name, 4096); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("LinkSetTxQLen(1, %q, 4096) = %v, want refusal error", name, err)
+		}
+	}
+	for _, qlen := range []int{0, -1} {
+		if err := LinkSetTxQLen(1, "neb1", qlen); err == nil || !strings.Contains(err.Error(), "invalid qlen") {
+			t.Errorf("LinkSetTxQLen(1, neb1, %d) = %v, want invalid qlen error", qlen, err)
+		}
+	}
+}
+
+func TestRuleAddRefusesProtectedAndReservedTables(t *testing.T) {
+	mkRule := func(prio, table int) Rule {
+		r := *NewRule()
+		r.Family = unix.AF_INET
+		r.Priority = prio
+		r.Table = table
+		return r
+	}
+	refused := []struct {
+		name string
+		rule Rule
+	}{
+		{"pref 0 local", mkRule(0, unix.RT_TABLE_LOCAL)},
+		{"pref 32766 main", mkRule(32766, unix.RT_TABLE_MAIN)},
+		{"pref 32767 default", mkRule(32767, unix.RT_TABLE_DEFAULT)},
+		{"targeted local", func() Rule {
+			r := mkRule(1500, unix.RT_TABLE_LOCAL)
+			r.Dst = &net.IPNet{IP: net.ParseIP("8.8.8.8").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+		{"unqualified main", mkRule(1390, unix.RT_TABLE_MAIN)},
+		{"targeted compat 252", func() Rule {
+			r := mkRule(1500, unix.RT_TABLE_COMPAT)
+			r.Dst = &net.IPNet{IP: net.ParseIP("8.8.8.8").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+		{"targeted default 253", func() Rule {
+			r := mkRule(1500, unix.RT_TABLE_DEFAULT)
+			r.Dst = &net.IPNet{IP: net.ParseIP("8.8.8.8").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+		{"targeted unspec 0", func() Rule {
+			r := mkRule(1500, unix.RT_TABLE_UNSPEC)
+			r.Dst = &net.IPNet{IP: net.ParseIP("8.8.8.8").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+	}
+	for _, tc := range refused {
+		if err := RuleAdd(1, tc.rule); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("%s: RuleAdd = %v, want refusal error", tc.name, err)
+		}
+	}
+}

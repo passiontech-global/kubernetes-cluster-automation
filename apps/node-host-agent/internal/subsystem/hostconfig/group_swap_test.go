@@ -14,6 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -51,6 +54,8 @@ func (s *swapRunner) Run(ctx context.Context, name string, args ...string) (stri
 	return out, err
 }
 
+const procSwapsHeader = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+
 func newSwapHost(t *testing.T, vars, node string, sr *testutil.FakeRunner) *Reconciler {
 	t.Helper()
 	hr := t.TempDir()
@@ -60,6 +65,7 @@ func newSwapHost(t *testing.T, vars, node string, sr *testutil.FakeRunner) *Reco
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader)
 	return r
 }
 
@@ -201,10 +207,11 @@ func TestSwapSwaponProbeFailureSkipsCycle(t *testing.T) {
 	// ACTIVE swapfile — removing it pulls the kernel's swap target
 	// out from under it. The whole cycle must be skipped on a
 	// failed probe, not just the remove branch.
-	sr := newScripted(nil, map[string]bool{
-		"swapon --show=NAME": true,
-	})
+	sr := newScripted(nil, nil)
 	r := newSwapHost(t, vars, "node-a", sr)
+	if err := os.Remove(r.procSwapsPath()); err != nil {
+		t.Fatal(err)
+	}
 	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service",
 		"[Service]\nExecStart=/usr/bin/k0s controller --data-dir=/var/lib/k0s\n")
 	hostWrite(t, r, "/etc/fstab", "/dev/sda1 / ext4 defaults 0 1\n")
@@ -226,9 +233,8 @@ func TestSwapSwaponProbeFailureSkipsCycle(t *testing.T) {
 	if !hostExists(r, "/swapfile-kine") {
 		t.Fatal("wrong-size swapfile removed despite failed active-state probe")
 	}
-	// the ONLY host command issued is the probe itself — nothing
-	// (create/chmod/mkswap/fstab/swapon/sysctl) may proceed.
-	if sr.Count() != 1 || !strings.Contains(sr.Nth(0), "swapon --show") {
+	// Nothing (create/chmod/mkswap/fstab/swapon/sysctl) may proceed.
+	if sr.Count() != 0 {
 		t.Fatalf("swap converge proceeded past the failed probe: %v", sr.Calls())
 	}
 	if hostExists(r, "/etc/sysctl.d/99-kine-swap.conf") {
@@ -296,8 +302,8 @@ func TestSwapBlkidFailureSkipsCycle(t *testing.T) {
 	if len(sr.CallsMatching("mkswap")) > 0 {
 		t.Fatalf("mkswap ran past a failed blkid probe: %v", sr.CallsMatching("mkswap"))
 	}
-	// Nothing past the probe: only the swapon probe + blkid ran.
-	if n := sr.Count(); n != 2 {
+	// Nothing past the probe: only blkid ran.
+	if n := sr.Count(); n != 1 {
 		t.Fatalf("swap converge proceeded past the failed probe (%d calls): %v", n, sr.Calls())
 	}
 	if strings.Contains(hostRead(t, r, "/etc/fstab"), "swapfile-kine") {
@@ -314,11 +320,10 @@ func TestSwapBlkidFailureSkipsCycle(t *testing.T) {
 // would rewrite.
 func TestSwapBlkidFailureOnActiveSkips(t *testing.T) {
 	vars := writeVarsDir(t, "")
-	sr := newScripted(map[string]string{
-		"swapon --show=NAME": "/swapfile-kine\n",
-	}, nil)
+	sr := newScripted(nil, nil)
 	sr.FailOn("blkid", nil)
 	r := newSwapHost(t, vars, "node-a", sr)
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile-kine file 12582908 0 -2\n")
 	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service",
 		"[Service]\nExecStart=/usr/bin/k0s controller --data-dir=/var/lib/k0s\n")
 	hostWrite(t, r, "/etc/fstab", "/dev/sda1 / ext4 defaults 0 1\n")
@@ -333,7 +338,7 @@ func TestSwapBlkidFailureOnActiveSkips(t *testing.T) {
 	if len(sr.CallsMatching("mkswap")) > 0 || len(sr.CallsMatching("swapon /swapfile-kine")) > 0 {
 		t.Fatalf("mkswap/swapon ran past a failed blkid probe on an active file: %v", sr.Calls())
 	}
-	if n := sr.Count(); n != 2 {
+	if n := sr.Count(); n != 1 {
 		t.Fatalf("swap converge proceeded past the failed probe (%d calls): %v", n, sr.Calls())
 	}
 }
@@ -371,10 +376,9 @@ func TestSwapBlkidExit2UnsignedStillMkswaps(t *testing.T) {
 // rewrite the signature of live swap out from under the kernel.
 func TestSwapRefusesMkswapOnActiveUnsigned(t *testing.T) {
 	vars := writeVarsDir(t, "")
-	sr := newScripted(map[string]string{
-		"swapon --show=NAME": "/swapfile-kine\n",
-	}, nil) // blkid answers unsigned (empty output, success)
+	sr := newScripted(nil, nil) // blkid answers unsigned (empty output, success)
 	r := newSwapHost(t, vars, "node-a", sr)
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile-kine file 12582908 0 -2\n")
 	hostWrite(t, r, "/etc/systemd/system/k0scontroller.service",
 		"[Service]\nExecStart=/usr/bin/k0s controller --data-dir=/var/lib/k0s\n")
 	hostWrite(t, r, "/etc/fstab", "/dev/sda1 / ext4 defaults 0 1\n")
@@ -389,7 +393,7 @@ func TestSwapRefusesMkswapOnActiveUnsigned(t *testing.T) {
 	if len(sr.CallsMatching("mkswap")) > 0 || len(sr.CallsMatching("swapon /swapfile-kine")) > 0 {
 		t.Fatalf("mkswap/swapon ran on an active unsigned swapfile: %v", sr.Calls())
 	}
-	if n := sr.Count(); n != 2 {
+	if n := sr.Count(); n != 1 {
 		t.Fatalf("cycle proceeded past the contradiction (%d calls): %v", n, sr.Calls())
 	}
 	if strings.Contains(hostRead(t, r, "/etc/fstab"), "swapfile-kine") {
@@ -421,10 +425,9 @@ func TestSwapActiveMatchExactLine(t *testing.T) {
 
 	// /swapfile probed while only /swapfile-kine is active: NOT active
 	// — the wrong-size file is recreated and swapon is issued.
-	sr := newScripted(map[string]string{
-		"swapon --show=NAME": "/swapfile-kine\n",
-	}, nil)
+	sr := newScripted(nil, nil)
 	r := newSwapHost(t, vars, "db-vm-1", sr)
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile-kine file 12582908 0 -2\n")
 	hostWrite(t, r, "/etc/fstab", "")
 	seed(r, "/swapfile", 1024) // wrong size vs db default 2048
 	c := loadCyc(t, r, vars, "db-vm-1")
@@ -439,10 +442,9 @@ func TestSwapActiveMatchExactLine(t *testing.T) {
 
 	// /swapfile-kine listed exactly: ACTIVE — never removed, never
 	// re-swapon'd (controller wants 12G; the live 2G file stays).
-	sr2 := newScripted(map[string]string{
-		"swapon --show=NAME": "/swapfile\n/swapfile-kine\n",
-	}, nil)
+	sr2 := newScripted(nil, nil)
 	r2 := newSwapHost(t, vars, "node-a", sr2)
+	hostWrite(t, r2, "/proc/swaps", procSwapsHeader+"/swapfile file 2097148 0 -2\n/swapfile-kine file 2097148 0 -3\n")
 	hostWrite(t, r2, "/etc/systemd/system/k0scontroller.service",
 		"[Service]\nExecStart=/usr/bin/k0s controller --data-dir=/var/lib/k0s\n")
 	hostWrite(t, r2, "/etc/fstab", "/dev/sda1 / ext4 defaults 0 1\n")
@@ -488,6 +490,7 @@ func swapFixture(t *testing.T, cluster string) (*Reconciler, *testutil.FakeRunne
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader)
 	return r, sr, loadCyc(t, r, vars, "node-b")
 }
 
@@ -559,6 +562,7 @@ func TestGroupSwapClassSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r2, "/proc/swaps", procSwapsHeader)
 	c2 := loadCyc(t, r2, vars, "node-b")
 	swapFileSized(t, r2, 2048) // db class default: 2048 MiB
 	sr2.On("blkid -o value -s TYPE /swapfile", "swap")
@@ -578,8 +582,10 @@ func TestGroupSwapClassSelection(t *testing.T) {
 // per-step failure arms of the swapfile lifecycle.
 func TestEnsureSwapfileFailureArms(t *testing.T) {
 	t.Run("swapon_probe_lost", func(t *testing.T) {
-		_, sr, c := swapFixture(t, "")
-		sr.FailOn("swapon --show", nil)
+		r, _, c := swapFixture(t, "")
+		if err := os.Remove(r.procSwapsPath()); err != nil {
+			t.Fatal(err)
+		}
 		c.ensureSwapfile("/swapfile", 64, "10")
 		if c.errs != 1 {
 			t.Fatalf("errs = %d, want the lost-probe skip counted", c.errs)
@@ -613,7 +619,7 @@ func TestEnsureSwapfileFailureArms(t *testing.T) {
 	})
 	t.Run("active_but_unsigned", func(t *testing.T) {
 		r, sr, c := swapFixture(t, "")
-		sr.On("swapon --show=NAME --noheadings", "/swapfile\n")
+		hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile file 65532 0 -2\n")
 		swapFileSized(t, r, 64)
 		ee := exitErr(t, 2)
 		sr.FailOn("blkid -o value -s TYPE /swapfile", ee)
@@ -691,13 +697,15 @@ func TestEnsureSwapfileFailureArms(t *testing.T) {
 	})
 	t.Run("swappiness_gate_and_sysctl_fail", func(t *testing.T) {
 		r, sr, c := swapFixture(t, "")
-		sr.On("swapon --show", "")
 		swapFileSized(t, r, 64)
 		sr.On("blkid -o value -s TYPE /swapfile", "swap")
-		sr.FailOn("sysctl -w vm.swappiness=10", nil)
+		sr.FailOn("/proc/sys/vm/swappiness", nil)
 		c.ensureSwapfile("/swapfile", 64, "10")
 		if c.errs != 1 {
 			t.Fatalf("errs = %d, want the live sysctl failure counted", c.errs)
+		}
+		if got := promtest.ToFloat64(r.actions.WithLabelValues("sysctl -w vm.swappiness")); got != 0 {
+			t.Fatalf("actions metric = %v, want 0 when sysctl write fails", got)
 		}
 		if !strings.Contains(hostRead(t, r, "/etc/sysctl.d/99-kine-swap.conf"), "vm.swappiness = 10") {
 			t.Fatal("drop-in not converged despite the live-apply failure")
@@ -739,7 +747,7 @@ func TestEnsureSwapfileFailureArms(t *testing.T) {
 // size is never removed or recreated out from under the kernel.
 func TestEnsureSwapfileActiveUntouched(t *testing.T) {
 	r, sr, c := swapFixture(t, "")
-	sr.On("swapon --show=NAME --noheadings", "/swapfile\n")
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile file 65532 0 -2\n")
 	hostWrite(t, r, "/swapfile", "small\n")
 	sr.On("blkid -o value -s TYPE /swapfile", "swap")
 	c.ensureSwapfile("/swapfile", 64, "10")
@@ -812,15 +820,74 @@ func TestEnsureSwapfileChmodAndFstabReadArms(t *testing.T) {
 
 	t.Run("skips_sysctl_when_swappiness_matches", func(t *testing.T) {
 		r, sr, c := swapFixture(t, "")
-		sr.On("swapon --show", "/swapfile file 64M 0B -2\n")
+		hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile file 64M 0B -2\n")
 		swapFileSized(t, r, 64)
 		sr.On("blkid -o value -s TYPE /swapfile", "swap")
 		hostWrite(t, r, "/proc/sys/vm/swappiness", "10\n")
 		c.ensureSwapfile("/swapfile", 64, "10")
-		if len(sr.CallsMatching("sysctl -w vm.swappiness")) > 0 {
-			t.Fatalf("unexpected sysctl -w fork when swappiness already matches: %v", sr.CallsMatching("sysctl"))
+		if len(sr.CallsMatching("/proc/sys/vm/swappiness")) > 0 || len(sr.CallsMatching("sysctl")) > 0 {
+			t.Fatalf("unexpected sysctl write when swappiness already matches: %v", sr.Calls())
 		}
 	})
+}
+
+func TestParseProcSwapsRealisticFixtures(t *testing.T) {
+	raw := []byte(procSwapsHeader +
+		"/swap/swapfile                          file\t\t30791236\t0\t\t0\n" +
+		"/dev/zram0                              partition\t30785532\t12546772\t100\n" +
+		`/var/lib/my\040swap/file\1341            file` + "\t\t65532\t\t0\t\t-2\n")
+	got := parseProcSwaps(raw)
+	want := []string{"/swap/swapfile", "/dev/zram0", `/var/lib/my swap/file\1`}
+	if len(got) != len(want) {
+		t.Fatalf("parseProcSwaps len=%d want %d: %q", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseProcSwaps[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if empty := parseProcSwaps([]byte(procSwapsHeader)); len(empty) != 0 {
+		t.Fatalf("expected empty slice for header-only /proc/swaps, got %q", empty)
+	}
+}
+
+func TestSwapSysctlWriterDirectZeroShellOut(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	reg := prometheus.NewRegistry()
+	hr := t.TempDir()
+	r, err := New(Config{
+		NodeName:           "node-b",
+		HostRoot:           hr,
+		ProcRoot:           filepath.Join(hr, "proc"),
+		VarsDir:            vars,
+		NebulaCertsDir:     t.TempDir(),
+		WatchdogScriptsDir: t.TempDir(),
+		Runner:             &swapRunner{FakeRunner: sr, hostRoot: hr},
+	}, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/proc/swaps", procSwapsHeader+"/swapfile file 65532 0 -2\n")
+	hostWrite(t, r, "/proc/sys/vm/swappiness", "60\n")
+	hostWrite(t, r, "/proc/1/root/proc/sys/vm/swappiness", "60\n")
+	swapFileSized(t, r, 64)
+	sr.On("blkid -o value -s TYPE /swapfile", "swap")
+
+	c := loadCyc(t, r, vars, "node-b")
+	c.ensureSwapfile("/swapfile", 64, "10")
+	if c.errs != 0 {
+		t.Fatalf("unexpected errors: %d", c.errs)
+	}
+	if got := hostRead(t, r, "/proc/1/root/proc/sys/vm/swappiness"); got != "10" {
+		t.Fatalf("proc/1/root swappiness = %q, want 10", got)
+	}
+	if len(sr.CallsMatching("/proc/sys/vm/swappiness")) > 0 || len(sr.CallsMatching("sysctl")) > 0 || len(sr.CallsMatching("sh")) > 0 {
+		t.Fatalf("unexpected shell-out when /proc/1/root writable: %v", sr.Calls())
+	}
+	if got := promtest.ToFloat64(r.actions.WithLabelValues("sysctl -w vm.swappiness")); got != 1 {
+		t.Fatalf("actions metric = %v, want 1", got)
+	}
 }
 
 // exitErr — a REAL *exec.ExitError with the given code (local shell,

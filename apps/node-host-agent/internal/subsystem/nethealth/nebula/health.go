@@ -286,11 +286,22 @@ func (n *Deps) nebulaRestartCooldown(dpFail bool) time.Duration {
 	return base << shift
 }
 
+func shouldRaiseTxQueueLen(dev string, raw []byte) (int, bool) {
+	if dev == "" || dev == "lo" {
+		return 0, false
+	}
+	cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || cur <= 0 || cur >= nebulaMinTxQueueLen {
+		return 0, false
+	}
+	return cur, true
+}
+
 // ensureNebulaTxQueueLen checks <hostRoot>/sys/class/net/<dev>/tx_queue_len
 // and raises it hitlessly to nebulaMinTxQueueLen when below the floor.
 // Missing sysfs files (e.g. unit tests or unmounted host sysfs) are no-ops.
 func (n *Deps) ensureNebulaTxQueueLen(ctx context.Context, dev string) {
-	if n.IP == nil {
+	if n.LinkSetTxQLen == nil || dev == "" || dev == "lo" {
 		return
 	}
 	root := "/"
@@ -303,8 +314,8 @@ func (n *Deps) ensureNebulaTxQueueLen(ctx context.Context, dev string) {
 	if err != nil {
 		return
 	}
-	cur, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || cur <= 0 || cur >= nebulaMinTxQueueLen {
+	cur, ok := shouldRaiseTxQueueLen(dev, raw)
+	if !ok {
 		return
 	}
 	if n.holdEmergencyHeal(ctx) {
@@ -313,11 +324,10 @@ func (n *Deps) ensureNebulaTxQueueLen(ctx context.Context, dev string) {
 	if !n.State.RateOK("last-nebula-txqueue", nebulaTxQueueHealCooldown) {
 		return
 	}
-	if out, err := n.IP(ctx, "link", "set", "dev", dev, "txqueuelen",
-		strconv.Itoa(nebulaMinTxQueueLen)); err != nil {
+	if err := n.LinkSetTxQLen(1, dev, nebulaMinTxQueueLen); err != nil {
 		n.State.SuspectLog("nebula-txqueue",
-			fmt.Sprintf("suspect: nebula txqueuelen raise failed dev=%s %d->%d: %v (%s)",
-				dev, cur, nebulaMinTxQueueLen, err, n.TrimRunErr(out)),
+			fmt.Sprintf("suspect: nebula txqueuelen raise failed dev=%s %d->%d: %v",
+				dev, cur, nebulaMinTxQueueLen, err),
 			suspectLogCadence)
 		return
 	}

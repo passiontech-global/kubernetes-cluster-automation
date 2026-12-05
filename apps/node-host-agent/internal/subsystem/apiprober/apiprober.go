@@ -283,6 +283,7 @@ type Prober struct {
 	cycleTokenErr    error
 	cycleTokenLoaded bool
 	states           map[string]*backendState
+	gapDisk          map[string]diskFileState // cached last-written apibe-gap-* value per path
 	// eff is the per-cycle effective view of the knobs the guard
 	// conf may carry — refreshGuard() re-derives it from GuardSrc
 	// every Cycle (and once in New so unit-test entry points that

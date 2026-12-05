@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -58,7 +60,14 @@ type env struct {
 	// the netlink read that replaced the egress check's
 	// `ip rule list` forks (empty = "no rules", like the old
 	// unstubbed listing).
-	nlRules []netlink.Rule
+	nlRules     []netlink.Rule
+	nlMu        sync.Mutex
+	nlAdded     []netlinkx.Rule
+	nlDeleted   []netlinkx.Rule
+	nlAddFail   func(netlinkx.Rule) error
+	nlDelFail   func(netlinkx.Rule) error
+	txqLenCalls []string
+	txqLenFail  func(dev string, qlen int) error
 }
 
 func fixture(t *testing.T, wd *watchdogconf.Config) *env {
@@ -150,6 +159,36 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 	n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return e.nlRules, nil
 	}
+	n.cfg.ruleAddFn = func(_ int, ru netlinkx.Rule) error {
+		e.nlMu.Lock()
+		e.nlAdded = append(e.nlAdded, ru)
+		fail := e.nlAddFail
+		e.nlMu.Unlock()
+		if fail != nil {
+			return fail(ru)
+		}
+		return nil
+	}
+	n.cfg.ruleDelFn = func(_ int, ru netlinkx.Rule) error {
+		e.nlMu.Lock()
+		e.nlDeleted = append(e.nlDeleted, ru)
+		fail := e.nlDelFail
+		e.nlMu.Unlock()
+		if fail != nil {
+			return fail(ru)
+		}
+		return nil
+	}
+	n.cfg.linkSetTxQLenFn = func(_ int, dev string, qlen int) error {
+		e.nlMu.Lock()
+		e.txqLenCalls = append(e.txqLenCalls, fmt.Sprintf("%s=%d", dev, qlen))
+		fail := e.txqLenFail
+		e.nlMu.Unlock()
+		if fail != nil {
+			return fail(dev, qlen)
+		}
+		return nil
+	}
 	n.cfg.sysClassNet = t.TempDir()
 	n.cfg.ciliumSocket = filepath.Join(root, "cilium.sock")
 	n.cfg.linkAddrsFn = func(int, string) ([]netlink.Addr, error) {
@@ -176,6 +215,68 @@ func nlRule(pref, table int, dst string) netlink.Rule {
 		r.Dst = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
 	}
 	return r
+}
+
+// countAddedRules returns how many recorded ruleAddFn calls satisfy pred.
+func (e *env) countAddedRules(pred func(netlinkx.Rule) bool) int {
+	e.nlMu.Lock()
+	defer e.nlMu.Unlock()
+	n := 0
+	for _, r := range e.nlAdded {
+		if pred(r) {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *env) hasAddedRule(pred func(netlinkx.Rule) bool) bool {
+	return e.countAddedRules(pred) > 0
+}
+
+func (e *env) hasDeletedRule(pred func(netlinkx.Rule) bool) bool {
+	e.nlMu.Lock()
+	defer e.nlMu.Unlock()
+	for _, r := range e.nlDeleted {
+		if pred(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *env) hasTxQLenCall(dev string, qlen int) bool {
+	want := fmt.Sprintf("%s=%d", dev, qlen)
+	e.nlMu.Lock()
+	defer e.nlMu.Unlock()
+	for _, c := range e.txqLenCalls {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+func isRelayRule(r netlinkx.Rule, pref, table int, dstIP string) bool {
+	return r.Priority == pref && r.Table == table && r.Dst != nil && r.Dst.IP.Equal(net.ParseIP(dstIP))
+}
+
+func isFwmark2000Rule(r netlinkx.Rule) bool {
+	return r.Priority == 1390 && r.Mark == 0x2000 && r.Table == unix.RT_TABLE_MAIN
+}
+
+func isDirectTCPRule(r netlinkx.Rule, dir string, port int) bool {
+	if r.Priority != 1499 || r.IPProto != unix.IPPROTO_TCP || r.Table != unix.RT_TABLE_MAIN {
+		return false
+	}
+	switch dir {
+	case "dport":
+		return r.Dport != nil && r.Dport.Start == uint16(port) && r.Dport.End == uint16(port) && r.Sport == nil
+	case "sport":
+		return r.Sport != nil && r.Sport.Start == uint16(port) && r.Sport.End == uint16(port) && r.Dport == nil
+	default:
+		return false
+	}
 }
 
 func logLines(t *testing.T, e *env) string {
@@ -350,6 +451,12 @@ func TestApplyDefaultsZeroConfig(t *testing.T) {
 			"dnsProbe=%v tcpProbe=%v ping=%v probeHTTP=%v unixGet=%v",
 			c.runHostCmd != nil, c.runMountCmd != nil, c.dnsProbe != nil,
 			c.tcpProbe != nil, c.ping != nil, c.probeHTTP != nil, c.unixGet != nil)
+	}
+	if c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
+		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil {
+		t.Fatalf("default netlink seam missing: rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v",
+			c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
+			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil)
 	}
 	if c.adjtimexFn == nil {
 		t.Fatal("adjtimexFn default missing")

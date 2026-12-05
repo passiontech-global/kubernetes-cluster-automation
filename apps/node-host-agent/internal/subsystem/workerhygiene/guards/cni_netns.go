@@ -8,6 +8,7 @@ package guards
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -355,16 +355,15 @@ func reapCNINetns(d *wdeps.Deps, ctx context.Context, name string) {
 			name))
 		return
 	}
-	if d.Cfg.HostExec == nil {
+	// The umount path is the HOST's /run/netns — NOT NetnsDir,
+	// which is the /host-prefixed filesystem view used for scans.
+	out, err := d.LazyUmount(ctx, "/run/netns/"+name)
+	if errors.Is(err, wdeps.ErrNoHostExec) {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: cni-netns-gc orphan netns %s confirmed but no hostexec runner — skip umount",
 			name))
 		return
 	}
-	// The umount path is the HOST's /run/netns — NOT NetnsDir,
-	// which is the /host-prefixed filesystem view used for scans.
-	out, err := d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l",
-		"/run/netns/"+name)
 	if err != nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: cni-netns-gc umount /run/netns/%s failed: %v (%s) — keeping marker",

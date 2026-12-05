@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 func TestBuilderGaugeFamilies(t *testing.T) {
@@ -157,5 +159,37 @@ func TestStagingNameEscapesPromGlob(t *testing.T) {
 	}
 	if !strings.HasPrefix(base, ".node-watchdog.prom.") {
 		t.Fatalf("staging name %q lost the leading-dot convention", base)
+	}
+}
+
+func TestFileStatKeyMatchesFSXAndFastPathSkipsRewrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kine-db.prom")
+	if err := Write(dir, "kine-db.prom", []byte("m 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey, err := fsx.FileStatKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotKey, err := fileStatKey(path, fi)
+	if err != nil || gotKey != wantKey {
+		t.Fatalf("fileStatKey=%q (err=%v), want %q", gotKey, err, wantKey)
+	}
+	// Identical Write hits the cached stat key path and skips rewrite.
+	if err := Write(dir, "kine-db.prom", []byte("m 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	fi2, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotKey2, err := fileStatKey(path, fi2)
+	if err != nil || gotKey2 != wantKey {
+		t.Fatalf("unchanged Write mutated inode/stat key: %q -> %q", wantKey, gotKey2)
 	}
 }

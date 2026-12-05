@@ -4,6 +4,7 @@ package ctr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -319,13 +319,13 @@ func (c *CtrTasksCheck) lazyUnmountRootfs(ctx context.Context, d, id string) boo
 		return os.IsNotExist(err)
 	}
 	host := fsx.HostSidePath(rootfs)
-	if c.d.Cfg.HostExec == nil {
+	out, err := c.d.LazyUmount(ctx, host)
+	if errors.Is(err, wdeps.ErrNoHostExec) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-tasks rootfs %s of task %.12s still mounted but no hostexec runner — skip umount",
 			host, id))
 		return false
 	}
-	out, err := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", host)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-tasks umount -l %s failed: %v (%s)",

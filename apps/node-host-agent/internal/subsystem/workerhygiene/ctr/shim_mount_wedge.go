@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,6 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -521,10 +521,10 @@ func (c *MountinfoCheck) reverifyShimBeforeKill(inc shimWedgeIncident) bool {
 }
 
 func (c *MountinfoCheck) ebusyLazyUmount(ctx context.Context, inc shimWedgeIncident) bool {
-	if c.d.Cfg.HostExec == nil {
+	out, err := c.d.LazyUmount(ctx, inc.mount)
+	if errors.Is(err, wdeps.ErrNoHostExec) {
 		return false
 	}
-	out, err := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", inc.mount)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: mountinfo-hygiene EBUSY umount -l %s (uid=%s, pid=%d) failed: %v (%s)",

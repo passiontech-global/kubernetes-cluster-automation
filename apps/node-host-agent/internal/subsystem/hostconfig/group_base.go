@@ -7,14 +7,20 @@
 package hostconfig
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -410,31 +416,83 @@ func (c *cyc) selfStageBinary() {
 		return
 	}
 	dst := "/usr/local/bin/node-host-agent"
-	if oldSum, err := hostexec.Sha256FileNoCache(r.hp(dst)); err == nil &&
+	dstHost := r.hp(dst)
+	if oldSum, err := hostexec.Sha256FileNoCache(dstHost); err == nil &&
 		oldSum == srcSum {
 		// host already carries this exact build — still re-tighten a
 		// drifted mode: the hostPath consumer needs the exec bit.
-		if fi, serr := os.Stat(r.hp(dst)); serr == nil && fi.Mode().Perm() != 0o755 {
-			if cerr := os.Chmod(r.hp(dst), 0o755); cerr != nil {
+		if fi, serr := os.Stat(dstHost); serr == nil && fi.Mode().Perm() != 0o755 {
+			if cerr := os.Chmod(dstHost, 0o755); cerr != nil {
 				c.err("self-stage: chmod 0755 failed", "path", dst, "error", cerr)
 			}
 		}
 		return
 	}
-	srcb, err := hostexec.ReadFileNoCache(src)
-	if err != nil {
-		c.err("self-stage: cannot read running binary", "path", src, "error", err)
-		return
-	}
-	if _, err := r.writeManaged(dst, srcb, 0o755); err != nil {
-		// writeManaged already counted the failure via noteErr —
-		// log context only, do not count the same fault twice.
+	if err := streamStageBinary(src, dstHost, srcSum); err != nil {
+		var openErr *stageOpenError
+		if errors.As(err, &openErr) {
+			c.err("self-stage: cannot read running binary", "path", src, "error", openErr.err)
+			return
+		}
+		r.noteErr(err)
 		logger().Error("self-stage: install agent binary on host failed",
 			"path", dst, "error", err)
 		return
 	}
-	// writeManaged preserves a pre-existing file's mode — force 0755.
-	if err := os.Chmod(r.hp(dst), 0o755); err != nil {
-		c.err("self-stage: chmod 0755 failed", "path", dst, "error", err)
+	r.writes.WithLabelValues(dst).Inc()
+	// fsx.Promote applies 0o755 before rename; keep a post-check in case
+	// a bind-mount EBUSY direct-write fallback preserved prior permissions.
+	if fi, serr := os.Stat(dstHost); serr == nil && fi.Mode().Perm() != 0o755 {
+		if cerr := os.Chmod(dstHost, 0o755); cerr != nil {
+			c.err("self-stage: chmod 0755 failed", "path", dst, "error", cerr)
+		}
 	}
+}
+
+type stageOpenError struct {
+	err error
+}
+
+func (e *stageOpenError) Error() string { return e.err.Error() }
+
+func (e *stageOpenError) Unwrap() error { return e.err }
+
+// streamStageBinary streams src into a temporary staging file under
+// filepath.Dir(dstHost) using a fixed 64 KiB buffer, verifies SHA-256 against
+// wantSum during copy, drops source page cache via DropPageCacheFD, and
+// atomically promotes to dstHost at 0755 with AfterSync page-cache drop.
+func streamStageBinary(src, dstHost, wantSum string) error {
+	sf, err := os.Open(src)
+	if err != nil {
+		return &stageOpenError{err: err}
+	}
+	defer func() {
+		hostexec.DropPageCacheFD(int(sf.Fd()))
+		_ = sf.Close()
+	}()
+	if err := os.MkdirAll(filepath.Dir(dstHost), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dstHost), filepath.Base(dstHost)+".converge.tmp-*")
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	buf := make([]byte, 64<<10)
+	if _, err := io.CopyBuffer(io.MultiWriter(tmp, h), sf, buf); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if gotSum := hex.EncodeToString(h.Sum(nil)); gotSum != wantSum {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("self-stage: source sha256 mismatch (got %s, want %s)", gotSum, wantSum)
+	}
+	return fsx.Promote(tmp, dstHost, fsx.Opts{
+		Stage:     fsx.StageTempPattern(filepath.Base(dstHost) + ".converge.tmp-*"),
+		Mode:      0o755,
+		DirSync:   true,
+		AfterSync: hostexec.DropPageCache,
+	})
 }

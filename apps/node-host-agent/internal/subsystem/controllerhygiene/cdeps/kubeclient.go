@@ -240,23 +240,63 @@ func (d *Deps) ListRV(ctx context.Context, endpoint string, cached bool) (int64,
 		return 0, false
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: maxListRVBody + 1}
-	var list struct {
-		Metadata struct {
-			ResourceVersion string `json:"resourceVersion"`
-		} `json:"metadata"`
-	}
-	decErr := json.UnmarshalRead(lr, &list,
+	dec := jsontext.NewDecoder(lr,
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true))
+	rvStr, decErr := decodeListRVStream(dec)
 	httpx.DrainAndClose(resp.Body, 64<<10)
 	if decErr != nil || lr.N == 0 {
 		return 0, false
 	}
-	rv, err := strconv.ParseInt(list.Metadata.ResourceVersion, 10, 64)
+	rv, err := strconv.ParseInt(rvStr, 10, 64)
 	if err != nil {
 		return 0, false
 	}
 	return rv, true
+}
+
+// decodeListRVStream walks top-level List JSON tokens using jsontext.Decoder,
+// unmarshaling only metadata.resourceVersion and streaming-skipping other
+// fields (such as items) without allocating intermediate buffers, while still
+// verifying the object closes cleanly before EOF.
+func decodeListRVStream(dec *jsontext.Decoder) (string, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return "", err
+	}
+	if tok.Kind() != '{' {
+		return "", fmt.Errorf("unexpected JSON start %v", tok.Kind())
+	}
+	var rv string
+	for {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return "", err
+		}
+		if tok.Kind() == '}' {
+			break
+		}
+		if tok.Kind() == '"' && tok.String() == "metadata" {
+			var meta struct {
+				ResourceVersion string `json:"resourceVersion"`
+			}
+			if err := json.UnmarshalDecode(dec, &meta); err != nil {
+				return "", err
+			}
+			rv = meta.ResourceVersion
+			continue
+		}
+		if err := dec.SkipValue(); err != nil {
+			return "", err
+		}
+	}
+	if tok, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("unexpected trailing JSON token %v", tok.Kind())
+	}
+	return rv, nil
 }
 
 // APIServerReadyEndpoints counts the distinct ready apiserver

@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth/nebula"
@@ -409,8 +410,8 @@ func TestDirectTCPRuleListFailureAborts(t *testing.T) {
 		return nil, errCmdFail
 	}
 	e.n.checkNebulaDirectTCP(context.Background())
-	if e.host.Ran("rule add pref 1499") {
-		t.Fatalf("rule added on a failed listing: %v", e.host.Cmds())
+	if len(e.nlAdded) != 0 {
+		t.Fatalf("rule added on a failed listing: %+v", e.nlAdded)
 	}
 	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(
 		checkNebTCP, "open_error")); got != 1 {
@@ -418,23 +419,18 @@ func TestDirectTCPRuleListFailureAborts(t *testing.T) {
 	}
 }
 
-// Ports outside 1..65535 are skipped without touching ip; in-range
+// Ports outside 1..65535 are skipped without touching netlink; in-range
 // missing ports get their rule.
 func TestDirectTCPSkipsInvalidPorts(t *testing.T) {
 	e := directTCPEnv(t)
 	e.n.cfg.NebulaDirectTCPPorts = []int{0, -22, 70000, 22}
 	e.n.checkNebulaDirectTCP(context.Background())
-	if !e.host.Ran("rule add pref 1499 ipproto tcp dport 22 lookup main") ||
-		!e.host.Ran("rule add pref 1499 ipproto tcp sport 22 lookup main") {
-		t.Fatalf("in-range port not enforced: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "dport", 22) }) ||
+		!e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "sport", 22) }) {
+		t.Fatalf("in-range port not enforced: %+v", e.nlAdded)
 	}
-	for _, c := range e.host.Cmds() {
-		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "port 0") ||
-			strings.Contains(joined, "port 70000") ||
-			strings.Contains(joined, "port -22") {
-			t.Fatalf("invalid port reached ip: %v", c)
-		}
+	if len(e.nlAdded) != 2 {
+		t.Fatalf("expected only 2 rules added for valid port 22, got %d: %+v", len(e.nlAdded), e.nlAdded)
 	}
 }
 
@@ -450,12 +446,12 @@ func TestDirectTCPSkipsPresentRules(t *testing.T) {
 	}
 	e.n.cfg.NebulaDirectTCPPorts = []int{22, 6443}
 	e.n.checkNebulaDirectTCP(context.Background())
-	if e.host.Ran("dport 22") || e.host.Ran("sport 22") {
+	if e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "dport", 22) || isDirectTCPRule(r, "sport", 22) }) {
 		t.Fatal("already-present dport/sport 22 rule re-added")
 	}
-	if !e.host.Ran("rule add pref 1499 ipproto tcp dport 6443 lookup main") ||
-		!e.host.Ran("rule add pref 1499 ipproto tcp sport 6443 lookup main") {
-		t.Fatalf("missing dport/sport 6443 rule not added: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "dport", 6443) }) ||
+		!e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "sport", 6443) }) {
+		t.Fatalf("missing dport/sport 6443 rule not added: %+v", e.nlAdded)
 	}
 }
 
@@ -463,10 +459,10 @@ func TestDirectTCPSkipsPresentRules(t *testing.T) {
 // the remaining ports still get their attempt.
 func TestDirectTCPAddFailureLogged(t *testing.T) {
 	e := directTCPEnv(t)
-	e.host.FailOn("rule add pref 1499", errCmdFail)
+	e.nlAddFail = func(netlinkx.Rule) error { return errCmdFail }
 	e.n.cfg.NebulaDirectTCPPorts = []int{22, 6443}
 	e.n.checkNebulaDirectTCP(context.Background())
-	if got := strings.Count(e.host.Joined(), "rule add pref 1499"); got != 4 {
+	if got := len(e.nlAdded); got != 4 {
 		t.Fatalf("rule add attempts=%d want 4 (dport+sport per port)", got)
 	}
 	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(
@@ -483,8 +479,8 @@ func TestDirectTCPGatedWhenOverlayNotNebula(t *testing.T) {
 	e := directTCPEnv(t)
 	e.n.cfg.Watchdog.OverlayActive = "tinc"
 	e.n.checkNebulaDirectTCP(context.Background())
-	if e.host.Ran("rule add pref 1499") {
-		t.Fatalf("pref-1499 rule added during tinc rollback: %v", e.host.Cmds())
+	if len(e.nlAdded) != 0 {
+		t.Fatalf("pref-1499 rule added during tinc rollback: %+v", e.nlAdded)
 	}
 	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkNebTCP, "gated")); got != 1 {
 		t.Fatalf("gated=%v want 1", got)
@@ -505,9 +501,9 @@ func TestDirectTCPRejectsMismatchedProtoTableAndOppositePort(t *testing.T) {
 	}
 	e.n.cfg.NebulaDirectTCPPorts = []int{22}
 	e.n.checkNebulaDirectTCP(context.Background())
-	if !e.host.Ran("rule add pref 1499 ipproto tcp dport 22 lookup main") ||
-		!e.host.Ran("rule add pref 1499 ipproto tcp sport 22 lookup main") {
-		t.Fatalf("mismatched rules suppressed valid pref-1499 add: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "dport", 22) }) ||
+		!e.hasAddedRule(func(r netlinkx.Rule) bool { return isDirectTCPRule(r, "sport", 22) }) {
+		t.Fatalf("mismatched rules suppressed valid pref-1499 add: %+v", e.nlAdded)
 	}
 }
 
@@ -945,7 +941,7 @@ func TestNebulaHubAndSiteMeshBothDeadRestarts(t *testing.T) {
 
 // TestNebulaTxQueueLenAutoRaised — incident 2026-11-27 production: when
 // neb1 is up with tx_queue_len below 4096 (e.g. default 500), nebula-health
-// raises it hitlessly via `ip link set dev neb1 txqueuelen 4096`, logs the
+// raises it hitlessly via netlinkx.LinkSetTxQLen(1, dev, 4096), logs the
 // ACTION, increments the txqueuelen action counter, and respects the
 // cooldown / already-compliant ceiling.
 func TestNebulaTxQueueLenAutoRaised(t *testing.T) {
@@ -956,8 +952,8 @@ func TestNebulaTxQueueLenAutoRaised(t *testing.T) {
 	testutil.WriteFile(t, txqPath, "500\n")
 
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("ip link set dev neb1 txqueuelen 4096") {
-		t.Fatalf("expected hitless txqueuelen raise, cmds=%v", e.host.Cmds())
+	if !e.hasTxQLenCall("neb1", 4096) {
+		t.Fatalf("expected hitless netlink txqueuelen raise, calls=%v", e.txqLenCalls)
 	}
 	if got := promtest.ToFloat64(e.n.actions.WithLabelValues(nebula.CheckNebula, "txqueuelen")); got != 1 {
 		t.Fatalf("txqueuelen action counter=%v want 1", got)
@@ -978,8 +974,22 @@ func TestNebulaTxQueueLenAutoRaised(t *testing.T) {
 	e2.n.cfg.HostRoot = root2
 	testutil.WriteFile(t, filepath.Join(root2, "sys", "class", "net", "neb1", "tx_queue_len"), "4096\n")
 	e2.n.Cycle(context.Background())
-	if e2.host.Ran("txqueuelen") {
-		t.Fatalf("txqueuelen touched when already 4096, cmds=%v", e2.host.Cmds())
+	if len(e2.txqLenCalls) != 0 {
+		t.Fatalf("txqueuelen touched when already 4096, calls=%v", e2.txqLenCalls)
+	}
+
+	// Failure does not increment metric, log ACTION, or spend cooldown.
+	e3 := nebulaEnv(t, nil)
+	root3 := t.TempDir()
+	e3.n.cfg.HostRoot = root3
+	testutil.WriteFile(t, filepath.Join(root3, "sys", "class", "net", "neb1", "tx_queue_len"), "500\n")
+	e3.txqLenFail = func(string, int) error { return errCmdFail }
+	e3.n.Cycle(context.Background())
+	if got := promtest.ToFloat64(e3.n.actions.WithLabelValues(nebula.CheckNebula, "txqueuelen")); got != 0 {
+		t.Fatalf("txqueuelen metric=%v want 0 on netlink failure", got)
+	}
+	if strings.Contains(logLines(t, e3), "ACTION: nebula txqueuelen raised") {
+		t.Fatalf("phantom ACTION logged on netlink txqueuelen failure:\n%s", logLines(t, e3))
 	}
 }
 

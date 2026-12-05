@@ -16,6 +16,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -99,8 +100,11 @@ func newTestDeps(t *testing.T) *nebulaTestEnv {
 		ProbeHTTP: func(_ context.Context, _ string, _ time.Duration) error {
 			return nil
 		},
-		IP: func(_ context.Context, _ ...string) (string, error) {
-			return "", nil
+		RuleAdd: func(_ int, _ netlinkx.Rule) error {
+			return nil
+		},
+		LinkSetTxQLen: func(_ int, _ string, _ int) error {
+			return nil
 		},
 		LinkAddrs: func(_ int, _ string) ([]netlink.Addr, error) {
 			return []netlink.Addr{{IPNet: &net.IPNet{IP: net.ParseIP("10.8.0.10"), Mask: net.CIDRMask(24, 32)}}}, nil
@@ -142,26 +146,64 @@ func TestDirectTCPAndHasRule(t *testing.T) {
 			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
 		}, nil
 	}
-	ipCalls := 0
-	env.deps.IP = func(_ context.Context, args ...string) (string, error) {
-		ipCalls++
-		if ipCalls == 1 {
-			return "", errors.New("add failed")
+	ruleAddCalls := 0
+	env.deps.RuleAdd = func(_ int, _ netlinkx.Rule) error {
+		ruleAddCalls++
+		if ruleAddCalls == 1 {
+			return errors.New("add failed")
 		}
-		return "", nil
+		return nil
 	}
 	env.deps.CheckNebulaDirectTCP(context.Background())
-	if ipCalls != 2 {
-		t.Fatalf("expected 2 IP add calls for port 6443 (dport+sport), got %d", ipCalls)
+	if ruleAddCalls != 2 {
+		t.Fatalf("expected 2 RuleAdd calls for port 6443 (dport+sport), got %d", ruleAddCalls)
 	}
-	// Second run with IP succeeding.
+	// Second run with RuleAdd succeeding.
 	env.deps.CheckNebulaDirectTCP(context.Background())
-	if ipCalls != 4 {
-		t.Fatalf("expected 4 IP add calls total, got %d", ipCalls)
+	if ruleAddCalls != 4 {
+		t.Fatalf("expected 4 RuleAdd calls total, got %d", ruleAddCalls)
 	}
 
 	if hasDirectTCPRule([]netlink.Rule{{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 100, End: 200}}}, 100, directTCPDirections[0].getPort, directTCPDirections[0].getOtherPort) {
 		t.Fatal("range rule should not match single-port check")
+	}
+}
+
+func TestPlanMissingDirectTCPRulesRealisticKernelDump(t *testing.T) {
+	dump := []netlink.Rule{
+		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
+		{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
+		{Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+	plan := planMissingDirectTCPRules(dump, []int{443, 22, 0, 70000})
+	if len(plan) != 2 {
+		t.Fatalf("plan len=%d want 2 (dport+sport 22), got %+v", len(plan), plan)
+	}
+	for _, item := range plan {
+		if netlinkx.IsProtectedKernelRule(item.rule) || item.rule.Table != unix.RT_TABLE_MAIN || item.port != 22 {
+			t.Fatalf("unexpected planned direct TCP rule: %+v", item)
+		}
+		if item.rule.Goto != -1 || item.rule.SuppressIfgroup != -1 || item.rule.SuppressPrefixlen != -1 {
+			t.Fatalf("rule missing netlinkx.NewRule sentinel defaults: %+v", item.rule)
+		}
+	}
+}
+
+func TestShouldRaiseTxQueueLenGuards(t *testing.T) {
+	if _, ok := shouldRaiseTxQueueLen("lo", []byte("500\n")); ok {
+		t.Fatal("must refuse loopback lo")
+	}
+	if _, ok := shouldRaiseTxQueueLen("", []byte("500\n")); ok {
+		t.Fatal("must refuse empty dev")
+	}
+	if _, ok := shouldRaiseTxQueueLen("neb1", []byte("4096\n")); ok {
+		t.Fatal("must skip already compliant tx_queue_len")
+	}
+	if cur, ok := shouldRaiseTxQueueLen("neb1", []byte("500\n")); !ok || cur != 500 {
+		t.Fatalf("shouldRaiseTxQueueLen(neb1, 500) = (%d, %v), want (500, true)", cur, ok)
 	}
 }
 

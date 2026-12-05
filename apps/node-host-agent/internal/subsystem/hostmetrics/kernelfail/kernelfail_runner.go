@@ -34,7 +34,7 @@ func (d Deps) warpDelta(now, prev time.Time) time.Duration {
 func (d *Deps) applyDefaults() {
 	hadRunHostCmd := d.RunHostCmd != nil
 	if d.RunHostCmd == nil {
-		d.RunHostCmd = defaultRunHostCmd(d.HostRoot)
+		d.RunHostCmd = DefaultRunHostCmd(d.HostRoot)
 	}
 	if d.NeighFlushFn == nil && !hadRunHostCmd {
 		runCmd := d.RunHostCmd
@@ -51,7 +51,7 @@ func (d *Deps) applyDefaults() {
 		}
 	}
 	if d.KmsgDevicePaths == nil {
-		d.KmsgDevicePaths = defaultKmsgDevicePaths
+		d.KmsgDevicePaths = DefaultKmsgDevicePaths
 	}
 	if d.TickInterval <= 0 {
 		d.TickInterval = defaultTickInterval
@@ -254,7 +254,10 @@ func (r *Runner) Close() {
 	r.closeKMSSession(&r.kscan)
 }
 
-func defaultRunHostCmd(hostRoot string) func(ctx context.Context, argv ...string) (string, error) {
+// DefaultRunHostCmd builds the default host-command executor for hostRoot.
+// Production gets a hostexec.Runner entering every host PID-1 namespace;
+// HostRoot "/" (standalone) runs unwrapped.
+func DefaultRunHostCmd(hostRoot string) func(ctx context.Context, argv ...string) (string, error) {
 	runner := hostexec.New(hostexec.Config{HostRoot: hostRoot,
 		ScrubSystemdEnv: true})
 	return func(ctx context.Context, argv ...string) (string, error) {
@@ -267,6 +270,7 @@ func defaultRunHostCmd(hostRoot string) func(ctx context.Context, argv ...string
 	}
 }
 
-func defaultKmsgDevicePaths(hostRoot string) []string {
+// DefaultKmsgDevicePaths returns the /dev/kmsg candidates ordered primary-first.
+func DefaultKmsgDevicePaths(hostRoot string) []string {
 	return kmsg.DevicePaths("/dev/kmsg", hostRoot)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -27,8 +28,8 @@ func TestEgressUnderlayDiesRelaysImmediately(t *testing.T) {
 	e.tcpOK["8.8.8.8:53"] = false
 	e.pingOK["8.8.8.8|true"] = false
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("relay rule not added, cmds=%v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("relay rule not added, added=%+v", e.nlAdded)
 	}
 	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "relay" {
 		t.Fatalf("committed=%q want relay", got)
@@ -47,12 +48,12 @@ func TestEgressRecoveryNeedsTwoFreshProbes(t *testing.T) {
 	e.pingOK["8.8.8.8|true"] = true // underlay back
 	// Cycle 1: probe=direct, ctr 1 < 2 → stays relay.
 	e.n.Cycle(context.Background())
-	if e.host.Ran("rule del pref 1500 to 8.8.8.8") {
+	if e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
 		t.Fatal("rule removed before hysteresis")
 	}
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("direct rule not restored, cmds=%v", e.host.Cmds())
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("direct rule not restored, deleted=%+v", e.nlDeleted)
 	}
 	if got := fsx.ReadTrimmed(filepath.Join(e.state, "egress-state-8.8.8.8")); got != "direct" {
 		t.Fatalf("committed=%q want direct", got)
@@ -66,7 +67,7 @@ func TestEgressDriftHeal(t *testing.T) {
 	e.pingOK["8.8.8.8|true"] = false
 	e.tcpOK["8.8.8.8:53"] = false
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
 		t.Fatal("committed relay state not healed into live rules")
 	}
 	if !strings.Contains(logLines(t, e), "heal egress") {
@@ -79,7 +80,7 @@ func TestEgressICMPBlockedTCPAliveIsDirect(t *testing.T) {
 	e.pingOK["8.8.8.8|true"] = false // ICMP filtered
 	e.tcpOK["8.8.8.8:53"] = true     // but TCP answers
 	e.n.Cycle(context.Background())
-	if e.host.Ran("rule add pref 1500 to 8.8.8.8") {
+	if e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
 		t.Fatal("relay rule added while TCP alive (ICMP-block false positive)")
 	}
 	if _, err := os.Stat(filepath.Join(e.state, "egress-icmpblk-8.8.8.8")); err != nil {
@@ -97,10 +98,10 @@ func TestEgressNoOverlayCleanup(t *testing.T) {
 	}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule del pref 1390 fwmark 0x2000") {
+	if !e.hasDeletedRule(isFwmark2000Rule) {
 		t.Fatal("fwmark probe rule not removed")
 	}
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
 		t.Fatal("present pref-1500 relay rule not removed")
 	}
 	if _, err := os.Stat(filepath.Join(e.state, "egress-state-8.8.8.8")); !os.IsNotExist(err) {
@@ -118,8 +119,8 @@ func TestEgressNoOverlaySkipsAbsentPref1390AndStaleDeletes(t *testing.T) {
 		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
 	}
 	e.n.Cycle(context.Background())
-	if e.host.Ran("rule del pref 1390") {
-		t.Fatalf("redundant ip rule del pref 1390 ran when fwmark rule absent: %v", e.host.Cmds())
+	if e.hasDeletedRule(isFwmark2000Rule) {
+		t.Fatalf("redundant netlink rule del pref 1390 ran when fwmark rule absent: %+v", e.nlDeleted)
 	}
 }
 
@@ -129,7 +130,7 @@ func TestEgressRemovedRelayCleaned(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-9.9.9.9"), "relay\n")
 	e.pingOK["8.8.8.8|true"] = true
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule del pref 1500 to 9.9.9.9/32 lookup 100") {
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "9.9.9.9") }) {
 		t.Fatal("stale relay rule not removed")
 	}
 	if _, err := os.Stat(filepath.Join(e.state, "egress-state-9.9.9.9")); !os.IsNotExist(err) {
@@ -147,11 +148,11 @@ func TestEgressHealedRelayDropsRuleForTCPProbe(t *testing.T) {
 	e.pingOK["8.8.8.8|true"] = false
 	e.tcpOK["8.8.8.8:53"] = true // underlay actually alive via TCP
 	e.n.Cycle(context.Background())
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("rule not dropped for TCP probe window: %v", e.host.Cmds())
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("rule not dropped for TCP probe window: deleted=%+v", e.nlDeleted)
 	}
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("rule not restored after TCP probe: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("rule not restored after TCP probe: added=%+v", e.nlAdded)
 	}
 }
 
@@ -164,7 +165,7 @@ func TestEgressUnprobeableWindowCommitsToLive(t *testing.T) {
 	// AND the probe-window del both fail → no probe runs.
 	e.nlRules = []netlink.Rule{nlRule(1500, 100, "8.8.8.8")}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "direct\n")
-	e.host.FailOn("rule del", errCmdFail)
+	e.nlDelFail = func(netlinkx.Rule) error { return errCmdFail }
 	e.pingOK["8.8.8.8|true"] = false
 	e.tcpOK["8.8.8.8:53"] = true // would prove direct — never consulted
 
@@ -191,8 +192,8 @@ func TestEgressRuleListFailureAborts(t *testing.T) {
 	}
 	e.pingOK["8.8.8.8|true"] = false
 	e.n.checkOverlayEgress(context.Background())
-	if e.host.Ran("rule add pref 1500") || e.host.Ran("rule del pref 1500") {
-		t.Fatalf("rule churn on a failed listing: %v", e.host.Cmds())
+	if len(e.nlAdded) != 0 || len(e.nlDeleted) != 0 {
+		t.Fatalf("rule churn on a failed listing: added=%+v deleted=%+v", e.nlAdded, e.nlDeleted)
 	}
 	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(
 		checkEgress, "abort")); got != 1 {
@@ -209,8 +210,8 @@ func TestEgressStaleTableRulePruned(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.pingOK["8.8.8.8|true"] = true
 	e.n.checkOverlayEgress(context.Background())
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 102") {
-		t.Fatalf("stale-table rule not pruned: %v", e.host.Cmds())
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 102, "8.8.8.8") }) {
+		t.Fatalf("stale-table rule not pruned: deleted=%+v", e.nlDeleted)
 	}
 	if !strings.Contains(logLines(t, e),
 		"rule lookup 102 stale (current table 100)") {
@@ -231,12 +232,12 @@ func TestEgressStaleTableOnlyRuleNotHealFailed(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "direct\n")
 	e.pingOK["8.8.8.8|true"] = true
 	e.n.checkOverlayEgress(context.Background())
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 102") {
-		t.Fatalf("stale-table rule not pruned: %v", e.host.Cmds())
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 102, "8.8.8.8") }) {
+		t.Fatalf("stale-table rule not pruned: deleted=%+v", e.nlDeleted)
 	}
-	if e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("heal del'd the current-table rule the prune just removed: %v",
-			e.host.Cmds())
+	if e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("heal del'd the current-table rule the prune just removed: deleted=%+v",
+			e.nlDeleted)
 	}
 	if strings.Contains(logLines(t, e), "heal egress") {
 		t.Fatalf("bogus heal attempted on an already-direct relay:\n%s",
@@ -247,9 +248,9 @@ func TestEgressStaleTableOnlyRuleNotHealFailed(t *testing.T) {
 	// current-table rule is real drift and gets healed in.
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.n.checkOverlayEgress(context.Background())
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("committed relay without a current-table rule not healed: %v",
-			e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("committed relay without a current-table rule not healed: added=%+v",
+			e.nlAdded)
 	}
 }
 
@@ -280,11 +281,12 @@ func TestEgressProbeWindowRestoreFailureRetriesOnce(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.pingOK["8.8.8.8|true"] = false
 	e.tcpOK["8.8.8.8:53"] = true
-	e.host.FailOn("rule add pref 1500", errCmdFail)
+	e.nlAddFail = func(netlinkx.Rule) error { return errCmdFail }
 	e.n.checkOverlayEgress(context.Background())
 	// Del + BOTH restore attempts ran (the inline retry).
-	if got := strings.Count(e.host.Joined(),
-		"rule add pref 1500 to 8.8.8.8/32 lookup 100"); got != 2 {
+	if got := e.countAddedRules(func(r netlinkx.Rule) bool {
+		return isRelayRule(r, 1500, 100, "8.8.8.8")
+	}); got != 2 {
 		t.Fatalf("rule add attempts=%d want 2 (restore + retry)", got)
 	}
 	// No probe ran with the rule present and none proved direct: the
@@ -307,8 +309,8 @@ func TestEgressCommitWriteFailureHealsRuleAnyway(t *testing.T) {
 	e.n.checkOverlayEgress(context.Background())
 	// The rule flipped even though the state file could not be
 	// written.
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("relay rule not added despite commit failure: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("relay rule not added despite commit failure: added=%+v", e.nlAdded)
 	}
 	if !strings.Contains(logLines(t, e), "-> overlay relay table 100") {
 		t.Fatalf("missing relay commit log:\n%s", logLines(t, e))
@@ -334,8 +336,9 @@ func TestEgressMarkedTCPProbeSkipsRuleDrop(t *testing.T) {
 	if markedCalls != 1 {
 		t.Fatalf("tcpProbeMarked calls = %d, want 1", markedCalls)
 	}
-	if e.host.Ran("rule del pref 1500") || e.host.Ran("rule add pref 1500") {
-		t.Fatalf("expected zero rule churn with SO_MARK probe, cmds=%v", e.host.Cmds())
+	isPref1500 := func(r netlinkx.Rule) bool { return r.Priority == 1500 }
+	if e.hasAddedRule(isPref1500) || e.hasDeletedRule(isPref1500) {
+		t.Fatalf("expected zero pref-1500 rule churn with SO_MARK probe, added=%+v deleted=%+v", e.nlAdded, e.nlDeleted)
 	}
 	if _, err := os.Stat(filepath.Join(e.state, "egress-icmpblk-8.8.8.8")); err != nil {
 		t.Fatalf("icmpblk marker not written: %v", err)
@@ -356,22 +359,13 @@ func TestEgressEPERMProbeFallbackRestoresRuleOnCancelledCtx(t *testing.T) {
 		cancel() // simulate CycleTimeout / shutdown mid-probe
 		return errors.New("canceled")
 	}
-	// Honor ctx.Err() in runHostCmd like real hostexec so restore fails if
-	// it receives the cancelled ctx instead of context.WithoutCancel(ctx).
-	origRun := e.n.cfg.runHostCmd
-	e.n.cfg.runHostCmd = func(rctx context.Context, argv []string) (string, error) {
-		if err := rctx.Err(); err != nil {
-			return "", err
-		}
-		return origRun(rctx, argv)
-	}
 
 	e.n.checkOverlayEgress(ctx)
-	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("rule not dropped on EPERM fallback: %v", e.host.Cmds())
+	if !e.hasDeletedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("rule not dropped on EPERM fallback: deleted=%+v", e.nlDeleted)
 	}
-	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
-		t.Fatalf("rule restore did not survive cancelled ctx via WithoutCancel: %v", e.host.Cmds())
+	if !e.hasAddedRule(func(r netlinkx.Rule) bool { return isRelayRule(r, 1500, 100, "8.8.8.8") }) {
+		t.Fatalf("rule restore did not survive cancelled ctx: added=%+v", e.nlAdded)
 	}
 }
 
@@ -397,8 +391,8 @@ func TestEgressRefusesReservedRouteTable(t *testing.T) {
 		e := overlayEnv(t, nil)
 		e.n.cfg.Watchdog.OverlayEgressTable = tbl
 		e.n.checkOverlayEgress(context.Background())
-		if e.host.Ran("rule ") {
-			t.Fatalf("table %d mutated ip rules: %v", tbl, e.host.Cmds())
+		if len(e.nlAdded) != 0 || len(e.nlDeleted) != 0 {
+			t.Fatalf("table %d mutated netlink rules: added=%+v deleted=%+v", tbl, e.nlAdded, e.nlDeleted)
 		}
 		if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkEgress, "abort")); got != 1 {
 			t.Fatalf("table %d abort=%v want 1", tbl, got)
@@ -412,15 +406,15 @@ func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 		e.nlRules = []netlink.Rule{{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000}}
 		e.pingOK["8.8.8.8|true"] = false
 		e.tcpOK["8.8.8.8:53"] = false
-		e.host.FailOn("rule add pref 1500", errCmdFail)
+		e.nlAddFail = func(netlinkx.Rule) error { return errCmdFail }
 
 		e.n.Cycle(context.Background())
 
 		if got := promtest.ToFloat64(e.n.actions.WithLabelValues(checkEgress, "rule_add")); got != 0 {
-			t.Fatalf("rule_add metric=%v want 0 on ip rule add failure", got)
+			t.Fatalf("rule_add metric=%v want 0 on netlink rule add failure", got)
 		}
 		if strings.Contains(logLines(t, e), "overlay relay table") {
-			t.Fatalf("phantom ACTION logged on ip rule add failure:\n%s", logLines(t, e))
+			t.Fatalf("phantom ACTION logged on netlink rule add failure:\n%s", logLines(t, e))
 		}
 	})
 
@@ -432,17 +426,54 @@ func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 		}
 		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 		e.pingOK["8.8.8.8|true"] = true
-		e.host.FailOn("rule del pref 1500", errCmdFail)
+		e.nlDelFail = func(netlinkx.Rule) error { return errCmdFail }
 
 		// Reach ConsecNeeded=2 so recovery tries rule del.
 		e.n.Cycle(context.Background())
 		e.n.Cycle(context.Background())
 
 		if got := promtest.ToFloat64(e.n.actions.WithLabelValues(checkEgress, "rule_del")); got != 0 {
-			t.Fatalf("rule_del metric=%v want 0 on ip rule del failure", got)
+			t.Fatalf("rule_del metric=%v want 0 on netlink rule del failure", got)
 		}
 		if strings.Contains(logLines(t, e), "direct underlay (recovered)") {
-			t.Fatalf("phantom recovery ACTION logged on ip rule del failure:\n%s", logLines(t, e))
+			t.Fatalf("phantom recovery ACTION logged on netlink rule del failure:\n%s", logLines(t, e))
 		}
 	})
+}
+
+func TestPlanEgressCleanupAndDriftRealisticKernelDump(t *testing.T) {
+	dump := []netlink.Rule{
+		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		nlRule(1500, 0, "8.8.8.8"),
+		nlRule(1500, 252, "8.8.8.8"),
+		nlRule(1500, 253, "8.8.8.8"),
+		nlRule(1500, 254, "8.8.8.8"),
+		nlRule(1500, 255, "8.8.8.8"),
+		nlRule(1500, 102, "8.8.8.8"),
+		nlRule(1500, 100, "8.8.8.8"),
+		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+
+	cleanup := planEgressCleanup(dump, []string{"8.8.8.8"})
+	if !cleanup.removeFwmark {
+		t.Fatal("expected removeFwmark=true when mark 0x2000 rule present")
+	}
+	if len(cleanup.relayRules) != 2 || cleanup.relayRules[0].Table != 102 || cleanup.relayRules[1].Table != 100 {
+		t.Fatalf("planEgressCleanup relayRules = %+v, want only non-reserved tables [102 100]", cleanup.relayRules)
+	}
+	for _, r := range cleanup.relayRules {
+		if netlinkx.IsProtectedKernelRule(r) || netlinkx.IsReservedRouteTable(r.Table) {
+			t.Fatalf("cleanup planned protected/reserved rule: %+v", r)
+		}
+	}
+
+	stale, hasCurrent := planEgressDrift(prefRules(dump, 1500), "8.8.8.8", 100)
+	if !hasCurrent {
+		t.Fatal("expected hasCurrent=true when table 100 rule is present")
+	}
+	if len(stale) != 1 || stale[0].Table != 102 {
+		t.Fatalf("planEgressDrift stale = %+v, want only table 102", stale)
+	}
 }

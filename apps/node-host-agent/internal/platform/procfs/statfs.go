@@ -5,6 +5,8 @@ import "golang.org/x/sys/unix"
 
 // StatfsMetrics holds clamped block and inode usage metrics derived from unix.Statfs_t.
 type StatfsMetrics struct {
+	TotalBytes     uint64
+	FreeBytes      uint64
 	UsedBytes      uint64
 	UsedRatio      float64
 	FreeRatio      float64
@@ -34,6 +36,8 @@ func StatfsUsage(st unix.Statfs_t) (StatfsMetrics, bool) {
 		inodeRatio = float64(st.Files-ffree) / float64(st.Files)
 	}
 	return StatfsMetrics{
+		TotalBytes:     st.Blocks * bsize,
+		FreeBytes:      bfree * bsize,
 		UsedBytes:      (st.Blocks - bfree) * bsize,
 		UsedRatio:      usedRatio,
 		FreeRatio:      freeRatio,

@@ -143,24 +143,35 @@ func dashedIP(addr string) string { return hoststate.DashedHost(addr) }
 
 // writeGapFile records the last measured rv gap for prom_emit.
 // Best-effort: a write failure is logged, never fatal. The
-// read-compare gate skips the full tmp+fsync+rename+dir-fsync when
-// the content is unchanged — a healthy backend writes the same
-// "0\n"-ish value every 30s (the collect_nebula.go cert-days
-// pattern).
+// gapDisk cache records the last confirmed on-disk gap value so steady
+// cycles avoid redundant ReadFile/WriteFile syscalls per backend every 30s.
 func (p *Prober) writeGapFile(dir string, b backend, gap int64) {
 	f := filepath.Join(dir, "apibe-gap-"+dashedIP(b.Addr))
-	content := strconv.FormatInt(gap, 10) + "\n"
-	if cur, err := os.ReadFile(f); err == nil && string(cur) == content {
-		return
+	if p.gapDisk == nil {
+		p.gapDisk = map[string]diskFileState{}
 	}
+	if df, ok := p.gapDisk[f]; ok {
+		if df.known && df.present && df.hasVal && df.val == gap {
+			return
+		}
+	} else {
+		if _, df := readStateFile(f); df.hasVal && df.val == gap {
+			p.gapDisk[f] = df
+			return
+		}
+	}
+	content := strconv.FormatInt(gap, 10) + "\n"
 	// NoSync: the gap file is rewritten every cycle and re-read by
 	// prom_emit — durability buys nothing a crash couldn't recover
 	// next cycle, while the fsync pair fired every 30s per backend.
 	if err := fsx.WriteFileAtomicNoSync(f, content); err != nil {
+		delete(p.gapDisk, f)
 		logger().Warn("watchdog gap file write failed",
 			"file", f, "backend", b.Name, "error", err,
 		)
+		return
 	}
+	p.gapDisk[f] = diskFileState{known: true, present: true, val: gap, hasVal: true}
 }
 
 // staleLatched reports whether b's stale latch file exists — a
@@ -247,10 +258,13 @@ func (p *Prober) pruneWatchdogFiles(dir string, backends []backend) {
 			continue
 		}
 		if !keep[suffix] {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			gapPath := filepath.Join(dir, name)
+			if err := os.Remove(gapPath); err != nil {
 				logger().Warn("watchdog stale file prune failed",
 					"file", name, "dir", dir, "error", err,
 				)
+			} else if strings.HasPrefix(name, "apibe-gap-") {
+				delete(p.gapDisk, gapPath)
 			}
 		}
 	}

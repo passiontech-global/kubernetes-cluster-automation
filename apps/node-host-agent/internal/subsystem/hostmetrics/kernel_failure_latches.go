@@ -21,35 +21,11 @@ package hostmetrics
 
 import (
 	"context"
-	"errors"
-	"time"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kmsg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 )
-
-// defaultRunHostCmd builds the default host-command executor for
-// hostRoot. Production gets a hostexec.Runner entering every host
-// PID-1 namespace; HostRoot "/" (standalone) runs unwrapped.
-func defaultRunHostCmd(hostRoot string) func(ctx context.Context, argv ...string) (string, error) {
-	runner := hostexec.New(hostexec.Config{HostRoot: hostRoot,
-		ScrubSystemdEnv: true})
-	return func(ctx context.Context, argv ...string) (string, error) {
-		if len(argv) == 0 {
-			return "", errors.New("hostmetrics: empty host argv")
-		}
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		return runner.ExecCombined(cctx, hostexec.NSAll, argv[0], argv[1:]...)
-	}
-}
-
-func defaultKmsgDevicePaths(hostRoot string) []string {
-	return kmsg.DevicePaths("/dev/kmsg", hostRoot)
-}
 
 // kernelFailDeps assembles the engine's dependency surface off the
 // Collector — the exported Config fields verbatim, the shared

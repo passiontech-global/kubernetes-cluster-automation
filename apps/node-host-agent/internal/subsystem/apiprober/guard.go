@@ -47,18 +47,13 @@ type GuardDefaults struct {
 	RecoverCycles     int    // RECOVER_CYCLES
 }
 
-// GuardReloader re-reads the conf on every Get — the mtime-check-
-// free equivalent of watchdogconf.Reloader (the file is a few
-// hundred bytes; a plain re-read is the simplest correct semantics).
-// A missing file yields the zero GuardDefaults (no overlay), an
-// unreadable one keeps the last good parse — the shell `source`
-// semantics were "read fresh each run". Get is safe for concurrent
-// use.
+// GuardReloader hands out the cached parse of guard.conf via
+// platform/fileconf.Reloader, which gates re-reads on fsx.FileStatKey so an
+// unchanged file only pays a cheap stat. A missing file yields the zero
+// GuardDefaults (no overlay), and an unreadable/corrupt file keeps the last
+// good parse. Get is safe for concurrent use.
 //
-// The reload skeleton (mutex, keep-last-good, edge-latched warn +
-// recovery info) is the shared platform/fileconf.Reloader —
-// embedded so Path stays the exported, Get-time-read field. The
-// guard flavour keeps its empty-Path early return (BlankPathHolds).
+// The guard flavour keeps its empty-Path early return (BlankPathHolds).
 type GuardReloader struct {
 	*fileconf.Reloader[GuardDefaults]
 }

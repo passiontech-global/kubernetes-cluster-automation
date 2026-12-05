@@ -386,8 +386,18 @@ func (n *NetHealth) cniPMTUPeerIPs(ctx context.Context) []string {
 			}
 		}
 	} else if n.cfg.Client != nil {
-		nl, err := n.cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0", Limit: 500})
-		if err == nil {
+		var cont string
+		for {
+			nl, err := n.cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+				ResourceVersion: "0",
+				Limit:           500,
+				Continue:        cont,
+			})
+			if err != nil {
+				logger().Warn("cni-pmtu: list nodes failed — peer scan incomplete",
+					"error", err)
+				break
+			}
 			for i := range nl.Items {
 				nd := &nl.Items[i]
 				for _, a := range nd.Status.Addresses {
@@ -396,6 +406,10 @@ func (n *NetHealth) cniPMTUPeerIPs(ctx context.Context) []string {
 					}
 				}
 			}
+			if nl.Continue == "" {
+				break
+			}
+			cont = nl.Continue
 		}
 	}
 	sort.Strings(peers)
@@ -429,6 +443,9 @@ func (n *NetHealth) emitCNIPMTUWarning(ctx context.Context, detail string) {
 			Count:          1,
 			Source:         corev1.EventSource{Component: "node-host-agent"},
 		}
-		_, _ = n.cfg.Client.CoreV1().Events("default").Create(ctx, ev, metav1.CreateOptions{})
+		if _, err := n.cfg.Client.CoreV1().Events("default").Create(ctx, ev, metav1.CreateOptions{}); err != nil {
+			logger().Warn("cni-pmtu: create warning event failed",
+				"node", n.cfg.NodeName, "error", err)
+		}
 	}
 }

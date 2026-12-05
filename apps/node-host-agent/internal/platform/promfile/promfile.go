@@ -26,6 +26,7 @@
 package promfile
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -172,14 +173,16 @@ func Write(dir, name string, content []byte) error {
 		if st.sum == sum {
 			fi, err := os.Stat(path)
 			if err == nil {
-				if key, kerr := fsx.FileStatKey(path); kerr == nil &&
+				if key, kerr := fileStatKey(path, fi); kerr == nil &&
 					key == st.key {
 					// Content AND on-disk generation unchanged —
 					// keep the mtime fresh (≤1 touch per
 					// promTouchInterval) for staleness watchers,
 					// then skip the whole write. No MkdirAll:
 					// the file exists, so the dir does too.
-					if err := fsx.TouchIfDue(path, fi, time.Now(), promTouchInterval); err == nil {
+					now := time.Now()
+					age := now.Sub(fi.ModTime())
+					if err := fsx.TouchIfDue(path, fi, now, promTouchInterval); err == nil && (age < 0 || age >= promTouchInterval) {
 						if newKey, kerr := fsx.FileStatKey(path); kerr == nil && newKey != st.key {
 							promFileStates.Store(clean, promFileState{sum: sum, key: newKey})
 						}
@@ -190,13 +193,18 @@ func Write(dir, name string, content []byte) error {
 		}
 	}
 	if cur, err := os.ReadFile(path); err == nil &&
-		string(cur) == string(content) {
+		bytes.Equal(cur, content) {
 		// Adopt the on-disk generation into the fast path so the
 		// next identical render costs a Stat, not a read — and
 		// refresh the mtime on the same ≤1/10m budget.
 		if fi, ferr := os.Stat(path); ferr == nil {
-			_ = fsx.TouchIfDue(path, fi, time.Now(), promTouchInterval)
-			if key, kerr := fsx.FileStatKey(path); kerr == nil {
+			now := time.Now()
+			age := now.Sub(fi.ModTime())
+			if err := fsx.TouchIfDue(path, fi, now, promTouchInterval); err == nil && (age < 0 || age >= promTouchInterval) {
+				if key, kerr := fsx.FileStatKey(path); kerr == nil {
+					promFileStates.Store(clean, promFileState{sum: sum, key: key})
+				}
+			} else if key, kerr := fileStatKey(path, fi); kerr == nil {
 				promFileStates.Store(clean, promFileState{sum: sum, key: key})
 			}
 		}

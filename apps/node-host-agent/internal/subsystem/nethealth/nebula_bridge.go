@@ -14,6 +14,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth/nebula"
@@ -58,12 +59,17 @@ func newNebulaDeps(n *NetHealth) *nebula.Deps {
 		ProbeHTTP: func(ctx context.Context, url string, timeout time.Duration) error {
 			return n.cfg.probeHTTP(ctx, url, timeout)
 		},
-		IP: n.ip,
 		LinkAddrs: func(pid int, name string) ([]netlink.Addr, error) {
 			return n.cfg.linkAddrsFn(pid, name)
 		},
 		Rules: func(pid int) ([]netlink.Rule, error) {
 			return n.cfg.rulesFn(pid)
+		},
+		RuleAdd: func(pid int, rule netlinkx.Rule) error {
+			return n.cfg.ruleAddFn(pid, rule)
+		},
+		LinkSetTxQLen: func(pid int, name string, qlen int) error {
+			return n.cfg.linkSetTxQLenFn(pid, name, qlen)
 		},
 		StateExit:                n.stateExit,
 		UnitEnabledActive:        n.unitEnabledActive,

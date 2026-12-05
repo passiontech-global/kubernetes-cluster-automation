@@ -305,7 +305,7 @@ type Deps struct {
 	Adjtimex func(*unix.Timex) (int, error)
 	// RunHostCmd executes a host binary for the deep-failure probes
 	// that have no Config seam (chronyc, dmesg, nvme smart-log).
-	// Nil selects defaultRunHostCmd — a hostexec.Runner entering
+	// Nil selects DefaultRunHostCmd — a hostexec.Runner entering
 	// every host PID-1 namespace (nsenter -t 1 -m -u -i -n -p),
 	// HostRoot-aware so standalone layouts run unwrapped.
 	RunHostCmd func(ctx context.Context, argv ...string) (string, error)
@@ -315,7 +315,7 @@ type Deps struct {
 	// tests injecting RunHostCmd keep the CLI path unless overridden.
 	NeighFlushFn func(ctx context.Context, ipv6 bool, nud string) error
 	// KmsgDevicePaths returns the /dev/kmsg candidates — nil
-	// selects defaultKmsgDevicePaths ("/dev/kmsg" plus the
+	// selects DefaultKmsgDevicePaths ("/dev/kmsg" plus the
 	// HostRoot variant).
 	KmsgDevicePaths func(hostRoot string) []string
 }

@@ -35,13 +35,40 @@ func LinkExists(pid int, name string) (bool, error) {
 }
 
 // RuleAdd installs a policy routing rule in pid's netns (ignoring EEXIST).
+// Refuses kernel built-in rules (pref 0/32766/32767, table local, or
+// unqualified catch-all rules targeting reserved tables) and rules targeting
+// reserved tables other than qualified bypasses to main (254).
 func RuleAdd(pid int, rule netlink.Rule) error {
+	if IsProtectedKernelRule(rule) {
+		return fmt.Errorf("rule add: refusing to add kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
+	}
+	if rule.Table <= 0 || rule.Table == unix.RT_TABLE_COMPAT || rule.Table == unix.RT_TABLE_DEFAULT || rule.Table == unix.RT_TABLE_LOCAL {
+		return fmt.Errorf("rule add: refusing to add rule targeting reserved table %d", rule.Table)
+	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		err := h.RuleAdd(&rule)
 		if errors.Is(err, unix.EEXIST) {
 			return nil
 		}
 		return err
+	})
+}
+
+// LinkSetTxQLen sets the transmit queue length on link name in pid's netns.
+// Refuses empty names, the loopback interface ("lo"), and non-positive qlen.
+func LinkSetTxQLen(pid int, name string, qlen int) error {
+	if name == "" || name == "lo" {
+		return fmt.Errorf("link set txqueuelen: refusing to modify protected interface %q", name)
+	}
+	if qlen <= 0 {
+		return fmt.Errorf("link set txqueuelen: invalid qlen %d for %q", qlen, name)
+	}
+	return withRouteHandle(pid, func(h *netlink.Handle) error {
+		l, err := h.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		return h.LinkSetTxQLen(l, qlen)
 	})
 }
 

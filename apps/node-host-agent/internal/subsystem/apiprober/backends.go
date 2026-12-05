@@ -49,11 +49,20 @@ func (b backend) vip() bool { return strings.HasSuffix(b.Name, "_lb") }
 // API_BACKENDS re-read this call (the runner re-sourced the conf
 // every run).
 func (p *Prober) statics() []StaticBackend {
-	out := append([]StaticBackend{}, p.eff.statics...)
-	if p.cfg.WatchdogSrc != nil {
+	var wdStatics []StaticBackend
+	hasWD := p.cfg.WatchdogSrc != nil
+	if hasWD {
 		for _, b := range p.cfg.WatchdogSrc.Get().APIBackends {
-			out = append(out, StaticBackend{Name: b.Name, Addr: b.Addr})
+			wdStatics = append(wdStatics, StaticBackend{Name: b.Name, Addr: b.Addr})
 		}
+	}
+	return p.staticsWithWatchdog(wdStatics, hasWD)
+}
+
+func (p *Prober) staticsWithWatchdog(wdStatics []StaticBackend, hasWD bool) []StaticBackend {
+	out := append([]StaticBackend{}, p.eff.statics...)
+	if hasWD {
+		out = append(out, wdStatics...)
 	} else if len(p.cfg.watchdogStatics) > 0 {
 		out = append(out, p.cfg.watchdogStatics...)
 	}

@@ -565,7 +565,7 @@ func (c *Config) applyDefaults() {
 	}
 	hadRunHostCmd := c.runHostCmd != nil
 	if c.runHostCmd == nil {
-		c.runHostCmd = defaultRunHostCmd(c.HostRoot)
+		c.runHostCmd = kernelfail.DefaultRunHostCmd(c.HostRoot)
 	}
 	if !hadRunHostCmd && c.neighFlushFn == nil {
 		c.neighFlushFn = func(ctx context.Context, ipv6 bool, nud string) error {
@@ -581,7 +581,7 @@ func (c *Config) applyDefaults() {
 		}
 	}
 	if c.kmsgDevicePaths == nil {
-		c.kmsgDevicePaths = defaultKmsgDevicePaths
+		c.kmsgDevicePaths = kernelfail.DefaultKmsgDevicePaths
 	}
 	if c.reclaimSlabFn == nil {
 		c.reclaimSlabFn = func() {

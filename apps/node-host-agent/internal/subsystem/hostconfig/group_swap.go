@@ -9,9 +9,12 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -114,25 +117,21 @@ func (c *cyc) ensureSwapfile(path string, mb int64, sw string) {
 	fi, statErr := os.Stat(dst)
 	exists := statErr == nil
 
-	activeOut, activeErr := r.run(ctx, "swapon", "--show=NAME", "--noheadings")
+	swapsPath := r.procSwapsPath()
+	swapsData, activeErr := os.ReadFile(swapsPath)
 	if activeErr != nil {
-		// Fail closed: with no probe result we cannot tell whether the
-		// file is live swap — removing/recreating an ACTIVE swapfile
+		// Fail closed: with no /proc/swaps read we cannot tell whether
+		// the file is live swap — removing/recreating an ACTIVE swapfile
 		// pulls the kernel's swap target out from under it. Skip the
 		// cycle instead of guessing inactive.
-		c.err("swap: swapon --show failed — cannot determine active state; skipping cycle",
-			"path", path, "error", activeErr)
+		c.err("swap: read proc/swaps failed — cannot determine active state; skipping cycle",
+			"path", path, "swapsPath", swapsPath, "error", activeErr)
 		return
 	}
-	// exact NAME-column match — a substring probe would mark /swapfile
-	// active just because /swapfile-kine is listed (independent files).
-	active := false
-	for name := range strings.SplitSeq(activeOut, "\n") {
-		if strings.TrimSpace(name) == path {
-			active = true
-			break
-		}
-	}
+	// exact Filename-column match — a substring probe would mark
+	// /swapfile active just because /swapfile-kine is listed
+	// (independent files).
+	active := slices.Contains(parseProcSwaps(swapsData), path)
 
 	if exists && fi.Size() != wantBytes && !active {
 		logger().Info("swap: removing wrong-size inactive file", "path", path,
@@ -236,9 +235,34 @@ func (c *cyc) ensureSwapfile(path string, mb int64, sw string) {
 	if cur, ok := r.readHostKernelFile("/proc/sys/vm/swappiness"); ok && cur == sw {
 		return
 	}
-	r.actions.WithLabelValues("sysctl -w vm.swappiness").Inc()
-	if _, err := r.run(ctx, "sysctl", "-w", "vm.swappiness="+sw); err != nil {
-		c.err("swap: sysctl -w vm.swappiness failed — drop-in converged, live value unchanged",
+	if err := r.sysctlWriter().Write(ctx, "/proc/sys/vm/swappiness", sw); err != nil {
+		c.err("swap: write vm.swappiness failed — drop-in converged, live value unchanged",
 			"value", sw, "error", err)
+		return
 	}
+	r.actions.WithLabelValues("sysctl -w vm.swappiness").Inc()
+}
+
+func (r *Reconciler) procSwapsPath() string {
+	if r.cfg.ProcRoot != "" {
+		return filepath.Join(r.cfg.ProcRoot, "swaps")
+	}
+	if r.cfg.HostRoot == "" || r.cfg.HostRoot == "/" {
+		return "/proc/swaps"
+	}
+	return filepath.Join(r.cfg.HostRoot, "proc", "swaps")
+}
+
+// parseProcSwaps extracts active swap filenames from /proc/swaps content,
+// skipping the header line and unescaping kernel octal sequences (e.g. \040).
+func parseProcSwaps(data []byte) []string {
+	var names []string
+	for rawLine := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) == 0 || fields[0] == "Filename" {
+			continue
+		}
+		names = append(names, procfs.UnescapeMountPath(fields[0]))
+	}
+	return names
 }

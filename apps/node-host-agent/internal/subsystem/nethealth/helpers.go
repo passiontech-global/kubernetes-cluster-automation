@@ -47,21 +47,6 @@ func (n *NetHealth) stampLocalRemediation(ctx context.Context) {
 
 // --- shared helpers ---
 
-// ip runs the host `ip` tool through the runner seam. Failures are
-// debug-logged here so the many best-effort callers that drop the
-// error (rule adds/dels during drift heal, probe-window swaps) still
-// leave a diagnostic trail — the callers that handle the error get
-// it returned as before.
-func (n *NetHealth) ip(ctx context.Context, args ...string) (string, error) {
-	out, err := n.cfg.runHostCmd(ctx, append([]string{"ip"}, args...))
-	if err != nil {
-		logger().Debug("nethealth: host ip command failed",
-			"args", args,
-			"output", trimRunErr(out), "error", err)
-	}
-	return out, err
-}
-
 // egressFiles lists state-dir files matching any prefix.
 func (n *NetHealth) egressFiles(prefixes ...string) []string {
 	var out []string

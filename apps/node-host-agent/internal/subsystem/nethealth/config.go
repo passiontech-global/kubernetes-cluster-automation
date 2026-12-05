@@ -186,9 +186,15 @@ type Config struct {
 	// rulesFn dumps pid's policy-routing rules through netlink —
 	// the Go-native replacement for the overlay-egress check's two
 	// `ip rule list` nsenter forks per cycle (netlinkx.Rules binds
-	// a handle inside the host netns). Writes (rule add/del) stay
-	// on runHostCmd — netlinkx is read-only by contract.
+	// a handle inside the host netns).
 	rulesFn func(pid int) ([]netlink.Rule, error)
+	// ruleAddFn / ruleDelFn / linkSetTxQLenFn perform host-netns
+	// netlink policy-rule and link txqueuelen mutations (pid 1 =
+	// host netns) with reserved-table/protected-rule/lo guards in
+	// netlinkx.
+	ruleAddFn       func(pid int, rule netlinkx.Rule) error
+	ruleDelFn       func(pid int, rule netlinkx.Rule) error
+	linkSetTxQLenFn func(pid int, name string, qlen int) error
 	// linkAddrsFn lists the addresses on one link in pid's netns —
 	// the netlinkx read behind the nebula tun-address probe (the
 	// `ip -o addr show dev` fork replacement). Same rulesFn
@@ -376,6 +382,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.rulesFn == nil {
 		c.rulesFn = netlinkx.Rules
+	}
+	if c.ruleAddFn == nil {
+		c.ruleAddFn = netlinkx.RuleAdd
+	}
+	if c.ruleDelFn == nil {
+		c.ruleDelFn = netlinkx.RuleDel
+	}
+	if c.linkSetTxQLenFn == nil {
+		c.linkSetTxQLenFn = netlinkx.LinkSetTxQLen
 	}
 	if c.linkAddrsFn == nil {
 		c.linkAddrsFn = netlinkx.LinkAddrs

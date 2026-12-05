@@ -302,6 +302,22 @@ func TestWriteGapFileSkipsIdentical(t *testing.T) {
 	if err != nil || string(got) != "43\n" {
 		t.Fatalf("gap file = %q err=%v want 43", got, err)
 	}
+	// Repeated identical writes hit p.gapDisk even if the file is absent
+	// until pruneWatchdogFiles clears the entry.
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	p.writeGapFile(dir, b, 43)
+	if _, err := os.Stat(f); !os.IsNotExist(err) {
+		t.Fatalf("expected p.gapDisk cache hit to avoid touching disk, stat=%v", err)
+	}
+	// Restore file so pruneWatchdogFiles observes and prunes it (retiring b).
+	p.writeGapFile(dir, b, 44)
+	p.pruneWatchdogFiles(dir, []backend{{Name: "other", Addr: "10.0.0.2:6443"}})
+	p.writeGapFile(dir, b, 44)
+	if got, err := os.ReadFile(f); err != nil || string(got) != "44\n" {
+		t.Fatalf("after prune invalidation, writeGapFile did not rewrite: got=%q err=%v", got, err)
+	}
 }
 
 // parseStaticBackend: the bare "ip:port" spelling self-names

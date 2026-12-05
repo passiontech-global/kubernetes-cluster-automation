@@ -286,11 +286,11 @@ func TestParseDiagCensusWithRangeFiltersInboundAndListenPorts(t *testing.T) {
 		ListenPorts:      map[uint16]bool{},
 		OutboundPerTuple: map[string]int{},
 	}
-	if _, err := parseListenPorts(batch, out.ListenPorts); err != nil {
-		t.Fatalf("parseListenPorts: %v", err)
-	}
 	if _, err := parseDiagCensusWithRange(batch, &out, 32768, 60999); err != nil {
 		t.Fatalf("parseDiagCensusWithRange: %v", err)
+	}
+	if !out.ListenPorts[443] || !out.ListenPorts[40000] {
+		t.Fatalf("ListenPorts=%v want 443 and 40000 populated from 0xFFF dump", out.ListenPorts)
 	}
 	if len(out.OutboundPerTuple) != 1 {
 		t.Fatalf("OutboundPerTuple len = %d (%v), want 1 (only outbound 10.0.0.9:8080)", len(out.OutboundPerTuple), out.OutboundPerTuple)
@@ -298,6 +298,48 @@ func TestParseDiagCensusWithRangeFiltersInboundAndListenPorts(t *testing.T) {
 	for k, n := range out.OutboundPerTuple {
 		if ep := DiagEndpoint(k); ep != "10.0.0.9:8080" || n != 3 {
 			t.Fatalf("OutboundPerTuple[%q]=%d, want 10.0.0.9:8080=3", ep, n)
+		}
+	}
+}
+
+func TestDiagCensusAccDelayedListenAcrossBatches(t *testing.T) {
+	mkV4 := func(ip [4]byte, sport, dport uint16, state uint8) []byte {
+		m := inetDiagMsg(unix.AF_INET, state, sport, dport)
+		copy(m[16+24:16+28], ip[:])
+		return m
+	}
+	mkV6 := func(ip [16]byte, sport, dport uint16, state uint8) []byte {
+		m := inetDiagMsg(unix.AF_INET6, state, sport, dport)
+		copy(m[16+24:16+40], ip[:])
+		return m
+	}
+
+	var batch1, batch2 []byte
+	// Batch 1 (IPv4): ESTABLISHED connections with sport 40000 and 45000 hitting the SAME dst.
+	batch1 = append(batch1, mkV4([4]byte{10, 0, 0, 9}, 40000, 8080, tcpStateEstablished)...)
+	batch1 = append(batch1, mkV4([4]byte{10, 0, 0, 9}, 45000, 8080, tcpStateEstablished)...)
+	// Batch 2 (IPv6, arrived later): LISTEN socket on port 40000.
+	batch2 = append(batch2, mkV6([16]byte{}, 40000, 0, tcpStateListen)...)
+
+	var out TCPCensus
+	acc := newDiagCensusAcc(&out, 32768, 60999)
+	if _, err := acc.parseBatch(batch1); err != nil {
+		t.Fatalf("batch1: %v", err)
+	}
+	if _, err := acc.parseBatch(batch2); err != nil {
+		t.Fatalf("batch2: %v", err)
+	}
+	acc.flush()
+
+	if !out.ListenPorts[40000] {
+		t.Fatalf("ListenPorts=%v missing 40000", out.ListenPorts)
+	}
+	if len(out.OutboundPerTuple) != 1 {
+		t.Fatalf("OutboundPerTuple=%v want 1 entry", out.OutboundPerTuple)
+	}
+	for k, n := range out.OutboundPerTuple {
+		if ep := DiagEndpoint(k); ep != "10.0.0.9:8080" || n != 1 {
+			t.Fatalf("OutboundPerTuple[%q]=%d, want 10.0.0.9:8080=1 (sport 40000 must be filtered post-dump)", ep, n)
 		}
 	}
 }

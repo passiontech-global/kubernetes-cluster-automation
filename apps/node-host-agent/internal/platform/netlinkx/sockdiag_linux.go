@@ -124,58 +124,27 @@ func tcpCensusDumpWithFD(fd int, buf []byte, out *TCPCensus) error {
 func tcpCensusDumpWithRange(fd int, buf []byte, out *TCPCensus, loPort, hiPort uint16) error {
 	out.States = map[uint8]int{}
 	out.PerTuple = map[string]int{}
+	acc := newDiagCensusAcc(out, loPort, hiPort)
 	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 
-	if loPort > 0 && hiPort >= loPort {
-		out.ListenPorts = map[uint16]bool{}
-		out.OutboundPerTuple = map[string]int{}
-		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-			if err := unix.Sendto(fd, diagRequest(1, family, 1<<tcpStateListen, nil,
-				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
-				0, sa); err != nil {
-				return fmt.Errorf("sock_diag listen send %d: %w", family, err)
-			}
-			if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag listen recv %d", family), func(b []byte) (bool, error) {
-				return parseListenPorts(b, out.ListenPorts)
-			}); err != nil {
-				if family == unix.AF_INET6 && noInet6Family(err) {
-					continue
-				}
-				return err
-			}
-		}
-	}
-
-	// idiag_states=0xFFF dumps every state; no extensions requested,
-	// so the reply payload is the fixed 72-byte inet_diag_msg.
+	// Single 0xFFF pass for AF_INET + AF_INET6 collects ListenPorts inline
+	// and buffers [loPort, hiPort] outbound candidates until both families'
+	// dumps complete so out.OutboundPerTuple sees the full ListenPorts set.
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		if err := unix.Sendto(fd, diagRequest(1, family, 0xFFF, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return fmt.Errorf("sock_diag send %d: %w", family, err)
 		}
-		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return parseDiagCensusWithRange(b, out, loPort, hiPort)
-		}); err != nil {
+		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), acc.parseBatch); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — not an error
 			}
 			return err
 		}
 	}
+	acc.flush()
 	return nil
-}
-
-func parseListenPorts(buf []byte, ports map[uint16]bool) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
-		if len(payload) < diagMsg || payload[1] != tcpStateListen {
-			return
-		}
-		if sport := binary.BigEndian.Uint16(payload[4:6]); sport != 0 {
-			ports[sport] = true
-		}
-	})
-	return done, err
 }
 
 // noInet6Family reports whether err is the kernel's "no such
@@ -238,16 +207,52 @@ func walkNLMsgs(buf []byte, destroyCtx bool, onPayload func(payload []byte)) (se
 	return 0, false, nil
 }
 
-func parseDiagCensus(buf []byte, out *TCPCensus) (bool, error) {
-	return parseDiagCensusWithRange(buf, out, 0, 0)
+type outboundKey4 struct {
+	dst   [6]byte
+	sport uint16
 }
 
-func parseDiagCensusWithRange(buf []byte, out *TCPCensus, loPort, hiPort uint16) (bool, error) {
-	trackOutbound := loPort > 0 && hiPort >= loPort
-	var counts4 map[[6]byte]int
-	var counts6 map[[18]byte]int
-	var out4 map[[6]byte]int
-	var out6 map[[18]byte]int
+type outboundKey6 struct {
+	dst   [18]byte
+	sport uint16
+}
+
+type diagCensusAcc struct {
+	out     *TCPCensus
+	loPort  uint16
+	hiPort  uint16
+	track   bool
+	counts4 map[[6]byte]int
+	counts6 map[[18]byte]int
+	out4    map[outboundKey4]int
+	out6    map[outboundKey6]int
+}
+
+func newDiagCensusAcc(out *TCPCensus, loPort, hiPort uint16) *diagCensusAcc {
+	if out.States == nil {
+		out.States = map[uint8]int{}
+	}
+	if out.PerTuple == nil {
+		out.PerTuple = map[string]int{}
+	}
+	track := loPort > 0 && hiPort >= loPort
+	if track {
+		if out.ListenPorts == nil {
+			out.ListenPorts = map[uint16]bool{}
+		}
+		if out.OutboundPerTuple == nil {
+			out.OutboundPerTuple = map[string]int{}
+		}
+	}
+	return &diagCensusAcc{
+		out:    out,
+		loPort: loPort,
+		hiPort: hiPort,
+		track:  track,
+	}
+}
+
+func (a *diagCensusAcc) parseBatch(buf []byte) (bool, error) {
 	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
 		// inet_diag_msg: family@0, state@1, sockid@4 —
 		// sport (BE) at sockid+0, dport (BE) at sockid+2, daddr at sockid+20 (4 bytes
@@ -259,63 +264,77 @@ func parseDiagCensusWithRange(buf []byte, out *TCPCensus, loPort, hiPort uint16)
 		}
 		state := payload[1]
 		sport := binary.BigEndian.Uint16(payload[4:6])
-		isOutbound := trackOutbound && state != tcpStateListen &&
-			sport >= loPort && sport <= hiPort && !out.ListenPorts[sport]
+		if a.track && state == tcpStateListen && sport != 0 {
+			a.out.ListenPorts[sport] = true
+		}
+		trackCandidate := a.track && state != tcpStateListen &&
+			sport >= a.loPort && sport <= a.hiPort
 		switch payload[0] {
 		case unix.AF_INET:
-			out.States[state]++
+			a.out.States[state]++
 			var kb [6]byte
 			copy(kb[:4], payload[24:28])
 			copy(kb[4:], payload[6:8])
-			if counts4 == nil {
-				counts4 = make(map[[6]byte]int, 32)
+			if a.counts4 == nil {
+				a.counts4 = make(map[[6]byte]int, 32)
 			}
-			counts4[kb]++
-			if isOutbound {
-				if out4 == nil {
-					out4 = make(map[[6]byte]int, 16)
+			a.counts4[kb]++
+			if trackCandidate {
+				if a.out4 == nil {
+					a.out4 = make(map[outboundKey4]int, 16)
 				}
-				out4[kb]++
+				a.out4[outboundKey4{dst: kb, sport: sport}]++
 			}
 		case unix.AF_INET6:
-			out.States[state]++
+			a.out.States[state]++
 			var kb [18]byte
 			copy(kb[:16], payload[24:40])
 			copy(kb[16:], payload[6:8])
-			if counts6 == nil {
-				counts6 = make(map[[18]byte]int, 16)
+			if a.counts6 == nil {
+				a.counts6 = make(map[[18]byte]int, 16)
 			}
-			counts6[kb]++
-			if isOutbound {
-				if out6 == nil {
-					out6 = make(map[[18]byte]int, 8)
+			a.counts6[kb]++
+			if trackCandidate {
+				if a.out6 == nil {
+					a.out6 = make(map[outboundKey6]int, 8)
 				}
-				out6[kb]++
+				a.out6[outboundKey6{dst: kb, sport: sport}]++
 			}
 		}
 	})
-	if len(counts4) > 0 || len(counts6) > 0 {
-		if out.PerTuple == nil {
-			out.PerTuple = make(map[string]int, len(counts4)+len(counts6))
-		}
-		for k, n := range counts4 {
-			out.PerTuple[string(k[:])] += n
-		}
-		for k, n := range counts6 {
-			out.PerTuple[string(k[:])] += n
+	return done, err
+}
+
+func (a *diagCensusAcc) flush() {
+	for k, n := range a.counts4 {
+		a.out.PerTuple[string(k[:])] += n
+	}
+	for k, n := range a.counts6 {
+		a.out.PerTuple[string(k[:])] += n
+	}
+	if !a.track {
+		return
+	}
+	for k, n := range a.out4 {
+		if !a.out.ListenPorts[k.sport] {
+			a.out.OutboundPerTuple[string(k.dst[:])] += n
 		}
 	}
-	if len(out4) > 0 || len(out6) > 0 {
-		if out.OutboundPerTuple == nil {
-			out.OutboundPerTuple = make(map[string]int, len(out4)+len(out6))
-		}
-		for k, n := range out4 {
-			out.OutboundPerTuple[string(k[:])] += n
-		}
-		for k, n := range out6 {
-			out.OutboundPerTuple[string(k[:])] += n
+	for k, n := range a.out6 {
+		if !a.out.ListenPorts[k.sport] {
+			a.out.OutboundPerTuple[string(k.dst[:])] += n
 		}
 	}
+}
+
+func parseDiagCensus(buf []byte, out *TCPCensus) (bool, error) {
+	return parseDiagCensusWithRange(buf, out, 0, 0)
+}
+
+func parseDiagCensusWithRange(buf []byte, out *TCPCensus, loPort, hiPort uint16) (bool, error) {
+	acc := newDiagCensusAcc(out, loPort, hiPort)
+	done, err := acc.parseBatch(buf)
+	acc.flush()
 	return done, err
 }
 

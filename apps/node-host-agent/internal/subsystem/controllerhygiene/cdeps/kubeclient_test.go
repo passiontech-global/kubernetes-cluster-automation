@@ -592,4 +592,16 @@ func TestListRVStreamingEdges(t *testing.T) {
 			t.Fatalf("closed=%v bytesRead=%d want true, %d", tb.closed, tb.bytesRead, len(payload))
 		}
 	})
+
+	t.Run("items before metadata streamed cleanly", func(t *testing.T) {
+		payload := `{"apiVersion":"v1","items":[` + strings.Repeat(`{"x":"`+strings.Repeat("y", 1024)+`"},`, 512) + `{"x":"last"}],"metadata":{"resourceVersion":"777"}}`
+		tb := &trackBody{r: strings.NewReader(payload)}
+		d := newKubeDeps(t)
+		c := &http.Client{Transport: &trackRT{code: http.StatusOK, body: tb}}
+		d.Cfg.HTTPClient, d.Client = c, c
+		rv, ok := d.ListRV(context.Background(), "127.0.0.1:6443", true)
+		if !ok || rv != 777 {
+			t.Fatalf("ListRV(items-before-metadata)=(%d,%v) want (777,true)", rv, ok)
+		}
+	})
 }

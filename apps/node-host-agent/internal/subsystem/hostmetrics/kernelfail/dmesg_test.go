@@ -190,7 +190,7 @@ func TestRunnerRefreshClose(t *testing.T) {
 // TestDefaultRunHostCmd: the nil-seam default execs with a 30s cap.
 // HostRoot "/" keeps the exec unwrapped so the fixture runs anywhere.
 func TestDefaultRunHostCmd(t *testing.T) {
-	fn := defaultRunHostCmd("/")
+	fn := DefaultRunHostCmd("/")
 	out, err := fn(context.Background(), "echo", "hi")
 	if err != nil || strings.TrimSpace(out) != "hi" {
 		t.Fatalf("out=%q err=%v", out, err)
@@ -200,12 +200,12 @@ func TestDefaultRunHostCmd(t *testing.T) {
 // TestDefaultKmsgDevicePaths: primary first, hostRoot variant second,
 // empty hostRoot deduped away.
 func TestDefaultKmsgDevicePaths(t *testing.T) {
-	if got := defaultKmsgDevicePaths(""); len(got) != 2 ||
+	if got := DefaultKmsgDevicePaths(""); len(got) != 2 ||
 		got[0] != "/dev/kmsg" || got[1] != "dev/kmsg" {
 		t.Fatalf("bare=%v (empty hostRoot still yields the relative variant)",
 			got)
 	}
-	got := defaultKmsgDevicePaths("/host")
+	got := DefaultKmsgDevicePaths("/host")
 	if len(got) != 2 || got[0] != "/dev/kmsg" ||
 		got[1] != filepath.Join("/host", "dev", "kmsg") {
 		t.Fatalf("hostRoot=%v", got)

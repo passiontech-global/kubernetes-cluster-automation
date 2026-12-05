@@ -30,6 +30,9 @@ func LinkAddrs(int, string) ([]netlink.Addr, error) { return nil, errNotLinux }
 // LinkDel refuses off Linux.
 func LinkDel(int, string) error { return errNotLinux }
 
+// LinkSetTxQLen refuses off Linux.
+func LinkSetTxQLen(int, string, int) error { return errNotLinux }
+
 // Sockstat reads refuse off Linux.
 func Sockstat(int) (SockstatV4, SockstatV6, error) {
 	return SockstatV4{}, SockstatV6{}, errNotLinux

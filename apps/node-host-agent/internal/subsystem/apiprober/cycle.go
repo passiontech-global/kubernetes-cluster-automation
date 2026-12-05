@@ -14,9 +14,9 @@ func (p *Prober) Cycle(ctx context.Context) {
 	start := p.cfg.Clock.Now()
 	defer func() { p.duration.Set(p.cfg.Clock.Now().Sub(start).Seconds()) }()
 
-	// Re-read the guard conf every cycle — a conf written or edited
-	// by hostconfig mid-run applies NOW, not after a restart.
-	p.refreshGuard()
+	// Re-read the guard conf once per cycle (and reuse its WatchdogSrc
+	// snapshot for statics below so node-watchdog.conf is read once).
+	wdStatics, hasWD := p.refreshGuardWithWatchdog()
 	// Read the SA bearer token ONCE per cycle — the projected token
 	// only rotates on pod restart, and listRV used to os.ReadFile it
 	// per query (2 reads × every backend × every cycle).
@@ -26,10 +26,8 @@ func (p *Prober) Cycle(ctx context.Context) {
 		p.cycleToken, p.cycleTokenErr, p.cycleTokenLoaded = "", nil, false
 	}()
 	// Resolve the merged static set once for the whole cycle:
-	// statics() re-reads node-watchdog.conf on every call and
-	// discover needs it once per empty-addr `show stat` row — an
-	// N-row table would otherwise cost N conf re-parses per cycle.
-	p.cycleStatics = p.statics()
+	// discover needs it once per empty-addr `show stat` row.
+	p.cycleStatics = p.staticsWithWatchdog(wdStatics, hasWD)
 	// The snapshot is Cycle-scoped by contract: out-of-Cycle
 	// staticAddr callers must resolve fresh via statics(), never
 	// read the last cycle's (possibly conf-edited-away) snapshot.

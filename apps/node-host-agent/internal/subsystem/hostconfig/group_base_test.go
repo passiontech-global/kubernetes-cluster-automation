@@ -801,6 +801,43 @@ func TestSelfStageBinaryInstallFailure(t *testing.T) {
 	}
 }
 
+func TestStreamStageBinaryVerifiesHashAndCleansStageOnMismatch(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src-bin")
+	dst := filepath.Join(dir, "out", "node-host-agent")
+	payload := make([]byte, 256<<10)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := hostexec.Sha256FileNoCache(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := streamStageBinary(src, dst, "0000mismatch"); err == nil {
+		t.Fatal("expected error on digest mismatch")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("dst created on mismatch: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(dst), "*.converge.tmp-*")); len(matches) != 0 {
+		t.Fatalf("leaked stage files on mismatch: %v", matches)
+	}
+	if err := streamStageBinary(src, dst, sum); err != nil {
+		t.Fatalf("streamStageBinary: %v", err)
+	}
+	gotSum, err := hostexec.Sha256FileNoCache(dst)
+	if err != nil || gotSum != sum {
+		t.Fatalf("dst sha=%q want %q (err=%v)", gotSum, sum, err)
+	}
+	fi, err := os.Stat(dst)
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("dst mode=%v err=%v, want 0755", fi, err)
+	}
+}
+
 // TestConntrackHashsizeArms — want = max(conntrack_max/4, 65536):
 // the floor applies under a small pin, the live module parameter is
 // bumped when smaller, an unparsable live file is skipped, and a

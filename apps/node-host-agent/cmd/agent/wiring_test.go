@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
@@ -22,10 +24,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/agent"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // stubKubeClient swaps the package-level client factory for a counter
@@ -79,24 +83,80 @@ func TestCsOnceSharesOneClientset(t *testing.T) {
 	}
 }
 
-// TestCsOnceErrorRetried: only a successful build is cached — each
-// consumer re-attempts after a failure so one transient error cannot
-// disable every kube subsystem for the process lifetime (and neither
-// subsystem aborts the agent).
+// TestCsOnceErrorRetried: boot-time csOnce failure wraps Needs.Kube
+// consumers in retryable deferred wrappers (preserving descriptor order) and
+// transitions them to live subsystems once kubernetes client recovery succeeds.
 func TestCsOnceErrorRetried(t *testing.T) {
+	origInit, origMax := deferredKubeRetryInitial, deferredKubeRetryMax
+	deferredKubeRetryInitial = 5 * time.Millisecond
+	deferredKubeRetryMax = 10 * time.Millisecond
+	t.Cleanup(func() {
+		deferredKubeRetryInitial = origInit
+		deferredKubeRetryMax = origMax
+	})
+
+	var healthy atomic.Bool
 	calls := stubKubeClient(t, func() (kubernetes.Interface, error) {
-		return nil, errors.New("no config")
+		if !healthy.Load() {
+			return nil, errors.New("no config")
+		}
+		return testutil.FakeKube(), nil
 	})
 	enableBothKubeConsumers(t)
 
 	cfg, _ := testBuildAgentConfig("node-a", "p", false)
 
-	// sweeper + workerhygiene + hubsync each re-attempt once.
+	// sweeper + workerhygiene + hubsync each probed once at boot and deferred in order.
 	if *calls != 3 {
 		t.Fatalf("kubeClient calls=%d want 3 (error retried per consumer)", *calls)
 	}
-	if len(cfg.Subsystems) != 0 {
-		t.Fatalf("subsystems=%d want 0 (client build failed)", len(cfg.Subsystems))
+	wantNames := []string{"sweeper", "workerhygiene", "hubsync"}
+	gotNames := subsystemNames(cfg)
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("subsystems=%v want %v (deferred wrappers in descriptor order)", gotNames, wantNames)
+	}
+
+	// Simulate transient outage ending after boot: run deferred wrappers
+	// asynchronously via ds.Run(ctx) and verify backoff retry + caching.
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	if cfg.OnStart != nil {
+		cfg.OnStart(runCtx)
+	}
+	errCh := make(chan struct{})
+	go func() {
+		defer close(errCh)
+		cfg.Subsystems[0].Run(runCtx)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	healthy.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ds := cfg.Subsystems[0].(*deferredKubeSubsystem)
+		ds.mu.Lock()
+		n := len(ds.built)
+		ds.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	runCancel()
+	<-errCh
+
+	for _, sub := range cfg.Subsystems {
+		ds, ok := sub.(*deferredKubeSubsystem)
+		if !ok {
+			t.Fatalf("expected *deferredKubeSubsystem for %s, got %T", sub.Name(), sub)
+		}
+		built1 := ds.ensureBuilt(context.Background())
+		if len(built1) == 0 {
+			t.Fatalf("%s failed to recover after csOnce recovered", ds.Name())
+		}
+		built2 := ds.ensureBuilt(context.Background())
+		if len(built2) != len(built1) || built2[0] != built1[0] {
+			t.Fatalf("%s rebuilt subsystem instead of caching across restarts", ds.Name())
+		}
 	}
 }
 
@@ -339,16 +399,15 @@ func TestHubsyncGating(t *testing.T) {
 		}
 	})
 
-	t.Run("key + client error → skipped not fatal", func(t *testing.T) {
+	t.Run("key + client error → deferred retryable (not omitted)", func(t *testing.T) {
 		stubKubeClient(t, func() (kubernetes.Interface, error) {
 			return nil, errors.New("no config")
 		})
 		t.Setenv(envnames.EnvConvergeSSHKey, writeEd25519Key(t))
 		cfg, _ := testBuildAgentConfig("n", "pod-a", false)
-		for _, n := range subsystemNames(cfg) {
-			if n == "hubsync" {
-				t.Fatal("hubsync enabled despite client error")
-			}
+		got := subsystemNames(cfg)
+		if len(got) != 1 || got[0] != "hubsync" {
+			t.Fatalf("subsystems=%v want [hubsync] (deferred)", got)
 		}
 	})
 
@@ -456,6 +515,52 @@ func TestNethealthCoordWiring(t *testing.T) {
 		}
 		if *calls != 1 {
 			t.Fatalf("kubeClient calls=%d want 1", *calls)
+		}
+	})
+
+	t.Run("pod mode with transient boot error -> lazy non-nil Coord upgrades on recovery", func(t *testing.T) {
+		sandbox(t)
+		var healthy atomic.Bool
+		fc := testutil.FakeKube(&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "node-a",
+				Annotations: map[string]string{nodecond.AnnoClusterMaintenanceUntil: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+			},
+		})
+		stubKubeClient(t, func() (kubernetes.Interface, error) {
+			if !healthy.Load() {
+				return nil, errors.New("apiserver not ready at boot")
+			}
+			return fc, nil
+		})
+
+		cfg, _ := testBuildAgentConfig("node-a", "pod-a", false)
+		nh := nethealthSubsystem(t, cfg.Subsystems)
+		isNil, ptr := nethealthCoordPtr(t, nh)
+		if isNil || ptr == 0 {
+			t.Fatal("expected pod-mode nethealth Coord to be non-nil lazy adapter when csOnce fails at boot")
+		}
+		// Directly verify the lazy-retry coord adapter transitions from error to live verdict on recovery.
+		w := &wiring{
+			csOnce: func() (kubernetes.Interface, error) {
+				if !healthy.Load() {
+					return nil, errors.New("apiserver not ready at boot")
+				}
+				return fc, nil
+			},
+			Deps: hostctx.Deps{NodeName: "node-a"},
+		}
+		_, coord := w.optionalKubeCoord()
+		if coord == nil {
+			t.Fatal("expected non-nil lazy coord in pod mode")
+		}
+		if v, err := coord.Maintenance(context.Background()); err == nil || v.Active {
+			t.Fatalf("expected error before recovery, got (%+v, %v)", v, err)
+		}
+		healthy.Store(true)
+		v, err := coord.Maintenance(context.Background())
+		if err != nil || !v.Active {
+			t.Fatalf("expected live active verdict after recovery, got (%+v, %v)", v, err)
 		}
 	})
 }

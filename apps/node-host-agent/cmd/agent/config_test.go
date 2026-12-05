@@ -88,13 +88,13 @@ func TestBuildAgentConfigSubsystems(t *testing.T) {
 		}
 	})
 
-	t.Run("sweeper omitted without kubeconfig is not fatal", func(t *testing.T) {
+	t.Run("sweeper deferred without kubeconfig is not fatal", func(t *testing.T) {
 		disableAllSubsystems(t)
 		t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "absent"))
 		t.Setenv(envnames.EnvEnableSweeper, "true")
 		cfg, _ := testBuildAgentConfig("n", "p", false)
-		if len(cfg.Subsystems) != 0 {
-			t.Fatalf("subsystems=%d want 0 (sweeper skipped, not fatal)", len(cfg.Subsystems))
+		if len(cfg.Subsystems) != 1 || cfg.Subsystems[0].Name() != "sweeper" {
+			t.Fatalf("subsystems=%v want [sweeper] (deferred retryable wrapper)", cfg.Subsystems)
 		}
 	})
 

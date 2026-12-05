@@ -275,15 +275,12 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 
 	cfg.Registry = reg
 	cfg.Subsystems = w.subsystems
-	if w.census != nil {
-		census := w.census
-		prevOnStart := cfg.OnStart
-		cfg.OnStart = func(ctx context.Context) {
-			if prevOnStart != nil {
-				prevOnStart(ctx)
-			}
-			census.Start(ctx)
+	prevOnStart := cfg.OnStart
+	cfg.OnStart = func(ctx context.Context) {
+		if prevOnStart != nil {
+			prevOnStart(ctx)
 		}
+		w.setDaemonCtx(ctx)
 	}
 	return cfg, report, sdClient
 }

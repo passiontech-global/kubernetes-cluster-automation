@@ -34,11 +34,14 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/eventpurge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -100,10 +103,10 @@ type Host struct {
 	// `env -u NOTIFY_SOCKET -u WATCHDOG_* --` scrub.
 	HostExecFn func(ctx context.Context, combined bool,
 		budget time.Duration, name string, args ...string) (string, error)
-	// SockDestroyFn kills TCP listeners on a port in the host
+	// SockDestroyFn kills connected sockets by sport in the host
 	// netns — the netlinkx SOCK_DESTROY path that replaced the
 	// `ss -K` fork (no ss binary needed in the agent image). nil →
-	// netlinkx.DestroyListenersOnPort(1, port): pid 1 is host init
+	// netlinkx.DestroyConnectedBySport(1, port): pid 1 is host init
 	// under hostPID:true in the DaemonSet and plain /proc
 	// standalone.
 	SockDestroyFn func(port uint16) (int, error)
@@ -412,12 +415,15 @@ func etcdMetricsClient(k0sDir string) *http.Client {
 // statfsFreeBytes returns the free and total byte counts of the
 // filesystem holding path — the StatFSFn production default.
 func statfsFreeBytes(path string) (freeBytes, totalBytes int64, err error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
 		return 0, 0, err
 	}
-	return st.Bsize * int64(st.Bfree),
-		st.Bsize * int64(st.Blocks), nil
+	m, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, 0, nil
+	}
+	return int64(m.FreeBytes), int64(m.TotalBytes), nil
 }
 
 const kmsSocketProbeTimeout = 500 * time.Millisecond

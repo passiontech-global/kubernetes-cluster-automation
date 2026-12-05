@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
@@ -96,7 +97,7 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		}
 		probed = true
 		c.noteInodeEvidence(&ie, mount, pr.st)
-		if pr.st.Flags&1 != 0 { // unix.ST_RDONLY without importing unix twice
+		if pr.st.Flags&unix.ST_RDONLY != 0 {
 			anyRO = true
 		}
 	}

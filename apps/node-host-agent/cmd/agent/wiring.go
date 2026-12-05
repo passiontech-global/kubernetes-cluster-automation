@@ -68,11 +68,20 @@ type wiring struct {
 	coordMu sync.Mutex
 	coord   *nodecoord.Coord
 
-	// census is the ONE shared kubeutil.ClusterCensus reflector cache
-	// shared between nethealth and workerhygiene (OPT-1), eliminating
+	// census is the ONE shared kubeutil.ClusterCensus reflector cache shared
+	// between nethealth and workerhygiene (OPT-1), eliminating
 	// periodic cluster-wide paginated LISTs. Built lazily on first use.
-	censusMu sync.Mutex
-	census   *kubeutil.ClusterCensus
+	censusMu        sync.Mutex
+	census          *kubeutil.ClusterCensus
+	censusStartOnce sync.Once
+	daemonCtxMu     sync.Mutex
+	daemonCtx       context.Context
+
+	// coord is the ONE shared nodecoord.Coord every consumer gets.
+	// In pod mode when csOnce() transiently fails at boot, lazyCoord
+	// adapts the shared *nodecoord.Coord so optional consumers hold the
+	// same instance and upgrade automatically once csOnce() succeeds.
+	lazyCoord *lazyCoordAdapter
 
 	// Deps is the shared watchdog/host context — embedded so the
 	// Build closures read w.Watchdog, w.HostPath(...), w.VarsDir
@@ -151,16 +160,143 @@ func std[D any, C any, S agent.Subsystem](w *wiring, deps D,
 // coordOnce returns the shared nodecoord.Coord bound to the shared
 // clock — every subsystem that needs the L1↔L3 maintenance gate
 // reads the same cached verdict instead of building (and fetching)
-// its own.
+// its own. Passing cs == nil initializes a shared lazy-retry adapter
+// that resolves the clientset cleanly once csOnce() succeeds.
 func (w *wiring) coordOnce(cs kubernetes.Interface) *nodecoord.Coord {
 	w.coordMu.Lock()
 	defer w.coordMu.Unlock()
 	if w.coord == nil {
-		c := nodecoord.NewKube(w.Deps.NodeName, cs)
-		c.Now = w.Clock.Now
-		w.coord = c
+		if cs != nil {
+			c := nodecoord.NewKube(w.Deps.NodeName, cs)
+			c.Now = w.Clock.Now
+			w.coord = c
+		} else {
+			a := &lazyCoordAdapter{
+				nodeName: w.Deps.NodeName,
+				nowFn:    w.Clock.Now,
+				csOnce:   w.csOnce,
+			}
+			w.lazyCoord = a
+			w.coord = a.coord()
+		}
+		return w.coord
+	}
+	if cs != nil && w.lazyCoord != nil {
+		w.lazyCoord.bind(cs)
 	}
 	return w.coord
+}
+
+// optionalKubeCoord resolves cs and the shared *nodecoord.Coord for
+// subsystems that can still run without Kubernetes (e.g. standalone hubs).
+// When csOnce() fails transiently in pod mode (!w.standalone), it returns a
+// shared lazy *nodecoord.Coord so maintenance gates engage once the API
+// client recovers instead of remaining permanently disabled.
+func (w *wiring) optionalKubeCoord() (kubernetes.Interface, *nodecoord.Coord) {
+	if w.NodeName == "" {
+		return nil, nil
+	}
+	if cs, err := w.csOnce(); err == nil {
+		return cs, w.coordOnce(cs)
+	}
+	if w.standalone {
+		return nil, nil
+	}
+	return nil, w.coordOnce(nil)
+}
+
+type lazyCoordAdapter struct {
+	nodeName string
+	nowFn    func() time.Time
+	csOnce   func() (kubernetes.Interface, error)
+
+	mu   sync.Mutex
+	real *nodecoord.Coord
+}
+
+func (a *lazyCoordAdapter) bind(cs kubernetes.Interface) *nodecoord.Coord {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.real == nil && cs != nil {
+		c := nodecoord.NewKube(a.nodeName, cs)
+		c.Now = a.nowFn
+		a.real = c
+	}
+	return a.real
+}
+
+func (a *lazyCoordAdapter) resolve() (*nodecoord.Coord, error) {
+	a.mu.Lock()
+	if a.real != nil {
+		c := a.real
+		a.mu.Unlock()
+		return c, nil
+	}
+	a.mu.Unlock()
+	cs, err := a.csOnce()
+	if err != nil {
+		return nil, err
+	}
+	return a.bind(cs), nil
+}
+
+func (a *lazyCoordAdapter) coord() *nodecoord.Coord {
+	return &nodecoord.Coord{
+		Now: a.nowFn,
+		GetNode: func(ctx context.Context) (map[string]string, []string, error) {
+			c, err := a.resolve()
+			if err != nil {
+				return nil, nil, err
+			}
+			return c.GetNode(ctx)
+		},
+		GetAnnos: func(ctx context.Context) (map[string]string, error) {
+			c, err := a.resolve()
+			if err != nil {
+				return nil, err
+			}
+			return c.GetAnnos(ctx)
+		},
+		PatchNodeStatus: func(ctx context.Context, cond nodecoord.StatusCondition) error {
+			c, err := a.resolve()
+			if err != nil {
+				return err
+			}
+			return c.PatchNodeStatus(ctx, cond)
+		},
+		PatchPodAnno: func(ctx context.Context, ns, name string, annos map[string]string) error {
+			c, err := a.resolve()
+			if err != nil {
+				return err
+			}
+			return c.PatchPodAnno(ctx, ns, name, annos)
+		},
+	}
+}
+
+func (w *wiring) setDaemonCtx(ctx context.Context) {
+	w.daemonCtxMu.Lock()
+	w.daemonCtx = ctx
+	w.daemonCtxMu.Unlock()
+	w.maybeStartCensus()
+}
+
+func (w *wiring) maybeStartCensus() {
+	w.daemonCtxMu.Lock()
+	ctx := w.daemonCtx
+	w.daemonCtxMu.Unlock()
+	if ctx == nil {
+		return
+	}
+	w.censusMu.Lock()
+	census := w.census
+	w.censusMu.Unlock()
+	if census == nil {
+		return
+	}
+	w.censusStartOnce.Do(func() {
+		census.Start(ctx)
+	})
 }
 
 // censusOnce returns the shared kubeutil.ClusterCensus reflector cache so
@@ -257,9 +393,7 @@ func (w *wiring) descriptors() []Descriptor {
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				var coord *nodecoord.Coord
 				if !w.standalone && w.NodeName != "" {
-					if cs, err := w.csOnce(); err == nil {
-						coord = w.coordOnce(cs)
-					}
+					_, coord = w.optionalKubeCoord()
 				}
 				hm := hostmetrics.New(hostmetrics.ConfigFromEnv(hostmetrics.EnvDeps{
 					Deps:                w.Deps,
@@ -320,18 +454,10 @@ func (w *wiring) descriptors() []Descriptor {
 			Default: envx.ModeOn,
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				// nodecoord is optional: nethealth runs on standalone
-				// hub nodes too where no kube clientset exists, so the
-				// handle is built only when BOTH a node name and a
-				// clientset resolve — either missing leaves Coord nil
-				// and the maintenance hold disabled.
-				var coord *nodecoord.Coord
-				var cs kubernetes.Interface
-				if w.NodeName != "" {
-					if c, err := w.csOnce(); err == nil {
-						cs = c
-						coord = w.coordOnce(cs)
-					}
-				}
+				// hub nodes too where no kube clientset exists. In pod
+				// mode a transient boot failure falls back to the shared
+				// lazy Coord rather than disabling maintenance holds forever.
+				cs, coord := w.optionalKubeCoord()
 				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs,
 					Census: w.censusOnce(cs), NodeName: w.NodeName},
 					nethealth.ConfigFromEnv, nethealth.New)
@@ -376,18 +502,9 @@ func (w *wiring) descriptors() []Descriptor {
 				return controllerhygiene.ShouldRun(w.HostRoot)
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
-				// nodecoord is optional: controllerhygiene must keep
-				// running where no kube clientset exists (the mTLS
-				// admin.conf client is a separate transport), so the
-				// handle is built only when BOTH a node name and a
-				// clientset resolve — either missing leaves Coord nil
-				// and the maintenance hold disabled.
-				var coord *nodecoord.Coord
-				if w.NodeName != "" {
-					if cs, err := w.csOnce(); err == nil {
-						coord = w.coordOnce(cs)
-					}
-				}
+				// nodecoord is optional: controllerhygiene keeps
+				// running without kube, using the shared lazy Coord in pod mode.
+				_, coord := w.optionalKubeCoord()
 				cfg := controllerhygiene.ConfigFromEnv(controllerhygiene.EnvDeps{Deps: w.Deps, Coord: coord})
 				if ratio, ok := testStatFSFreeRatio(); ok {
 					const total int64 = 100 << 30
@@ -411,12 +528,7 @@ func (w *wiring) descriptors() []Descriptor {
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				hostname, _ := os.Hostname()
-				var coord *nodecoord.Coord
-				if w.NodeName != "" {
-					if cs, err := w.csOnce(); err == nil {
-						coord = w.coordOnce(cs)
-					}
-				}
+				_, coord := w.optionalKubeCoord()
 				return std(w, hostconfig.EnvDeps{Deps: w.Deps, Hostname: hostname, Coord: coord},
 					hostconfig.ConfigFromEnv, hostconfig.New)
 			},
@@ -504,8 +616,16 @@ func (w *wiring) resolveAndBuild(d Descriptor) {
 	if d.Needs.Kube {
 		var err error
 		if cs, err = w.csOnce(); err != nil {
-			logger().Error(d.Name+" disabled: cannot build kubernetes client",
+			logger().Warn(d.Name+" deferring startup: kubernetes client unavailable at boot — will retry",
 				"error", err)
+			w.subsystems = append(w.subsystems, &deferredKubeSubsystem{
+				name:  d.Name,
+				w:     w,
+				build: d.Build,
+			})
+			// Leave w.built[d.Name] false at boot so startup report.Skipped
+			// honestly reflects descriptors still waiting on kube credentials
+			// until deferredKubeSubsystem retries and builds them.
 			return
 		}
 	}
@@ -516,4 +636,95 @@ func (w *wiring) resolveAndBuild(d Descriptor) {
 	}
 	w.subsystems = append(w.subsystems, subs...)
 	w.built[d.Name] = true
+}
+
+var (
+	deferredKubeRetryInitial = 2 * time.Second
+	deferredKubeRetryMax     = 30 * time.Second
+)
+
+// deferredKubeSubsystem preserves descriptor slot order and retries csOnce()
+// with exponential backoff when kube client construction fails transiently at
+// boot. Once built, subs are cached across agent supervisor restarts so
+// Prometheus collectors are never double-registered.
+type deferredKubeSubsystem struct {
+	name  string
+	w     *wiring
+	build func(*wiring, kubernetes.Interface) ([]agent.Subsystem, error)
+
+	mu    sync.Mutex
+	built []agent.Subsystem
+}
+
+func (s *deferredKubeSubsystem) Name() string { return s.name }
+
+func (s *deferredKubeSubsystem) Run(ctx context.Context) {
+	subs := s.ensureBuilt(ctx)
+	if len(subs) == 0 {
+		return
+	}
+	if len(subs) == 1 {
+		subs[0].Run(ctx)
+		return
+	}
+	var wg sync.WaitGroup
+	for _, sub := range subs {
+		wg.Add(1)
+		go func(sub agent.Subsystem) {
+			defer wg.Done()
+			sub.Run(ctx)
+		}(sub)
+	}
+	wg.Wait()
+}
+
+func (s *deferredKubeSubsystem) ensureBuilt(ctx context.Context) []agent.Subsystem {
+	s.mu.Lock()
+	if len(s.built) > 0 {
+		subs := s.built
+		s.mu.Unlock()
+		return subs
+	}
+	s.mu.Unlock()
+
+	backoff := deferredKubeRetryInitial
+	for {
+		cycle.Heartbeat(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		cs, err := s.w.csOnce()
+		if err == nil {
+			_ = s.w.coordOnce(cs)
+			s.mu.Lock()
+			if len(s.built) == 0 {
+				subs, berr := s.build(s.w, cs)
+				if berr != nil {
+					err = berr
+				} else {
+					s.built = subs
+					s.w.maybeStartCensus()
+				}
+			}
+			built := s.built
+			s.mu.Unlock()
+			if err == nil {
+				logger().Info(s.name+" recovered kubernetes client — subsystem active",
+					"count", len(built))
+				return built
+			}
+			logger().Error(s.name+" setup failed on retry", "error", err)
+		} else {
+			logger().Warn(s.name+" waiting for kubernetes client",
+				"backoff", backoff, "error", err)
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		backoff = min(backoff*2, deferredKubeRetryMax)
+	}
 }

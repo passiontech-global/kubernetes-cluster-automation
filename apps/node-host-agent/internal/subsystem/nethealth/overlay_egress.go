@@ -22,14 +22,109 @@ import (
 
 // --- Check: overlay-egress (12-overlay-egress.sh) ---
 
-// ipRuleDel1500 removes a pref-1500 rule for ip across the given
+func egressFwmarkRule() netlinkx.Rule {
+	r := *netlinkx.NewRule()
+	r.Family = unix.AF_INET
+	r.Priority = 1390
+	r.Mark = 0x2000
+	r.Table = unix.RT_TABLE_MAIN
+	return r
+}
+
+func egressRelayRule(ip string, table int) (netlinkx.Rule, error) {
+	if netlinkx.IsReservedRouteTable(table) {
+		return netlinkx.Rule{}, fmt.Errorf("overlay-egress: refusing reserved route table %d", table)
+	}
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return netlinkx.Rule{}, fmt.Errorf("overlay-egress: invalid relay IP %q", ip)
+	}
+	r := *netlinkx.NewRule()
+	r.Priority = 1500
+	r.Table = table
+	if ip4 := parsed.To4(); ip4 != nil {
+		r.Family = unix.AF_INET
+		r.Dst = &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)}
+	} else {
+		r.Family = unix.AF_INET6
+		r.Dst = &net.IPNet{IP: parsed.To16(), Mask: net.CIDRMask(128, 128)}
+	}
+	return r, nil
+}
+
+type egressCleanupPlan struct {
+	relayRules   []netlinkx.Rule
+	removeFwmark bool
+}
+
+// planEgressCleanup computes the exact non-protected netlink rules to delete
+// when overlay egress is inactive or unconfigured. Keeping selection pure lets
+// unit tests verify realistic kernel dumps (pref 0/32766/32767, main=254,
+// local=255) without netlink syscalls.
+func planEgressCleanup(allRules []netlink.Rule, stateIPs []string) egressCleanupPlan {
+	rules1500 := prefRules(allRules, 1500)
+	var plan egressCleanupPlan
+	for _, ip := range stateIPs {
+		for _, t := range ruleTablesFor(rules1500, ip) {
+			ru, err := egressRelayRule(ip, t)
+			if err != nil || netlinkx.IsProtectedKernelRule(ru) {
+				continue
+			}
+			plan.relayRules = append(plan.relayRules, ru)
+		}
+	}
+	plan.removeFwmark = hasFwmark2000Rule(allRules)
+	return plan
+}
+
+// planEgressDrift separates stale non-reserved pref-1500 rules for relay from
+// whether a rule targeting current table already exists.
+func planEgressDrift(rules1500 []netlink.Rule, relay string, table int) (stale []netlinkx.Rule, hasCurrent bool) {
+	for _, t := range ruleTablesFor(rules1500, relay) {
+		if t == table {
+			hasCurrent = true
+			continue
+		}
+		ru, err := egressRelayRule(relay, t)
+		if err != nil || netlinkx.IsProtectedKernelRule(ru) {
+			continue
+		}
+		stale = append(stale, ru)
+	}
+	return stale, hasCurrent
+}
+
+func (n *NetHealth) ruleAdd(ru netlinkx.Rule) error {
+	if n.cfg.ruleAddFn == nil {
+		return errors.New("nethealth: ruleAddFn is nil")
+	}
+	return n.cfg.ruleAddFn(1, ru)
+}
+
+func (n *NetHealth) ruleDel(ru netlinkx.Rule) error {
+	if netlinkx.IsProtectedKernelRule(ru) {
+		return fmt.Errorf("nethealth: refusing to delete protected kernel rule (pref=%d table=%d)",
+			ru.Priority, ru.Table)
+	}
+	if n.cfg.ruleDelFn == nil {
+		return errors.New("nethealth: ruleDelFn is nil")
+	}
+	return n.cfg.ruleDelFn(1, ru)
+}
+
+// delEgressRelayRules removes pref-1500 rules for ip across the given
 // tables — the multi-table cleanup the shell runs on relay removal.
-func (n *NetHealth) ipRuleDel1500(ctx context.Context, ip string, tables []int) {
+func (n *NetHealth) delEgressRelayRules(ip string, tables []int) {
 	for _, t := range tables {
-		if _, err := n.ip(ctx, "rule", "del", "pref", "1500", "to",
-			ip+"/32", "lookup", strconv.Itoa(t)); err != nil {
-			logger().Warn("nethealth: ip rule del failed",
-				"pref", 1500, "to", ip+"/32", "table", t, "error", err)
+		ru, err := egressRelayRule(ip, t)
+		if err != nil {
+			logger().Warn("nethealth: skipping invalid egress rule delete",
+				"pref", 1500, "to", ip, "table", t, "error", err)
+			continue
+		}
+		if err := n.ruleDel(ru); err != nil {
+			logger().Warn("nethealth: netlink rule del failed",
+				"pref", 1500, "to", ru.Dst.String(), "table", t, "error", err)
 		}
 	}
 }
@@ -125,8 +220,7 @@ func (n *NetHealth) checkOverlayEgress(ctx context.Context) {
 	// shell ran per cycle: the fwmark-0x2000 presence check and
 	// every relay's pref-1500 table scan derive from the same
 	// []netlink.Rule (netlinkx.Rules binds a handle inside the
-	// host netns — the runHostCmd nsenter wrap's Go-native
-	// sibling). Writes below stay on n.ip: netlinkx is read-only.
+	// host netns). Mutations below also run through netlinkx.
 	allRules, err := n.cfg.rulesFn(1)
 	if err != nil {
 		n.state.SuspectLog("egress-rulelist", fmt.Sprintf(
@@ -136,7 +230,7 @@ func (n *NetHealth) checkOverlayEgress(ctx context.Context) {
 		return
 	}
 	if !hasFwmark2000Rule(allRules) {
-		if _, aerr := n.ip(ctx, "rule", "add", "pref", "1390", "fwmark", "0x2000", "lookup", "main"); aerr != nil {
+		if aerr := n.ruleAdd(egressFwmarkRule()); aerr != nil {
 			logger().Warn("nethealth: failed to add egress fwmark 0x2000 rule", "error", aerr)
 		}
 	}
@@ -149,25 +243,32 @@ func (n *NetHealth) checkOverlayEgress(ctx context.Context) {
 	for _, r := range relays {
 		n.reconcileEgressRelay(ctx, r, table, rules1500, wd.OverlayEgressTCP[r])
 	}
-	n.pruneRemovedEgressRelays(ctx, inSet, rules1500)
+	n.pruneRemovedEgressRelays(inSet, rules1500)
 	n.cycles.WithLabelValues(checkEgress, "ok").Inc()
 }
 
-func (n *NetHealth) clearAllEgress(ctx context.Context) {
+func (n *NetHealth) clearAllEgress(_ context.Context) {
 	// No overlay / empty list → remove every present watchdog rule + state
-	// (avoid spawning redundant ip rule del calls when rules are absent).
+	// (avoid issuing redundant netlink deletes when rules are absent).
 	if n.cfg.rulesFn != nil {
 		allRules, err := n.cfg.rulesFn(1)
 		if err != nil {
-			logger().Warn("nethealth: egress cleanup rule dump failed — skipping ip rule deletes", "error", err)
+			logger().Warn("nethealth: egress cleanup rule dump failed — skipping netlink rule deletes", "error", err)
 		} else {
-			rules1500 := prefRules(allRules, 1500)
-			for _, f := range n.egressFiles("egress-state-") {
-				ip := strings.TrimPrefix(filepath.Base(f), "egress-state-")
-				n.ipRuleDel1500(ctx, ip, ruleTablesFor(rules1500, ip))
+			stateFiles := n.egressFiles("egress-state-")
+			stateIPs := make([]string, 0, len(stateFiles))
+			for _, f := range stateFiles {
+				stateIPs = append(stateIPs, strings.TrimPrefix(filepath.Base(f), "egress-state-"))
 			}
-			if hasFwmark2000Rule(allRules) {
-				if _, derr := n.ip(ctx, "rule", "del", "pref", "1390", "fwmark", "0x2000", "lookup", "main"); derr != nil {
+			plan := planEgressCleanup(allRules, stateIPs)
+			for _, ru := range plan.relayRules {
+				if derr := n.ruleDel(ru); derr != nil {
+					logger().Warn("nethealth: netlink rule del failed",
+						"pref", ru.Priority, "to", ru.Dst.String(), "table", ru.Table, "error", derr)
+				}
+			}
+			if plan.removeFwmark {
+				if derr := n.ruleDel(egressFwmarkRule()); derr != nil {
 					logger().Warn("nethealth: failed to delete egress fwmark 0x2000 rule", "error", derr)
 				}
 			}
@@ -216,25 +317,28 @@ func (n *NetHealth) healEgressRelayDrift(
 	// rule pointing at the CURRENT table survives the stale-table
 	// prune below.
 	live := "direct"
-	for _, t := range ruleTablesFor(rules1500, r) {
-		if t == table {
-			live = "relay"
-			continue
+	stale, hasCurrent := planEgressDrift(rules1500, r, table)
+	if hasCurrent {
+		live = "relay"
+	}
+	for _, ru := range stale {
+		if derr := n.ruleDel(ru); derr != nil {
+			logger().Warn("nethealth: netlink rule del failed",
+				"pref", ru.Priority, "to", ru.Dst.String(), "table", ru.Table, "error", derr)
 		}
-		n.ipRuleDel1500(ctx, r, []int{t})
 		n.state.AppendLog(fmt.Sprintf(
-			"cleanup: egress %s rule lookup %d stale (current table %d)", r, t, table))
+			"cleanup: egress %s rule lookup %d stale (current table %d)", r, ru.Table, table))
 	}
 	if live == comm {
 		return live
 	}
-	var herr error
-	if comm == "relay" {
-		_, herr = n.ip(ctx, "rule", "add", "pref", "1500", "to",
-			r+"/32", "lookup", strconv.Itoa(table))
-	} else {
-		_, herr = n.ip(ctx, "rule", "del", "pref", "1500", "to",
-			r+"/32", "lookup", strconv.Itoa(table))
+	ru, herr := egressRelayRule(r, table)
+	if herr == nil {
+		if comm == "relay" {
+			herr = n.ruleAdd(ru)
+		} else {
+			herr = n.ruleDel(ru)
+		}
 	}
 	if herr != nil {
 		n.state.SuspectLog("egress-heal-"+r, fmt.Sprintf(
@@ -276,6 +380,7 @@ func (n *NetHealth) probeEgressUnderlay(
 		}
 	}
 	ruleDropped := false
+	var relayRule netlinkx.Rule
 	if hadRule {
 		probeErr, markErr := n.cfg.tcpProbeMarked(ctx, r, tcpPort, 5*time.Second)
 		if markErr == nil {
@@ -289,8 +394,12 @@ func (n *NetHealth) probeEgressUnderlay(
 			logger().Debug("nethealth: marked tcp probe failed to set SO_MARK — falling back to rule drop",
 				"relay", r, "error", markErr)
 		}
-		if _, derr := n.ip(ctx, "rule", "del", "pref", "1500",
-			"to", r+"/32", "lookup", strconv.Itoa(table)); derr != nil {
+		var derr error
+		relayRule, derr = egressRelayRule(r, table)
+		if derr == nil {
+			derr = n.ruleDel(relayRule)
+		}
+		if derr != nil {
 			logger().Warn("nethealth: probe-window rule del "+
 				"failed — skipping TCP fallback probe this cycle",
 				"relay", r, "table", table, "error", derr)
@@ -304,14 +413,10 @@ func (n *NetHealth) probeEgressUnderlay(
 		markDirect()
 	}
 	if ruleDropped {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_, aerr := n.ip(rctx, "rule", "add", "pref", "1500",
-			"to", r+"/32", "lookup", strconv.Itoa(table))
+		aerr := n.ruleAdd(relayRule)
 		if aerr != nil {
-			_, aerr = n.ip(rctx, "rule", "add", "pref", "1500",
-				"to", r+"/32", "lookup", strconv.Itoa(table))
+			aerr = n.ruleAdd(relayRule)
 		}
-		cancel()
 		if aerr != nil {
 			logger().Warn("nethealth: probe-window rule "+
 				"restore failed — relay rule left removed "+
@@ -349,9 +454,16 @@ func (n *NetHealth) applyEgressProbeResult(
 			"write failed — committed/live drift heals next cycle",
 			"relay", r, "path", stf, "error", werr)
 	}
+	ru, rerr := egressRelayRule(r, table)
+	if rerr != nil {
+		logger().Warn("nethealth: invalid egress relay rule",
+			"relay", r, "table", table, "error", rerr)
+		n.state.SuspectLog("egress-apply-"+r, fmt.Sprintf(
+			"suspect: overlay-egress %s rule table %d invalid: %v", r, table, rerr), suspectLogCadence)
+		return live
+	}
 	if probe == "relay" {
-		if _, err := n.ip(ctx, "rule", "add", "pref", "1500", "to",
-			r+"/32", "lookup", strconv.Itoa(table)); err != nil {
+		if err := n.ruleAdd(ru); err != nil {
 			logger().Warn("nethealth: failed to add egress relay rule",
 				"relay", r, "table", table, "error", err)
 			n.state.SuspectLog("egress-apply-"+r, fmt.Sprintf(
@@ -367,8 +479,7 @@ func (n *NetHealth) applyEgressProbeResult(
 		}
 		n.actions.WithLabelValues(checkEgress, "rule_add").Inc()
 	} else {
-		if _, err := n.ip(ctx, "rule", "del", "pref", "1500", "to",
-			r+"/32", "lookup", strconv.Itoa(table)); err != nil {
+		if err := n.ruleDel(ru); err != nil {
 			logger().Warn("nethealth: failed to delete egress relay rule",
 				"relay", r, "table", table, "error", err)
 			n.state.SuspectLog("egress-apply-"+r, fmt.Sprintf(
@@ -383,7 +494,7 @@ func (n *NetHealth) applyEgressProbeResult(
 	return probe
 }
 
-func (n *NetHealth) pruneRemovedEgressRelays(ctx context.Context, inSet map[string]bool, rules1500 []netlink.Rule) {
+func (n *NetHealth) pruneRemovedEgressRelays(inSet map[string]bool, rules1500 []netlink.Rule) {
 	// Cleanup state/rules for relays removed from the list. One
 	// relay can own 3 state files — the deletes are idempotent but
 	// the log line is once per RELAY, not per file.
@@ -397,7 +508,7 @@ func (n *NetHealth) pruneRemovedEgressRelays(ctx context.Context, inSet map[stri
 		if inSet[ip] {
 			continue
 		}
-		n.ipRuleDel1500(ctx, ip, ruleTablesFor(rules1500, ip))
+		n.delEgressRelayRules(ip, ruleTablesFor(rules1500, ip))
 		_ = os.Remove(f)
 		n.egressCtr.Reset(ip)
 		if !pruned[ip] {

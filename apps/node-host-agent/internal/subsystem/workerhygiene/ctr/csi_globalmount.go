@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
@@ -249,7 +248,7 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if !c.d.State.RateOK(cdKey, csiGlobalMountUnmountCooldown) {
 			continue
 		}
-		out, uerr := c.d.Cfg.HostExec.Exec(ctx, hostexec.NSAll, "umount", "-l", gm.mount)
+		out, uerr := c.d.LazyUmount(ctx, gm.mount)
 		if uerr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s umount -l %s failed: %v (%s)",

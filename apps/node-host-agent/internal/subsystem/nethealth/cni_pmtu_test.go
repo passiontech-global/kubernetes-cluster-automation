@@ -1,8 +1,10 @@
 package nethealth
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +14,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
@@ -235,6 +239,75 @@ func TestCNIPMTUGuardCensusExcludesExternalIPAndHandlesIPv6Overhead(t *testing.T
 			if !strings.Contains(joined, "-s 1402 "+peer) {
 				t.Fatalf("peer=%s: expected IPv6 DF ping payload 1402, got %v", peer, gotArgs)
 			}
+		}
+	})
+}
+
+func TestCNIPMTUNodeListPaginationAndEventCreateWarnLog(t *testing.T) {
+	t.Run("paginates_nodes_with_continue_token", func(t *testing.T) {
+		e := fixture(t, nil)
+		e.n.cfg.NodeName = "self-node"
+		fc := fake.NewClientset()
+		var listOpts []metav1.ListOptions
+		fc.PrependReactor("list", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			la := action.(k8stesting.ListAction)
+			opts := la.GetListRestrictions()
+			// client-go fake strips Limit/Continue from ListRestrictions unless raw Action used;
+			// inspect via ObjectMeta tracking by tracking call count cleanly:
+			_ = opts
+			idx := len(listOpts)
+			listOpts = append(listOpts, metav1.ListOptions{})
+			if idx == 0 {
+				return true, &corev1.NodeList{
+					ListMeta: metav1.ListMeta{Continue: "page-2"},
+					Items: []corev1.Node{
+						{
+							ObjectMeta: metav1.ObjectMeta{Name: "self-node"},
+							Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+						},
+						{
+							ObjectMeta: metav1.ObjectMeta{Name: "peer-1"},
+							Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+						},
+					},
+				}, nil
+			}
+			return true, &corev1.NodeList{
+				Items: []corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "peer-2"},
+						Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.3"}}},
+					},
+				},
+			}, nil
+		})
+		e.n.cfg.Client = fc
+		peers := e.n.cniPMTUPeerIPs(context.Background())
+		if len(listOpts) != 2 {
+			t.Fatalf("expected 2 paginated List calls, got %d", len(listOpts))
+		}
+		if len(peers) != 2 || peers[0] != "10.0.0.2" || peers[1] != "10.0.0.3" {
+			t.Fatalf("peers = %v, want [10.0.0.2 10.0.0.3]", peers)
+		}
+	})
+
+	t.Run("logs_warn_when_event_create_fails", func(t *testing.T) {
+		e := fixture(t, nil)
+		e.n.cfg.NodeName = "worker-1"
+		fc := fake.NewClientset()
+		fc.PrependReactor("create", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver event write denied")
+		})
+		e.n.cfg.Client = fc
+
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		e.n.emitCNIPMTUWarning(context.Background(), "pmtu blackhole test")
+		if !strings.Contains(buf.String(), "create warning event failed") {
+			t.Fatalf("expected event create warning log, got:\n%s", buf.String())
 		}
 	})
 }
