@@ -18,7 +18,10 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
-const defaultShutdownDrainBudget = 3 * time.Second
+const (
+	defaultShutdownDrainBudget     = 3 * time.Second
+	defaultSelfHealFastPathTimeout = 10 * time.Second
+)
 
 // Job is one queued HolmesGPT investigation.
 type Job struct {
@@ -56,6 +59,7 @@ type Bridge struct {
 
 	queue               chan Job
 	workerAlive         atomic.Bool
+	fastPathWG          sync.WaitGroup
 	shutdownDrainBudget time.Duration
 }
 

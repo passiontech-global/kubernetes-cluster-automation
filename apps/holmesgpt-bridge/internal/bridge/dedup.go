@@ -208,7 +208,7 @@ func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any) (fresh []map[s
 	return fresh, reservedKeys, reservedAt
 }
 
-func (b *Bridge) reserveFluxKey(key string) (reserved bool, reservedAt time.Time) {
+func (b *Bridge) reserveDedupKey(key string) (reserved bool, reservedAt time.Time) {
 	if b.cfg.DedupTTL <= 0 {
 		return true, time.Time{}
 	}
@@ -252,5 +252,16 @@ func FluxDedupKey(ev map[string]any) string {
 		strVal(involved["namespace"]),
 		strVal(involved["name"]),
 		strVal(ev["reason"]),
+	)
+}
+
+// SelfHealDedupKey returns selfheal:<source_module>:<target_kind>:<target_namespace>:<target_name>:<guardrail_reason>.
+func SelfHealDedupKey(p SelfHealPayload) string {
+	return fmt.Sprintf("selfheal:%s:%s:%s:%s:%s",
+		strings.TrimSpace(p.SourceModule),
+		strings.TrimSpace(p.TargetKind),
+		strings.TrimSpace(p.TargetNamespace),
+		strings.TrimSpace(p.TargetName),
+		strings.TrimSpace(p.GuardrailReason),
 	)
 }

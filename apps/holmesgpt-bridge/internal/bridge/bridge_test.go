@@ -1046,3 +1046,377 @@ func TestDedupCacheTimedSeenSetEdgeCases(t *testing.T) {
 		t.Fatalf("non-429 substring triggered RateLimitError: %v", err)
 	}
 }
+
+func TestSelfHealPayloadValidationFilterDedupAnd413(t *testing.T) {
+	cfg := Config{
+		ClusterName:  "prod",
+		HolmesURL:    "http://holmes.local/api/chat",
+		DedupTTL:     30 * time.Minute,
+		QueueMaxSize: 1,
+		MinSeverity:  "warning",
+	}
+	b := New(cfg, &http.Client{Timeout: time.Second})
+	mux := b.ServeMux()
+
+	// 1. Invalid JSON / non-object / missing required fields -> 400.
+	badBodies := []struct {
+		name string
+		body string
+	}{
+		{"empty", ""},
+		{"array", "[]"},
+		{"malformed", "{bad"},
+		{"missing_all", `{}`},
+		{"missing_source_module", `{"guardrail_reason":"unfenced_stateful","target_name":"node-1"}`},
+		{"missing_guardrail_reason", `{"source_module":"dead-node-sweeper","target_name":"node-1"}`},
+		{"missing_target_name", `{"source_module":"dead-node-sweeper","guardrail_reason":"unfenced_stateful"}`},
+		{"whitespace_target_name", `{"source_module":"dead-node-sweeper","guardrail_reason":"unfenced_stateful","target_name":"   "}`},
+	}
+	for _, tc := range badBodies {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(tc.body))
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. MIN_SEVERITY=warning filters info severity -> 202 {"status":"filtered"}.
+	infoBody := `{"source_module":"pvc-auto-expand","severity":"info","guardrail_reason":"cooldown","target_kind":"PVC","target_namespace":"data","target_name":"pg-data"}`
+	recInfo := httptest.NewRecorder()
+	mux.ServeHTTP(recInfo, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(infoBody)))
+	if recInfo.Code != http.StatusAccepted || !strings.Contains(recInfo.Body.String(), `"filtered"`) {
+		t.Fatalf("expected 202 filtered for info under MIN_SEVERITY=warning, got %d %s", recInfo.Code, recInfo.Body.String())
+	}
+
+	// 3. Dedup key format.
+	p := SelfHealPayload{
+		SourceModule:    "dead-node-sweeper",
+		Severity:        "critical",
+		GuardrailReason: "unfenced_stateful",
+		TargetKind:      "Node",
+		TargetNamespace: "",
+		TargetName:      "worker-03",
+	}
+	if got, want := SelfHealDedupKey(p), "selfheal:dead-node-sweeper:Node::worker-03:unfenced_stateful"; got != want {
+		t.Fatalf("SelfHealDedupKey = %q, want %q", got, want)
+	}
+
+	// 4. First valid non-critical request queues; second duplicates; third hits queue-full and rolls back dedup.
+	valid1 := `{"source_module":"node-hang-precordon","severity":"error","guardrail_reason":"fleet_cap_exceeded","target_kind":"Node","target_namespace":"","target_name":"worker-01"}`
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(valid1)))
+	if rec1.Code != http.StatusAccepted || !strings.Contains(rec1.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued, got %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	recDup := httptest.NewRecorder()
+	mux.ServeHTTP(recDup, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(valid1)))
+	if recDup.Code != http.StatusAccepted || !strings.Contains(recDup.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected 202 deduplicated, got %d %s", recDup.Code, recDup.Body.String())
+	}
+
+	valid2 := `{"source_module":"celpolicy","severity":"critical","guardrail_reason":"breaker_failed","target_kind":"ValidatingAdmissionPolicy","target_namespace":"","target_name":"deny-privileged"}`
+	recFull := httptest.NewRecorder()
+	mux.ServeHTTP(recFull, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(valid2)))
+	if recFull.Code != http.StatusAccepted || !strings.Contains(recFull.Body.String(), `"dropped_queue_full"`) {
+		t.Fatalf("expected 202 dropped_queue_full, got %d %s", recFull.Code, recFull.Body.String())
+	}
+
+	// Drain queue and confirm valid2 dedup reservation was rolled back.
+	<-b.queue
+	recRetry := httptest.NewRecorder()
+	mux.ServeHTTP(recRetry, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(valid2)))
+	if recRetry.Code != http.StatusAccepted || !strings.Contains(recRetry.Body.String(), `"queued"`) {
+		t.Fatalf("expected rolled-back valid2 to queue on retry, got %d %s", recRetry.Code, recRetry.Body.String())
+	}
+	b.fastPathWG.Wait()
+
+	// 5. HTTP 413 oversize body.
+	oversized := bytes.Repeat([]byte("a"), defaultMaxBodyBytes+128)
+	rec413 := httptest.NewRecorder()
+	mux.ServeHTTP(rec413, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(oversized)))
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized /webhook/selfheal body, got %d %s", rec413.Code, rec413.Body.String())
+	}
+
+	metrics := b.RenderPrometheus()
+	if !strings.Contains(metrics, `holmes_bridge_webhooks_received_total{source="selfheal",outcome="queued"} 2`) ||
+		!strings.Contains(metrics, `holmes_bridge_webhooks_received_total{source="selfheal",outcome="deduplicated"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_webhooks_received_total{source="selfheal",outcome="dropped_queue_full"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_webhooks_received_total{source="selfheal",outcome="filtered"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_webhooks_received_total{source="selfheal",outcome="too_large"} 1`) {
+		t.Fatalf("unexpected selfheal metrics:\n%s", metrics)
+	}
+}
+
+func TestSelfHealAuthOverrideAndFallback(t *testing.T) {
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "general-secret")
+	t.Setenv("SELFHEAL_WEBHOOK_AUTH_TOKEN", "selfheal-secret")
+	envCfg := ConfigFromEnv()
+	if envCfg.WebhookAuthToken != "general-secret" || envCfg.SelfHealWebhookAuthToken != "selfheal-secret" {
+		t.Fatalf("unexpected ConfigFromEnv auth tokens: %+v", envCfg)
+	}
+
+	validBody := []byte(`{"source_module":"etcd-cluster-health-guard","severity":"error","guardrail_reason":"corrupt_alarm","target_kind":"Node","target_name":"cp-1"}`)
+
+	// 1. Dedicated SELFHEAL_WEBHOOK_AUTH_TOKEN overrides WEBHOOK_AUTH_TOKEN for /webhook/selfheal.
+	bOverride := New(Config{
+		ClusterName:              "prod",
+		WebhookAuthToken:         "general-secret",
+		SelfHealWebhookAuthToken: "selfheal-secret",
+		HolmesURL:                "http://holmes.local/api/chat",
+		QueueMaxSize:             4,
+	}, nil)
+	muxOverride := bOverride.ServeMux()
+
+	// General token must be rejected on /webhook/selfheal when override is set.
+	reqWrongBearer := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(validBody))
+	reqWrongBearer.Header.Set("Authorization", "Bearer general-secret")
+	recWrongBearer := httptest.NewRecorder()
+	muxOverride.ServeHTTP(recWrongBearer, reqWrongBearer)
+	if recWrongBearer.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when using general token against overridden /webhook/selfheal, got %d", recWrongBearer.Code)
+	}
+
+	// Selfheal Bearer token succeeds.
+	reqGoodBearer := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(validBody))
+	reqGoodBearer.Header.Set("Authorization", "Bearer selfheal-secret")
+	recGoodBearer := httptest.NewRecorder()
+	muxOverride.ServeHTTP(recGoodBearer, reqGoodBearer)
+	if recGoodBearer.Code != http.StatusAccepted || !strings.Contains(recGoodBearer.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued with selfheal Bearer, got %d %s", recGoodBearer.Code, recGoodBearer.Body.String())
+	}
+
+	// Selfheal HMAC succeeds.
+	reqGoodHMAC := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(validBody))
+	reqGoodHMAC.Header.Set("X-Webhook-Signature-256", signWebhookBody("selfheal-secret", validBody))
+	recGoodHMAC := httptest.NewRecorder()
+	muxOverride.ServeHTTP(recGoodHMAC, reqGoodHMAC)
+	if recGoodHMAC.Code != http.StatusAccepted || !strings.Contains(recGoodHMAC.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued with selfheal HMAC, got %d %s", recGoodHMAC.Code, recGoodHMAC.Body.String())
+	}
+
+	// Oversize body with valid auth returns 413.
+	oversized := bytes.Repeat([]byte("x"), defaultMaxBodyBytes+64)
+	req413 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(oversized))
+	req413.Header.Set("Authorization", "Bearer selfheal-secret")
+	rec413 := httptest.NewRecorder()
+	muxOverride.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for authenticated oversized selfheal body, got %d", rec413.Code)
+	}
+
+	// 2. When SELFHEAL_WEBHOOK_AUTH_TOKEN is empty, /webhook/selfheal falls back to WEBHOOK_AUTH_TOKEN.
+	bFallback := New(Config{
+		ClusterName:      "prod",
+		WebhookAuthToken: "general-secret",
+		HolmesURL:        "http://holmes.local/api/chat",
+		QueueMaxSize:     4,
+	}, nil)
+	muxFallback := bFallback.ServeMux()
+
+	recMissing := httptest.NewRecorder()
+	muxFallback.ServeHTTP(recMissing, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(validBody)))
+	if recMissing.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on fallback /webhook/selfheal, got %d", recMissing.Code)
+	}
+
+	reqFallbackHMAC := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(validBody))
+	reqFallbackHMAC.Header.Set("X-Webhook-Signature-256", signWebhookBody("general-secret", validBody))
+	recFallbackHMAC := httptest.NewRecorder()
+	muxFallback.ServeHTTP(recFallbackHMAC, reqFallbackHMAC)
+	if recFallbackHMAC.Code != http.StatusAccepted || !strings.Contains(recFallbackHMAC.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued with fallback WEBHOOK_AUTH_TOKEN HMAC, got %d %s", recFallbackHMAC.Code, recFallbackHMAC.Body.String())
+	}
+}
+
+func TestSelfHealCriticalHybridDeliveryAndRedaction(t *testing.T) {
+	holmesStarted := make(chan string, 2)
+	releaseHolmes := make(chan struct{})
+	tgCh := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			var p map[string]string
+			_ = json.Unmarshal(body, &p)
+			holmesStarted <- p["ask"]
+			<-releaseHolmes
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"1. Root Cause Analysis (RCA)\nEtcd alarm CORRUPT confirmed.\n4. Suggested Manual Rollback Commands\n` + "```" + `\netcdctl alarm list\n` + "```" + `"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			tgCh <- txt
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod-eu",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "secret-bot-tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              10 * time.Minute,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+	mux := b.ServeMux()
+
+	wCtx, wCancel := context.WithCancel(t.Context())
+	workerDone := b.StartWorker(wCtx)
+	defer func() {
+		wCancel()
+		<-workerDone
+	}()
+
+	payload := SelfHealPayload{
+		SourceModule:      "etcd-cluster-health-guard",
+		Severity:          "CRITICAL",
+		GuardrailReason:   "etcd_corrupt_alarm",
+		TargetKind:        "Node",
+		TargetNamespace:   "",
+		TargetName:        "cp-node-01",
+		EvidenceSummary:   "member=cp-node-01 Authorization: Bearer topsecret-bearer-999 dsn=postgresql://admin:dbpass99@etcd:5432/kine",
+		ManualRunbookHint: "runbook#etcd-corrupt auth_token=hintsecret123",
+	}
+	raw, _ := json.Marshal(payload)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(raw)))
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Wait for HolmesGPT to be called (and stay blocked on releaseHolmes), proving
+	// fast-path Telegram arrives with ZERO LLM wait.
+	var prompt string
+	select {
+	case prompt = <-holmesStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected background HolmesGPT job to start")
+	}
+
+	var fastMsg string
+	select {
+	case fastMsg = <-tgCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected immediate fast-path Telegram alert while HolmesGPT is still blocked")
+	}
+
+	for _, secret := range []string{"topsecret-bearer-999", "dbpass99@", "hintsecret123"} {
+		if strings.Contains(fastMsg, secret) {
+			t.Fatalf("secret %q leaked in fast-path Telegram alert:\n%s", secret, fastMsg)
+		}
+		if strings.Contains(prompt, secret) {
+			t.Fatalf("secret %q leaked in BuildSelfHealPrompt:\n%s", secret, prompt)
+		}
+	}
+	if !strings.Contains(fastMsg, "etcd-cluster-health-guard") ||
+		!strings.Contains(fastMsg, "etcd_corrupt_alarm") ||
+		!strings.Contains(fastMsg, "Node/cp-node-01") ||
+		!strings.Contains(fastMsg, "HolmesGPT RCA queued") ||
+		!strings.Contains(fastMsg, "runbook#etcd-corrupt") {
+		t.Fatalf("fast-path Telegram alert missing expected guardrail/runbook fields:\n%s", fastMsg)
+	}
+	if !strings.Contains(prompt, "strictly READ-ONLY tools") ||
+		!strings.Contains(prompt, "NEVER execute or propose autonomous mutations") ||
+		!strings.Contains(prompt, "runbook#etcd-corrupt") {
+		t.Fatalf("BuildSelfHealPrompt missing read-only or runbook guidance:\n%s", prompt)
+	}
+
+	// Release HolmesGPT -> second Telegram message delivers the RCA.
+	close(releaseHolmes)
+	var rcaMsg string
+	select {
+	case rcaMsg = <-tgCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected HolmesGPT RCA Telegram message after Holmes completed")
+	}
+	if !strings.Contains(rcaMsg, "Etcd alarm CORRUPT confirmed") {
+		t.Fatalf("unexpected RCA Telegram message:\n%s", rcaMsg)
+	}
+}
+
+func TestSelfHealNonCriticalHolmesFirstDelivery(t *testing.T) {
+	holmesStarted := make(chan struct{}, 1)
+	releaseHolmes := make(chan struct{})
+	tgCh := make(chan string, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			holmesStarted <- struct{}{}
+			<-releaseHolmes
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"1. Root Cause Analysis (RCA)\nPVC fill pause triggered cleanly."}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			tgCh <- txt
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              10 * time.Minute,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+	mux := b.ServeMux()
+
+	wCtx, wCancel := context.WithCancel(t.Context())
+	workerDone := b.StartWorker(wCtx)
+	defer func() {
+		wCancel()
+		<-workerDone
+	}()
+
+	body := `{"source_module":"pvc-auto-expand","severity":"warning","guardrail_reason":"runaway_fill_pause","target_kind":"PersistentVolumeClaim","target_namespace":"logs","target_name":"loki-chunks","evidence_summary":"fill rate 2GiB/min","manual_runbook_hint":"check loki ingester"}`
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(body)))
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case <-holmesStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected HolmesGPT worker to start for non-critical selfheal")
+	}
+
+	// While HolmesGPT is blocked, non-critical selfheal MUST NOT send fast-path Telegram.
+	select {
+	case unexpected := <-tgCh:
+		t.Fatalf("non-critical selfheal must go through HolmesGPT first, got premature Telegram:\n%s", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseHolmes)
+	select {
+	case msg := <-tgCh:
+		if !strings.Contains(msg, "PVC fill pause triggered cleanly") {
+			t.Fatalf("unexpected Holmes RCA Telegram message:\n%s", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Telegram RCA after HolmesGPT finished")
+	}
+}

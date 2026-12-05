@@ -15,6 +15,7 @@ type Config struct {
 	Port                     int
 	MetricsPort              string
 	WebhookAuthToken         string
+	SelfHealWebhookAuthToken string
 	ClusterName              string
 	TelegramChatID           string
 	TelegramThreadID         string
@@ -38,6 +39,7 @@ func ConfigFromEnv() Config {
 	port := envx.Int("PORT", 8080)
 	metricsPort := strings.TrimSpace(envx.String("METRICS_PORT", ""))
 	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
+	selfHealWebhookAuthToken := strings.TrimSpace(envx.String("SELFHEAL_WEBHOOK_AUTH_TOKEN", ""))
 	cluster := strings.TrimSpace(envx.String("CLUSTER_NAME", "nonprod"))
 	if cluster == "" {
 		cluster = "nonprod"
@@ -79,6 +81,7 @@ func ConfigFromEnv() Config {
 		Port:                     port,
 		MetricsPort:              metricsPort,
 		WebhookAuthToken:         webhookAuthToken,
+		SelfHealWebhookAuthToken: selfHealWebhookAuthToken,
 		ClusterName:              cluster,
 		TelegramChatID:           chatID,
 		TelegramThreadID:         threadID,

@@ -27,7 +27,7 @@ import (
 const defaultMaxBodyBytes = 2 * 1024 * 1024
 
 // ServeMux returns the HTTP handler for /healthz, /readyz, /webhook/alertmanager,
-// /webhook/flux, and (when METRICS_PORT is empty) /metrics.
+// /webhook/flux, /webhook/selfheal, and (when METRICS_PORT is empty) /metrics.
 func (b *Bridge) ServeMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -52,6 +52,9 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 	mux.HandleFunc("POST /webhook/flux", func(w http.ResponseWriter, r *http.Request) {
 		b.handleWebhook(w, r, "flux")
 	})
+	mux.HandleFunc("POST /webhook/selfheal", func(w http.ResponseWriter, r *http.Request) {
+		b.handleWebhook(w, r, "selfheal")
+	})
 	return mux
 }
 
@@ -68,8 +71,16 @@ func writeJSONStatus(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
-func (b *Bridge) isBearerAuthorized(r *http.Request) bool {
-	expected := b.cfg.WebhookAuthToken
+func (b *Bridge) authTokenForSource(source string) string {
+	if source == "selfheal" {
+		if tok := strings.TrimSpace(b.cfg.SelfHealWebhookAuthToken); tok != "" {
+			return tok
+		}
+	}
+	return b.cfg.WebhookAuthToken
+}
+
+func isBearerAuthorizedFor(r *http.Request, expected string) bool {
 	if expected == "" {
 		return true
 	}
@@ -114,12 +125,13 @@ func (b *Bridge) rejectUnauthorized(w http.ResponseWriter, source string) {
 }
 
 func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source string) {
-	authEnabled := b.cfg.WebhookAuthToken != ""
+	authSecret := b.authTokenForSource(source)
+	authEnabled := authSecret != ""
 	bearerOK := false
 	var expectedSig [sha256.Size]byte
 	hasSig := false
 	if authEnabled {
-		bearerOK = b.isBearerAuthorized(r)
+		bearerOK = isBearerAuthorizedFor(r, authSecret)
 		if !bearerOK {
 			expectedSig, hasSig = parseWebhookSignatureHeader(r.Header.Get("X-Webhook-Signature-256"))
 			if !hasSig {
@@ -143,92 +155,209 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		return
 	}
 	if authEnabled && !bearerOK {
-		if !hasSig || !verifyWebhookHMAC(b.cfg.WebhookAuthToken, raw, expectedSig) {
+		if !hasSig || !verifyWebhookHMAC(authSecret, raw, expectedSig) {
 			b.rejectUnauthorized(w, source)
 			return
 		}
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		b.incWebhook(source, "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid request body"}`+"\n")
 		return
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+	if trimmed[0] != '{' {
 		b.incWebhook(source, "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"JSON body must be an object"}`+"\n")
 		return
 	}
 
-	var job Job
-	var reservedKeys []string
-	var reservedAt time.Time
-	if source == "alertmanager" {
-		kept := FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity)
-		if len(kept) == 0 {
-			b.incWebhook(source, "filtered")
-			writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
-			return
-		}
-		var fresh []map[string]any
-		fresh, reservedKeys, reservedAt = b.reserveAlertmanagerAlerts(kept)
-		if len(fresh) == 0 {
-			b.incWebhook(source, "deduplicated")
-			writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
-			return
-		}
-		nameSet := map[string]bool{}
-		for _, a := range fresh {
-			labels, _ := a["labels"].(map[string]any)
-			nameSet[strOr(labels["alertname"], "?")] = true
-		}
-		names := make([]string, 0, len(nameSet))
-		for n := range nameSet {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		job = Job{
-			Source:          "alertmanager",
-			Title:           "Alert: " + strings.Join(names, ", "),
-			Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
-			Severity:        highestAlertSeverity(fresh),
-			FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
-			DedupKeys:       reservedKeys,
-		}
-	} else {
-		if !FilterFluxPayload(payload) {
-			b.incWebhook(source, "filtered")
-			writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
-			return
-		}
-		k := FluxDedupKey(payload)
-		var reserved bool
-		reserved, reservedAt = b.reserveFluxKey(k)
-		if !reserved {
-			b.incWebhook(source, "deduplicated")
-			writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
-			return
-		}
-		reservedKeys = []string{k}
-		involved, _ := payload["involvedObject"].(map[string]any)
-		job = Job{
-			Source:          "flux",
-			Title:           fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
-			Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
-			Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
-			FallbackSummary: BuildFluxFallbackSummary(payload),
-			DedupKeys:       reservedKeys,
-		}
+	var (
+		job           Job
+		reservedKeys  []string
+		reservedAt    time.Time
+		immediateCrit *SelfHealPayload
+		ok            bool
+	)
+	switch source {
+	case "alertmanager":
+		job, reservedKeys, reservedAt, ok = b.prepareAlertmanagerJob(w, trimmed)
+	case "flux":
+		job, reservedKeys, reservedAt, ok = b.prepareFluxJob(w, trimmed)
+	case "selfheal":
+		job, reservedKeys, reservedAt, immediateCrit, ok = b.prepareSelfHealJob(w, trimmed)
+	default:
+		b.incWebhook(source, "invalid")
+		writeJSONStatus(w, http.StatusNotFound, `{"error":"unknown webhook source"}`+"\n")
+		return
+	}
+	if !ok {
+		return
 	}
 
 	select {
 	case b.queue <- job:
+		if immediateCrit != nil {
+			b.sendSelfHealCriticalAlertAsync(*immediateCrit)
+		}
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
 	default:
 		b.rollbackDedup(reservedKeys, reservedAt)
 		b.incWebhook(source, "dropped_queue_full")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"dropped_queue_full"}`+"\n")
+	}
+}
+
+func (b *Bridge) decodeWebhookMap(w http.ResponseWriter, source string, raw []byte) (map[string]any, bool) {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		b.incWebhook(source, "invalid")
+		writeJSONStatus(w, http.StatusBadRequest, `{"error":"JSON body must be an object"}`+"\n")
+		return nil, false
+	}
+	return payload, true
+}
+
+func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, bool) {
+	payload, ok := b.decodeWebhookMap(w, "alertmanager", raw)
+	if !ok {
+		return Job{}, nil, time.Time{}, false
+	}
+	kept := FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity)
+	if len(kept) == 0 {
+		b.incWebhook("alertmanager", "filtered")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
+		return Job{}, nil, time.Time{}, false
+	}
+	fresh, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept)
+	if len(fresh) == 0 {
+		b.incWebhook("alertmanager", "deduplicated")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
+		return Job{}, nil, time.Time{}, false
+	}
+	nameSet := map[string]bool{}
+	for _, a := range fresh {
+		labels, _ := a["labels"].(map[string]any)
+		nameSet[strOr(labels["alertname"], "?")] = true
+	}
+	names := make([]string, 0, len(nameSet))
+	for n := range nameSet {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return Job{
+		Source:          "alertmanager",
+		Title:           "Alert: " + strings.Join(names, ", "),
+		Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
+		Severity:        highestAlertSeverity(fresh),
+		FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
+		DedupKeys:       reservedKeys,
+	}, reservedKeys, reservedAt, true
+}
+
+func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, bool) {
+	payload, ok := b.decodeWebhookMap(w, "flux", raw)
+	if !ok {
+		return Job{}, nil, time.Time{}, false
+	}
+	if !FilterFluxPayload(payload) {
+		b.incWebhook("flux", "filtered")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
+		return Job{}, nil, time.Time{}, false
+	}
+	k := FluxDedupKey(payload)
+	reserved, reservedAt := b.reserveDedupKey(k)
+	if !reserved {
+		b.incWebhook("flux", "deduplicated")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
+		return Job{}, nil, time.Time{}, false
+	}
+	reservedKeys := []string{k}
+	involved, _ := payload["involvedObject"].(map[string]any)
+	return Job{
+		Source:          "flux",
+		Title:           fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
+		Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
+		Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
+		FallbackSummary: BuildFluxFallbackSummary(payload),
+		DedupKeys:       reservedKeys,
+	}, reservedKeys, reservedAt, true
+}
+
+func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []string, time.Time, *SelfHealPayload, bool) {
+	var sh SelfHealPayload
+	if err := json.Unmarshal(raw, &sh); err != nil {
+		b.incWebhook("selfheal", "invalid")
+		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid selfheal JSON payload"}`+"\n")
+		return Job{}, nil, time.Time{}, nil, false
+	}
+	if err := validateSelfHealPayload(sh); err != nil {
+		b.incWebhook("selfheal", "invalid")
+		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
+		return Job{}, nil, time.Time{}, nil, false
+	}
+	if !FilterSelfHealPayload(sh, b.cfg.MinSeverity) {
+		b.incWebhook("selfheal", "filtered")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
+		return Job{}, nil, time.Time{}, nil, false
+	}
+	k := SelfHealDedupKey(sh)
+	reserved, reservedAt := b.reserveDedupKey(k)
+	if !reserved {
+		b.incWebhook("selfheal", "deduplicated")
+		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
+		return Job{}, nil, time.Time{}, nil, false
+	}
+	reservedKeys := []string{k}
+	var immediateCrit *SelfHealPayload
+	if strings.EqualFold(strings.TrimSpace(sh.Severity), "critical") {
+		cp := sh
+		immediateCrit = &cp
+	}
+	return Job{
+		Source:          "selfheal",
+		Title:           BuildSelfHealTitle(sh),
+		Prompt:          BuildSelfHealPrompt(sh, b.cfg.ClusterName),
+		Severity:        normalizedSelfHealSeverity(sh.Severity),
+		FallbackSummary: BuildSelfHealFallbackSummary(sh),
+		DedupKeys:       reservedKeys,
+	}, reservedKeys, reservedAt, immediateCrit, true
+}
+
+func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	title := BuildSelfHealTitle(p)
+	body := BuildSelfHealFastPathBody(p)
+	b.fastPathWG.Add(1)
+	go func() {
+		defer b.fastPathWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), defaultSelfHealFastPathTimeout)
+		defer cancel()
+		if err := b.sendTelegramWithFallback(ctx, title, body, true); err != nil {
+			b.incInvestigation("selfheal", "telegram_error")
+			logx.For("holmesgpt-bridge").Warn("selfheal fast-path telegram delivery failed",
+				"source", "selfheal",
+				"title", title,
+				"error", RedactSensitiveText(err.Error()),
+			)
+		}
+	}()
+}
+
+func (b *Bridge) waitFastPath(budget time.Duration) {
+	if budget <= 0 {
+		budget = defaultShutdownDrainBudget
+	}
+	done := make(chan struct{})
+	go func() {
+		b.fastPathWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -273,15 +402,18 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 		for {
 			if ctx.Err() != nil {
 				b.drainQueue(ctx, nil)
+				b.waitFastPath(b.shutdownDrainBudget)
 				return
 			}
 			select {
 			case <-ctx.Done():
 				b.drainQueue(ctx, nil)
+				b.waitFastPath(b.shutdownDrainBudget)
 				return
 			case job := <-b.queue:
 				if ctx.Err() != nil {
 					b.drainQueue(ctx, &job)
+					b.waitFastPath(b.shutdownDrainBudget)
 					return
 				}
 				b.ProcessJob(ctx, job)
@@ -295,7 +427,11 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 func Run(ctx context.Context, cfg Config) error {
 	log := logx.For("holmesgpt-bridge")
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
-		log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
+		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
+			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
+		} else {
+			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/alertmanager and /webhook/flux are unauthenticated")
+		}
 	}
 
 	b := New(cfg, nil)

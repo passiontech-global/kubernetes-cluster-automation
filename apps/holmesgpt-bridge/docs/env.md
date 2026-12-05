@@ -3,9 +3,10 @@
 | Variable | Default | Description |
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | HTTP bind host for the webhook/metrics server. |
-| `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/healthz`, `/readyz`, and `/metrics` (when `METRICS_PORT` is empty). |
+| `PORT` | `8080` | HTTP listen port for `/webhook/alertmanager`, `/webhook/flux`, `/webhook/selfheal`, `/healthz`, `/readyz`, and `/metrics` (when `METRICS_PORT` is empty). |
 | `METRICS_PORT` | _(empty)_ | Optional dedicated listen port on `HOST` for `/metrics`; when non-empty, `/metrics` is removed from `PORT`. |
 | `WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional shared secret for `/webhook/*` (`Authorization: Bearer <token>` or `X-Webhook-Signature-256: sha256=<hmac>`); logs a startup warning when unset. |
+| `SELFHEAL_WEBHOOK_AUTH_TOKEN` | _(empty)_ | Optional dedicated shared secret for `/webhook/selfheal` (Bearer or `X-Webhook-Signature-256` HMAC); falls back to `WEBHOOK_AUTH_TOKEN` when unset. |
 | `CLUSTER_NAME` | `nonprod` | Cluster label included in HolmesGPT prompts and Telegram RCA headers. |
 | `TELEGRAM_CHAT_ID` | `-1002344134363` | Target Telegram supergroup/chat ID. |
 | `TELEGRAM_THREAD_ID` | `109` | Optional Telegram forum topic (`message_thread_id`) when numeric. |

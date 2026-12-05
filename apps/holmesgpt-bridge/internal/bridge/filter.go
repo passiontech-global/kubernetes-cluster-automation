@@ -1,5 +1,5 @@
-// filter.go — Alertmanager/Flux payload filtering, credential redaction, and
-// read-only investigation prompt & fallback summary builders.
+// filter.go — Alertmanager/Flux/SelfHeal payload filtering, credential
+// redaction, and read-only investigation prompt & fallback summary builders.
 package bridge
 
 import (
@@ -223,6 +223,160 @@ func BuildFluxFallbackSummary(ev map[string]any) string {
 	}
 	if msg := strings.TrimSpace(strVal(ev["message"])); msg != "" {
 		lines = append(lines, "- Message: "+msg)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SelfHealPayload is the direct guardrail-escalation webhook payload for POST /webhook/selfheal.
+type SelfHealPayload struct {
+	SourceModule      string `json:"source_module"`
+	Severity          string `json:"severity"`
+	GuardrailReason   string `json:"guardrail_reason"`
+	TargetKind        string `json:"target_kind"`
+	TargetNamespace   string `json:"target_namespace"`
+	TargetName        string `json:"target_name"`
+	EvidenceSummary   string `json:"evidence_summary"`
+	ManualRunbookHint string `json:"manual_runbook_hint"`
+}
+
+func validateSelfHealPayload(p SelfHealPayload) error {
+	var missing []string
+	if strings.TrimSpace(p.SourceModule) == "" {
+		missing = append(missing, "source_module")
+	}
+	if strings.TrimSpace(p.GuardrailReason) == "" {
+		missing = append(missing, "guardrail_reason")
+	}
+	if strings.TrimSpace(p.TargetName) == "" {
+		missing = append(missing, "target_name")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required fields: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func normalizedSelfHealSeverity(raw string) string {
+	sev := strings.ToLower(strings.TrimSpace(raw))
+	if sev == "" {
+		return "error"
+	}
+	return sev
+}
+
+// FilterSelfHealPayload returns true if the self-heal escalation meets MIN_SEVERITY.
+func FilterSelfHealPayload(p SelfHealPayload, minSeverity string) bool {
+	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
+	if minSev == "" {
+		return true
+	}
+	minRank, hasMin := severityRank[minSev]
+	if !hasMin {
+		return true
+	}
+	return severityRank[normalizedSelfHealSeverity(p.Severity)] >= minRank
+}
+
+func formatSelfHealTarget(p SelfHealPayload) string {
+	kind := strings.TrimSpace(p.TargetKind)
+	ns := strings.TrimSpace(p.TargetNamespace)
+	name := strings.TrimSpace(p.TargetName)
+	switch {
+	case kind != "" && ns != "":
+		return kind + "/" + ns + "/" + name
+	case kind != "":
+		return kind + "/" + name
+	case ns != "":
+		return ns + "/" + name
+	default:
+		return name
+	}
+}
+
+// BuildSelfHealTitle builds a redacted concise Telegram/job title for a self-heal escalation.
+func BuildSelfHealTitle(p SelfHealPayload) string {
+	sourceMod := RedactSensitiveText(strings.TrimSpace(p.SourceModule))
+	reason := RedactSensitiveText(strings.TrimSpace(p.GuardrailReason))
+	target := RedactSensitiveText(formatSelfHealTarget(p))
+	return fmt.Sprintf("SelfHeal %s (%s): %s", sourceMod, reason, target)
+}
+
+// BuildSelfHealPrompt builds the read-only investigation prompt for self-heal guardrail escalations.
+func BuildSelfHealPrompt(p SelfHealPayload, cluster string) string {
+	sev := RedactSensitiveText(normalizedSelfHealSeverity(p.Severity))
+	sourceMod := RedactSensitiveText(strings.TrimSpace(p.SourceModule))
+	reason := RedactSensitiveText(strings.TrimSpace(p.GuardrailReason))
+	target := RedactSensitiveText(formatSelfHealTarget(p))
+	evidence := RedactSensitiveText(strings.TrimSpace(p.EvidenceSummary))
+	hint := RedactSensitiveText(strings.TrimSpace(p.ManualRunbookHint))
+
+	lines := []string{
+		"Cluster: " + RedactSensitiveText(strings.TrimSpace(cluster)),
+		"Source: Self-Heal Guardrail Escalation (" + sourceMod + ")",
+		"Target: " + target,
+		"Severity: " + sev,
+		"Guardrail Reason: " + reason,
+	}
+	if evidence != "" {
+		lines = append(lines, "Evidence Summary: "+evidence)
+	}
+	if hint != "" {
+		lines = append(lines, "Manual Runbook Hint: "+hint)
+	}
+	lines = append(lines,
+		"",
+		"Investigate why this self-healing guardrail tripped using strictly READ-ONLY tools:",
+		"1) Search `passiontech/runbook` (`search_runbook` / `lookup_alert_runbook`) using the guardrail reason and manual runbook hint.",
+		"2) Query `passiontech/drift_sentinel` (`/drift` and `/diff-twin`) for live 3-way GitOps drift and recent commit blast-radius.",
+		"3) Inspect relevant Kubernetes events, node/pod/datastore status, and logs (`kubernetes/core`, `kubernetes/logs`, `prometheus/metrics`).",
+		"4) NEVER execute or propose autonomous mutations. Provide human-in-the-loop manual runbook / rollback commands only.",
+	)
+	lines = append(lines, responseFormatInstructions...)
+	return strings.Join(lines, "\n")
+}
+
+// BuildSelfHealFastPathBody formats an immediate redacted Telegram alert for critical self-heal escalations.
+func BuildSelfHealFastPathBody(p SelfHealPayload) string {
+	sev := RedactSensitiveText(normalizedSelfHealSeverity(p.Severity))
+	sourceMod := RedactSensitiveText(strings.TrimSpace(p.SourceModule))
+	reason := RedactSensitiveText(strings.TrimSpace(p.GuardrailReason))
+	target := RedactSensitiveText(formatSelfHealTarget(p))
+	evidence := RedactSensitiveText(strings.TrimSpace(p.EvidenceSummary))
+	hint := RedactSensitiveText(strings.TrimSpace(p.ManualRunbookHint))
+
+	var sb strings.Builder
+	sb.WriteString("> Critical self-heal guardrail tripped (immediate alert; background HolmesGPT RCA queued).")
+	sb.WriteString("\n\n### Guardrail Details\n")
+	fmt.Fprintf(&sb, "- Source Module: `%s`\n", sourceMod)
+	fmt.Fprintf(&sb, "- Severity: `%s`\n", sev)
+	fmt.Fprintf(&sb, "- Guardrail Reason: `%s`\n", reason)
+	fmt.Fprintf(&sb, "- Target: `%s`", target)
+	if evidence != "" {
+		sb.WriteString("\n\n### Evidence Summary\n")
+		sb.WriteString(evidence)
+	}
+	if hint != "" {
+		sb.WriteString("\n\n### Manual Runbook Hint\n```\n")
+		sb.WriteString(hint)
+		sb.WriteString("\n```")
+	}
+	return sb.String()
+}
+
+// BuildSelfHealFallbackSummary formats redacted self-heal details for HolmesGPT error/429 fallback notifications.
+func BuildSelfHealFallbackSummary(p SelfHealPayload) string {
+	sev := RedactSensitiveText(normalizedSelfHealSeverity(p.Severity))
+	lines := []string{
+		"- Source Module: " + RedactSensitiveText(strings.TrimSpace(p.SourceModule)),
+		"- Severity: " + sev,
+		"- Guardrail Reason: " + RedactSensitiveText(strings.TrimSpace(p.GuardrailReason)),
+		"- Target: " + RedactSensitiveText(formatSelfHealTarget(p)),
+	}
+	if ev := strings.TrimSpace(p.EvidenceSummary); ev != "" {
+		lines = append(lines, "- Evidence: "+RedactSensitiveText(ev))
+	}
+	if hint := strings.TrimSpace(p.ManualRunbookHint); hint != "" {
+		lines = append(lines, "- Manual Runbook Hint: "+RedactSensitiveText(hint))
 	}
 	return strings.Join(lines, "\n")
 }
