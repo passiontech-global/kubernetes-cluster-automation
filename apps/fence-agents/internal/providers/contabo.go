@@ -3,6 +3,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -146,17 +147,10 @@ func (s *contaboSession) send(ctx context.Context, pathAndQuery, method string) 
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &result)
-	}
-	if result == nil {
-		result = map[string]any{}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return result, nil
+	return decodeJSONObject(body)
 }
 
 func (s *contaboSession) listInstances(ctx context.Context) ([]map[string]any, error) {
@@ -346,6 +340,20 @@ func sliceContains(sl []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func decodeJSONObject(raw []byte) (map[string]any, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{}, nil
+	}
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, fmt.Errorf("invalid JSON response: %w", err)
+	}
+	if result == nil {
+		return map[string]any{}, nil
+	}
+	return result, nil
 }
 
 func parseTimeout(raw string, def time.Duration) time.Duration {

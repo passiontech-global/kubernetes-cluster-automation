@@ -98,12 +98,17 @@ func (s *datahubSession) send(ctx context.Context, path, method string, payload 
 	if err != nil {
 		return nil, err
 	}
-	var decoded any = map[string]any{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &decoded)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var decoded any = map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return nil, fmt.Errorf("invalid JSON response: %w", err)
+		}
+		if decoded == nil {
+			decoded = map[string]any{}
+		}
 	}
 	return decoded, nil
 }

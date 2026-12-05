@@ -5,7 +5,6 @@ package providers
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -92,17 +91,55 @@ func (s *virtualizorSession) send(ctx context.Context, params map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &result)
-	}
-	if result == nil {
-		result = map[string]any{}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	result, err := decodeJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkVirtualizorError(result); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+func checkVirtualizorError(res map[string]any) error {
+	errVal, exists := res["error"]
+	if !exists || errVal == nil {
+		return nil
+	}
+	switch t := errVal.(type) {
+	case string:
+		if s := strings.TrimSpace(t); s != "" {
+			return fmt.Errorf("virtualizor error: %s", s)
+		}
+	case bool:
+		if t {
+			return errors.New("virtualizor error")
+		}
+	case float64:
+		if t != 0 {
+			return fmt.Errorf("virtualizor error: %v", t)
+		}
+	case int:
+		if t != 0 {
+			return fmt.Errorf("virtualizor error: %d", t)
+		}
+	case []any:
+		if len(t) > 0 {
+			return fmt.Errorf("virtualizor error: %v", t)
+		}
+	case map[string]any:
+		if len(t) > 0 {
+			return fmt.Errorf("virtualizor error: %v", t)
+		}
+	default:
+		if s := strings.TrimSpace(fmt.Sprint(t)); s != "" {
+			return fmt.Errorf("virtualizor error: %s", s)
+		}
+	}
+	return nil
 }
 
 func (s *virtualizorSession) listVPS(ctx context.Context) (map[string]map[string]any, error) {
@@ -110,9 +147,31 @@ func (s *virtualizorSession) listVPS(ctx context.Context) (map[string]map[string
 	if err != nil {
 		return nil, err
 	}
-	vses := res
-	if sub, ok := res["vs"].(map[string]any); ok {
-		vses = sub
+	if err := checkVirtualizorError(res); err != nil {
+		return nil, err
+	}
+	var vses map[string]any
+	hasStruct := false
+	for _, key := range []string{"vs", "vps"} {
+		sub, exists := res[key]
+		if !exists {
+			continue
+		}
+		switch t := sub.(type) {
+		case map[string]any:
+			vses = t
+			hasStruct = true
+		case []any:
+			if len(t) == 0 {
+				hasStruct = true
+			}
+		default:
+			return nil, fmt.Errorf("virtualizor listvs unexpected %q type %T", key, sub)
+		}
+		break
+	}
+	if !hasStruct {
+		vses = res
 	}
 	out := map[string]map[string]any{}
 	for k, v := range vses {
@@ -121,6 +180,9 @@ func (s *virtualizorSession) listVPS(ctx context.Context) (map[string]map[string
 				out[k] = m
 			}
 		}
+	}
+	if !hasStruct && len(out) == 0 {
+		return nil, errors.New("virtualizor listvs response missing expected vs/vps structure")
 	}
 	return out, nil
 }
@@ -183,11 +245,18 @@ func (s *virtualizorSession) GetPowerStatus(ctx context.Context, plug string) (f
 	if err != nil {
 		return "", err
 	}
-	stVal := anyToString(res["status"])
-	if stVal == "" || stVal == "1" {
-		return fencing.PowerOn, nil
+	if err := checkVirtualizorError(res); err != nil {
+		return "", err
 	}
-	return fencing.PowerOff, nil
+	stVal := strings.ToLower(strings.TrimSpace(anyToString(res["status"])))
+	switch stVal {
+	case "0", "off", "stopped", "false":
+		return fencing.PowerOff, nil
+	case "1", "on", "running", "true":
+		return fencing.PowerOn, nil
+	default:
+		return "", fmt.Errorf("unrecognized virtualizor power status %q", stVal)
+	}
 }
 
 func (s *virtualizorSession) SetPowerStatus(ctx context.Context, plug, action string) error {

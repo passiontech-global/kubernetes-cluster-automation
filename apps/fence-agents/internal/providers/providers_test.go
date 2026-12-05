@@ -247,3 +247,244 @@ func TestVirtualizorLifecycle(t *testing.T) {
 		t.Fatalf("List = (%+v, %v)", outlets, err)
 	}
 }
+
+func TestVirtualizorGetPowerStatusAllowlistAndError(t *testing.T) {
+	var mu sync.Mutex
+	var statusResp map[string]any
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("act") {
+		case "listvs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vs": map[string]any{
+					"54": map[string]any{"vpsid": "54", "hostname": "node-1"},
+				},
+			})
+		case "start":
+			mu.Lock()
+			resp := statusResp
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+	}))
+	defer srv.Close()
+
+	sess, err := VirtualizorSpec().Connect(t.Context(), map[string]string{
+		"api-url":       srv.URL,
+		"api-key":       "vk",
+		"api-pass":      "vp",
+		"insecure":      "true",
+		"shell-timeout": "5",
+	})
+	if err != nil {
+		t.Fatalf("Virtualizor connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	cases := []struct {
+		name    string
+		payload map[string]any
+		want    fencing.PowerState
+		wantErr bool
+	}{
+		{name: "string 0", payload: map[string]any{"status": "0"}, want: fencing.PowerOff},
+		{name: "numeric 0", payload: map[string]any{"status": 0}, want: fencing.PowerOff},
+		{name: "off", payload: map[string]any{"status": "off"}, want: fencing.PowerOff},
+		{name: "stopped", payload: map[string]any{"status": " STOPPED "}, want: fencing.PowerOff},
+		{name: "bool false", payload: map[string]any{"status": false}, want: fencing.PowerOff},
+		{name: "string false", payload: map[string]any{"status": "false"}, want: fencing.PowerOff},
+		{name: "string 1", payload: map[string]any{"status": "1"}, want: fencing.PowerOn},
+		{name: "numeric 1", payload: map[string]any{"status": 1}, want: fencing.PowerOn},
+		{name: "on", payload: map[string]any{"status": "on"}, want: fencing.PowerOn},
+		{name: "running", payload: map[string]any{"status": "running"}, want: fencing.PowerOn},
+		{name: "bool true", payload: map[string]any{"status": true}, want: fencing.PowerOn},
+		{name: "string true", payload: map[string]any{"status": "TRUE"}, want: fencing.PowerOn},
+		{name: "empty status fails closed", payload: map[string]any{"status": ""}, wantErr: true},
+		{name: "missing status fails closed", payload: map[string]any{}, wantErr: true},
+		{name: "unrecognized status fails closed", payload: map[string]any{"status": "unknown"}, wantErr: true},
+		{name: "error status fails closed", payload: map[string]any{"status": "error"}, wantErr: true},
+		{name: "numeric 2 fails closed", payload: map[string]any{"status": 2}, wantErr: true},
+		{name: "error field with status 0 fails closed", payload: map[string]any{"status": "0", "error": "panel locked"}, wantErr: true},
+		{name: "empty error string allowed", payload: map[string]any{"status": "0", "error": ""}, want: fencing.PowerOff},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			statusResp = tc.payload
+			mu.Unlock()
+			got, err := sess.GetPowerStatus(t.Context(), "54")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %v, got state=%q", tc.payload, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %v: %v", tc.payload, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got state=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVirtualizorConnectValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "error string rejected", body: `{"error":"invalid api key"}`, wantErr: true},
+		{name: "error slice rejected", body: `{"error":["bad credentials"],"vs":{}}`, wantErr: true},
+		{name: "missing vs structure rejected", body: `{"title":"login"}`, wantErr: true},
+		{name: "empty object rejected", body: `{}`, wantErr: true},
+		{name: "empty vs slice accepted", body: `{"vs":[]}`, wantErr: false},
+		{name: "vps key accepted", body: `{"vps":{"54":{"vpsid":"54","hostname":"n1"}},"error":""}`, wantErr: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			sess, err := VirtualizorSpec().Connect(t.Context(), map[string]string{
+				"api-url":       srv.URL,
+				"api-key":       "vk",
+				"api-pass":      "vp",
+				"insecure":      "true",
+				"shell-timeout": "5",
+			})
+			if tc.wantErr {
+				if err == nil {
+					_ = sess.Close()
+					t.Fatalf("expected connect error for body %s", tc.body)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected connect error for body %s: %v", tc.body, err)
+			}
+			_ = sess.Close()
+		})
+	}
+}
+
+func TestProvidersRejectInvalidJSONOn2xx(t *testing.T) {
+	t.Run("virtualizor HTML WAF page on 200", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body>WAF Challenge</body></html>`))
+		}))
+		defer srv.Close()
+
+		_, err := VirtualizorSpec().Connect(t.Context(), map[string]string{
+			"api-url":       srv.URL,
+			"api-key":       "vk",
+			"api-pass":      "vp",
+			"insecure":      "true",
+			"shell-timeout": "5",
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Fatalf("expected invalid JSON error, got: %v", err)
+		}
+	})
+
+	t.Run("contabo HTML error on 200 vs whitespace 201", func(t *testing.T) {
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		badStop := false
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/compute/instances":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data":        []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"instanceId": 100, "name": "n1", "status": "running"}},
+				})
+			case "/compute/instances/100/actions/stop":
+				if badStop {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`<html><body>Bad Gateway</body></html>`))
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("  \n"))
+			}
+		}))
+		defer apiSrv.Close()
+
+		sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+			"api-url":       apiSrv.URL,
+			"auth-url":      authSrv.URL,
+			"client-id":     "cid",
+			"client-secret": "csec",
+			"username":      "u",
+			"password":      "p",
+			"shell-timeout": "5",
+		})
+		if err != nil {
+			t.Fatalf("Contabo connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.SetPowerStatus(t.Context(), "100", "off"); err != nil {
+			t.Fatalf("expected whitespace 201 body to succeed, got: %v", err)
+		}
+		badStop = true
+		if err := sess.SetPowerStatus(t.Context(), "100", "off"); err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Fatalf("expected invalid JSON error on HTML 200 body, got: %v", err)
+		}
+	})
+
+	t.Run("datahub HTML error on 200 vs empty 204", func(t *testing.T) {
+		badAction := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
+				})
+			case "/portal/vps/services/52":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vpsid": 52, "hostname": "n1", "power_state": "running",
+				})
+			case "/portal/vps/services/52/action":
+				if badAction {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`<html>PHP Fatal Error</html>`))
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}))
+		defer srv.Close()
+
+		sess, err := DatahubSpec().Connect(t.Context(), map[string]string{
+			"api-url":       srv.URL,
+			"api-key":       "k",
+			"shell-timeout": "5",
+		})
+		if err != nil {
+			t.Fatalf("Datahub connect: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.SetPowerStatus(t.Context(), "52", "off"); err != nil {
+			t.Fatalf("expected empty 204 body to succeed, got: %v", err)
+		}
+		badAction = true
+		if err := sess.SetPowerStatus(t.Context(), "52", "off"); err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Fatalf("expected invalid JSON error on HTML 200 body, got: %v", err)
+		}
+	})
+}
