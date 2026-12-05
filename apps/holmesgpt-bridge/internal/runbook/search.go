@@ -147,9 +147,17 @@ func ParseAlertTables(lines []string) []TableRow {
 	var rows []TableRow
 	currentSec := ""
 	inSection4 := false
+	inCode := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+			continue
+		}
+		if inCode {
+			continue
+		}
 		if hm := headingRE.FindStringSubmatch(line); hm != nil {
 			title := strings.TrimSpace(hm[2])
 			if len(hm[1]) == 2 {

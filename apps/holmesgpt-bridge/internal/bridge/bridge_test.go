@@ -724,3 +724,190 @@ func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testin
 		t.Fatalf("expected rate_limited=3, got:\n%s", metrics)
 	}
 }
+
+func TestBUG18RunCleanupOnBindFailureAndWorkerDrain(t *testing.T) {
+	// 1. MetricsPort bind collision must close webhook server and return without hanging.
+	occupiedLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied: %v", err)
+	}
+	defer func() { _ = occupiedLn.Close() }()
+	occupiedPort := occupiedLn.Addr().(*net.TCPAddr).Port
+
+	freePort := freeTCPPort(t)
+	err = Run(t.Context(), Config{
+		Host:             "127.0.0.1",
+		Port:             freePort,
+		MetricsPort:      fmt.Sprintf("%d", occupiedPort),
+		WebhookAuthToken: "tok",
+		HolmesURL:        "http://holmes.local/api/chat",
+	})
+	if err == nil {
+		t.Fatal("expected Run to fail when METRICS_PORT is already in use")
+	}
+
+	// Verify webhook port was closed cleanly on error (can bind again).
+	recheckLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", freePort))
+	if err != nil {
+		t.Fatalf("webhook listener leaked after MetricsPort bind failure: %v", err)
+	}
+	_ = recheckLn.Close()
+
+	// 1b. Primary Port bind failure also returns promptly without leaking worker.
+	if err := Run(t.Context(), Config{
+		Host:             "127.0.0.1",
+		Port:             occupiedPort,
+		WebhookAuthToken: "tok",
+		HolmesURL:        "http://holmes.local/api/chat",
+	}); err == nil {
+		t.Fatal("expected Run to fail when PORT is already in use")
+	}
+
+	// 2. Worker drains queued items briefly on graceful shutdown.
+	var processed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			processed.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"ok"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+
+	b.queue <- Job{Source: "alertmanager", Title: "Q1", Prompt: "p1"}
+	b.queue <- Job{Source: "alertmanager", Title: "Q2", Prompt: "p2"}
+
+	wCtx, wCancel := context.WithCancel(t.Context())
+	wCancel() // cancel before StartWorker sees items -> must drain both queued jobs!
+	done := b.StartWorker(wCtx)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartWorker drain did not finish in time")
+	}
+	if processed.Load() != 2 {
+		t.Fatalf("expected 2 drained jobs on shutdown, got %d", processed.Load())
+	}
+}
+
+func TestBUG18PaceTelegramLockFreeWaitAndContextCancel(t *testing.T) {
+	b := New(Config{
+		TelegramMinInterval: 5 * time.Second,
+	}, nil)
+	// Seed lastTelegramSent so next two callers both must wait (at +5s and +10s).
+	b.tgMu.Lock()
+	b.lastTelegramSent = time.Now()
+	b.tgMu.Unlock()
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- b.paceTelegram(ctx1)
+	}()
+
+	// Give goroutine 1 a moment to reserve slot 1 and enter sleepWithContext.
+	time.Sleep(25 * time.Millisecond)
+
+	// Goroutine 2 must still be able to reserve slot 2 without waiting for b.tgMu,
+	// and cancel immediately when ctx2 is cancelled!
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done2 <- b.paceTelegram(ctx2)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel2()
+
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatal("expected context error from cancelled paceTelegram")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("paceTelegram blocked too long on mutex or sleep: %v", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("paceTelegram blocked holding tgMu instead of cancelling promptly")
+	}
+	cancel1()
+	<-done1
+}
+
+func TestBUG24FilterAlertmanagerMinSeverityInfo(t *testing.T) {
+	payload := map[string]any{
+		"alerts": []any{
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "InfoNotice", "severity": "info"}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "WarnNotice", "severity": "warning"}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "ErrNotice", "severity": "error"}},
+		},
+	}
+
+	// Default (minSeverity == "") still drops info.
+	defKept := FilterAlertmanagerPayload(payload, nil, "")
+	if len(defKept) != 2 {
+		t.Fatalf("expected 2 alerts with default minSeverity=\"\", got %d", len(defKept))
+	}
+
+	// MIN_SEVERITY=info keeps info, warning, error.
+	infoKept := FilterAlertmanagerPayload(payload, nil, "info")
+	if len(infoKept) != 3 {
+		t.Fatalf("expected all 3 alerts with MIN_SEVERITY=info, got %d: %+v", len(infoKept), infoKept)
+	}
+
+	// MIN_SEVERITY=error keeps only error.
+	errKept := FilterAlertmanagerPayload(payload, nil, "error")
+	if len(errKept) != 1 {
+		t.Fatalf("expected 1 alert with MIN_SEVERITY=error, got %d", len(errKept))
+	}
+}
+
+func TestHandleWebhookOversizedBodyReturns413(t *testing.T) {
+	b := New(Config{
+		ClusterName:      "prod",
+		HolmesURL:        "http://holmes.local/api/chat",
+		TelegramBotToken: "tok",
+		WebhookAuthToken: "secret",
+		QueueMaxSize:     4,
+	}, nil)
+	mux := b.ServeMux()
+
+	oversized := bytes.Repeat([]byte("a"), defaultMaxBodyBytes+128)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", bytes.NewReader(oversized))
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large for oversized body, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Also verify unauthenticated webhook path returns 413 on oversized body.
+	bUnauth := New(Config{
+		ClusterName:      "prod",
+		HolmesURL:        "http://holmes.local/api/chat",
+		TelegramBotToken: "tok",
+		QueueMaxSize:     4,
+	}, nil)
+	recUnauth := httptest.NewRecorder()
+	bUnauth.ServeMux().ServeHTTP(recUnauth, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", bytes.NewReader(oversized)))
+	if recUnauth.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large for unauthenticated oversized body, got %d %s", recUnauth.Code, recUnauth.Body.String())
+	}
+}

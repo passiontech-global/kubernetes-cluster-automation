@@ -47,6 +47,37 @@ func TestParseSectionsIgnoresCodeFences(t *testing.T) {
 	}
 }
 
+func TestParseAlertTablesIgnoresCodeFences(t *testing.T) {
+	md := `## 4. Alert Reference
+
+### 4.1 Before Fence
+
+| Alert | Expr | Diag | Rem |
+| --- | --- | --- | --- |
+| ` + "`PreFenceAlert`" + ` | ` + "`up == 0`" + ` | check | fix |
+
+` + "```markdown\n## Fake Top Heading Exiting Section 4\n| FakeFenceAlert | expr | diag | rem |\n```" + `
+
+### 4.2 After Fence
+
+| Alert | Expr | Diag | Rem |
+| --- | --- | --- | --- |
+| ` + "`PostFenceAlert`" + ` | ` + "`err > 0`" + ` | inspect | restart |
+`
+	rows := ParseAlertTables(strings.Split(md, "\n"))
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 real table rows (ignoring fence), got %d: %+v", len(rows), rows)
+	}
+	for _, r := range rows {
+		if strings.Contains(r.Alert, "FakeFenceAlert") {
+			t.Fatalf("code fence table row must be ignored: %+v", r)
+		}
+	}
+	if !strings.Contains(rows[1].Alert, "PostFenceAlert") {
+		t.Fatalf("expected PostFenceAlert after code fence, got %+v", rows[1])
+	}
+}
+
 func TestLookupAlertExactAndSlashAlias(t *testing.T) {
 	p := writeSampleRunbook(t)
 

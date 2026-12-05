@@ -33,6 +33,22 @@ func TestRunCLIVersionAndSearchRunbook(t *testing.T) {
 	if serve || code != 0 || !strings.Contains(out.String(), "FooAlert") {
 		t.Fatalf("unexpected search-runbook subcommand result: code=%d serve=%v out=%q err=%q", code, serve, out.String(), errBuf.String())
 	}
+
+	// BUG-25: multi-word positional query tokens + single-dash -max-sections flag.
+	rbMulti := filepath.Join(t.TempDir(), "runbook-multi.md")
+	rbContent := "## 3. Network\n\n### 3.1 Cilium NetworkPolicy Guard\n\nAvoid world entity bypass.\n\n### 3.2 Unrelated DNS Section\n\nDNS details.\n"
+	if err := os.WriteFile(rbMulti, []byte(rbContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code, serve = runCLI([]string{"search_runbook", "--runbook=" + rbMulti, "search", "cilium", "network", "policy", "-max-sections", "1"}, &out, &errBuf)
+	if serve || code != 0 {
+		t.Fatalf("multi-word search with -max-sections failed: code=%d serve=%v out=%q err=%q", code, serve, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Search Results for: cilium network policy (top 1)") || !strings.Contains(out.String(), "3.1 Cilium NetworkPolicy Guard") {
+		t.Fatalf("expected full multi-word query & single-dash max-sections=1 in output:\n%s", out.String())
+	}
 }
 
 func TestInstallBinary(t *testing.T) {

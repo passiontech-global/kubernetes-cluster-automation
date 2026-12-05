@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/holmesgpt-bridge/internal/bridge"
@@ -56,9 +57,13 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 		var positional []string
 		var flagArgs []string
 		for i := 1; i < len(rest); i++ {
+			if rest[i] == "--" {
+				positional = append(positional, rest[i+1:]...)
+				break
+			}
 			if len(rest[i]) > 0 && rest[i][0] == '-' {
 				flagArgs = append(flagArgs, rest[i])
-				if rest[i] == "--max-sections" && i+1 < len(rest) {
+				if (rest[i] == "--max-sections" || rest[i] == "-max-sections") && i+1 < len(rest) {
 					i++
 					flagArgs = append(flagArgs, rest[i])
 				}
@@ -76,7 +81,7 @@ func runSearchCLI(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, "search-runbook search: query required")
 			return 2
 		}
-		out, err := runbook.SearchRunbook(*rbPath, positional[0], *maxSec)
+		out, err := runbook.SearchRunbook(*rbPath, strings.Join(positional, " "), *maxSec)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "search-runbook search: %v\n", err)
 			return 1

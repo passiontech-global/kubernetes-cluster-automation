@@ -33,14 +33,15 @@ import (
 )
 
 const (
-	defaultMaxBodyBytes     = 2 * 1024 * 1024
-	maxRateLimitCooldownSec = 3600.0
-	telegramMaxUTF16        = 4096
-	titleMaxUTF16           = 200
-	clusterMaxUTF16         = 64
-	defaultMaxDedupEntries  = 10000
-	dedupPruneInterval      = 30 * time.Second
-	dedupPruneEveryOps      = 64
+	defaultMaxBodyBytes        = 2 * 1024 * 1024
+	maxRateLimitCooldownSec    = 3600.0
+	telegramMaxUTF16           = 4096
+	titleMaxUTF16              = 200
+	clusterMaxUTF16            = 64
+	defaultMaxDedupEntries     = 10000
+	dedupPruneInterval         = 30 * time.Second
+	dedupPruneEveryOps         = 64
+	defaultShutdownDrainBudget = 3 * time.Second
 )
 
 var severityRank = map[string]int{
@@ -175,8 +176,9 @@ type Bridge struct {
 	tgMu             sync.Mutex
 	lastTelegramSent time.Time
 
-	queue       chan Job
-	workerAlive atomic.Bool
+	queue               chan Job
+	workerAlive         atomic.Bool
+	shutdownDrainBudget time.Duration
 }
 
 func sameOriginClient(base *http.Client, rawBaseURL string, timeout time.Duration, sharedTransport http.RoundTripper) *http.Client {
@@ -223,15 +225,16 @@ func New(cfg Config, client *http.Client) *Bridge {
 	holmesClient := sameOriginClient(client, cfg.HolmesURL, timeout, sharedTransport)
 	tgClient := sameOriginClient(client, cfg.TelegramAPIBase, timeout, sharedTransport)
 	return &Bridge{
-		cfg:              cfg,
-		client:           holmesClient,
-		tgClient:         tgClient,
-		now:              time.Now,
-		webhooksReceived: map[[2]string]int64{},
-		investigations:   map[[2]string]int64{},
-		dedup:            map[string]time.Time{},
-		maxDedupEntries:  defaultMaxDedupEntries,
-		queue:            make(chan Job, cfg.QueueMaxSize),
+		cfg:                 cfg,
+		client:              holmesClient,
+		tgClient:            tgClient,
+		now:                 time.Now,
+		webhooksReceived:    map[[2]string]int64{},
+		investigations:      map[[2]string]int64{},
+		dedup:               map[string]time.Time{},
+		maxDedupEntries:     defaultMaxDedupEntries,
+		queue:               make(chan Job, cfg.QueueMaxSize),
+		shutdownDrainBudget: defaultShutdownDrainBudget,
 	}
 }
 
@@ -521,13 +524,17 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 		if strings.EqualFold(status, "resolved") {
 			continue
 		}
+		minSev := strings.ToLower(strings.TrimSpace(minSeverity))
 		labels, _ := alert["labels"].(map[string]any)
 		alertname := strings.TrimSpace(strVal(labels["alertname"]))
 		severity := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
-		if alertname == "" || ignored[alertname] || severity == "info" {
+		if alertname == "" || ignored[alertname] {
 			continue
 		}
-		if minRank, hasMin := severityRank[minSeverity]; hasMin {
+		if minSev == "" && severity == "info" {
+			continue
+		}
+		if minRank, hasMin := severityRank[minSev]; hasMin {
 			if severityRank[severity] < minRank {
 				continue
 			}
@@ -1114,19 +1121,42 @@ func FormatTelegramPlain(title, cluster, body string, fallback bool) string {
 	return header + truncatePrefixUTF16(rawBody, budget, "...")
 }
 
-func (b *Bridge) paceTelegram() {
-	if b.cfg.TelegramMinInterval <= 0 {
-		return
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
 	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (b *Bridge) paceTelegram(ctx context.Context) error {
+	interval := b.cfg.TelegramMinInterval
+	if interval <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	b.tgMu.Lock()
-	defer b.tgMu.Unlock()
 	now := b.now()
-	if !b.lastTelegramSent.IsZero() {
-		if wait := b.cfg.TelegramMinInterval - now.Sub(b.lastTelegramSent); wait > 0 {
-			time.Sleep(wait)
-		}
+	var wait time.Duration
+	if b.lastTelegramSent.IsZero() || !b.lastTelegramSent.Add(interval).After(now) {
+		b.lastTelegramSent = now
+	} else {
+		nextSlot := b.lastTelegramSent.Add(interval)
+		wait = nextSlot.Sub(now)
+		b.lastTelegramSent = nextSlot
 	}
-	b.lastTelegramSent = b.now()
+	b.tgMu.Unlock()
+
+	return sleepWithContext(ctx, wait)
 }
 
 func (b *Bridge) extractTelegramRetryAfter(hdr http.Header, body []byte) time.Duration {
@@ -1171,7 +1201,9 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 	url := b.cfg.TelegramAPIBase + "/bot" + b.cfg.TelegramBotToken + "/sendMessage"
 
 	for attempt := range 2 {
-		b.paceTelegram()
+		if err := b.paceTelegram(ctx); err != nil {
+			return err
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(raw))
 		if err != nil {
@@ -1195,12 +1227,10 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 		if resp.StatusCode == http.StatusTooManyRequests {
 			ra := b.extractTelegramRetryAfter(resp.Header, body)
 			if attempt == 0 {
-				select {
-				case <-time.After(ra):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
+				if err := sleepWithContext(ctx, ra); err != nil {
+					return err
 				}
+				continue
 			}
 			return &RateLimitError{Msg: "telegram HTTP 429: " + truncateRunes(string(body), 200), RetryAfter: ra}
 		}
@@ -1263,9 +1293,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		b.mu.Unlock()
 		if !lastCall.IsZero() {
 			if wait := b.cfg.MinInvestigationInterval - b.now().Sub(lastCall); wait > 0 {
-				select {
-				case <-time.After(wait):
-				case <-ctx.Done():
+				if err := sleepWithContext(ctx, wait); err != nil {
 					return
 				}
 			}
@@ -1415,6 +1443,12 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			b.incWebhook(source, "too_large")
+			writeJSONStatus(w, http.StatusRequestEntityTooLarge, `{"error":"request body too large"}`+"\n")
+			return
+		}
 		b.incWebhook(source, "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid request body"}`+"\n")
 		return
@@ -1509,7 +1543,36 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	}
 }
 
-// StartWorker runs the background investigation worker until ctx is cancelled.
+func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
+	if first == nil && len(b.queue) == 0 {
+		return
+	}
+	budget := b.shutdownDrainBudget
+	if budget <= 0 {
+		budget = defaultShutdownDrainBudget
+	}
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), budget)
+	defer cancel()
+	if first != nil {
+		b.ProcessJob(drainCtx, *first)
+	}
+	for {
+		if drainCtx.Err() != nil {
+			return
+		}
+		select {
+		case <-drainCtx.Done():
+			return
+		case job := <-b.queue:
+			b.ProcessJob(drainCtx, job)
+		default:
+			return
+		}
+	}
+}
+
+// StartWorker runs the background investigation worker until ctx is cancelled,
+// draining remaining queued items briefly on shutdown.
 func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	b.workerAlive.Store(true)
@@ -1519,10 +1582,19 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 			close(done)
 		}()
 		for {
+			if ctx.Err() != nil {
+				b.drainQueue(ctx, nil)
+				return
+			}
 			select {
 			case <-ctx.Done():
+				b.drainQueue(ctx, nil)
 				return
 			case job := <-b.queue:
+				if ctx.Err() != nil {
+					b.drainQueue(ctx, &job)
+					return
+				}
 				b.ProcessJob(ctx, job)
 			}
 		}
