@@ -37,8 +37,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime/debug"
-	"sync"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -51,6 +49,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 type probeState uint8
@@ -165,30 +164,7 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	// node — each probe is up to 4 sequential apiserver-proxied
 	// kubelet calls, so unbounded fan-out was the cluster's biggest
 	// concurrent-request burst.
-	type result struct {
-		node  string
-		state probeState
-	}
-	workers := kubeletProbeWorkers
-	if workers > len(nodes) {
-		workers = len(nodes)
-	}
-	results := make(chan result, len(nodes))
-	jobs := make(chan string, len(nodes))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					logf.FromContext(ctx).Error(fmt.Errorf("kubelet probe worker panic: %v", rec),
-						"worker panic recovered", "stack", string(debug.Stack()))
-				}
-			}()
-			for name := range jobs {
-				results <- result{name, r.probeSafe(ctx, name)}
-			}
-		})
-	}
+	probeNames := make([]string, 0, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) {
@@ -197,11 +173,11 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 			log.Info("SKIP-CP", "node", n.Name)
 			continue
 		}
-		jobs <- n.Name
+		probeNames = append(probeNames, n.Name)
 	}
-	close(jobs)
-	wg.Wait()
-	close(results)
+	probeResults := poolx.ForEachBounded(ctx, kubeletProbeWorkers, probeNames, func(wctx context.Context, name string) (probeState, error) {
+		return r.probeSafe(wctx, name), nil
+	})
 	if err := ctx.Err(); err != nil {
 		r.probeOutage = true
 		return err
@@ -211,15 +187,26 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	anyOK := false
 	definiteCount := 0
 	var failedNodes []string
-	for res := range results {
-		states[res.node] = res.state
-		switch res.state {
+	for i, ir := range probeResults {
+		var pe *poolx.PanicError
+		if errors.As(ir.Err, &pe) {
+			log.Error(fmt.Errorf("kubelet probe worker panic: %v", pe.Value),
+				"worker panic recovered", "node", probeNames[i], "stack", string(pe.Stack))
+			states[probeNames[i]] = probeInconclusive
+			continue
+		}
+		if ir.Err != nil {
+			states[probeNames[i]] = probeInconclusive
+			continue
+		}
+		states[probeNames[i]] = ir.Value
+		switch ir.Value {
 		case probeOK:
 			anyOK = true
 			definiteCount++
 		case probeFailed:
 			definiteCount++
-			failedNodes = append(failedNodes, res.node)
+			failedNodes = append(failedNodes, probeNames[i])
 		}
 	}
 	if definiteCount == 0 {

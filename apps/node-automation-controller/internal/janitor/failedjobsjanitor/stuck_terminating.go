@@ -83,7 +83,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	// — the list the namespace controller actually drains — which
 	// metadata lists do not carry.
 	nss, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Namespaces(j.cs))
 	if err != nil {
 		return fmt.Errorf("list namespaces: %w", err)
@@ -97,7 +97,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	vas, err := k8smeta.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
 		storagev1.SchemeGroupVersion.WithResource("volumeattachments"),
 		metav1.NamespaceAll,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize})
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"})
 	if err != nil {
 		return fmt.Errorf("list volumeattachments: %w", err)
 	}
@@ -133,6 +133,7 @@ func (j *failedJobsJanitor) auditStuckTerminating(ctx context.Context,
 	// namespace still reference it, the finalizer is stripped. The
 	// per-namespace reference scan rides the run-shared census — the
 	// orphan-PVC pass runs the identical pod scan in the same run.
+	census.batchUnstickFresh = true
 	for i := range pvcs {
 		p := &pvcs[i]
 		// va-stuck-terminating: a PVC wedged past the threshold whose ONLY finalizer is
@@ -193,20 +194,22 @@ type pvcUseProbe struct {
 // of full claim bodies. A nil census (a test driving a single duty)
 // builds a private one — same reads, just unshared.
 type pvcCensus struct {
-	pvcs         []metav1.PartialObjectMetadata
-	pvcsErr      error
-	pvcsSet      bool
-	pvs          []corev1.PersistentVolume
-	pvsErr       error
-	pvsSet       bool
-	nsClaims     map[string]pvcUseProbe
-	nsPodClaims  map[string]nsPodClaimsProbe
-	vas          []storagev1.VolumeAttachment
-	vasErr       error
-	vasSet       bool
-	nodeReady    map[string]bool
-	nodeReadyErr error
-	nodeReadySet bool
+	pvcs              []metav1.PartialObjectMetadata
+	pvcsErr           error
+	pvcsSet           bool
+	pvs               []corev1.PersistentVolume
+	pvsErr            error
+	pvsSet            bool
+	nsClaims          map[string]pvcUseProbe
+	unstickFresh      map[string]pvcUseProbe
+	batchUnstickFresh bool
+	nsPodClaims       map[string]nsPodClaimsProbe
+	vas               []storagev1.VolumeAttachment
+	vasErr            error
+	vasSet            bool
+	nodeReady         map[string]bool
+	nodeReadyErr      error
+	nodeReadySet      bool
 }
 
 type nsPodClaimsProbe struct {
@@ -224,7 +227,7 @@ func (c *pvcCensus) listPVCs(ctx context.Context,
 		c.pvcs, c.pvcsErr = k8smeta.ListPartialOrFallback(ctx, j.meta, j.cs, j.dyn,
 			corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"),
 			metav1.NamespaceAll,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize})
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"})
 	}
 	return c.pvcs, c.pvcsErr
 }
@@ -236,7 +239,7 @@ func (c *pvcCensus) listPVs(ctx context.Context,
 	if !c.pvsSet {
 		c.pvsSet = true
 		c.pvs, c.pvsErr = kube.ListAll(ctx,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.PersistentVolumes(j.cs))
 	}
 	return c.pvs, c.pvsErr
@@ -335,13 +338,37 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 	if pr.claims[pvc.Name] {
 		return false // still referenced — the finalizer is doing its job
 	}
-	// Fresh re-proof right before the destructive patch.
-	freshClaims, err := j.claimedPVCNames(ctx, pvc.Namespace)
-	if err != nil {
-		metrics.IncError(j.queue)
-		log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
-			"pvc", pvc.Namespace+"/"+pvc.Name)
-		return false
+	// Fresh re-proof right before the destructive patch. Inside a multi-PVC
+	// auditStuckTerminating sweep, cache the fresh quorum re-query per namespace
+	// so N stuck PVCs in the same namespace pay 1 fresh scan instead of N.
+	var freshClaims map[string]bool
+	var err error
+	if census.batchUnstickFresh {
+		if census.unstickFresh == nil {
+			census.unstickFresh = map[string]pvcUseProbe{}
+		}
+		fprobe, fok := census.unstickFresh[pvc.Namespace]
+		if !fok {
+			fprobe.claims, fprobe.err = j.claimedPVCNames(ctx, pvc.Namespace)
+			if fprobe.err != nil {
+				metrics.IncError(j.queue)
+			}
+			census.unstickFresh[pvc.Namespace] = fprobe
+		}
+		freshClaims, err = fprobe.claims, fprobe.err
+		if err != nil {
+			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
+				"pvc", pvc.Namespace+"/"+pvc.Name, "cached", fok)
+			return false
+		}
+	} else {
+		freshClaims, err = j.claimedPVCNames(ctx, pvc.Namespace)
+		if err != nil {
+			metrics.IncError(j.queue)
+			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
+				"pvc", pvc.Namespace+"/"+pvc.Name)
+			return false
+		}
 	}
 	if freshClaims[pvc.Name] {
 		log.Info("SKIP: claim mounted since the audit scan — finalizer stays",

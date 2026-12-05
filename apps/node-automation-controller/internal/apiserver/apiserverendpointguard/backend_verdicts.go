@@ -11,14 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"runtime/debug"
 	"slices"
-	"sync"
 
 	"github.com/go-logr/logr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 // ---------------------------------------------------------------------------
@@ -207,24 +206,27 @@ func (g *apiServerEndpointGuard) evaluateBackends(ctx context.Context,
 	// starved requests then read as transport failures and inflated
 	// THEIR errStreaks toward a false wedge verdict. The streak fold
 	// below stays sequential and deterministic in allIPs order.
+	itemResults := poolx.ForEachBounded(ctx, len(allIPs), allIPs, func(wctx context.Context, ip string) (apiProbeResult, error) {
+		probeCtx, cancel := context.WithTimeout(wctx, endpointGuardProbeBudget)
+		defer cancel()
+		return g.probeFn(probeCtx, ip), nil
+	})
 	probed := make([]apiProbeResult, len(allIPs))
-	var wg sync.WaitGroup
-	for i, ip := range allIPs {
-		wg.Go(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Error(fmt.Errorf("panic: %v", r),
-						"backend probe worker panicked — treating probe as failed",
-						"ip", ip, "stack", string(debug.Stack()))
-					probed[i] = apiProbeResult{err: fmt.Errorf("probe panic: %v", r)}
-				}
-			}()
-			probeCtx, cancel := context.WithTimeout(ctx, endpointGuardProbeBudget)
-			defer cancel()
-			probed[i] = g.probeFn(probeCtx, ip)
-		})
+	for i, ir := range itemResults {
+		var pe *poolx.PanicError
+		if errors.As(ir.Err, &pe) {
+			log.Error(fmt.Errorf("panic: %v", pe.Value),
+				"backend probe worker panicked — treating probe as failed",
+				"ip", allIPs[i], "stack", string(pe.Stack))
+			probed[i] = apiProbeResult{err: fmt.Errorf("probe panic: %v", pe.Value)}
+			continue
+		}
+		if ir.Err != nil {
+			probed[i] = apiProbeResult{err: ir.Err}
+			continue
+		}
+		probed[i] = ir.Value
 	}
-	wg.Wait()
 
 	for i, ip := range allIPs {
 		st := g.backends[ip]

@@ -334,6 +334,10 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 	})
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameWorkflowComputeGuard)
+	confirmCache := &wfCompConfirmCache{
+		owners:   map[string]wfCompOwnerEntry{},
+		podsByNS: map[string]wfCompPodListEntry{},
+	}
 	deleted := 0
 	for _, cand := range cands {
 		if deleted >= wfCompMaxGCPerSweep {
@@ -343,7 +347,7 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) || probefw.IsCoreSystemNamespace(pod.Namespace) {
 			continue
 		}
-		if !c.confirmOwnerStillDead(ctx, cand) {
+		if !c.confirmOwnerStillDead(ctx, confirmCache, cand) {
 			continue
 		}
 
@@ -399,8 +403,63 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 	}
 }
 
-func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCompOrphanPodCand) bool {
+type wfCompOwnerEntry struct {
+	cr  *unstructured.Unstructured
+	err error
+}
+
+type wfCompPodListEntry struct {
+	pods []corev1.Pod
+	err  error
+}
+
+type wfCompConfirmCache struct {
+	owners   map[string]wfCompOwnerEntry
+	podsByNS map[string]wfCompPodListEntry
+}
+
+func (m *wfCompConfirmCache) ownerCR(ctx context.Context, c *wfCompGuardCheck, cand wfCompOrphanPodCand) (*unstructured.Unstructured, error) {
+	if m == nil {
+		return c.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
+	}
+	key := cand.ownerGVR.String() + "|" + cand.ownerNS + "|" + cand.ownerName
+	if ent, ok := m.owners[key]; ok {
+		return ent.cr, ent.err
+	}
 	cr, err := c.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
+	m.owners[key] = wfCompOwnerEntry{cr: cr, err: err}
+	return cr, err
+}
+
+func (m *wfCompConfirmCache) livePods(ctx context.Context, c *wfCompGuardCheck, ns string) ([]corev1.Pod, error) {
+	if m != nil {
+		if ent, ok := m.podsByNS[ns]; ok {
+			return ent.pods, ent.err
+		}
+	}
+	// Live quorum list (empty ResourceVersion) so fail-closed orphan
+	// confirmation never acts on stale watch-cache pod state.
+	pods, err := kube.ListAll(ctx, metav1.ListOptions{
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "",
+	}, kube.Pods(c.CS, ns))
+	if m != nil {
+		m.podsByNS[ns] = wfCompPodListEntry{pods: pods, err: err}
+	}
+	return pods, err
+}
+
+func wfCompFindPodByName(pods []corev1.Pod, name string) *corev1.Pod {
+	for i := range pods {
+		if pods[i].Name == name {
+			return &pods[i]
+		}
+	}
+	return nil
+}
+
+func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cache *wfCompConfirmCache, cand wfCompOrphanPodCand) bool {
+	cr, err := cache.ownerCR(ctx, c, cand)
 	if err != nil {
 		return apierrors.IsNotFound(err)
 	}
@@ -410,12 +469,12 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 			return true
 		}
 		appID, _ := k8smeta.NestedString(cr.Object, "status", "sparkApplicationId")
-		podList, perr := c.CS.CoreV1().Pods(cand.ownerNS).List(ctx, metav1.ListOptions{})
+		pods, perr := cache.livePods(ctx, c, cand.ownerNS)
 		if perr != nil {
 			return false
 		}
-		for i := range podList.Items {
-			p := &podList.Items[i]
+		for i := range pods {
+			p := &pods[i]
 			if p.DeletionTimestamp == nil && wfCompPodMatchesSpark(p, cand.ownerName, appID) &&
 				p.Labels["spark-role"] == "driver" &&
 				p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
@@ -425,9 +484,9 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 		if cand.driverPodN == "" {
 			return true
 		}
-		drv, derr := c.CS.CoreV1().Pods(cand.ownerNS).Get(ctx, cand.driverPodN, metav1.GetOptions{})
-		if derr != nil {
-			return apierrors.IsNotFound(derr)
+		drv := wfCompFindPodByName(pods, cand.driverPodN)
+		if drv == nil {
+			return true
 		}
 		return drv.Status.Phase == corev1.PodSucceeded || drv.Status.Phase == corev1.PodFailed
 	}
@@ -440,12 +499,12 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 	if strings.EqualFold(jobState, "SUSPENDED") {
 		return false
 	}
-	podList, perr := c.CS.CoreV1().Pods(cand.ownerNS).List(ctx, metav1.ListOptions{})
+	pods, perr := cache.livePods(ctx, c, cand.ownerNS)
 	if perr != nil {
 		return false
 	}
-	for i := range podList.Items {
-		p := &podList.Items[i]
+	for i := range pods {
+		p := &pods[i]
 		if p.DeletionTimestamp == nil && p.Labels["app"] == cand.ownerName &&
 			p.Labels["component"] == "jobmanager" &&
 			p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
@@ -455,9 +514,9 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 	if cand.driverPodN == "" {
 		return true
 	}
-	jm, jerr := c.CS.CoreV1().Pods(cand.ownerNS).Get(ctx, cand.driverPodN, metav1.GetOptions{})
-	if jerr != nil {
-		return apierrors.IsNotFound(jerr)
+	jm := wfCompFindPodByName(pods, cand.driverPodN)
+	if jm == nil {
+		return true
 	}
 	return jm.Status.Phase == corev1.PodSucceeded || jm.Status.Phase == corev1.PodFailed
 }

@@ -155,11 +155,11 @@ func envDriftFreshPods(w envDriftWorkload, pods []*corev1.Pod, driftStart time.T
 	return total > 0 && fresh == total, total
 }
 
-func (p *envSecretConfigDriftCheck) envDriftHealEligible(w envDriftWorkload) bool {
+func (p *envSecretConfigDriftCheck) envDriftHealEligible(ctx context.Context, w envDriftWorkload) bool {
 	if probefw.IsProtectedSystemNamespace(w.ns) || probefw.IsDBQuorumWorkload(w.template) {
 		return false
 	}
-	val := strings.TrimSpace(w.annos[annoAutoReloadOnSecretDrift])
+	val := strings.TrimSpace(w.effectiveAnnos(ctx)[annoAutoReloadOnSecretDrift])
 	if strings.EqualFold(val, "false") {
 		return false
 	}

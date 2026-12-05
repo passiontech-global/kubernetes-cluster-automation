@@ -8,6 +8,7 @@
 package velerobackupauditor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -38,7 +39,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 	a.seenStuckRestore.Begin()
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
-	a.restoreEventSent.PruneExpired(now, veleroRestoreEventCooldown)
+	em := k8sevents.NewEventEmitter(a.cs, log, &a.restoreEventSent, veleroRestoreEventCooldown, 0, cmp.Or(a.queue, "velero-backup-auditor"), now)
 	a.restoreHealed.PruneExpired(now, veleroRestoreHealCooldown)
 
 	stuckCount := 0
@@ -74,14 +75,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 				continue
 			}
 			evKey := ns + "/" + name
-			if a.restoreEventSent.CooledDown(evKey, veleroRestoreEventCooldown, now) {
-				continue
-			}
-			instance := a.queue
-			if instance == "" {
-				instance = "velero-backup-auditor"
-			}
-			if evErr := k8sevents.EmitWarningEvent(ctx, a.cs, k8sevents.WarningEvent{
+			em.Emit(ctx, evKey, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("velero-restore-stuck."+name, evKey, now),
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
@@ -91,16 +85,9 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 					Name:       name,
 					UID:        r.GetUID(),
 				},
-				Reason:            veleroRestoreEventReason,
-				Note:              fmt.Sprintf("Velero Restore %s/%s stuck InProgress since %s (>%s)", ns, name, since.UTC().Format(time.RFC3339), veleroStuckMaxAge),
-				ReportingInstance: instance,
-				Now:               now,
-			}); evErr != nil {
-				log.Info("WARN: failed to emit VeleroRestoreStuck warning event",
-					"restore", evKey, "error", evErr)
-			} else {
-				a.restoreEventSent.Stamp(evKey, now)
-			}
+				Reason: veleroRestoreEventReason,
+				Note:   fmt.Sprintf("Velero Restore %s/%s stuck InProgress since %s (>%s)", ns, name, since.UTC().Format(time.RFC3339), veleroStuckMaxAge),
+			})
 		}
 		return nil
 	})

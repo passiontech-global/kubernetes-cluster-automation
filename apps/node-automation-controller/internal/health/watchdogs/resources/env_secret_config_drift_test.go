@@ -545,9 +545,13 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		chk := &envSecretConfigDriftCheck{reloadEnabled: true}
 		w := envDriftWorkload{
 			kind: "Deployment", ns: "apps", name: "opt-out",
-			annos: map[string]string{annoAutoReloadOnSecretDrift: "false"},
+			obj: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "apps",
+				Name:        "opt-out",
+				Annotations: map[string]string{annoAutoReloadOnSecretDrift: "false"},
+			}},
 		}
-		if chk.envDriftHealEligible(w) {
+		if chk.envDriftHealEligible(t.Context(), w) {
 			t.Fatal("expected envDriftHealEligible false when anno=false overrides reloadEnabled=true")
 		}
 	})

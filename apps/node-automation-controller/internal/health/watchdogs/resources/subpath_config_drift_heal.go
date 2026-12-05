@@ -20,44 +20,16 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func subPathReferencedObjects(podSpec *corev1.PodSpec) (cms, secs []string) {
-	volKind := map[string]string{}
-	volName := map[string]string{}
-	for _, v := range podSpec.Volumes {
-		switch {
-		case v.ConfigMap != nil && v.ConfigMap.Name != "":
-			volKind[v.Name] = "cm"
-			volName[v.Name] = v.ConfigMap.Name
-		case v.Secret != nil && v.Secret.SecretName != "":
-			volKind[v.Name] = "sec"
-			volName[v.Name] = v.Secret.SecretName
-		}
-	}
-	for _, m := range allMounts(podSpec) {
-		if m.SubPath == "" {
-			continue
-		}
-		switch volKind[m.Name] {
-		case "cm":
-			cms = append(cms, volName[m.Name])
-		case "sec":
-			secs = append(secs, volName[m.Name])
-		}
-	}
-	return cms, secs
-}
-
 func subPathWorkloadForbiddenReason(w subPathWorkload, forbiddenCMs, forbiddenSecs map[string]bool) string {
 	if len(forbiddenCMs) == 0 && len(forbiddenSecs) == 0 {
 		return ""
 	}
-	cms, secs := subPathReferencedObjects(w.podSpec)
-	for _, s := range secs {
+	for _, s := range w.refs.subPathSecs {
 		if forbiddenSecs[w.ns+"/"+s] {
 			return "secret get forbidden (403)"
 		}
 	}
-	for _, cm := range cms {
+	for _, cm := range w.refs.subPathCMs {
 		if forbiddenCMs[w.ns+"/"+cm] {
 			return "configmap get forbidden (403)"
 		}

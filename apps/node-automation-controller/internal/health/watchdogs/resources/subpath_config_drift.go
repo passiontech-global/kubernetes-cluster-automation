@@ -89,17 +89,6 @@ func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
 	return true
 }
 
-func allMounts(podSpec *corev1.PodSpec) []corev1.VolumeMount {
-	var out []corev1.VolumeMount
-	for _, c := range podSpec.InitContainers {
-		out = append(out, c.VolumeMounts...)
-	}
-	for _, c := range podSpec.Containers {
-		out = append(out, c.VolumeMounts...)
-	}
-	return out
-}
-
 func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
@@ -126,10 +115,10 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 	needSecs := map[driftObjRef]bool{}
 	var active []subPathWorkload
 	for _, w := range workloads {
-		if !subPathDrifted(w.ns, w.template, w.annos) {
+		if !subPathDrifted(w.ns, w.template, w.effectiveAnnos(ctx)) {
 			continue
 		}
-		cms, secs := subPathReferencedObjects(w.podSpec)
+		cms, secs := w.refs.subPathCMs, w.refs.subPathSecs
 		if len(cms) == 0 && len(secs) == 0 {
 			continue
 		}
@@ -170,7 +159,7 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 			})
 			continue
 		}
-		sig := p.subPathContentHash(w.podSpec, w.ns, cmData, secretData)
+		sig := p.subPathContentHashFromTuples(w.refs.subPathTuples, w.ns, cmData, secretData)
 		if sig == "" {
 			continue
 		}
@@ -241,60 +230,31 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 func (p *subpathConfigDriftCheck) subPathContentHash(podSpec *corev1.PodSpec,
 	ns string, cmData map[string]map[string]string,
 	secretData map[string]map[string][]byte) string {
+	return p.subPathContentHashFromTuples(indexPodSpecRefs(podSpec).subPathTuples, ns, cmData, secretData)
+}
 
-	type src struct {
-		kind string
-		name string
-		keys map[string]string
-	}
-	byName := map[string]src{}
-	for _, v := range podSpec.Volumes {
-		s := src{keys: map[string]string{}}
-		switch {
-		case v.ConfigMap != nil:
-			s.kind, s.name = "configmap", v.ConfigMap.Name
-			for _, it := range v.ConfigMap.Items {
-				s.keys[it.Path] = it.Key
-			}
-		case v.Secret != nil:
-			s.kind, s.name = "secret", v.Secret.SecretName
-			for _, it := range v.Secret.Items {
-				s.keys[it.Path] = it.Key
-			}
-		default:
-			continue
-		}
-		byName[v.Name] = s
-	}
+func (p *subpathConfigDriftCheck) subPathContentHashFromTuples(mountTuples []subPathMountTuple,
+	ns string, cmData map[string]map[string]string,
+	secretData map[string]map[string][]byte) string {
+
 	var tuples []string
-	for _, m := range allMounts(podSpec) {
-		if m.SubPath == "" {
-			continue
-		}
-		s, ok := byName[m.Name]
-		if !ok {
-			continue
-		}
-		key := m.SubPath
-		if k, found := s.keys[m.SubPath]; found {
-			key = k
-		}
-		objKey := ns + "/" + s.name
+	for _, mt := range mountTuples {
+		objKey := ns + "/" + mt.name
 		content := "<absent>"
-		if s.kind == "configmap" {
+		if mt.kind == "configmap" {
 			if data, ok := cmData[objKey]; ok {
-				if v, ok := data[key]; ok {
+				if v, ok := data[mt.volKey]; ok {
 					content = v
 				}
 			}
 		} else {
 			if data, ok := secretData[objKey]; ok {
-				if v, ok := data[key]; ok {
+				if v, ok := data[mt.volKey]; ok {
 					content = string(v)
 				}
 			}
 		}
-		tuples = append(tuples, s.kind+"/"+objKey+"/"+key+"="+
+		tuples = append(tuples, mt.kind+"/"+objKey+"/"+mt.volKey+"="+
 			fmt.Sprintf("%x", sha256.Sum256([]byte(content))))
 	}
 	if len(tuples) == 0 {

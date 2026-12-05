@@ -134,6 +134,7 @@ func (j *failedJobsJanitor) healOrphanedRunsWith(ctx context.Context, census *pv
 
 	podsByNS := map[string][]corev1.Pod{}
 	livePodsByNS := map[string][]corev1.Pod{}
+	liveNodesByName := map[string]*corev1.Node{}
 	var pvcsByKey map[string]*corev1.PersistentVolumeClaim
 	var pvsByName map[string]*corev1.PersistentVolume
 	storageLoaded := false
@@ -147,8 +148,10 @@ func (j *failedJobsJanitor) healOrphanedRunsWith(ctx context.Context, census *pv
 		}
 		pvcsByKey = map[string]*corev1.PersistentVolumeClaim{}
 		for _, ns := range candidateNSList {
-			pvcs, perr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
-				kube.PersistentVolumeClaims(j.cs, ns))
+			pvcs, perr := kube.ListAll(ctx, metav1.ListOptions{
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			}, kube.PersistentVolumeClaims(j.cs, ns))
 			if perr != nil {
 				storageErr = fmt.Errorf("list pvcs in %s for orphan run check: %w", ns, perr)
 				return storageErr
@@ -199,7 +202,10 @@ func (j *failedJobsJanitor) healOrphanedRunsWith(ctx context.Context, census *pv
 
 		nsPods, ok := podsByNS[c.ns]
 		if !ok {
-			listed, perr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize}, kube.Pods(j.cs, c.ns))
+			listed, perr := kube.ListAll(ctx, metav1.ListOptions{
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			}, kube.Pods(j.cs, c.ns))
 			if perr != nil {
 				listErrs = append(listErrs, fmt.Errorf("list pods in %s: %w", c.ns, perr))
 				continue
@@ -266,7 +272,6 @@ func (j *failedJobsJanitor) healOrphanedRunsWith(ctx context.Context, census *pv
 				continue
 			}
 		}
-		liveNodesByName := map[string]*corev1.Node{}
 		nodeConfirmFailed := false
 		confirmNode := func(name string) {
 			if name == "" {

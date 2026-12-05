@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -64,10 +65,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			Version:  cand.storageVer,
 			Resource: cand.plural,
 		}
-		list, err := kube.ListAllUnstructured(ctx, c.Dyn.Resource(crGVR), metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "",
-		})
+		preScan, err := c.scanCRDMigrationCandidates(ctx, crGVR, cand.storageVer, crdStoredVerMaxCRsPerSweep)
 		if err != nil {
 			c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
 			c.RefundGrant(ctx, now)
@@ -81,14 +79,6 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				"crd", cand.name, "gvr", crGVR.String())
 			continue
 		}
-
-		items := list.Items
-		slices.SortFunc(items, func(a, b unstructured.Unstructured) int {
-			if c := cmp.Compare(a.GetNamespace(), b.GetNamespace()); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.GetName(), b.GetName())
-		})
 
 		explicitOptIn := kube.EffectiveAnno(ctx, &cand.meta, crdStoredVerAnnoAutoMigrate) == "true"
 		patchPayload, err := json.Marshal(map[string]any{
@@ -106,11 +96,38 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 		}
 
 		patchedCount := 0
-		allMigrated := true
+		allMigrated := !preScan.hasTerminating && !preScan.hasExcess
 		forbidden := false
 		hadPatchErr := false
-		for i := range items {
-			cr := &items[i]
+		for _, ref := range preScan.refs {
+			var ri interface {
+				Get(context.Context, string, metav1.GetOptions, ...string) (*unstructured.Unstructured, error)
+				Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error)
+			}
+			if ref.ns != "" {
+				ri = c.Dyn.Resource(crGVR).Namespace(ref.ns)
+			} else {
+				ri = c.Dyn.Resource(crGVR)
+			}
+			cr, gerr := ri.Get(ctx, ref.name, metav1.GetOptions{})
+			if apierrors.IsNotFound(gerr) {
+				continue
+			}
+			if gerr != nil {
+				allMigrated = false
+				crKey := crdStoredVerCRKey(cand.name, ref.ns, ref.name)
+				if apierrors.IsForbidden(gerr) {
+					forbidden = true
+					log.V(1).Info("CRD storage migration CR get skipped (403)",
+						"crd", cand.name, "cr", crKey, "error", gerr)
+					break
+				}
+				hadPatchErr = true
+				c.IncError(ctx)
+				log.Error(gerr, "CRD storage migration CR get failed",
+					"crd", cand.name, "cr", crKey)
+				break
+			}
 			if cr.GetAnnotations()[crdStoredVerAnnoMigratedVersion] == cand.storageVer {
 				continue
 			}
@@ -119,17 +136,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				allMigrated = false
 				continue
 			}
-			if patchedCount >= crdStoredVerMaxCRsPerSweep {
-				allMigrated = false
-				log.Info("CRD storage migration capped — deferring /status update until next sweep",
-					"crd", cand.name, "cap", crdStoredVerMaxCRsPerSweep)
-				break
-			}
 
-			crKey := cand.name + "/" + cr.GetName()
-			if cr.GetNamespace() != "" {
-				crKey = cand.name + "/" + cr.GetNamespace() + "/" + cr.GetName()
-			}
+			crKey := crdStoredVerCRKey(cand.name, ref.ns, ref.name)
 			if heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, cr, "migrate-cr-stored-version", now) {
 				allMigrated = false
 				continue
@@ -148,15 +156,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				Now:    now,
 				Policy: c.Policy,
 			}, func(pctx context.Context) error {
-				var ri interface {
-					Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error)
-				}
-				if cr.GetNamespace() != "" {
-					ri = c.Dyn.Resource(crGVR).Namespace(cr.GetNamespace())
-				} else {
-					ri = c.Dyn.Resource(crGVR)
-				}
-				_, err := ri.Patch(pctx, cr.GetName(), types.MergePatchType, patchPayload, metav1.PatchOptions{})
+				_, err := ri.Patch(pctx, ref.name, types.MergePatchType, patchPayload, metav1.PatchOptions{})
 				return err
 			})
 			if perr != nil {
@@ -178,6 +178,32 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				continue
 			}
 			patchedCount++
+		}
+		if preScan.hasExcess {
+			log.Info("CRD storage migration capped — deferring /status update until next sweep",
+				"crd", cand.name, "cap", crdStoredVerMaxCRsPerSweep)
+		}
+		if allMigrated {
+			confirmed, verr := c.confirmNoUnmigratedCRs(ctx, crGVR, cand.storageVer)
+			if verr != nil {
+				if patchedCount == 0 {
+					c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+					c.RefundGrant(ctx, now)
+				} else {
+					c.migrateCooldown.Stamp(cand.name, now)
+					migratedCRDs++
+				}
+				if apierrors.IsForbidden(verr) || kube.IsCRDAbsent(verr) {
+					log.V(1).Info("CRD storage migration CR consistent confirm skipped",
+						"crd", cand.name, "gvr", crGVR.String(), "error", verr)
+				} else {
+					c.IncError(ctx)
+					log.Error(verr, "CRD storage migration CR consistent confirm failed",
+						"crd", cand.name, "gvr", crGVR.String())
+				}
+				continue
+			}
+			allMigrated = confirmed
 		}
 
 		if !allMigrated {
@@ -274,4 +300,105 @@ func (c *crdStoredVerCheck) crdStoredVerEmitEvent(
 		Reason: crdStoredVerEventReason,
 		Note:   note,
 	})
+}
+
+var errCRDUnmigratedCRFound = errors.New("unmigrated CR found")
+
+type crdStoredVerCRRef struct {
+	ns   string
+	name string
+}
+
+type crdStoredVerScanResult struct {
+	refs           []crdStoredVerCRRef
+	hasTerminating bool
+	hasExcess      bool
+}
+
+func crdStoredVerCRKey(crdName, ns, name string) string {
+	if ns != "" {
+		return crdName + "/" + ns + "/" + name
+	}
+	return crdName + "/" + name
+}
+
+func cmpCRDStoredVerCRRef(a, b crdStoredVerCRRef) int {
+	if c := cmp.Compare(a.ns, b.ns); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.name, b.name)
+}
+
+func insertCRDCRRefBounded(refs []crdStoredVerCRRef, ref crdStoredVerCRRef, limit int) ([]crdStoredVerCRRef, bool) {
+	idx, found := slices.BinarySearchFunc(refs, ref, cmpCRDStoredVerCRRef)
+	if found {
+		return refs, false
+	}
+	if len(refs) < limit {
+		return slices.Insert(refs, idx, ref), false
+	}
+	if idx < len(refs) {
+		refs = slices.Insert(refs, idx, ref)
+		refs = refs[:limit]
+	}
+	return refs, true
+}
+
+func (c *crdStoredVerCheck) scanCRDMigrationCandidates(
+	ctx context.Context,
+	crGVR schema.GroupVersionResource,
+	storageVer string,
+	limit int,
+) (crdStoredVerScanResult, error) {
+	var out crdStoredVerScanResult
+	err := kube.ListEach(ctx, metav1.ListOptions{
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+	}, kube.DynamicPage(c.Dyn.Resource(crGVR)), func(page []unstructured.Unstructured) error {
+		for i := range page {
+			cr := &page[i]
+			if cr.GetAnnotations()[crdStoredVerAnnoMigratedVersion] == storageVer {
+				continue
+			}
+			if cr.GetDeletionTimestamp() != nil {
+				out.hasTerminating = true
+				continue
+			}
+			var overflow bool
+			out.refs, overflow = insertCRDCRRefBounded(out.refs, crdStoredVerCRRef{
+				ns:   cr.GetNamespace(),
+				name: cr.GetName(),
+			}, limit)
+			if overflow {
+				out.hasExcess = true
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (c *crdStoredVerCheck) confirmNoUnmigratedCRs(
+	ctx context.Context,
+	crGVR schema.GroupVersionResource,
+	storageVer string,
+) (bool, error) {
+	err := kube.ListEach(ctx, metav1.ListOptions{
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "",
+	}, kube.DynamicPage(c.Dyn.Resource(crGVR)), func(page []unstructured.Unstructured) error {
+		for i := range page {
+			if page[i].GetAnnotations()[crdStoredVerAnnoMigratedVersion] != storageVer {
+				return errCRDUnmigratedCRFound
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errCRDUnmigratedCRFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }

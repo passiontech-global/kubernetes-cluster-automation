@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
 // AgeSince returns (now.Sub(t), true) when t is non-zero, or (0, false)
@@ -42,50 +43,7 @@ func AgeAtLeast(t, now time.Time, minAge time.Duration) bool {
 // uniqueKey is hashed so two long names that share the same truncated
 // prefix never collide.
 func TruncatedEventName(prefix, uniqueKey string, now time.Time) string {
-	const maxPrefix = 215
-	clean := sanitizeEventNamePrefix(prefix)
-	if len(clean) > maxPrefix {
-		clean = strings.TrimRight(clean[:maxPrefix], ".-")
-		if clean == "" {
-			clean = "event"
-		}
-	}
-	sum := sha256.Sum256([]byte(uniqueKey))
-	return fmt.Sprintf("%s.%x.%x", clean, sum[:4], now.UnixNano())
-}
-
-func sanitizeEventNamePrefix(s string) string {
-	s = strings.ToLower(s)
-	rawLabels := strings.Split(s, ".")
-	cleanLabels := make([]string, 0, len(rawLabels))
-	for _, raw := range rawLabels {
-		var b strings.Builder
-		b.Grow(len(raw))
-		prevDash := false
-		for i := 0; i < len(raw); i++ {
-			c := raw[i]
-			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-				b.WriteByte(c)
-				prevDash = false
-				continue
-			}
-			if b.Len() > 0 && !prevDash {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-		lbl := strings.Trim(b.String(), "-")
-		if len(lbl) > 63 {
-			lbl = strings.TrimRight(lbl[:63], "-")
-		}
-		if lbl != "" {
-			cleanLabels = append(cleanLabels, lbl)
-		}
-	}
-	if len(cleanLabels) == 0 {
-		return "event"
-	}
-	return strings.Join(cleanLabels, ".")
+	return k8sname.EventName(prefix, uniqueKey, now)
 }
 
 // PreemptedEventReason is the scheduler's domino-eviction signal: a

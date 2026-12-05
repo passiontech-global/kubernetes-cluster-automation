@@ -9,14 +9,13 @@ package guardstate
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 // ListPageSize bounds every cluster-wide namespaced List below —
@@ -229,25 +229,11 @@ func (g *Guard) readyEndpointCounts(ctx context.Context, snap *Snapshot) (Endpoi
 		prober = tcpTLSEndpointProber
 	}
 	probeKeys := slices.Sorted(maps.Keys(ready.ProbeIPs))
-	type probeVerdict struct {
-		key        string
-		responsive bool
-	}
-	workers := min(probeWorkers, len(probeKeys))
-	jobs := make(chan string)
-	results := make(chan probeVerdict, len(probeKeys))
 	log := logf.FromContext(ctx)
-	probeOne := func(key string) {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error(fmt.Errorf("panic: %v", r),
-					"webhook endpoint brownout probe worker panicked",
-					"service", key, "stack", string(debug.Stack()))
-			}
-		}()
+	itemResults := poolx.ForEachBounded(ctx, probeWorkers, probeKeys, func(wctx context.Context, key string) (bool, error) {
 		ok := false
 		for _, ip := range ready.ProbeIPs[key] {
-			if prober(ctx, ip, ready.ProbePort[key]) {
+			if prober(wctx, ip, ready.ProbePort[key]) {
 				ok = true
 				break
 			}
@@ -255,28 +241,25 @@ func (g *Guard) readyEndpointCounts(ctx context.Context, snap *Snapshot) (Endpoi
 		// The run's budget expired mid-probe: leave the
 		// service unrecorded — an aborted dial is not
 		// evidence of a hung webhook.
-		if ctx.Err() != nil {
-			return
+		if err := wctx.Err(); err != nil {
+			return false, err
 		}
-		results <- probeVerdict{key: key, responsive: ok}
-	}
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for key := range jobs {
-				probeOne(key)
-			}
-		})
-	}
-	for _, key := range probeKeys {
-		jobs <- key
-	}
-	close(jobs)
-	wg.Wait()
-	close(results)
-	for v := range results {
-		ready.Probed[v.key] = true
-		ready.Responsive[v.key] = v.responsive
+		return ok, nil
+	})
+	for i, ir := range itemResults {
+		key := probeKeys[i]
+		var pe *poolx.PanicError
+		if errors.As(ir.Err, &pe) {
+			log.Error(fmt.Errorf("panic: %v", pe.Value),
+				"webhook endpoint brownout probe worker panicked",
+				"service", key, "stack", string(pe.Stack))
+			continue
+		}
+		if ir.Err != nil {
+			continue
+		}
+		ready.Probed[key] = true
+		ready.Responsive[key] = ir.Value
 	}
 	return ready, nil
 }

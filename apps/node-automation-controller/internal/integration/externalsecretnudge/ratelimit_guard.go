@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -86,35 +87,7 @@ func storeConditionRateLimited(u *unstructured.Unstructured) (bool, string) {
 }
 
 func hasESORateLimitError(msg string) bool {
-	if msg == "" {
-		return false
-	}
-	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "rate limit") ||
-		strings.Contains(lower, "ratelimit") ||
-		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "toomanyrequests") ||
-		strings.Contains(lower, "throttlingexception") {
-		return true
-	}
-	return contains429Token(lower)
-}
-
-func contains429Token(lower string) bool {
-	for idx := 0; ; {
-		pos := strings.Index(lower[idx:], "429")
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		prevDigit := abs > 0 && lower[abs-1] >= '0' && lower[abs-1] <= '9'
-		nextIdx := abs + 3
-		nextDigit := nextIdx < len(lower) && lower[nextIdx] >= '0' && lower[nextIdx] <= '9'
-		if !prevDigit && !nextDigit {
-			return true
-		}
-		idx = nextIdx
-	}
+	return httpx.IsRateLimitMessage(msg)
 }
 
 func esDistinctStoreKeys(es *unstructured.Unstructured) []string {

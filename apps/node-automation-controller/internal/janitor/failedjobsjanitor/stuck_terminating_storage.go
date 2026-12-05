@@ -47,7 +47,7 @@ type stuckStorageLists struct {
 }
 
 func (j *failedJobsJanitor) listStuckStorageCandidates(ctx context.Context, census *pvcCensus) (stuckStorageLists, error) {
-	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize}
+	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"}
 	log := logf.FromContext(ctx)
 	var (
 		pvs []corev1.PersistentVolume

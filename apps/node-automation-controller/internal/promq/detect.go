@@ -26,6 +26,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
 
 // BackendKind identifies the metrics backend answering PromQL queries.
@@ -235,10 +236,15 @@ type cachedTarget struct {
 	expiresAt time.Time
 }
 
-type detectFlight struct {
-	done     chan struct{}
+type detectOutcome struct {
 	target   ObsTarget
 	detected bool
+}
+
+type detectSlot struct {
+	sf    ledger.Singleflight[detectOutcome]
+	refs  int
+	epoch uint64
 }
 
 // TargetDetector probes candidate observability health endpoints with a
@@ -254,8 +260,9 @@ type TargetDetector struct {
 	Now          func() time.Time
 
 	mu      sync.Mutex
+	epoch   uint64
 	cache   map[cacheKey]cachedTarget
-	flights map[cacheKey]*detectFlight
+	flights map[cacheKey]*detectSlot
 }
 
 var defaultTargetDetector = &TargetDetector{}
@@ -276,6 +283,7 @@ func InvalidateAutoDetectCache() {
 // in-flight probes on d so stale results cannot populate the cache.
 func (d *TargetDetector) Invalidate() {
 	d.mu.Lock()
+	d.epoch++
 	clear(d.cache)
 	clear(d.flights)
 	d.mu.Unlock()
@@ -318,94 +326,79 @@ func (d *TargetDetector) Detect(ctx context.Context, httpClient *http.Client, mo
 		d.mu.Unlock()
 		return d.fallbackForMode(normalizedMode), false
 	}
-	f := d.flights[key]
-	if f == nil {
-		f = &detectFlight{done: make(chan struct{})}
+	slot := d.flights[key]
+	if slot == nil {
+		slot = &detectSlot{epoch: d.epoch}
 		if d.flights == nil {
-			d.flights = map[cacheKey]*detectFlight{}
+			d.flights = map[cacheKey]*detectSlot{}
 		}
-		d.flights[key] = f
-		probeBase := context.Background()
-		if ctx != nil {
-			probeBase = context.WithoutCancel(ctx)
-		}
-		go d.runDetectFlight(probeBase, key, httpClient, normalizedMode, ttl, nowFn, f)
+		d.flights[key] = slot
 	}
+	slot.refs++
 	d.mu.Unlock()
 
-	if ctx != nil {
-		select {
-		case <-f.done:
-		case <-ctx.Done():
-			return d.fallbackForMode(normalizedMode), false
-		}
-	} else {
-		<-f.done
-	}
-	return f.target, f.detected
-}
-
-func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, httpClient *http.Client,
-	mode ObsBackendMode, ttl time.Duration, nowFn func() time.Time, f *detectFlight) {
-	candidates := d.candidatesForMode(mode)
-	timeout := d.ProbeTimeout
-	if timeout <= 0 {
-		timeout = defaultProbeTimeout
-	}
-	settled := false
 	defer func() {
-		if r := recover(); r != nil {
-			logf.FromContext(ctx).Error(
-				fmt.Errorf("panic: %v\n%s", r, debug.Stack()),
-				"observability target detect panicked",
-				"mode", mode,
-			)
-			d.mu.Lock()
-			if d.flights[key] == f {
-				delete(d.flights, key)
+		d.mu.Lock()
+		slot.refs--
+		if slot.refs == 0 && d.flights[key] == slot {
+			delete(d.flights, key)
+		}
+		d.mu.Unlock()
+	}()
+
+	flightCtx := ctx
+	if flightCtx == nil {
+		flightCtx = context.Background()
+	}
+	out, err := slot.sf.Do(flightCtx, func(fctx context.Context) (res detectOutcome, _ error) {
+		res = detectOutcome{target: d.fallbackForMode(normalizedMode)}
+		defer func() {
+			if r := recover(); r != nil {
+				logf.FromContext(fctx).Error(
+					fmt.Errorf("panic: %v\n%s", r, debug.Stack()),
+					"observability target detect panicked",
+					"mode", normalizedMode,
+				)
 			}
-			if !settled {
-				f.target, f.detected = d.fallbackForMode(mode), false
-				close(f.done)
-				settled = true
+		}()
+
+		candidates := d.candidatesForMode(normalizedMode)
+		timeout := d.ProbeTimeout
+		if timeout <= 0 {
+			timeout = defaultProbeTimeout
+		}
+		for _, candidate := range candidates {
+			if fctx.Err() != nil {
+				break
+			}
+			if probeHealthTarget(fctx, httpClient, candidate, timeout) {
+				res.target = candidate
+				res.detected = true
+				break
+			}
+		}
+
+		if res.detected && ttl > 0 {
+			now := nowFn()
+			d.mu.Lock()
+			if d.epoch == slot.epoch {
+				if d.cache == nil {
+					d.cache = map[cacheKey]cachedTarget{}
+				}
+				d.pruneCacheLocked(now)
+				d.cache[key] = cachedTarget{
+					target:    res.target,
+					expiresAt: now.Add(ttl),
+				}
 			}
 			d.mu.Unlock()
 		}
-	}()
-
-	target := d.fallbackForMode(mode)
-	detected := false
-	for _, candidate := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		if probeHealthTarget(ctx, httpClient, candidate, timeout) {
-			target = candidate
-			detected = true
-			break
-		}
+		return res, nil
+	})
+	if err != nil {
+		return d.fallbackForMode(normalizedMode), false
 	}
-
-	now := nowFn()
-	d.mu.Lock()
-	if d.flights[key] == f {
-		delete(d.flights, key)
-		if detected && ttl > 0 {
-			if d.cache == nil {
-				d.cache = map[cacheKey]cachedTarget{}
-			}
-			d.pruneCacheLocked(now)
-			d.cache[key] = cachedTarget{
-				target:    target,
-				expiresAt: now.Add(ttl),
-			}
-		}
-	}
-	d.mu.Unlock()
-
-	f.target, f.detected = target, detected
-	close(f.done)
-	settled = true
+	return out.target, out.detected
 }
 
 func (d *TargetDetector) pruneCacheLocked(now time.Time) {

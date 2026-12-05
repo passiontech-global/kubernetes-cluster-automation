@@ -8,6 +8,8 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
 const cronJobManualNameMax = 63
@@ -50,16 +52,16 @@ func ManualJobFromCronJob(cj *batchv1.CronJob, suffix string, extraLabels map[st
 	}
 	annotations["cronjob.kubernetes.io/instantiate"] = "manual"
 
-	name := cj.Name
-	if maxLen := cronJobManualNameMax - len(suffix); maxLen > 0 && len(name) > maxLen {
-		name = strings.TrimRight(name[:maxLen], "-.")
-	} else if maxLen <= 0 {
-		name = ""
+	var jobName string
+	if suffix == "" {
+		jobName = k8sname.DNSLabelWithHash(cj.Name, cronJobManualNameMax)
+	} else {
+		jobName = k8sname.TruncateLabelWithSuffix(cj.Name, strings.TrimPrefix(suffix, "-"), cronJobManualNameMax)
 	}
 
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        name + suffix,
+			Name:        jobName,
 			Namespace:   cj.Namespace,
 			Labels:      labels,
 			Annotations: annotations,

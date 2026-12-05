@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	json "encoding/json/v2"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -114,14 +113,15 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 	needSecs := map[driftObjRef]bool{}
 	var active []mountedSecretWorkload
 	for _, w := range workloads {
-		if !mountedSecretOptedIn(w.ns, w.annos) {
+		annos := w.effectiveAnnos(ctx)
+		if !mountedSecretOptedIn(w.ns, annos) {
 			continue
 		}
 		if probefw.IsDBQuorumWorkload(w.template) {
 			log.V(1).Info("mounted-secret-reload-guard honoring explicit opt-in on DB quorum workload",
 				"workload", w.kind+"/"+w.ns+"/"+w.name)
 		}
-		secs := nonSubPathMountedSecrets(w.podSpec)
+		secs := w.refs.nonSubPathSecs
 		if len(secs) == 0 {
 			continue
 		}
@@ -161,7 +161,7 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 
 		digest := computeMountedSecretsDigest(w.ns, w.secrets, secretData)
 		seenKeys[key] = true
-		storedHash := strings.TrimSpace(w.annos[annoMountedSecretHash])
+		storedHash := strings.TrimSpace(w.effectiveAnnos(ctx)[annoMountedSecretHash])
 
 		baseline, hasMem := c.hashes[key]
 		if !hasMem {
@@ -216,49 +216,6 @@ func mountedSecretOptedIn(ns string, annos map[string]string) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(annos[annoReloadOnSecretChange]), "true")
-}
-
-func nonSubPathMountedSecrets(podSpec *corev1.PodSpec) []string {
-	volSecrets := map[string][]string{}
-	for _, v := range podSpec.Volumes {
-		if v.Secret != nil && v.Secret.SecretName != "" {
-			volSecrets[v.Name] = append(volSecrets[v.Name], v.Secret.SecretName)
-		}
-		if v.Projected != nil {
-			for _, src := range v.Projected.Sources {
-				if src.Secret != nil && src.Secret.Name != "" {
-					volSecrets[v.Name] = append(volSecrets[v.Name], src.Secret.Name)
-				}
-			}
-		}
-	}
-	if len(volSecrets) == 0 {
-		return nil
-	}
-	seen := map[string]bool{}
-	collectMounts := func(mounts []corev1.VolumeMount) {
-		for _, m := range mounts {
-			if m.SubPath != "" || m.SubPathExpr != "" {
-				continue
-			}
-			for _, secName := range volSecrets[m.Name] {
-				seen[secName] = true
-			}
-		}
-	}
-	for i := range podSpec.InitContainers {
-		collectMounts(podSpec.InitContainers[i].VolumeMounts)
-	}
-	for i := range podSpec.Containers {
-		collectMounts(podSpec.Containers[i].VolumeMounts)
-	}
-	for i := range podSpec.EphemeralContainers {
-		collectMounts(podSpec.EphemeralContainers[i].VolumeMounts)
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	return slices.Sorted(maps.Keys(seen))
 }
 
 func workloadUsesForbiddenSecret(ns string, secrets []string, forbidden map[string]bool) bool {

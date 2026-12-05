@@ -288,3 +288,33 @@ func (s *sweepSnapshot) promNoteResult(err error) {
 		s.promOpen = true
 	}
 }
+
+func (s *sweepSnapshot) derivedMemo(key any) *memo[any] {
+	s.derivedMu.Lock()
+	defer s.derivedMu.Unlock()
+	if s.derived == nil {
+		s.derived = map[any]*memo[any]{}
+	}
+	m, ok := s.derived[key]
+	if !ok {
+		m = &memo[any]{now: s.nowFn, wg: &s.flightWG}
+		s.derived[key] = m
+	}
+	return m
+}
+
+func (s *sweepSnapshot) resetDerived() {
+	s.derivedMu.Lock()
+	if len(s.derived) == 0 {
+		s.derivedMu.Unlock()
+		return
+	}
+	memos := make([]*memo[any], 0, len(s.derived))
+	for _, m := range s.derived {
+		memos = append(memos, m)
+	}
+	s.derivedMu.Unlock()
+	for _, m := range memos {
+		m.reset()
+	}
+}

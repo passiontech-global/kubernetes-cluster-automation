@@ -63,7 +63,7 @@ func (j *concourseWorkdirJanitor) staleWorkerReason(ctx context.Context,
 		nativeSidecars := map[string]bool{}
 		for i := range pod.Spec.InitContainers {
 			ic := &pod.Spec.InitContainers[i]
-			if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			if kube.IsNativeSidecarContainer(*ic) {
 				nativeSidecars[ic.Name] = true
 			}
 		}

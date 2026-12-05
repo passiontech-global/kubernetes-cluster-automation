@@ -177,12 +177,23 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	log := logf.FromContext(ctx)
 	var serial string
 	for _, key := range []string{"tls.crt", "crt.pem", "ca.crt"} {
-		block, _ := pem.Decode(s.Data[key])
-		if block == nil {
-			continue
+		var serials []string
+		rest := s.Data[key]
+		for len(rest) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+				serials = append(serials, cert.SerialNumber.String())
+			}
 		}
-		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-			serial = cert.SerialNumber.String()
+		if len(serials) > 0 {
+			serial = strings.Join(serials, ",")
 			break
 		}
 	}

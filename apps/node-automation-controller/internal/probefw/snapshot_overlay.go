@@ -299,6 +299,11 @@ func (s *sweepSnapshot) verifyUnmutated() {
 		m.verify()
 	}
 	s.promMu.Unlock()
+	s.derivedMu.Lock()
+	for _, m := range s.derived {
+		m.verify()
+	}
+	s.derivedMu.Unlock()
 }
 
 // VerifySweepSnapshotUnmutated is the post-sweep entry point of the
@@ -326,4 +331,33 @@ func WaitSweepSnapshotFlights(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok && s != nil {
 		s.flightWG.Wait()
 	}
+}
+
+// SweepDerived memoizes a derived value under comparable key in the active
+// sweep snapshot (installed by WithSweepSnapshot), coalescing concurrent
+// builders and resetting automatically on InvalidateSweep. Outside a sweep
+// snapshot, build runs directly per call.
+func SweepDerived[T any](ctx context.Context, key any, build func(context.Context) (T, error)) (T, error) {
+	if ctx == nil {
+		return build(context.Background())
+	}
+	s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot)
+	if !ok || s == nil {
+		return build(ctx)
+	}
+	m := s.derivedMemo(key)
+	raw, err := m.get(ctx, func(bool) (any, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		return build(lctx)
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if raw == nil {
+		var zero T
+		return zero, nil
+	}
+	return raw.(T), nil
 }

@@ -7,6 +7,7 @@
 package probefw
 
 import (
+	"context"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -120,5 +121,46 @@ func TestPodNodesExcludesTombstonedPods(t *testing.T) {
 		if pod.Name == "web-0" {
 			t.Fatal("AllPods returned a tombstoned pod")
 		}
+	}
+}
+
+func TestSweepDerivedMemoizesAndResetsOnInvalidate(t *testing.T) {
+	EnableSnapshotVerify()
+	type testKey struct{ name string }
+	d := &Deps{CS: fake.NewSimpleClientset()}
+	sctx := WithSweepSnapshot(t.Context(), d)
+
+	var calls int
+	build := func(context.Context) ([]string, error) {
+		calls++
+		return []string{"a", "b"}, nil
+	}
+	v1, err := SweepDerived(sctx, testKey{"k"}, build)
+	if err != nil || len(v1) != 2 {
+		t.Fatalf("first SweepDerived = (%v, %v)", v1, err)
+	}
+	v2, err := SweepDerived(sctx, testKey{"k"}, build)
+	if err != nil || len(v2) != 2 {
+		t.Fatalf("second SweepDerived = (%v, %v)", v2, err)
+	}
+	if calls != 1 {
+		t.Fatalf("builder calls inside sweep = %d, want 1", calls)
+	}
+	VerifySweepSnapshotUnmutated(sctx)
+
+	d.InvalidateSweep(sctx)
+	if _, err := SweepDerived(sctx, testKey{"k"}, build); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("builder calls after InvalidateSweep = %d, want 2", calls)
+	}
+
+	// Outside sweep snapshot: runs fresh every call.
+	if _, err := SweepDerived(t.Context(), testKey{"k"}, build); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("builder calls outside sweep = %d, want 3", calls)
 	}
 }

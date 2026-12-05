@@ -235,6 +235,12 @@ type sweepSnapshot struct {
 	muSecrets    sync.Mutex
 	secrets      map[types.NamespacedName]*memo[*corev1.Secret]
 
+	// derived caches check-family-specific derived views (e.g. shared
+	// PodSpec workload-ref indexes) keyed by caller-private comparable keys;
+	// dropped on InvalidateSweep and verified by VerifySweepSnapshotUnmutated.
+	derivedMu sync.Mutex
+	derived   map[any]*memo[any]
+
 	// podView caches the two tombstone-filtered pod views — the
 	// AllPods filtered census and the PodNodes placement map —
 	// keyed by (view-source identity, overlay podTombstoneGen).
@@ -358,6 +364,7 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		s.resetUnstructs,
 		s.resetConfigMaps,
 		s.resetSecrets,
+		s.resetDerived,
 	}
 	return s
 }

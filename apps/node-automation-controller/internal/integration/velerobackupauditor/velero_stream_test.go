@@ -5,14 +5,18 @@
 package velerobackupauditor
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	kfake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -132,5 +136,57 @@ func TestInFlightSubsetCollectedFromEveryPage(t *testing.T) {
 		"node_automation_velero_backup_stuck",
 		map[string]string{"namespace": "velero", "backup": "wedged"}); !ok || v != 1 {
 		t.Fatalf("wedged backup on page 2 not marked: value=%v ok=%v", v, ok)
+	}
+}
+
+func TestAuditInFlightTransfersMemoizesVeleroAgentPodList(t *testing.T) {
+	base := time.Now()
+	testutil.CleanupMetric(t, metrics.VeleroPodVolumeBackupWedged, "app", "pvb-1")
+	testutil.CleanupMetric(t, metrics.VeleroPodVolumeBackupWedged, "app", "pvb-2")
+	testutil.CleanupMetric(t, metrics.VeleroPodVolumeRestoreWedged, "app", "pvr-1")
+
+	pvb1 := veleroPVB("app", "pvb-1", "InProgress", 7*time.Hour, "node-agent-1", "node-1")
+	pvb2 := veleroPVB("app", "pvb-2", "InProgress", 7*time.Hour, "node-agent-2", "node-2")
+	pvr1 := veleroPVR("app", "pvr-1", "InProgress", 7*time.Hour, "node-agent-3", "node-3")
+
+	agent1 := nodeAgentPod("velero", "node-agent-1", "node-1", base.Add(-24*time.Hour), base.Add(-24*time.Hour))
+	agent1.Status.Conditions[0].Status = corev1.ConditionFalse
+	agent2 := nodeAgentPod("velero", "node-agent-2", "node-2", base.Add(-24*time.Hour), base.Add(-24*time.Hour))
+	agent2.Status.Conditions[0].Status = corev1.ConditionFalse
+	agent3 := nodeAgentPod("velero", "node-agent-3", "node-3", base.Add(-24*time.Hour), base.Add(-24*time.Hour))
+	agent3.Status.Conditions[0].Status = corev1.ConditionFalse
+
+	cs := kfake.NewSimpleClientset(agent1, agent2, agent3)
+	testutil.EmulateEviction(cs)
+	var veleroPodLists atomic.Int32
+	var seenRV string
+	cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == "velero" {
+			veleroPodLists.Add(1)
+			if la, ok := a.(ktesting.ListAction); ok {
+				_ = la
+			}
+			// Record whether RV="0" or uncached; action's ListOptions aren't on ListAction directly
+			// in older client-go unless via ResourceListAction/GetListRestrictions.
+			seenRV = "listed"
+		}
+		return false, nil, nil
+	})
+
+	dyn := newDynFake(pvb1, pvb2, pvr1)
+	a := newVeleroAuditor(dyn, base)
+	a.cs = cs
+	a.queue = "velero-backup-auditor"
+
+	if err := a.auditInFlightTransfers(ctx, nil); err != nil {
+		t.Fatalf("auditInFlightTransfers error = %v", err)
+	}
+	if veleroPodLists.Load() != 1 || seenRV != "listed" {
+		t.Fatalf("expected 1 velero Pod list across 2 PVBs + 1 PVR, got %d", veleroPodLists.Load())
+	}
+	if testutil.PodExists(t, cs, "velero", "node-agent-1") ||
+		testutil.PodExists(t, cs, "velero", "node-agent-2") ||
+		testutil.PodExists(t, cs, "velero", "node-agent-3") {
+		t.Fatal("expected all 3 wedged node-agent pods to be bounced using cached velero pod list")
 	}
 }

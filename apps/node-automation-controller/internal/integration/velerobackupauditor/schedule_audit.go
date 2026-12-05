@@ -24,6 +24,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
 // auditSchedules runs the two per-Schedule rot checks over the listed
@@ -407,27 +408,16 @@ func (a *veleroBackupAuditor) isBSLAvailable(ctx context.Context,
 // veleroRetryBackupName constructs a DNS-1123 safe backup name of the form
 // "<schedule>-retry-<unix>" bounded to <= 63 characters.
 func veleroRetryBackupName(schedule string, now time.Time) string {
-	const maxLen = 63
-	suffix := fmt.Sprintf("-retry-%d", now.Unix())
-	maxPrefix := maxLen - len(suffix)
-	prefix := schedule
-	if len(prefix) > maxPrefix {
-		prefix = strings.TrimRight(prefix[:maxPrefix], "-.")
+	if strings.TrimSpace(schedule) == "" {
+		schedule = "velero"
 	}
-	if prefix == "" {
-		prefix = "velero"
-	}
-	return prefix + suffix
+	return k8sname.TruncateLabelWithSuffix(schedule, fmt.Sprintf("retry-%d", now.Unix()), k8sname.MaxLabelLen)
 }
 
 // truncateDNSLabel trims a Kubernetes label value to <= 63 chars with valid
 // trailing alphanumeric characters.
 func truncateDNSLabel(v string) string {
-	const maxLen = 63
-	if len(v) <= maxLen {
-		return v
-	}
-	return strings.TrimRight(v[:maxLen], "-._")
+	return k8sname.DNSLabelWithHash(v, k8sname.MaxLabelLen)
 }
 
 // buildRetryBackup constructs the unstructured velero.io/v1 Backup for a

@@ -22,9 +22,11 @@ on:
       - "libs/hostkit/concourseauth/**"
       - "libs/hostkit/envx/**"
       - "libs/hostkit/httpx/**"
+      - "libs/hostkit/k8sname/**"
       - "libs/hostkit/ledger/**"
       - "libs/hostkit/logx/**"
       - "libs/hostkit/nodecond/**"
+      - "libs/hostkit/poolx/**"
       - "libs/hostkit/timex/**"
       # Subpackage globs don't match module files — the module's dep
       # graph changes fire releases too.
@@ -63,7 +65,7 @@ jobs:
       app: node-automation-controller
       # All eight hostkit subpackages the controller consumes, direct
       # or transitive (envx/nodecond/timex pull logx where they log).
-      lib_paths: "libs/hostkit/concourseauth/** libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/nodecond/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"
+      lib_paths: "libs/hostkit/concourseauth/** libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/k8sname/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/nodecond/** libs/hostkit/poolx/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"
       version: ${{ inputs.version || '' }}
       prerelease: ${{ inputs.prerelease || false }}
       legacy_v_tags: true

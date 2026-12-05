@@ -68,12 +68,13 @@ func (a *veleroBackupAuditor) auditInFlightTransfers(ctx context.Context,
 	// --- PodVolumeBackups + PodVolumeRestores: mark + conditional
 	// cleanup (velero-restore-wedge-audit added the restore side — same lost-thread
 	// signature, same node-agent bounce) ---
+	agentCache := &veleroAgentPodCache{}
 	if err := a.auditWedgedTransferKind(ctx, veleroPVBGVR, "pvb",
-		metrics.VeleroPodVolumeBackupWedged, &a.seenWedgedPVB); err != nil {
+		metrics.VeleroPodVolumeBackupWedged, &a.seenWedgedPVB, agentCache); err != nil {
 		return err
 	}
 	if err := a.auditWedgedTransferKind(ctx, veleroPVRGVR, "pvr",
-		metrics.VeleroPodVolumeRestoreWedged, &a.seenWedgedPVR); err != nil {
+		metrics.VeleroPodVolumeRestoreWedged, &a.seenWedgedPVR, agentCache); err != nil {
 		return err
 	}
 	// Cooldown hygiene once per cycle: a stamp past the window can
@@ -96,7 +97,8 @@ func (a *veleroBackupAuditor) auditInFlightTransfers(ctx context.Context,
 // the kind's series and stops quietly.
 func (a *veleroBackupAuditor) auditWedgedTransferKind(ctx context.Context,
 	gvr schema.GroupVersionResource, kind string,
-	gauge *prometheus.GaugeVec, seen *state.GaugeLedger[pausedKey]) error {
+	gauge *prometheus.GaugeVec, seen *state.GaugeLedger[pausedKey],
+	agentCache *veleroAgentPodCache) error {
 
 	seen.Begin() // drop any aborted sweep's leftover emissions
 	log := logf.FromContext(ctx)
@@ -142,7 +144,7 @@ func (a *veleroBackupAuditor) auditWedgedTransferKind(ctx context.Context,
 			if a.pvbHealed.CooledDown(coolKey, veleroPVBCleanupCooldown, now) {
 				continue
 			}
-			acted, bounced := a.cleanWedgedTransfer(ctx, gvr, obj, since, now, kind)
+			acted, bounced := a.cleanWedgedTransferCached(ctx, gvr, obj, since, now, kind, agentCache)
 			if acted {
 				cleaned++
 				// The cooldown exists to rate-limit the node-agent pod
@@ -269,8 +271,14 @@ func inFlightSince(u *unstructured.Unstructured) time.Time {
 func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 	gvr schema.GroupVersionResource, obj *unstructured.Unstructured,
 	objStart, now time.Time, kind string) (bool, bool) {
+	return a.cleanWedgedTransferCached(ctx, gvr, obj, objStart, now, kind, nil)
+}
+
+func (a *veleroBackupAuditor) cleanWedgedTransferCached(ctx context.Context,
+	gvr schema.GroupVersionResource, obj *unstructured.Unstructured,
+	objStart, now time.Time, kind string, agentCache *veleroAgentPodCache) (bool, bool) {
 	log := logf.FromContext(ctx)
-	agent, err := a.pvbAgentPod(ctx, obj)
+	agent, err := a.pvbAgentPod(ctx, obj, agentCache)
 	if err != nil {
 		log.Error(err, "transfer agent pod lookup failed — cleanup skipped",
 			"kind", kind, "object", obj.GetNamespace()+"/"+obj.GetName())
@@ -396,16 +404,37 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 // failed (namespace absent / API down) — the caller skips the
 // cleanup, it is never wedge evidence. nil,nil means "no agent pod
 // found" which IS wedge evidence.
+type veleroAgentPodCache struct {
+	loaded bool
+	pods   []corev1.Pod
+	err    error
+}
+
 func (a *veleroBackupAuditor) pvbAgentPod(ctx context.Context,
-	pvb *unstructured.Unstructured) (*corev1.Pod, error) {
+	pvb *unstructured.Unstructured, cache *veleroAgentPodCache) (*corev1.Pod, error) {
 	node := pvbNode(pvb)
 	if node == "" {
 		return nil, nil
 	}
-	pods, err := kube.ListAll(ctx, metav1.ListOptions{
-		FieldSelector: "spec.nodeName=" + node,
-		Limit:         kube.DefaultListPageSize,
-	}, kube.Pods(a.cs, a.veleroInstallNS()))
+	var (
+		pods []corev1.Pod
+		err  error
+	)
+	if cache != nil {
+		if !cache.loaded {
+			cache.pods, cache.err = kube.ListAll(ctx, metav1.ListOptions{
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			}, kube.Pods(a.cs, a.veleroInstallNS()))
+			cache.loaded = true
+		}
+		pods, err = cache.pods, cache.err
+	} else {
+		pods, err = kube.ListAll(ctx, metav1.ListOptions{
+			FieldSelector: "spec.nodeName=" + node,
+			Limit:         kube.DefaultListPageSize,
+		}, kube.Pods(a.cs, a.veleroInstallNS()))
+	}
 	if err != nil {
 		return nil, err
 	}

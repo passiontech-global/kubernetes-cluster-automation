@@ -146,7 +146,7 @@ type HCPGuardianCheck struct {
 // all NODE_AUTOMATION_K0SMOTRON_HCP_* env knobs once.
 func NewHCPGuardianCheck(d *probefw.Deps) probefw.Check {
 	nsCSV := envx.Getenv("NODE_AUTOMATION_K0SMOTRON_HCP_NAMESPACES", "")
-	nsSet := parseCommaNamespaceSet(nsCSV)
+	nsSet := envx.ParseCommaSet(nsCSV)
 	logEnabled := envx.Gate("NODE_AUTOMATION_K0SMOTRON_HCP_LOG_TAIL_ENABLED", true)
 	wedgeCycles := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_WEDGE_CYCLES", defaultWedgeCycles, 1)
 	healCooldown := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_HEAL_COOLDOWN", defaultHealCooldown)
@@ -165,23 +165,6 @@ func NewHCPGuardianCheck(d *probefw.Deps) probefw.Check {
 		logCursor:        map[types.UID]time.Time{},
 		clusterClient:    map[string]cachedClusterClient{},
 	}
-}
-
-func parseCommaNamespaceSet(raw string) map[string]bool {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	set := map[string]bool{}
-	for part := range strings.SplitSeq(raw, ",") {
-		ns := strings.TrimSpace(part)
-		if ns != "" {
-			set[ns] = true
-		}
-	}
-	if len(set) == 0 {
-		return nil
-	}
-	return set
 }
 
 func (c *HCPGuardianCheck) matchesNamespace(ns string) bool {

@@ -143,55 +143,7 @@ func (r envDriftRefs) allSecrets() []string {
 }
 
 func collectEnvDriftRefs(podSpec *corev1.PodSpec) envDriftRefs {
-	var refs envDriftRefs
-	wholeCMSeen := map[string]bool{}
-	wholeSecSeen := map[string]bool{}
-	cmKeySeen := map[envKeyRef]bool{}
-	secKeySeen := map[envKeyRef]bool{}
-
-	scanContainer := func(c corev1.Container) {
-		for _, ef := range c.EnvFrom {
-			if ef.ConfigMapRef != nil && ef.ConfigMapRef.Name != "" {
-				if !wholeCMSeen[ef.ConfigMapRef.Name] {
-					wholeCMSeen[ef.ConfigMapRef.Name] = true
-					refs.wholeCMs = append(refs.wholeCMs, ef.ConfigMapRef.Name)
-				}
-			}
-			if ef.SecretRef != nil && ef.SecretRef.Name != "" {
-				if !wholeSecSeen[ef.SecretRef.Name] {
-					wholeSecSeen[ef.SecretRef.Name] = true
-					refs.wholeSecs = append(refs.wholeSecs, ef.SecretRef.Name)
-				}
-			}
-		}
-		for _, e := range c.Env {
-			if e.ValueFrom == nil {
-				continue
-			}
-			if r := e.ValueFrom.ConfigMapKeyRef; r != nil && r.Name != "" && r.Key != "" {
-				kr := envKeyRef{name: r.Name, key: r.Key}
-				if !cmKeySeen[kr] {
-					cmKeySeen[kr] = true
-					refs.cmKeys = append(refs.cmKeys, kr)
-				}
-			}
-			if r := e.ValueFrom.SecretKeyRef; r != nil && r.Name != "" && r.Key != "" {
-				kr := envKeyRef{name: r.Name, key: r.Key}
-				if !secKeySeen[kr] {
-					secKeySeen[kr] = true
-					refs.secKeys = append(refs.secKeys, kr)
-				}
-			}
-		}
-	}
-
-	for _, c := range podSpec.InitContainers {
-		scanContainer(c)
-	}
-	for _, c := range podSpec.Containers {
-		scanContainer(c)
-	}
-	return refs
+	return indexPodSpecRefs(podSpec).env
 }
 
 func envWorkloadUsesForbiddenSecret(w envDriftWorkload, refs envDriftRefs, forbiddenSecs map[string]bool) bool {
@@ -239,7 +191,7 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 	}
 	var active []activeItem
 	for _, w := range workloads {
-		refs := collectEnvDriftRefs(w.podSpec)
+		refs := w.refs.env
 		if refs.empty() {
 			continue
 		}
@@ -344,7 +296,7 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		rep.Flag(envSecretConfigDriftGauge, key, []string{w.ns, w.name, w.kind})
 		rep.Find(key)
 
-		if p.envDriftHealEligible(w) {
+		if p.envDriftHealEligible(ctx, w) {
 			mayPatch := reloads < envDriftMaxReloadsPerScan
 			resolved, spent := p.reloadEnvWorkload(ctx, log, w, pods, freshSince, now, mayPatch)
 			if spent {

@@ -7,7 +7,6 @@ package certmanagerreaper
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 type issuerBrakeVerdict struct {
@@ -119,15 +119,7 @@ func (r *certManagerReaper) issuerPaused(ctx context.Context, cert *unstructured
 }
 
 func hasACMERateLimitSignal(s string) bool {
-	if s == "" {
-		return false
-	}
-	ls := strings.ToLower(s)
-	return strings.Contains(ls, "429") ||
-		strings.Contains(ls, "ratelimit") ||
-		strings.Contains(ls, "rate limit") ||
-		strings.Contains(ls, "rate-limit") ||
-		strings.Contains(ls, "too many requests")
+	return httpx.IsRateLimitMessage(s)
 }
 
 func objectHasACMERateLimit(u *unstructured.Unstructured) bool {

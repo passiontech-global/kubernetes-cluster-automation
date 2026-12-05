@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
 
 const defaultNegativeDetectTTL = 2 * time.Minute
@@ -28,10 +29,15 @@ type negCacheKey struct {
 	client *http.Client
 }
 
-type resolveFlight struct {
-	done     chan struct{}
+type resolveOutcome struct {
 	endpoint string
 	ok       bool
+}
+
+type resolveSlot struct {
+	sf    ledger.Singleflight[resolveOutcome]
+	refs  int
+	epoch uint64
 }
 
 // EndpointResolver resolves a /api/v1/query URL from either explicit
@@ -50,8 +56,9 @@ type EndpointResolver struct {
 	DetectFn         func(ctx context.Context, httpClient *http.Client, mode ObsBackendMode) (ObsTarget, bool)
 
 	mu       sync.Mutex
+	epoch    uint64
 	negUntil map[negCacheKey]time.Time
-	flights  map[negCacheKey]*resolveFlight
+	flights  map[negCacheKey]*resolveSlot
 }
 
 // NewEndpointResolverFromEnv resolves HEALTH_PROMETHEUS_QUERY_URL,
@@ -136,83 +143,66 @@ func (r *EndpointResolver) Resolve(ctx context.Context, httpClient *http.Client)
 			delete(r.negUntil, key)
 		}
 	}
-	f := r.flights[key]
-	if f == nil {
-		f = &resolveFlight{done: make(chan struct{})}
+	slot := r.flights[key]
+	if slot == nil {
+		slot = &resolveSlot{epoch: r.epoch}
 		if r.flights == nil {
-			r.flights = map[negCacheKey]*resolveFlight{}
+			r.flights = map[negCacheKey]*resolveSlot{}
 		}
-		r.flights[key] = f
-		flightCtx := context.Background()
-		if ctx != nil {
-			flightCtx = context.WithoutCancel(ctx)
-		}
-		go r.runResolveFlight(flightCtx, key, httpClient, mode, ttl, nowFn, detect, f)
+		r.flights[key] = slot
 	}
+	slot.refs++
 	r.mu.Unlock()
 
-	if ctx != nil {
-		select {
-		case <-f.done:
-		case <-ctx.Done():
-			return "", false
-		}
-	} else {
-		<-f.done
-	}
-	return f.endpoint, f.ok
-}
-
-func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey, httpClient *http.Client,
-	mode ObsBackendMode, ttl time.Duration, nowFn func() time.Time,
-	detect func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool), f *resolveFlight) {
-	settled := false
 	defer func() {
-		if rec := recover(); rec != nil {
-			logf.FromContext(ctx).Error(
-				fmt.Errorf("panic: %v\n%s", rec, debug.Stack()),
-				"observability endpoint resolve panicked",
-				"mode", mode,
-			)
-			r.mu.Lock()
-			if r.flights[key] == f {
-				delete(r.flights, key)
-			}
-			if !settled {
-				f.endpoint, f.ok = "", false
-				close(f.done)
-				settled = true
-			}
-			r.mu.Unlock()
+		r.mu.Lock()
+		slot.refs--
+		if slot.refs == 0 && r.flights[key] == slot {
+			delete(r.flights, key)
 		}
+		r.mu.Unlock()
 	}()
 
-	target, detected := detect(ctx, httpClient, mode)
-	ep := ""
-	ok := detected && target.QueryURL != ""
-	if ok {
-		ep = target.QueryURL
+	flightCtx := ctx
+	if flightCtx == nil {
+		flightCtx = context.Background()
 	}
-
-	now := nowFn()
-	r.mu.Lock()
-	if r.flights[key] == f {
-		delete(r.flights, key)
-		if ok {
-			delete(r.negUntil, key)
-		} else if ttl > 0 {
-			if r.negUntil == nil {
-				r.negUntil = map[negCacheKey]time.Time{}
+	out, err := slot.sf.Do(flightCtx, func(fctx context.Context) (res resolveOutcome, _ error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				logf.FromContext(fctx).Error(
+					fmt.Errorf("panic: %v\n%s", rec, debug.Stack()),
+					"observability endpoint resolve panicked",
+					"mode", mode,
+				)
 			}
-			r.pruneNegCacheLocked(now, ttl)
-			r.negUntil[key] = now.Add(ttl)
-		}
-	}
-	r.mu.Unlock()
+		}()
 
-	f.endpoint, f.ok = ep, ok
-	close(f.done)
-	settled = true
+		target, detected := detect(fctx, httpClient, mode)
+		if detected && target.QueryURL != "" {
+			res = resolveOutcome{endpoint: target.QueryURL, ok: true}
+		}
+
+		now := nowFn()
+		r.mu.Lock()
+		if r.epoch == slot.epoch {
+			if res.ok {
+				delete(r.negUntil, key)
+			} else if ttl > 0 {
+				if r.negUntil == nil {
+					r.negUntil = map[negCacheKey]time.Time{}
+				}
+				r.pruneNegCacheLocked(now, ttl)
+				r.negUntil[key] = now.Add(ttl)
+			}
+		}
+		r.mu.Unlock()
+		return res, nil
+	})
+	if err != nil {
+		return "", false
+	}
+	return out.endpoint, out.ok
 }
 
 func (r *EndpointResolver) pruneNegCacheLocked(now time.Time, ttl time.Duration) {
@@ -242,6 +232,7 @@ func (r *EndpointResolver) Invalidate() {
 		return
 	}
 	r.mu.Lock()
+	r.epoch++
 	clear(r.negUntil)
 	clear(r.flights)
 	r.mu.Unlock()

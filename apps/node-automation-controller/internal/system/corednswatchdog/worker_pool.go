@@ -7,11 +7,13 @@
 package corednswatchdog
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"runtime/debug"
-	"sync"
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 // boundedForEach runs visit(i) for every index in [0, len(n)) with at
@@ -23,22 +25,21 @@ func boundedForEach(n []string, visit func(i int)) {
 	if len(n) == 0 {
 		return
 	}
-	sem := make(chan struct{}, probePoolSize)
-	var wg sync.WaitGroup
-	for i := range n {
-		sem <- struct{}{} // blocks while probePoolSize probes are in flight
-		wg.Go(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logf.Log.WithName("coredns-stale-watchdog").Error(
-						fmt.Errorf("worker panic: %v", r),
-						"corednswatchdog probe worker panicked",
-						"index", i, "stack", string(debug.Stack()))
-				}
-				<-sem
-			}()
-			visit(i)
-		})
+	indices := make([]int, len(n))
+	for i := range indices {
+		indices[i] = i
 	}
-	wg.Wait()
+	outcomes := poolx.RunBounded(context.Background(), probePoolSize, indices, func(_ context.Context, idx int) error {
+		visit(idx)
+		return nil
+	})
+	for i, err := range outcomes {
+		var pe *poolx.PanicError
+		if errors.As(err, &pe) {
+			logf.Log.WithName("coredns-stale-watchdog").Error(
+				fmt.Errorf("worker panic: %v", pe.Value),
+				"corednswatchdog probe worker panicked",
+				"index", i, "stack", string(pe.Stack))
+		}
+	}
 }

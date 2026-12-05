@@ -68,11 +68,12 @@ type failClosedHook struct {
 }
 
 type nsWorkloads struct {
-	deps []appsv1.Deployment
-	dss  []appsv1.DaemonSet
-	pdbs []policyv1.PodDisruptionBudget
-	err  error
-	skip bool
+	deps         []appsv1.Deployment
+	dss          []appsv1.DaemonSet
+	pdbs         []policyv1.PodDisruptionBudget
+	pdbSelectors []labels.Selector
+	err          error
+	skip         bool
 }
 
 // Sweep audits Deployments and DaemonSets backing all fail-closed
@@ -142,9 +143,8 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		if !seenSvc[sk] {
 			seenSvc[sk] = true
 			if _, ok := svcByKey[sk]; !ok {
-				svc, err := g.CS.CoreV1().Services(h.svcNS).Get(ctx, h.svcName, metav1.GetOptions{})
-				if err != nil {
-					if !apierrors.IsNotFound(err) {
+				if snap.ServiceGetErrs != nil {
+					if err, failed := snap.ServiceGetErrs[sk]; failed {
 						svcErrNS[h.svcNS] = true
 						// Ensure namespaces whose sole webhook Service failed
 						// Get still enter nsList and carry their series forward (M17).
@@ -154,7 +154,18 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 						}
 					}
 				} else {
-					svcByKey[sk] = svc
+					svc, err := g.CS.CoreV1().Services(h.svcNS).Get(ctx, h.svcName, metav1.GetOptions{})
+					if err != nil {
+						if !apierrors.IsNotFound(err) {
+							svcErrNS[h.svcNS] = true
+							targetNS[h.svcNS] = true
+							if !apierrors.IsForbidden(err) {
+								errs = append(errs, fmt.Errorf("get webhook service %s: %w", sk, err))
+							}
+						}
+					} else {
+						svcByKey[sk] = svc
+					}
 				}
 			}
 		}
@@ -210,6 +221,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		nw.deps = deps
 		nw.dss = dss
 		nw.pdbs = pdbs
+		nw.pdbSelectors = compilePDBSelectors(pdbs)
 		workloadsByNS[ns] = nw
 	}
 
@@ -230,7 +242,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 			if dep.DeletionTimestamp != nil || !sel.Matches(labels.Set(dep.Spec.Template.Labels)) {
 				continue
 			}
-			reasons := deploymentPostureRisks(dep, nw.pdbs)
+			reasons := deploymentPostureRisks(dep, nw.pdbSelectors)
 			s.recordRisks(ctx, g, now, h.webhook, dep.Namespace, "Deployment", dep.Name, dep.UID, reasons)
 		}
 		for i := range nw.dss {
@@ -349,7 +361,7 @@ func (s *Sweeper) recordRisks(ctx context.Context, g *guardstate.Guard, now time
 	log.Info("EVENT: WebhookRolloutPostureRisk", "webhook", webhook, "workload", ns+"/"+workload, "reasons", reasons)
 }
 
-func deploymentPostureRisks(dep *appsv1.Deployment, pdbs []policyv1.PodDisruptionBudget) []string {
+func deploymentPostureRisks(dep *appsv1.Deployment, pdbSelectors []labels.Selector) []string {
 	var reasons []string
 	replicas := int32(1)
 	if dep.Spec.Replicas != nil {
@@ -361,7 +373,7 @@ func deploymentPostureRisks(dep *appsv1.Deployment, pdbs []policyv1.PodDisruptio
 	if !hasWebhookPreStop(dep.Spec.Template.Spec) {
 		reasons = append(reasons, reasonMissingPreStop)
 	}
-	if !hasCoveringPDB(dep.Spec.Template.Labels, pdbs) {
+	if !hasCoveringPDB(dep.Spec.Template.Labels, pdbSelectors) {
 		reasons = append(reasons, reasonMissingPDB)
 	}
 	if replicas >= 2 && !hasSpreadOrAntiAffinity(dep.Spec.Template.Spec) {
@@ -401,20 +413,26 @@ func hasWebhookPreStop(spec corev1.PodSpec) bool {
 	return false
 }
 
-func hasCoveringPDB(podLabels map[string]string, pdbs []policyv1.PodDisruptionBudget) bool {
-	if len(pdbs) == 0 {
-		return false
-	}
-	lset := labels.Set(podLabels)
+func compilePDBSelectors(pdbs []policyv1.PodDisruptionBudget) []labels.Selector {
+	var selectors []labels.Selector
 	for i := range pdbs {
 		pdb := &pdbs[i]
 		if pdb.DeletionTimestamp != nil || pdb.Spec.Selector == nil {
 			continue
 		}
-		sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
-		if err != nil {
-			continue
+		if sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector); err == nil {
+			selectors = append(selectors, sel)
 		}
+	}
+	return selectors
+}
+
+func hasCoveringPDB(podLabels map[string]string, selectors []labels.Selector) bool {
+	if len(selectors) == 0 {
+		return false
+	}
+	lset := labels.Set(podLabels)
+	for _, sel := range selectors {
 		if sel.Matches(lset) {
 			return true
 		}

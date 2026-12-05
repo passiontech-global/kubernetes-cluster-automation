@@ -20,10 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime/debug"
 	"strconv"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -37,6 +34,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/poolx"
 )
 
 const (
@@ -431,42 +429,31 @@ func (a *certDriftAuditor) cachedTLSSecretMeta() map[secretMetricKey]tlsSecretMe
 }
 
 func runProbePool(ctx context.Context, prober liveCertProber, targets []liveProbeTarget) {
-	var next atomic.Int64
-	workers := min(liveProbeWorkers, len(targets))
-	log := logf.FromContext(ctx)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				idx := int(next.Add(1) - 1)
-				if idx >= len(targets) {
-					return
-				}
-				probeTargetSafe(ctx, log, prober, &targets[idx])
-			}
-		}()
+	if len(targets) == 0 {
+		return
 	}
-	wg.Wait()
-}
-
-func probeTargetSafe(ctx context.Context, log logr.Logger, prober liveCertProber, t *liveProbeTarget) {
-	defer func() {
-		if r := recover(); r != nil {
-			err := fmt.Errorf("live TLS probe panic: %v", r)
-			log.Error(err, "live TLS probe worker panicked",
+	ptrs := make([]*liveProbeTarget, len(targets))
+	for i := range targets {
+		ptrs[i] = &targets[i]
+	}
+	log := logf.FromContext(ctx)
+	outcomes := poolx.RunBounded(ctx, liveProbeWorkers, ptrs, func(wctx context.Context, t *liveProbeTarget) error {
+		addr := net.JoinHostPort(t.ip, strconv.Itoa(int(t.port)))
+		t.servedCert, t.probeErr = prober(wctx, addr, t.serverName)
+		return nil
+	})
+	for i, err := range outcomes {
+		var pe *poolx.PanicError
+		if errors.As(err, &pe) {
+			t := &targets[i]
+			perr := fmt.Errorf("live TLS probe panic: %v", pe.Value)
+			log.Error(perr, "live TLS probe worker panicked",
 				"service", t.svc.Namespace+"/"+t.svc.Name,
 				"ip", t.ip, "port", t.port,
-				"stack", string(debug.Stack()))
-			t.probeErr = err
+				"stack", string(pe.Stack))
+			t.probeErr = perr
 		}
-	}()
-	addr := net.JoinHostPort(t.ip, strconv.Itoa(int(t.port)))
-	t.servedCert, t.probeErr = prober(ctx, addr, t.serverName)
+	}
 }
 
 func (a *certDriftAuditor) emitLiveDriftEvent(ctx context.Context, t *liveProbeTarget, servedSerial string, now time.Time) {
