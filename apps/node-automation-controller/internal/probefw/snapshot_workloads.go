@@ -259,3 +259,22 @@ func (d *Deps) AllCSIStorageCapacities(ctx context.Context) ([]storagev1.CSIStor
 			})
 	})
 }
+
+// AllCSIDrivers is the storage.k8s.io/v1 CSIDriver census across the cluster,
+// memoized once per sweep. Read-only.
+func (d *Deps) AllCSIDrivers(ctx context.Context) ([]storagev1.CSIDriver, error) {
+	s := sweepSnap(ctx)
+	return s.csiDrivers.get(ctx, func(bool) ([]storagev1.CSIDriver, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]storagev1.CSIDriver, string, error) {
+				page, err := d.CS.StorageV1().CSIDrivers().List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}

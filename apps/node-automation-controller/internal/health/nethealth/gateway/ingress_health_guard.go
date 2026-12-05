@@ -39,11 +39,16 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
 	// CheckNameIngressHealthGuard is the registry check name for ingress-health-guard.
 	CheckNameIngressHealthGuard = "ingress-health-guard"
+
+	// EnvIngressTLSDriftHealEnabled gates opt-in controller pod eviction when
+	// live TLS serving certs drift from Secrets while reload is healthy.
+	EnvIngressTLSDriftHealEnabled = "NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED"
 
 	ingressTLSCertExpiringWindow = 14 * 24 * time.Hour
 	ingressConfigReloadMinAge    = 5 * time.Minute
@@ -61,13 +66,20 @@ const (
 	ingressNginxReloadFailQuery = `nginx_ingress_controller_config_last_reload_successful == 0`
 )
 
-var ingressUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_ingress_unhealthy",
-	Help: "1 while a networking.k8s.io/v1 Ingress has invalid/expiring TLS, zero-endpoint backend Service, or sustained nginx config reload failure.",
-}, []string{"namespace", "ingress", "reason"})
+var (
+	ingressUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_ingress_unhealthy",
+		Help: "1 while a networking.k8s.io/v1 Ingress has invalid/expiring TLS, zero-endpoint backend Service, or sustained nginx config reload failure.",
+	}, []string{"namespace", "ingress", "reason"})
+
+	ingressTLSServingDriftGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_ingress_tls_serving_drift",
+		Help: "1 while an Ingress or Gateway live TLS listener serves a fake default certificate or a stale certificate older than its Kubernetes TLS Secret.",
+	}, []string{"namespace", "ingress", "host", "reason"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(ingressUnhealthyGauge)
+	ctrlmetrics.Registry.MustRegister(ingressUnhealthyGauge, ingressTLSServingDriftGauge)
 }
 
 type ingressSecretVerdict struct {
@@ -76,6 +88,7 @@ type ingressSecretVerdict struct {
 	valid           bool
 	hasExpiry       bool
 	notAfter        time.Time
+	leafCert        *x509.Certificate
 	detail          string
 }
 
@@ -88,40 +101,68 @@ type ingressWorkload struct {
 type ingressHealthGuardCheck struct {
 	*probefw.Deps
 
-	emitted       state.GaugeLedger[string]
-	reloadSince   state.FirstSeenLedger
-	eventCooldown state.CooldownSet
-	secretCache   map[types.NamespacedName]ingressSecretVerdict
+	tlsDriftHealEnabled bool
+	tlsDialFn           ingressTLSDialFunc
+
+	emitted              state.GaugeLedger[string]
+	tlsDriftEmitted      state.GaugeLedger[string]
+	reloadSince          state.FirstSeenLedger
+	tlsDriftStreak       state.StreakLedger
+	eventCooldown        state.CooldownSet
+	tlsHealCooldown      state.CooldownSet
+	secretCache          map[types.NamespacedName]ingressSecretVerdict
+	tlsDriftCadence      probefw.HeavyCadence
+	lastTLSDriftFindings []ingressTLSDriftFinding
 }
 
-// NewIngressHealthGuardCheck builds the detect-only, presence-gated
-// ingress-health-guard check.
+// NewIngressHealthGuardCheck builds the presence-gated ingress-health-guard check,
+// resolving NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED (default false) once
+// at construction.
 func NewIngressHealthGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ingressHealthGuardCheck{Deps: d}
+	return &ingressHealthGuardCheck{
+		Deps:                d,
+		tlsDriftHealEnabled: envx.Gate(EnvIngressTLSDriftHealEnabled, false),
+		tlsDriftCadence: probefw.HeavyCadence{
+			Interval:   ingressTLSDriftInterval,
+			StaggerKey: CheckNameIngressHealthGuard + "-tls-drift",
+		},
+	}
 }
 
 func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.eventCooldown.PruneExpired(now, ingressEventCooldown)
+	p.tlsHealCooldown.PruneExpired(now, ingressTLSDriftHealCooldown)
 
-	var rep probefw.SweepReport
+	var rep, tlsDriftRep probefw.SweepReport
 	ings, err := p.AllIngresses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			rep.CarryLedger(&p.emitted, "ingress list skipped")
+			tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list skipped", &rep, nil)
+			tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
 			return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
 				"ingress unhealthy: ", ", ")
 		}
 		rep.CarryLedger(&p.emitted, "ingress list error")
+		tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list error", &rep, nil)
+		tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
 		rep.InfraErr(fmt.Errorf("list ingresses: %w", err))
 		return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
 			"ingress unhealthy: ", ", ")
 	}
 
-	if len(ings) == 0 {
+	gws, gwAvail, gwBlocked := p.listOptionalGateways(ctx, log, &tlsDriftRep, &rep)
+	if len(ings) == 0 && (!gwAvail || len(gws) == 0) {
 		p.reloadSince.Prune(func(string) bool { return false })
+		p.tlsDriftStreak.Prune(func(string) bool { return false })
+		p.lastTLSDriftFindings = nil
 		clear(p.secretCache)
+		if gwBlocked {
+			tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "gateway list skipped", &rep, nil)
+		}
+		tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
 			"ingress unhealthy: ", ", ")
 	}
@@ -168,14 +209,17 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	secretVerdicts := map[types.NamespacedName]ingressSecretVerdict{}
 	for i := range sortedIngs {
 		ing := &sortedIngs[i]
 		if ing.DeletionTimestamp != nil {
 			continue
 		}
-		p.auditIngressTLS(ctx, now, ing, seenSecrets, &rep, em)
+		p.auditIngressTLS(ctx, now, ing, seenSecrets, secretVerdicts, &rep, em)
 		p.auditIngressBackends(ctx, log, ing, svcByKey, svcErr, readyBySvc, esErr, workloadsByNS, workloadsLoaded, &rep, em)
 	}
+
+	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &rep, em)
 
 	for k := range p.secretCache {
 		if !seenSecrets[k] {
@@ -183,8 +227,11 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	p.auditNginxConfigReload(ctx, log, now, &rep, em)
+	if len(ings) > 0 {
+		p.auditNginxConfigReload(ctx, log, now, &rep, em)
+	}
 
+	tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
 		"ingress unhealthy: ", ", ")
 }
@@ -194,6 +241,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 	now time.Time,
 	ing *networkingv1.Ingress,
 	seenSecrets map[types.NamespacedName]bool,
+	secretVerdicts map[types.NamespacedName]ingressSecretVerdict,
 	rep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) {
@@ -230,6 +278,9 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 			continue
 		}
 		verdict := p.evalIngressTLSSecret(secNN, sec)
+		if secretVerdicts != nil {
+			secretVerdicts[secNN] = verdict
+		}
 		if !verdict.valid {
 			tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s invalid: %s", ns, secretName, verdict.detail))
 			continue
@@ -318,6 +369,7 @@ func validateTLSSecretPEM(sec *corev1.Secret) ingressSecretVerdict {
 	}
 
 	var earliest time.Time
+	var leafCert *x509.Certificate
 	hasCert := false
 	rest := crtBytes
 	for len(rest) > 0 {
@@ -334,6 +386,9 @@ func validateTLSSecretPEM(sec *corev1.Secret) ingressSecretVerdict {
 			out.detail = fmt.Sprintf("invalid X.509 certificate in tls.crt: %v", err)
 			return out
 		}
+		if leafCert == nil {
+			leafCert = cert
+		}
 		if !hasCert || cert.NotAfter.Before(earliest) {
 			earliest = cert.NotAfter
 			hasCert = true
@@ -346,6 +401,7 @@ func validateTLSSecretPEM(sec *corev1.Secret) ingressSecretVerdict {
 	out.valid = true
 	out.hasExpiry = true
 	out.notAfter = earliest
+	out.leafCert = leafCert
 	return out
 }
 

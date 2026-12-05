@@ -106,6 +106,23 @@ const (
 	// stops new pod churn from pushing containerd into EMFILE.
 	nodeDaemonFDPressureCordonAge = 5 * time.Minute
 
+	// kubelet-checkpoint-mismatch-precordon (P1-1) — KubeletCheckpointMismatch
+	// gets a 5-minute fuse: gives node-host-agent time to heal safe nodes
+	// without Guaranteed pods before pre-cordoning nodes with live Guaranteed
+	// workloads that require controlled drain.
+	nodeKubeletCheckpointMismatchCordonAge = 5 * time.Minute
+
+	// xfs-fragmentation-precordon (P2-1) — XFSFragmentationPressure gets a
+	// 15-minute fuse: severe XFS free-space fragmentation triggers phantom
+	// ENOSPC despite free blocks/inodes, so pre-cordoning keeps new pods off
+	// while preemptive image/log cleanup reclaims contiguous extents.
+	nodeXFSFragmentationCordonAge = 15 * time.Minute
+
+	// Local condition types defined here rather than libs/hostkit/nodecond
+	// because libs/hostkit is outside Wave 6 module ownership.
+	condKubeletCheckpointMismatch = corev1.NodeConditionType("KubeletCheckpointMismatch")
+	condXFSFragmentationPressure  = corev1.NodeConditionType("XFSFragmentationPressure")
+
 	// nodeHangCondHeartbeatMaxAge is how old a condition's
 	// lastHeartbeatTime may be before the value stops being cordon
 	// evidence: the writer (nodereporter refreshes it every ~2m on
@@ -174,6 +191,11 @@ var nodeStorageFabricConds = kube.CondTypes(nodecond.StorageFabricPreCordonNames
 // nodeOverloadedConds is the sustained PSI load latch on its own
 // 15-minute fuse (nodecond.NodeOverloadedPreCordonNames).
 var nodeOverloadedConds = kube.CondTypes(nodecond.NodeOverloadedPreCordonNames)
+
+var (
+	nodeKubeletCheckpointMismatchConds = []corev1.NodeConditionType{condKubeletCheckpointMismatch}
+	nodeXFSFragmentationConds          = []corev1.NodeConditionType{condXFSFragmentationPressure}
+)
 
 var (
 	// node-hang-precordon — worker nodes patched spec.unschedulable after a
@@ -273,6 +295,8 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 		{nodeThinPoolConds, nodeThinPoolCordonAge, false, false},
 		{nodeStorageFabricConds, nodeStorageFabricCordonAge, ignoreStorageFabric, false},
 		{nodeOverloadedConds, nodeOverloadedCordonAge, ignoreNodeOverloaded, false},
+		{nodeKubeletCheckpointMismatchConds, nodeKubeletCheckpointMismatchCordonAge, false, false},
+		{nodeXFSFragmentationConds, nodeXFSFragmentationCordonAge, false, false},
 	}
 	for _, b := range bands {
 		if b.skip {
@@ -306,6 +330,8 @@ func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloa
 		{nodeThinPoolConds, false, false},
 		{nodeStorageFabricConds, ignoreStorageFabric, false},
 		{nodeOverloadedConds, ignoreNodeOverloaded, false},
+		{nodeKubeletCheckpointMismatchConds, false, false},
+		{nodeXFSFragmentationConds, false, false},
 	}
 	for _, b := range bands {
 		if b.skip {
@@ -514,6 +540,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			Obj:    obj,
 			Action: "node-hang-uncordon",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
@@ -575,6 +602,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			Obj:    obj,
 			Action: "node-hang-clear-stale-stamp",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
@@ -683,6 +711,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			Obj:    target,
 			Action: "node-hang-precordon",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})

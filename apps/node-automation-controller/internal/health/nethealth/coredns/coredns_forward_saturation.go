@@ -68,6 +68,10 @@ type coreDNSForwardSaturationCheck struct {
 	corefileEmitted state.GaugeLedger[string]
 	// corefileEventCooldown dedupes CoreDNSCorefileRisk events (6h).
 	corefileEventCooldown state.CooldownSet
+	// conntrackAAAAEmitted tracks node_automation_coredns_conntrack_aaaa_posture_risk series.
+	conntrackAAAAEmitted state.GaugeLedger[string]
+	// conntrackEventCooldown dedupes DNSConntrackAAAARaceRisk events (6h).
+	conntrackEventCooldown state.CooldownSet
 	// boostReplicas is COREDNS_SATURATION_BOOST_REPLICAS resolved
 	// at construction — the SAME knob the coredns-patcher reads,
 	// so the check's one-shot bump and the patcher's steady-state
@@ -124,7 +128,8 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 	p.eventHealed.PruneExpired(now, coreDNSFwdSatEventCooldown)
 	p.ndotsEventCooldown.PruneExpired(now, coreDNSNdotsEventCooldown)
 	p.corefileEventCooldown.PruneExpired(now, coreDNSCorefileEventCool)
-	var rep, corefileRep probefw.SweepReport
+	p.conntrackEventCooldown.PruneExpired(now, coreDNSConntrackEventCooldown)
+	var rep, corefileRep, conntrackAAAARep probefw.SweepReport
 
 	p.auditCorefilePosture(ctx, log, now, &rep, &corefileRep)
 
@@ -133,12 +138,14 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 			{Name: "rejects", Query: coreDNSFwdSatRejectsQuery, Optional: true},
 			{Name: "nxdomain_ratio", Query: coreDNSNXDOMAINRatioQuery, Optional: true},
 			{Name: "qps", Query: coreDNSQPSQuery, Optional: true},
+			{Name: "conntrack_insert_failed", Query: coreDNSConntrackInsertFailedQuery, Optional: true},
 		},
 		Report: &rep,
 		Ledger: &p.emitted,
 	})
 	if sw.Skipped() {
 		corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
+		conntrackAAAARep.Close(&p.conntrackAAAAEmitted, coreDNSConntrackAAAARiskGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted,
 			coreDNSForwardSaturationGauge.DeleteLabelValues,
 			"coredns forward saturation: ", ", ")
@@ -146,8 +153,10 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 
 	p.evalForwardSaturation(ctx, log, now, &rep, sw.At(0))
 	p.auditNdotsAmplification(ctx, log, now, &rep, sw.At(1), sw.At(2))
+	p.auditConntrackAAAARace(ctx, log, now, &rep, &conntrackAAAARep, sw.At(3))
 
 	corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
+	conntrackAAAARep.Close(&p.conntrackAAAAEmitted, coreDNSConntrackAAAARiskGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted,
 		coreDNSForwardSaturationGauge.DeleteLabelValues,
 		"coredns forward saturation: ", ", ")

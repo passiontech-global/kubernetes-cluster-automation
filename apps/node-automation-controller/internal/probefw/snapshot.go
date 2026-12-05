@@ -172,6 +172,7 @@ type sweepSnapshot struct {
 	priorityClasses      memo[[]schedulingv1.PriorityClass]
 	runtimeClasses       memo[[]nodev1.RuntimeClass]
 	csiNodes             memo[[]storagev1.CSINode]
+	csiDrivers           memo[[]storagev1.CSIDriver]
 	csiStorageCapacities memo[[]storagev1.CSIStorageCapacity]
 	volumeAttachments    memo[[]storagev1.VolumeAttachment]
 	secretMeta           memo[[]metav1.PartialObjectMetadata]
@@ -340,7 +341,7 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.resourceQuotas,
 		&s.hpas, &s.controllerRevisions, &s.limitRanges,
 		&s.priorityClasses, &s.runtimeClasses,
-		&s.csiNodes, &s.csiStorageCapacities, &s.volumeAttachments,
+		&s.csiNodes, &s.csiDrivers, &s.csiStorageCapacities, &s.volumeAttachments,
 		&s.secretMeta, &s.helmSecretMeta, &s.crds,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,

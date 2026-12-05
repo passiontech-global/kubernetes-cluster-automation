@@ -47,10 +47,13 @@ const (
 	csiTaintCooldown        = 30 * time.Minute
 	csiVolumePressureTaint  = "passiontech.dev/csi-volume-pressure"
 
-	orphanSTSPVCMinAge     = 7 * 24 * time.Hour
-	orphanSTSPVCCooldown   = time.Hour
-	orphanSTSPVCMaxDeletes = 10
-	annoOrphanSTSPVCGC     = "passiontech.dev/orphan-sts-pvc-gc"
+	orphanSTSPVCMinAge        = 7 * 24 * time.Hour
+	orphanSTSPVCCooldown      = time.Hour
+	orphanSTSPVCMaxDeletes    = 10
+	annoOrphanSTSPVCGC        = "passiontech.dev/orphan-sts-pvc-gc"
+	pvcFSGroupPostureMinBytes = int64(50) << 30 // 50 GiB
+	pvcPostureEventCooldown   = 6 * time.Hour
+	pvcPostureEventReason     = "FSGroupRecursiveChownRisk"
 )
 
 var (
@@ -103,6 +106,16 @@ var (
 		Name: "node_automation_pv_zone_affinity_stranded",
 		Help: "1 while a Pending Pod is stranded >=10m by a PV spec.nodeAffinity zone constraint (zone_zero_nodes, zone_all_cordoned, or node_taint_mismatch).",
 	}, []string{"namespace", "pod", "pv", "zone", "reason"})
+
+	pvcFSGroupPostureRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pvc_fsgroup_posture_risk",
+		Help: "1 while an active Deployment or StatefulSet mounts a Bound >=50GiB or ReadWriteMany PVC with securityContext.fsGroup set without fsGroupChangePolicy: OnRootMismatch.",
+	}, []string{"namespace", "kind", "name", "pvc"})
+
+	csiSELinuxMountPostureRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_csi_selinux_mount_posture_risk",
+		Help: "1 while a CSIDriver object does not set spec.seLinuxMount: true.",
+	}, []string{"driver"})
 )
 
 func init() {
@@ -117,6 +130,8 @@ func init() {
 		pvcPopulatorMissingGauge,
 		csiStorageCapacityGauge,
 		pvZoneAffinityStrandedGauge,
+		pvcFSGroupPostureRiskGauge,
+		csiSELinuxMountPostureRiskGauge,
 	)
 }
 
@@ -134,21 +149,28 @@ type pvcLifecycleGuardCheck struct {
 	orphanSTSSeen state.FirstSeenLedger
 	populatorSeen state.FirstSeenLedger
 
-	pendingEmitted      state.GaugeLedger[string]
-	fsgroupEmitted      state.GaugeLedger[string]
-	pvEmitted           state.GaugeLedger[string]
-	scDefaultEmitted    state.GaugeLedger[string]
-	rwoEmitted          state.GaugeLedger[string]
-	csiEmitted          state.GaugeLedger[string]
-	orphanSTSEmitted    state.GaugeLedger[string]
-	populatorEmitted    state.GaugeLedger[string]
-	capacityEmitted     state.GaugeLedger[string]
-	zoneAffinityEmitted state.GaugeLedger[string]
+	pendingEmitted        state.GaugeLedger[string]
+	fsgroupEmitted        state.GaugeLedger[string]
+	pvEmitted             state.GaugeLedger[string]
+	scDefaultEmitted      state.GaugeLedger[string]
+	rwoEmitted            state.GaugeLedger[string]
+	csiEmitted            state.GaugeLedger[string]
+	orphanSTSEmitted      state.GaugeLedger[string]
+	populatorEmitted      state.GaugeLedger[string]
+	capacityEmitted       state.GaugeLedger[string]
+	zoneAffinityEmitted   state.GaugeLedger[string]
+	fsgroupPostureEmitted state.GaugeLedger[string]
+	csiSELinuxEmitted     state.GaugeLedger[string]
 
-	rwoHeals       state.CooldownSet
-	csiHeals       state.CooldownSet
-	orphanSTSHeals state.CooldownSet
-	eventCooldown  state.CooldownSet
+	postureCadence        probefw.HeavyCadence
+	lastFSGroupPosture    []fsgroupPostureFinding
+	lastCSISELinuxPosture []string
+
+	rwoHeals             state.CooldownSet
+	csiHeals             state.CooldownSet
+	orphanSTSHeals       state.CooldownSet
+	eventCooldown        state.CooldownSet
+	postureEventCooldown state.CooldownSet
 }
 
 // NewPVCLifecycleGuardCheck builds the pvc-lifecycle-guard check, resolving
@@ -160,6 +182,10 @@ func NewPVCLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 		rwoHealEnabled:        envx.Gate("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", false),
 		csiTaintEnabled:       envx.Gate("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", true),
 		orphanSTSPVCGCEnabled: envx.Gate("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", false),
+		postureCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNamePVCLifecycleGuard + "-posture",
+		},
 	}
 }
 
@@ -167,11 +193,12 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, pvcExtEventCooldown)
+	c.postureEventCooldown.PruneExpired(now, pvcPostureEventCooldown)
 	c.rwoHeals.PruneExpired(now, rwoDeadlockHealCooldown)
 	c.csiHeals.PruneExpired(now, csiTaintCooldown)
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
 
-	var pendingRep, fsgroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, populatorRep, capacityRep, zoneAffinityRep, summaryRep probefw.SweepReport
+	var pendingRep, fsgroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, summaryRep probefw.SweepReport
 
 	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &summaryRep)
 	c.scanReleasedPVs(ctx, log, now, &pvRep, &summaryRep)
@@ -182,6 +209,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.scanVolumePopulators(ctx, log, now, &populatorRep, &summaryRep)
 	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, &summaryRep)
 	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, &summaryRep)
+	c.scanPostureAudit(ctx, log, now, &fsgroupPostureRep, &csiSELinuxRep, &summaryRep)
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
@@ -193,5 +221,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	populatorRep.Close(&c.populatorEmitted, pvcPopulatorMissingGauge.DeleteLabelValues)
 	capacityRep.Close(&c.capacityEmitted, csiStorageCapacityGauge.DeleteLabelValues)
 	zoneAffinityRep.Close(&c.zoneAffinityEmitted, pvZoneAffinityStrandedGauge.DeleteLabelValues)
+	fsgroupPostureRep.Close(&c.fsgroupPostureEmitted, pvcFSGroupPostureRiskGauge.DeleteLabelValues)
+	csiSELinuxRep.Close(&c.csiSELinuxEmitted, csiSELinuxMountPostureRiskGauge.DeleteLabelValues)
 	return summaryRep.Verdict("pvc lifecycle guard: ", ", ")
 }
