@@ -370,6 +370,7 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 		"SERVICE_RESULT",
 		`prev="${bin}.prev"`,
 		`cmp -s "$bin" "$prev"`,
+		`date -u +%%s`,
 	} {
 		if !strings.Contains(u, want) {
 			t.Fatalf("rendered unit missing self-rollback fragment %q:\n%s", want, u)
@@ -378,6 +379,7 @@ func TestSystemdUnitPrevRollbackGuard(t *testing.T) {
 	for _, forbidden := range []string{
 		"8091",
 		"systemctl restart --no-block",
+		"date -u +%s",
 	} {
 		if strings.Contains(u, forbidden) {
 			t.Fatalf("rendered unit must not contain %q:\n%s", forbidden, u)
@@ -400,11 +402,33 @@ func extractUnitExecCmd(t *testing.T, unit, key string) string {
 	return ""
 }
 
+func unescapeSystemdSpecifiers(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+1 < len(s) {
+			switch s[i+1] {
+			case '%':
+				b.WriteByte('%')
+				i++
+				continue
+			case 's':
+				// Mirror systemd.unit(5) %s user-shell expansion so an unescaped %s fails the test.
+				b.WriteString("/bin/sh")
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func runExtractedUnitHook(t *testing.T, hookLine, pathEnv, stampPath, serviceResult string) error {
 	t.Helper()
-	// Strip "/bin/sh " prefix and run via `sh -c '...' _ arg...` through sh -c eval
-	// using a wrapper shell so quoting in systemdExec line is preserved faithfully.
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", hookLine)
+	// Unescape systemd %% specifiers before invoking sh -c, matching systemd's Exec* behavior.
+	expanded := unescapeSystemdSpecifiers(hookLine)
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", expanded)
 	cmd.Env = []string{
 		"PATH=" + pathEnv,
 		"HUBSYNC_READY_STAMP=" + stampPath,
