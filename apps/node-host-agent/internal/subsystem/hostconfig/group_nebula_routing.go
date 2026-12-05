@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -83,12 +84,17 @@ func (c *cyc) nebulaRouting() {
 	}
 
 	var existingRules []netlinkx.Rule
+	rulesOK := true
 	if nl != nil && nl.Rules != nil {
-		if list, err := nl.Rules(); err == nil {
+		list, err := nl.Rules()
+		if err != nil {
+			rulesOK = false
+			logger().Warn("T5b: netlink rule dump failed — skipping policy rule convergence", "error", err)
+		} else {
 			existingRules = list
 		}
 	}
-	if nl != nil {
+	if nl != nil && rulesOK {
 		if !hasRuleMatching(existingRules, func(ru netlinkx.Rule) bool { return ru.Mark == 0x1000 }) {
 			ru := newIPv4Rule(1400, unix.RT_TABLE_MAIN)
 			ru.Mark = 0x1000
@@ -136,7 +142,7 @@ func (c *cyc) nebulaRouting() {
 		}
 	}
 
-	if nl != nil {
+	if nl != nil && rulesOK {
 		c.convergeNebulaPolicyRules(nl, existingRules, dev, mb, nodeIPV, pubID, markID)
 	}
 
@@ -279,7 +285,11 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 	}
 
 	if nl.RouteTablesForDev != nil && nl.RouteFlushTable != nil {
-		if tables, err := nl.RouteTablesForDev(dev); err == nil {
+		tables, err := nl.RouteTablesForDev(dev)
+		if err != nil {
+			logger().Warn("T5b: route table dump failed — skipping foreign table flush",
+				"dev", dev, "error", err)
+		} else {
 			for _, tbl := range tables {
 				if tbl != pubID && tbl != markID && !netlinkx.IsReservedRouteTable(tbl) {
 					if ferr := nl.RouteFlushTable(tbl); ferr != nil {
@@ -303,7 +313,10 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 		return
 	}
 	if nl.Rules != nil {
-		if rules, err := nl.Rules(); err == nil {
+		rules, err := nl.Rules()
+		if err != nil {
+			logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500 rule sweep", "error", err)
+		} else {
 			for _, ru := range rules {
 				if ru.Priority == 1500 && ru.Table == pubID {
 					del := newIPv4Rule(1500, pubID)
@@ -332,7 +345,10 @@ func (c *cyc) ensureIptablesMangle(chain string, matchAndTarget ...string) {
 	checkArgs := append([]string{"-w", "5", "-t", "mangle", "-C", chain}, matchAndTarget...)
 	if _, err := c.r.run(c.ctx, "iptables", checkArgs...); err != nil {
 		addArgs := append([]string{"-w", "5", "-t", "mangle", "-A", chain}, matchAndTarget...)
-		_, _ = c.r.run(c.ctx, "iptables", addArgs...)
+		if _, aerr := c.r.run(c.ctx, "iptables", addArgs...); aerr != nil {
+			logger().Warn("T5b: iptables mangle append failed",
+				"chain", chain, "error", aerr)
+		}
 	}
 }
 
@@ -341,64 +357,105 @@ func (c *cyc) ensureTCPMSSClamp(chain, iface string) {
 		"--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 }
 
+const nebnatNFTPath = "/etc/nebula-nebnat.nft"
+
 func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
 	r, ctx := c.r, c.ctx
-	_, _ = r.run(ctx, "nft", "add", "table", "ip", "nebnat")
-	_, _ = r.run(ctx, "nft", "add", "chain", "ip", "nebnat", "post",
-		"{ type nat hook postrouting priority srcnat - 11; }")
+	relays := c.t.RelayMap[c.t.MeshName]
+	if len(relays) > 0 {
+		if err := r.sysctlWriter().Write(ctx, "/proc/sys/net/ipv4/ip_forward", "1"); err != nil {
+			logger().Warn("T5b: failed to enable ip_forward for nebula relays", "error", err)
+		}
+	}
+	if _, err := r.run(ctx, "nft", "add", "table", "ip", "nebnat"); err != nil {
+		logger().Warn("T5b: nft add table ip nebnat failed", "error", err)
+		return
+	}
+	if _, err := r.run(ctx, "nft", "add", "chain", "ip", "nebnat", "post",
+		"{ type nat hook postrouting priority srcnat - 11; }"); err != nil {
+		logger().Warn("T5b: nft add chain ip nebnat post failed", "error", err)
+		return
+	}
 	out, err := r.run(ctx, "nft", "-a", "list", "chain", "ip", "nebnat", "post")
 	if err != nil {
 		logger().Warn("T5b: nft list nebnat post failed — skipping nebnat converge", "error", err)
 		return
 	}
 
-	for _, h := range nftHandlesMatching(out, "ip daddr "+mb+".0/24 return") {
-		_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", h)
+	relayIPs := make([]string, 0, len(relays))
+	for _, e := range relays {
+		relayIPs = append(relayIPs, e.IP)
 	}
-	if !strings.Contains(out, "saddr "+mb+".0/24 return") {
-		_, _ = r.run(ctx, "nft", "insert", "rule", "ip", "nebnat", "post",
-			"oifname", dev, "ip", "saddr", mb+".0/24", "return")
+	want := desiredNebnatRules(dev, pubIP, mkIP, mb, relayIPs)
+	got := parseNebnatChainRules(out)
+	if slices.Equal(got, want) {
+		return
 	}
-	oifSnat := fmt.Sprintf(`oifname %q snat to %s`, dev, pubIP)
-	deletedOifSnat := false
-	if !strings.Contains(out, "daddr "+mb+".0/24 snat") {
-		if handles := nftHandlesMatching(out, oifSnat); len(handles) > 0 {
-			_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", handles[0])
-			deletedOifSnat = true
-		}
-		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
-			"oifname", dev, "ip", "daddr", mb+".0/24", "snat", "to", mkIP)
+
+	ruleset := renderNebnatRuleset(want)
+	if _, ok := c.checkedDeploy(nebnatNFTPath, []byte(ruleset), 0o644,
+		"T5b: nebnat ruleset failed nft -c — nebnat not applied", "nft", "-c", "-f"); !ok {
+		return
 	}
-	if deletedOifSnat || !strings.Contains(out, oifSnat) {
-		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
-			"oifname", dev, "snat", "to", pubIP)
-	}
-	for _, e := range c.t.RelayMap[c.t.MeshName] {
-		_ = r.sysctlWriter().Write(ctx, "/proc/sys/net/ipv4/ip_forward", "1")
-		if !strings.Contains(out, "saddr "+e.IP+" return") {
-			_, _ = r.run(ctx, "nft", "insert", "rule", "ip", "nebnat", "post",
-				"oifname", dev, "ip", "saddr", e.IP, "return")
-		}
-		if !strings.Contains(out, "daddr "+e.IP+" snat") {
-			_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
-				"oifname", "!=", dev, "ip", "daddr", e.IP, "snat", "to", pubIP)
-		}
+	if _, err := r.run(ctx, "nft", "-f", nebnatNFTPath); err != nil {
+		logger().Warn("T5b: nft apply nebnat ruleset failed", "path", nebnatNFTPath, "error", err)
 	}
 }
 
-var nftHandleRe = regexp.MustCompile(`#\s*handle\s+([0-9]+)`)
+func desiredNebnatRules(dev, pubIP, mkIP, mb string, relayIPs []string) []string {
+	rules := make([]string, 0, 3+2*len(relayIPs))
+	// Relay saddr bypasses and marker saddr return run BEFORE SNAT rules.
+	for _, ip := range relayIPs {
+		rules = append(rules, fmt.Sprintf(`oifname %q ip saddr %s return`, dev, ip))
+	}
+	rules = append(rules, fmt.Sprintf(`oifname %q ip saddr %s.0/24 return`, dev, mb))
+	// Marker subnet daddr SNAT precedes catch-all oifname SNAT so marker traffic keeps mkIP.
+	rules = append(rules, fmt.Sprintf(`oifname %q ip daddr %s.0/24 snat to %s`, dev, mb, mkIP))
+	rules = append(rules, fmt.Sprintf(`oifname %q snat to %s`, dev, pubIP))
+	for _, ip := range relayIPs {
+		rules = append(rules, fmt.Sprintf(`oifname != %q ip daddr %s snat to %s`, dev, ip, pubIP))
+	}
+	return rules
+}
 
-func nftHandlesMatching(out, substr string) []string {
-	var handles []string
+func parseNebnatChainRules(out string) []string {
+	var rules []string
 	for line := range strings.SplitSeq(out, "\n") {
-		if !strings.Contains(line, substr) {
+		beforeComment, _, _ := strings.Cut(line, "#")
+		clean := strings.Join(strings.Fields(beforeComment), " ")
+		if clean == "" || clean == "{" || clean == "}" {
 			continue
 		}
-		if m := nftHandleRe.FindStringSubmatch(line); m != nil {
-			handles = append(handles, m[1])
+		if strings.HasPrefix(clean, "table ") ||
+			strings.HasPrefix(clean, "chain ") ||
+			strings.HasPrefix(clean, "type ") {
+			continue
 		}
+		rules = append(rules, clean)
 	}
-	return handles
+	return rules
+}
+
+func renderNebnatRuleset(rules []string) string {
+	var b strings.Builder
+	b.WriteString("# Managed by hostconfig — Nebula SNAT rules (table ip nebnat)\n")
+	b.WriteString("table ip nebnat {\n")
+	b.WriteString("\tchain post {\n")
+	b.WriteString("\t\ttype nat hook postrouting priority srcnat - 11; policy accept;\n")
+	b.WriteString("\t}\n")
+	b.WriteString("}\n")
+	b.WriteString("flush chain ip nebnat post\n")
+	b.WriteString("table ip nebnat {\n")
+	b.WriteString("\tchain post {\n")
+	b.WriteString("\t\ttype nat hook postrouting priority srcnat - 11; policy accept;\n")
+	for _, ru := range rules {
+		b.WriteString("\t\t")
+		b.WriteString(ru)
+		b.WriteString("\n")
+	}
+	b.WriteString("\t}\n")
+	b.WriteString("}\n")
+	return b.String()
 }
 
 func hasLiqoInterface(sysClassNet string) bool {

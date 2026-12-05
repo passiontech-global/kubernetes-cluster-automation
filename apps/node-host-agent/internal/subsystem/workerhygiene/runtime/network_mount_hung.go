@@ -14,12 +14,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -29,6 +31,7 @@ const (
 	defaultMountProbeTimeout = 3 * time.Second
 	mountHungSuspectGap      = 30 * time.Minute
 	maxMountHungDetailLen    = 200
+	waitDelayFallbackHold    = 5 * time.Minute
 )
 
 type mountProbeOutcome uint8
@@ -39,9 +42,18 @@ const (
 	mountProbeInconclusive
 )
 
+type leakedPID struct {
+	pid   int
+	comm  string
+	start string
+}
+
 type mountProbeFlight struct {
-	done chan struct{}
-	err  error
+	done          chan struct{}
+	err           error
+	waitDelay     bool
+	leakedPIDs    []leakedPID
+	fallbackUntil time.Time
 }
 
 // NetworkMountHungCheck is the Wave-4 #10-L1 hung network/FUSE mount guard.
@@ -50,6 +62,10 @@ type NetworkMountHungCheck struct {
 	// ProbeTimeout bounds each statfs probe attempt; <= 0 defaults to 3s.
 	// Exported so external -race tests can run fast deterministic hangs.
 	ProbeTimeout time.Duration
+	// WaitDelayHold bounds how long an unkillable ErrWaitDelay flight holds its
+	// inflight slot when no leaked child PID could be matched in /proc;
+	// <= 0 defaults to 5m.
+	WaitDelayHold time.Duration
 
 	mu       sync.Mutex
 	inflight map[string]*mountProbeFlight
@@ -141,14 +157,97 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckNetworkMountHung, "ok")
 }
 
+func (c *NetworkMountHungCheck) now() time.Time {
+	return c.d.Cfg.Seams.Host.Clock.Now()
+}
+
+func (c *NetworkMountHungCheck) isPIDAlive(lp leakedPID) bool {
+	st, ok := c.d.Proc.Stat(lp.pid)
+	if !ok {
+		return false
+	}
+	if len(st.Fields) > 0 && (st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
+		return false
+	}
+	if lp.comm != "" && st.Comm != lp.comm {
+		return false
+	}
+	if lp.start != "" {
+		if len(st.Fields) <= 19 || st.Fields[19] != lp.start {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *NetworkMountHungCheck) flightStillActiveLocked(f *mountProbeFlight) bool {
+	if f == nil {
+		return false
+	}
+	if !f.waitDelay {
+		return true
+	}
+	if len(f.leakedPIDs) > 0 {
+		var alive []leakedPID
+		for _, lp := range f.leakedPIDs {
+			if c.isPIDAlive(lp) {
+				alive = append(alive, lp)
+			}
+		}
+		f.leakedPIDs = alive
+		return len(alive) > 0
+	}
+	return !f.fallbackUntil.IsZero() && c.now().Before(f.fallbackUntil)
+}
+
+func snapshotProbePIDs(fs procfs.FS) map[int]leakedPID {
+	pids, err := fs.PIDs()
+	if err != nil {
+		return nil
+	}
+	out := make(map[int]leakedPID)
+	for _, pid := range pids {
+		st, ok := fs.Stat(pid)
+		if !ok {
+			continue
+		}
+		if st.Comm != "stat" && st.Comm != "nsenter" {
+			continue
+		}
+		start := ""
+		if len(st.Fields) > 19 {
+			start = st.Fields[19]
+		}
+		out[pid] = leakedPID{pid: pid, comm: st.Comm, start: start}
+	}
+	return out
+}
+
+func findNewProbePIDs(fs procfs.FS, pre map[int]leakedPID) []leakedPID {
+	post := snapshotProbePIDs(fs)
+	if len(post) == 0 {
+		return nil
+	}
+	var leaked []leakedPID
+	for pid, cur := range post {
+		if prev, existed := pre[pid]; !existed || prev.start != cur.start || prev.comm != cur.comm {
+			leaked = append(leaked, cur)
+		}
+	}
+	return leaked
+}
+
 func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mountProbeOutcome {
 	c.mu.Lock()
 	if c.inflight == nil {
 		c.inflight = make(map[string]*mountProbeFlight)
 	}
-	if c.inflight[mp] != nil {
-		c.mu.Unlock()
-		return mountProbeHung
+	if prev := c.inflight[mp]; prev != nil {
+		if c.flightStillActiveLocked(prev) {
+			c.mu.Unlock()
+			return mountProbeHung
+		}
+		delete(c.inflight, mp)
 	}
 	if c.d.Cfg.Seams.Host.HostExecFn == nil {
 		c.mu.Unlock()
@@ -158,6 +257,7 @@ func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mount
 	c.inflight[mp] = f
 	c.mu.Unlock()
 
+	prePIDs := snapshotProbePIDs(c.d.Proc)
 	timeout := c.ProbeTimeout
 	if timeout <= 0 {
 		timeout = defaultMountProbeTimeout
@@ -167,6 +267,24 @@ func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mount
 	go func() {
 		defer cancel()
 		err := host.StatfsSubprocess(pctx, mp)
+		if errors.Is(err, exec.ErrWaitDelay) {
+			leaked := findNewProbePIDs(c.d.Proc, prePIDs)
+			hold := c.WaitDelayHold
+			if hold <= 0 {
+				hold = waitDelayFallbackHold
+			}
+			fallbackUntil := c.now().Add(hold)
+			logger().Warn("workerhygiene: statfs probe WaitDelay expired (unkillable child) — holding inflight slot",
+				"mountpoint", mp, "tracked_pids", len(leaked), "fallback_hold", hold)
+			c.mu.Lock()
+			f.err = err
+			f.waitDelay = true
+			f.leakedPIDs = leaked
+			f.fallbackUntil = fallbackUntil
+			c.mu.Unlock()
+			close(f.done)
+			return
+		}
 		c.mu.Lock()
 		f.err = err
 		if c.inflight[mp] == f {
@@ -187,7 +305,9 @@ func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mount
 		if f.err == nil {
 			return mountProbeHealthy
 		}
-		if errors.Is(f.err, context.DeadlineExceeded) || errors.Is(pctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(f.err, exec.ErrWaitDelay) ||
+			errors.Is(f.err, context.DeadlineExceeded) ||
+			errors.Is(pctx.Err(), context.DeadlineExceeded) {
 			return mountProbeHung
 		}
 		return mountProbeInconclusive

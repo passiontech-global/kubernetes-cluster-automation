@@ -157,24 +157,33 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 	c.d.State.ResetCounter(cdeps.FileCtrKineRSS)
 
 	if standalone {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: restarting %s (pid=%d) — kine rss_mib=%d > %d x%d peer=%s healthy",
-			cdeps.KineServiceCgroupSubstr, kpid, rssMiB, maxRSSMiB, n, peer))
 		if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: restart %s failed: %v", cdeps.KineServiceCgroupSubstr, err))
+			return
 		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: restarting %s (pid=%d) — kine rss_mib=%d > %d x%d peer=%s healthy",
+			cdeps.KineServiceCgroupSubstr, kpid, rssMiB, maxRSSMiB, n, peer))
 		c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "restart_kine_rss").Inc()
 		return
 	}
 
+	kcomm, kstart, _ := c.d.Proc.Identity(kpid)
+	if kcomm == "" {
+		kcomm = "kine"
+	}
+	if kstart == "" {
+		kstart = origStart
+	}
+	if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"suspect: kill kine pid=%d failed: %v", kpid, err))
+		return
+	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: terminated kine pid=%d (SIGTERM) — rss_mib=%d > %d x%d peer=%s healthy (k0s supervisor respawns)",
 		kpid, rssMiB, maxRSSMiB, n, peer))
-	if err := c.d.Cfg.KillFn(kpid, syscall.SIGTERM); err != nil {
-		c.d.State.AppendLogWarn(fmt.Sprintf(
-			"suspect: kill kine pid=%d failed: %v", kpid, err))
-	}
 	c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine_rss").Inc()
 }
 

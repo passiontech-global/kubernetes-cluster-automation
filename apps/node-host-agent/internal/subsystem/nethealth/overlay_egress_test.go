@@ -89,16 +89,37 @@ func TestEgressICMPBlockedTCPAliveIsDirect(t *testing.T) {
 
 func TestEgressNoOverlayCleanup(t *testing.T) {
 	e := overlayEnv(t, nil)
-	// Nebula down → overlayUp false → full cleanup.
+	// Nebula down → overlayUp false → full cleanup when fwmark rule + relay rule exist.
 	e.sd.Reset()
-	e.nlRules = []netlink.Rule{nlRule(1500, 100, "8.8.8.8")}
+	e.nlRules = []netlink.Rule{
+		{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		nlRule(1500, 100, "8.8.8.8"),
+	}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
 	e.n.Cycle(context.Background())
 	if !e.host.Ran("rule del pref 1390 fwmark 0x2000") {
 		t.Fatal("fwmark probe rule not removed")
 	}
+	if !e.host.Ran("rule del pref 1500 to 8.8.8.8/32 lookup 100") {
+		t.Fatal("present pref-1500 relay rule not removed")
+	}
 	if _, err := os.Stat(filepath.Join(e.state, "egress-state-8.8.8.8")); !os.IsNotExist(err) {
 		t.Fatal("egress state kept with overlay down")
+	}
+}
+
+func TestEgressNoOverlaySkipsAbsentPref1390AndStaleDeletes(t *testing.T) {
+	e := overlayEnv(t, nil)
+	e.sd.Reset()
+	// Realistic kernel rule dump without fwmark 0x2000 or pref-1500 rules:
+	e.nlRules = []netlink.Rule{
+		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+	e.n.Cycle(context.Background())
+	if e.host.Ran("rule del pref 1390") {
+		t.Fatalf("redundant ip rule del pref 1390 ran when fwmark rule absent: %v", e.host.Cmds())
 	}
 }
 
@@ -383,4 +404,45 @@ func TestEgressRefusesReservedRouteTable(t *testing.T) {
 			t.Fatalf("table %d abort=%v want 1", tbl, got)
 		}
 	}
+}
+
+func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
+	t.Run("rule_add_failure_does_not_increment_metric_or_log_action", func(t *testing.T) {
+		e := overlayEnv(t, nil)
+		e.nlRules = []netlink.Rule{{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000}}
+		e.pingOK["8.8.8.8|true"] = false
+		e.tcpOK["8.8.8.8:53"] = false
+		e.host.FailOn("rule add pref 1500", errCmdFail)
+
+		e.n.Cycle(context.Background())
+
+		if got := promtest.ToFloat64(e.n.actions.WithLabelValues(checkEgress, "rule_add")); got != 0 {
+			t.Fatalf("rule_add metric=%v want 0 on ip rule add failure", got)
+		}
+		if strings.Contains(logLines(t, e), "overlay relay table") {
+			t.Fatalf("phantom ACTION logged on ip rule add failure:\n%s", logLines(t, e))
+		}
+	})
+
+	t.Run("rule_del_failure_does_not_increment_metric_or_log_action", func(t *testing.T) {
+		e := overlayEnv(t, nil)
+		e.nlRules = []netlink.Rule{
+			{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+			nlRule(1500, 100, "8.8.8.8"),
+		}
+		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
+		e.pingOK["8.8.8.8|true"] = true
+		e.host.FailOn("rule del pref 1500", errCmdFail)
+
+		// Reach ConsecNeeded=2 so recovery tries rule del.
+		e.n.Cycle(context.Background())
+		e.n.Cycle(context.Background())
+
+		if got := promtest.ToFloat64(e.n.actions.WithLabelValues(checkEgress, "rule_del")); got != 0 {
+			t.Fatalf("rule_del metric=%v want 0 on ip rule del failure", got)
+		}
+		if strings.Contains(logLines(t, e), "direct underlay (recovered)") {
+			t.Fatalf("phantom recovery ACTION logged on ip rule del failure:\n%s", logLines(t, e))
+		}
+	})
 }

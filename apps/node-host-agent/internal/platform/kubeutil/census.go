@@ -25,11 +25,13 @@ import (
 )
 
 const (
-	censusListPageLimit    = 500
-	censusForbiddenBackoff = 15 * time.Minute
-	censusInitialWait      = 5 * time.Second
-	censusMinRetryWait     = 1 * time.Second
-	censusMaxRetryWait     = 30 * time.Second
+	censusListPageLimit       = 500
+	censusForbiddenBackoff    = 15 * time.Minute
+	censusInitialWait         = 5 * time.Second
+	censusMinRetryWait        = 1 * time.Second
+	censusMaxRetryWait        = 30 * time.Second
+	censusShortWatchThreshold = 5 * time.Second
+	censusShortWatchMaxCloses = 3
 )
 
 // CensusPod retains only the Pod fields needed for dead-pod IP classification.
@@ -481,13 +483,27 @@ func runReflector[T any](
 	watchFn func(context.Context, string) (watch.Interface, error),
 	projectFn func(runtime.Object) (string, T, bool),
 ) {
+	runReflectorWith(ctx, store, listFn, watchFn, projectFn, sleepCtx, time.Now)
+}
+
+func runReflectorWith[T any](
+	ctx context.Context,
+	store *censusStore[T],
+	listFn func(context.Context) (map[string]T, string, error),
+	watchFn func(context.Context, string) (watch.Interface, error),
+	projectFn func(runtime.Object) (string, T, bool),
+	sleepFn func(context.Context, time.Duration) bool,
+	nowFn func() time.Time,
+) {
 	retryWait := censusMinRetryWait
+	backoffActive := false
+	shortCleanCloses := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		if rem, backedOff := store.isForbiddenBackedOff(); backedOff {
-			if !sleepCtx(ctx, rem) {
+			if !sleepFn(ctx, rem) {
 				return
 			}
 		}
@@ -496,19 +512,23 @@ func runReflector[T any](
 		if err != nil {
 			store.recordError(err)
 			if rem, backedOff := store.isForbiddenBackedOff(); backedOff {
-				if !sleepCtx(ctx, rem) {
+				if !sleepFn(ctx, rem) {
 					return
 				}
 				continue
 			}
-			if !sleepCtx(ctx, retryWait) {
+			if !sleepFn(ctx, retryWait) {
 				return
 			}
 			retryWait = min(retryWait*2, censusMaxRetryWait)
 			continue
 		}
 
-		retryWait = censusMinRetryWait
+		if !backoffActive {
+			retryWait = censusMinRetryWait
+		}
+		backoffActive = false
+		shortCleanCloses = 0
 		store.replace(items)
 
 		for {
@@ -524,7 +544,7 @@ func runReflector[T any](
 				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 					break
 				}
-				if !sleepCtx(ctx, retryWait) {
+				if !sleepFn(ctx, retryWait) {
 					return
 				}
 				retryWait = min(retryWait*2, censusMaxRetryWait)
@@ -533,15 +553,38 @@ func runReflector[T any](
 				}
 				continue
 			}
-			retryWait = censusMinRetryWait
 			store.markHealthy()
-			startedAt := time.Now()
-			relist := consumeWatch(ctx, store, w, &rv, projectFn)
+			startedAt := nowFn()
+			relist, sawEvent := consumeWatch(ctx, store, w, &rv, projectFn)
 			w.Stop()
-			// Guard against servers/fakes that close watch streams immediately:
-			// pause briefly before re-watching or re-listing.
-			if time.Since(startedAt) < censusMinRetryWait {
-				if !sleepCtx(ctx, censusMinRetryWait) {
+			if ctx.Err() != nil {
+				return
+			}
+			elapsed := nowFn().Sub(startedAt)
+			if !relist && !sawEvent && elapsed < censusShortWatchThreshold {
+				shortCleanCloses++
+				store.recordError(fmt.Errorf("watch closed cleanly with 0 events in %s (%d/%d)",
+					elapsed.Round(time.Millisecond), shortCleanCloses, censusShortWatchMaxCloses))
+				wait := retryWait
+				retryWait = min(retryWait*2, censusMaxRetryWait)
+				if shortCleanCloses >= censusShortWatchMaxCloses {
+					backoffActive = true
+					shortCleanCloses = 0
+					relist = true
+				}
+				if !sleepFn(ctx, wait) {
+					return
+				}
+				if relist {
+					break
+				}
+				continue
+			}
+			shortCleanCloses = 0
+			backoffActive = false
+			retryWait = censusMinRetryWait
+			if elapsed < censusMinRetryWait {
+				if !sleepFn(ctx, censusMinRetryWait) {
 					return
 				}
 			}
@@ -558,26 +601,27 @@ func consumeWatch[T any](
 	w watch.Interface,
 	rv *string,
 	projectFn func(runtime.Object) (string, T, bool),
-) (relist bool) {
+) (relist, sawEvent bool) {
 	ch := w.ResultChan()
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return false, sawEvent
 		case ev, ok := <-ch:
 			if !ok {
-				return false
+				return false, sawEvent
 			}
 			switch ev.Type {
 			case watch.Error:
 				if st, ok := ev.Object.(*metav1.Status); ok {
 					if st.Code == http.StatusGone {
-						return true
+						return true, sawEvent
 					}
 					store.recordError(fmt.Errorf("watch status %d: %s", st.Code, st.Message))
 				}
-				return true
+				return true, sawEvent
 			case watch.Bookmark:
+				sawEvent = true
 				store.markHealthy()
 				if metaObj, ok := ev.Object.(metav1.Object); ok {
 					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
@@ -585,6 +629,7 @@ func consumeWatch[T any](
 					}
 				}
 			case watch.Added, watch.Modified:
+				sawEvent = true
 				if metaObj, ok := ev.Object.(metav1.Object); ok {
 					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
 						*rv = nextRV
@@ -594,6 +639,7 @@ func consumeWatch[T any](
 					store.upsert(k, v)
 				}
 			case watch.Deleted:
+				sawEvent = true
 				if metaObj, ok := ev.Object.(metav1.Object); ok {
 					if nextRV := metaObj.GetResourceVersion(); nextRV != "" {
 						*rv = nextRV

@@ -198,3 +198,119 @@ func TestClusterCensusRestoresHealthyOnQuietWatchReconnect(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestRunReflectorShortCleanWatchCloseExponentialBackoffAndRelist(t *testing.T) {
+	t.Run("exponential_backoff_and_relist_after_repeated_short_clean_closes", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := newCensusStore[CensusNode](func() time.Time { return now })
+
+		var lists int
+		var sleeps []time.Duration
+		runReflectorWith(
+			ctx,
+			store,
+			func(context.Context) (map[string]CensusNode, string, error) {
+				lists++
+				return map[string]CensusNode{"node-a": {Name: "node-a"}}, "10", nil
+			},
+			func(context.Context, string) (watch.Interface, error) {
+				fw := watch.NewFake()
+				fw.Stop() // closed cleanly immediately with 0 events
+				return fw, nil
+			},
+			func(runtime.Object) (string, CensusNode, bool) { return "", CensusNode{}, false },
+			func(_ context.Context, d time.Duration) bool {
+				sleeps = append(sleeps, d)
+				now = now.Add(d)
+				if len(sleeps) >= 6 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			func() time.Time { return now },
+		)
+
+		wantSleeps := []time.Duration{
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+			30 * time.Second,
+		}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("sleeps=%v want %v", sleeps, wantSleeps)
+		}
+		// Forced relist after every 3 short clean closes (list #1 initial + #2 after 3rd close).
+		if lists != 2 {
+			t.Fatalf("lists=%d want 2 (initial list + forced relist after 3rd short close)", lists)
+		}
+		store.mu.RLock()
+		healthy := store.healthy
+		store.mu.RUnlock()
+		if healthy {
+			t.Fatal("expected store.healthy=false on repeated immediate zero-event watch closes")
+		}
+	})
+
+	t.Run("eventful_watch_resets_short_close_backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := newCensusStore[CensusNode](func() time.Time { return now })
+
+		var lists, watches int
+		var sleeps []time.Duration
+		runReflectorWith(
+			ctx,
+			store,
+			func(context.Context) (map[string]CensusNode, string, error) {
+				lists++
+				return map[string]CensusNode{"node-a": {Name: "node-a"}}, "10", nil
+			},
+			func(context.Context, string) (watch.Interface, error) {
+				watches++
+				fw := watch.NewFake()
+				if watches == 3 {
+					// 3rd watch delivers a bookmark event before closing -> resets backoff.
+					go func() {
+						fw.Action(watch.Bookmark, &corev1.Node{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "11"}})
+						fw.Stop()
+					}()
+				} else {
+					fw.Stop()
+				}
+				return fw, nil
+			},
+			func(runtime.Object) (string, CensusNode, bool) { return "", CensusNode{}, false },
+			func(_ context.Context, d time.Duration) bool {
+				sleeps = append(sleeps, d)
+				now = now.Add(d)
+				if len(sleeps) >= 4 {
+					cancel()
+					return false
+				}
+				return true
+			},
+			func() time.Time { return now },
+		)
+
+		wantSleeps := []time.Duration{
+			1 * time.Second, // short close #1
+			2 * time.Second, // short close #2
+			1 * time.Second, // eventful watch #3 resets retryWait to 1s
+			1 * time.Second, // short close #4 starts fresh at 1s again
+		}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("sleeps=%v want %v", sleeps, wantSleeps)
+		}
+		if lists != 1 {
+			t.Fatalf("lists=%d want 1 (eventful watch resets consecutive counter)", lists)
+		}
+	})
+}

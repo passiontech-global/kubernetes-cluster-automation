@@ -327,4 +327,53 @@ func TestCCMLeaseLossLastStandingFenceAndFailClosed(t *testing.T) {
 			t.Fatalf("ccm_lease_loss did not use JournalTextGrep: args=%v", gotArgs)
 		}
 	})
+
+	t.Run("named_lb_vip_row_excluded_from_peer_quorum_and_pickLocalServer", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Hub.SelfAPI = "10.10.0.11:6443"
+		e.H.Cfg.Hub.PeerAPI = "10.10.0.12:6443"
+		e.H.Cfg.CCMLeaseLoss.Enabled = true
+		e.H.Cfg.CCMLeaseLoss.Mode = cdeps.ModeEnforce
+		e.H.Cfg.CCMLeaseLoss.MaxFailures = 3
+		e.H.Cfg.CCMLeaseLoss.BackendName = "api_local_back"
+		e.H.Cfg.CCMLeaseLoss.Servers = []watchdogconf.APIBackend{
+			// Listed before real local server with same SelfAPI host IP in HAProxy VIP setups.
+			{Name: "api_datahub_lb", Addr: "10.10.0.11:6443"},
+			{Name: "ctl-01", Addr: "10.10.0.11:6443"},
+			{Name: "ctl-02", Addr: "10.10.0.12:6443"},
+		}
+		// Only api_datahub_lb (VIP row ending in _lb) and local ctl-01 are UP; ctl-02 is DOWN.
+		// Last-standing fence MUST still block drain because api_datahub_lb is NOT a real peer,
+		// and pickLocalServer MUST NOT select api_datahub_lb even if PeerAPI were UP.
+		hp := &fakeHAProxy{
+			statCSV: "# pxname,svname,status,addr,\n" +
+				"api_local_back,api_datahub_lb,UP,10.10.0.11:6443,\n" +
+				"api_local_back,ctl-01,UP,10.10.0.11:6443,\n" +
+				"api_local_back,ctl-02,DOWN,10.10.0.12:6443,\n" +
+				"api_local_back,BACKEND,UP,,\n",
+		}
+		e.H.Cfg.HAProxyDialFn = hp.dial
+		e.Journal = strings.Join([]string{ccmFailLine(1), ccmFailLine(2), ccmFailLine(3)}, "\n")
+
+		check := apiserver.NewCCMLeaseLoss(e.H.Deps)
+		check.Run(context.Background())
+
+		if e.H.State.ReadString(cdeps.FileCCMLeaseDrained) != "" {
+			t.Fatalf("named VIP row api_datahub_lb fooled last-standing fence into draining: commands=%v", hp.commands)
+		}
+		if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "fence_skip")); v != 1 {
+			t.Fatalf("fence_skip=%v want 1 when only _lb VIP row + local server are UP", v)
+		}
+
+		// When ctl-02 is UP alongside api_datahub_lb, drain must target ctl-01 (not api_datahub_lb).
+		hp.statCSV = "# pxname,svname,status,addr,\n" +
+			"api_local_back,api_datahub_lb,UP,10.10.0.11:6443,\n" +
+			"api_local_back,ctl-01,UP,10.10.0.11:6443,\n" +
+			"api_local_back,ctl-02,UP,10.10.0.12:6443,\n" +
+			"api_local_back,BACKEND,UP,,\n"
+		check.Run(context.Background())
+		if got := e.H.State.ReadString(cdeps.FileCCMLeaseDrained); got != "ctl-01" {
+			t.Fatalf("drained server=%q want ctl-01 (must skip api_datahub_lb)", got)
+		}
+	})
 }

@@ -3,6 +3,7 @@ package storelocal_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -322,6 +325,68 @@ func TestKineRSSFailClosedHTTP503AndUnreadableEndpoints(t *testing.T) {
 		}
 		if len(e.Kills) != 0 || e.RstN() != 0 {
 			t.Fatalf("unreadable endpoints allowed kine heal: kills=%v rst=%d", e.Kills, e.RstN())
+		}
+	})
+}
+
+func TestKineRSSKillAndRestartFailureSuppressActionAndMetric(t *testing.T) {
+	t.Run("embedded_kill_failure_suppresses_action_and_metric", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.KinePool.Mode = cdeps.ModeEnforce
+		e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+		e.Alive["https://10.0.0.2:6443/readyz"] = true
+		e.EPReady = map[string]int{"10.0.0.2:6443": 2}
+		e.H.Cfg.KillFn = func(int, syscall.Signal) error { return errors.New("operation not permitted") }
+		e.MkProc(t, 2001, "kine",
+			[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+		e.SetProcRSS(t, 2001, kineLeak2850MiB)
+
+		for range 3 {
+			e.H.Cycle(context.Background())
+		}
+		if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine_rss")); v != 0 {
+			t.Fatalf("kill_kine_rss=%v want 0 when KillPIDVerified fails", v)
+		}
+		log := e.LogLines()
+		if strings.Contains(log, "ACTION:") {
+			t.Fatalf("unexpected ACTION log when kill failed:\n%s", log)
+		}
+		if !strings.Contains(log, "kill kine pid=2001 failed:") {
+			t.Fatalf("expected kill failure log:\n%s", log)
+		}
+	})
+
+	t.Run("standalone_restart_failure_suppresses_action_and_metric", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.KinePool.Mode = cdeps.ModeEnforce
+		e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+		e.Alive["https://10.0.0.2:6443/readyz"] = true
+		e.EPReady = map[string]int{"10.0.0.2:6443": 2}
+		origExec := e.H.Cfg.HostExecFn
+		e.H.Cfg.HostExecFn = func(ctx context.Context, combined bool, timeout time.Duration, name string, args ...string) (string, error) {
+			if name == "systemctl" && len(args) >= 2 && args[0] == "restart" {
+				return "", errors.New("systemd dbus unavailable")
+			}
+			return origExec(ctx, combined, timeout, name, args...)
+		}
+		e.MkProc(t, 2002, "kine",
+			[]string{"/usr/local/bin/kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+		testutil.WriteFile(t, filepath.Join(e.Proc, "2002", "cgroup"),
+			"0::/system.slice/kine.service\n")
+		e.SetProcRSS(t, 2002, kineLeak2850MiB)
+
+		for range 3 {
+			e.H.Cycle(context.Background())
+		}
+		if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKinePool, "restart_kine_rss")); v != 0 {
+			t.Fatalf("restart_kine_rss=%v want 0 when Restart fails", v)
+		}
+		log := e.LogLines()
+		if strings.Contains(log, "ACTION:") {
+			t.Fatalf("unexpected ACTION log when restart failed:\n%s", log)
+		}
+		if !strings.Contains(log, "restart kine.service failed:") {
+			t.Fatalf("expected restart failure log:\n%s", log)
 		}
 	})
 }

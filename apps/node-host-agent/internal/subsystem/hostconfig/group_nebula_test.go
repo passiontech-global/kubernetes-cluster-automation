@@ -1069,15 +1069,24 @@ node-c:
 	hostWrite(t, r, "/var/lib/node-watchdog/egress-state-198.18.0.2", "relay\n")
 	c := loadCyc(t, r, vars, "node-a")
 	c.nebulaRouting()
-	// Self relay: ip_forward + per-relay return/SNAT rules.
-	for _, want := range []string{
-		"nft insert rule ip nebnat post oifname neb1 ip saddr 198.18.0.1 return",
-		"nft add rule ip nebnat post oifname != neb1 ip daddr 198.18.0.1 snat to 10.0.1.10",
-		"/proc/sys/net/ipv4/ip_forward",
-	} {
-		if len(sr.CallsMatching(want)) == 0 {
-			t.Fatalf("self-relay rule missing %q: %v", want, sr.Calls())
-		}
+	// Self relay: ip_forward enabled once + atomic nebnat ruleset validated & applied.
+	if calls := sr.CallsMatching("/proc/sys/net/ipv4/ip_forward"); len(calls) != 1 {
+		t.Fatalf("ip_forward write count=%d want 1, calls=%v", len(calls), sr.Calls())
+	}
+	if len(sr.CallsMatching("nft -c -f /etc/nebula-nebnat.nft.candidate")) != 1 {
+		t.Fatalf("missing candidate validation nft -c -f, calls=%v", sr.Calls())
+	}
+	if len(sr.CallsMatching("nft -f /etc/nebula-nebnat.nft")) != 1 {
+		t.Fatalf("missing atomic nft -f apply, calls=%v", sr.Calls())
+	}
+	nftBody := hostRead(t, r, "/etc/nebula-nebnat.nft")
+	idxReturn := strings.Index(nftBody, `oifname "neb1" ip saddr 198.18.0.1 return`)
+	idxMkSnat := strings.Index(nftBody, `oifname "neb1" ip daddr 172.29.0.0/24 snat to 172.29.0.10`)
+	idxPubSnat := strings.Index(nftBody, `oifname "neb1" snat to 10.0.1.10`)
+	idxRelaySnat := strings.Index(nftBody, `oifname != "neb1" ip daddr 198.18.0.1 snat to 10.0.1.10`)
+	if idxReturn < 0 || idxMkSnat < 0 || idxPubSnat < 0 || idxRelaySnat < 0 ||
+		!(idxReturn < idxMkSnat && idxMkSnat < idxPubSnat && idxPubSnat < idxRelaySnat) {
+		t.Fatalf("invalid rule ordering in /etc/nebula-nebnat.nft:\n%s", nftBody)
 	}
 	// Remote fallback relay for our site: gated by egress-state-<ip> == relay.
 	relayAdded := false
@@ -1642,7 +1651,9 @@ func TestNebulaUpAndDownScriptsGuardReservedTables(t *testing.T) {
 	}
 }
 
-// TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError verifies M1.
+// TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError verifies BUG-19/M1:
+// missing marker-subnet SNAT triggers atomic flush+reload preserving marker SNAT
+// before catch-all SNAT, and nft list error aborts without mutating rules.
 func TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError(t *testing.T) {
 	vars := writeVarsDir(t, "")
 	sr := newScripted(map[string]string{
@@ -1662,22 +1673,27 @@ func TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError(t *testing.T) {
 	c := loadCyc(t, r, vars, "node-b")
 	c.convergeNebnatNFT("neb1", "10.0.2.20", "172.29.0.20", "172.29.0")
 	calls := sr.Calls()
-	delIdx, markIdx, oifIdx := -1, -1, -1
+	checkIdx, applyIdx := -1, -1
 	for i, call := range calls {
 		switch {
-		case strings.Contains(call, "nft delete rule ip nebnat post handle 7"):
-			delIdx = i
-		case strings.Contains(call, "nft add rule ip nebnat post oifname neb1 ip daddr 172.29.0.0/24 snat to 172.29.0.20"):
-			markIdx = i
-		case strings.Contains(call, "nft add rule ip nebnat post oifname neb1 snat to 10.0.2.20"):
-			oifIdx = i
+		case strings.Contains(call, "nft -c -f /etc/nebula-nebnat.nft.candidate"):
+			checkIdx = i
+		case strings.Contains(call, "nft -f /etc/nebula-nebnat.nft"):
+			applyIdx = i
 		}
 	}
-	if delIdx < 0 || markIdx < 0 || oifIdx < 0 || !(delIdx < markIdx && markIdx < oifIdx) {
-		t.Fatalf("expected delete(7) -> add(marker snat) -> re-add(oif snat), calls=%v", calls)
+	if checkIdx < 0 || applyIdx < 0 || checkIdx >= applyIdx {
+		t.Fatalf("expected nft -c -f candidate before nft -f apply, calls=%v", calls)
+	}
+	nftBody := hostRead(t, r, "/etc/nebula-nebnat.nft")
+	flushIdx := strings.Index(nftBody, "flush chain ip nebnat post")
+	markIdx := strings.Index(nftBody, `oifname "neb1" ip daddr 172.29.0.0/24 snat to 172.29.0.20`)
+	oifIdx := strings.Index(nftBody, `oifname "neb1" snat to 10.0.2.20`)
+	if flushIdx < 0 || markIdx < 0 || oifIdx < 0 || !(flushIdx < markIdx && markIdx < oifIdx) {
+		t.Fatalf("expected atomic flush -> marker snat -> oif snat:\n%s", nftBody)
 	}
 
-	// List error must abort convergeNebnatNFT without adding duplicate rules.
+	// List error must abort convergeNebnatNFT without running nft -c or nft -f.
 	sr2 := newScripted(nil, map[string]bool{"nft -a list chain ip nebnat post": true})
 	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
 		VarsDir: vars, Runner: sr2}, nil)
@@ -1685,7 +1701,7 @@ func TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError(t *testing.T) {
 		t.Fatal(err)
 	}
 	loadCyc(t, r2, vars, "node-b").convergeNebnatNFT("neb1", "10.0.2.20", "172.29.0.20", "172.29.0")
-	if len(sr2.CallsMatching("nft add rule")) != 0 || len(sr2.CallsMatching("nft insert rule")) != 0 {
+	if len(sr2.CallsMatching("nft -c -f")) != 0 || len(sr2.CallsMatching("nft -f")) != 0 {
 		t.Fatalf("unexpected nft mutations after list error: %v", sr2.Calls())
 	}
 }
@@ -1759,5 +1775,152 @@ func TestNebulaRoutingWorkerLighthousePreservesPublicNodeIP(t *testing.T) {
 	}
 	if !strings.Contains(string(rendered), "if [ -z \"$NODE_IP\" ]; then") {
 		t.Fatalf("nebula-up.sh.j2 unconditionally overrides NODE_IP on hub:\n%s", rendered)
+	}
+}
+
+func TestNebnatNFTReplacesStaleIPsAndSteadyStateNoop(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_nebula_enabled: true\n")
+	patchVarsFile(t, vars, "interdc_nodes.yaml", `node-a:
+  name: a
+  ip: 10.0.1.50
+  site: s1
+  hub: true
+  relay:
+    - ip: 198.18.0.10
+    - ip: 198.18.0.11
+`)
+	// Kernel dump still carries stale pubIP (10.0.1.10), stale mkIP (172.29.0.99),
+	// and removed relay (198.18.0.99).
+	staleDump := `table ip nebnat {
+	chain post { # handle 1
+		type nat hook postrouting priority srcnat - 11; policy accept;
+		oifname "neb1" ip saddr 198.18.0.99 return # handle 2
+		oifname "neb1" ip saddr 172.29.0.0/24 return # handle 3
+		oifname "neb1" ip daddr 172.29.0.0/24 snat to 172.29.0.99 # handle 4
+		oifname "neb1" snat to 10.0.1.10 # handle 5
+		oifname != "neb1" ip daddr 198.18.0.99 snat to 10.0.1.10 # handle 6
+	}
+}`
+	sr := newScripted(map[string]string{
+		"nft -a list chain ip nebnat post": staleDump,
+	}, nil)
+	nl, _ := newFakeNebulaNetlink()
+	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-a").nebulaRouting()
+
+	// Two relays must still write ip_forward exactly once (hoisted outside relay loop).
+	if fwd := sr.CallsMatching("/proc/sys/net/ipv4/ip_forward"); len(fwd) != 1 {
+		t.Fatalf("ip_forward writes=%d want 1, calls=%v", len(fwd), sr.Calls())
+	}
+	nftBody := hostRead(t, r, "/etc/nebula-nebnat.nft")
+	for _, stale := range []string{"10.0.1.10", "172.29.0.99", "198.18.0.99"} {
+		if strings.Contains(nftBody, stale) {
+			t.Fatalf("stale IP %q survived into /etc/nebula-nebnat.nft:\n%s", stale, nftBody)
+		}
+	}
+	for _, want := range []string{
+		`oifname "neb1" ip saddr 198.18.0.10 return`,
+		`oifname "neb1" ip saddr 198.18.0.11 return`,
+		`oifname "neb1" ip saddr 172.29.0.0/24 return`,
+		`oifname "neb1" ip daddr 172.29.0.0/24 snat to 172.29.0.50`,
+		`oifname "neb1" snat to 10.0.1.50`,
+		`oifname != "neb1" ip daddr 198.18.0.10 snat to 10.0.1.50`,
+		`oifname != "neb1" ip daddr 198.18.0.11 snat to 10.0.1.50`,
+	} {
+		if !strings.Contains(nftBody, want) {
+			t.Fatalf("missing canonical rule %q in:\n%s", want, nftBody)
+		}
+	}
+
+	// Steady state matching realistic kernel dump must be a complete nft -c / nft -f no-op.
+	steadyDump := `table ip nebnat {
+	chain post { # handle 10
+		type nat hook postrouting priority srcnat - 11; policy accept;
+		oifname "neb1" ip saddr 198.18.0.10 return # handle 11
+		oifname "neb1" ip saddr 198.18.0.11 return # handle 12
+		oifname "neb1" ip saddr 172.29.0.0/24 return # handle 13
+		oifname "neb1" ip daddr 172.29.0.0/24 snat to 172.29.0.50 # handle 14
+		oifname "neb1" snat to 10.0.1.50 # handle 15
+		oifname != "neb1" ip daddr 198.18.0.10 snat to 10.0.1.50 # handle 16
+		oifname != "neb1" ip daddr 198.18.0.11 snat to 10.0.1.50 # handle 17
+	}
+}`
+	srSteady := newScripted(map[string]string{
+		"nft -a list chain ip nebnat post": steadyDump,
+	}, nil)
+	r2, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srSteady, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-a").nebulaRouting()
+	if len(srSteady.CallsMatching("nft -c -f")) != 0 || len(srSteady.CallsMatching("nft -f")) != 0 {
+		t.Fatalf("unexpected nft apply on steady-state dump: %v", srSteady.Calls())
+	}
+
+	// If nft -c fails, nft -f must NOT run.
+	srCheckFail := newScripted(
+		map[string]string{"nft -a list chain ip nebnat post": staleDump},
+		map[string]bool{"nft -c -f /etc/nebula-nebnat.nft.candidate": true},
+	)
+	r3, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srCheckFail, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3 := loadCyc(t, r3, vars, "node-a")
+	c3.nebulaRouting()
+	if c3.errs == 0 {
+		t.Fatal("expected nft -c failure to be counted in cyc.errs")
+	}
+	if len(srCheckFail.CallsMatching("nft -f")) != 0 {
+		t.Fatalf("nft -f ran despite nft -c failure: %v", srCheckFail.Calls())
+	}
+}
+
+func TestNebulaRoutingNetlinkRulesErrorIsFailClosed(t *testing.T) {
+	// Realistic kernel rule dump fixture + erroring nl.Rules() on tinc rollback:
+	// MUST preserve pref 1499 (never delete TCP bypass when pref 1500 couldn't be inspected).
+	varsTinc := writeVarsDir(t, "interdc_overlay_default: tinc\n")
+	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
+	nl.Rules = func() ([]netlinkx.Rule, error) {
+		return nil, errors.New("netlink EBADF")
+	}
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: varsTinc, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, varsTinc, "node-b")
+	c.nebulaRouting()
+	if len(st.added) != 0 || len(st.deleted) != 0 {
+		t.Fatalf("fail-closed violation on nl.Rules() error during tinc rollback: added=%v deleted=%v", st.added, st.deleted)
+	}
+
+	// Overlay=nebula with nl.Rules() error: must NOT add pref 1400/1500 or delete any rule.
+	varsNeb := writeVarsDir(t, "")
+	sr2 := newScripted(nil, nil)
+	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: varsNeb, NebulaCertsDir: t.TempDir(), Runner: sr2, NebulaNetlink: nl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, varsNeb, "node-b").nebulaRouting()
+	if len(st.added) != 0 || len(st.deleted) != 0 {
+		t.Fatalf("fail-closed violation on nl.Rules() error during nebula converge: added=%v deleted=%v", st.added, st.deleted)
+	}
+
+	// sweepDisabledNebulaNetlink with nl.Rules() error + realistic reserved tables protection:
+	c2 := loadCyc(t, r2, varsNeb, "node-b")
+	c2.sweepDisabledNebulaNetlink("100", "101", "172.29.0")
+	for _, ru := range st.deleted {
+		if netlinkx.IsReservedRouteTable(ru.Table) || ru.Priority == 0 || ru.Priority == 32766 || ru.Priority == 32767 {
+			t.Fatalf("touched reserved rule/table on nl.Rules() error: %+v", ru)
+		}
 	}
 }

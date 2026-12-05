@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -411,4 +412,104 @@ func TestNetworkMountHungFailClosedAborts(t *testing.T) {
 	if !e.H.State.Exists(latchdefs.LatchNetworkMountHung) || len(e.H.Series.NetworkMountHung) != 1 {
 		t.Fatal("unreadable mountinfo must preserve latch and series")
 	}
+}
+
+func TestNetworkMountHungErrWaitDelayPreventsProcessLeak(t *testing.T) {
+	t.Run("tracked_d_state_pid_holds_inflight_until_exit_and_guards_pid_reuse", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+		chk.ProbeTimeout = 100 * time.Millisecond
+
+		setupMountinfo(t, e, "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n")
+
+		var statCalls atomic.Int32
+		e.HostExec = func(_ context.Context, _ time.Duration, name string, _ ...string) (string, error) {
+			if name == "stat" {
+				n := statCalls.Add(1)
+				if n == 1 {
+					// Simulate an unkillable D-state stat child appearing before WaitDelay triggers.
+					// Fields[0]=state(D) ... Fields[19]=starttime(999999).
+					wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "54321", "stat"),
+						"54321 (stat) D 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 999999 0\n")
+					return "", exec.ErrWaitDelay
+				}
+				return "nfs\n", nil
+			}
+			return "", nil
+		}
+
+		// Cycle 1: spawns probe #1, gets ErrWaitDelay -> mountProbeHung (1/2).
+		runMountHung(e, ctx)
+		if statCalls.Load() != 1 {
+			t.Fatalf("statCalls after cycle 1 = %d, want 1", statCalls.Load())
+		}
+		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected latch not armed after 1/2")
+		}
+
+		// Cycle 2: D-state PID 54321 is still live in /proc -> MUST NOT spawn another stat child!
+		runMountHung(e, ctx)
+		if statCalls.Load() != 1 {
+			t.Fatalf("leaked extra stat subprocess while D-state child live: statCalls=%d want 1", statCalls.Load())
+		}
+		if !e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected latch armed on cycle 2 while inflight D-state child held")
+		}
+
+		// Simulate PID 54321 exited and reused by unrelated process (new comm & starttime at Fields[19]).
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "54321", "stat"),
+			"54321 (sleep) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1000555 0\n")
+
+		// Cycle 3: tracked child exited (starttime/comm changed) -> re-probes once and recovers!
+		runMountHung(e, ctx)
+		if statCalls.Load() != 2 {
+			t.Fatalf("statCalls after D-state child exited = %d, want 2", statCalls.Load())
+		}
+		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected latch exit once tracked D-state child exited and mount recovered")
+		}
+	})
+
+	t.Run("wait_delay_without_proc_pid_holds_until_fallback_expiry", func(t *testing.T) {
+		e := fixture(t)
+		ctx := context.Background()
+		chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+		chk.ProbeTimeout = 100 * time.Millisecond
+		chk.WaitDelayHold = 5 * time.Minute
+
+		setupMountinfo(t, e, "31 20 0:31 / /mnt/nfs4 rw - nfs4 10.0.0.2:/export rw\n")
+
+		var statCalls atomic.Int32
+		e.HostExec = func(_ context.Context, _ time.Duration, name string, _ ...string) (string, error) {
+			if name == "stat" {
+				if statCalls.Add(1) == 1 {
+					return "", exec.ErrWaitDelay
+				}
+				return "nfs\n", nil
+			}
+			return "", nil
+		}
+
+		runMountHung(e, ctx)
+		// Cycle 2 inside fallback hold (even with no /proc entry matched): no extra child spawned.
+		e.Now = e.Now.Add(2 * time.Minute)
+		runMountHung(e, ctx)
+		if statCalls.Load() != 1 {
+			t.Fatalf("spawned probe inside WaitDelay fallback hold: statCalls=%d want 1", statCalls.Load())
+		}
+		if !e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected latch armed while fallback hold active")
+		}
+
+		// After WaitDelayHold expires: re-probes cleanly and clears latch.
+		e.Now = e.Now.Add(4 * time.Minute)
+		runMountHung(e, ctx)
+		if statCalls.Load() != 2 {
+			t.Fatalf("expected re-probe after WaitDelayHold expiry: statCalls=%d want 2", statCalls.Load())
+		}
+		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+			t.Fatal("expected recovery after WaitDelayHold expiry")
+		}
+	})
 }

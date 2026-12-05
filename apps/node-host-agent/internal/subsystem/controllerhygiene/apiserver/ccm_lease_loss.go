@@ -212,7 +212,7 @@ func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLease
 
 	otherUP := 0
 	for _, r := range rows {
-		if r.Name == target || r.Name == "_lb" {
+		if r.Name == target || strings.HasSuffix(r.Name, "_lb") {
 			continue
 		}
 		if strings.HasPrefix(r.Status, "UP") {
@@ -277,7 +277,7 @@ func (c *CCMLeaseLossCheck) pickLocalServer(cfg cdeps.CCMLeaseLossConfig, rows [
 	selfHost := hostOfAddr(c.d.HubConf().SelfAPI)
 	if selfHost != "" {
 		for _, r := range rows {
-			if r.Name == "_lb" {
+			if strings.HasSuffix(r.Name, "_lb") {
 				continue
 			}
 			if hostOfAddr(r.Addr) == selfHost {
@@ -285,7 +285,7 @@ func (c *CCMLeaseLossCheck) pickLocalServer(cfg cdeps.CCMLeaseLossConfig, rows [
 			}
 		}
 		for _, s := range cfg.Servers {
-			if s.Name == "_lb" {
+			if strings.HasSuffix(s.Name, "_lb") {
 				continue
 			}
 			if hostOfAddr(s.Addr) == selfHost {
