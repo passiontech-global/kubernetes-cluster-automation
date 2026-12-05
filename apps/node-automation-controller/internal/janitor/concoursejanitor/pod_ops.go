@@ -50,14 +50,19 @@ func (j *concourseWorkdirJanitor) listWorkerPods(ctx context.Context) ([]corev1.
 // readyWorkerSiblings counts the OTHER concourse-worker pods
 // (same StatefulSet name prefix, not terminating) currently Ready from
 // the sweep-scoped pod slice — the "keep at least one worker serving"
-// census the wipe loop consults before deleting pod `exclude`.
-func readyWorkerSiblings(pods []corev1.Pod, exclude string) int {
+// census the wipe loop consults before deleting pod `exclude`. When
+// atcStates is non-nil (flyOK == true), siblings already in ATC state
+// "landed" are excluded because Concourse schedules zero builds onto them.
+func readyWorkerSiblings(pods []corev1.Pod, exclude string, atcStates map[string]string) int {
 	prefix := cjStatefulSet + "-"
 	ready := 0
 	for i := range pods {
 		p := &pods[i]
 		if p.Name == exclude || p.DeletionTimestamp != nil ||
 			!strings.HasPrefix(p.Name, prefix) {
+			continue
+		}
+		if atcStates != nil && atcStates[p.Name] == "landed" {
 			continue
 		}
 		if kube.PodReadyCond(p) {

@@ -789,3 +789,49 @@ type nopNodeReader struct{}
 func (nopNodeReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
 	return nil
 }
+
+type providerFuncCheck struct {
+	timeout time.Duration
+	fn      func(context.Context) probefw.Result
+}
+
+func (c providerFuncCheck) Run(ctx context.Context) probefw.Result { return c.fn(ctx) }
+func (c providerFuncCheck) PerCheckTimeout() time.Duration         { return c.timeout }
+
+func TestRunCheckIsolatedHonorsPerCheckTimeoutProvider(t *testing.T) {
+	defaultPerCheck := 40 * time.Millisecond
+	wantExtended := 220 * time.Millisecond
+
+	extended := runCheckIsolated(checkEntry{
+		name: "kine-cnpg-maint",
+		check: providerFuncCheck{
+			timeout: wantExtended,
+			fn: func(ctx context.Context) probefw.Result {
+				select {
+				case <-time.After(80 * time.Millisecond):
+					return probefw.Result{Pass: true}
+				case <-ctx.Done():
+					return probefw.Result{Infra: ctx.Err()}
+				}
+			},
+		},
+	}, t.Context(), defaultPerCheck)
+	if !extended.pass || extended.timedOut {
+		t.Fatalf("PerCheckTimeoutProvider check failed prematurely: %+v", extended)
+	}
+
+	plain := runCheckIsolated(checkEntry{
+		name: "ordinary-check",
+		check: funcCheck{fn: func(ctx context.Context) probefw.Result {
+			select {
+			case <-time.After(150 * time.Millisecond):
+				return probefw.Result{Pass: true}
+			case <-ctx.Done():
+				return probefw.Result{Infra: ctx.Err()}
+			}
+		}},
+	}, t.Context(), defaultPerCheck)
+	if !plain.timedOut || plain.pass {
+		t.Fatalf("plain check did not enforce default 40ms timeout: %+v", plain)
+	}
+}

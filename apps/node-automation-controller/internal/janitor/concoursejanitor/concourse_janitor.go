@@ -108,16 +108,19 @@
 package concoursejanitor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -196,6 +199,7 @@ type nodeStatsReader interface {
 type atcIface interface {
 	login(ctx context.Context, user, pass string) error
 	workerState(ctx context.Context, name string) (string, error)
+	workerStates(ctx context.Context) (map[string]string, error)
 	landWorker(ctx context.Context, name string) error
 	pruneWorker(ctx context.Context, name string) error
 }
@@ -335,6 +339,7 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 
 	wiped, skipped := 0, 0
 	var workerPods []corev1.Pod
+	var atcStates map[string]string
 	var workerPodsLoaded bool
 	// Descending ordinals — order is irrelevant (Parallel policy) as
 	// long as it is sequential: ≥1 worker always serves builds.
@@ -369,9 +374,10 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 			if rerr != nil {
 				return rerr
 			}
+			atcStates = j.listATCWorkerStates(ctx, flyOK, log)
 			workerPodsLoaded = true
 		}
-		if readyWorkerSiblings(workerPods, pod) == 0 {
+		if readyWorkerSiblings(workerPods, pod, atcStates) == 0 {
 			log.Info("SKIP: no other Ready worker — wiping would leave zero serving capacity",
 				"pod", pod)
 			skipped++
@@ -392,4 +398,22 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	}
 	log.Info("workdir-janitor done", "wiped", wiped, "skipped", skipped)
 	return nil
+}
+
+// listATCWorkerStates fetches the live ATC worker states map when ATC auth
+// succeeded; on transient error it logs, counts once, and falls back to pod
+// readiness alone (same fail-open ATC policy as login/land/prune).
+func (j *concourseWorkdirJanitor) listATCWorkerStates(ctx context.Context, flyOK bool, log logr.Logger) map[string]string {
+	if !flyOK || j.atc == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+	defer cancel()
+	states, err := j.atc.workerStates(cctx)
+	if err != nil {
+		log.Error(err, "list ATC worker states failed — relying on pod readiness only")
+		metrics.IncError(cmp.Or(j.queue, "concourse-workdir-janitor"))
+		return nil
+	}
+	return states
 }

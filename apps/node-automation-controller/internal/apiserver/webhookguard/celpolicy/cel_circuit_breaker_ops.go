@@ -192,17 +192,6 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 
 	g := snap.G
 	log := logf.FromContext(ctx)
-	gateKey := "cel_breaker/" + p.key()
-	// Emergency Fail -> Ignore flip bypasses FluxPatchGate (matches
-	// circuitbreaker/circuit_sweep.go emergencyPatch); cost-budget trips
-	// opt into FluxPatchGate via fluxKind/fluxKey to avoid GitOps ping-pong.
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now, SkipPartitionGuard: true})
-	if unverifiable {
-		metrics.IncError(g.Queue)
-	}
-	if !proceed {
-		return false, false, nil
-	}
 
 	stamp := strings.TrimSpace(now.UTC().Format(time.RFC3339) + " " + reason)
 	payload, err := json.Marshal(map[string]any{
@@ -216,21 +205,24 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 		},
 	})
 	if err != nil {
-		heal.RefundGrant(now)
 		return false, false, fmt.Errorf("marshal CEL trip patch %s: %w", p.key(), err)
 	}
 
+	// Emergency Fail -> Ignore flip bypasses heal.Allowed maintenance and
+	// fleet-budget holds (matches circuitbreaker/circuit_sweep.go emergencyPatch)
+	// so a broken policy cannot deadlock cluster admission during maintenance or
+	// budget exhaustion; heal.PatchObject still enforces DryRun and FluxPatchGate
+	// (for cost-budget trips with non-empty fluxKind/fluxKey).
 	log.Info("PATCH: circuit-breaking CEL policy to failurePolicy=Ignore",
 		"kind", p.Kind, "policy", p.Name, "reason", reason)
 	var patched *policyView
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            g.CS,
-		Obj:           p.Object,
-		Action:        "trip-cel-policy",
-		Now:           now,
-		BudgetGranted: true,
-		FluxKind:      fluxKind,
-		FluxKey:       fluxKey,
+		CS:       g.CS,
+		Obj:      p.Object,
+		Action:   "trip-cel-policy",
+		Now:      now,
+		FluxKind: fluxKind,
+		FluxKey:  fluxKey,
 	}, func(ctx context.Context) error {
 		var perr error
 		patched, perr = p.patchFn(ctx, payload)

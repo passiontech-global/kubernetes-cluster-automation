@@ -216,13 +216,25 @@ func Setup(d shared.Deps) error {
 		}
 		p.parallelism = cfg.parallelism
 		waves := max(1, (len(p.checks)+p.parallelism-1)/p.parallelism)
-		runTimeout := max(2*cfg.interval, time.Duration(waves)*p.Cfg.Timeouts.PerCheck+time.Minute)
-		// Bound /healthz liveness budget to 2*PerCheck + 1m (instead of the
-		// full multi-wave runTimeout, which can reach 47m+): run() emits
-		// shared.BeatLiveness(ctx) as each check commits so a healthy sweep
-		// refreshes the watchdog every PerCheck while a wedged sweep alerts
-		// within ~15m (M38).
-		livenessBudget := 2*p.Cfg.Timeouts.PerCheck + time.Minute
+		maxTimeout := p.Cfg.Timeouts.PerCheck
+		var sumExtra time.Duration
+		for _, e := range p.checks {
+			if prov, ok := e.check.(probefw.PerCheckTimeoutProvider); ok {
+				if want := prov.PerCheckTimeout(); want > p.Cfg.Timeouts.PerCheck {
+					sumExtra += want - p.Cfg.Timeouts.PerCheck
+					if want > maxTimeout {
+						maxTimeout = want
+					}
+				}
+			}
+		}
+		runTimeout := max(2*cfg.interval, time.Duration(waves)*p.Cfg.Timeouts.PerCheck+sumExtra+time.Minute)
+		// Bound /healthz liveness budget to 2*PerCheck + 1m (or max check
+		// timeout + PerCheck + 1m when a check declares PerCheckTimeoutProvider,
+		// e.g. 12m kine-cnpg-maint): run() emits shared.BeatLiveness(ctx) as
+		// each check commits so a healthy sweep refreshes the watchdog while
+		// long-running checks do not fire /healthz prematurely (M38).
+		livenessBudget := max(2*p.Cfg.Timeouts.PerCheck, maxTimeout+p.Cfg.Timeouts.PerCheck) + time.Minute
 		logf.Log.WithName(d.Name).Info("registered",
 			"checks", len(p.checks),
 			"parallelism", p.parallelism,
@@ -495,7 +507,13 @@ func runCheckIsolated(entry checkEntry, ctx context.Context,
 			}
 		}
 	}()
-	cctx, cancel := context.WithTimeout(ctx, perCheck)
+	timeout := perCheck
+	if prov, ok := entry.check.(probefw.PerCheckTimeoutProvider); ok {
+		if want := prov.PerCheckTimeout(); want > timeout {
+			timeout = want
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cctx = heal.WithModule(cctx, entry.name)
 	res := entry.check.Run(cctx)
@@ -508,7 +526,7 @@ func runCheckIsolated(entry checkEntry, ctx context.Context,
 	out.pass = res.Pass && res.Infra == nil && !out.timedOut
 	out.why = res.Why
 	if out.timedOut && out.why == "" {
-		out.why = fmt.Sprintf("check timed out after %s", perCheck)
+		out.why = fmt.Sprintf("check timed out after %s", timeout)
 	}
 	out.infra = res.Infra
 	return out

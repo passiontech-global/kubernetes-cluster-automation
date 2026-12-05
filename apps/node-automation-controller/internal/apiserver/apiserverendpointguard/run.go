@@ -166,10 +166,9 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	for _, ip := range toAdd {
 		delete(qPost, ip)
 	}
-	var sliceCopies []*discoveryv1.EndpointSlice
 	var sliceDirty []bool
 	if !useSlice {
-		sliceCopies, sliceDirty = convergeSlices(epsList, qPost, toAdd, portByIP)
+		_, sliceDirty = convergeSlices(epsList, qPost, toAdd, portByIP)
 	}
 
 	if len(toRemove) == 0 && len(toAdd) == 0 && len(toExpire) == 0 &&
@@ -184,8 +183,8 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 		suppressed, err = g.applySliceQuarantine(ctx, log, epsList, toRemove, toAdd,
 			quarantinedIPs, effectiveQuarantinedPorts, portByIP, healthyActive)
 	} else {
-		suppressed, err = g.applyEndpointsQuarantine(ctx, log, ep, toRemove, toAdd,
-			quarantinedIPs, effectiveQuarantinedPorts, portByIP, healthyActive, sliceCopies, sliceDirty)
+		suppressed, err = g.applyEndpointsQuarantine(ctx, log, ep, epsList, toRemove, toAdd,
+			quarantinedIPs, effectiveQuarantinedPorts, portByIP, healthyActive)
 	}
 	if err != nil {
 		return err

@@ -872,3 +872,228 @@ func TestEndpointGuardDualStackSingleControllerAndMultiSliceQuarantine(t *testin
 		}
 	})
 }
+
+func TestEndpointGuardBug02LiveRecomputePreventsLastRoutableRemoval(t *testing.T) {
+	t.Run("Endpoints probe-window race skips removal when sole peer vanishes mid-probe", func(t *testing.T) {
+		slice := kubeMirrorSlice("kubernetes-89b87", []string{"10.0.0.1", "10.0.0.2"})
+		ep := kubeEndpoints([]string{"10.0.0.1", "10.0.0.2"}, nil, nil)
+		cs := fake.NewSimpleClientset(slice)
+		dyn := testutil.NewDynamicClient(ep)
+		fakeServerVersion(cs, "1", "30")
+
+		probes := probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		}
+		g := newEndpointGuard(cs, dyn, probes)
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var raced atomic.Bool
+		g.probeFn = func(c context.Context, ip string) apiProbeResult {
+			res := probes.fn(c, ip)
+			if ip == "10.0.0.1" && raced.CompareAndSwap(false, true) {
+				// Simulate another controller stripping 10.0.0.2 while probing runs.
+				cur := getKubeEndpoints(t, dyn).DeepCopy()
+				removeEndpointIP(cur, "10.0.0.2")
+				if _, err := dyn.Resource(endpointsGVR).Namespace(endpointGuardNS).
+					Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+					t.Fatalf("concurrent endpoints update: %v", err)
+				}
+			}
+			return res
+		}
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		got := getKubeEndpoints(t, dyn)
+		if !endpointAddrSet(got)["10.0.0.1"] {
+			t.Fatalf("sole surviving IP 10.0.0.1 was removed after probe-window race: %v", endpointAddrSet(got))
+		}
+		if ann := got.GetAnnotations()[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation = %q, want empty", ann)
+		}
+		gotSlice, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-89b87", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sliceAddrSet(gotSlice)["10.0.0.1"] {
+			t.Fatalf("mirror slice dropped 10.0.0.1 after Endpoints abort: %v", sliceAddrSet(gotSlice))
+		}
+	})
+
+	t.Run("Endpoints 409 conflict retry aborts removal when peer demoted to notReady", func(t *testing.T) {
+		slice := kubeMirrorSlice("kubernetes-89b87", []string{"10.0.0.1", "10.0.0.2"})
+		ep := kubeEndpoints([]string{"10.0.0.1", "10.0.0.2"}, nil, nil)
+		ep.SetResourceVersion("1")
+		cs := fake.NewSimpleClientset(slice)
+		dyn := testutil.NewDynamicClient(ep)
+		fakeServerVersion(cs, "1", "30")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		attempts := 0
+		dyn.PrependReactor("update", "endpoints", func(a ktesting.Action) (bool, runtime.Object, error) {
+			attempts++
+			if attempts == 1 {
+				// Simulate concurrent controller moving 10.0.0.2 to notReadyAddresses
+				// and bumping ResourceVersion before returning 409 Conflict.
+				updated := kubeEndpoints([]string{"10.0.0.1"}, []string{"10.0.0.2"}, nil)
+				updated.SetResourceVersion("2")
+				if err := dyn.Tracker().Update(endpointsGVR, updated, endpointGuardNS); err != nil {
+					t.Fatalf("tracker update endpoints: %v", err)
+				}
+				return true, nil, apierrors.NewConflict(
+					schema.GroupResource{Resource: "endpoints"},
+					endpointGuardName, errors.New("resourceVersion mismatch"))
+			}
+			return true, nil, errors.New("unexpected second Endpoints update when removal must abort")
+		})
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("endpoints update attempts = %d, want 1 (aborted on retry without second update)", attempts)
+		}
+		got := getKubeEndpoints(t, dyn)
+		if !endpointAddrSet(got)["10.0.0.1"] {
+			t.Fatalf("10.0.0.1 lost routability after 409 retry: %v", endpointAddrSet(got))
+		}
+		if ann := got.GetAnnotations()[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation = %q, want empty", ann)
+		}
+	})
+
+	t.Run("EndpointSlice 409 conflict retry aborts removal when peer drops leaving 1 routable", func(t *testing.T) {
+		eps := kubeEndpointSlice([]string{"10.0.0.1", "10.0.0.2"})
+		eps.ResourceVersion = "1"
+		cs := fake.NewSimpleClientset(eps)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "33")
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		attempts := 0
+		cs.PrependReactor("update", "endpointslices", func(a ktesting.Action) (bool, runtime.Object, error) {
+			attempts++
+			if attempts == 1 {
+				obj, err := cs.Tracker().Get(
+					discoveryv1.SchemeGroupVersion.WithResource("endpointslices"),
+					endpointGuardNS, eps.Name,
+				)
+				if err != nil {
+					t.Fatalf("tracker get: %v", err)
+				}
+				cur := obj.(*discoveryv1.EndpointSlice).DeepCopy()
+				cur.ResourceVersion = "2"
+				removeSliceIP(cur, "10.0.0.2")
+				if err := cs.Tracker().Update(
+					discoveryv1.SchemeGroupVersion.WithResource("endpointslices"),
+					cur, endpointGuardNS,
+				); err != nil {
+					t.Fatalf("tracker update: %v", err)
+				}
+				return true, nil, apierrors.NewConflict(
+					schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"},
+					cur.Name, errors.New("resourceVersion mismatch"))
+			}
+			return true, nil, errors.New("unexpected second EndpointSlice update when removal must abort")
+		})
+
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("slice update attempts = %d, want 1", attempts)
+		}
+		got := getKubeSlice(t, cs)
+		if !sliceAddrSet(got)["10.0.0.1"] {
+			t.Fatalf("sole surviving IP 10.0.0.1 removed on conflict retry: %v", sliceAddrSet(got))
+		}
+		if ann := got.Annotations[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation = %q, want empty", ann)
+		}
+	})
+
+	t.Run("EndpointSlice multi-slice sibling race aborts removal without 409", func(t *testing.T) {
+		s0 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-a",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}},
+		}
+		s1 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-b",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.2"}}},
+		}
+		cs := fake.NewSimpleClientset(s0, s1)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+		probes := probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		}
+		g := newEndpointGuard(cs, dyn, probes)
+		for range endpointGuardErrCycles - 1 {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var raced atomic.Bool
+		g.probeFn = func(c context.Context, ip string) apiProbeResult {
+			res := probes.fn(c, ip)
+			if ip == "10.0.0.1" && raced.CompareAndSwap(false, true) {
+				// Concurrent controller empties sibling slice kubernetes-b while
+				// kubernetes-a retains its original RV (no 409 on kubernetes-a).
+				cur, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-b", metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get sibling slice: %v", err)
+				}
+				cur = cur.DeepCopy()
+				cur.Endpoints = nil
+				if _, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+					t.Fatalf("update sibling slice: %v", err)
+				}
+			}
+			return res
+		}
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		gotA, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-a", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sliceAddrSet(gotA)["10.0.0.1"] {
+			t.Fatalf("sole surviving IP 10.0.0.1 removed across siblings: %v", sliceAddrSet(gotA))
+		}
+		if ann := gotA.Annotations[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation = %q, want empty", ann)
+		}
+	})
+}

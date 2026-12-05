@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -741,6 +743,119 @@ func TestConcourseJanitorSelfHealDisabledRespected(t *testing.T) {
 			if strings.HasPrefix(ev, "land:") {
 				t.Fatalf("landWorker called despite self-heal=disabled: %v", events)
 			}
+		}
+	})
+}
+
+func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
+	t.Run("skips landWorker when heal budget exhausted before drain", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}}
+		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		j := cjTestJanitor(cs, st, atc)
+
+		// Exhaust the 1-token fleet budget before running the janitor.
+		if proceed, unver := heal.Gate(ctx, logr.Discard(), j.maintenance, cs, j.dyn, "other/item", time.Now()); !proceed || unver {
+			t.Fatalf("pre-exhaust budget gate = (%v,%v), want (true,false)", proceed, unver)
+		}
+
+		if err := j.run(ctx); err != nil {
+			t.Fatalf("j.run with exhausted budget: %v", err)
+		}
+		for _, ev := range events {
+			if strings.HasPrefix(ev, "land:") {
+				t.Fatalf("landWorker called despite exhausted budget: %v", events)
+			}
+		}
+		if got := cjPod(t, cs, "concourse-worker-0"); got.UID != "uid-0" {
+			t.Fatalf("worker pod replaced despite exhausted budget: %s", got.UID)
+		}
+	})
+
+	t.Run("refunds heal budget grant if aborted after drain before delete", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjReadySibling(),
+			cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}}
+		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		// When landWorker fires, drop the sibling's Ready condition so the
+		// post-drain sibling capacity check aborts delete cleanly.
+		atc.stateFn = func(name string) (string, error) {
+			if p1, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, cjReadySibling().Name); err == nil {
+				cp := p1.(*corev1.Pod).DeepCopy()
+				cp.Status.Conditions = nil
+				_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
+			}
+			return "landed", nil
+		}
+		j := cjTestJanitor(cs, st, atc)
+		if err := j.run(ctx); err != nil {
+			t.Fatalf("j.run mid-drain abort: %v", err)
+		}
+		if got := cjPod(t, cs, "concourse-worker-0"); got.UID != "uid-0" {
+			t.Fatalf("worker pod deleted despite sibling becoming unready mid-drain: %s", got.UID)
+		}
+		// Grant was refunded on abort so subsequent Gate calls can still proceed.
+		if proceed, unver := heal.Gate(ctx, logr.Discard(), j.maintenance, cs, j.dyn, "other/after-abort", time.Now()); !proceed || unver {
+			t.Fatalf("grant was not refunded after mid-drain abort (proceed=%v unver=%v)", proceed, unver)
+		}
+	})
+
+	t.Run("excludes ATC landed sibling when flyOK is true but falls back to K8s Ready when flyOK is false", func(t *testing.T) {
+		var events []string
+		sib := cjReadySibling()
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			sib,
+			cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, call int) (int64, int64, int64, error) {
+				if call == 1 {
+					return 160 * gib, 200 * gib, 10 * gib, nil
+				}
+				return 40 * gib, 200 * gib, 10 * gib, nil
+			}}
+		atc := &cjFakeATC{
+			events: &events,
+			states: map[string]string{sib.Name: "landed"},
+		}
+		j := cjTestJanitor(cs, st, atc)
+		if err := j.run(ctx); err != nil {
+			t.Fatalf("j.run with landed sibling: %v", err)
+		}
+		if got := cjPod(t, cs, "concourse-worker-0"); got.UID != "uid-0" {
+			t.Fatalf("worker-0 deleted when only sibling is ATC landed: %s", got.UID)
+		}
+
+		// When ATC login fails (flyOK == false), fallback relies solely on K8s Pod readiness.
+		atc.loginErr = errors.New("atc unreachable")
+		if err := j.run(ctx); err != nil {
+			t.Fatalf("j.run with flyOK=false: %v", err)
+		}
+		if got := cjPod(t, cs, "concourse-worker-0"); got.UID == "uid-0" {
+			t.Fatal("worker-0 not deleted when flyOK=false and K8s sibling is Ready")
 		}
 	})
 }

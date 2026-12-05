@@ -139,6 +139,18 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			"pod", podName, "nodefsOK", s.nodefsOK, "workdirOK", s.workdirOK)
 	}
 
+	// Evaluate maintenance/heal gate BEFORE j.drain (landWorker) so an
+	// exhausted heal budget or active hold never lands a worker without
+	// deleting/replacing its pod (BUG-10).
+	now := j.nowTime()
+	proceed, unverifiable := heal.Gate(ctx, log, j.maintenance, j.cs, j.dyn, "concourse-worker/"+podName, now)
+	if unverifiable {
+		return false, errors.New("maintenance/heal gate unverifiable — pod delete deferred")
+	}
+	if !proceed {
+		return false, nil
+	}
+
 	drained := false
 	if _, dry := heal.DryRunReason(ctx, pod); flyOK && !dry {
 		j.drain(ctx, podName, log)
@@ -146,22 +158,28 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	}
 
 	// Re-verify maintenance mutex and Ready sibling capacity after a
-	// potentially 30-minute drain window before deleting the worker (H22).
+	// potentially 30-minute drain window before deleting the worker (H22),
+	// refunding the budget grant if aborted before deletion.
 	if drained {
 		held, why, merr := j.maintenanceActive(ctx)
 		if merr != nil {
+			heal.RefundGrant(now)
 			return false, merr
 		}
 		if held {
+			heal.RefundGrant(now)
 			log.Info("DEFER: cluster maintenance started during drain — pod delete skipped",
 				"pod", podName, "why", why)
 			return false, nil
 		}
 		pods, lerr := j.listWorkerPods(ctx)
 		if lerr != nil {
+			heal.RefundGrant(now)
 			return false, lerr
 		}
-		if readyWorkerSiblings(pods, podName) == 0 {
+		atcStates := j.listATCWorkerStates(ctx, flyOK, log)
+		if readyWorkerSiblings(pods, podName, atcStates) == 0 {
+			heal.RefundGrant(now)
 			log.Info("SKIP: no other Ready worker after drain — aborting delete",
 				"pod", podName)
 			return false, nil
@@ -174,15 +192,8 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// mid-drain is a run error, same as bash set -e.
 	fresh, err := j.getPod(ctx, podName)
 	if err != nil {
+		heal.RefundGrant(now)
 		return false, fmt.Errorf("re-get pod %s before delete: %w", podName, err)
-	}
-	now := j.nowTime()
-	proceed, unverifiable := heal.Gate(ctx, log, j.maintenance, j.cs, j.dyn, "concourse-worker/"+podName, now)
-	if unverifiable {
-		return false, errors.New("maintenance/heal gate unverifiable — pod delete deferred")
-	}
-	if !proceed {
-		return false, nil
 	}
 	oldUID := fresh.UID
 	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)

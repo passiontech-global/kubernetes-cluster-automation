@@ -101,20 +101,28 @@ type workerRef struct {
 	Team  string `json:"team"`
 }
 
+// workerStates returns the map of worker name -> ATC state across all registered workers.
+func (c *atcClient) workerStates(ctx context.Context) (map[string]string, error) {
+	var workers []workerRef
+	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(workers))
+	for _, w := range workers {
+		out[w.Name] = w.State
+	}
+	return out, nil
+}
+
 // workerState returns the ATC-recorded state of worker `name`
 // ("running", "landing", "landed", "stalled", "retiring", "retired"),
 // or "" when the worker is not registered at all.
 func (c *atcClient) workerState(ctx context.Context, name string) (string, error) {
-	var workers []workerRef
-	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
+	states, err := c.workerStates(ctx)
+	if err != nil {
 		return "", err
 	}
-	for _, w := range workers {
-		if w.Name == name {
-			return w.State, nil
-		}
-	}
-	return "", nil
+	return states[name], nil
 }
 
 // landWorker PUTs /api/v1/workers/<name>/land — ATC stops scheduling

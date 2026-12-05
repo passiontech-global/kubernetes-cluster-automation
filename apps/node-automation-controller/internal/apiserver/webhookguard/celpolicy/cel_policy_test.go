@@ -458,8 +458,10 @@ func TestCELPolicyPromQLErrorStormTripAndRestore(t *testing.T) {
 }
 
 func TestCELPolicyMaintenanceHoldAndFluxPatchGate(t *testing.T) {
-	// 1. Maintenance hold (cordoned node -> AllowedV defers): neither critical-NS
-	// patch nor breaker trip executes.
+	// 1. Maintenance hold (cordoned node -> Allowed defers): blocks
+	// critical-NS hardening patch, while emergency Fail -> Ignore circuit
+	// breaker trip bypasses maintenance/budget hold (matching webhook
+	// circuitbreaker/circuit_sweep.go H13).
 	vap := testVAP("vap-hold", ptr.To(admissionv1.Fail), nil)
 	vap.Spec.ParamKind = &admissionv1.ParamKind{APIVersion: "example.com/v1", Kind: "PolicyParam"}
 	vapb := &admissionv1.ValidatingAdmissionPolicyBinding{
@@ -486,12 +488,52 @@ func TestCELPolicyMaintenanceHoldAndFluxPatchGate(t *testing.T) {
 		t.Fatalf("Sweep 2 under maintenance hold: %v", err)
 	}
 	got, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-hold", metav1.GetOptions{})
-	if *got.Spec.FailurePolicy != admissionv1.Fail {
-		t.Fatalf("maintenance hold failed to block trip: %v", *got.Spec.FailurePolicy)
+	if *got.Spec.FailurePolicy != admissionv1.Ignore {
+		t.Fatalf("emergency Fail->Ignore trip blocked by maintenance hold: %v", *got.Spec.FailurePolicy)
 	}
 	if got.Spec.MatchConstraints.NamespaceSelector != nil {
 		t.Fatalf("maintenance hold failed to block critical-NS patch: %+v", got.Spec.MatchConstraints.NamespaceSelector)
 	}
+
+	// Exhausted fleet heal budget must likewise keep critical-NS gated while
+	// allowing emergency Fail -> Ignore trip (H13).
+	t.Run("exhausted fleet budget blocks critical-NS while emergency Fail->Ignore trip still fires", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		v := testVAP("vap-budget-exhausted", ptr.To(admissionv1.Fail), nil)
+		v.Spec.ParamKind = &admissionv1.ParamKind{APIVersion: "example.com/v1", Kind: "PolicyParam"}
+		vb := &admissionv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "vapb-budget-exhausted"},
+			Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName: "vap-budget-exhausted",
+				ParamRef:   &admissionv1.ParamRef{Name: "missing", Namespace: "default"},
+			},
+		}
+		bcs := fake.NewSimpleClientset(v, vb)
+		bs, bg, bnow := newTestSweeperAndGuard(t, bcs)
+		bs.tripWindow = time.Minute
+		bs.minMissingCycles = 1
+
+		// Pre-consume the single fleet budget token.
+		if ok, unver := heal.Allowed(ctx, logf.FromContext(ctx), heal.GateOpts{CS: bcs, Dyn: bg.Dyn, Key: "pre-spend", Now: *bnow}); !ok || unver {
+			t.Fatalf("pre-spend budget = (%v,%v), want (true,false)", ok, unver)
+		}
+		if err := bs.Sweep(ctx, makeSnap(ctx, bg)); err != nil {
+			t.Fatalf("arm sweep: %v", err)
+		}
+		*bnow = bnow.Add(2 * time.Minute)
+		if err := bs.Sweep(ctx, makeSnap(ctx, bg)); err != nil {
+			t.Fatalf("trip sweep under exhausted budget: %v", err)
+		}
+		gotB, _ := bcs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-budget-exhausted", metav1.GetOptions{})
+		if *gotB.Spec.FailurePolicy != admissionv1.Ignore {
+			t.Fatalf("emergency Fail->Ignore trip blocked by exhausted budget: %v", *gotB.Spec.FailurePolicy)
+		}
+		if gotB.Spec.MatchConstraints.NamespaceSelector != nil {
+			t.Fatalf("exhausted budget failed to block critical-NS patch: %+v", gotB.Spec.MatchConstraints.NamespaceSelector)
+		}
+	})
 
 	// 2. Flux-managed policies (managedFields OR helm/kustomize toolkit labels)
 	// are NEVER mutated by cel_criticalns — instead CELPolicyCriticalNSExposed

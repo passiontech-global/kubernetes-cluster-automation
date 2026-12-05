@@ -18,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -43,6 +44,7 @@ const (
 	urgentBloatMinIdxBytes = 1 << 30
 	statsQueryTimeout      = 15 * time.Second
 	maintQueryTimeout      = 10 * time.Minute
+	maintCheckTimeout      = 12 * time.Minute
 )
 
 var (
@@ -321,8 +323,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// PerCheckTimeout implements probefw.PerCheckTimeoutProvider so emergency
+// compaction and REINDEX CONCURRENTLY can complete up to maintQueryTimeout
+// (10m) plus stats/lock overhead without raising the 2m timeout for all checks.
+func (c *KineCNPGMaintCheck) PerCheckTimeout() time.Duration {
+	return maintCheckTimeout
+}
+
 // Run audits and maintains each configured CNPG Kine primary cluster.
 func (c *KineCNPGMaintCheck) Run(ctx context.Context) probefw.Result {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKineCNPGMaint)
+	if c.Policy != nil {
+		ctx = heal.WithPolicy(ctx, c.Policy)
+	}
 	var horizonRep, bytesRep, deadRep, locksRep, invalidRep, summaryRep probefw.SweepReport
 	closeAll := func() {
 		horizonRep.Close(&c.horizonEmitted, kineCNPGRevisionHorizonGauge.DeleteLabelValues)
@@ -472,6 +485,24 @@ func isUrgentIndexBloat(heap, idx int64) bool {
 	return idx > urgentBloatIndexRatio*heap
 }
 
+// allowSQLMaint enforces dry-run mode and the maintenance/heal budget gate
+// before opening any SQL advisory lock or executing DDL/DML writes on CNPG.
+func (c *KineCNPGMaintCheck) allowSQLMaint(ctx context.Context, log logr.Logger, action, gateSuffix string, now time.Time) bool {
+	if _, dry := heal.DryRunReason(ctx, nil); dry {
+		_ = heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, nil, action, now)
+		return false
+	}
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+		Key: probefw.SelfHealKey(CheckNameKineCNPGMaint, gateSuffix),
+		Now: now,
+	})
+	if unverifiable {
+		c.IncError(ctx)
+		return false
+	}
+	return proceed
+}
+
 func (c *KineCNPGMaintCheck) runCompaction(
 	ctx context.Context,
 	log logr.Logger,
@@ -482,6 +513,10 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	summaryRep *probefw.SweepReport,
 ) {
 	key := tgt.clusterKey()
+	gateNow := c.Now()
+	if !c.allowSQLMaint(ctx, log, "compact-kine-cnpg:"+key, key+"/compact", gateNow) {
+		return
+	}
 	lockCtx, lockCancel := context.WithTimeout(ctx, maintQueryTimeout)
 	defer lockCancel()
 
@@ -492,6 +527,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		return
 	}
 	if !acquired {
+		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg emergency compaction: advisory lock busy", "cluster", key)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "skipped_lock_busy").Inc()
 		return
@@ -513,10 +549,12 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	}
 	horizon := cur.head - cur.compactRev
 	if cur.head <= c.watchTail {
+		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg compaction: head inside watch tail", "cluster", key, "head", cur.head, "tail", c.watchTail)
 		return
 	}
 	if horizon <= c.retainedMax && cur.rows <= c.rowsMax {
+		c.RefundGrant(ctx, gateNow)
 		return
 	}
 
@@ -542,6 +580,7 @@ func (c *KineCNPGMaintCheck) runCompaction(
 				firstChunkInclusive = true
 			}
 		} else {
+			c.RefundGrant(ctx, gateNow)
 			return
 		}
 	}
@@ -622,6 +661,10 @@ func (c *KineCNPGMaintCheck) runReindex(
 	summaryRep *probefw.SweepReport,
 ) bool {
 	key := tgt.clusterKey()
+	gateNow := c.Now()
+	if !c.allowSQLMaint(ctx, log, "reindex-kine-cnpg:"+key, key+"/reindex", gateNow) {
+		return false
+	}
 	rCtx, rCancel := context.WithTimeout(ctx, maintQueryTimeout)
 	defer rCancel()
 
@@ -632,6 +675,7 @@ func (c *KineCNPGMaintCheck) runReindex(
 		return false
 	}
 	if !acquired {
+		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg reindex: advisory lock busy", "cluster", key)
 		kineCNPGReindexRunsTotal.WithLabelValues(key, "skipped_lock_busy").Inc()
 		return false

@@ -72,6 +72,13 @@ type Check interface {
 	Run(ctx context.Context) Result
 }
 
+// PerCheckTimeoutProvider is optionally implemented by checks that run bounded
+// long-running maintenance (such as kine-cnpg-maint chunked compaction and
+// REINDEX CONCURRENTLY) needing more headroom than the global PerCheck timeout.
+type PerCheckTimeoutProvider interface {
+	PerCheckTimeout() time.Duration
+}
+
 // Deps carries the genuinely shared, read-mostly dependencies every
 // check needs: the module's ops/queue name, the typed and dynamic
 // clients, the resolved HEALTH_* config, and the test seams

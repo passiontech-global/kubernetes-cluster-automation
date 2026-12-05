@@ -9,12 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kfake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -267,4 +270,127 @@ func TestHelmReleaseUnlockerPendingSecretDeleteNotFound(t *testing.T) {
 	if got := hrAnnotation(t, dyn, helmReleaseGVRs[0], "apps", "myapp", fluxReconcileAnno); got != "" {
 		t.Fatal("requestedAt stamped although the delete raced away")
 	}
+}
+
+func TestHelmReleaseUnlockerBug08StalePendingAndLiveReverify(t *testing.T) {
+	t.Run("refuses stale pending revision when newer release revision exists", func(t *testing.T) {
+		hr := hrObj("apps", "myapp", "v2")
+		hrReady(hr, "False", "Helm upgrade failed: another operation (install/upgrade/rollback) is in progress")
+
+		dyn := newDynFake(hr)
+		cs := kfake.NewSimpleClientset(
+			helmRelSecret("apps", "sh.helm.release.v1.myapp.v1", "myapp", 1, "superseded"),
+			helmRelSecret("apps", "sh.helm.release.v1.myapp.v2", "myapp", 2, "pending-upgrade"),
+			helmRelSecret("apps", "sh.helm.release.v1.myapp.v3", "myapp", 3, "deployed"),
+		)
+		u := newUnlocker(cs, dyn, time.Hour, "apps/myapp")
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !secretExists(t, cs, "apps", "sh.helm.release.v1.myapp.v2") {
+			t.Fatal("stale pending secret v2 deleted despite newer v3 release existing")
+		}
+		if got := hrAnnotation(t, dyn, helmReleaseGVRs[0], "apps", "myapp", fluxReconcileAnno); got != "" {
+			t.Fatalf("HR annotated despite stale pending revision: %q", got)
+		}
+	})
+
+	t.Run("aborts delete when live Get shows secret transitioned out of pending and refunds grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		hr := hrObj("apps", "myapp", "v2")
+		hrReady(hr, "False", "another operation is in progress")
+		v1 := helmRelSecret("apps", "sh.helm.release.v1.myapp.v1", "myapp", 1, "superseded")
+		v2 := helmRelSecret("apps", "sh.helm.release.v1.myapp.v2", "myapp", 2, "pending-upgrade")
+		v2.UID = "uid-v2"
+		v2.ResourceVersion = "10"
+
+		dyn := newDynFake(hr)
+		cs := kfake.NewSimpleClientset(v1, v2)
+		cs.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			ga := a.(ktesting.GetAction)
+			if ga.GetName() == v2.Name {
+				live := v2.DeepCopy()
+				live.Labels["status"] = "deployed"
+				live.ResourceVersion = "11"
+				return true, live, nil
+			}
+			return false, nil, nil
+		})
+		u := newUnlocker(cs, dyn, time.Hour, "apps/myapp")
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !secretExists(t, cs, "apps", v2.Name) {
+			t.Fatal("secret deleted despite live Get showing status=deployed")
+		}
+		if got := hrAnnotation(t, dyn, helmReleaseGVRs[0], "apps", "myapp", fluxReconcileAnno); got != "" {
+			t.Fatalf("HR annotated despite live abort: %q", got)
+		}
+		// Grant was refunded so budget capacity remains available.
+		proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "other/hr", u.now.Now())
+		if !proceed || unver {
+			t.Fatalf("heal grant was not refunded after live Get status transition abort (proceed=%v unver=%v)", proceed, unver)
+		}
+	})
+
+	t.Run("aborts delete when live Get shows UID mismatch and sets RV+UID Preconditions on match", func(t *testing.T) {
+		hr := hrObj("apps", "myapp", "v2")
+		hrReady(hr, "False", "another operation is in progress")
+		v1 := helmRelSecret("apps", "sh.helm.release.v1.myapp.v1", "myapp", 1, "deployed")
+		v2 := helmRelSecret("apps", "sh.helm.release.v1.myapp.v2", "myapp", 2, "pending-upgrade")
+		v2.UID = types.UID("uid-stale")
+		v2.ResourceVersion = "10"
+
+		dyn := newDynFake(hr)
+		cs := kfake.NewSimpleClientset(v1, v2)
+		uidMismatch := true
+		var gotUID types.UID
+		var gotRV string
+		cs.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			ga := a.(ktesting.GetAction)
+			if ga.GetName() == v2.Name && uidMismatch {
+				live := v2.DeepCopy()
+				live.UID = types.UID("uid-new")
+				live.ResourceVersion = "12"
+				return true, live, nil
+			}
+			return false, nil, nil
+		})
+		cs.PrependReactor("delete", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			da := a.(ktesting.DeleteAction)
+			if pre := da.GetDeleteOptions().Preconditions; pre != nil {
+				if pre.UID != nil {
+					gotUID = *pre.UID
+				}
+				if pre.ResourceVersion != nil {
+					gotRV = *pre.ResourceVersion
+				}
+			}
+			return false, nil, nil
+		})
+		u := newUnlocker(cs, dyn, time.Hour, "apps/myapp")
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !secretExists(t, cs, "apps", v2.Name) {
+			t.Fatal("secret deleted despite UID mismatch")
+		}
+
+		// Now live Get returns the matching secret with RV="10"; delete must carry both UID & RV.
+		uidMismatch = false
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if secretExists(t, cs, "apps", v2.Name) {
+			t.Fatal("secret not deleted when live UID & pending status matched")
+		}
+		if gotUID != "uid-stale" || gotRV != "10" {
+			t.Fatalf("DeleteOptions Preconditions = (UID=%q, RV=%q), want (uid-stale, 10)", gotUID, gotRV)
+		}
+	})
 }

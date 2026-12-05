@@ -14,6 +14,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -1135,4 +1136,251 @@ func bad(ctx context.Context, cs any) {
 			t.Fatalf("expected 2 violations (1-arg unguarded Patch + uncalled cross-pkg 3-arg Patch), got %d: %v", len(got), got)
 		}
 	})
+}
+
+var kineSQLWriteMethods = map[string]bool{
+	"CompactChunk":          true,
+	"VacuumAnalyze":         true,
+	"DropIndexConcurrently": true,
+	"ReindexConcurrently":   true,
+}
+
+// TestKineCNPGSQLWritesDryRunGuarded ensures all PostgreSQL write operations in
+// internal/health/datastore/kinecnpg remain gated on heal.DryRunReason +
+// CheckDryRun* + HealAllowed before execution, so dry-run and maintenance holds
+// cannot be bypassed for SQL DDL/DML writes.
+func TestKineCNPGSQLWritesDryRunGuarded(t *testing.T) {
+	fset := token.NewFileSet()
+	absDir := filepath.Join(moduleRoot, filepath.FromSlash("internal/health/datastore/kinecnpg"))
+	entries, err := fs.ReadDir(os.DirFS(absDir), ".")
+	if err != nil {
+		t.Fatalf("readdir %s: %v", absDir, err)
+	}
+	var files []parsedFile
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".go") || strings.HasSuffix(de.Name(), "_test.go") {
+			continue
+		}
+		full := filepath.Join(absDir, de.Name())
+		f, err := parser.ParseFile(fset, full, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", full, err)
+		}
+		files = append(files, parsedFile{
+			relSlash: "internal/health/datastore/kinecnpg/" + de.Name(),
+			pkgDir:   "internal/health/datastore/kinecnpg",
+			ast:      f,
+			imports:  fileImportMap(f),
+		})
+	}
+	if len(files) == 0 {
+		t.Fatal("parsed 0 files in internal/health/datastore/kinecnpg")
+	}
+	if violations := scanKineCNPGSQLWrites(fset, files); len(violations) > 0 {
+		t.Fatalf("unguarded kinecnpg SQL write(s):\n  %s", strings.Join(violations, "\n  "))
+	}
+
+	t.Run("catches unguarded SQL writes and stray Exec calls", func(t *testing.T) {
+		parseSnippet := func(relSlash, src string) parsedFile {
+			t.Helper()
+			f, err := parser.ParseFile(fset, relSlash, src, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", relSlash, err)
+			}
+			return parsedFile{
+				relSlash: relSlash,
+				pkgDir:   "internal/health/datastore/kinecnpg",
+				ast:      f,
+				imports:  fileImportMap(f),
+			}
+		}
+		badFiles := []parsedFile{
+			parseSnippet("internal/health/datastore/kinecnpg/bad.go", `package kinecnpg
+import "context"
+type fakeSess struct{}
+func (s *fakeSess) CompactChunk(ctx context.Context) error { return nil }
+func runBad(ctx context.Context, s *fakeSess, conn any) {
+	_ = s.CompactChunk(ctx)
+	_, _ = conn.(interface{ Exec(context.Context, string) (any, error) }).Exec(ctx, "DELETE FROM kine")
+}
+`),
+		}
+		got := scanKineCNPGSQLWrites(fset, badFiles)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (unguarded CompactChunk + stray Exec), got %d: %v", len(got), got)
+		}
+	})
+}
+
+func scanKineCNPGSQLWrites(fset *token.FileSet, files []parsedFile) []string {
+	dryHelpers := findKineDryRunHelpers(files)
+	var violations []string
+	for _, pf := range files {
+		healIdent := importLocalIdent(pf, healImportPath)
+		for _, decl := range pf.ast.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			isSessionMethod := funcHasRecvType(fd, "pgxSession") && kineSQLWriteMethods[fd.Name.Name]
+
+			// Find first SQL write call and whether any Exec sits outside pgxSession write methods.
+			var firstWritePos token.Pos
+			for _, st := range fd.Body.List {
+				ast.Inspect(st, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					if sel.Sel.Name == "Exec" && !isSessionMethod {
+						pos := fset.Position(call.Pos())
+						violations = append(violations, pf.relSlash+":"+strconv.Itoa(pos.Line)+" (unguarded .Exec)")
+					}
+					if kineSQLWriteMethods[sel.Sel.Name] && !isSessionMethod {
+						if firstWritePos == token.NoPos {
+							firstWritePos = call.Pos()
+						}
+					}
+					return true
+				})
+			}
+			if firstWritePos == token.NoPos {
+				continue
+			}
+			if !hasPreWriteSQLGuard(fd.Body, firstWritePos, healIdent, dryHelpers) {
+				pos := fset.Position(firstWritePos)
+				violations = append(violations, pf.relSlash+":"+strconv.Itoa(pos.Line)+" (SQL write lacks preceding DryRunReason/HealAllowed guard)")
+			}
+		}
+	}
+	return violations
+}
+
+func findKineDryRunHelpers(files []parsedFile) map[string]bool {
+	helpers := map[string]bool{}
+	for _, pf := range files {
+		healIdent := importLocalIdent(pf, healImportPath)
+		if healIdent == "" {
+			continue
+		}
+		for _, decl := range pf.ast.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			var hasDryReason, hasCheckDry, hasHealAllowed bool
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == healIdent {
+					if sel.Sel.Name == "DryRunReason" {
+						hasDryReason = true
+					}
+				}
+				if sel.Sel.Name == "CheckDryRun" || sel.Sel.Name == "CheckDryRunAt" {
+					hasCheckDry = true
+				}
+				if sel.Sel.Name == "HealAllowed" {
+					hasHealAllowed = true
+				}
+				return true
+			})
+			if hasDryReason && hasCheckDry && hasHealAllowed {
+				helpers[fd.Name.Name] = true
+			}
+		}
+	}
+	return helpers
+}
+
+func hasPreWriteSQLGuard(body *ast.BlockStmt, firstWritePos token.Pos, healIdent string, dryHelpers map[string]bool) bool {
+	hasDry := false
+	hasHeal := false
+	for _, stmt := range body.List {
+		if stmt.Pos() >= firstWritePos {
+			break
+		}
+		ifStmt, ok := stmt.(*ast.IfStmt)
+		if !ok || ifStmt.Else != nil || !blockEndsInReturn(ifStmt.Body) {
+			continue
+		}
+		condCalls := func(target string, pkgIdent string) bool {
+			found := false
+			ast.Inspect(ifStmt.Cond, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if pkgIdent != "" {
+					id, ok := sel.X.(*ast.Ident)
+					if !ok || id.Name != pkgIdent {
+						return true
+					}
+				}
+				if sel.Sel.Name == target {
+					found = true
+				}
+				return true
+			})
+			return found
+		}
+		for h := range dryHelpers {
+			if condCalls(h, "") {
+				return true
+			}
+		}
+		if healIdent != "" && condCalls("DryRunReason", healIdent) {
+			hasDry = true
+		}
+		if condCalls("HealAllowed", "") || (healIdent != "" && condCalls("Allowed", healIdent)) {
+			hasHeal = true
+		}
+		if hasDry && hasHeal {
+			return true
+		}
+	}
+	return false
+}
+
+func blockEndsInReturn(b *ast.BlockStmt) bool {
+	if b == nil || len(b.List) == 0 {
+		return false
+	}
+	_, ok := b.List[len(b.List)-1].(*ast.ReturnStmt)
+	return ok
+}
+
+func funcHasRecvType(fd *ast.FuncDecl, typeName string) bool {
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return false
+	}
+	expr := fd.Recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == typeName
+}
+
+func importLocalIdent(pf parsedFile, wantPath string) string {
+	for local, p := range pf.imports {
+		if p == wantPath {
+			return local
+		}
+	}
+	return ""
 }

@@ -3,6 +3,7 @@
 package clusterhealthprobes
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -98,6 +99,47 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	pEmpty := mEmpty.Added[0].(*shared.Periodic)
 	if pEmpty.RunTimeout < 2*5*time.Minute {
 		t.Fatalf("empty-roster RunTimeout = %v, want >= 10m (2*interval)", pEmpty.RunTimeout)
+	}
+}
+
+type stubLongTimeoutCheck struct{ d time.Duration }
+
+func (stubLongTimeoutCheck) Run(context.Context) probefw.Result {
+	return probefw.Result{Pass: true}
+}
+
+func (c stubLongTimeoutCheck) PerCheckTimeout() time.Duration {
+	return c.d
+}
+
+func TestSetupExtendsBudgetForPerCheckTimeoutProvider(t *testing.T) {
+	t.Setenv("CLUSTER_HEALTH_PROBES_INTERVAL", "")
+	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
+	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
+	m := testutil.NewStubManager()
+	regs := make([]shared.CheckReg, 147)
+	for i := range regs {
+		regs[i] = shared.CheckReg{
+			Name: fmt.Sprintf("synthetic-check-%d", i),
+			New:  func(*probefw.Deps) probefw.Check { return nil },
+		}
+	}
+	regs[0] = shared.CheckReg{
+		Name: "kine-cnpg-maint",
+		New:  func(*probefw.Deps) probefw.Check { return stubLongTimeoutCheck{d: 12 * time.Minute} },
+	}
+	if err := Setup(shared.Deps{
+		Name:      "cluster-health-probes",
+		Mgr:       m,
+		CS:        fake.NewSimpleClientset(),
+		Dyn:       testutil.NewDynamicClient(),
+		CheckRegs: regs,
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	p := m.Added[0].(*shared.Periodic)
+	if p.RunTimeout != 49*time.Minute {
+		t.Fatalf("RunTimeout = %v, want 49m (39m + 10m extra for 12m check)", p.RunTimeout)
 	}
 }
 

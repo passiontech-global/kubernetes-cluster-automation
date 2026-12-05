@@ -132,20 +132,22 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	// the revision scan below matches on. Storage ns is flux's
 	// GetStorageNamespace() — spec.storageNamespace || HR namespace;
 	// targetNamespace is NOT part of that chain.
+	storageNS := hrStorageNS(hr)
 	secrets, err := kube.ListAll(ctx,
 		metav1.ListOptions{
 			ResourceVersion: "0",
 			Limit:           kube.DefaultListPageSize,
 			LabelSelector:   "owner=helm,name=" + release,
 			FieldSelector:   "type=helm.sh/release.v1"},
-		kube.Secrets(u.cs, hrStorageNS(hr)))
+		kube.Secrets(u.cs, storageNS))
 	if err != nil {
 		return false, fmt.Errorf("list release secrets in %s for %s: %w",
-			hrStorageNS(hr), release, err)
+			storageNS, release, err)
 	}
 
 	var pending *corev1.Secret
 	pendingRev := -1
+	maxRev := -1
 	var safeRevs []int // deployed/superseded revisions = rollback targets
 	for i := range secrets {
 		s := &secrets[i]
@@ -155,6 +157,9 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		rev, err := strconv.Atoi(s.Labels["version"])
 		if err != nil {
 			continue
+		}
+		if rev > maxRev {
+			maxRev = rev
 		}
 		switch st := s.Labels["status"]; {
 		case strings.HasPrefix(st, "pending-"):
@@ -167,6 +172,11 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	}
 	if pending == nil {
 		log.Info("skip: no pending-* release secret — not the pending deadlock", "hr", key, "release", release)
+		return false, nil
+	}
+	if pendingRev != maxRev {
+		log.Info("skip: pending revision is not the latest release revision — refusing",
+			"hr", key, "release", release, "pendingRev", pendingRev, "maxRev", maxRev)
 		return false, nil
 	}
 	olderSafe := false
@@ -232,17 +242,47 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		return false, nil
 	}
 
+	// Consistent live re-GET before deleting so a concurrent upgrade that
+	// just committed in-place (status pending-* -> deployed) or replaced the
+	// secret is never deleted on stale list cache state.
+	live, err := u.cs.CoreV1().Secrets(storageNS).Get(ctx, pending.Name, metav1.GetOptions{})
+	if err != nil {
+		heal.RefundGrant(nowT)
+		if apierrors.IsNotFound(err) {
+			log.Info("skip: pending release secret already gone — raced with helm-controller",
+				"hr", key, "secret", storageNS+"/"+pending.Name)
+			return false, nil
+		}
+		return false, fmt.Errorf("re-get pending secret %s/%s: %w", storageNS, pending.Name, err)
+	}
+	if live.UID != pending.UID {
+		heal.RefundGrant(nowT)
+		log.Info("skip: pending release secret UID changed — raced before delete",
+			"hr", key, "secret", live.Namespace+"/"+live.Name, "wantUID", pending.UID, "liveUID", live.UID)
+		return false, nil
+	}
+	if st := live.Labels["status"]; !strings.HasPrefix(st, "pending-") {
+		heal.RefundGrant(nowT)
+		log.Info("skip: pending release secret no longer pending — refusing delete",
+			"hr", key, "secret", live.Namespace+"/"+live.Name, "status", st)
+		return false, nil
+	}
+
+	delOpts := kube.UIDDeleteOptions(live.UID, "")
+	if rv := live.ResourceVersion; rv != "" {
+		delOpts.Preconditions.ResourceVersion = &rv
+	}
+
 	log.Info("ACTION: delete stuck pending release secret",
-		"hr", key, "secret", pending.Name, "status", pending.Labels["status"], "rev", pendingRev)
+		"hr", key, "secret", live.Name, "status", live.Labels["status"], "rev", pendingRev)
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            u.cs,
-		Obj:           pending,
+		Obj:           live,
 		Action:        "delete-pending-helm-secret",
 		Now:           nowT,
 		BudgetGranted: true,
 	}, func(ctx context.Context) error {
-		return u.cs.CoreV1().Secrets(pending.Namespace).Delete(ctx, pending.Name,
-			kube.UIDDeleteOptions(pending.UID, ""))
+		return u.cs.CoreV1().Secrets(live.Namespace).Delete(ctx, live.Name, delOpts)
 	})
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {

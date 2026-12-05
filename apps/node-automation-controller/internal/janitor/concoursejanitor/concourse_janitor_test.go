@@ -2,6 +2,7 @@ package concoursejanitor
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -68,6 +69,13 @@ func (f *cjFakeATC) workerState(_ context.Context, name string) (string, error) 
 	return f.states[name], nil
 }
 
+func (f *cjFakeATC) workerStates(_ context.Context) (map[string]string, error) {
+	if f.stateErr != nil {
+		return nil, f.stateErr
+	}
+	return maps.Clone(f.states), nil
+}
+
 func (f *cjFakeATC) landWorker(_ context.Context, name string) error {
 	*f.events = append(*f.events, "land:"+name)
 	if f.landErr != nil {
@@ -79,6 +87,7 @@ func (f *cjFakeATC) landWorker(_ context.Context, name string) error {
 
 func (f *cjFakeATC) pruneWorker(_ context.Context, name string) error {
 	*f.events = append(*f.events, "prune:"+name)
+	delete(f.states, name)
 	return nil
 }
 

@@ -18,12 +18,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -763,6 +766,139 @@ func TestKineCNPGBelowHorizonCursorResumeAndOversizedChunkRevs(t *testing.T) {
 		}
 		if len(sess.chunks) != 1 || sess.chunks[0].lo != 10000 || sess.chunks[0].hi != 59000 {
 			t.Fatalf("chunks overflowed or mis-clamped: %+v", sess.chunks)
+		}
+	})
+}
+
+func TestKineCNPGMaintBug09TimeoutDryRunAndMaintenanceGate(t *testing.T) {
+	const ns = "kmc-nonprod"
+	const cluster = "cnpg-kine-nonprod"
+	key := ns + "/" + cluster
+	testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "ok")
+	testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "skipped_lock_busy")
+	testutil.CleanupMetric(t, kineCNPGReindexRunsTotal, key, "ok")
+
+	t.Run("declares 12m PerCheckTimeout via probefw.PerCheckTimeoutProvider", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", "")
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d)
+		prov, ok := chk.(probefw.PerCheckTimeoutProvider)
+		if !ok {
+			t.Fatal("KineCNPGMaintCheck must implement probefw.PerCheckTimeoutProvider")
+		}
+		if got := prov.PerCheckTimeout(); got != 12*time.Minute {
+			t.Fatalf("PerCheckTimeout = %v, want 12m", got)
+		}
+	})
+
+	t.Run("dry-run skips compaction and reindex SQL writes while preserving observation", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{CheckNameKineCNPGMaint: true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=01:00-02:00")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		probetest.FreezeNow(d, time.Date(2026, 12, 4, 1, 15, 0, 0, time.UTC))
+
+		sess := &fakeDBSession{
+			lockAcquire: true,
+			invalids:    []invalidIndex{{schema: "public", name: "kine_idx_ccnew"}},
+			statsQueue: []kineStats{
+				{head: 60000, compactRev: 1000, rows: 5000, heapBytes: 50 << 20, indexBytes: 10 << 20},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Infra != nil {
+			t.Fatalf("dry-run sweep returned infra err: %+v", res)
+		}
+		if len(sess.chunks) != 0 || len(sess.vacuumed) != 0 || len(sess.dropped) != 0 || len(sess.reindexed) != 0 {
+			t.Fatalf("dry-run executed SQL writes: chunks=%d vacuum=%d dropped=%d reindex=%d",
+				len(sess.chunks), len(sess.vacuumed), len(sess.dropped), len(sess.reindexed))
+		}
+		if !chk.lastReindexAt[key].IsZero() {
+			t.Fatalf("dry-run stamped lastReindexAt: %v", chk.lastReindexAt[key])
+		}
+	})
+
+	t.Run("maintenance hold defers SQL writes and allows execution once cleared", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=01:00-02:00")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+
+		cordonedNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		cs := fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", ""), cordonedNode)
+		d := probetest.NewDeps(cs, testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		probetest.FreezeNow(d, time.Date(2026, 12, 4, 1, 15, 0, 0, time.UTC))
+
+		sess := &fakeDBSession{
+			lockAcquire: true,
+			statsQueue: []kineStats{
+				{head: 60000, compactRev: 1000, rows: 5000, heapBytes: 50 << 20, indexBytes: 10 << 20},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Infra != nil {
+			t.Fatalf("held sweep returned infra err: %+v", res)
+		}
+		if len(sess.chunks) != 0 || len(sess.reindexed) != 0 {
+			t.Fatalf("maintenance hold failed to block SQL writes: chunks=%d reindexed=%d",
+				len(sess.chunks), len(sess.reindexed))
+		}
+
+		// Clear maintenance hold and re-drive: both compaction and reindex must proceed.
+		n := cordonedNode.DeepCopy()
+		n.Spec.Unschedulable = false
+		if _, err := cs.CoreV1().Nodes().Update(t.Context(), n, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("uncordon node: %v", err)
+		}
+		sess.statsQueue = []kineStats{
+			{head: 60000, compactRev: 1000, rows: 5000, heapBytes: 50 << 20, indexBytes: 10 << 20},
+			{head: 60000, compactRev: 1000, rows: 5000, heapBytes: 50 << 20, indexBytes: 10 << 20},
+		}
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("post-maintenance sweep failed: %+v", res)
+		}
+		if len(sess.chunks) == 0 || len(sess.reindexed) != 1 {
+			t.Fatalf("expected compaction + reindex after hold cleared, got chunks=%d reindexed=%d",
+				len(sess.chunks), len(sess.reindexed))
+		}
+	})
+
+	t.Run("lock-busy skip refunds fleet heal budget grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=off")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "1000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "100")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
+
+		sess := &fakeDBSession{
+			lockAcquire: false,
+			statsQueue:  []kineStats{{head: 60000, compactRev: 1000, rows: 5000}},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Infra != nil {
+			t.Fatalf("lock-busy sweep failed: %+v", res)
+		}
+		// Grant was refunded cleanly because TryAdvisoryLock returned false.
+		proceed, unverifiable := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "other", Now: now})
+		if unverifiable || !proceed {
+			t.Fatalf("budget grant not refunded after advisory lock busy skip (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
 }
