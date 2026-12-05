@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -389,6 +390,35 @@ func (b *Bridge) drainQueue(parentCtx context.Context, first *Job) {
 	}
 }
 
+// withShutdownGrace returns a child context that stays active until budget
+// elapses after parent is cancelled (or until the returned cancel func runs).
+func withShutdownGrace(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget <= 0 {
+		budget = defaultShutdownDrainBudget
+	}
+	jobCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	var timerMu sync.Mutex
+	var timer *time.Timer
+	var stopped bool
+	stopParentWatch := context.AfterFunc(parent, func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if !stopped {
+			timer = time.AfterFunc(budget, cancel)
+		}
+	})
+	return jobCtx, func() {
+		stopParentWatch()
+		timerMu.Lock()
+		stopped = true
+		if timer != nil {
+			timer.Stop()
+		}
+		timerMu.Unlock()
+		cancel()
+	}
+}
+
 // StartWorker runs the background investigation worker until ctx is cancelled,
 // draining remaining queued items briefly on shutdown.
 func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
@@ -416,7 +446,9 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 					b.waitFastPath(b.shutdownDrainBudget)
 					return
 				}
-				b.ProcessJob(ctx, job)
+				jobCtx, jobCancel := withShutdownGrace(ctx, b.shutdownDrainBudget)
+				b.ProcessJob(jobCtx, job)
+				jobCancel()
 			}
 		}
 	}()
@@ -425,6 +457,10 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 
 // Run starts the worker and HTTP server(s) until ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
+	return runWithHandlerWrapper(ctx, cfg, nil)
+}
+
+func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(http.Handler) http.Handler) error {
 	log := logx.For("holmesgpt-bridge")
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
@@ -437,8 +473,12 @@ func Run(ctx context.Context, cfg Config) error {
 	b := New(cfg, nil)
 	serverOpts := httpx.WebhookOpts()
 
+	var webhookHandler http.Handler = b.ServeMux()
+	if wrapWebhook != nil {
+		webhookHandler = wrapWebhook(webhookHandler)
+	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	srv, err := httpx.New(addr, b.ServeMux(), serverOpts)
+	srv, err := httpx.New(addr, webhookHandler, serverOpts)
 	if err != nil {
 		log.Error("webhook listener bind failed", "addr", addr, "error", err)
 		return fmt.Errorf("holmesgpt-bridge listen %s: %w", addr, err)
@@ -461,7 +501,10 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	workerCtx, workerCancel := context.WithCancel(ctx)
+	// Derive workerCtx from Background so shutdownAll() finishes draining
+	// in-flight HTTP handlers before the worker cancels, drains b.queue,
+	// and waits for fast-path Telegram goroutines.
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	workerDone := b.StartWorker(workerCtx)
 	defer func() {
 		workerCancel()

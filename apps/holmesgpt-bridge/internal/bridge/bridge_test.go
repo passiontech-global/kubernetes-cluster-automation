@@ -1420,3 +1420,195 @@ func TestSelfHealNonCriticalHolmesFirstDelivery(t *testing.T) {
 		t.Fatal("expected Telegram RCA after HolmesGPT finished")
 	}
 }
+
+func TestREV1HGB01RunDrainsInFlightWebhookBeforeStoppingWorker(t *testing.T) {
+	var holmesCalled atomic.Int32
+	var tgRCACalled atomic.Int32
+	var tgFastFinished atomic.Bool
+
+	tgFastStarted := make(chan struct{})
+	var tgFastStartedOnce sync.Once
+	releaseTGFast := make(chan struct{})
+	var releaseTGFastOnce sync.Once
+	closeTGFast := func() { releaseTGFastOnce.Do(func() { close(releaseTGFast) }) }
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			holmesCalled.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"root cause confirmed"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			if strings.Contains(txt, "HolmesGPT RCA queued") {
+				tgFastStartedOnce.Do(func() { close(tgFastStarted) })
+				<-releaseTGFast
+				tgFastFinished.Store(true)
+			} else {
+				tgRCACalled.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer backend.Close()
+	defer closeTGFast()
+
+	port := freeTCPPort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	webhookEntered := make(chan struct{})
+	var webhookEnteredOnce sync.Once
+	releaseWebhook := make(chan struct{})
+	var releaseWebhookOnce sync.Once
+	closeWebhook := func() { releaseWebhookOnce.Do(func() { close(releaseWebhook) }) }
+	defer closeWebhook()
+
+	wrapWebhook := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/webhook/selfheal" {
+				webhookEnteredOnce.Do(func() { close(webhookEntered) })
+				<-releaseWebhook
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWithHandlerWrapper(ctx, Config{
+			Host:                  "127.0.0.1",
+			Port:                  port,
+			ClusterName:           "prod",
+			HolmesURL:             backend.URL + "/api/chat",
+			HolmesTimeout:         5 * time.Second,
+			TelegramAPIBase:       backend.URL,
+			TelegramBotToken:      "tok",
+			TelegramChatID:        "-1001",
+			TelegramMaxRetryAfter: time.Second,
+			QueueMaxSize:          8,
+			DedupTTL:              5 * time.Minute,
+		}, wrapWebhook)
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	ready := false
+	for range 40 {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://%s/readyz", addr), nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("expected bridge /readyz to become ready")
+	}
+
+	type postResult struct {
+		status int
+		body   string
+		err    error
+	}
+	postCh := make(chan postResult, 1)
+	go func() {
+		payload := `{"source_module":"etcd-cluster-health-guard","severity":"critical","guardrail_reason":"etcd_corrupt_alarm","target_kind":"Node","target_name":"cp-node-01","evidence_summary":"alarm=CORRUPT"}`
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("http://%s/webhook/selfheal", addr), strings.NewReader(payload))
+		if err != nil {
+			postCh <- postResult{err: err}
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			postCh <- postResult{err: err}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, readErr := io.ReadAll(resp.Body)
+		postCh <- postResult{status: resp.StatusCode, body: string(b), err: readErr}
+	}()
+
+	select {
+	case <-webhookEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook handler to become in-flight")
+	}
+
+	// Cancel Run's ctx while the webhook request is still in-flight, and wait
+	// until srv.Shutdown has closed the listener before releasing the handler.
+	cancel()
+	listenerClosed := false
+	dialer := &net.Dialer{Timeout: 50 * time.Millisecond}
+	for range 80 {
+		conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+		if err != nil {
+			listenerClosed = true
+			break
+		}
+		_ = conn.Close()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !listenerClosed {
+		t.Fatal("expected srv.Shutdown to close webhook listener after ctx cancellation")
+	}
+
+	closeWebhook()
+
+	var postRes postResult
+	select {
+	case postRes = <-postCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight webhook response")
+	}
+	if postRes.err != nil {
+		t.Fatalf("in-flight webhook failed: %v", postRes.err)
+	}
+	if postRes.status != http.StatusAccepted || !strings.Contains(postRes.body, `"queued"`) {
+		t.Fatalf("expected 202 queued for in-flight webhook, got %d %q", postRes.status, postRes.body)
+	}
+
+	select {
+	case <-tgFastStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected selfheal fast-path Telegram goroutine to start")
+	}
+
+	// Run must wait for the fast-path Telegram goroutine before returning.
+	select {
+	case err := <-errCh:
+		t.Fatalf("Run returned before fast-path Telegram goroutine completed: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	closeTGFast()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run to finish shutdown")
+	}
+
+	if !tgFastFinished.Load() {
+		t.Fatal("expected fast-path Telegram goroutine to finish before Run returned")
+	}
+	if holmesCalled.Load() != 1 {
+		t.Fatalf("expected queued job from in-flight webhook to be processed once, got %d", holmesCalled.Load())
+	}
+	if tgRCACalled.Load() != 1 {
+		t.Fatalf("expected Holmes RCA Telegram delivery once, got %d", tgRCACalled.Load())
+	}
+}
