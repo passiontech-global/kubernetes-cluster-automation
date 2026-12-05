@@ -185,7 +185,7 @@ func Shared(dir, logFile string, now timex.Clock,
 }
 
 func (s *Store) log() *slog.Logger {
-	if s.Log != nil {
+	if s != nil && s.Log != nil {
 		return s.Log()
 	}
 	return slog.Default()
@@ -195,6 +195,9 @@ func (s *Store) log() *slog.Logger {
 
 // Path returns Dir/state-<name> — the latch file path.
 func (s *Store) Path(name string) string {
+	if s == nil {
+		return ""
+	}
 	return filepath.Join(s.Dir, latchdefs.LatchFilePrefix+name)
 }
 
@@ -202,6 +205,9 @@ func (s *Store) Path(name string) string {
 // node-overloaded latch written by another writer) — on disk OR in
 // the ENOSPC/EROFS RAM fallback table.
 func (s *Store) Exists(name string) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	p := s.Path(name)
 	if _, err := os.Stat(p); err == nil {
 		return true
@@ -315,6 +321,9 @@ func (s *Store) enterLocked(name string) bool {
 // with no registrations (hand-built unit-test stores) keep the
 // legacy seed of the full declared set.
 func (s *Store) RegisterActiveOwner(owner string) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.shared.mu.Lock()
 	if s.shared.active == nil {
 		s.shared.active = map[string]bool{}
@@ -334,6 +343,9 @@ func (s *Store) RegisterActiveOwner(owner string) {
 // The stat+remove runs under the shared mu for the same cross-subsystem
 // serialization as Enter (cleanup + AppendLog stay outside).
 func (s *Store) Exit(name string, cleanup func()) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	s.shared.mu.Lock()
 	exited := s.exitLocked(name)
 	s.shared.mu.Unlock()
@@ -424,6 +436,9 @@ func (s *Store) seedOwnersLocked(name string) map[string]bool {
 // EnterFrom would register {owner} only, and its ExitFrom one cycle
 // later would delete a latch another subsystem still holds.
 func (s *Store) EnterFrom(name, owner, extra string) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.shared.mu.Lock()
 	if s.shared.owners == nil {
 		s.shared.owners = map[string]map[string]bool{}
@@ -461,6 +476,9 @@ func (s *Store) EnterFrom(name, owner, extra string) {
 // latch another producer never re-entered. Returns whether the
 // file was actually removed (same contract as exitLocked).
 func (s *Store) ReapStaleLatch(name string) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 	if s.shared.owners != nil {
@@ -485,7 +503,7 @@ func (s *Store) ReadString(name string) string {
 // WriteString atomically persists val+"\n" to <Dir>/<name> under the shared
 // mutex. Used for non-latch metadata (e.g. sha256 of last reloaded Nebula cert).
 func (s *Store) WriteString(name, val string) error {
-	if s == nil || s.Dir == "" {
+	if s == nil || s.shared == nil || s.Dir == "" {
 		return nil
 	}
 	s.shared.mu.Lock()
@@ -498,7 +516,7 @@ func (s *Store) WriteString(name, val string) error {
 
 // ClearFile removes a non-latch metadata file <Dir>/<name> under the shared mutex.
 func (s *Store) ClearFile(name string) {
-	if s == nil || s.Dir == "" {
+	if s == nil || s.shared == nil || s.Dir == "" {
 		return
 	}
 	s.shared.mu.Lock()
@@ -524,6 +542,9 @@ func (s *Store) ClearFile(name string) {
 // reap. Latches with no declared owners keep legacy semantics:
 // an unowned file exits like a plain Exit.
 func (s *Store) ExitFrom(name, owner string, cleanup func()) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.shared.mu.Lock()
 	held := false
 	if set, ok := s.shared.owners[name]; ok {

@@ -94,5 +94,8 @@ func (s *Store) appendFile(msg string) {
 		return
 	}
 	defer func() { _ = f.Close() }()
-	_, _ = fmt.Fprintf(f, "%s %s\n", s.Now().Format(time.RFC3339), msg)
+	if _, werr := fmt.Fprintf(f, "%s %s\n", s.Now().Format(time.RFC3339), msg); werr != nil {
+		s.log().Warn("watchdog log write failed",
+			"file", s.LogFile, "error", werr)
+	}
 }

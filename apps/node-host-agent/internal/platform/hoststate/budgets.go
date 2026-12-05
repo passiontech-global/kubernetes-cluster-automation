@@ -237,7 +237,15 @@ func (s *Store) rateSpendInLocked(dir, name string) {
 // after the file is gone (RateOKIn verdicts on max(disk, ram)).
 // Best-effort like ClearSuspect: an absent file is already clear.
 func (s *Store) ClearBudget(name string) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.shared.mu.Lock()
+	s.clearBudgetLocked(name)
+	s.shared.mu.Unlock()
+}
+
+func (s *Store) clearBudgetLocked(name string) {
 	if err := os.Remove(filepath.Join(s.Dir, name)); err != nil &&
 		!os.IsNotExist(err) {
 		s.log().Debug("hoststate: failed to clear budget file",
@@ -247,7 +255,18 @@ func (s *Store) ClearBudget(name string) {
 	s.shared.ramMu.Lock()
 	delete(s.shared.ramEpochs, filepath.Join(s.Dir, name))
 	s.shared.ramMu.Unlock()
-	s.shared.mu.Unlock()
+}
+
+func (s *Store) clearBudgetIfExpiredLocked(name string, cutoff int64) {
+	cleanDir := filepath.Clean(s.Dir)
+	epoch := s.Epoch(filepath.Join(s.Dir, name))
+	if ram := s.shared.lastSpent[rateSpendKey(cleanDir, name)]; ram > epoch {
+		epoch = ram
+	}
+	if epoch > cutoff {
+		return
+	}
+	s.clearBudgetLocked(name)
 }
 
 // RateTrySpend is the atomic check+spend used for the budgets two
@@ -283,12 +302,7 @@ func (s *Store) ConfirmMarker(marker string, minAge time.Duration) (firstSeen, c
 	return false, s.RateOK(marker, minAge)
 }
 
-// PruneMarkers clears any `<prefix>*` marker files (and RAM-only
-// lastSpent / ramEpochs entries) whose extracted id fails keep(id).
-func (s *Store) PruneMarkers(prefix string, keep func(id string) bool) {
-	if s == nil || s.shared == nil {
-		return
-	}
+func (s *Store) collectMarkerCandidates(prefix string) map[string]struct{} {
 	cleanDir := filepath.Clean(s.Dir)
 	candidates := map[string]struct{}{}
 	if ents, err := os.ReadDir(s.Dir); err == nil {
@@ -321,8 +335,16 @@ func (s *Store) PruneMarkers(prefix string, keep func(id string) bool) {
 		}
 	}
 	s.shared.ramMu.RUnlock()
+	return candidates
+}
 
-	for base := range candidates {
+// PruneMarkers clears any `<prefix>*` marker files (and RAM-only
+// lastSpent / ramEpochs entries) whose extracted id fails keep(id).
+func (s *Store) PruneMarkers(prefix string, keep func(id string) bool) {
+	if s == nil || s.shared == nil {
+		return
+	}
+	for base := range s.collectMarkerCandidates(prefix) {
 		id := strings.TrimPrefix(base, prefix)
 		if keep != nil && keep(id) {
 			continue
@@ -334,20 +356,16 @@ func (s *Store) PruneMarkers(prefix string, keep func(id string) bool) {
 // PruneExpiredBudgets removes `<prefix>*` budget files (and RAM
 // lastSpent / ramEpochs entries) whose recorded spend timestamp is
 // older than maxAge, bounding dynamic per-IP/per-target budgets.
+// Re-verifies expiration under s.shared.mu before deleting so concurrent
+// RateSpend/RateTrySpend calls are never wiped by a stale candidate scan.
 func (s *Store) PruneExpiredBudgets(prefix string, maxAge time.Duration) {
 	if s == nil || s.shared == nil || maxAge <= 0 {
 		return
 	}
 	cutoff := s.Now().Unix() - int64(maxAge.Seconds())
-	cleanDir := filepath.Clean(s.Dir)
-	s.PruneMarkers(prefix, func(id string) bool {
-		name := prefix + id
-		epoch := s.Epoch(filepath.Join(s.Dir, name))
+	for base := range s.collectMarkerCandidates(prefix) {
 		s.shared.mu.Lock()
-		if ram := s.shared.lastSpent[rateSpendKey(cleanDir, name)]; ram > epoch {
-			epoch = ram
-		}
+		s.clearBudgetIfExpiredLocked(base, cutoff)
 		s.shared.mu.Unlock()
-		return epoch > cutoff
-	})
+	}
 }

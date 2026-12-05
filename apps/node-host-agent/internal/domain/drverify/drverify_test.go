@@ -319,3 +319,97 @@ func TestDrVerifyExporterPreservesLastOKAndServesHTTP(t *testing.T) {
 	// Ensure errors package unused warning avoided
 	_ = errors.New("")
 }
+
+func TestRunR2OnlySetsKineOKAndJoinsConfigMapError(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2 := newMockR2Server()
+	r2Srv := httptest.NewServer(r2)
+	defer r2Srv.Close()
+
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	r2Plain := []byte("PGDMP-r2-only")
+	r2.put("nonprod/kine/kine-nonprod-20261203T010000Z.dump.age", encryptWithAge(t, id.Recipient(), r2Plain), now.Add(-1*time.Hour))
+
+	secretsDir := t.TempDir()
+	writeSecret := func(sub, file, val string) {
+		p := filepath.Join(secretsDir, sub, file)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte(val), 0o600)
+	}
+	// Omit kine/kine-pg-password so only R2 verification runs.
+	writeSecret("kine-r2", "access-key", "ak")
+	writeSecret("kine-r2", "secret-key", "sk")
+	writeSecret("kine-r2-age", "age.agekey", id.String()+"\n")
+
+	cs := fake.NewSimpleClientset()
+	var out bytes.Buffer
+	err = Run(t.Context(), Config{
+		ClusterName:     "nonprod",
+		R2Endpoint:      r2Srv.URL,
+		R2Bucket:        "passiontech-kine-backup",
+		R2Prefix:        "nonprod/kine/",
+		R2MaxAgeHours:   36,
+		Namespace:       "node-ops",
+		StatusConfigMap: "dr-restore-verifier-status",
+		ScratchDir:      t.TempDir(),
+		StatusDir:       t.TempDir(),
+		SecretsDir:      secretsDir,
+		Kube:            cs,
+		Now:             func() time.Time { return now },
+		RestoreFunc: func(_ context.Context, _ string, _ string) (int64, int64, error) {
+			return 10, 5, nil
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err != nil {
+		t.Fatalf("R2-only Run failed: %v\n%s", err, out.String())
+	}
+	cm, err := cs.CoreV1().ConfigMaps("node-ops").Get(t.Context(), "dr-restore-verifier-status", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTS := fmt.Sprintf("%d", now.Unix())
+	if cm.Data["last_ok_kine"] != wantTS || cm.Data["r2_age_decrypted"] != "1" {
+		t.Fatalf("expected last_ok_kine=%s on R2-only success, got %+v", wantTS, cm.Data)
+	}
+	if !strings.Contains(cm.Data["metrics"], fmt.Sprintf(`passiontech_dr_restore_verified_timestamp_seconds{target="kine",state="ok"} %s`, wantTS)) {
+		t.Fatalf("expected kine state=ok timestamp=%s in metrics:\n%s", wantTS, cm.Data["metrics"])
+	}
+
+	// Verify step 1a failure is NOT overwritten by R2 success, and ConfigMap unavailability error is joined when anyFailed.
+	writeSecret("kine", "kine-pg-password", "pgpw")
+	err = Run(t.Context(), Config{
+		ClusterName:     "nonprod",
+		DBHosts:         []string{"db.local:5432"},
+		R2Endpoint:      r2Srv.URL,
+		R2Bucket:        "passiontech-kine-backup",
+		R2Prefix:        "nonprod/kine/",
+		R2MaxAgeHours:   36,
+		Namespace:       "node-ops",
+		StatusConfigMap: "dr-restore-verifier-status",
+		ScratchDir:      t.TempDir(),
+		StatusDir:       t.TempDir(),
+		SecretsDir:      secretsDir,
+		Kube:            nil, // triggers runErr != nil
+		Now:             func() time.Time { return now },
+		DumpFunc: func(context.Context, string, string, string, string) error {
+			return errors.New("dump failed")
+		},
+		RestoreFunc: func(context.Context, string, string) (int64, int64, error) {
+			return 10, 5, nil
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if err == nil {
+		t.Fatal("expected joined error")
+	}
+	if !strings.Contains(err.Error(), "dr-verify target failed (kine=failed") ||
+		!strings.Contains(err.Error(), "kubernetes client unavailable") {
+		t.Fatalf("expected both target failure and kube client error in joined err, got: %v", err)
+	}
+}

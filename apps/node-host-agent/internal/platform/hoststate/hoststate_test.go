@@ -1,11 +1,13 @@
 package hoststate
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -899,5 +901,84 @@ func TestWriteEpochFileNoSync(t *testing.T) {
 	}
 	if s.WriteEpochFileNoSync(filepath.Join(fileAsParent, "child"), 42) {
 		t.Fatal("WriteEpochFileNoSync(ENOTDIR) returned true, want false")
+	}
+}
+
+func TestPruneExpiredBudgetsReChecksUnderLock(t *testing.T) {
+	s, clk, _ := newTestStore(t)
+	now := clk.now
+	oldEpoch := now.Add(-2 * time.Hour).Unix()
+	s.WriteEpochFile(filepath.Join(s.Dir, "last-ip-stale"), oldEpoch)
+	s.WriteEpochFile(filepath.Join(s.Dir, "last-ip-fresh"), oldEpoch)
+
+	// Simulate the TOCTOU window: clearBudgetIfExpiredLocked must preserve a
+	// budget refreshed via RateSpend before acquiring s.shared.mu.
+	s.RateSpend("last-ip-fresh")
+	cutoff := now.Add(-1 * time.Hour).Unix()
+
+	s.shared.mu.Lock()
+	s.clearBudgetIfExpiredLocked("last-ip-stale", cutoff)
+	s.clearBudgetIfExpiredLocked("last-ip-fresh", cutoff)
+	s.shared.mu.Unlock()
+
+	if _, err := os.Stat(filepath.Join(s.Dir, "last-ip-stale")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale budget to be pruned, stat err=%v", err)
+	}
+	if s.RateOK("last-ip-fresh", 10*time.Minute) {
+		t.Fatal("freshly spent budget was unexpectedly wiped by clearBudgetIfExpiredLocked")
+	}
+
+	// Also exercise PruneExpiredBudgets concurrently with RateTrySpend under -race.
+	var wg sync.WaitGroup
+	for i := range 20 {
+		name := fmt.Sprintf("last-ip-race-%d", i)
+		s.WriteEpochFile(filepath.Join(s.Dir, name), oldEpoch)
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s.PruneExpiredBudgets("last-ip-race-", time.Hour)
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			s.RateSpend(fmt.Sprintf("last-ip-race-%d", i))
+		}
+	}()
+	wg.Wait()
+}
+
+func TestStoreNilAndZeroSharedGuards(t *testing.T) {
+	for _, s := range []*Store{nil, {Dir: t.TempDir()}} {
+		_ = s.Path("x")
+		if s.Exists("x") {
+			t.Fatal("Exists must return false on nil/uninitialized Store")
+		}
+		if got := s.RAMLatches(); len(got) != 0 {
+			t.Fatalf("RAMLatches = %v, want empty", got)
+		}
+		s.Enter("x", "extra")
+		if s.EnterFresh("x", "extra") {
+			t.Fatal("EnterFresh must return false on nil/uninitialized Store")
+		}
+		s.RegisterActiveOwner("owner")
+		if s.Exit("x", nil) {
+			t.Fatal("Exit must return false on nil/uninitialized Store")
+		}
+		s.EnterFrom("x", "owner", "extra")
+		if s.ReapStaleLatch("x") {
+			t.Fatal("ReapStaleLatch must return false on nil/uninitialized Store")
+		}
+		if got := s.ReadString("k"); got != "" {
+			t.Fatalf("ReadString = %q, want empty", got)
+		}
+		if err := s.WriteString("k", "v"); err != nil {
+			t.Fatalf("WriteString err = %v", err)
+		}
+		s.ClearFile("k")
+		s.ExitFrom("x", "owner", nil)
+		s.ClearBudget("last-x")
+		s.PruneMarkers("last-", nil)
+		s.PruneExpiredBudgets("last-", time.Minute)
 	}
 }

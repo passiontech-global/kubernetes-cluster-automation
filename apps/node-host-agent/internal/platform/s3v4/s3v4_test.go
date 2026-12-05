@@ -153,7 +153,8 @@ func (m *mockS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.objects[key] = mockS3Obj{data: merged, lm: "2026-12-03T01:00:00.000Z"}
 			delete(m.uploads, uid)
 			m.mu.Unlock()
-			w.WriteHeader(http.StatusOK)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"comp-etag"</ETag></CompleteMultipartUploadResult>`, key)
 			return
 		}
 
@@ -283,5 +284,86 @@ func TestClientPutListGetDeleteAndMultipart(t *testing.T) {
 	mock.mu.Unlock()
 	if abortedLen != 1 {
 		t.Fatalf("aborted uploads = %d, want 1", abortedLen)
+	}
+}
+
+func TestClientCachesDefaultHTTPClientAndRejectsComplete200Error(t *testing.T) {
+	c := &Client{Endpoint: "https://example.invalid", Bucket: "b", AccessKey: "ak", SecretKey: "sk"}
+	hc1 := c.httpClient()
+	hc2 := c.httpClient()
+	if hc1 == nil || hc1 != hc2 {
+		t.Fatalf("expected cached default *http.Client, got %p vs %p", hc1, hc2)
+	}
+	c.CloseIdleConnections()
+	var nilClient *Client
+	nilClient.CloseIdleConnections()
+
+	var abortCount int
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.Method {
+		case http.MethodPost:
+			if _, ok := q["uploads"]; ok {
+				_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>u-err</UploadId></InitiateMultipartUploadResult>`))
+				return
+			}
+			if q.Get("uploadId") != "" {
+				w.WriteHeader(http.StatusOK)
+				switch mode {
+				case "error":
+					_, _ = w.Write([]byte(`<Error><Code>InternalError</Code><Message>assembly failed</Message></Error>`))
+				case "empty":
+					// empty 200 body
+				case "unexpected":
+					_, _ = w.Write([]byte(`<OtherResult/>`))
+				}
+				return
+			}
+		case http.MethodPut:
+			w.Header().Set("ETag", `"etag-1"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		case http.MethodDelete:
+			abortCount++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	f := filepath.Join(dir, "big.bin")
+	if err := os.WriteFile(f, []byte(strings.Repeat("X", 120)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{
+		Endpoint:           srv.URL,
+		Bucket:             "b",
+		AccessKey:          "ak",
+		SecretKey:          "sk",
+		MultipartThreshold: 50,
+		MultipartPartSize:  60,
+	}
+	defer client.CloseIdleConnections()
+
+	for _, tc := range []struct {
+		mode    string
+		wantSub string
+	}{
+		{"error", "assembly failed"},
+		{"empty", "XML decode"},
+		{"unexpected", "unexpected XML root"},
+	} {
+		mode = tc.mode
+		abortCount = 0
+		_, err := client.PutFile(t.Context(), "k", f, "")
+		if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("mode %s: got err=%v, want substring %q", tc.mode, err, tc.wantSub)
+		}
+		if abortCount != 1 {
+			t.Fatalf("mode %s: abortCount=%d, want 1", tc.mode, abortCount)
+		}
 	}
 }

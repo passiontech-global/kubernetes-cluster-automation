@@ -470,3 +470,51 @@ func TestExporterPreservesMetricsAndServesHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRemovesPlaintextDumpOnEncryptionFailure(t *testing.T) {
+	secretsDir := setupSecretDir(t, "pgpass", "writer-ak", "writer-sk", "", "")
+	r2Srv := httptest.NewServer(newMockR2())
+	defer r2Srv.Close()
+
+	for _, tc := range []struct {
+		name   string
+		pubKey string
+	}{
+		{"empty_age_key", ""},
+		{"invalid_age_key", "not-an-age-recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scratchDir := t.TempDir()
+			var out bytes.Buffer
+			err := Run(t.Context(), Config{
+				ClusterName:       "nonprod",
+				DBHosts:           []string{"db.local:5432"},
+				R2Endpoint:        r2Srv.URL,
+				R2Bucket:          "passiontech-kine-backup",
+				R2Prefix:          "nonprod/kine/",
+				AgePublicKey:      tc.pubKey,
+				RequireEncryption: true,
+				Mode:              "always",
+				Namespace:         "node-ops",
+				StatusConfigMap:   "kine-r2-backup-status",
+				ScratchDir:        scratchDir,
+				SecretsDir:        secretsDir,
+				Kube:              fake.NewSimpleClientset(),
+				DumpFunc: func(_ context.Context, _, _, _, dumpPath string) error {
+					return os.WriteFile(dumpPath, []byte("SECRET-KINE-DATA"), 0o600)
+				},
+				Out:    &out,
+				ErrOut: &out,
+			})
+			if err == nil {
+				t.Fatal("expected error when encryption cannot proceed")
+			}
+			if _, statErr := os.Stat(filepath.Join(scratchDir, "kine.dump")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("plaintext kine.dump leaked on disk: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(scratchDir, "kine.dump.age")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("partial kine.dump.age left on disk: %v", statErr)
+			}
+		})
+	}
+}

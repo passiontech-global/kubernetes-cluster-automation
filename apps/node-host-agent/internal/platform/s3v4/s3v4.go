@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -71,6 +73,9 @@ type Client struct {
 	// allocating 50 MiB fixtures.
 	MultipartThreshold int64
 	MultipartPartSize  int64
+
+	defaultClientOnce sync.Once
+	defaultClient     atomic.Pointer[http.Client]
 }
 
 func (c *Client) region() string {
@@ -91,9 +96,27 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return &http.Client{
-		Timeout:   120 * time.Second,
-		Transport: httpx.PooledTransport(4, nil),
+	c.defaultClientOnce.Do(func() {
+		c.defaultClient.Store(&http.Client{
+			Timeout:   120 * time.Second,
+			Transport: httpx.PooledTransport(4, nil),
+		})
+	})
+	return c.defaultClient.Load()
+}
+
+// CloseIdleConnections closes idle keep-alive connections on the client's
+// HTTP transport. Safe to call on nil receivers or before any request runs.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.HTTPClient != nil {
+		c.HTTPClient.CloseIdleConnections()
+		return
+	}
+	if hc := c.defaultClient.Load(); hc != nil {
+		hc.CloseIdleConnections()
 	}
 }
 
@@ -562,6 +585,28 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 	if cStatus != http.StatusOK && cStatus != http.StatusNoContent {
 		abort()
 		return 0, &HTTPError{StatusCode: cStatus, Op: "CompleteMultipartUpload", Body: truncateErrBody(cBody)}
+	}
+	// S3 CompleteMultipartUpload may return HTTP 200 with an XML <Error>
+	// envelope if server-side assembly fails after headers are flushed.
+	if cStatus == http.StatusOK || len(bytes.TrimSpace(cBody)) > 0 {
+		var root struct {
+			XMLName xml.Name
+			Code    string `xml:"Code"`
+			Message string `xml:"Message"`
+		}
+		if err := xml.Unmarshal(cBody, &root); err != nil {
+			abort()
+			return 0, fmt.Errorf("R2 CompleteMultipartUpload XML decode: %w", err)
+		}
+		if root.XMLName.Local == "Error" {
+			abort()
+			return 0, fmt.Errorf("R2 CompleteMultipartUpload S3 error (%s): %s",
+				strings.TrimSpace(root.Code), strings.TrimSpace(root.Message))
+		}
+		if root.XMLName.Local != "CompleteMultipartUploadResult" {
+			abort()
+			return 0, fmt.Errorf("R2 CompleteMultipartUpload unexpected XML root %q", root.XMLName.Local)
+		}
 	}
 	return size, nil
 }

@@ -455,6 +455,7 @@ func Run(ctx context.Context, cfg Config) error {
 			HTTPClient: cfg.HTTPClient,
 			Now:        cfg.Now,
 		}
+		defer s3.CloseIdleConnections()
 		objs, lerr := s3.ListObjectsV2(ctx, cfg.R2Prefix, 20)
 		var latest *s3v4.ObjectMeta
 		if lerr == nil {
@@ -525,6 +526,10 @@ func Run(ctx context.Context, cfg Config) error {
 								logf("kine-r2: FAIL restore %s: %v", latest.Key, rerr)
 							} else {
 								r2AgeDecrypted = 1
+								if kineState == "skipped" {
+									kineState = "ok"
+									kineTS = ts
+								}
 								kineNote += fmt.Sprintf("; r2=ok(decrypted-restored,key=%s,size=%d,age=%dh,pods=%d,secrets=%d)",
 									latest.Key, dlSz, ageH, pods, secrets)
 								logf("kine-r2: OK decrypted-restored object=%s size=%d age=%dh pods=%d secrets=%d",
@@ -547,6 +552,10 @@ func Run(ctx context.Context, cfg Config) error {
 							kineNote += fmt.Sprintf("; kine-r2 %v (%s)", rerr, latest.Key)
 							logf("kine-r2: FAIL restore %s: %v", latest.Key, rerr)
 						} else {
+							if kineState == "skipped" {
+								kineState = "ok"
+								kineTS = ts
+							}
 							kineNote += fmt.Sprintf("; r2=ok(dump-restored,key=%s,size=%d,age=%dh,pods=%d,secrets=%d)",
 								latest.Key, dlSz, ageH, pods, secrets)
 							logf("kine-r2: OK dump-restored object=%s size=%d age=%dh pods=%d secrets=%d",
@@ -678,7 +687,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	if anyFailed {
-		return fmt.Errorf("dr-verify target failed (kine=%s etcd=%s databasus=%s)", kineState, etcdState, dbState)
+		targetErr := fmt.Errorf("dr-verify target failed (kine=%s etcd=%s databasus=%s)", kineState, etcdState, dbState)
+		if runErr != nil {
+			return errors.Join(targetErr, runErr)
+		}
+		return targetErr
 	}
 	return runErr
 }

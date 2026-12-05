@@ -341,9 +341,11 @@ func Run(ctx context.Context, cfg Config) error {
 
 	default:
 		writer := newS3(wAK, wSK)
+		defer writer.CloseIdleConnections()
 		var reader *s3v4.Client
 		if rAK != "" && rSK != "" {
 			reader = newS3(rAK, rSK)
+			defer reader.CloseIdleConnections()
 		} else {
 			reader = writer
 		}
@@ -450,6 +452,9 @@ func Run(ctx context.Context, cfg Config) error {
 				}
 
 				if dumpOK {
+					if !cfg.UseExistingDump {
+						defer func() { _ = os.Remove(dumpPath) }()
+					}
 					uploadPath := dumpPath
 					ext := ".dump"
 					if cfg.RequireEncryption {
@@ -459,6 +464,7 @@ func Run(ctx context.Context, cfg Config) error {
 						} else {
 							encPath := filepath.Join(cfg.ScratchDir, "kine.dump.age")
 							if err := EncryptFile(dumpPath, encPath, cfg.AgePublicKey); err != nil {
+								_ = os.Remove(encPath)
 								runErr = err
 								note = err.Error()
 							} else {
