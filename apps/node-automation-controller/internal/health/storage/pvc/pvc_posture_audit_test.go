@@ -229,13 +229,162 @@ func TestPVCLifecycleFSGroupAndSELinuxPostureAudit(t *testing.T) {
 }
 
 func TestPVCLifecycleCSIDriverForbiddenIsCleanNoOp(t *testing.T) {
+	t.Cleanup(func() {
+		pvcFSGroupPostureRiskGauge.Reset()
+		csiSELinuxMountPostureRiskGauge.Reset()
+	})
+	base := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+
 	cs := fake.NewSimpleClientset()
+	var csiLists atomic.Int32
 	cs.PrependReactor("list", "csidrivers", func(ktesting.Action) (bool, runtime.Object, error) {
+		csiLists.Add(1)
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "csidrivers"}, "", errors.New("forbidden"))
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	res := probetest.Drive(t, t.Context(), p, NewPVCLifecycleGuardCheck(p))
+	probetest.FreezeNow(p, base)
+	chk := NewPVCLifecycleGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("403 Forbidden on CSIDriver list must be clean no-op, got %+v", res)
+	}
+	if csiLists.Load() != 1 {
+		t.Fatalf("expected 1 csidrivers list on sweep 1, got %d", csiLists.Load())
+	}
+
+	// Empty ledgers + 403 still records 30m cadence Pass so permanently restricted clusters stay throttled.
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	resCached := probetest.Drive(t, t.Context(), p, chk)
+	if !resCached.Pass || resCached.Infra != nil {
+		t.Fatalf("cached sweep after clean 403 must pass, got %+v", resCached)
+	}
+	if csiLists.Load() != 1 {
+		t.Fatalf("expected 30m cadence Pass to suppress csidrivers re-list at +10m, got %d lists", csiLists.Load())
+	}
+}
+
+func TestPVCLifecyclePostureTransient403PreservesCarriedGaugesAndCache(t *testing.T) {
+	t.Cleanup(func() {
+		pvcFSGroupPostureRiskGauge.Reset()
+		csiSELinuxMountPostureRiskGauge.Reset()
+	})
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	pvcBig := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "data-big"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("100Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	depRisk := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-big"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(2)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					SecurityContext: &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))},
+					Volumes: []corev1.Volume{{
+						Name:         "v",
+						VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-big"}},
+					}},
+				},
+			},
+		},
+	}
+	drvMissing := &storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: "cephfs.csi.ceph.com"}}
+
+	cs := fake.NewSimpleClientset(pvcBig, depRisk, drvMissing)
+	var forbidSTS, forbidCSI atomic.Bool
+	var csiLists atomic.Int32
+	cs.PrependReactor("list", "statefulsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidSTS.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "csidrivers", func(ktesting.Action) (bool, runtime.Object, error) {
+		csiLists.Add(1)
+		if forbidCSI.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "csidrivers"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+
+	// Sweep 1 (t=0, due): emit both fsGroup and CSIDriver posture gauges.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("sweep 1: expected FAIL without Infra, got %+v", res1)
+	}
+
+	// Sweep 2 (t+31m, due): transient 403 on statefulsets must carry fsGroup gauge and preserve cached findings.
+	forbidSTS.Store(true)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 (sts 403): expected carried FAIL without Infra, got %+v", res2)
+	}
+	if len(chk.lastFSGroupPosture) != 1 {
+		t.Fatalf("sweep 2: expected lastFSGroupPosture preserved (len 1), got %d", len(chk.lastFSGroupPosture))
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_fsgroup_posture_risk", map[string]string{
+		"namespace": "prod", "kind": "Deployment", "name": "web-big", "pvc": "data-big",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 2: expected fsgroup posture gauge carried at 1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 3 (t+32m, due because cadence Record was skipped while carried): statefulsets recovers, csidrivers hits 403.
+	forbidSTS.Store(false)
+	forbidCSI.Store(true)
+	probetest.FreezeNow(p, base.Add(32*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("sweep 3 (csi 403): expected carried FAIL without Infra, got %+v", res3)
+	}
+	if len(chk.lastCSISELinuxPosture) != 1 {
+		t.Fatalf("sweep 3: expected lastCSISELinuxPosture preserved (len 1), got %d", len(chk.lastCSISELinuxPosture))
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_csi_selinux_mount_posture_risk", map[string]string{
+		"driver": "cephfs.csi.ceph.com",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 3: expected csi selinux posture gauge carried at 1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 4 (t+33m, due because cadence Record was skipped): csidrivers recovers and records 30m cadence.
+	forbidCSI.Store(false)
+	probetest.FreezeNow(p, base.Add(33*time.Minute))
+	listsBeforeRecovery := csiLists.Load()
+	res4 := probetest.Drive(t, t.Context(), p, chk)
+	if res4.Pass || res4.Infra != nil {
+		t.Fatalf("sweep 4 (recovery): expected FAIL without Infra, got %+v", res4)
+	}
+	if csiLists.Load() != listsBeforeRecovery+1 {
+		t.Fatalf("sweep 4: expected immediate re-scan on recovery, csidriver lists=%d -> %d", listsBeforeRecovery, csiLists.Load())
+	}
+
+	// Sweep 5 (t+40m, !due): both gauges survive subsequent !due sweep cleanly.
+	probetest.FreezeNow(p, base.Add(40*time.Minute))
+	res5 := probetest.Drive(t, t.Context(), p, chk)
+	if res5.Pass || res5.Infra != nil {
+		t.Fatalf("sweep 5 (!due): expected FAIL without Infra, got %+v", res5)
+	}
+	if csiLists.Load() != listsBeforeRecovery+1 {
+		t.Fatalf("sweep 5 (!due): expected no csidrivers re-list inside 30m cadence, got %d", csiLists.Load())
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_fsgroup_posture_risk", map[string]string{
+		"namespace": "prod", "kind": "Deployment", "name": "web-big", "pvc": "data-big",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 5 (!due): expected fsgroup posture gauge=1, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_csi_selinux_mount_posture_risk", map[string]string{
+		"driver": "cephfs.csi.ceph.com",
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 5 (!due): expected csi selinux posture gauge=1, got (%v, %v)", v, ok)
 	}
 }

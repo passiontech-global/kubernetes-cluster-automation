@@ -113,6 +113,7 @@ type ingressHealthGuardCheck struct {
 	secretCache          map[types.NamespacedName]ingressSecretVerdict
 	tlsDriftCadence      probefw.HeavyCadence
 	lastTLSDriftFindings []ingressTLSDriftFinding
+	sawGateways          bool
 }
 
 // NewIngressHealthGuardCheck builds the presence-gated ingress-health-guard check,
@@ -153,14 +154,20 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 			"ingress unhealthy: ", ", ")
 	}
 
-	gws, gwAvail, gwBlocked := p.listOptionalGateways(ctx, log, &tlsDriftRep, &rep)
+	hadErrBeforeGW := rep.Err() != nil
+	gws, gwAvail, gwBlocked := p.listOptionalGateways(ctx, log, &tlsDriftRep, &rep, len(ings))
+	gwHadErr := gwBlocked && !hadErrBeforeGW && rep.Err() != nil
+	if !gwBlocked {
+		p.sawGateways = gwAvail && len(gws) > 0
+	}
 	if len(ings) == 0 && (!gwAvail || len(gws) == 0) {
 		p.reloadSince.Prune(func(string) bool { return false })
-		p.tlsDriftStreak.Prune(func(string) bool { return false })
-		p.lastTLSDriftFindings = nil
-		clear(p.secretCache)
-		if gwBlocked {
-			tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "gateway list skipped", &rep, nil)
+		if !gwBlocked {
+			p.tlsDriftStreak.Prune(func(string) bool { return false })
+			p.lastTLSDriftFindings = nil
+			clear(p.secretCache)
+		} else {
+			p.pruneIngressTLSDriftState()
 		}
 		tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
@@ -219,11 +226,13 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		p.auditIngressBackends(ctx, log, ing, svcByKey, svcErr, readyBySvc, esErr, workloadsByNS, workloadsLoaded, &rep, em)
 	}
 
-	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &rep, em)
+	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, gwBlocked, gwHadErr, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &rep, em)
 
-	for k := range p.secretCache {
-		if !seenSecrets[k] {
-			delete(p.secretCache, k)
+	if !gwBlocked {
+		for k := range p.secretCache {
+			if !seenSecrets[k] {
+				delete(p.secretCache, k)
+			}
 		}
 	}
 

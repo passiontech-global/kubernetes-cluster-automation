@@ -148,16 +148,82 @@ func (p *ingressHealthGuardCheck) listOptionalGateways(
 	log logr.Logger,
 	tlsDriftRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
+	ingCount int,
 ) (items []unstructured.Unstructured, available, blocked bool) {
 	if p.Dyn == nil {
 		return nil, false, false
 	}
+	gwKeys := p.gatewayFindingKeys()
 	return p.ListOptionalCRD(ctx, log, k8smeta.GVRGateway, probefw.OptionalCRDOpts{
 		Kind:       "Gateway",
 		Rep:        tlsDriftRep,
 		SummaryRep: summaryRep,
 		Ledger:     &p.tlsDriftEmitted,
+		CarryPred: func(key string, _ []string) bool {
+			if len(p.lastTLSDriftFindings) > 0 {
+				return gwKeys[key]
+			}
+			return ingCount == 0
+		},
 	})
+}
+
+func (p *ingressHealthGuardCheck) gatewayFindingKeys() map[string]bool {
+	var keys map[string]bool
+	for _, f := range p.lastTLSDriftFindings {
+		if f.kind != "Gateway" {
+			continue
+		}
+		if keys == nil {
+			keys = map[string]bool{}
+		}
+		keys[f.key()] = true
+	}
+	return keys
+}
+
+func (p *ingressHealthGuardCheck) pruneIngressTLSDriftState() {
+	p.tlsDriftStreak.Prune(func(k string) bool {
+		return strings.HasPrefix(k, "Gateway/")
+	})
+	var kept []ingressTLSDriftFinding
+	for _, f := range p.lastTLSDriftFindings {
+		if f.kind == "Gateway" {
+			kept = append(kept, f)
+		}
+	}
+	p.lastTLSDriftFindings = kept
+}
+
+func (p *ingressHealthGuardCheck) settleTLSDriftState(
+	now time.Time,
+	gwBlocked, gwHadErr bool,
+	findings []ingressTLSDriftFinding,
+	seenStreaks map[string]bool,
+) {
+	hasPreservedGW := false
+	if gwBlocked {
+		for _, f := range p.lastTLSDriftFindings {
+			if f.kind == "Gateway" {
+				findings = append(findings, f)
+				hasPreservedGW = true
+			}
+		}
+	}
+	p.tlsDriftStreak.Prune(func(k string) bool {
+		if seenStreaks[k] {
+			return true
+		}
+		if gwBlocked && strings.HasPrefix(k, "Gateway/") {
+			hasPreservedGW = true
+			return true
+		}
+		return false
+	})
+	p.lastTLSDriftFindings = findings
+	if !gwBlocked || (!p.sawGateways && !gwHadErr && !hasPreservedGW) {
+		p.tlsDriftCadence.Record(now, probefw.Result{Pass: len(findings) == 0})
+	}
 }
 
 func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
@@ -167,6 +233,8 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 	ings []networkingv1.Ingress,
 	gws []unstructured.Unstructured,
 	gwAvail bool,
+	gwBlocked bool,
+	gwHadErr bool,
 	svcs []corev1.Service,
 	svcErr error,
 	seenSecrets map[types.NamespacedName]bool,
@@ -232,9 +300,7 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 	}
 
 	if len(targets) == 0 {
-		p.tlsDriftStreak.Prune(func(string) bool { return false })
-		p.lastTLSDriftFindings = nil
-		p.tlsDriftCadence.Record(now, probefw.Result{Pass: true})
+		p.settleTLSDriftState(now, gwBlocked, gwHadErr, nil, nil)
 		return
 	}
 
@@ -335,9 +401,7 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 		})
 	}
 
-	p.tlsDriftStreak.Prune(func(k string) bool { return seenStreaks[k] })
-	p.lastTLSDriftFindings = findings
-	p.tlsDriftCadence.Record(now, probefw.Result{Pass: len(findings) == 0})
+	p.settleTLSDriftState(now, gwBlocked, gwHadErr, findings, seenStreaks)
 
 	if p.tlsDriftHealEnabled && len(healTargets) > 0 {
 		p.maybeHealIngressTLSDrift(ctx, log, now, healTargets)

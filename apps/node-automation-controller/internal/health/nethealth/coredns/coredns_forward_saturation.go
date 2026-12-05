@@ -143,8 +143,16 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 		Report: &rep,
 		Ledger: &p.emitted,
 	})
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
+		reason := "prometheus unavailable"
+		switch {
+		case sw.CircuitOpen:
+			reason = "prometheus circuit open"
+		case sw.Unconfigured:
+			reason = "prometheus unconfigured"
+		}
 		corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
+		conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, reason, &rep, nil)
 		conntrackAAAARep.Close(&p.conntrackAAAAEmitted, coreDNSConntrackAAAARiskGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted,
 			coreDNSForwardSaturationGauge.DeleteLabelValues,

@@ -62,8 +62,8 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 		return
 	}
 
-	fsgroupFindings, fsgroupErr := c.auditFSGroupPosture(ctx, log, fsgroupPostureRep, summaryRep)
-	csiDriversMissing, csiErr := c.auditCSIDriverSELinuxMount(ctx, log, csiSELinuxRep, summaryRep)
+	fsgroupFindings, fsgroupSkipped, fsgroupErr := c.auditFSGroupPosture(ctx, log, fsgroupPostureRep, summaryRep)
+	csiDriversMissing, csiSkipped, csiErr := c.auditCSIDriverSELinuxMount(ctx, log, csiSELinuxRep, summaryRep)
 
 	for _, f := range fsgroupFindings {
 		fsgroupPostureRep.Flag(pvcFSGroupPostureRiskGauge, f.key(), []string{f.ns, f.kind, f.name, f.pvc})
@@ -89,11 +89,17 @@ func (c *pvcLifecycleGuardCheck) scanPostureAudit(
 		summaryRep.Find(fmt.Sprintf("csidriver/%s (missing_selinux_mount)", drv))
 	}
 
-	if !fsgroupErr && !csiErr {
+	if !fsgroupErr && !fsgroupSkipped {
 		c.lastFSGroupPosture = fsgroupFindings
+	}
+	if !csiErr && !csiSkipped {
 		c.lastCSISELinuxPosture = csiDriversMissing
+	}
+	carriedSkip := (fsgroupSkipped && len(c.fsgroupPostureEmitted.Last()) > 0) ||
+		(csiSkipped && len(c.csiSELinuxEmitted.Last()) > 0)
+	if !fsgroupErr && !csiErr && !carriedSkip {
 		c.postureCadence.Record(now, probefw.Result{
-			Pass: len(fsgroupFindings) == 0 && len(csiDriversMissing) == 0,
+			Pass: len(c.lastFSGroupPosture) == 0 && len(c.lastCSISELinuxPosture) == 0,
 		})
 	}
 }
@@ -103,16 +109,17 @@ func (c *pvcLifecycleGuardCheck) auditFSGroupPosture(
 	log logr.Logger,
 	fsgroupPostureRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-) ([]fsgroupPostureFinding, bool) {
+) (findings []fsgroupPostureFinding, skipped, infraErr bool) {
 	pvcs, err := c.AllPVCs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("PVC list skipped for posture audit (403)", "error", err)
-		} else {
-			summaryRep.InfraErr(fmt.Errorf("list pvcs for posture audit: %w", err))
+			fsgroupPostureRep.CarryLedgerTo(&c.fsgroupPostureEmitted, "pvc list skipped", summaryRep, nil)
+			return nil, true, false
 		}
+		summaryRep.InfraErr(fmt.Errorf("list pvcs for posture audit: %w", err))
 		fsgroupPostureRep.CarryLedgerTo(&c.fsgroupPostureEmitted, "pvc list skipped", summaryRep, nil)
-		return nil, !apierrors.IsForbidden(err)
+		return nil, false, true
 	}
 
 	riskyPVCsByNS := map[string]map[string]*corev1.PersistentVolumeClaim{}
@@ -132,13 +139,12 @@ func (c *pvcLifecycleGuardCheck) auditFSGroupPosture(
 		totalRisky++
 	}
 	if totalRisky == 0 {
-		return nil, false
+		return nil, false, false
 	}
 
 	deps, depsErr := c.AllDeployments(ctx)
 	stss, stssErr := c.AllStatefulSets(ctx)
 	if depsErr != nil || stssErr != nil {
-		infraErr := false
 		for _, lerr := range []struct {
 			kind string
 			err  error
@@ -148,16 +154,16 @@ func (c *pvcLifecycleGuardCheck) auditFSGroupPosture(
 			}
 			if apierrors.IsForbidden(lerr.err) {
 				log.V(1).Info("workload list skipped for posture audit (403)", "kind", lerr.kind, "error", lerr.err)
+				skipped = true
 			} else {
 				summaryRep.InfraErr(fmt.Errorf("list %s for posture audit: %w", lerr.kind, lerr.err))
 				infraErr = true
 			}
 		}
 		fsgroupPostureRep.CarryLedgerTo(&c.fsgroupPostureEmitted, "workload list skipped", summaryRep, nil)
-		return nil, infraErr
+		return nil, skipped, infraErr
 	}
 
-	var findings []fsgroupPostureFinding
 	for i := range deps {
 		dep := &deps[i]
 		if dep.DeletionTimestamp != nil || (dep.Spec.Replicas != nil && *dep.Spec.Replicas <= 0) {
@@ -245,7 +251,7 @@ func (c *pvcLifecycleGuardCheck) auditFSGroupPosture(
 		}
 		return cmp.Compare(a.pvc, b.pvc)
 	})
-	return findings, false
+	return findings, false, false
 }
 
 func (c *pvcLifecycleGuardCheck) auditCSIDriverSELinuxMount(
@@ -253,20 +259,19 @@ func (c *pvcLifecycleGuardCheck) auditCSIDriverSELinuxMount(
 	log logr.Logger,
 	csiSELinuxRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-) ([]string, bool) {
+) (missing []string, skipped, infraErr bool) {
 	drivers, err := c.AllCSIDrivers(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("CSIDriver list skipped for posture audit", "error", err)
 			csiSELinuxRep.CarryLedgerTo(&c.csiSELinuxEmitted, "csidriver list skipped", summaryRep, nil)
-			return nil, false
+			return nil, true, false
 		}
 		summaryRep.InfraErr(fmt.Errorf("list csidrivers for posture audit: %w", err))
 		csiSELinuxRep.CarryLedgerTo(&c.csiSELinuxEmitted, "csidriver list error", summaryRep, nil)
-		return nil, true
+		return nil, false, true
 	}
 
-	var missing []string
 	for i := range drivers {
 		drv := &drivers[i]
 		if drv.DeletionTimestamp != nil {
@@ -278,7 +283,7 @@ func (c *pvcLifecycleGuardCheck) auditCSIDriverSELinuxMount(
 		missing = append(missing, drv.Name)
 	}
 	slices.Sort(missing)
-	return missing, false
+	return missing, false, false
 }
 
 func isLargeOrRWXBoundPVC(pvc *corev1.PersistentVolumeClaim) bool {

@@ -5,6 +5,8 @@ package coredns
 
 import (
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -234,6 +237,54 @@ func TestCoreDNSConntrackAAAARaceAudit(t *testing.T) {
 		res := summaryRep.Verdict("coredns: ", ", ")
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected carried failure + Infra error, got %+v", res)
+		}
+	})
+
+	t.Run("CircuitOpen preserves active conntrack AAAA posture risk series", func(t *testing.T) {
+		depBad := makeDNSWorkloadDeploy("prod", "api-circuit", 4, nil, "", false)
+		d := conntrackAAAADeps(t, 1.5, depBad)
+		d.Name = CheckNameCoreDNSForwardSaturation
+		probetest.FreezeNow(d, base)
+		chk := NewCoreDNSForwardSaturationCheck(d)
+
+		res1 := probetest.Drive(t, t.Context(), d, chk)
+		if res1.Pass || res1.Infra != nil {
+			t.Fatalf("sweep 1: expected FAIL without Infra, got %+v", res1)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_conntrack_aaaa_posture_risk", map[string]string{
+			"namespace": "prod", "kind": "Deployment", "name": "api-circuit",
+		}); !ok || v != 1 {
+			t.Fatalf("sweep 1: expected conntrack_aaaa_posture_risk=1, got (%v, %v)", v, ok)
+		}
+
+		// Trip the Prometheus circuit breaker so PromSweep returns sw.Skipped() (CircuitOpen=true).
+		promq.InvalidateAutoDetectCache()
+		t.Cleanup(promq.InvalidateAutoDetectCache)
+		d.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+		d.Cfg.ObsBackendMode = promq.ObsBackendAuto
+		d.HTTPClient = &http.Client{Transport: fwdSatRTFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/api/v1/query") {
+				return nil, errors.New("dial tcp: connection refused")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("OK")),
+				Header:     make(http.Header),
+			}, nil
+		})}
+		sctx := probetest.SweepCtx(t.Context(), d)
+		for i := range 3 {
+			_, _ = d.PromQuery(sctx, "up{f=\""+string(rune('a'+i))+"\"}")
+		}
+
+		res2 := chk.Run(sctx)
+		if res2.Pass || res2.Infra == nil || !strings.Contains(res2.Infra.Error(), "prometheus circuit open") {
+			t.Fatalf("sweep 2 (CircuitOpen): expected carried FAIL with circuit-open InfraErr, got %+v", res2)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_conntrack_aaaa_posture_risk", map[string]string{
+			"namespace": "prod", "kind": "Deployment", "name": "api-circuit",
+		}); !ok || v != 1 {
+			t.Fatalf("sweep 2 (CircuitOpen): expected active conntrack_aaaa_posture_risk gauge preserved at 1, got (%v, %v)", v, ok)
 		}
 	})
 }

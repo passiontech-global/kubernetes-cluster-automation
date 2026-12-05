@@ -411,3 +411,265 @@ func TestIngressTLSServingDriftMax20HostsAnd403Handling(t *testing.T) {
 		t.Fatalf("expected clean Pass on 403 IngressClasses/Pods, got %+v", res403)
 	}
 }
+
+func makeGatewayWithHTTPSListener(ns, name, uid, host, secretName string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"namespace": ns, "name": name, "uid": uid},
+		"spec": map[string]any{
+			"gatewayClassName": "envoy",
+			"listeners": []any{map[string]any{
+				"name":     "https",
+				"protocol": "HTTPS",
+				"port":     int64(443),
+				"hostname": host,
+				"tls": map[string]any{
+					"certificateRefs": []any{map[string]any{"kind": "Secret", "name": secretName}},
+				},
+			}},
+		},
+	}}
+}
+
+func makeGatewayClusterIPService(ns, name, gwName, clusterIP string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    map[string]string{"gateway.networking.k8s.io/gateway-name": gwName},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: clusterIP,
+			Ports:     []corev1.ServicePort{{Port: 443, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+}
+
+func TestIngressTLSServingDriftGatewayOnlyBlockedPreservesSeriesAndStreaks(t *testing.T) {
+	t.Cleanup(func() {
+		ingressTLSServingDriftGauge.Reset()
+		ingressUnhealthyGauge.Reset()
+	})
+	base := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+
+	_, newCrt, newKey := makeTestCertWithSerial(t, 500, "gw.example.com", []string{"gw.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	oldCert, _, _ := makeTestCertWithSerial(t, 150, "stale.gw.example.com", []string{"stale.gw.example.com"}, base.Add(-20*24*time.Hour), base.Add(10*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-gw", UID: "sec-gw", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+	}
+	gwFake := makeGatewayWithHTTPSListener("apps", "gw-fake", "gw-f", "fake.gw.example.com", "tls-gw")
+	gwStale := makeGatewayWithHTTPSListener("apps", "gw-stale", "gw-s", "stale.gw.example.com", "tls-gw")
+	svcFake := makeGatewayClusterIPService("apps", "gw-fake-svc", "gw-fake", "10.96.30.10")
+	svcStale := makeGatewayClusterIPService("apps", "gw-stale-svc", "gw-stale", "10.96.30.11")
+
+	cs := fake.NewSimpleClientset(sec, svcFake, svcStale)
+	dyn := gwOpDyn(t, gwFake, gwStale)
+	var blockErr atomic.Pointer[error]
+	dyn.PrependReactor("list", "gateways", func(ktesting.Action) (bool, runtime.Object, error) {
+		if errPtr := blockErr.Load(); errPtr != nil && *errPtr != nil {
+			return true, nil, *errPtr
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+
+	var dialCalls atomic.Int32
+	chk.tlsDialFn = func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
+		dialCalls.Add(1)
+		if sni == "fake.gw.example.com" {
+			return fakeCert, nil
+		}
+		return oldCert, nil
+	}
+
+	// Sweep 1 (t=0, due): gw-fake emits immediately; gw-stale arms streak=1.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("sweep 1: expected FAIL without Infra, got %+v", res1)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-fake", "host": "fake.gw.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 1: expected gw-fake gauge=1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 2 (t+2m, !due): transient 403 Forbidden on Gateways must preserve streaks, cached findings, and gauge.
+	var err403 error = apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "", errors.New("forbidden"))
+	blockErr.Store(&err403)
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 (403): expected carried FAIL without Infra, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-fake", "host": "fake.gw.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 2: expected gw-fake gauge carried at 1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 3 (t+2m30s, !due): Gateway listing recovers; cached findings keep gauge=1 instead of deleting it.
+	blockErr.Store(nil)
+	probetest.FreezeNow(p, base.Add(2*time.Minute+30*time.Second))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("sweep 3 (!due recovery): expected preserved FAIL, got %+v", res3)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-fake", "host": "fake.gw.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 3 (!due recovery): expected gw-fake gauge preserved at 1, got (%v, %v)", v, ok)
+	}
+	if dialCalls.Load() != 2 {
+		t.Fatalf("expected no extra TLS dials while !due, got %d", dialCalls.Load())
+	}
+
+	// Sweep 4 (t+16m, due): gw-stale reaches streak=2 (proving streak survived gwBlocked).
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, chk)
+	if res4.Pass || res4.Infra != nil {
+		t.Fatalf("sweep 4 (due): expected FAIL, got %+v", res4)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-stale", "host": "stale.gw.example.com", "reason": ingressTLSReasonServingCertStale,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 4: expected gw-stale serving_cert_stale gauge=1 (preserved streak), got (%v, %v)", v, ok)
+	}
+}
+
+func TestIngressTLSServingDriftMixedClusterGatewayBlockedPreservesGatewayAndUpdatesIngress(t *testing.T) {
+	t.Cleanup(func() {
+		ingressTLSServingDriftGauge.Reset()
+		ingressUnhealthyGauge.Reset()
+	})
+	base := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+
+	newCert, newCrt, newKey := makeTestCertWithSerial(t, 600, "app.example.com", []string{"app.example.com"}, base.Add(-time.Hour), base.Add(90*24*time.Hour))
+	oldCert, _, _ := makeTestCertWithSerial(t, 150, "stale.gw.example.com", []string{"stale.gw.example.com"}, base.Add(-20*24*time.Hour), base.Add(10*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 1, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-time.Hour), base.Add(365*24*time.Hour))
+
+	ic, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+	ingBad := makeTestIngress("apps", "ing-bad", "tls-shared", "svc-ext")
+	ingBad.Spec.IngressClassName = ptr.To("nginx")
+	ingBad.Spec.TLS[0].Hosts = []string{"ing.example.com"}
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-shared", UID: "sec-sh", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": newCrt, "tls.key": newKey},
+	}
+	svcExt := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+	}
+
+	gwFake := makeGatewayWithHTTPSListener("apps", "gw-fake", "gw-f", "fake.gw.example.com", "tls-shared")
+	gwStale := makeGatewayWithHTTPSListener("apps", "gw-stale", "gw-s", "stale.gw.example.com", "tls-shared")
+	svcFake := makeGatewayClusterIPService("apps", "gw-fake-svc", "gw-fake", "10.96.40.10")
+	svcStale := makeGatewayClusterIPService("apps", "gw-stale-svc", "gw-stale", "10.96.40.11")
+
+	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ingBad, sec, svcExt, svcFake, svcStale)
+	dyn := gwOpDyn(t, gwFake, gwStale)
+	var blockErr atomic.Pointer[error]
+	dyn.PrependReactor("list", "gateways", func(ktesting.Action) (bool, runtime.Object, error) {
+		if errPtr := blockErr.Load(); errPtr != nil && *errPtr != nil {
+			return true, nil, *errPtr
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+
+	var ingHealthy atomic.Bool
+	chk.tlsDialFn = func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
+		switch sni {
+		case "ing.example.com":
+			if ingHealthy.Load() {
+				return newCert, nil
+			}
+			return fakeCert, nil
+		case "fake.gw.example.com":
+			return fakeCert, nil
+		default:
+			return oldCert, nil
+		}
+	}
+
+	// Sweep 1 (t=0, due): both ing-bad and gw-fake emit; gw-stale arms streak=1.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("sweep 1: expected FAIL without Infra, got %+v", res1)
+	}
+	for _, want := range []struct{ name, host string }{
+		{"ing-bad", "ing.example.com"},
+		{"gw-fake", "fake.gw.example.com"},
+	} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+			"namespace": "apps", "ingress": want.name, "host": want.host, "reason": ingressTLSReasonFakeCert,
+		}); !ok || v != 1 {
+			t.Fatalf("sweep 1: expected %s gauge=1, got (%v, %v)", want.name, v, ok)
+		}
+	}
+
+	// Sweep 2 (t+16m, due): Gateways fail with transient API error while ing-bad recovers cleanly.
+	ingHealthy.Store(true)
+	gwErr := errors.New("gateways apiserver timeout")
+	blockErr.Store(&gwErr)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra == nil {
+		t.Fatalf("sweep 2 (due && gwBlocked): expected carried FAIL + Infra error, got %+v", res2)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "ing-bad", "host": "ing.example.com", "reason": ingressTLSReasonFakeCert,
+	}); ok {
+		t.Fatal("sweep 2: resolved Ingress drift gauge must be deleted even while Gateways are blocked")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-fake", "host": "fake.gw.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 2: expected gw-fake gauge carried at 1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 3 (t+16m30s): Gateway listing recovers -> cadence was not locked for 15m so Gateways scan immediately.
+	blockErr.Store(nil)
+	probetest.FreezeNow(p, base.Add(16*time.Minute+30*time.Second))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("sweep 3 (recovery): expected FAIL without Infra, got %+v", res3)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-fake", "host": "fake.gw.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 3: expected gw-fake gauge=1, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "gw-stale", "host": "stale.gw.example.com", "reason": ingressTLSReasonServingCertStale,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 3: expected gw-stale serving_cert_stale gauge=1 immediately upon recovery, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 4 (t+20m, !due): Gateway gauges remain intact on subsequent !due sweep.
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, chk)
+	if res4.Pass || res4.Infra != nil {
+		t.Fatalf("sweep 4 (!due): expected FAIL, got %+v", res4)
+	}
+	for _, want := range []struct{ name, host, reason string }{
+		{"gw-fake", "fake.gw.example.com", ingressTLSReasonFakeCert},
+		{"gw-stale", "stale.gw.example.com", ingressTLSReasonServingCertStale},
+	} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+			"namespace": "apps", "ingress": want.name, "host": want.host, "reason": want.reason,
+		}); !ok || v != 1 {
+			t.Fatalf("sweep 4 (!due): expected %s gauge=1, got (%v, %v)", want.name, v, ok)
+		}
+	}
+}
