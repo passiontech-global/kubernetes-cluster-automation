@@ -6,14 +6,18 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,6 +29,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 const (
@@ -33,6 +38,9 @@ const (
 	telegramMaxUTF16        = 4096
 	titleMaxUTF16           = 200
 	clusterMaxUTF16         = 64
+	defaultMaxDedupEntries  = 10000
+	dedupPruneInterval      = 30 * time.Second
+	dedupPruneEveryOps      = 64
 )
 
 var severityRank = map[string]int{
@@ -46,6 +54,8 @@ var severityRank = map[string]int{
 type Config struct {
 	Host                     string
 	Port                     int
+	MetricsPort              string
+	WebhookAuthToken         string
 	ClusterName              string
 	TelegramChatID           string
 	TelegramThreadID         string
@@ -67,6 +77,8 @@ type Config struct {
 func ConfigFromEnv() Config {
 	host := envx.String("HOST", "0.0.0.0")
 	port := envx.Int("PORT", 8080)
+	metricsPort := strings.TrimSpace(envx.String("METRICS_PORT", ""))
+	webhookAuthToken := strings.TrimSpace(envx.String("WEBHOOK_AUTH_TOKEN", ""))
 	cluster := strings.TrimSpace(envx.String("CLUSTER_NAME", "nonprod"))
 	if cluster == "" {
 		cluster = "nonprod"
@@ -106,6 +118,8 @@ func ConfigFromEnv() Config {
 	return Config{
 		Host:                     host,
 		Port:                     port,
+		MetricsPort:              metricsPort,
+		WebhookAuthToken:         webhookAuthToken,
 		ClusterName:              cluster,
 		TelegramChatID:           chatID,
 		TelegramThreadID:         threadID,
@@ -126,9 +140,12 @@ func ConfigFromEnv() Config {
 
 // Job is one queued HolmesGPT investigation.
 type Job struct {
-	Source string
-	Title  string
-	Prompt string
+	Source          string
+	Title           string
+	Prompt          string
+	Severity        string
+	FallbackSummary string
+	DedupKeys       []string
 }
 
 // RateLimitError carries an optional Retry-After duration.
@@ -141,14 +158,18 @@ func (e *RateLimitError) Error() string { return e.Msg }
 
 // Bridge owns the webhook queue, dedup cache, rate limits, and Prometheus metrics.
 type Bridge struct {
-	cfg    Config
-	client *http.Client
-	now    func() time.Time
+	cfg      Config
+	client   *http.Client
+	tgClient *http.Client
+	now      func() time.Time
 
 	mu               sync.Mutex
 	webhooksReceived map[[2]string]int64
 	investigations   map[[2]string]int64
 	dedup            map[string]time.Time
+	maxDedupEntries  int
+	lastDedupPrune   time.Time
+	dedupOps         int
 	rateLimitedUntil time.Time
 	lastHolmesCallAt time.Time
 	tgMu             sync.Mutex
@@ -156,6 +177,25 @@ type Bridge struct {
 
 	queue       chan Job
 	workerAlive atomic.Bool
+}
+
+func sameOriginClient(base *http.Client, rawBaseURL string, timeout time.Duration, sharedTransport http.RoundTripper) *http.Client {
+	parsedBase, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil {
+		parsedBase = nil
+	}
+	if base == nil {
+		return &http.Client{
+			Timeout:       timeout,
+			Transport:     sharedTransport,
+			CheckRedirect: httpx.SameOriginRedirectPolicy(parsedBase),
+		}
+	}
+	c := *base
+	if c.CheckRedirect == nil {
+		c.CheckRedirect = httpx.SameOriginRedirectPolicy(parsedBase)
+	}
+	return &c
 }
 
 // New constructs a Bridge with its queue and HTTP client.
@@ -175,19 +215,22 @@ func New(cfg Config, client *http.Client) *Bridge {
 	if cfg.IgnoredAlertnames == nil {
 		cfg.IgnoredAlertnames = map[string]bool{"Watchdog": true, "InfoInhibitor": true}
 	}
+	var sharedTransport http.RoundTripper
 	if client == nil {
-		client = &http.Client{
-			Timeout:   cfg.HolmesTimeout + 10*time.Second,
-			Transport: httpx.PooledTransport(8, nil),
-		}
+		sharedTransport = httpx.PooledTransport(8, nil)
 	}
+	timeout := cfg.HolmesTimeout + 10*time.Second
+	holmesClient := sameOriginClient(client, cfg.HolmesURL, timeout, sharedTransport)
+	tgClient := sameOriginClient(client, cfg.TelegramAPIBase, timeout, sharedTransport)
 	return &Bridge{
 		cfg:              cfg,
-		client:           client,
+		client:           holmesClient,
+		tgClient:         tgClient,
 		now:              time.Now,
 		webhooksReceived: map[[2]string]int64{},
 		investigations:   map[[2]string]int64{},
 		dedup:            map[string]time.Time{},
+		maxDedupEntries:  defaultMaxDedupEntries,
 		queue:            make(chan Job, cfg.QueueMaxSize),
 	}
 }
@@ -210,45 +253,149 @@ func (b *Bridge) pruneDedupLocked(now time.Time) {
 			delete(b.dedup, k)
 		}
 	}
+	b.lastDedupPrune = now
+	b.dedupOps = 0
 }
 
-func (b *Bridge) isSeen(key string) bool {
-	if b.cfg.DedupTTL <= 0 {
-		return false
+func (b *Bridge) maybePruneDedupLocked(now time.Time) {
+	b.dedupOps++
+	if b.lastDedupPrune.IsZero() ||
+		now.Sub(b.lastDedupPrune) >= dedupPruneInterval ||
+		b.dedupOps >= dedupPruneEveryOps ||
+		(b.maxDedupEntries > 0 && len(b.dedup) >= b.maxDedupEntries) {
+		b.pruneDedupLocked(now)
 	}
+}
+
+func (b *Bridge) ensureDedupCapacityLocked(now time.Time, key string) {
+	if b.maxDedupEntries <= 0 {
+		return
+	}
+	if _, exists := b.dedup[key]; exists {
+		return
+	}
+	if len(b.dedup) < b.maxDedupEntries {
+		return
+	}
+	b.pruneDedupLocked(now)
+	for len(b.dedup) >= b.maxDedupEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, exp := range b.dedup {
+			if first || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(b.dedup, oldestKey)
+	}
+}
+
+func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any) (fresh []map[string]any, reservedKeys []string, reservedAt time.Time) {
+	seenBatch := make(map[string]bool, len(kept))
+	if b.cfg.DedupTTL <= 0 {
+		for _, a := range kept {
+			k := AlertmanagerDedupKey(a)
+			if seenBatch[k] {
+				continue
+			}
+			seenBatch[k] = true
+			fresh = append(fresh, a)
+			reservedKeys = append(reservedKeys, k)
+		}
+		return fresh, reservedKeys, time.Time{}
+	}
+
 	now := b.now()
+	expAt := now.Add(b.cfg.DedupTTL)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.pruneDedupLocked(now)
-	exp, ok := b.dedup[key]
-	return ok && exp.After(now)
+	b.maybePruneDedupLocked(now)
+	for _, a := range kept {
+		k := AlertmanagerDedupKey(a)
+		if seenBatch[k] {
+			continue
+		}
+		if exp, ok := b.dedup[k]; ok && exp.After(now) {
+			continue
+		}
+		seenBatch[k] = true
+		b.ensureDedupCapacityLocked(now, k)
+		b.dedup[k] = expAt
+		fresh = append(fresh, a)
+		reservedKeys = append(reservedKeys, k)
+	}
+	return fresh, reservedKeys, expAt
 }
 
-func (b *Bridge) markSeen(keys []string) {
+func (b *Bridge) reserveFluxKey(key string) (reserved bool, expAt time.Time) {
+	if b.cfg.DedupTTL <= 0 {
+		return true, time.Time{}
+	}
+	now := b.now()
+	expAt = now.Add(b.cfg.DedupTTL)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.maybePruneDedupLocked(now)
+	if exp, ok := b.dedup[key]; ok && exp.After(now) {
+		return false, time.Time{}
+	}
+	b.ensureDedupCapacityLocked(now, key)
+	b.dedup[key] = expAt
+	return true, expAt
+}
+
+func (b *Bridge) rollbackDedup(keys []string, reservedExp time.Time) {
+	if b.cfg.DedupTTL <= 0 || len(keys) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, k := range keys {
+		if cur, ok := b.dedup[k]; ok && cur.Equal(reservedExp) {
+			delete(b.dedup, k)
+		}
+	}
+}
+
+func (b *Bridge) shortenDedupToCooldown(keys []string, cooldownUntil time.Time) {
 	if b.cfg.DedupTTL <= 0 || len(keys) == 0 {
 		return
 	}
 	now := b.now()
-	expAt := now.Add(b.cfg.DedupTTL)
 	b.mu.Lock()
-	b.pruneDedupLocked(now)
+	defer b.mu.Unlock()
 	for _, k := range keys {
-		b.dedup[k] = expAt
+		cur, ok := b.dedup[k]
+		if !ok {
+			continue
+		}
+		if !cooldownUntil.After(now) {
+			delete(b.dedup, k)
+			continue
+		}
+		if cur.After(cooldownUntil) {
+			b.dedup[k] = cooldownUntil
+		}
 	}
-	b.mu.Unlock()
 }
 
-func (b *Bridge) rateLimitRemaining() time.Duration {
+func (b *Bridge) activeRateLimit() (time.Duration, time.Time) {
 	now := b.now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rateLimitedUntil.After(now) {
-		return b.rateLimitedUntil.Sub(now)
+		return b.rateLimitedUntil.Sub(now), b.rateLimitedUntil
 	}
-	return 0
+	return 0, time.Time{}
 }
 
-func (b *Bridge) openRateLimitCooldown(retryAfter time.Duration) time.Duration {
+func (b *Bridge) openRateLimitCooldown(retryAfter time.Duration) (time.Duration, time.Time) {
 	now := b.now()
 	cooldown := b.cfg.RateLimitCooldown
 	if retryAfter > 0 {
@@ -258,15 +405,23 @@ func (b *Bridge) openRateLimitCooldown(retryAfter time.Duration) time.Duration {
 			cooldown = ra
 		}
 	}
+	var until time.Time
 	if cooldown > 0 {
-		until := now.Add(cooldown)
+		until = now.Add(cooldown)
 		b.mu.Lock()
 		if until.After(b.rateLimitedUntil) {
 			b.rateLimitedUntil = until
 		}
+		until = b.rateLimitedUntil
+		b.mu.Unlock()
+	} else {
+		b.mu.Lock()
+		if b.rateLimitedUntil.After(now) {
+			until = b.rateLimitedUntil
+		}
 		b.mu.Unlock()
 	}
-	return cooldown
+	return cooldown, until
 }
 
 // RenderPrometheus renders the Prometheus exposition metrics text.
@@ -519,6 +674,87 @@ func BuildFluxPrompt(ev map[string]any, cluster string) string {
 	return strings.Join(lines, "\n")
 }
 
+// BuildAlertmanagerFallbackSummary formats raw Alertmanager labels/summary for fallback notifications.
+func BuildAlertmanagerFallbackSummary(alerts []map[string]any) string {
+	var lines []string
+	for i, a := range alerts[:min(5, len(alerts))] {
+		labels, _ := a["labels"].(map[string]any)
+		ann, _ := a["annotations"].(map[string]any)
+		var parts []string
+		parts = append(parts,
+			"alertname="+strOr(labels["alertname"], "?"),
+			"severity="+strOr(labels["severity"], "?"),
+		)
+		extraKeys := make([]string, 0, len(labels))
+		for k := range labels {
+			if k == "alertname" || k == "severity" {
+				continue
+			}
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			if v := strings.TrimSpace(strVal(labels[k])); v != "" {
+				parts = append(parts, k+"="+v)
+			}
+		}
+		if s := strings.TrimSpace(strVal(ann["summary"])); s != "" {
+			parts = append(parts, "summary="+s)
+		}
+		if d := strings.TrimSpace(strVal(ann["description"])); d != "" {
+			parts = append(parts, "description="+d)
+		}
+		lines = append(lines, fmt.Sprintf("- [%d] %s", i+1, strings.Join(parts, " ")))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// BuildFluxFallbackSummary formats raw Flux event metadata/message for fallback notifications.
+func BuildFluxFallbackSummary(ev map[string]any) string {
+	involved, _ := ev["involvedObject"].(map[string]any)
+	meta, _ := ev["metadata"].(map[string]any)
+	rev := strings.TrimSpace(strVal(meta["revision"]))
+	if rev == "" {
+		rev = strings.TrimSpace(strVal(ev["revision"]))
+	}
+	if rev == "" {
+		rev = "unknown"
+	}
+	lines := []string{
+		fmt.Sprintf("- Resource: %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
+		"- Severity: " + strOr(ev["severity"], "error"),
+		"- Reason: " + strOr(ev["reason"], "?"),
+		"- Revision: " + rev,
+	}
+	if msg := strings.TrimSpace(strVal(ev["message"])); msg != "" {
+		lines = append(lines, "- Message: "+msg)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func highestAlertSeverity(alerts []map[string]any) string {
+	best := ""
+	bestRank := -1
+	for _, a := range alerts {
+		labels, _ := a["labels"].(map[string]any)
+		sev := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
+		if rank, ok := severityRank[sev]; ok {
+			if rank > bestRank {
+				bestRank = rank
+				best = sev
+			}
+		} else if best == "" && sev != "" {
+			best = sev
+		}
+	}
+	return best
+}
+
+func isCriticalOrErrorSeverity(sev string) bool {
+	s := strings.ToLower(strings.TrimSpace(sev))
+	return s == "critical" || s == "error"
+}
+
 var rateLimitBodyRE = regexp.MustCompile(`(?i)(?:(?:http|status|code|error)[\s:=]+429\b|\b429\s+too\s+many|ratelimiterror|rate[\s_-]*limit(?:ed|ing)?|too\s+many\s+requests)`)
 
 func parseRetryAfterHeader(hdr http.Header, now time.Time) time.Duration {
@@ -561,7 +797,7 @@ func (b *Bridge) callHolmes(ctx context.Context, prompt string) (string, error) 
 	text := string(raw)
 	if resp.StatusCode >= 400 {
 		ra := parseRetryAfterHeader(resp.Header, b.now())
-		detail := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateRunes(text, 200))
+		detail := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(text), 200))
 		if resp.StatusCode == http.StatusTooManyRequests || rateLimitBodyRE.MatchString(text) {
 			return "", &RateLimitError{Msg: detail, RetryAfter: ra}
 		}
@@ -943,7 +1179,11 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 			return httpx.StripURLError(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := b.client.Do(req)
+		tgClient := b.tgClient
+		if tgClient == nil {
+			tgClient = b.client
+		}
+		resp, err := tgClient.Do(req)
 		if err != nil {
 			cancel()
 			return httpx.StripURLError(err)
@@ -972,10 +1212,48 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 	return nil
 }
 
+func buildFallbackBody(reason, alertSummary string) string {
+	redactedReason := RedactSensitiveText(reason)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "> HolmesGPT triage unavailable (`%s`)\n> Direct alert was preserved.", redactedReason)
+	if s := strings.TrimSpace(RedactSensitiveText(alertSummary)); s != "" {
+		sb.WriteString("\n\n### Alert Details\n")
+		sb.WriteString(s)
+	}
+	sb.WriteString("\n\n### Quick Manual Checks\n```\nflux get ks,hr -A\nkubectl get events -A --sort-by=.lastTimestamp | tail -n 30\n```")
+	return sb.String()
+}
+
+func (b *Bridge) sendTelegramWithFallback(ctx context.Context, title, body string, isFallback bool) error {
+	htmlMsg := FormatTelegramHTML(title, b.cfg.ClusterName, body, isFallback)
+	if terr := b.sendTelegramMessage(ctx, htmlMsg, "HTML"); terr != nil {
+		var tgRL *RateLimitError
+		if errors.As(terr, &tgRL) {
+			return terr
+		}
+		plainMsg := FormatTelegramPlain(title, b.cfg.ClusterName, body, isFallback)
+		if perr := b.sendTelegramMessage(ctx, plainMsg, ""); perr != nil {
+			return perr
+		}
+	}
+	return nil
+}
+
+func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
+	b.incInvestigation(job.Source, "rate_limited")
+	b.shortenDedupToCooldown(job.DedupKeys, cooldownUntil)
+	if isCriticalOrErrorSeverity(job.Severity) {
+		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
+		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+			b.incInvestigation(job.Source, "telegram_error")
+		}
+	}
+}
+
 // ProcessJob investigates a queued webhook job via HolmesGPT and sends Telegram RCA.
 func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
-	if rem := b.rateLimitRemaining(); rem > 0 {
-		b.incInvestigation(job.Source, "rate_limited")
+	if rem, until := b.activeRateLimit(); rem > 0 {
+		b.handleHolmesRateLimited(ctx, job, until, fmt.Sprintf("rate limit cooldown active (%s remaining)", rem.Round(time.Second)))
 		return
 	}
 
@@ -992,8 +1270,8 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 				}
 			}
 		}
-		if rem := b.rateLimitRemaining(); rem > 0 {
-			b.incInvestigation(job.Source, "rate_limited")
+		if rem, until := b.activeRateLimit(); rem > 0 {
+			b.handleHolmesRateLimited(ctx, job, until, fmt.Sprintf("rate limit cooldown active (%s remaining)", rem.Round(time.Second)))
 			return
 		}
 	}
@@ -1006,42 +1284,28 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	if err != nil {
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
-			_ = b.openRateLimitCooldown(rlErr.RetryAfter)
-			b.incInvestigation(job.Source, "rate_limited")
+			_, until := b.openRateLimitCooldown(rlErr.RetryAfter)
+			b.handleHolmesRateLimited(ctx, job, until, rlErr.Error())
 			return
 		}
 		b.incInvestigation(job.Source, "error")
-		fallbackBody := fmt.Sprintf(
-			"> HolmesGPT triage unavailable (`%v`)\n> Direct alert was preserved.\n\n### Quick Manual Checks\n```\nflux get ks,hr -A\nkubectl get events -A --sort-by=.lastTimestamp | tail -n 30\n```",
-			err,
-		)
-		if terr := b.sendTelegramMessage(ctx, FormatTelegramHTML(job.Title, b.cfg.ClusterName, fallbackBody, true), "HTML"); terr != nil {
-			var tgRL *RateLimitError
-			if !errors.As(terr, &tgRL) {
-				_ = b.sendTelegramMessage(ctx, FormatTelegramPlain(job.Title, b.cfg.ClusterName, fallbackBody, true), "")
-			}
+		fallbackBody := buildFallbackBody(err.Error(), job.FallbackSummary)
+		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+			b.incInvestigation(job.Source, "telegram_error")
 		}
 		return
 	}
 
-	htmlMsg := FormatTelegramHTML(job.Title, b.cfg.ClusterName, analysis, false)
-	if terr := b.sendTelegramMessage(ctx, htmlMsg, "HTML"); terr != nil {
-		var tgRL *RateLimitError
-		if errors.As(terr, &tgRL) {
-			b.incInvestigation(job.Source, "telegram_error")
-			return
-		}
-		plainMsg := FormatTelegramPlain(job.Title, b.cfg.ClusterName, analysis, false)
-		if perr := b.sendTelegramMessage(ctx, plainMsg, ""); perr != nil {
-			b.incInvestigation(job.Source, "telegram_error")
-			return
-		}
+	redactedAnalysis := RedactSensitiveText(analysis)
+	if serr := b.sendTelegramWithFallback(ctx, job.Title, redactedAnalysis, false); serr != nil {
+		b.incInvestigation(job.Source, "telegram_error")
+		return
 	}
 	b.incInvestigation(job.Source, "ok")
 }
 
-// ServeMux returns the HTTP handler for /healthz, /readyz, /metrics,
-// /webhook/alertmanager, and /webhook/flux.
+// ServeMux returns the HTTP handler for /healthz, /readyz, /webhook/alertmanager,
+// /webhook/flux, and (when METRICS_PORT is empty) /metrics.
 func (b *Bridge) ServeMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -1057,10 +1321,9 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("not ready\n"))
 	})
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = w.Write([]byte(b.RenderPrometheus()))
-	})
+	if strings.TrimSpace(b.cfg.MetricsPort) == "" {
+		mux.HandleFunc("GET /metrics", b.handleMetrics)
+	}
 	mux.HandleFunc("POST /webhook/alertmanager", func(w http.ResponseWriter, r *http.Request) {
 		b.handleWebhook(w, r, "alertmanager")
 	})
@@ -1070,16 +1333,99 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 	return mux
 }
 
+// MetricsMux returns the HTTP handler serving only /metrics for dedicated METRICS_PORT listeners.
+func (b *Bridge) MetricsMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", b.handleMetrics)
+	return mux
+}
+
+func (b *Bridge) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = w.Write([]byte(b.RenderPrometheus()))
+}
+
 func writeJSONStatus(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
 }
 
+func (b *Bridge) isBearerAuthorized(r *http.Request) bool {
+	expected := b.cfg.WebhookAuthToken
+	if expected == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+		return false
+	}
+	tok := strings.TrimSpace(auth[7:])
+	if tok == "" {
+		return false
+	}
+	gotSum := sha256.Sum256([]byte(tok))
+	expSum := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(gotSum[:], expSum[:]) == 1
+}
+
+func parseWebhookSignatureHeader(hdr string) ([sha256.Size]byte, bool) {
+	var sig [sha256.Size]byte
+	rawHex, ok := strings.CutPrefix(strings.TrimSpace(hdr), "sha256=")
+	if !ok || len(rawHex) != sha256.Size*2 {
+		return sig, false
+	}
+	n, err := hex.Decode(sig[:], []byte(rawHex))
+	return sig, err == nil && n == sha256.Size
+}
+
+func verifyWebhookHMAC(secret string, body []byte, expectedSig [sha256.Size]byte) bool {
+	if secret == "" {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	var digest [sha256.Size]byte
+	mac.Sum(digest[:0])
+	return hmac.Equal(expectedSig[:], digest[:])
+}
+
+func (b *Bridge) rejectUnauthorized(w http.ResponseWriter, source string) {
+	b.incWebhook(source, "unauthorized")
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeJSONStatus(w, http.StatusUnauthorized, `{"error":"unauthorized"}`+"\n")
+}
+
 func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source string) {
+	authEnabled := b.cfg.WebhookAuthToken != ""
+	bearerOK := false
+	var expectedSig [sha256.Size]byte
+	hasSig := false
+	if authEnabled {
+		bearerOK = b.isBearerAuthorized(r)
+		if !bearerOK {
+			expectedSig, hasSig = parseWebhookSignatureHeader(r.Header.Get("X-Webhook-Signature-256"))
+			if !hasSig {
+				b.rejectUnauthorized(w, source)
+				return
+			}
+		}
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBodyBytes)
 	raw, err := io.ReadAll(r.Body)
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+	if err != nil {
+		b.incWebhook(source, "invalid")
+		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid request body"}`+"\n")
+		return
+	}
+	if authEnabled && !bearerOK {
+		if !hasSig || !verifyWebhookHMAC(b.cfg.WebhookAuthToken, raw, expectedSig) {
+			b.rejectUnauthorized(w, source)
+			return
+		}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
 		b.incWebhook(source, "invalid")
 		writeJSONStatus(w, http.StatusBadRequest, `{"error":"invalid request body"}`+"\n")
 		return
@@ -1092,7 +1438,8 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	}
 
 	var job Job
-	var freshKeys []string
+	var reservedKeys []string
+	var reservedExp time.Time
 	if source == "alertmanager" {
 		kept := FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity)
 		if len(kept) == 0 {
@@ -1101,23 +1448,16 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 			return
 		}
 		var fresh []map[string]any
-		seenBatch := map[string]bool{}
-		nameSet := map[string]bool{}
-		for _, a := range kept {
-			k := AlertmanagerDedupKey(a)
-			if seenBatch[k] || b.isSeen(k) {
-				continue
-			}
-			seenBatch[k] = true
-			fresh = append(fresh, a)
-			freshKeys = append(freshKeys, k)
-			labels, _ := a["labels"].(map[string]any)
-			nameSet[strOr(labels["alertname"], "?")] = true
-		}
+		fresh, reservedKeys, reservedExp = b.reserveAlertmanagerAlerts(kept)
 		if len(fresh) == 0 {
 			b.incWebhook(source, "deduplicated")
 			writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
 			return
+		}
+		nameSet := map[string]bool{}
+		for _, a := range fresh {
+			labels, _ := a["labels"].(map[string]any)
+			nameSet[strOr(labels["alertname"], "?")] = true
 		}
 		names := make([]string, 0, len(nameSet))
 		for n := range nameSet {
@@ -1125,9 +1465,12 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		}
 		sort.Strings(names)
 		job = Job{
-			Source: "alertmanager",
-			Title:  "Alert: " + strings.Join(names, ", "),
-			Prompt: BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
+			Source:          "alertmanager",
+			Title:           "Alert: " + strings.Join(names, ", "),
+			Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
+			Severity:        highestAlertSeverity(fresh),
+			FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
+			DedupKeys:       reservedKeys,
 		}
 	} else {
 		if !FilterFluxPayload(payload) {
@@ -1136,26 +1479,31 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 			return
 		}
 		k := FluxDedupKey(payload)
-		if b.isSeen(k) {
+		var reserved bool
+		reserved, reservedExp = b.reserveFluxKey(k)
+		if !reserved {
 			b.incWebhook(source, "deduplicated")
 			writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
 			return
 		}
-		freshKeys = []string{k}
+		reservedKeys = []string{k}
 		involved, _ := payload["involvedObject"].(map[string]any)
 		job = Job{
-			Source: "flux",
-			Title:  fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
-			Prompt: BuildFluxPrompt(payload, b.cfg.ClusterName),
+			Source:          "flux",
+			Title:           fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
+			Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
+			Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
+			FallbackSummary: BuildFluxFallbackSummary(payload),
+			DedupKeys:       reservedKeys,
 		}
 	}
 
 	select {
 	case b.queue <- job:
-		b.markSeen(freshKeys)
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
 	default:
+		b.rollbackDedup(reservedKeys, reservedExp)
 		b.incWebhook(source, "dropped_queue_full")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"dropped_queue_full"}`+"\n")
 	}
@@ -1182,26 +1530,72 @@ func (b *Bridge) StartWorker(ctx context.Context) <-chan struct{} {
 	return done
 }
 
-// Run starts the worker and HTTP server until ctx is cancelled.
+// Run starts the worker and HTTP server(s) until ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
-	b := New(cfg, nil)
-	workerDone := b.StartWorker(ctx)
+	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
+		logx.For("holmesgpt-bridge").Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")
+	}
 
-	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
-	srv, err := httpx.New(addr, b.ServeMux(), httpx.Opts{})
+	b := New(cfg, nil)
+	serverOpts := httpx.Opts{
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	srv, err := httpx.New(addr, b.ServeMux(), serverOpts)
 	if err != nil {
 		return fmt.Errorf("holmesgpt-bridge listen %s: %w", addr, err)
 	}
-	serveCh := srv.Serve()
 
-	select {
-	case <-ctx.Done():
+	var metricsSrv *httpx.Server
+	if mp := strings.TrimSpace(cfg.MetricsPort); mp != "" {
+		p, err := strconv.Atoi(mp)
+		if err != nil || p < 0 || p > 65535 {
+			_ = srv.Close()
+			return fmt.Errorf("holmesgpt-bridge invalid METRICS_PORT %q", mp)
+		}
+		mAddr := net.JoinHostPort(cfg.Host, mp)
+		metricsSrv, err = httpx.New(mAddr, b.MetricsMux(), serverOpts)
+		if err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("holmesgpt-bridge metrics listen %s: %w", mAddr, err)
+		}
+	}
+
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	workerDone := b.StartWorker(workerCtx)
+	defer func() {
+		workerCancel()
+		<-workerDone
+	}()
+
+	serveCh := srv.Serve()
+	var metricsCh <-chan error
+	if metricsSrv != nil {
+		metricsCh = metricsSrv.Serve()
+	}
+
+	shutdownAll := func() {
 		sctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
-		<-workerDone
+		if metricsSrv != nil {
+			_ = metricsSrv.Shutdown(sctx)
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		shutdownAll()
 		return nil
 	case err := <-serveCh:
+		shutdownAll()
+		return err
+	case err := <-metricsCh:
+		shutdownAll()
 		return err
 	}
 }

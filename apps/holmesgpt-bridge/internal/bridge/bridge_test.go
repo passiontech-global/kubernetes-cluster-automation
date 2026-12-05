@@ -2,11 +2,19 @@ package bridge
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -237,5 +245,482 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	}
 	if !cfg.IgnoredAlertnames["CustomNoise"] || !cfg.IgnoredAlertnames["Watchdog"] {
 		t.Fatalf("expected merged IgnoredAlertnames: %+v", cfg.IgnoredAlertnames)
+	}
+}
+
+func TestConfigFromEnvAuthAndMetricsPort(t *testing.T) {
+	t.Setenv("METRICS_PORT", "9091")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "super-secret-token")
+	cfg := ConfigFromEnv()
+	if cfg.MetricsPort != "9091" || cfg.WebhookAuthToken != "super-secret-token" {
+		t.Fatalf("unexpected ConfigFromEnv auth/metrics: %+v", cfg)
+	}
+}
+
+func TestBUG12RedactionInAnalysisAndFallbackAndPlainErrorMetric(t *testing.T) {
+	var tgMessages []string
+	var tgFailAll atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			if strings.Contains(string(body), "trigger-error") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("upstream fail Authorization: Bearer leak-from-err-123456 password=errsecret"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"### RCA\nToken Authorization: Bearer leak-from-analysis-999 and postgresql://dbuser:dbpass@pg:5432/app"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			if tgFailAll.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("telegram rejected"))
+				return
+			}
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			// Reject HTML on first delivery of error fallback to exercise plain fallback too.
+			if pm, _ := p["parse_mode"].(string); pm == "HTML" && strings.Contains(txt, "triage unavailable") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("can't parse entities"))
+				return
+			}
+			tgMessages = append(tgMessages, txt)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		ClusterName:           "nonprod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "secret-bot-token",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		QueueMaxSize:          8,
+		TelegramMaxRetryAfter: 2 * time.Second,
+	}
+	b := New(cfg, srv.Client())
+
+	// 1. Successful Holmes response must redact secrets in analysis before Telegram HTML.
+	b.ProcessJob(t.Context(), Job{Source: "alertmanager", Title: "A1", Prompt: "ok"})
+	// 2. Holmes 500 error must redact err body and include redacted alert summary/labels;
+	// HTML fails -> plain fallback succeeds (must NOT count telegram_error).
+	b.ProcessJob(t.Context(), Job{
+		Source:          "alertmanager",
+		Title:           "A2",
+		Prompt:          "trigger-error",
+		Severity:        "critical",
+		FallbackSummary: "- [1] alertname=DBDown severity=critical dsn=postgresql://app:topsecret@db:5432/kine summary=auth_token=toksecret123",
+	})
+	// 3. Holmes 500 error where BOTH HTML and plain Telegram fail -> must count telegram_error.
+	tgFailAll.Store(true)
+	b.ProcessJob(t.Context(), Job{
+		Source:          "flux",
+		Title:           "F1",
+		Prompt:          "trigger-error",
+		Severity:        "error",
+		FallbackSummary: "- Resource: HelmRelease/default/app",
+	})
+
+	if len(tgMessages) != 2 {
+		t.Fatalf("expected 2 delivered Telegram messages, got %d: %v", len(tgMessages), tgMessages)
+	}
+	for i, msg := range tgMessages {
+		for _, secret := range []string{"leak-from-analysis-999", "dbpass@", "leak-from-err-123456", "errsecret", "topsecret@", "toksecret123"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("secret %q leaked in Telegram message %d:\n%s", secret, i, msg)
+			}
+		}
+	}
+	if !strings.Contains(tgMessages[1], "Direct alert was preserved.") || !strings.Contains(tgMessages[1], "alertname=DBDown") {
+		t.Fatalf("expected preserved alert labels/summary in fallback:\n%s", tgMessages[1])
+	}
+	metrics := b.RenderPrometheus()
+	if !strings.Contains(metrics, `holmes_bridge_investigations_total{source="alertmanager",status="ok"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_investigations_total{source="alertmanager",status="error"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_investigations_total{source="flux",status="error"} 1`) ||
+		!strings.Contains(metrics, `holmes_bridge_investigations_total{source="flux",status="telegram_error"} 1`) {
+		t.Fatalf("unexpected metrics:\n%s", metrics)
+	}
+	if strings.Contains(metrics, `source="alertmanager",status="telegram_error"`) {
+		t.Fatalf("alertmanager plain fallback succeeded, unexpected telegram_error:\n%s", metrics)
+	}
+}
+
+func signWebhookBody(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestWebhookAuthBearerAndHMACAndMetricsPortSplit(t *testing.T) {
+	const secret = "webhook-shared-secret"
+	cfg := Config{
+		Host:              "127.0.0.1",
+		Port:              8080,
+		MetricsPort:       "9090",
+		WebhookAuthToken:  secret,
+		ClusterName:       "nonprod",
+		HolmesURL:         "http://holmes.local/api/chat",
+		TelegramBotToken:  "tok",
+		DedupTTL:          5 * time.Minute,
+		QueueMaxSize:      4,
+		IgnoredAlertnames: map[string]bool{"Watchdog": true},
+	}
+	b := New(cfg, &http.Client{Timeout: 5 * time.Second})
+	mux := b.ServeMux()
+	metricsMux := b.MetricsMux()
+
+	// When METRICS_PORT is non-empty, /metrics is removed from ServeMux and served on MetricsMux.
+	recMainMetrics := httptest.NewRecorder()
+	mux.ServeHTTP(recMainMetrics, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if recMainMetrics.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for /metrics on webhook mux when METRICS_PORT set, got %d", recMainMetrics.Code)
+	}
+	recSplitMetrics := httptest.NewRecorder()
+	metricsMux.ServeHTTP(recSplitMetrics, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if recSplitMetrics.Code != http.StatusOK || !strings.Contains(recSplitMetrics.Body.String(), "holmes_bridge_up 1") {
+		t.Fatalf("expected 200 on MetricsMux /metrics, got %d %q", recSplitMetrics.Code, recSplitMetrics.Body.String())
+	}
+
+	// /healthz remains unauthenticated.
+	recHealth := httptest.NewRecorder()
+	mux.ServeHTTP(recHealth, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected 200 /healthz, got %d", recHealth.Code)
+	}
+
+	body := []byte(`{"alerts":[{"status":"firing","fingerprint":"fp-auth-1","labels":{"alertname":"PodCrash","severity":"critical"}}]}`)
+	// 1. Missing auth -> 401.
+	recNoAuth := httptest.NewRecorder()
+	mux.ServeHTTP(recNoAuth, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", bytes.NewReader(body)))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", recNoAuth.Code)
+	}
+	// 2. Wrong Bearer -> 401.
+	reqBadBearer := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", bytes.NewReader(body))
+	reqBadBearer.Header.Set("Authorization", "Bearer wrong-token")
+	recBadBearer := httptest.NewRecorder()
+	mux.ServeHTTP(recBadBearer, reqBadBearer)
+	if recBadBearer.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with bad bearer, got %d", recBadBearer.Code)
+	}
+	// 3. Wrong HMAC -> 401.
+	reqBadHMAC := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", bytes.NewReader(body))
+	reqBadHMAC.Header.Set("X-Webhook-Signature-256", signWebhookBody("other-secret", body))
+	recBadHMAC := httptest.NewRecorder()
+	mux.ServeHTTP(recBadHMAC, reqBadHMAC)
+	if recBadHMAC.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with bad HMAC, got %d", recBadHMAC.Code)
+	}
+	// 4. Valid Bearer -> 202 queued.
+	reqGoodBearer := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", bytes.NewReader(body))
+	reqGoodBearer.Header.Set("Authorization", "Bearer "+secret)
+	recGoodBearer := httptest.NewRecorder()
+	mux.ServeHTTP(recGoodBearer, reqGoodBearer)
+	if recGoodBearer.Code != http.StatusAccepted || !strings.Contains(recGoodBearer.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued with valid bearer, got %d %s", recGoodBearer.Code, recGoodBearer.Body.String())
+	}
+	// 5. Valid HMAC on Flux -> 202 queued.
+	fluxBody := []byte(`{"severity":"error","reason":"Failed","involvedObject":{"kind":"Kustomization","namespace":"flux-system","name":"infra"}}`)
+	reqGoodHMAC := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", bytes.NewReader(fluxBody))
+	reqGoodHMAC.Header.Set("X-Webhook-Signature-256", signWebhookBody(secret, fluxBody))
+	recGoodHMAC := httptest.NewRecorder()
+	mux.ServeHTTP(recGoodHMAC, reqGoodHMAC)
+	if recGoodHMAC.Code != http.StatusAccepted || !strings.Contains(recGoodHMAC.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued with valid HMAC, got %d %s", recGoodHMAC.Code, recGoodHMAC.Body.String())
+	}
+}
+
+func TestSameOriginRedirectProtectsTelegramToken(t *testing.T) {
+	var evilHit atomic.Bool
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer tgSrv.Close()
+
+	const botSecret = "999888:SUPERSECRETBOTTOKEN"
+	b := New(Config{
+		ClusterName:           "nonprod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      botSecret,
+		TelegramAPIBase:       tgSrv.URL,
+		HolmesURL:             "http://holmes.local/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		TelegramMaxRetryAfter: 2 * time.Second,
+	}, nil)
+
+	err := b.sendTelegramMessage(t.Context(), "hello", "HTML")
+	if err == nil {
+		t.Fatal("expected cross-origin redirect to fail")
+	}
+	if evilHit.Load() {
+		t.Fatal("cross-origin redirect target must never be contacted")
+	}
+	if strings.Contains(err.Error(), botSecret) {
+		t.Fatalf("error leaked Telegram bot token: %v", err)
+	}
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("freeTCPPort: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestRunStartupWarningAndSeparateMetricsPort(t *testing.T) {
+	oldLog := slog.Default()
+	var logBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(oldLog)
+
+	port := freeTCPPort(t)
+	mPort := freeTCPPort(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, Config{
+			Host:        "127.0.0.1",
+			Port:        port,
+			MetricsPort: fmt.Sprintf("%d", mPort),
+			HolmesURL:   "http://holmes.local/api/chat",
+		})
+	}()
+
+	// Wait for metrics listener to come up.
+	client := &http.Client{Timeout: time.Second}
+	var gotMetrics bool
+	for range 40 {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", mPort), nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				gotMetrics = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gotMetrics {
+		t.Fatal("expected dedicated metrics listener to respond 200 on METRICS_PORT")
+	}
+	// Verify /metrics is 404 on webhook port.
+	reqW, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", port), nil)
+	respW, err := client.Do(reqW)
+	if err != nil {
+		t.Fatalf("request webhook port: %v", err)
+	}
+	_ = respW.Body.Close()
+	if respW.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on webhook /metrics when METRICS_PORT is set, got %d", respW.StatusCode)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run returned error on clean shutdown: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "WEBHOOK_AUTH_TOKEN is unset") {
+		t.Fatalf("expected startup warning when WEBHOOK_AUTH_TOKEN is unset, got logs:\n%s", logBuf.String())
+	}
+}
+
+func TestBUG17AtomicDedupRaceQueueRollbackAndCap(t *testing.T) {
+	cfg := Config{
+		ClusterName:       "nonprod",
+		HolmesURL:         "http://holmes.local/api/chat",
+		TelegramBotToken:  "tok",
+		DedupTTL:          30 * time.Minute,
+		QueueMaxSize:      2,
+		IgnoredAlertnames: map[string]bool{},
+	}
+	b := New(cfg, &http.Client{Timeout: time.Second})
+	b.maxDedupEntries = 3
+	mux := b.ServeMux()
+
+	// 1. Concurrent HA Alertmanager burst: exactly 1 queued, remaining deduplicated.
+	const workers = 16
+	var queued, deduped atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	body := `{"alerts":[{"status":"firing","fingerprint":"ha-race-fp","labels":{"alertname":"NodeDown","severity":"critical"}}]}`
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(body))
+			mux.ServeHTTP(rec, req)
+			switch {
+			case strings.Contains(rec.Body.String(), `"queued"`):
+				queued.Add(1)
+			case strings.Contains(rec.Body.String(), `"deduplicated"`):
+				deduped.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if queued.Load() != 1 || deduped.Load() != workers-1 {
+		t.Fatalf("HA dedup race: queued=%d deduped=%d, want 1 and %d", queued.Load(), deduped.Load(), workers-1)
+	}
+
+	// 2. Fill remaining queue slot with fp2, then fp3 hits queue-full and rolls back dedup.
+	for _, fp := range []string{"fp2", "fp3"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
+			strings.NewReader(fmt.Sprintf(`{"alerts":[{"status":"firing","fingerprint":%q,"labels":{"alertname":"A","severity":"warning"}}]}`, fp)))
+		mux.ServeHTTP(rec, req)
+		if fp == "fp2" && !strings.Contains(rec.Body.String(), `"queued"`) {
+			t.Fatalf("expected fp2 queued, got %s", rec.Body.String())
+		}
+		if fp == "fp3" && !strings.Contains(rec.Body.String(), `"dropped_queue_full"`) {
+			t.Fatalf("expected fp3 dropped_queue_full, got %s", rec.Body.String())
+		}
+	}
+	// Drain queue; fp3 must NOT be poisoned in dedup after rollback.
+	for len(b.queue) > 0 {
+		<-b.queue
+	}
+	recRetry := httptest.NewRecorder()
+	reqRetry := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
+		strings.NewReader(`{"alerts":[{"status":"firing","fingerprint":"fp3","labels":{"alertname":"A","severity":"warning"}}]}`))
+	mux.ServeHTTP(recRetry, reqRetry)
+	if !strings.Contains(recRetry.Body.String(), `"queued"`) {
+		t.Fatalf("expected rolled-back fp3 to queue on retry, got %s", recRetry.Body.String())
+	}
+
+	// 3. Bounded dedup cap (maxDedupEntries = 3): inserting fp4, fp5 caps map size at 3.
+	for _, fp := range []string{"fp4", "fp5"} {
+		for len(b.queue) > 0 {
+			<-b.queue
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager",
+			strings.NewReader(fmt.Sprintf(`{"alerts":[{"status":"firing","fingerprint":%q,"labels":{"alertname":"A","severity":"warning"}}]}`, fp)))
+		mux.ServeHTTP(rec, req)
+	}
+	b.mu.Lock()
+	dedupLen := len(b.dedup)
+	b.mu.Unlock()
+	if dedupLen > 3 {
+		t.Fatalf("dedup map exceeded bounded cap 3: got %d", dedupLen)
+	}
+}
+
+func TestBUG17RateLimitShortensDedupToCooldownAndSendsCriticalFallback(t *testing.T) {
+	var tgSent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("429 too many requests"))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			tgSent = append(tgSent, txt)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1700000000, 0)
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "bot-tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              30 * time.Minute,
+		QueueMaxSize:          8,
+		RateLimitCooldown:     120 * time.Second,
+		TelegramMaxRetryAfter: 2 * time.Second,
+		IgnoredAlertnames:     map[string]bool{},
+	}, srv.Client())
+	b.now = func() time.Time { return now }
+	mux := b.ServeMux()
+
+	critPayload := `{"alerts":[{"status":"firing","fingerprint":"crit-429","labels":{"alertname":"EtcdDown","severity":"critical","namespace":"kube-system"},"annotations":{"summary":"password=supersecret"}}]}`
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(critPayload)))
+	if !strings.Contains(rec1.Body.String(), `"queued"`) {
+		t.Fatalf("expected queued, got %s", rec1.Body.String())
+	}
+	job1 := <-b.queue
+	b.ProcessJob(t.Context(), job1)
+
+	// Critical alert must have sent redacted raw-alert fallback to Telegram on 429!
+	if len(tgSent) != 1 || !strings.Contains(tgSent[0], "Direct alert was preserved.") || !strings.Contains(tgSent[0], "alertname=EtcdDown") {
+		t.Fatalf("expected immediate critical Telegram fallback, got %v", tgSent)
+	}
+	if strings.Contains(tgSent[0], "supersecret") {
+		t.Fatalf("secret leaked in critical 429 fallback:\n%s", tgSent[0])
+	}
+
+	// Active cooldown also sends fallback for error-severity alerts and shortens dedup to cooldownUntil.
+	errPayload := `{"alerts":[{"status":"firing","fingerprint":"err-429","labels":{"alertname":"DiskFull","severity":"error"}}]}`
+	recErr := httptest.NewRecorder()
+	mux.ServeHTTP(recErr, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(errPayload)))
+	jobErr := <-b.queue
+	b.ProcessJob(t.Context(), jobErr)
+	if len(tgSent) != 2 || !strings.Contains(tgSent[1], "alertname=DiskFull") {
+		t.Fatalf("expected error-severity Telegram fallback during active cooldown, got %v", tgSent)
+	}
+
+	// Warning alert during active cooldown does NOT send Telegram fallback.
+	warnPayload := `{"alerts":[{"status":"firing","fingerprint":"warn-429","labels":{"alertname":"PodWarn","severity":"warning"}}]}`
+	recWarn := httptest.NewRecorder()
+	mux.ServeHTTP(recWarn, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(warnPayload)))
+	jobWarn := <-b.queue
+	b.ProcessJob(t.Context(), jobWarn)
+	if len(tgSent) != 2 {
+		t.Fatalf("warning alert must not send Telegram fallback during cooldown, got %d msgs", len(tgSent))
+	}
+
+	// Within cooldown (now+60s), crit-429 is still deduped.
+	now = now.Add(60 * time.Second)
+	recDuring := httptest.NewRecorder()
+	mux.ServeHTTP(recDuring, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(critPayload)))
+	if !strings.Contains(recDuring.Body.String(), `"deduplicated"`) {
+		t.Fatalf("expected deduplicated during cooldown, got %s", recDuring.Body.String())
+	}
+
+	// Past cooldown (now+65s => total 125s < 30m DedupTTL), crit-429 must NOT be poisoned for 30m!
+	now = now.Add(65 * time.Second)
+	recAfter := httptest.NewRecorder()
+	mux.ServeHTTP(recAfter, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(critPayload)))
+	if !strings.Contains(recAfter.Body.String(), `"queued"`) {
+		t.Fatalf("expected crit-429 to re-queue after cooldown expiry (not poisoned for 30m), got %s", recAfter.Body.String())
+	}
+
+	metrics := b.RenderPrometheus()
+	if !strings.Contains(metrics, `holmes_bridge_investigations_total{source="alertmanager",status="rate_limited"} 3`) {
+		t.Fatalf("expected rate_limited=3, got:\n%s", metrics)
 	}
 }
