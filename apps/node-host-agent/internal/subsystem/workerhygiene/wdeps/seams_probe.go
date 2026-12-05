@@ -10,6 +10,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
 )
@@ -72,6 +74,9 @@ type Probe struct {
 	// SnapshotterProbeFn probes an external containerd proxy snapshotter
 	// Unix socket with a bounded gRPC Snapshots.List deadline. Seam.
 	SnapshotterProbeFn func(ctx context.Context, socket, snapshotter string, timeout time.Duration) error
+	// NodeVolumeAttachmentsFn performs a live Kubernetes API VolumeAttachments
+	// list filtered to nodeName (no ResourceVersion="0" cache). Seam.
+	NodeVolumeAttachmentsFn func(ctx context.Context, nodeName string) ([]storagev1.VolumeAttachment, error)
 }
 
 func (s *Probe) applyDefaults(c *Config) {
@@ -146,6 +151,34 @@ func (s *Probe) applyDefaults(c *Config) {
 				&corev1.PodLogOptions{TailLines: &tail}).Do(ctx)
 			b, err := res.Raw()
 			return string(b), err
+		}
+	}
+	if s.NodeVolumeAttachmentsFn == nil {
+		s.NodeVolumeAttachmentsFn = func(ctx context.Context, nodeName string) ([]storagev1.VolumeAttachment, error) {
+			if c.Client == nil {
+				return nil, errors.New("no kube client wired")
+			}
+			var out []storagev1.VolumeAttachment
+			cont := ""
+			for {
+				list, err := c.Client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{
+					Limit:    500,
+					Continue: cont,
+				})
+				if err != nil {
+					return nil, err
+				}
+				for i := range list.Items {
+					if list.Items[i].Spec.NodeName == nodeName {
+						out = append(out, list.Items[i])
+					}
+				}
+				if list.Continue == "" {
+					break
+				}
+				cont = list.Continue
+			}
+			return out, nil
 		}
 	}
 }

@@ -298,6 +298,9 @@ type Deps struct {
 	// here exactly like the old cfg.Clock.Now() reads did.
 	Clock *timex.Cell
 
+	// StatfsFn reads fs usage for mount free-space checks (e.g. XFS
+	// fragmentation early warning). Nil defaults to unix.Statfs.
+	StatfsFn func(string, *unix.Statfs_t) error
 	// Adjtimex reads kernel clock-sync state for the chronyc
 	// fallback — the one Config seam private to the parent
 	// package, so it crosses as a bound closure over cfg (late
@@ -385,4 +388,5 @@ type Runner struct {
 	csiRO               csiReadonlyState
 	kmods               kernelModulesState
 	swapThrash          swapThrashState
+	xfsFrag             xfsFragState
 }

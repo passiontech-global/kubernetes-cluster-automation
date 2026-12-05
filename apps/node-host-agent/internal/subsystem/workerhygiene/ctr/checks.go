@@ -32,3 +32,8 @@ func NewCtrMeta(d *wdeps.Deps) *CtrMetaCheck {
 func NewOrphanPodVols(d *wdeps.Deps) *OrphanPodVolsCheck {
 	return &OrphanPodVolsCheck{d: d}
 }
+
+// NewOrphanRBDUnmap returns the P2-2 guarded opt-in orphan kernel RBD unmap check.
+func NewOrphanRBDUnmap(d *wdeps.Deps) *OrphanRBDUnmapCheck {
+	return &OrphanRBDUnmapCheck{d: d}
+}

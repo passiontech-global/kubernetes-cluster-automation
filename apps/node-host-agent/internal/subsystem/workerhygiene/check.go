@@ -141,6 +141,8 @@ func (h *Hygiene) initChecks() {
 	// Wave 5 self-healing guards — appended strictly at the tail.
 	add(kubelet.NewCheckpoint(d)) // wdeps.CheckKubeletCheckpoint
 	add(cilium.NewKPRStale(d))    // wdeps.CheckCiliumKPRStale
+	// Wave 6 self-healing guards — appended strictly at the tail.
+	add(ctr.NewOrphanRBDUnmap(d)) // wdeps.CheckOrphanRBDUnmap
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

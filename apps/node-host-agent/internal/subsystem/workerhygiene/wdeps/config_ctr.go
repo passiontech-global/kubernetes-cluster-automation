@@ -43,6 +43,13 @@ type CtrConfig struct {
 	// SnapshotterSockDir overrides the run dir scanned for external
 	// proxy snapshotter sockets (empty falls back to Disk.HostRunDir).
 	SnapshotterSockDir string
+	// SysRBDDevicesDir is the host /sys/bus/rbd/devices dir (default
+	// /sys/bus/rbd/devices; /host/sys/bus/rbd/devices in DaemonSet).
+	SysRBDDevicesDir string
+	// OrphanRBDUnmapEnabled opts in guarded graceful `rbd unmap` for
+	// confirmed orphan RBD devices (default false; also controllable via
+	// WD_SIG_ORPHAN_RBD_UNMAP=on).
+	OrphanRBDUnmapEnabled bool
 	// MetaJournalFn is the KR3 journal probe — the cycle-shared
 	// journal snapshot (`journalctl -u k0sworker -u containerd`,
 	// fetched once per cycle through e.JournalOnce). nil → the
@@ -82,11 +89,17 @@ func (g *CtrConfig) applyDefaults() {
 	if g.ImageGCCooldown <= 0 {
 		g.ImageGCCooldown = defaultImageGCCooldown
 	}
+	if g.SysRBDDevicesDir == "" {
+		g.SysRBDDevicesDir = defaultSysRBDDevicesDir
+	}
 }
 
 // envKnobs returns the ctr domain's env rows — the orphan-pod-
 // volumes confirm age (the socket row lives in wiringEnvKnobs).
-func (g *CtrConfig) envKnobs() []envx.Knob {
+func (g *CtrConfig) envKnobs(hostPath func(string) string) []envx.Knob {
+	if g.SysRBDDevicesDir == "" {
+		g.SysRBDDevicesDir = hostPath("/sys/bus/rbd/devices")
+	}
 	return []envx.Knob{
 		envx.DurationKnob(envnames.EnvOrphanPodVolsMinAge, &g.OrphanPodVolsMinAge, defaultOrphanPodVolsMinAge),
 		envx.BoolKnob(envnames.EnvCSIGlobalMountUnmountEnabled, &g.CSIGlobalMountUnmountEnabled, false),
@@ -94,5 +107,6 @@ func (g *CtrConfig) envKnobs() []envx.Knob {
 		envx.DurationKnob(envnames.EnvImageGCMinAge, &g.ImageGCMinAge, defaultImageGCMinAge),
 		envx.DurationKnob(envnames.EnvImageGCCooldown, &g.ImageGCCooldown, defaultImageGCCooldown),
 		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
+		envx.BoolKnob(envnames.EnvOrphanRBDUnmapEnabled, &g.OrphanRBDUnmapEnabled, false),
 	}
 }

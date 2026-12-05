@@ -128,6 +128,9 @@ const (
 	// Wave 5 self-healing guards — appended strictly at the tail.
 	CheckKubeletCheckpoint = "kubelet-checkpoint" // P1-1 cpu_manager_state/memory_manager_state checkpoint mismatch guard
 	CheckCiliumKPRStale    = "cilium-kpr-stale"   // P1-6 Cilium KPR critical Service stale-backend guard
+
+	// Wave 6 self-healing guards — appended strictly at the tail.
+	CheckOrphanRBDUnmap = "orphan-rbd-unmap" // P2-2 guarded opt-in orphan kernel RBD unmap
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

@@ -54,7 +54,8 @@ const (
 	ctrIngestScanInterval  = 6 * time.Hour
 	// ctrIngestStaleAge is the orphan-lease age gate — leases older
 	// than this with no gc.expire label pin content blobs forever.
-	ctrIngestStaleAge = 2 * time.Hour
+	ctrIngestStaleAge       = 2 * time.Hour
+	defaultSysRBDDevicesDir = "/sys/bus/rbd/devices"
 
 	// cilium domain (was cilium_common.go / cilium_envoy.go /
 	// cilium_mtu.go / cilium_lrp.go / cilium_agent.go).

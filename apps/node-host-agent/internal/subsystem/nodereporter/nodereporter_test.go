@@ -297,6 +297,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		// Wave 5 self-healing latch→condition surface.
 		corev1.NodeConditionType(latchdefs.CondKubeletCheckpointMismatch): {"KubeletCheckpointValid", "kubelet cpu_manager_state and memory_manager_state match host hardware"},
 		corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      {"CNIDataplaneClean", "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR"},
+		// Wave 6 self-healing latch→condition surface.
+		corev1.NodeConditionType(latchdefs.CondXFSFragmentationPressure): {"XFSFragmentationNormal", "XFS mounts have sufficient contiguous free-space extents"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

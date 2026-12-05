@@ -102,7 +102,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 	knobs = append(knobs, cfg.Disk.envKnobs(hostPath)...)
 	knobs = append(knobs, cfg.budgetEnvKnobs()...)
 	knobs = append(knobs, cfg.Runtime.envKnobs(hostPath)...)
-	knobs = append(knobs, cfg.Ctr.envKnobs()...)
+	knobs = append(knobs, cfg.Ctr.envKnobs(hostPath)...)
 	knobs = append(knobs, cfg.Wave2.envKnobs()...)
 	knobs = append(knobs, cfg.Wave3.envKnobs(hostPath)...)
 	envx.Apply(knobs)

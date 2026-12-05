@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kmsg"
@@ -189,6 +191,9 @@ func (d *Deps) applyDefaults() {
 	if d.Clock == nil {
 		d.Clock = timex.NewCell(nil)
 	}
+	if d.StatfsFn == nil {
+		d.StatfsFn = unix.Statfs
+	}
 	if d.Store == nil && d.StateDir != "" {
 		d.Store = hoststate.New(d.StateDir, "", nil, nil)
 	}
@@ -228,6 +233,7 @@ func (r *Runner) initGroups() {
 			{Name: "storage-fabric", Run: r.updateStorageFabricAndRAID},
 			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
 			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
+			{Name: "xfs-fragmentation", Run: r.updateXFSFragmentation},
 		},
 	}}
 }

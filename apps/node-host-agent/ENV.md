@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (273 knobs
+source location of every reference in that package (274 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -293,7 +293,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_COREDUMP_DIR` — `config_disk.go:156`
 - `NODE_HOST_AGENT_CPU_CFS_THROTTLE_RATIO` — `config_wave3.go:43`
 - `NODE_HOST_AGENT_CPU_HOST_IDLE_MIN_RATIO` — `config_wave3.go:44`
-- `NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED` — `config_ctr.go:92`
+- `NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED` — `config_ctr.go:105`
 - `NODE_HOST_AGENT_CSI_GUARD_BOUNCE_COOLDOWN_MIN` — `config_wave2.go:108`
 - `NODE_HOST_AGENT_CSI_GUARD_ECONNREFUSED_CYCLES` — `config_wave2.go:106`
 - `NODE_HOST_AGENT_CSI_GUARD_MISSING_MINUTES` — `config_wave2.go:107`
@@ -302,7 +302,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_CSI_HEAL_ENABLED` — `config_wave2.go:104`
 - `NODE_HOST_AGENT_CTR_KILL_HUNG_RUNC` — `config_wave2.go:97`
 - `NODE_HOST_AGENT_CTR_RUNC_MAX_AGE` — `config_wave2.go:98`
-- `NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR` — `config_ctr.go:96`
+- `NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR` — `config_ctr.go:109`
 - `NODE_HOST_AGENT_CTR_TASK_ROOT` — `config.go:237`
 - `NODE_HOST_AGENT_DAEMON_FD_PRESSURE_ENABLED` — `config_runtime.go:98`
 - `NODE_HOST_AGENT_DEV_SHM_DIR` — `config_disk.go:152`
@@ -325,9 +325,9 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_HYGIENE_MIN_RESTART_INTERVAL` — `config.go:268`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_DELETE_AGE` — `config_teardown.go:36`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_WEDGE_AGE` — `config_teardown.go:37`
-- `NODE_HOST_AGENT_IMAGE_GC_COOLDOWN` — `config_ctr.go:95`
-- `NODE_HOST_AGENT_IMAGE_GC_MIN_AGE` — `config_ctr.go:94`
-- `NODE_HOST_AGENT_IMAGE_GC_WATERMARK` — `config_ctr.go:93`
+- `NODE_HOST_AGENT_IMAGE_GC_COOLDOWN` — `config_ctr.go:108`
+- `NODE_HOST_AGENT_IMAGE_GC_MIN_AGE` — `config_ctr.go:107`
+- `NODE_HOST_AGENT_IMAGE_GC_WATERMARK` — `config_ctr.go:106`
 - `NODE_HOST_AGENT_INOTIFY_EVICT_RUNAWAY_POD` — `config_pressure.go:64`
 - `NODE_HOST_AGENT_INOTIFY_MAX_INSTANCES_CEILING` — `config_pressure.go:62`
 - `NODE_HOST_AGENT_INOTIFY_MAX_WATCHES_CEILING` — `config_pressure.go:63`
@@ -358,7 +358,8 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_NETFILTER_GUARD_STUCK_CONFIRM_CYCLES` — `config_wave2.go:126`
 - `NODE_HOST_AGENT_NETFILTER_KILL_HUNG` — `config_wave2.go:128`
 - `NODE_HOST_AGENT_NETFILTER_MAX_AGE` — `config_wave2.go:125`
-- `NODE_HOST_AGENT_ORPHAN_POD_VOLS_MIN_AGE` — `config_ctr.go:91`
+- `NODE_HOST_AGENT_ORPHAN_POD_VOLS_MIN_AGE` — `config_ctr.go:104`
+- `NODE_HOST_AGENT_ORPHAN_RBD_UNMAP` — `config_ctr.go:110`
 - `NODE_HOST_AGENT_ORPHAN_SNAPSHOT_PRUNE_ENABLED` — `config_disk.go:160`
 - `NODE_HOST_AGENT_PIDS_PRESSURE_EVICT_ENABLED` — `config_runtime.go:97`
 - `NODE_HOST_AGENT_PORT_CLOSE_WAIT_MAX` — `config_wave2.go:93`

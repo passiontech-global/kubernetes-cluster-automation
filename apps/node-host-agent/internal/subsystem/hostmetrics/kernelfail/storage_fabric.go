@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -521,25 +522,9 @@ func (r *Runner) updateOrphanRBD() {
 		r.setOrphanRBDSnapshot(OrphanRBDSnapshot{Sampled: true, Present: false, At: now})
 		return
 	}
-	ents, err := os.ReadDir(r.deps.SysRBDDevicesDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			r.orphanRBD.firstSeen = nil
-			r.setOrphanRBDSnapshot(OrphanRBDSnapshot{Sampled: true, Present: false, At: now})
-		}
+	devIDs, ok, _ := procfs.ListRBDDeviceIDs(r.deps.SysRBDDevicesDir)
+	if !ok {
 		return
-	}
-
-	var devIDs []string
-	for _, e := range ents {
-		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		id := e.Name()
-		if _, err := strconv.Atoi(id); err != nil {
-			continue
-		}
-		devIDs = append(devIDs, id)
 	}
 	if len(devIDs) == 0 {
 		r.orphanRBD.firstSeen = nil
@@ -605,136 +590,10 @@ func (r *Runner) setOrphanRBDSnapshot(s OrphanRBDSnapshot) {
 // MountinfoFile (/proc/1/mountinfo) and active pod volume directories. Returns
 // nil when MountinfoFile fails with a non-ENOENT error (inconclusive).
 func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
-	ref := map[string]bool{}
-	majMinToID := map[string]string{}
-	for _, id := range devIDs {
-		if mm := readTrimmedSysfs(filepath.Join(r.deps.SysRBDDevicesDir, id, "dev")); mm != "" {
-			majMinToID[mm] = id
-		}
-	}
-
-	var miRaw string
-	if r.deps.MountinfoFile != "" {
-		data, err := os.ReadFile(r.deps.MountinfoFile)
-		if err != nil && !os.IsNotExist(err) {
-			return nil
-		}
-		miRaw = string(data)
-	}
-	for line := range strings.SplitSeq(miRaw, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 7 {
-			continue
-		}
-		if id, ok := majMinToID[f[2]]; ok {
-			ref[id] = true
-		}
-		sep := -1
-		for i := 5; i < len(f); i++ {
-			if f[i] == "-" {
-				sep = i
-				break
-			}
-		}
-		if sep > 0 && sep+2 < len(f) {
-			src := f[sep+2]
-			for _, id := range devIDs {
-				if matchesRBDDeviceRef(src, id) {
-					ref[id] = true
-				}
-			}
-		}
-	}
-
-	// Cross-check active kubelet pod volume references (e.g. block volume symlinks).
-	if r.deps.KubeletPodsDir != "" {
-		if podEnts, err := os.ReadDir(r.deps.KubeletPodsDir); err == nil {
-			for _, pe := range podEnts {
-				if !pe.IsDir() {
-					continue
-				}
-				volBase := filepath.Join(r.deps.KubeletPodsDir, pe.Name(), "volumes")
-				volTypes, err := os.ReadDir(volBase)
-				if err != nil {
-					continue
-				}
-				for _, vt := range volTypes {
-					if !vt.IsDir() {
-						continue
-					}
-					vols, err := os.ReadDir(filepath.Join(volBase, vt.Name()))
-					if err != nil {
-						continue
-					}
-					for _, v := range vols {
-						vPath := filepath.Join(volBase, vt.Name(), v.Name())
-						if target, lerr := os.Readlink(vPath); lerr == nil {
-							for _, id := range devIDs {
-								if matchesRBDDeviceRef(target, id) {
-									ref[id] = true
-								}
-							}
-						}
-						if data, rerr := os.ReadFile(filepath.Join(vPath, "vol_data.json")); rerr == nil {
-							s := string(data)
-							for _, id := range devIDs {
-								if containsRBDDevicePath(s, id) {
-									ref[id] = true
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return ref
+	return procfs.CollectReferencedRBDDevices(
+		r.deps.SysRBDDevicesDir, r.deps.MountinfoFile, r.deps.KubeletPodsDir, devIDs)
 }
 
-// matchesRBDDeviceRef checks whether a device path ends with "/rbd<id>" or
-// a partition suffix "/rbd<id>p<digits>" so partitioned "/dev/rbd1p1"
-// matches id="1" while "/dev/rbd10" and "/dev/rbd10p1" do not.
 func matchesRBDDeviceRef(path, id string) bool {
-	if id == "" {
-		return false
-	}
-	needle := "/rbd" + id
-	idx := strings.LastIndex(path, needle)
-	if idx < 0 {
-		return false
-	}
-	tail := path[idx+len(needle):]
-	if tail == "" {
-		return true
-	}
-	if tail[0] != 'p' || len(tail) < 2 {
-		return false
-	}
-	for i := 1; i < len(tail); i++ {
-		if tail[i] < '0' || tail[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// containsRBDDevicePath checks for "/dev/rbd<id>" at a non-digit boundary so
-// id="1" never falsely matches "/dev/rbd10".
-func containsRBDDevicePath(s, id string) bool {
-	if id == "" {
-		return false
-	}
-	needle := "/dev/rbd" + id
-	for offset := 0; offset <= len(s)-len(needle); {
-		idx := strings.Index(s[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		after := offset + idx + len(needle)
-		if after == len(s) || s[after] < '0' || s[after] > '9' {
-			return true
-		}
-		offset += idx + len(needle)
-	}
-	return false
+	return procfs.MatchesRBDDeviceRef(path, id)
 }

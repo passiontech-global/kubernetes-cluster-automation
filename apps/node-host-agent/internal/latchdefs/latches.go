@@ -269,6 +269,9 @@ const (
 	// Wave 5 self-healing latches.
 	LatchKubeletCheckpointMismatch = "kubelet-checkpoint-mismatch" // P1-1 kubelet cpu/memory_manager_state checkpoint mismatch >=2 cycles
 	LatchCNIDataplaneConflict      = "cni-dataplane-conflict"      // P1-2 orphan kube-proxy iptables/nft/ipvs rules alongside Cilium KPR
+
+	// Wave 6 self-healing latches.
+	LatchXFSFragmentationPressure = "xfs-fragmentation-pressure" // P2-1 XFS tiny-extent ratio >=85% & free <35% across 2 30m samples
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -493,6 +496,9 @@ var LatchDefs = []LatchDef{
 	// Wave 5 self-healing latches.
 	{Name: LatchKubeletCheckpointMismatch, Owner: "workerhygiene"},
 	{Name: LatchCNIDataplaneConflict, Owner: "nethealth"},
+
+	// Wave 6 self-healing latches.
+	{Name: LatchXFSFragmentationPressure, Owner: "hostmetrics"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

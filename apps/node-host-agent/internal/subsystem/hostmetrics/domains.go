@@ -430,6 +430,12 @@ var domainTable = []domainEntry{
 			{descCSIVolumeReadonly, "node_host_agent_csi_volume_readonly",
 				"Isolated CSI PVC mount observed read-only for >=2 consecutive cycles while host rootfs and kubelet dir remain rw."},
 		}},
+	{name: "storage-xfs",
+		emit: (*Collector).collectXFSFragmentation,
+		families: []descMeta{
+			{descXFSFragRatio, "node_host_agent_xfs_free_fragmentation_ratio",
+				"Fraction of XFS free blocks in extent buckets <8 blocks when >=85% fragmented and <35% free across 2 consecutive 30m samples."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

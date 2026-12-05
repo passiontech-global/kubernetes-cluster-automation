@@ -273,9 +273,10 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 		// Base knobs: paths under the fixture root, never the real
 		// /sys or /var/lib/k0s.
 		Ctr: wdeps.CtrConfig{
-			IngestDir:    f.IngestDir,
-			MaxTaskClean: 5,
-			MaxShimKill:  10,
+			IngestDir:        f.IngestDir,
+			MaxTaskClean:     5,
+			MaxShimKill:      10,
+			SysRBDDevicesDir: filepath.Join(root, "sys", "bus", "rbd", "devices"),
 		},
 		Cilium: wdeps.CiliumConfig{
 			RuntimeConfig:   f.CiliumRt,

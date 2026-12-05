@@ -8,11 +8,12 @@ import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit
 // (defined here while libs/hostkit/nodecond is outside the module boundary).
 const CondNetworkMountStale = "NetworkMountStale"
 
-// Wave 5 condition names defined inside apps/node-host-agent while
-// libs/hostkit/nodecond stays outside Wave 5 module ownership.
+// Wave 5/6 condition names defined inside apps/node-host-agent while
+// libs/hostkit/nodecond stays outside Wave 5/6 module ownership.
 const (
 	CondKubeletCheckpointMismatch = "KubeletCheckpointMismatch"
 	CondCNIDataplaneConflict      = "CNIDataplaneConflict"
+	CondXFSFragmentationPressure  = "XFSFragmentationPressure"
 )
 
 var waveCondDefs = map[string]CondDef{
@@ -274,6 +275,15 @@ var waveCondDefs = map[string]CondDef{
 		DefaultReason:  "CNIDataplaneClean",
 		DefaultMessage: "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR",
 		ProblemReason:  "CNIDataplaneConflictDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
+	// --- Wave 6 self-healing guards ---
+	LatchXFSFragmentationPressure: {
+		Type:           CondXFSFragmentationPressure,
+		DefaultReason:  "XFSFragmentationNormal",
+		DefaultMessage: "XFS mounts have sufficient contiguous free-space extents",
+		ProblemReason:  "XFSFragmentationPressureDetected",
 		AutoEnterEvent: true,
 		AutoExitEvent:  true,
 	},

@@ -47,6 +47,7 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		WatchdogSrc:      c.cfg.WatchdogSrc,
 		Clock:            c.cfg.Clock,
 		TickInterval:     c.cfg.LatchInterval,
+		StatfsFn:         c.cfg.statfsFn,
 		Adjtimex: func(tx *unix.Timex) (int, error) {
 			return c.cfg.adjtimexFn(tx)
 		},

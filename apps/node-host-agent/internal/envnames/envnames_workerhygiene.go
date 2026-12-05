@@ -162,4 +162,7 @@ const (
 	// P1-1 kubelet cpu_manager_state/memory_manager_state checkpoint mismatch heal (opt-in, default false).
 	EnvKubeletDir            = "NODE_HOST_AGENT_KUBELET_DIR"
 	EnvKubeletCheckpointHeal = "NODE_HOST_AGENT_KUBELET_CHECKPOINT_HEAL"
+
+	// P2-2 guarded opt-in orphan kernel RBD unmap (default false).
+	EnvOrphanRBDUnmapEnabled = "NODE_HOST_AGENT_ORPHAN_RBD_UNMAP"
 )

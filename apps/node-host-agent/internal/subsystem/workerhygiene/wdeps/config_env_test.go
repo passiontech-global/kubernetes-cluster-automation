@@ -216,11 +216,18 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.Runtime.StaleMountUmountEnabled {
 		t.Fatal("Runtime.StaleMountUmountEnabled must default false (opt-in)")
 	}
+	if cfg.Ctr.OrphanRBDUnmapEnabled {
+		t.Fatal("Ctr.OrphanRBDUnmapEnabled must default false (opt-in)")
+	}
 	t.Setenv(envnames.EnvStaleMountUmountEnabled, "true")
+	t.Setenv(envnames.EnvOrphanRBDUnmapEnabled, "true")
 	d2 := testEnvDeps(t)
 	cfg2 := wdeps.ConfigFromEnv(d2)
 	if !cfg2.Runtime.StaleMountUmountEnabled {
 		t.Fatal("EnvStaleMountUmountEnabled=true did not enable Runtime.StaleMountUmountEnabled")
+	}
+	if !cfg2.Ctr.OrphanRBDUnmapEnabled {
+		t.Fatal("EnvOrphanRBDUnmapEnabled=true did not enable Ctr.OrphanRBDUnmapEnabled")
 	}
 }
 

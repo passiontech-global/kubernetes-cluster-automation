@@ -26,6 +26,7 @@ var deliberatelyUnswept = map[corev1.NodeConditionType]string{
 	corev1.NodeConditionType(latchdefs.CondNetworkMountStale):         "P0-2 network mount stale condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 4 module ownership",
 	corev1.NodeConditionType(latchdefs.CondKubeletCheckpointMismatch): "P1-1 kubelet checkpoint mismatch condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 5 module ownership",
 	corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      "P1-2 CNI dataplane conflict condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 5 module ownership",
+	corev1.NodeConditionType(latchdefs.CondXFSFragmentationPressure):  "P2-1 XFS fragmentation pressure condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 6 module ownership",
 }
 
 // TestConditionDefsCoveredByHeartbeatSweep pins the cross-app
