@@ -19,12 +19,14 @@
 package cdeps
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"syscall"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
@@ -72,7 +74,8 @@ type Deps struct {
 	// Cfg.Hub directly (same goroutine as the refresh — no lock
 	// needed); cross-goroutine readers go through HubConf and
 	// SingleController takes the read side itself.
-	hubMu sync.RWMutex
+	hubMu  sync.RWMutex
+	kubeMu sync.Mutex
 
 	Cycles    *prometheus.CounterVec // check, result
 	Actions   *prometheus.CounterVec // check, action
@@ -153,4 +156,29 @@ func (d *Deps) StreakCycles(base int) int {
 		return base * spofStreakMultiplier
 	}
 	return base
+}
+
+// EnsureKubeClient returns the typed Kubernetes clientset, lazily
+// invoking Cfg.KubeClientFn when wired without an eager clientset.
+func (d *Deps) EnsureKubeClient() (kubernetes.Interface, error) {
+	if d == nil {
+		return nil, errors.New("controllerhygiene: nil deps")
+	}
+	d.kubeMu.Lock()
+	defer d.kubeMu.Unlock()
+	if d.Cfg.KubeClient != nil {
+		return d.Cfg.KubeClient, nil
+	}
+	if d.Cfg.KubeClientFn == nil {
+		return nil, errors.New("controllerhygiene: no kubernetes client configured")
+	}
+	cs, err := d.Cfg.KubeClientFn()
+	if err != nil {
+		return nil, err
+	}
+	if cs == nil {
+		return nil, errors.New("controllerhygiene: lazy kubernetes client returned nil")
+	}
+	d.Cfg.KubeClient = cs
+	return cs, nil
 }

@@ -15,6 +15,12 @@ import (
 	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/eventpurge"
@@ -28,22 +34,54 @@ import (
 // etcdGuardFake scripts the etcdctl probe seam and records the
 // evpurge/rescue remediation calls.
 type etcdGuardFake struct {
-	ctlCalls [][]string
-	status   string // canned `endpoint status -w json`
-	alarms   string // canned `alarm list`
-	purges   int
-	cutoffs  []time.Time
-	rescues  []etcdmaint.Config
+	ctlCalls       [][]string
+	status         string // canned `endpoint status -w json`
+	clusterStatus  string // optional canned `endpoint status --cluster -w json` (defaults to status)
+	alarms         string // canned `alarm list`
+	members        string // optional canned `member list -w json` (defaults to single member)
+	health         string // optional canned `endpoint health --cluster -w json`
+	failMemberList bool
+	failHealth     bool
+	failMoveLeader bool
+	purges         int
+	cutoffs        []time.Time
+	rescues        []etcdmaint.Config
 }
 
 func (g *etcdGuardFake) ctl(_ context.Context, args ...string) ([]byte, error) {
 	g.ctlCalls = append(g.ctlCalls, append([]string{}, args...))
 	j := strings.Join(args, " ")
 	switch {
+	case strings.Contains(j, "endpoint status") && strings.Contains(j, "--cluster"):
+		if g.clusterStatus != "" {
+			return []byte(g.clusterStatus), nil
+		}
+		return []byte(g.status), nil
 	case strings.Contains(j, "endpoint status"):
 		return []byte(g.status), nil
 	case strings.Contains(j, "alarm list"):
 		return []byte(g.alarms), nil
+	case strings.Contains(j, "member list"):
+		if g.failMemberList {
+			return nil, errors.New("fake: member list failed")
+		}
+		if g.members != "" {
+			return []byte(g.members), nil
+		}
+		return []byte(`{"members":[{"ID":8845123669947417847,"name":"m0","clientURLs":["https://127.0.0.1:2379"],"isLearner":false}]}`), nil
+	case strings.Contains(j, "endpoint health"):
+		if g.failHealth {
+			return nil, errors.New("fake: endpoint health failed")
+		}
+		if g.health != "" {
+			return []byte(g.health), nil
+		}
+		return []byte(`[{"endpoint":"https://127.0.0.1:2379","health":true,"took":"1ms"}]`), nil
+	case strings.Contains(j, "move-leader"):
+		if g.failMoveLeader {
+			return nil, errors.New("fake: move-leader failed")
+		}
+		return []byte("Leadership transferred\n"), nil
 	case strings.Contains(j, "snapshot save"):
 		// The real seam lands a non-empty file at the argv path —
 		// mirror it so the guard's post-save verify sees one.
@@ -1316,6 +1354,292 @@ func TestEtcdGuardFragDefragDisabledAndCorruptBlocked(t *testing.T) {
 		}
 		if !strings.Contains(e.LogLines(), "blocking frag defrag") {
 			t.Fatalf("alarm block not logged:\n%s", e.LogLines())
+		}
+	})
+}
+
+func haStatusJSON(memberID, leader uint64, dbSize, inUse int64) string {
+	return fmt.Sprintf(`[{"Endpoint":"https://10.0.0.2:2379",`+
+		`"Status":{"header":{"member_id":%d,"revision":100},"dbSize":%d,"dbSizeInUse":%d,"leader":%d}}]`,
+		memberID, dbSize, inUse, leader)
+}
+
+const (
+	ha3MembersJSON = `{"members":[` +
+		`{"ID":101,"name":"ctrl-1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},` +
+		`{"ID":202,"name":"ctrl-2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},` +
+		`{"ID":303,"name":"ctrl-3","clientURLs":["https://10.0.0.3:2379"],"isLearner":false}]}`
+	ha3HealthyJSON = `[` +
+		`{"endpoint":"https://10.0.0.1:2379","health":true,"took":"1ms"},` +
+		`{"endpoint":"https://10.0.0.2:2379","health":true,"took":"1ms"},` +
+		`{"endpoint":"https://10.0.0.3:2379","health":true,"took":"1ms"}]`
+)
+
+func TestEtcdGuardHAProactiveSafetyPreFlightAndLease(t *testing.T) {
+	t.Run("member_list_failure_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:         haStatusJSON(202, 101, 824<<20, 197<<20),
+			failMemberList: true,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = fake.NewClientset()
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("proactive defrag ran on member list failure: rescues=%d", len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_preflight_error")); got != 1 {
+			t.Fatalf("cycles{ha_preflight_error}=%v want 1", got)
+		}
+	})
+
+	t.Run("unhealthy_voter_aborts_proactive_defrag", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health: `[` +
+				`{"endpoint":"https://10.0.0.1:2379","health":true},` +
+				`{"endpoint":"https://10.0.0.2:2379","health":true},` +
+				`{"endpoint":"https://10.0.0.3:2379","health":false,"error":"dial tcp timeout"}]`,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = fake.NewClientset()
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("defrag ran while voting peer unhealthy: rescues=%d", len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy")); got != 1 {
+			t.Fatalf("cycles{ha_unhealthy}=%v want 1", got)
+		}
+	})
+
+	t.Run("lagging_learner_aborts_and_caught_up_learner_allows", func(t *testing.T) {
+		e := fixture(t)
+		membersWithLearner := `{"members":[` +
+			`{"ID":101,"name":"ctrl-1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},` +
+			`{"ID":202,"name":"ctrl-2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},` +
+			`{"ID":303,"name":"ctrl-3","clientURLs":["https://10.0.0.3:2379"],"isLearner":false},` +
+			`{"ID":404,"name":"ctrl-4","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}]}`
+		health4 := `[` +
+			`{"endpoint":"https://10.0.0.1:2379","health":true},` +
+			`{"endpoint":"https://10.0.0.2:2379","health":true},` +
+			`{"endpoint":"https://10.0.0.3:2379","health":true},` +
+			`{"endpoint":"https://10.0.0.4:2379","health":true}]`
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: membersWithLearner,
+			health:  health4,
+			clusterStatus: `[` +
+				`{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":101,"revision":1000},"leader":101,"raftIndex":1000,"raftAppliedIndex":1000}},` +
+				`{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":404,"revision":200},"leader":101,"isLearner":true,"raftIndex":1000,"raftAppliedIndex":200}}]`,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = fake.NewClientset()
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("defrag ran while learner lagging: rescues=%d", len(g.rescues))
+		}
+		// Catch up learner -> allowed.
+		g.clusterStatus = `[` +
+			`{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":101,"revision":1000},"leader":101,"raftIndex":1000,"raftAppliedIndex":1000}},` +
+			`{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":404,"revision":995},"leader":101,"isLearner":true,"raftIndex":1000,"raftAppliedIndex":995}}]`
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("expected defrag once learner caught up, rescues=%d", len(g.rescues))
+		}
+	})
+
+	t.Run("missing_kube_client_fails_closed_on_HA", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = nil
+		e.H.Cfg.KubeClientFn = nil
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("HA proactive defrag ran without KubeClient: rescues=%d", len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "lease_error")); got != 1 {
+			t.Fatalf("cycles{lease_error}=%v want 1", got)
+		}
+	})
+
+	t.Run("lease_serializes_active_peer_enforces_2m_settle_and_ttl_takeover", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset(&coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "node-host-agent-etcd-defrag",
+				Namespace: "kube-system",
+			},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity:       ptr.To("ctrl-3"),
+				LeaseDurationSeconds: ptr.To(int32(300)),
+				AcquireTime:          &metav1.MicroTime{Time: e.Now.Add(-1 * time.Minute)},
+				RenewTime:            &metav1.MicroTime{Time: e.Now.Add(-1 * time.Minute)},
+			},
+		})
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = cs
+
+		// Active peer Lease held by ctrl-3 -> busy.
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("defrag ran while ctrl-3 held active Lease: rescues=%d", len(g.rescues))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "defrag_lease_busy")); got != 1 {
+			t.Fatalf("cycles{defrag_lease_busy}=%v want 1", got)
+		}
+
+		// Peer Lease expires (>5m TTL) -> ctrl-2 takes over, defrags, and enters 2m settling state!
+		e.Now = e.Now.Add(5 * time.Minute)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("ctrl-2 did not take over expired Lease: rescues=%d", len(g.rescues))
+		}
+
+		lease, err := cs.CoordinationV1().Leases("kube-system").Get(context.Background(), "node-host-agent-etcd-defrag", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get released lease: %v", err)
+		}
+		if ptr.Deref(lease.Spec.HolderIdentity, "x") != "" ||
+			lease.Annotations["node-host-agent/defrag-state"] != "settling" ||
+			lease.Annotations["node-host-agent/defrag-finished-at"] == "" {
+			t.Fatalf("released lease missing settling metadata: holder=%q annos=%v",
+				ptr.Deref(lease.Spec.HolderIdentity, ""), lease.Annotations)
+		}
+
+		// Second controller node (ctrl-3) MUST be blocked inside 2m settle gap.
+		e2 := fixture(t)
+		g2 := &etcdGuardFake{
+			status:  haStatusJSON(303, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e2.Now = e.Now.Add(60 * time.Second)
+		e2.wireEtcdGuard(t, g2)
+		e2.H.Cfg.NodeName = "ctrl-3"
+		e2.H.Cfg.KubeClient = cs
+		e2.H.Cycle(context.Background())
+		if len(g2.rescues) != 0 {
+			t.Fatalf("ctrl-3 bypassed 2m post-defrag settle gap: rescues=%d", len(g2.rescues))
+		}
+
+		// After 2m settle gap elapses -> ctrl-3 acquires Lease and defrags cleanly!
+		e2.Now = e2.Now.Add(65 * time.Second)
+		e2.H.Cycle(context.Background())
+		if len(g2.rescues) != 1 {
+			t.Fatalf("ctrl-3 did not acquire Lease after 2m settle gap: rescues=%d", len(g2.rescues))
+		}
+	})
+}
+
+func TestEtcdGuardHALeaderLastDeferralAndMoveLeader(t *testing.T) {
+	e := fixture(t)
+	cs := fake.NewClientset()
+	g := &etcdGuardFake{
+		// Local member ID 101 IS leader (leader=101).
+		status:  haStatusJSON(101, 101, 824<<20, 197<<20),
+		members: ha3MembersJSON,
+		health:  ha3HealthyJSON,
+	}
+	e.wireEtcdGuard(t, g)
+	e.H.Cfg.NodeName = "ctrl-1"
+	e.H.Cfg.KubeClient = cs
+
+	// Cycles 1 and 2: leader defers so followers defrag first (no Lease, no move-leader, no rescue).
+	for cycle := 1; cycle <= 2; cycle++ {
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatalf("leader defragged early on cycle %d", cycle)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "leader_defer")); got != float64(cycle) {
+			t.Fatalf("leader_defer=%v want %d", got, cycle)
+		}
+	}
+
+	// Cycle 3: leader acquires Lease, transfers leadership to healthy follower 202 (0xca), and defrags self!
+	e.H.Cycle(context.Background())
+	if len(g.rescues) != 1 {
+		t.Fatalf("leader did not defrag on cycle 3: rescues=%d", len(g.rescues))
+	}
+	moved := false
+	for _, call := range g.ctlCalls {
+		if slices.Equal(call, []string{"move-leader", "ca"}) {
+			moved = true
+			break
+		}
+	}
+	if !moved {
+		t.Fatalf("expected `etcdctl move-leader ca` before leader defrag; ctlCalls=%v", g.ctlCalls)
+	}
+}
+
+func TestEtcdGuardHANospaceSlotStaggerNoLeaseBlock(t *testing.T) {
+	const membersSorted = `{"members":[` +
+		`{"ID":10,"name":"ctrl-0","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},` +
+		`{"ID":20,"name":"ctrl-1","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},` +
+		`{"ID":30,"name":"ctrl-2","clientURLs":["https://10.0.0.3:2379"],"isLearner":false}]}`
+
+	// Even when KubeClient fails ALL Lease writes (typical under NOSPACE!) or another node holds a Lease:
+	failingCS := fake.NewClientset()
+	failingCS.PrependReactor("*", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("etcdserver: mvcc: database space exceeded")
+	})
+
+	// Slot 0 (ID=10) runs immediately at T=0 without waiting on K8s Lease.
+	t.Run("slot_0_immediate_ignores_broken_apiserver", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:  haStatusJSON(10, 10, 100<<20, 90<<20),
+			alarms:  "memberID:10 alarm:NOSPACE\n",
+			members: membersSorted,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = failingCS
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("slot 0 NOSPACE rescue did not run immediately: rescues=%d", len(g.rescues))
+		}
+	})
+
+	// Slot 2 (ID=30) waits slotIdx * 90s = 180s before rescuing.
+	t.Run("slot_2_staggers_180s", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status:  haStatusJSON(30, 10, 100<<20, 90<<20),
+			alarms:  "memberID:30 alarm:NOSPACE\n",
+			members: membersSorted,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.KubeClient = nil // also proves Lease client is never required for NOSPACE
+
+		// T=0 -> first seen, deferred.
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatal("slot 2 NOSPACE ran at t=0s, want 180s stagger")
+		}
+		// T=120s -> still < 180s, deferred.
+		e.Now = e.Now.Add(120 * time.Second)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 0 {
+			t.Fatal("slot 2 NOSPACE ran at t=120s, want >=180s")
+		}
+		// T=185s -> past 180s stagger -> rescues cleanly!
+		e.Now = e.Now.Add(65 * time.Second)
+		e.H.Cycle(context.Background())
+		if len(g.rescues) != 1 {
+			t.Fatalf("slot 2 NOSPACE did not run after 180s stagger: rescues=%d", len(g.rescues))
 		}
 	})
 }

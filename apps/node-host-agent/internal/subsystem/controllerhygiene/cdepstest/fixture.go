@@ -117,6 +117,7 @@ func New(t *testing.T) *Fixture {
 		WatchdogStateDir:      f.State,
 		WatchdogLogFile:       filepath.Join(root, "watchdog.log"),
 		ProcRoot:              f.Proc,
+		NodeName:              "node-a",
 		K0sControllerUnitFile: f.Unit,
 		Hub: cdeps.HubConfig{
 			SelfEndpoint: "127.0.0.1:6443",

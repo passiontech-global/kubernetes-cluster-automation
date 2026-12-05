@@ -1088,3 +1088,32 @@ func TestRunOfflineRejectsMemberListError(t *testing.T) {
 		t.Fatalf("systemctl ran despite member list error:\n%v", f.calls)
 	}
 }
+
+func TestParseEtcdctlJSONHelpersAndFormatMemberID(t *testing.T) {
+	statusRaw := []byte(`[
+		{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":1001,"revision":500},"dbSize":2048,"dbSizeInUse":1024,"leader":1001,"isLearner":false,"raftIndex":900,"raftAppliedIndex":900}},
+		{"Endpoint":"https://10.0.0.2:2379","Status":{"header":{"member_id":2002,"revision":450},"dbSize":2048,"dbSizeInUse":1024,"leader":1001,"isLearner":true,"raftIndex":899,"raftAppliedIndex":800}}
+	]`)
+	st, err := ParseStatusJSON(statusRaw)
+	if err != nil {
+		t.Fatalf("ParseStatusJSON: %v", err)
+	}
+	if st.MemberID != 1001 || st.Leader != 1001 || st.Revision != 500 || st.IsLearner {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	clusterSt, err := ParseClusterStatusJSON(statusRaw)
+	if err != nil || len(clusterSt) != 2 || !clusterSt[1].IsLearner || clusterSt[1].RaftAppliedIndex != 800 {
+		t.Fatalf("unexpected cluster status: len=%d err=%v %+v", len(clusterSt), err, clusterSt)
+	}
+	members, err := ParseMemberListJSON([]byte(`{"members":[{"ID":1001,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},{"ID":2002,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":true}]}`))
+	if err != nil || len(members) != 2 || members[0].ID != 1001 || !members[1].IsLearner {
+		t.Fatalf("ParseMemberListJSON: members=%+v err=%v", members, err)
+	}
+	health, err := ParseEndpointHealthJSON([]byte(`[{"endpoint":"https://10.0.0.1:2379","health":true,"took":"1ms"},{"endpoint":"https://10.0.0.2:2379","health":false,"error":"timeout"}]`))
+	if err != nil || len(health) != 2 || !health[0].Health || health[1].Health {
+		t.Fatalf("ParseEndpointHealthJSON: health=%+v err=%v", health, err)
+	}
+	if got := FormatMemberID(8845123669947417847); got != "7ac0311d459d84f7" {
+		t.Fatalf("FormatMemberID = %q", got)
+	}
+}

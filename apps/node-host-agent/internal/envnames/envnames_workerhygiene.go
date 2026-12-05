@@ -155,4 +155,7 @@ const (
 	EnvContainerdMetaDBLatencyFloor = "NODE_HOST_AGENT_CONTAINERD_METADB_LATENCY_FLOOR"
 	EnvEmptyDirMemoryEnabled        = "NODE_HOST_AGENT_EMPTYDIR_MEMORY_ENABLED"
 	EnvEmptyDirMemoryUnboundedBytes = "NODE_HOST_AGENT_EMPTYDIR_MEMORY_UNBOUNDED_BYTES"
+
+	// P0-2 stale NFS/CephFS/FUSE orphan mount unmount (opt-in, default false).
+	EnvStaleMountUmountEnabled = "NODE_HOST_AGENT_STALE_MOUNT_UMOUNT_ENABLED"
 )

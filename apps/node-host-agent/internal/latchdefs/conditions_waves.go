@@ -4,6 +4,10 @@ package latchdefs
 
 import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 
+// CondNetworkMountStale names the P0-2 stale network/FUSE mount condition
+// (defined here while libs/hostkit/nodecond is outside the module boundary).
+const CondNetworkMountStale = "NetworkMountStale"
+
 var waveCondDefs = map[string]CondDef{
 	// --- wave-4 self-healing wave ---
 	LatchWorkerKubeletCertExpiring: {
@@ -237,6 +241,15 @@ var waveCondDefs = map[string]CondDef{
 		DefaultReason:  "DaemonFDHealthy",
 		DefaultMessage: "watched daemon open-FD ratios below 85% and containerd meta.db healthy",
 		ProblemReason:  "DaemonFDPressureDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
+	// --- wave-16 / P0-2 self-healing wave ---
+	LatchNetworkMountStale: {
+		Type:           CondNetworkMountStale,
+		DefaultReason:  "NetworkMountsNotStale",
+		DefaultMessage: "no probed network or FUSE mounts returning ESTALE/ENOTCONN",
+		ProblemReason:  "NetworkMountStaleDetected",
 		AutoEnterEvent: true,
 		AutoExitEvent:  true,
 	},

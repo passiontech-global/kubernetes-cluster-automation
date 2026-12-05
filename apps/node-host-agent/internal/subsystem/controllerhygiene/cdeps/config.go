@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"time"
 
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -209,6 +211,15 @@ type Config struct {
 	// churn. A configured Coord fails open inside nodecoord (only
 	// positively-known maintenance holds).
 	Coord *nodecoord.Coord
+	// NodeName identifies this host (holderIdentity on cluster-wide
+	// HA etcd-defrag Leases).
+	NodeName string
+	// KubeClient is the typed Kubernetes clientset used by HA etcd
+	// defrag Lease serialization (test seam: fake.NewClientset).
+	KubeClient kubernetes.Interface
+	// KubeClientFn lazily resolves KubeClient when apiserver client
+	// initialization was deferred past boot in pod mode.
+	KubeClientFn func() (kubernetes.Interface, error)
 
 	// JournalDirs are the host journal storage roots — the
 	// journal-unreadable latch may only fire while at least one

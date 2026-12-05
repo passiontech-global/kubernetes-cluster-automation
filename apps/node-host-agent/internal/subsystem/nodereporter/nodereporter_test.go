@@ -292,6 +292,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.WorkloadIdentityProxyDegraded: {"WorkloadIdentityProxyHealthy", "local workload identity metadata proxy responsive"},
 		// wave-15 self-healing latch→condition surface.
 		nodecond.CondDaemonFDPressure: {"DaemonFDHealthy", "watched daemon open-FD ratios below 85% and containerd meta.db healthy"},
+		// wave-16 / P0-2 self-healing latch→condition surface.
+		corev1.NodeConditionType(latchdefs.CondNetworkMountStale): {"NetworkMountsNotStale", "no probed network or FUSE mounts returning ESTALE/ENOTCONN"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

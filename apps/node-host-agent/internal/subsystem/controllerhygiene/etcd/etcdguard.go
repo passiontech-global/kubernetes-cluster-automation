@@ -20,12 +20,12 @@ package etcd
 import (
 	"bytes"
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
@@ -34,11 +34,13 @@ import (
 )
 
 // GuardCheck is the embedded-etcd quota self-defence as a
-// Check — stateless: the eventpurge+rescue cadence lives in the
-// last-etcd-guard budget.
+// Check — eventpurge+rescue cadence lives in the last-etcd-guard
+// budget; HA leader-last deferral tracks consecutive cycles in memory.
 type GuardCheck struct {
-	d  *cdeps.Deps
-	qt quorumTracker
+	d                 *cdeps.Deps
+	qt                quorumTracker
+	haMu              sync.Mutex
+	leaderDeferCycles int
 }
 
 // Name returns the check label / log context.
@@ -102,6 +104,9 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	}
 
 	c.evalQuorumAndMetrics(ctx, st, corrupt, aerr == nil)
+	if !nospace {
+		c.d.State.ClearBudget(cdeps.FileFirstSeenEtcdNospace)
+	}
 	if corrupt {
 		c.d.State.AppendLog(
 			"ACTION: etcdguard CORRUPT alarm armed — blocking eventpurge + etcdmaint to preserve BoltDB/WAL evidence")
@@ -138,6 +143,9 @@ func (c *GuardCheck) Run(ctx context.Context) {
 			reason, int(c.d.Cfg.EtcdGuard.MinRun.Minutes())),
 			c.d.Cfg.SuspectLogCadence)
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "cooldown").Inc()
+		return
+	}
+	if nospace && !c.waitNospaceHAStagger(ctx, st) {
 		return
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
@@ -265,17 +273,81 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "frag_cooldown").Inc()
 		return
 	}
+
+	members, merr := c.etcdMembers(ctx)
+	if merr != nil || len(members) == 0 {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"etcdguard: member list failed — blocking proactive frag defrag (fail-closed): %v", merr))
+		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_preflight_error").Inc()
+		return
+	}
+
+	haMode := len(members) > 1
+	var healthyFollowerID uint64
+	if haMode {
+		var ok bool
+		var why string
+		healthyFollowerID, ok, why = c.checkHAClusterHealthyForDefrag(ctx, st, members)
+		if !ok {
+			c.d.State.AppendLogWarn("etcdguard: blocking HA proactive frag defrag: " + why)
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "ha_unhealthy").Inc()
+			return
+		}
+		if st.memberID != 0 && st.memberID == st.leader {
+			deferred, cycleNum := c.bumpLeaderDeferCycle()
+			if deferred {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"etcdguard: deferring proactive frag defrag on etcd leader member=%s (cycle %d/%d) so followers defrag first",
+					etcdmaint.FormatMemberID(st.memberID), cycleNum, etcdLeaderDeferCycles))
+				c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "leader_defer").Inc()
+				return
+			}
+		} else {
+			c.resetLeaderDeferCycle()
+		}
+		held, reason, label := c.acquireDefragLease(ctx)
+		if !held {
+			if reason != "" {
+				c.d.State.AppendLog(reason)
+			}
+			c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, label).Inc()
+			return
+		}
+	} else {
+		c.resetLeaderDeferCycle()
+	}
+
+	rescueAttempted := false
+	if haMode {
+		defer func() { c.releaseDefragLease(ctx, rescueAttempted) }()
+	}
+
+	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
+	defer gcancel()
+
+	if haMode && st.memberID != 0 && st.memberID == st.leader && healthyFollowerID != 0 {
+		followerHex := etcdmaint.FormatMemberID(healthyFollowerID)
+		if _, err := c.d.Cfg.EtcdctlFn(gctx, "move-leader", followerHex); err != nil {
+			c.d.State.AppendLogWarn(fmt.Sprintf(
+				"etcdguard: move-leader -> %s failed (continuing with Lease lock): %v", followerHex, err))
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: etcdguard move-leader -> %s before leader online defrag", followerHex))
+			c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "move_leader").Inc()
+		}
+	}
+	c.resetLeaderDeferCycle()
+
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: etcdguard frag defrag — db_size=%dMiB in_use=%dMiB frag_ratio=%.2f (>=%.2f) — ONLINE-ONLY compact+defrag",
 		st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragFragRatio))
 	c.d.State.RateSpend(cdeps.FileRateEtcdFragDefrag)
 
-	gctx, gcancel := context.WithTimeout(ctx, cdeps.DefaultEtcdGuardBudget)
-	defer gcancel()
 	if !c.savePreMaintSnapshot(gctx) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
+	rescueAttempted = true
 	out := &guardLogWriter{d: c.d}
 	rerr := c.d.Cfg.EtcdRescueFn(gctx, etcdmaint.Config{
 		K0sDir:      c.d.Cfg.K0sDir,
@@ -350,8 +422,9 @@ func (c *GuardCheck) VerifySnapshots() {
 }
 
 type etcdStatusInfo struct {
-	dbSize int64
-	dbUse  int64
+	memberID uint64
+	dbSize   int64
+	dbUse    int64
 	// proto3 JSON omits scalar zero fields: leader=0 (no leader) arrives
 	// with the field ABSENT, so decoding into a plain uint64 is essential —
 	// a *uint64 would decode nil and hide leader loss.
@@ -359,33 +432,23 @@ type etcdStatusInfo struct {
 	isLearner bool
 }
 
-// etcdStatus fetches `endpoint status -w json` and returns the db
-// file size + in-use size + leader + isLearner of element[0] (same JSON shape
-// etcdmaint.parseStatusJSON consumes).
+// etcdStatus fetches `endpoint status -w json` and returns the member ID +
+// db file size + in-use size + leader + isLearner of element[0].
 func (c *GuardCheck) etcdStatus(ctx context.Context) (etcdStatusInfo, error) {
 	b, err := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "status", "-w", "json")
 	if err != nil {
 		return etcdStatusInfo{}, err
 	}
-	var arr []struct {
-		Status struct {
-			DBSize      int64  `json:"dbSize"`
-			DBSizeInUse int64  `json:"dbSizeInUse"`
-			Leader      uint64 `json:"leader"`
-			IsLearner   bool   `json:"isLearner"`
-		} `json:"Status"`
-	}
-	if err := json.Unmarshal(b, &arr); err != nil {
-		return etcdStatusInfo{}, fmt.Errorf("parse endpoint status: %w", err)
-	}
-	if len(arr) == 0 {
-		return etcdStatusInfo{}, errors.New("parse endpoint status: empty endpoint list")
+	st, err := etcdmaint.ParseStatusJSON(b)
+	if err != nil {
+		return etcdStatusInfo{}, err
 	}
 	return etcdStatusInfo{
-		dbSize:    arr[0].Status.DBSize,
-		dbUse:     arr[0].Status.DBSizeInUse,
-		leader:    arr[0].Status.Leader,
-		isLearner: arr[0].Status.IsLearner,
+		memberID:  st.MemberID,
+		dbSize:    st.DBSize,
+		dbUse:     st.DBSizeInUse,
+		leader:    st.Leader,
+		isLearner: st.IsLearner,
 	}, nil
 }
 

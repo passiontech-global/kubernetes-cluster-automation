@@ -486,3 +486,135 @@ func TestDriftRunPerPairInconclusiveAndPort2379Disambiguation(t *testing.T) {
 		}
 	})
 }
+
+func mintCAPair(t *testing.T, cn string, now time.Time) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return cert, key, pemBytes
+}
+
+func mintClientLeafSignedBy(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, now time.Time, eku ...x509.ExtKeyUsage) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "front-proxy-client"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  eku,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestFrontProxyTrustChainAndCAFingerprint(t *testing.T) {
+	e := fixture(t)
+	root := t.TempDir()
+	k0s := filepath.Join(root, "k0s")
+	e.H.Cfg.K0sDir = k0s
+	e.H.Cfg.TextfileDir = filepath.Join(root, "textfile")
+	e.H.Cfg.PKIDrift.Pairs = nil // focus directly on front-proxy trust + fingerprint
+
+	check := cdepstest.Check[*pki.DriftCheck](e.H, cdeps.CheckPKIDrift)
+
+	// 1. Absent files skip cleanly (headers only, no latch, no false positive).
+	check.Run(context.Background())
+	data, err := os.ReadFile(filepath.Join(e.H.Cfg.TextfileDir, pki.FrontProxyPromFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), pki.FrontProxyCAMetric+"{") ||
+		strings.Contains(string(data), "\n"+pki.FrontProxyChainMetric+" ") ||
+		e.HasState(cdeps.StateFrontProxyCADrift) {
+		t.Fatalf("absent front-proxy PKI emitted series or armed latch:\n%s", data)
+	}
+
+	// 2. Valid front-proxy-ca.crt + front-proxy-client.crt (ClientAuth) -> chain_invalid=0 & fingerprint exported.
+	ca1, key1, ca1PEM := mintCAPair(t, "front-proxy-ca-1", e.Now)
+	client1PEM := mintClientLeafSignedBy(t, ca1, key1, e.Now, x509.ExtKeyUsageClientAuth)
+	caPath := filepath.Join(k0s, "pki", "front-proxy-ca.crt")
+	clientPath := filepath.Join(k0s, "pki", "front-proxy-client.crt")
+	testutil.WriteFile(t, caPath, string(ca1PEM))
+	testutil.WriteFile(t, clientPath, string(client1PEM))
+
+	check.Run(context.Background())
+	data, err = os.ReadFile(filepath.Join(e.H.Cfg.TextfileDir, pki.FrontProxyPromFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum1 := sha256.Sum256(ca1PEM)
+	wantFP1 := pki.FrontProxyCAMetric + `{sha256="` + hex.EncodeToString(sum1[:]) + `"} 1`
+	if !strings.Contains(string(data), wantFP1) ||
+		!strings.Contains(string(data), pki.FrontProxyChainMetric+" 0\n") ||
+		e.HasState(cdeps.StateFrontProxyCADrift) {
+		t.Fatalf("valid front-proxy PKI output wrong:\n%s", data)
+	}
+
+	// 3. Skewed CA (different CA key/cert) -> chain_invalid=1, StateFrontProxyCADrift enters, new CA hash exported.
+	ca2, key2, ca2PEM := mintCAPair(t, "front-proxy-ca-2", e.Now)
+	testutil.WriteFile(t, caPath, string(ca2PEM))
+	check.Run(context.Background())
+	data, err = os.ReadFile(filepath.Join(e.H.Cfg.TextfileDir, pki.FrontProxyPromFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum2 := sha256.Sum256(ca2PEM)
+	wantFP2 := pki.FrontProxyCAMetric + `{sha256="` + hex.EncodeToString(sum2[:]) + `"} 1`
+	if !strings.Contains(string(data), wantFP2) ||
+		!strings.Contains(string(data), pki.FrontProxyChainMetric+" 1\n") ||
+		!e.HasState(cdeps.StateFrontProxyCADrift) {
+		t.Fatalf("mismatched CA not detected:\n%s", data)
+	}
+	if !strings.Contains(e.LogLines(), "suspect: front-proxy trust chain invalid") {
+		t.Fatalf("missing suspect log on front-proxy trust failure:\n%s", e.LogLines())
+	}
+
+	// 4. Client cert lacking ExtKeyUsageClientAuth (ServerAuth only) must fail ClientAuth verify too.
+	badEKUPEM := mintClientLeafSignedBy(t, ca2, key2, e.Now, x509.ExtKeyUsageServerAuth)
+	testutil.WriteFile(t, clientPath, string(badEKUPEM))
+	check.Run(context.Background())
+	if !e.HasState(cdeps.StateFrontProxyCADrift) {
+		t.Fatal("client cert with ServerAuth-only EKU passed verification")
+	}
+
+	// 5. Re-signed client cert under CA2 with ClientAuth clears drift latch and resets gauge to 0.
+	client2PEM := mintClientLeafSignedBy(t, ca2, key2, e.Now, x509.ExtKeyUsageClientAuth)
+	testutil.WriteFile(t, clientPath, string(client2PEM))
+	check.Run(context.Background())
+	data, err = os.ReadFile(filepath.Join(e.H.Cfg.TextfileDir, pki.FrontProxyPromFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), pki.FrontProxyChainMetric+" 0\n") ||
+		e.HasState(cdeps.StateFrontProxyCADrift) {
+		t.Fatalf("recovery did not clear front-proxy drift:\n%s", data)
+	}
+}

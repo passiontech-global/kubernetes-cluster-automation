@@ -251,6 +251,8 @@ var domainTable = []domainEntry{
 				"Days until the earliest notAfter of the on-disk PKI cert at this path."},
 			{descSAPubHash, "node_k0s_sa_pub_fingerprint_hash",
 				"SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."},
+			{descFrontProxyCAHash, "node_k0s_front_proxy_ca_fingerprint_hash",
+				"SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."},
 		}},
 	{name: "inotify",
 		emit: (*Collector).collectInotify,

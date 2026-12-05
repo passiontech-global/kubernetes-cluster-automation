@@ -43,6 +43,9 @@ var descPKIDays = prometheus.NewDesc(
 // node must share byte-for-byte (sa-pub-key-fingerprint).
 const defaultSAPubHostPath = "var/lib/k0s/pki/sa.pub"
 
+// defaultFrontProxyCAHostPath is the front-proxy-ca.crt path relative to HostRoot.
+const defaultFrontProxyCAHostPath = "var/lib/k0s/pki/front-proxy-ca.crt"
+
 // saPubHashHelp is the HELP text shared with the controllerhygiene
 // textfile writer — the textfile collector rejects a family whose
 // HELP lines disagree across .prom files, so both emitters must
@@ -51,9 +54,20 @@ const saPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount " +
 	"token signer public key (sa.pub) — a differing hash across " +
 	"control-plane nodes is signer key skew (TokenRequest 401s)."
 
+// frontProxyCAHashHelp matches controllerhygiene/pki so node_exporter
+// textfile collector never sees conflicting HELP strings.
+const frontProxyCAHashHelp = "SHA-256 fingerprint of the k0s front-proxy " +
+	"CA certificate (front-proxy-ca.crt) — a differing hash across " +
+	"control-plane nodes indicates aggregation CA skew."
+
 var descSAPubHash = prometheus.NewDesc(
 	"node_k0s_sa_pub_fingerprint_hash",
 	saPubHashHelp,
+	[]string{"node", "sha256"}, nil)
+
+var descFrontProxyCAHash = prometheus.NewDesc(
+	"node_k0s_front_proxy_ca_fingerprint_hash",
+	frontProxyCAHashHelp,
 	[]string{"node", "sha256"}, nil)
 
 // collectSAPubFingerprint emits node_k0s_sa_pub_fingerprint_hash on
@@ -78,6 +92,19 @@ func (c *Collector) collectSAPubFingerprint(ch chan<- prometheus.Metric) {
 		return
 	}
 	ch <- prometheus.MustNewConstMetric(descSAPubHash,
+		prometheus.GaugeValue, 1, c.cfg.NodeName, sum)
+}
+
+func (c *Collector) collectFrontProxyCAFingerprint(ch chan<- prometheus.Metric) {
+	if _, err := os.Stat(c.cfg.K0sUnitFile); err != nil {
+		return // not a k0s controller → no series
+	}
+	sum, err := hostexec.Sha256FileNoCache(filepath.Join(
+		c.cfg.HostRoot, defaultFrontProxyCAHostPath))
+	if err != nil {
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(descFrontProxyCAHash,
 		prometheus.GaugeValue, 1, c.cfg.NodeName, sum)
 }
 
@@ -171,4 +198,6 @@ func (c *Collector) collectPKICerts(ch chan<- prometheus.Metric) {
 	// sa-pub-key-fingerprint: the sa.pub fingerprint rides the pki domain — same
 	// PKI surface, same control-plane-only emission policy.
 	c.collectSAPubFingerprint(ch)
+	// P0-4: front-proxy CA SHA-256 fingerprint skew export.
+	c.collectFrontProxyCAFingerprint(ch)
 }

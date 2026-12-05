@@ -504,8 +504,17 @@ func (w *wiring) descriptors() []Descriptor {
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				// nodecoord is optional: controllerhygiene keeps
 				// running without kube, using the shared lazy Coord in pod mode.
-				_, coord := w.optionalKubeCoord()
-				cfg := controllerhygiene.ConfigFromEnv(controllerhygiene.EnvDeps{Deps: w.Deps, Coord: coord})
+				cs, coord := w.optionalKubeCoord()
+				var clientFn func() (kubernetes.Interface, error)
+				if !w.standalone && cs == nil {
+					clientFn = w.csOnce
+				}
+				cfg := controllerhygiene.ConfigFromEnv(controllerhygiene.EnvDeps{
+					Deps:         w.Deps,
+					Coord:        coord,
+					Client:       cs,
+					KubeClientFn: clientFn,
+				})
 				if ratio, ok := testStatFSFreeRatio(); ok {
 					const total int64 = 100 << 30
 					free := int64(ratio * float64(total))

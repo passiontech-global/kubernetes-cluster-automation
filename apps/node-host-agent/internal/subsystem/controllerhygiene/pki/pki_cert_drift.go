@@ -18,7 +18,10 @@ package pki
 import (
 	"context"
 	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,6 +45,15 @@ const (
 	saPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount " +
 		"token signer public key (sa.pub) — a differing hash across " +
 		"control-plane nodes is signer key skew (TokenRequest 401s)."
+
+	FrontProxyCAMetric    = "node_k0s_front_proxy_ca_fingerprint_hash"
+	FrontProxyChainMetric = "node_k0s_front_proxy_client_chain_invalid"
+	FrontProxyPromFile    = "node-agent-front-proxy-fp.prom"
+	frontProxyCAHashHelp  = "SHA-256 fingerprint of the k0s front-proxy " +
+		"CA certificate (front-proxy-ca.crt) — a differing hash across " +
+		"control-plane nodes indicates aggregation CA skew."
+	frontProxyChainHelp = "1 when local front-proxy-client.crt fails cryptographic " +
+		"x509 ClientAuth verification against front-proxy-ca.crt, 0 when valid."
 )
 
 // emitSAPubFingerprint — sa-pub-key-fingerprint: write
@@ -63,6 +75,122 @@ func (c *DriftCheck) emitSAPubFingerprint() {
 			fmt.Sprintf("sha256=%q", sum), 1)
 	}
 	c.d.WriteTextfileProm(SAPubPromFile, p.String())
+}
+
+// emitFrontProxyTrustAndFingerprint exports
+// node_k0s_front_proxy_ca_fingerprint_hash{sha256=...} and verifies that
+// local front-proxy-client.crt cryptographically chains (ClientAuth) to
+// local front-proxy-ca.crt, emitting node_k0s_front_proxy_client_chain_invalid
+// and StateFrontProxyCADrift (Warning Event via nodereporter) when mismatched.
+func (c *DriftCheck) emitFrontProxyTrustAndFingerprint() {
+	var p promfile.Builder
+	caPath := filepath.Join(c.d.Cfg.K0sDir, "pki", "front-proxy-ca.crt")
+	clientPath := filepath.Join(c.d.Cfg.K0sDir, "pki", "front-proxy-client.crt")
+
+	if sum, err := hostexec.Sha256FileNoCache(caPath); err != nil {
+		p.Header(FrontProxyCAMetric, frontProxyCAHashHelp)
+	} else {
+		p.GaugeLabels(FrontProxyCAMetric, frontProxyCAHashHelp,
+			fmt.Sprintf("sha256=%q", sum), 1)
+	}
+
+	present, valid, detail := verifyFrontProxyClientChain(caPath, clientPath, c.d.Cfg.Clock.Now())
+	switch {
+	case !present:
+		p.Header(FrontProxyChainMetric, frontProxyChainHelp)
+		c.d.StateExit(cdeps.StateFrontProxyCADrift)
+	case valid:
+		p.Gauge(FrontProxyChainMetric, frontProxyChainHelp, 0)
+		c.d.StateExit(cdeps.StateFrontProxyCADrift)
+	default:
+		p.Gauge(FrontProxyChainMetric, frontProxyChainHelp, 1)
+		c.d.State.Enter(cdeps.StateFrontProxyCADrift, detail)
+		c.d.State.SuspectLog(cdeps.StateFrontProxyCADrift,
+			"suspect: front-proxy trust chain invalid: "+detail,
+			c.d.Cfg.SuspectLogCadence)
+	}
+	c.d.WriteTextfileProm(FrontProxyPromFile, p.String())
+}
+
+func verifyFrontProxyClientChain(caPath, clientPath string, now time.Time) (present, valid bool, detail string) {
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, ""
+		}
+		return true, false, fmt.Sprintf("read %s: %v", caPath, err)
+	}
+	clientPEM, err := os.ReadFile(clientPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, ""
+		}
+		return true, false, fmt.Sprintf("read %s: %v", clientPath, err)
+	}
+	roots := x509.NewCertPool()
+	caCount := 0
+	for rest := caPEM; len(rest) > 0; {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, perr := x509.ParseCertificate(blk.Bytes)
+		if perr != nil {
+			return true, false, fmt.Sprintf("parse %s: %v", caPath, perr)
+		}
+		roots.AddCert(cert)
+		caCount++
+	}
+	if caCount == 0 {
+		return true, false, "no PEM certificates in " + caPath
+	}
+
+	var clientCerts []*x509.Certificate
+	for rest := clientPEM; len(rest) > 0; {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, perr := x509.ParseCertificate(blk.Bytes)
+		if perr != nil {
+			return true, false, fmt.Sprintf("parse %s: %v", clientPath, perr)
+		}
+		clientCerts = append(clientCerts, cert)
+	}
+	if len(clientCerts) == 0 {
+		return true, false, "no PEM certificates in " + clientPath
+	}
+
+	leaf := clientCerts[0]
+	for _, cc := range clientCerts {
+		if !cc.IsCA {
+			leaf = cc
+			break
+		}
+	}
+	intermediates := x509.NewCertPool()
+	for _, cc := range clientCerts {
+		if cc != leaf {
+			intermediates.AddCert(cc)
+		}
+	}
+	if _, verr := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); verr != nil {
+		return true, false, fmt.Sprintf("front-proxy-client.crt verify against front-proxy-ca.crt failed: %v", verr)
+	}
+	return true, true, ""
 }
 
 // DriftCheck is the pki-cert-drift PKI reload drift detector as a
@@ -101,6 +229,7 @@ func (c *DriftCheck) skipPort2379Pair(pair cdeps.PKIDriftPair) bool {
 // when a pair fails early.
 func (c *DriftCheck) Run(ctx context.Context) {
 	c.emitSAPubFingerprint()
+	c.emitFrontProxyTrustAndFingerprint()
 	if c.pinnedPairs == nil {
 		c.pinnedPairs = make(map[int]bool)
 	}

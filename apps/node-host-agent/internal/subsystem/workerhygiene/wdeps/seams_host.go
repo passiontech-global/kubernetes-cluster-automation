@@ -6,8 +6,10 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
@@ -139,8 +141,14 @@ func (s *Host) StatfsSubprocess(ctx context.Context, mountpoint string) error {
 	if s.HostExecFn == nil {
 		return errors.New("workerhygiene: HostExecFn is nil")
 	}
-	_, err := s.HostExecFn(ctx, mountStatTimeout, "stat", "-f", "--", mountpoint)
-	return err
+	out, err := s.HostExecFn(ctx, mountStatTimeout, "stat", "-f", "--", mountpoint)
+	if err != nil {
+		if msg := strings.TrimSpace(out); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *Host) applyDefaults(c *Config) {
@@ -248,7 +256,7 @@ func (s *Host) applyDefaults(c *Config) {
 			if hx == nil {
 				return "", errors.New("no hostexec runner wired")
 			}
-			return hx.ExecBounded(ctx, hostexec.NSAll, budget, name, args...)
+			return hx.ExecCombinedBounded(ctx, hostexec.NSAll, budget, name, args...)
 		}
 	}
 }

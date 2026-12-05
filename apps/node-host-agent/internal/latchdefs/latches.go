@@ -258,6 +258,13 @@ const (
 
 	// Wave-15 self-healing latches.
 	LatchDaemonFDPressure = "daemon-fd-pressure" // P0-5 workerhygiene daemon open-FD ratio >=85%/75% or containerd meta.db >1GiB >=15m
+
+	// Wave-16 / P0-2 self-healing latches.
+	LatchNetworkMountStale = "network-mount-stale" // P0-2 workerhygiene NFS/CephFS ESTALE or FUSE ENOTCONN statfs probe >=2 cycles
+
+	// P0-4 controllerhygiene event-only latch (no NodeCondition / SNR fencing):
+	// front-proxy-client.crt fails cryptographic verification against front-proxy-ca.crt.
+	LatchFrontProxyCADrift = "front-proxy-ca-drift"
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -472,6 +479,12 @@ var LatchDefs = []LatchDef{
 
 	// Wave-15 self-healing latches.
 	{Name: LatchDaemonFDPressure, Owner: "workerhygiene"},
+
+	// Wave-16 / P0-2 self-healing latches.
+	{Name: LatchNetworkMountStale, Owner: "workerhygiene"},
+
+	// P0-4 front-proxy trust chain drift (event-only controllerhygiene).
+	{Name: LatchFrontProxyCADrift, Owner: "controllerhygiene"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

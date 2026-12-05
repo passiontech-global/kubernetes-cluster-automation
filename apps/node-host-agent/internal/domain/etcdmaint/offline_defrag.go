@@ -7,8 +7,6 @@ package etcdmaint
 
 import (
 	"context"
-	"encoding/json/jsontext"
-	json "encoding/json/v2"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,16 +57,12 @@ func (r *rescuer) verifySingleMember(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("etcdctl member list: %w", err)
 	}
-	var ml struct {
-		Members []jsontext.Value `json:"members"`
+	members, err := ParseMemberListJSON(out)
+	if err != nil {
+		return err
 	}
-	if err := json.Unmarshal(out, &ml,
-		jsontext.AllowInvalidUTF8(true),
-		jsontext.AllowDuplicateNames(true)); err != nil {
-		return fmt.Errorf("parse etcd member list: %w", err)
-	}
-	if len(ml.Members) != 1 {
-		return fmt.Errorf("offline defrag refused: cluster has %d members (only single-member clusters are safe with --force-new-cluster)", len(ml.Members))
+	if len(members) != 1 {
+		return fmt.Errorf("offline defrag refused: cluster has %d members (only single-member clusters are safe with --force-new-cluster)", len(members))
 	}
 	return nil
 }

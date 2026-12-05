@@ -208,7 +208,7 @@ func TestApplyDefaults(t *testing.T) {
 
 func TestDescribe(t *testing.T) {
 	c := New(Config{})
-	ch := make(chan *prometheus.Desc, 96) // > total descs — Describe blocks on a full buffer
+	ch := make(chan *prometheus.Desc, 128) // > total descs — Describe blocks on a full buffer
 	c.Describe(ch)
 	// 10 base descs + the 2 legacy prom_emit aliases
 	// (node_watchdog_state, node_watchdog_egress_relay) + 16
@@ -241,8 +241,9 @@ func TestDescribe(t *testing.T) {
 	// + 6 Wave-15 descs: kubelet_config_posture_drift, orphan_rbd_devices,
 	//   conntrack_buckets, conntrack_max_to_buckets_ratio,
 	//   conntrack_hashsize_drift, ipvs_conn_reuse_risk.
-	if got := len(ch); got != 96 {
-		t.Fatalf("Describe emitted %d descs want 96", got)
+	// + 1 P0-4 front-proxy CA fingerprint desc.
+	if got := len(ch); got != 97 {
+		t.Fatalf("Describe emitted %d descs want 97", got)
 	}
 }
 

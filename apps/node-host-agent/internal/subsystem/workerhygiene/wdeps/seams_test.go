@@ -312,10 +312,11 @@ func TestHostStatfsSubprocess(t *testing.T) {
 
 	wantErr := errors.New("stat timed out")
 	e.D.Cfg.Seams.Host.HostExecFn = func(context.Context, time.Duration, string, ...string) (string, error) {
-		return "", wantErr
+		return "stat: cannot read file system information: Stale file handle\n", wantErr
 	}
-	if err := e.D.Cfg.Seams.Host.StatfsSubprocess(ctx, "/mnt/nfs"); !errors.Is(err, wantErr) {
-		t.Fatalf("StatfsSubprocess error=%v want %v", err, wantErr)
+	err := e.D.Cfg.Seams.Host.StatfsSubprocess(ctx, "/mnt/nfs")
+	if !errors.Is(err, wantErr) || !strings.Contains(err.Error(), "Stale file handle") {
+		t.Fatalf("StatfsSubprocess error=%v want wrapped %v with stderr", err, wantErr)
 	}
 
 	e.D.Cfg.Seams.Host.HostExecFn = nil

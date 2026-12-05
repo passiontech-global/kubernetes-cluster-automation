@@ -260,6 +260,39 @@ func TestWriteNodeAgentPromTextfile(t *testing.T) {
 	if strings.Contains(out, "node_agent_network_mount_hung{") {
 		t.Fatalf("stale network_mount_hung sample remained after clear:\n%s", out)
 	}
+	if !strings.Contains(out, "# TYPE node_agent_network_mount_stale gauge") {
+		t.Fatalf("missing header-only network_mount_stale:\n%s", out)
+	}
+	e.D.NetworkMountStale = []wdeps.NetworkMountStaleEntry{
+		{Mountpoint: "/mnt/stale-b", FSType: "fuse.sshfs", PodUID: "uid-2"},
+		{Mountpoint: "/mnt/stale-a", FSType: "nfs4", PodUID: "uid-1"},
+	}
+	e.D.WriteNodeAgentPromTextfile()
+	b, err = os.ReadFile(filepath.Join(dir, "node-agent-hygiene.prom"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = string(b)
+	for _, want := range []string{
+		`node_agent_network_mount_stale{mountpoint="/mnt/stale-a",fstype="nfs4",pod_uid="uid-1"} 1`,
+		`node_agent_network_mount_stale{mountpoint="/mnt/stale-b",fstype="fuse.sshfs",pod_uid="uid-2"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing stale series %q in:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, `mountpoint="/mnt/stale-a"`) > strings.Index(out, `mountpoint="/mnt/stale-b"`) {
+		t.Fatalf("network_mount_stale series not sorted deterministically:\n%s", out)
+	}
+	e.D.NetworkMountStale = nil
+	e.D.WriteNodeAgentPromTextfile()
+	b, err = os.ReadFile(filepath.Join(dir, "node-agent-hygiene.prom"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "node_agent_network_mount_stale{") {
+		t.Fatalf("stale network_mount_stale sample remained after clear:\n%s", string(b))
+	}
 	// Unmeasured SA token TTL must emit header-only (never a fake 0 or -1 sample).
 	if !strings.Contains(out, "# TYPE node_agent_sa_token_min_ttl_seconds gauge") {
 		t.Fatalf("missing header-only sa_token_min_ttl_seconds:\n%s", out)

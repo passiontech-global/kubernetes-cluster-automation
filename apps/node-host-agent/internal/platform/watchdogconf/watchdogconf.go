@@ -107,6 +107,10 @@ type Config struct {
 	// Disabled holds normalized signal names turned off via
 	// WD_SIG_<NAME> — lowercase with '-' separators ("overlay-egress").
 	Disabled map[string]bool
+	// Enabled holds normalized signal names explicitly turned on via
+	// WD_SIG_<NAME>=on|1|true|yes|enabled for opt-in features such as
+	// WD_SIG_STALE_MOUNT_UMOUNT.
+	Enabled map[string]bool
 }
 
 func wordList(v string) []string {
@@ -190,7 +194,10 @@ func Load(path string) (*Config, error) {
 // identical to the previous single-pass body.
 func Parse(data []byte) (*Config, error) {
 	vars := fileconf.ParseShellKV(string(data))
-	c := &Config{Disabled: map[string]bool{}}
+	c := &Config{
+		Disabled: map[string]bool{},
+		Enabled:  map[string]bool{},
+	}
 	parseOverlayBlock(vars, c)
 	parseDNSBlock(vars, c)
 	parseBackendsBlock(vars, c)
@@ -340,10 +347,12 @@ func parseSigKillSwitches(vars map[string]string, c *Config) {
 		if !ok {
 			continue
 		}
+		norm := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "off", "0", "false", "disabled":
-			norm := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
 			c.Disabled[norm] = true
+		case "on", "1", "true", "yes", "enabled":
+			c.Enabled[norm] = true
 		}
 	}
 }
@@ -393,6 +402,17 @@ func (c *Config) Normalize() {
 func (c *Config) SignalEnabled(name string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
 	return !c.Disabled[norm]
+}
+
+// SignalOptInEnabled reports whether an opt-in (default-OFF) signal
+// was explicitly enabled via WD_SIG_<NAME>=on|1|true|yes|enabled and
+// not disabled. Unset returns false.
+func (c *Config) SignalOptInEnabled(name string) bool {
+	if c == nil {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
+	return c.Enabled[norm] && !c.Disabled[norm]
 }
 
 // APIBackendIPs returns the host part of every configured API backend

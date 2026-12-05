@@ -410,7 +410,7 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 		if d.Cfg.HostExec == nil {
 			return "", errors.New("wdepstest: no hostexec runner wired")
 		}
-		return d.Cfg.HostExec.ExecBounded(ctx, hostexec.NSAll, budget, name, args...)
+		return d.Cfg.HostExec.ExecCombinedBounded(ctx, hostexec.NSAll, budget, name, args...)
 	}
 	// Base seams: status-code probes default 200 (healthy) unless
 	// Probes[url] errors or Status[url] overrides; the unix socket

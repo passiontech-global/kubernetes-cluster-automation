@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -34,6 +36,10 @@ type EnvDeps struct {
 	// builds it via nodecoord.NewKube; nil leaves the maintenance
 	// hold disabled (tests, minimal wiring).
 	Coord *nodecoord.Coord
+	// Client / ClientFn provide typed Kubernetes API access for HA
+	// etcd defrag Lease serialization.
+	Client       kubernetes.Interface
+	KubeClientFn func() (kubernetes.Interface, error)
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob controllerhygiene
@@ -61,6 +67,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Base:            subframe.FromDeps(d.Deps),
 		StartupWatchdog: d.Watchdog,
 		Coord:           d.Coord,
+		NodeName:        d.NodeName,
+		KubeClient:      d.Client,
+		KubeClientFn:    d.KubeClientFn,
 		// No env knob — PathJoin-derived like the Admin* paths.
 		K0sControllerUnitFile: d.PathJoin("/etc/systemd/system/k0scontroller.service"),
 		// The snapshot verifier's second default dir is a host path —

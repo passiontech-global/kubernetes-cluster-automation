@@ -148,6 +148,7 @@ type Series struct {
 	CiliumFQDNPressure int64
 	SystemdOOMDKills   int64
 	NetworkMountHung   []NetworkMountHungEntry
+	NetworkMountStale  []NetworkMountStaleEntry
 }
 
 // NetworkMountHungEntry is one confirmed hung network/FUSE mount sample
@@ -155,6 +156,15 @@ type Series struct {
 type NetworkMountHungEntry struct {
 	Mountpoint string
 	FSType     string
+}
+
+// NetworkMountStaleEntry is one confirmed stale (ESTALE/ENOTCONN) network
+// or FUSE mount sample emitted as
+// node_agent_network_mount_stale{mountpoint,fstype,pod_uid} 1.
+type NetworkMountStaleEntry struct {
+	Mountpoint string
+	FSType     string
+	PodUID     string
 }
 
 // Deps is the shared state every Check consumes — the split's

@@ -213,6 +213,15 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 		cfg.Ctr.ImageGCCooldown != time.Hour {
 		t.Fatalf("Ctr.ImageGC* defaults = %+v", cfg.Ctr)
 	}
+	if cfg.Runtime.StaleMountUmountEnabled {
+		t.Fatal("Runtime.StaleMountUmountEnabled must default false (opt-in)")
+	}
+	t.Setenv(envnames.EnvStaleMountUmountEnabled, "true")
+	d2 := testEnvDeps(t)
+	cfg2 := wdeps.ConfigFromEnv(d2)
+	if !cfg2.Runtime.StaleMountUmountEnabled {
+		t.Fatal("EnvStaleMountUmountEnabled=true did not enable Runtime.StaleMountUmountEnabled")
+	}
 }
 
 // --- wdeps.KubeletWatchdogHosts (ported from cmd/agent's main_test) ---

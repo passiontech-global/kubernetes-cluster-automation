@@ -22,7 +22,9 @@ import (
 // deliberatelyUnswept records condition types a def may carry that
 // are intentionally OUTSIDE HeartbeatSweptNames, each with its
 // reason — the escape hatch must be explicit, never silent.
-var deliberatelyUnswept = map[corev1.NodeConditionType]string{}
+var deliberatelyUnswept = map[corev1.NodeConditionType]string{
+	corev1.NodeConditionType(latchdefs.CondNetworkMountStale): "P0-2 network mount stale condition defined inside apps/node-host-agent while libs/hostkit/nodecond is outside Wave 4 module ownership",
+}
 
 // TestConditionDefsCoveredByHeartbeatSweep pins the cross-app
 // contract: every condition the reporter owns is swept by the

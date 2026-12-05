@@ -5,8 +5,12 @@
 package cdeps_test
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
@@ -258,5 +262,35 @@ func TestConfigFromEnvZeroDisablesGuardsAcrossApplyDefaults(t *testing.T) {
 	}
 	if cfg.KineRSS.MaxRSSMiB != 0 || cfg.KineRSS.Cooldown != 2*time.Hour {
 		t.Fatalf("kine RSS knobs wrong after ApplyDefaults: %+v", cfg.KineRSS)
+	}
+}
+
+func TestConfigFromEnvNodeNameAndLazyKubeClient(t *testing.T) {
+	deps := envDeps(nil, nil)
+	deps.NodeName = "ctrl-01"
+	calls := 0
+	cs := fake.NewClientset()
+	deps.KubeClientFn = func() (kubernetes.Interface, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("boot apiserver unreachable")
+		}
+		return cs, nil
+	}
+	cfg := cdeps.ConfigFromEnv(deps)
+	if cfg.NodeName != "ctrl-01" {
+		t.Fatalf("NodeName=%q want ctrl-01", cfg.NodeName)
+	}
+	d := &cdeps.Deps{Cfg: cfg}
+	if _, err := d.EnsureKubeClient(); err == nil {
+		t.Fatal("expected initial error from KubeClientFn")
+	}
+	got, err := d.EnsureKubeClient()
+	if err != nil || got != cs {
+		t.Fatalf("lazy EnsureKubeClient=(%v, %v) want %v", got, err, cs)
+	}
+	got2, err := d.EnsureKubeClient()
+	if err != nil || got2 != cs || calls != 2 {
+		t.Fatalf("memoized EnsureKubeClient calls=%d got=%v err=%v", calls, got2, err)
 	}
 }

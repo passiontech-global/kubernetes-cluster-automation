@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 90 {
-		t.Fatalf("conditionDefs has %d defs, want 90 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 + 4 wave-13A + 4 wave-14A + 1 wave-15 latch→condition surface)",
+	if len(conditionDefs) != 91 {
+		t.Fatalf("conditionDefs has %d defs, want 91 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 + 4 wave-13A + 4 wave-14A + 1 wave-15 + 1 wave-16 P0-2 latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —

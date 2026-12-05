@@ -77,6 +77,15 @@ WD_SIG_DNS_FALLBACK=on
 	if !c.SignalEnabled("never-configured") {
 		t.Fatal("unset signal reported disabled")
 	}
+	if c.SignalOptInEnabled("never-configured") {
+		t.Fatal("unset opt-in signal reported enabled")
+	}
+	if c.SignalOptInEnabled("overlay-egress") {
+		t.Fatal("disabled signal reported opt-in enabled")
+	}
+	if !c.SignalOptInEnabled("dns-fallback") {
+		t.Fatal("WD_SIG_DNS_FALLBACK=on not reported opt-in enabled")
+	}
 }
 
 func TestParseTincFallbackKeys(t *testing.T) {

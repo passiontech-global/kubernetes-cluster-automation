@@ -5,6 +5,7 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +20,13 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	whruntime "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -510,6 +516,331 @@ func TestNetworkMountHungErrWaitDelayPreventsProcessLeak(t *testing.T) {
 		}
 		if e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
 			t.Fatal("expected recovery after WaitDelayHold expiry")
+		}
+	})
+}
+
+func runMountEnv(e *env, ctx context.Context, ce *wdeps.CycleEnv) {
+	e.H.Check(wdeps.CheckNetworkMountHung).Run(ctx, ce)
+}
+
+func TestNetworkMountStaleDetectionMetricsAndRecovery(t *testing.T) {
+	e := fixture(t)
+	ctx := context.Background()
+	chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+	chk.ProbeTimeout = 100 * time.Millisecond
+
+	textDir := t.TempDir()
+	e.H.Cfg.TextfileDir = textDir
+
+	const podUID1 = "11111111-2222-3333-4444-555555555555"
+	const podUID2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	staleNFS := "/var/lib/k0s/kubelet/pods/" + podUID1 + "/volumes/kubernetes.io~nfs/pv-stale"
+	staleFUSE := "/var/lib/k0s/kubelet/pods/" + podUID2 + "/volumes/kubernetes.io~csi/fuse-stale/mount"
+	hungCeph := "/mnt/hung-ceph"
+	healthyNFS := "/mnt/healthy-nfs"
+
+	miPath := setupMountinfo(t, e, strings.Join([]string{
+		"30 20 0:30 / " + staleNFS + " rw - nfs4 10.0.0.1:/export rw",
+		"31 20 0:31 / " + staleFUSE + " rw - fuse.s3fs bucket rw",
+		"32 20 0:32 / " + hungCeph + " rw - ceph 10.0.0.2:/vol rw",
+		"33 20 0:33 / " + healthyNFS + " rw - nfs4 10.0.0.3:/ok rw",
+	}, "\n")+"\n")
+
+	e.HostExec = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+		if name != "stat" || len(args) != 3 {
+			t.Fatalf("unexpected HostExec: %s %v", name, args)
+		}
+		mp := args[2]
+		switch mp {
+		case staleNFS:
+			return "stat: cannot read file system information for '" + mp + "': Stale file handle\n", errors.New("exit status 1")
+		case staleFUSE:
+			return "stat: cannot read file system information for '" + mp + "': Transport endpoint is not connected\n", errors.New("exit status 1")
+		case hungCeph:
+			return "", context.DeadlineExceeded
+		case healthyNFS:
+			return "nfs4\n", nil
+		default:
+			return "", fmt.Errorf("unexpected mount %s", mp)
+		}
+	}
+
+	// Cycle 1: ESTALE/ENOTCONN MUST NOT abort sibling hung/healthy checks, and streak=1/2 does not latch yet.
+	runMountHung(e, ctx)
+	if got := mountHungCycles(e, "abort"); got != 0 {
+		t.Fatalf("stale errors aborted cycle (abort=%v, want 0)", got)
+	}
+	if e.H.State.Exists(latchdefs.LatchNetworkMountStale) || e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+		t.Fatal("latches must not fire on cycle 1/2")
+	}
+
+	// Cycle 2: both stale and hung reach 2/2 and fire independently; default OFF never calls umount.
+	runMountHung(e, ctx)
+	if !e.H.State.Exists(latchdefs.LatchNetworkMountStale) {
+		t.Fatal("expected LatchNetworkMountStale after 2 consecutive ESTALE/ENOTCONN cycles")
+	}
+	if !e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+		t.Fatal("expected sibling LatchNetworkMountHung to remain active alongside stale mounts")
+	}
+	if e.SDRan("umount") {
+		t.Fatalf("umount ran when opt-in is disabled by default: %v", e.SDCmds)
+	}
+	wantStale := []wdeps.NetworkMountStaleEntry{
+		{Mountpoint: staleNFS, FSType: "nfs4", PodUID: podUID1},
+		{Mountpoint: staleFUSE, FSType: "fuse.s3fs", PodUID: podUID2},
+	}
+	if !slices.Equal(e.H.Series.NetworkMountStale, wantStale) {
+		t.Fatalf("Series.NetworkMountStale = %+v, want %+v", e.H.Series.NetworkMountStale, wantStale)
+	}
+	e.H.WriteNodeAgentPromTextfile()
+	promBytes, err := os.ReadFile(filepath.Join(textDir, "node-agent-hygiene.prom"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	promStr := string(promBytes)
+	for _, want := range []string{
+		fmt.Sprintf(`node_agent_network_mount_stale{mountpoint=%q,fstype="nfs4",pod_uid=%q} 1`, staleNFS, podUID1),
+		fmt.Sprintf(`node_agent_network_mount_stale{mountpoint=%q,fstype="fuse.s3fs",pod_uid=%q} 1`, staleFUSE, podUID2),
+		fmt.Sprintf(`node_agent_network_mount_hung{mountpoint=%q,fstype="ceph"} 1`, hungCeph),
+	} {
+		if !strings.Contains(promStr, want) {
+			t.Fatalf("missing series %q in prom textfile:\n%s", want, promStr)
+		}
+	}
+
+	// Also verify typed syscall.ESTALE / syscall.ENOTCONN matching recovers cleanly once fixed.
+	e.HostExec = func(_ context.Context, _ time.Duration, _ string, args ...string) (string, error) {
+		switch args[2] {
+		case staleNFS:
+			return "", syscall.ESTALE
+		case staleFUSE:
+			return "ok", nil
+		default:
+			return "ok", nil
+		}
+	}
+	// Cycle 3: staleFUSE & hungCeph recover, staleNFS stays stale -> only staleNFS remains in Series.NetworkMountStale.
+	runMountHung(e, ctx)
+	if !e.H.State.Exists(latchdefs.LatchNetworkMountStale) || e.H.State.Exists(latchdefs.LatchNetworkMountHung) {
+		t.Fatal("expected LatchNetworkMountStale active for remaining staleNFS and LatchNetworkMountHung cleared")
+	}
+	if !slices.Equal(e.H.Series.NetworkMountStale, []wdeps.NetworkMountStaleEntry{
+		{Mountpoint: staleNFS, FSType: "nfs4", PodUID: podUID1},
+	}) {
+		t.Fatalf("unexpected remaining NetworkMountStale: %+v", e.H.Series.NetworkMountStale)
+	}
+
+	// Recover remaining mount -> latch exits and textfile prunes all stale series.
+	wdepstest.WriteFile(t, miPath, "33 20 0:33 / "+healthyNFS+" rw - nfs4 10.0.0.3:/ok rw\n")
+	runMountHung(e, ctx)
+	e.H.WriteNodeAgentPromTextfile()
+	if e.H.State.Exists(latchdefs.LatchNetworkMountStale) || len(e.H.Series.NetworkMountStale) != 0 {
+		t.Fatal("expected LatchNetworkMountStale and series cleared after recovery")
+	}
+	promBytes, err = os.ReadFile(filepath.Join(textDir, "node-agent-hygiene.prom"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(promBytes), "node_agent_network_mount_stale{") {
+		t.Fatalf("stale sample remained in prom textfile:\n%s", string(promBytes))
+	}
+}
+
+func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fail_closed_gates_protect_live_pinned_and_inconclusive", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{Key: "weave.works/kured-node-reboot", Effect: corev1.TaintEffectNoSchedule}},
+			},
+		}
+		e := fixture(t, node)
+		e.H.Cfg.Runtime.StaleMountUmountEnabled = true
+
+		const liveUID = "11111111-1111-1111-1111-111111111111"
+		const taskUID = "22222222-2222-2222-2222-222222222222"
+		const fdUID = "33333333-3333-3333-3333-333333333333"
+		const freeUID = "44444444-4444-4444-4444-444444444444"
+
+		mpLive := filepath.Join(e.KubepodsDir, liveUID, "volumes", "kubernetes.io~nfs", "v1")
+		mpTask := filepath.Join(e.KubepodsDir, taskUID, "volumes", "kubernetes.io~nfs", "v2")
+		mpFD := filepath.Join(e.KubepodsDir, fdUID, "volumes", "kubernetes.io~csi", "v3")
+		mpFree := filepath.Join(e.KubepodsDir, freeUID, "volumes", "kubernetes.io~nfs", "v4")
+		mpHost := "/mnt/host-non-pod-stale"
+
+		setupMountinfo(t, e, strings.Join([]string{
+			"30 20 0:30 / " + mpLive + " rw - nfs4 10.0.0.1:/a rw",
+			"31 20 0:31 / " + mpTask + " rw - nfs4 10.0.0.1:/b rw",
+			"32 20 0:32 / " + mpFD + " rw - fuse.sshfs x:/c rw",
+			"33 20 0:33 / " + mpFree + " rw - nfs4 10.0.0.1:/d rw",
+			"34 20 0:34 / " + mpHost + " rw - nfs4 10.0.0.1:/host rw",
+		}, "\n")+"\n")
+		e.MountStatErrs[mpLive] = syscall.ESTALE
+		e.MountStatErrs[mpTask] = syscall.ESTALE
+		e.MountStatErrs[mpFD] = syscall.ENOTCONN
+		e.MountStatErrs[mpFree] = syscall.ESTALE
+		e.MountStatErrs[mpHost] = syscall.ESTALE
+		e.SDReply.Set("umount", "")
+
+		// PID 9001 holds an open FD inside mpFD.
+		fdDir := filepath.Join(e.ProcDir, "9001", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(mpFD, "data.bin"), filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. APIOK=false fails closed even when streak confirms.
+		ceAPIDown := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        false,
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return nil, true },
+		}
+		runMountEnv(e, ctx, ceAPIDown)
+		runMountEnv(e, ctx, ceAPIDown)
+		if !e.H.State.Exists(latchdefs.LatchNetworkMountStale) {
+			t.Fatal("expected LatchNetworkMountStale armed on cycle 2")
+		}
+		if e.SDRan("umount") {
+			t.Fatalf("umount ran with APIOK=false: %v", e.SDCmds)
+		}
+
+		// 2. Incomplete TasksOnce fails closed.
+		ceTasksBad := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: types.UID(liveUID)}}},
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return nil, false },
+		}
+		runMountEnv(e, ctx, ceTasksBad)
+		if e.SDRan("umount") {
+			t.Fatalf("umount ran with incomplete TasksOnce: %v", e.SDCmds)
+		}
+
+		// 3. Maintenance hold (kured taint) suppresses umount.
+		e.H.Cfg.Coord = nodecoord.NewKube("node-a", e.CS)
+		ceLiveAll := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: types.UID(liveUID)}}},
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{taskUID: {{ID: "t1", UID: taskUID, Live: true}}}, true
+			},
+		}
+		runMountEnv(e, ctx, ceLiveAll)
+		if e.SDRan("umount") {
+			t.Fatalf("umount ran while held by kured maintenance taint: %v", e.SDCmds)
+		}
+		e.H.Cfg.Coord = nil
+
+		// 4. Lift hold: ONLY mpFree is unmounted; liveUID (pod alive), taskUID (task alive), fdUID (open fd), mpHost (non-pod) stay untouched.
+		runMountEnv(e, ctx, ceLiveAll)
+		if !e.SDRan("umount -l " + mpFree) {
+			t.Fatalf("expected lazy umount of truly orphaned %s, cmds=%v", mpFree, e.SDCmds)
+		}
+		for _, protected := range []string{mpLive, mpTask, mpFD, mpHost} {
+			if e.SDRan("umount -l " + protected) {
+				t.Fatalf("protected mount %s was wrongly unmounted; cmds=%v", protected, e.SDCmds)
+			}
+		}
+	})
+
+	t.Run("proc_fd_incomplete_fails_closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Runtime.StaleMountUmountEnabled = true
+		const freeUID = "55555555-5555-5555-5555-555555555555"
+		mpFree := filepath.Join(e.KubepodsDir, freeUID, "volumes", "kubernetes.io~nfs", "v1")
+		setupMountinfo(t, e, "30 20 0:30 / "+mpFree+" rw - nfs4 10.0.0.1:/d rw\n")
+		e.MountStatErrs[mpFree] = syscall.ESTALE
+		e.SDReply.Set("umount", "")
+
+		fdDir := filepath.Join(e.ProcDir, "9002", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+		}
+		runMountEnv(e, ctx, ce)
+		runMountEnv(e, ctx, ce)
+		if e.SDRan("umount") {
+			t.Fatalf("umount ran despite unreadable /proc/9002/fd: %v", e.SDCmds)
+		}
+	})
+
+	t.Run("wd_sig_opt_in_max2_cap_and_15m_cooldown", func(t *testing.T) {
+		e := fixture(t)
+		wd, err := watchdogconf.Parse([]byte("WD_SIG_STALE_MOUNT_UMOUNT=on\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.H.Cfg.Watchdog = wd
+
+		const uid1 = "66666666-6666-6666-6666-666666666661"
+		const uid2 = "66666666-6666-6666-6666-666666666662"
+		const uid3 = "66666666-6666-6666-6666-666666666663"
+		mp1 := filepath.Join(e.KubepodsDir, uid1, "volumes", "kubernetes.io~nfs", "v1")
+		mp2 := filepath.Join(e.KubepodsDir, uid2, "volumes", "kubernetes.io~nfs", "v2")
+		mp3 := filepath.Join(e.KubepodsDir, uid3, "volumes", "kubernetes.io~nfs", "v3")
+		miPath := setupMountinfo(t, e, strings.Join([]string{
+			"30 20 0:30 / " + mp1 + " rw - nfs4 10.0.0.1:/1 rw",
+			"31 20 0:31 / " + mp2 + " rw - nfs4 10.0.0.1:/2 rw",
+			"32 20 0:32 / " + mp3 + " rw - nfs4 10.0.0.1:/3 rw",
+		}, "\n")+"\n")
+		e.MountStatErrs[mp1] = syscall.ESTALE
+		e.MountStatErrs[mp2] = syscall.ESTALE
+		e.MountStatErrs[mp3] = syscall.ESTALE
+		e.SDReply.Set("umount", "")
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return map[string][]wdeps.CtrTask{}, true },
+		}
+		runMountEnv(e, ctx, ce)
+		runMountEnv(e, ctx, ce)
+
+		// Max 2 per cycle: mp1 + mp2 unmounted, mp3 deferred; Latch remains active for mp3.
+		if !e.SDRan("umount -l "+mp1) || !e.SDRan("umount -l "+mp2) || e.SDRan("umount -l "+mp3) {
+			t.Fatalf("expected exactly mp1+mp2 unmounted in cycle 2 (max 2/cycle); cmds=%v", e.SDCmds)
+		}
+		if !e.H.State.Exists(latchdefs.LatchNetworkMountStale) {
+			t.Fatal("expected LatchNetworkMountStale active while mp3 remains")
+		}
+
+		// Cycle 3: simulate mp1 still returning in mountinfo (even after 2 cycles) -> cooldown suppresses re-umounting mp1 within 15m, while mp3 gets unmounted.
+		runMountEnv(e, ctx, ce) // mp3 is 3rd consecutive stale, unmounted; mp1/mp2 streaks were reset on umount (1/2)
+		if !e.SDRan("umount -l " + mp3) {
+			t.Fatalf("expected mp3 unmounted in cycle 3; cmds=%v", e.SDCmds)
+		}
+		// Keep only mp1 for cooldown check: after 2 cycles inside 15m, cooldown blocks re-umounting mp1.
+		wdepstest.WriteFile(t, miPath, "30 20 0:30 / "+mp1+" rw - nfs4 10.0.0.1:/1 rw\n")
+		e.SDCmds = nil
+		e.Now = e.Now.Add(5 * time.Minute)
+		runMountEnv(e, ctx, ce)
+		if e.SDRan("umount") {
+			t.Fatalf("15m cooldown failed to suppress repeat umount of mp1: %v", e.SDCmds)
+		}
+
+		// After 15m cooldown passes, mp1 unmounts again.
+		e.Now = e.Now.Add(16 * time.Minute)
+		runMountEnv(e, ctx, ce)
+		if !e.SDRan("umount -l " + mp1) {
+			t.Fatalf("expected mp1 umount after 15m cooldown elapsed; cmds=%v", e.SDCmds)
 		}
 	})
 }

@@ -140,6 +140,8 @@ var customLogRules = []logRule{
 	{nodecond.KernelPageAllocFailure, latchdefs.ActionEntryRe(latchdefs.LatchPageAllocFailure)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
+	// P0-4 front-proxy trust chain drift: event-only guard (not in CondDefs).
+	{"FrontProxyTrustChainDrift", latchdefs.StateEnterRe(latchdefs.LatchFrontProxyCADrift)},
 	// wave-2 self-healing ACTION-entry lines (ActionEntryPrefix).
 	{"PortLeakEvicted", latchdefs.ActionEntryRe(latchdefs.ActionPortLeakEvict)},
 	{"CSIRegistrationBounced", latchdefs.ActionEntryRe(latchdefs.ActionCSIRegBounce)},
@@ -155,6 +157,8 @@ var exitLogRules = buildExitLogRules()
 var customExitLogRules = []logRule{
 	// ccm-lease-loss: event-only guard (not in CondDefs).
 	{"CCMLeaseHealthy", latchdefs.StateExitRe(latchdefs.LatchCCMLeaseLoss)},
+	// P0-4 front-proxy trust chain drift recovery: event-only guard.
+	{"FrontProxyTrustChainHealthy", latchdefs.StateExitRe(latchdefs.LatchFrontProxyCADrift)},
 }
 
 func buildLogRules() []logRule {

@@ -85,6 +85,9 @@ const (
 	// StateCCMLeaseLoss latches when k0scontroller's embedded CCM
 	// repeatedly fails to renew kube-system/cloud-controller-manager lease.
 	StateCCMLeaseLoss = latchdefs.LatchCCMLeaseLoss
+	// StateFrontProxyCADrift latches (event-only) when front-proxy-client.crt
+	// does not cryptographically chain to front-proxy-ca.crt.
+	StateFrontProxyCADrift = latchdefs.LatchFrontProxyCADrift
 )
 
 // On-disk bookkeeping file names under WatchdogStateDir — same names
@@ -145,6 +148,10 @@ const (
 	// FileFirstSeenEtcdLearner tracks when the embedded etcd member
 	// first entered isLearner=true (Wave-3 #8).
 	FileFirstSeenEtcdLearner = "first-seen-etcd-learner"
+	// FileFirstSeenEtcdNospace tracks when this member first entered
+	// NOSPACE so HA members stagger recovery deterministically without
+	// writing to the degraded apiserver (Wave-4 P0-3).
+	FileFirstSeenEtcdNospace = "first-seen-etcd-nospace"
 	// FileCCMLeaseDrained records the HAProxy server name drained by
 	// ccm-lease-loss so recovery re-enables only our own drain.
 	FileCCMLeaseDrained = "ccm-lease-loss-drained"

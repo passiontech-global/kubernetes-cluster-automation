@@ -1237,6 +1237,30 @@ func TestCCMLeaseLossEventOnlyNoCondition(t *testing.T) {
 	}
 }
 
+func TestFrontProxyCADriftEventOnlyNoCondition(t *testing.T) {
+	if _, ok := latchdefs.CondDefs[latchdefs.LatchFrontProxyCADrift]; ok {
+		t.Fatal("LatchFrontProxyCADrift must NOT map to a NodeCondition")
+	}
+	e := fixture(t)
+	e.appendLog(t, latchdefs.StateEnterPrefix+latchdefs.LatchFrontProxyCADrift+" invalid-chain")
+	e.cycle()
+
+	if got := e.counter("FrontProxyTrustChainDrift"); got != 1 {
+		t.Fatalf("problem_counter{FrontProxyTrustChainDrift} = %v, want 1", got)
+	}
+	enterEvs := eventsByReason(t, e, "FrontProxyTrustChainDrift")
+	if len(enterEvs) != 1 || enterEvs[0].Type != "Warning" || !strings.Contains(enterEvs[0].Note, "invalid-chain") {
+		t.Fatalf("enter events = %+v, want 1 Warning event", enterEvs)
+	}
+
+	e.appendLog(t, latchdefs.StateExitPrefix+latchdefs.LatchFrontProxyCADrift)
+	e.cycle()
+	exitEvs := eventsByReason(t, e, "FrontProxyTrustChainHealthy")
+	if len(exitEvs) != 1 || exitEvs[0].Type != "Normal" {
+		t.Fatalf("exit events = %+v, want 1 Normal event", exitEvs)
+	}
+}
+
 func TestStateExitLinesDoNotTriggerWarningRules(t *testing.T) {
 	// H23: STATE-EXIT lines for all 6 unanchored rules must dispatch
 	// ONLY exitLogRules (0 Warning Events, 0 Warning counter bumps).

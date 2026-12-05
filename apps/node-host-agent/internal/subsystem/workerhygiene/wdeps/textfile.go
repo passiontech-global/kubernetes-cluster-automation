@@ -383,6 +383,28 @@ func (d *Deps) WriteNodeAgentPromTextfile() {
 			b.GaugeLabels("node_agent_network_mount_hung", mountHungHelp, labels, 1)
 		}
 	}
+	const mountStaleHelp = "1 for each network or FUSE mountpoint whose statfs probe returned ESTALE or ENOTCONN for >= 2 consecutive cycles."
+	if len(d.Series.NetworkMountStale) == 0 {
+		b.Header("node_agent_network_mount_stale", mountStaleHelp)
+	} else {
+		mounts := slices.Clone(d.Series.NetworkMountStale)
+		slices.SortFunc(mounts, func(a, b NetworkMountStaleEntry) int {
+			if cmp := strings.Compare(a.Mountpoint, b.Mountpoint); cmp != 0 {
+				return cmp
+			}
+			if cmp := strings.Compare(a.FSType, b.FSType); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.PodUID, b.PodUID)
+		})
+		for _, m := range mounts {
+			labels := fmt.Sprintf(`mountpoint="%s",fstype="%s",pod_uid="%s"`,
+				promfile.EscapeLabelValue(m.Mountpoint),
+				promfile.EscapeLabelValue(m.FSType),
+				promfile.EscapeLabelValue(m.PodUID))
+			b.GaugeLabels("node_agent_network_mount_stale", mountStaleHelp, labels, 1)
+		}
+	}
 	if err := promfile.Write(dir, "node-agent-hygiene.prom",
 		[]byte(b.String())); err != nil {
 		fail(err)

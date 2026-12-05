@@ -196,6 +196,43 @@ func TestSAPubFingerprintAbsentWhenFileMissing(t *testing.T) {
 	}
 }
 
+func TestFrontProxyCAFingerprintMetrics(t *testing.T) {
+	t.Run("emits_and_updates_on_controller", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		testutil.WriteFile(t, cfg.K0sUnitFile, "[Unit]\n")
+		caPath := filepath.Join(cfg.HostRoot, "var/lib/k0s/pki/front-proxy-ca.crt")
+		testutil.WriteFile(t, caPath, "FRONT-PROXY-CA-1")
+		c := New(cfg)
+		got, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
+			map[string]string{"node": "node-a",
+				"sha256": saPubHashOf("FRONT-PROXY-CA-1")})
+		if !ok || got != 1 {
+			t.Fatalf("fingerprint=%v ok=%v want 1", got, ok)
+		}
+		testutil.WriteFile(t, caPath, "FRONT-PROXY-CA-2")
+		if _, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
+			map[string]string{"node": "node-a",
+				"sha256": saPubHashOf("FRONT-PROXY-CA-2")}); !ok {
+			t.Fatal("drifted front-proxy-ca.crt fingerprint not exported")
+		}
+	})
+
+	t.Run("absent_on_worker_or_missing_file", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		testutil.WriteFile(t, filepath.Join(cfg.HostRoot, "var/lib/k0s/pki/front-proxy-ca.crt"), "FRONT-PROXY-CA")
+		c := New(cfg)
+		if !metricFamilyAbsent(t, c, "node_k0s_front_proxy_ca_fingerprint_hash") {
+			t.Fatal("front-proxy CA fingerprint emitted on worker")
+		}
+		testutil.WriteFile(t, cfg.K0sUnitFile, "[Unit]\n")
+		_ = os.Remove(filepath.Join(cfg.HostRoot, "var/lib/k0s/pki/front-proxy-ca.crt"))
+		c = New(cfg)
+		if !metricFamilyAbsent(t, c, "node_k0s_front_proxy_ca_fingerprint_hash") {
+			t.Fatal("front-proxy CA fingerprint emitted when file missing")
+		}
+	})
+}
+
 // pemDaysLeft is the day math on pemMinNotAfter — production stopped
 // carrying it as a helper (collectPKICerts folds (now-min)/86400
 // inline after the cache lookup), so the floor semantics live here:
