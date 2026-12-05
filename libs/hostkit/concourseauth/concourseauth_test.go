@@ -546,6 +546,81 @@ func TestTokenSourceSingleflightCancelAndPanic(t *testing.T) {
 		}
 	})
 
+	t.Run("all_callers_cancel_cancels_mint_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		mintCancelled := make(chan struct{})
+		var calls atomic.Int32
+		ts := NewTokenSource(Config{
+			BaseURL:  "http://atc.example",
+			User:     "u",
+			Password: "p",
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						close(started)
+						<-r.Context().Done()
+						close(mintCancelled)
+						return nil, r.Context().Err()
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-after-cancel","expires_in":3600}`)),
+						Request:    r,
+					}, nil
+				}),
+			},
+		})
+
+		c1, cancel1 := context.WithCancel(t.Context())
+		c2, cancel2 := context.WithCancel(t.Context())
+		errCh1 := make(chan error, 1)
+		errCh2 := make(chan error, 1)
+
+		go func() {
+			req, _ := http.NewRequestWithContext(c1, http.MethodGet, "http://atc.example/x", nil)
+			_, err := ts.Authorize(c1, req)
+			errCh1 <- err
+		}()
+		<-started
+		go func() {
+			req, _ := http.NewRequestWithContext(c2, http.MethodGet, "http://atc.example/x", nil)
+			_, err := ts.Authorize(c2, req)
+			errCh2 <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		// Cancel caller 1: mint stays alive while caller 2 still waits.
+		cancel1()
+		if err := <-errCh1; !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err=%v, want context.Canceled", err)
+		}
+		select {
+		case <-mintCancelled:
+			t.Fatal("mint cancelled prematurely while caller 2 was still waiting")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Cancel caller 2 (last waiter): mint HTTP request must cancel promptly.
+		cancel2()
+		if err := <-errCh2; !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 2 err=%v, want context.Canceled", err)
+		}
+		select {
+		case <-mintCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("background mint request did not cancel after all callers cancelled")
+		}
+
+		// Subsequent caller starts a fresh mint and succeeds.
+		req3, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://atc.example/x", nil)
+		tok, err := ts.Authorize(t.Context(), req3)
+		if err != nil || tok != "recovered-after-cancel" {
+			t.Fatalf("post-cancel Authorize = (%q, %v), want recovered-after-cancel", tok, err)
+		}
+	})
+
 	t.Run("mint_panic_recovers_and_unblocks", func(t *testing.T) {
 		t.Parallel()
 		started := make(chan struct{})

@@ -592,8 +592,43 @@ func TestStripURLError(t *testing.T) {
 	if !errors.Is(got, inner) {
 		t.Fatalf("StripURLError = %v, want %v", got, inner)
 	}
-	if strings.Contains(got.Error(), "secret") || strings.Contains(got.Error(), "pass") {
-		t.Fatalf("StripURLError leaked credentials: %v", got)
+	if !strings.HasPrefix(got.Error(), "wrapped: ") {
+		t.Fatalf("StripURLError dropped outer wrapper context: %q", got.Error())
+	}
+	if got.Error() != "wrapped: dial tcp: connection refused" {
+		t.Fatalf("StripURLError = %q, want %q", got.Error(), "wrapped: dial tcp: connection refused")
+	}
+	var leakedUE *url.Error
+	if errors.As(got, &leakedUE) {
+		t.Fatalf("StripURLError retained *url.Error in unwrap chain: %v", leakedUE)
+	}
+	if strings.Contains(got.Error(), "secret") || strings.Contains(got.Error(), "pass") || strings.Contains(got.Error(), "atc.internal") {
+		t.Fatalf("StripURLError leaked credentials/URL: %v", got)
+	}
+
+	multiWrapped := fmt.Errorf("sync failed: %w", fmt.Errorf("call webhook: %w", uerr))
+	gotMulti := StripURLError(multiWrapped)
+	if !errors.Is(gotMulti, inner) {
+		t.Fatalf("StripURLError(multiWrapped) lost inner: %v", gotMulti)
+	}
+	if errors.As(gotMulti, &leakedUE) {
+		t.Fatalf("StripURLError(multiWrapped) retained *url.Error: %v", leakedUE)
+	}
+	if gotMulti.Error() != "sync failed: call webhook: dial tcp: connection refused" {
+		t.Fatalf("StripURLError(multiWrapped) = %q", gotMulti.Error())
+	}
+
+	otherErr := errors.New("secondary failure")
+	joined := errors.Join(otherErr, fmt.Errorf("fetch token: %w", uerr))
+	gotJoined := StripURLError(joined)
+	if !errors.Is(gotJoined, otherErr) || !errors.Is(gotJoined, inner) {
+		t.Fatalf("StripURLError(joined) lost causes: %v", gotJoined)
+	}
+	if errors.As(gotJoined, &leakedUE) {
+		t.Fatalf("StripURLError(joined) retained *url.Error: %v", leakedUE)
+	}
+	if strings.Contains(gotJoined.Error(), "secret") || !strings.Contains(gotJoined.Error(), "fetch token: ") || !strings.Contains(gotJoined.Error(), "secondary failure") {
+		t.Fatalf("StripURLError(joined) unexpected string: %q", gotJoined.Error())
 	}
 	nilInner := &url.Error{Op: "Get", URL: "https://user:pass@atc.internal/?token=secret"}
 	if gotNil := StripURLError(nilInner); gotNil == nil || strings.Contains(gotNil.Error(), "secret") {
@@ -626,6 +661,27 @@ func TestStripURLError(t *testing.T) {
 	}
 	if gotNestedNil := StripURLError(nestedNil); gotNestedNil == nil || strings.Contains(gotNestedNil.Error(), "secret") {
 		t.Fatalf("StripURLError(nestedNil) = %v", gotNestedNil)
+	}
+}
+
+func TestWebhookOpts(t *testing.T) {
+	opts := WebhookOpts()
+	if opts.ReadHeaderTimeout != 5*time.Second ||
+		opts.ReadTimeout != 15*time.Second ||
+		opts.WriteTimeout != 15*time.Second ||
+		opts.IdleTimeout != 60*time.Second {
+		t.Fatalf("WebhookOpts() = %+v, want 5s/15s/15s/60s", opts)
+	}
+	srv, err := New("127.0.0.1:0", http.NotFoundHandler(), opts)
+	if err != nil {
+		t.Fatalf("New(..., WebhookOpts()): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.srv.ReadHeaderTimeout != 5*time.Second ||
+		srv.srv.ReadTimeout != 15*time.Second ||
+		srv.srv.WriteTimeout != 15*time.Second ||
+		srv.srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("server timeouts = (%v, %v, %v, %v)", srv.srv.ReadHeaderTimeout, srv.srv.ReadTimeout, srv.srv.WriteTimeout, srv.srv.IdleTimeout)
 	}
 }
 

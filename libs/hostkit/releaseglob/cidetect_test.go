@@ -170,6 +170,12 @@ func TestResolveAffected(t *testing.T) {
 			wantVuln:   []string{"libs/hostkit", "apps/fence-agents", "apps/holmesgpt-bridge", "apps/node-automation-controller", "apps/node-host-agent", "apps/webhook-dispatcher"},
 		},
 		{
+			name:       "unconsumed hostkit subpackages scan only hostkit",
+			changed:    []string{"libs/hostkit/fenceprobe/contabo.go", "libs/hostkit/poolx/poolx.go", "libs/hostkit/k8sname/k8sname.go"},
+			wantMatrix: `{"app":[]}`,
+			wantVuln:   []string{"libs/hostkit"},
+		},
+		{
 			name:       "test-only hostkit package releaseglob scans only hostkit",
 			changed:    []string{"libs/hostkit/releaseglob/cidetect.go"},
 			wantMatrix: `{"app":[]}`,

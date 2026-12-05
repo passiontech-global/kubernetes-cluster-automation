@@ -75,6 +75,18 @@ type Opts struct {
 	BaseContext func(net.Listener) context.Context
 }
 
+// WebhookOpts returns an Opts preset for webhook HTTP listeners exposed to
+// cluster or external callers, setting explicit header, read, write, and
+// keep-alive idle timeouts to mitigate slow-drip request/response DoS.
+func WebhookOpts() Opts {
+	return Opts{
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       DefaultIdleTimeout,
+	}
+}
+
 // Server is a bound, not-yet-serving HTTP server.
 type Server struct {
 	// mu guards ln and closed: Close/Shutdown nil the listener out
@@ -355,20 +367,98 @@ func Timeout(h http.Handler, dt time.Duration, msg string) http.Handler {
 	return http.TimeoutHandler(h, dt, msg)
 }
 
-// StripURLError unwraps *url.Error — it embeds the full request URL,
-// which can leak basic-auth userinfo or credential-bearing query
-// parameters into error logs. Multi-layer wrapped *url.Error values are
-// unwrapped iteratively. Non-*url.Error errors pass through unchanged.
+// StripURLError removes *url.Error values from err's string and unwrap chain —
+// *url.Error embeds the full request URL, which can leak basic-auth userinfo
+// or credential-bearing query parameters into error logs — while preserving
+// outer error wrapper context (such as fmt.Errorf("context: %w", urlErr)) and
+// inner non-URL causes. Multi-layer wrapped and joined *url.Error values are
+// stripped recursively. Errors containing no *url.Error pass through unchanged.
 func StripURLError(err error) error {
-	for range 16 {
+	if err == nil {
+		return nil
+	}
+	var probe *url.Error
+	if !errors.As(err, &probe) {
+		return err
+	}
+	return stripURLError(err, 0)
+}
+
+type strippedURLError struct {
+	msg string
+	err error
+}
+
+func (e *strippedURLError) Error() string { return e.msg }
+func (e *strippedURLError) Unwrap() error { return e.err }
+
+type joinedStrippedURLError struct {
+	msg  string
+	errs []error
+}
+
+func (e *joinedStrippedURLError) Error() string   { return e.msg }
+func (e *joinedStrippedURLError) Unwrap() []error { return e.errs }
+
+func stripURLError(err error, depth int) error {
+	const maxStripDepth = 32
+	if err == nil {
+		return nil
+	}
+	if depth >= maxStripDepth {
 		var ue *url.Error
-		if !errors.As(err, &ue) {
-			break
+		if errors.As(err, &ue) {
+			return errors.New("http request failed")
 		}
+		return err
+	}
+	if ue, ok := err.(*url.Error); ok { //nolint:errorlint // Check this node directly so outer wrappers preserve context.
 		if ue.Err == nil {
 			return errors.New("http request failed")
 		}
-		err = ue.Err
+		return stripURLError(ue.Err, depth+1)
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		inner := u.Unwrap()
+		if inner != nil {
+			stripped := stripURLError(inner, depth+1)
+			var check *url.Error
+			if errors.As(err, &check) {
+				// Defensive: if err itself matched *url.Error via custom As(), fall through below.
+				if !errors.As(stripped, &check) {
+					msg := err.Error()
+					if innerMsg := inner.Error(); innerMsg != "" {
+						msg = strings.ReplaceAll(msg, innerMsg, stripped.Error())
+					}
+					return &strippedURLError{msg: msg, err: stripped}
+				}
+			} else {
+				return err
+			}
+		}
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		children := u.Unwrap()
+		msg := err.Error()
+		stripped := make([]error, 0, len(children))
+		for _, c := range children {
+			if c == nil {
+				continue
+			}
+			sc := stripURLError(c, depth+1)
+			stripped = append(stripped, sc)
+			if cm := c.Error(); cm != "" {
+				msg = strings.ReplaceAll(msg, cm, sc.Error())
+			}
+		}
+		return &joinedStrippedURLError{msg: msg, errs: stripped}
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err == nil {
+			return errors.New("http request failed")
+		}
+		return stripURLError(ue.Err, depth+1)
 	}
 	return err
 }

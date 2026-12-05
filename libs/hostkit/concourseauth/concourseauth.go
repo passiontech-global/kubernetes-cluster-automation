@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
 
 const (
@@ -104,12 +105,9 @@ type Config struct {
 	Logger     *slog.Logger
 }
 
-type tokenFlight struct {
-	done    chan struct{}
-	token   string
-	expires time.Time
-	basic   bool
-	err     error
+type mintOutcome struct {
+	token string
+	basic bool
 }
 
 // TokenSource manages Concourse ATC credentials with thread-safe
@@ -125,12 +123,13 @@ type TokenSource struct {
 	now         func() time.Time
 	logger      *slog.Logger
 
+	flight ledger.Singleflight[mintOutcome]
+
 	mu           sync.Mutex
 	mode         Mode
 	token        string
 	basicRetryAt time.Time
 	refreshAt    time.Time
-	flight       *tokenFlight
 }
 
 // NewTokenSource constructs a TokenSource for cfg. If HTTPClient is nil,
@@ -263,84 +262,73 @@ func (ts *TokenSource) resolve(ctx context.Context) (token string, basic bool, e
 		ts.mu.Unlock()
 		return tok, false, nil
 	}
-	if ts.flight == nil {
-		f := &tokenFlight{done: make(chan struct{})}
-		ts.flight = f
-		mintCtx, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx), tokenMintTimeout)
-		go ts.runFlight(mintCtx, cancel, f)
-	}
-	f := ts.flight
 	ts.mu.Unlock()
 
-	select {
-	case <-f.done:
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	}
-	if f.err != nil {
-		return "", false, f.err
-	}
-	if f.basic {
-		return "", true, nil
-	}
-	return f.token, false, nil
-}
-
-func (ts *TokenSource) runFlight(mintCtx context.Context, cancel context.CancelFunc, f *tokenFlight) {
-	defer cancel()
-	settled := false
-	defer func() {
-		if r := recover(); r != nil {
-			ts.mu.Lock()
-			if ts.flight == f {
-				ts.flight = nil
-			}
-			if !settled {
-				f.err = fmt.Errorf("concourse token mint panicked: %v", r)
-				close(f.done)
-				settled = true
-			}
+	res, err := ts.flight.Do(ctx, func(flightCtx context.Context) (out mintOutcome, mintErr error) {
+		// Re-check under ts.mu in case an adjacent singleflight completed
+		// between our fast-path unlock and entering Do.
+		ts.mu.Lock()
+		if ts.mode == ModeBasic {
 			ts.mu.Unlock()
-			ts.log().Error("concourse token mint panicked",
-				"concourse_url", ts.safeBaseURL, "panic", r)
+			return mintOutcome{basic: true}, nil
 		}
-	}()
-	token, expires, basic, err := ts.mint(mintCtx)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	if ts.flight == f {
-		ts.flight = nil
-	}
-	if err == nil {
-		if basic {
+		if ts.token != "" && ts.clock().Before(ts.refreshAt) {
+			tok := ts.token
+			ts.mu.Unlock()
+			return mintOutcome{token: tok}, nil
+		}
+		ts.mu.Unlock()
+
+		defer func() {
+			if r := recover(); r != nil {
+				mintErr = fmt.Errorf("concourse token mint panicked: %v", r)
+				ts.log().Error("concourse token mint panicked",
+					"concourse_url", ts.safeBaseURL, "panic", r)
+			}
+		}()
+
+		mintCtx, cancel := context.WithTimeout(flightCtx, tokenMintTimeout)
+		defer cancel()
+
+		tok, expires, isBasic, err := ts.mint(mintCtx)
+		if err != nil {
+			return mintOutcome{}, err
+		}
+
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		if isBasic {
 			if ts.mode == ModeBearer {
 				// Bearer succeeded earlier; 404/405 on both token endpoints
 				// during an ATC rollout is transient — never downgrade.
-				basic = false
-				err = errors.New("concourse token endpoints unavailable (404/405) in bearer mode")
 				ts.log().Warn("token endpoints returned 404/405 in bearer mode — keeping bearer auth",
 					"concourse_url", ts.safeBaseURL)
-			} else {
-				ts.mode = ModeBasic
+				return mintOutcome{}, errors.New("concourse token endpoints unavailable (404/405) in bearer mode")
 			}
-		} else {
-			ts.mode = ModeBearer
-			ts.token = token
-			ts.basicRetryAt = time.Time{}
-			margin := tokenRefreshMargin
-			if half := expires.Sub(ts.clock()) / 2; half < margin {
-				if half < 0 {
-					half = 0
-				}
-				margin = half
-			}
-			ts.refreshAt = expires.Add(-margin)
+			ts.mode = ModeBasic
+			return mintOutcome{basic: true}, nil
 		}
+
+		ts.mode = ModeBearer
+		ts.token = tok
+		ts.basicRetryAt = time.Time{}
+		margin := tokenRefreshMargin
+		if half := expires.Sub(ts.clock()) / 2; half < margin {
+			if half < 0 {
+				half = 0
+			}
+			margin = half
+		}
+		ts.refreshAt = expires.Add(-margin)
+		return mintOutcome{token: tok}, nil
+	})
+	if err != nil {
+		return "", false, err
 	}
-	f.token, f.expires, f.basic, f.err = token, expires, basic, err
-	close(f.done)
-	settled = true
+	if res.basic {
+		return "", true, nil
+	}
+	return res.token, false, nil
 }
 
 func (ts *TokenSource) mint(ctx context.Context) (string, time.Time, bool, error) {
