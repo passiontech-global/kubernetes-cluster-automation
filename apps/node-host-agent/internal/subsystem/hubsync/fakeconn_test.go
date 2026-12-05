@@ -86,6 +86,13 @@ func (f *fakeConn) fileContent(p string) ([]byte, bool) {
 // unshq strips the single quotes shq adds (test paths never carry quotes).
 func unshq(s string) string { return strings.Trim(s, "'") }
 
+func unshqShell(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return "", false
+	}
+	return strings.ReplaceAll(s[1:len(s)-1], `'\''`, `'`), true
+}
+
 func (f *fakeConn) Run(_ context.Context, cmd string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -188,6 +195,27 @@ func (f *fakeConn) Run(_ context.Context, cmd string) (string, error) {
 		}
 		slices.Sort(ns)
 		return strings.Join(ns, "\n"), nil
+	case strings.HasPrefix(exec, "sh -c "):
+		inner, ok := unshqShell(strings.TrimPrefix(exec, "sh -c "))
+		if !ok {
+			return "", nil
+		}
+		if strings.Contains(inner, "cp -pf ") && strings.Contains(inner, " && mv -f ") {
+			_, afterCp, _ := strings.Cut(inner, "cp -pf ")
+			srcTok, _, _ := strings.Cut(afterCp, " ")
+			_, afterMv, _ := strings.Cut(inner, "mv -f \"$tmp\" ")
+			dstTok := strings.Fields(afterMv)[0]
+			src := unshq(srcTok)
+			dst := unshq(dstTok)
+			if b, ok := f.files[src]; ok {
+				f.files[dst] = append([]byte(nil), b...)
+			}
+		} else if strings.Contains(inner, "date -u +%s > ") && strings.Contains(inner, "mv -f ") {
+			_, afterMv, _ := strings.Cut(inner, "mv -f \"$tmp\" ")
+			dst := unshq(strings.Fields(afterMv)[0])
+			f.files[dst] = []byte("1700000000\n")
+		}
+		return "", nil
 	case strings.HasPrefix(exec, "rm -f "):
 		rest := strings.TrimPrefix(exec, "rm -f ")
 		for _, tok := range splitQuotedArgs(rest) {

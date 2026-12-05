@@ -40,10 +40,28 @@ const (
 	breakerResetAnnotationKey  = "hubsync.node-ops.io/rollout-breaker-reset"
 )
 
+var errCanaryAborted = errors.New("canary verification aborted")
+
 const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); printf '%s\n' "$code"`
 
 func journalProbeScript(svc string) string {
+	return journalProbeScriptSince(svc, "")
+}
+
+func journalProbeScriptSince(svc, preSyncEpoch string) string {
 	qSvc := fsx.ShellQuote(svc)
+	if sinceEpoch := strings.TrimSpace(preSyncEpoch); sinceEpoch != "" {
+		if n, err := strconv.ParseInt(sinceEpoch, 10, 64); err == nil && n > 0 {
+			qSince := fsx.ShellQuote("@" + strconv.FormatInt(n, 10))
+			return fmt.Sprintf(
+				`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
+					`{ if [ -n "$inv" ] && [ "$inv" != "00000000000000000000000000000000" ]; then `+
+					`journalctl -u %s _SYSTEMD_INVOCATION_ID="$inv" --since %s --no-pager; `+
+					`else journalctl -u %s --since %s --no-pager; fi; } | `+
+					`grep -E 'panic:|fatal error:|level=FATAL|"level":"FATAL"|status=1/FAILURE|level=ERROR|"level":"ERROR"| ERROR |hostconfig: cycle done|starting node-host-agent' || true`,
+				qSvc, qSvc, qSince, qSvc, qSince)
+		}
+	}
 	return fmt.Sprintf(
 		`inv=$(systemctl show -p InvocationID --value %s 2>/dev/null || true); `+
 			`{ if [ -n "$inv" ] && [ "$inv" != "00000000000000000000000000000000" ]; then `+
@@ -66,6 +84,7 @@ func cleanInvocationID(raw string) string {
 type canaryVerifyExpect struct {
 	restarted           bool
 	preSoakInvocationID string
+	preSyncEpoch        string
 	localSum            string
 	remoteBinary        string
 }
@@ -234,13 +253,16 @@ func localVarsFingerprint(varsDir, certsDir string) string {
 
 func (s *Syncer) verifyCanary(ctx context.Context, t Target, out syncOutcome, localSum string) error {
 	if err := s.cfg.SleepFn(ctx, s.cfg.CanarySoak); err != nil {
+		if ctx.Err() != nil || !s.leaseHeld() {
+			return fmt.Errorf("%w: canary soak interrupted: %w", errCanaryAborted, err)
+		}
 		return fmt.Errorf("canary soak interrupted: %w", err)
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return fmt.Errorf("%w: %w", errCanaryAborted, ctx.Err())
 	}
 	if !s.leaseHeld() {
-		return errors.New("lease lost during canary soak")
+		return fmt.Errorf("%w: lease lost during canary soak", errCanaryAborted)
 	}
 
 	vctx, cancel := context.WithTimeout(ctx, defaultCanaryVerifyTimeout)
@@ -249,21 +271,36 @@ func (s *Syncer) verifyCanary(ctx context.Context, t Target, out syncOutcome, lo
 	// Fresh SSH dial proves host networking/routing survived restart.
 	conn, err := s.dialer.Dial(vctx, t)
 	if err != nil {
+		if ctx.Err() != nil || !s.leaseHeld() {
+			return fmt.Errorf("%w: canary fresh SSH dial aborted: %w", errCanaryAborted, err)
+		}
 		return fmt.Errorf("canary fresh SSH dial failed: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errCanaryAborted, ctx.Err())
+	}
+	if !s.leaseHeld() {
+		return fmt.Errorf("%w: lease lost before canary verify", errCanaryAborted)
+	}
 
 	svc := unitName(s.cfg.UnitPath)
 	hostconfigEnabled := out.hostconfigEnabled
 	if envOut, envErr := conn.Run(vctx, "systemctl show -p Environment --value "+fsx.ShellQuote(svc)); envErr == nil && strings.TrimSpace(envOut) != "" {
 		hostconfigEnabled = resolveHostconfigFromEnv(hostconfigEnabled, envOut)
 	}
-	return verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true, canaryVerifyExpect{
+	verr := verifyTargetOnConn(vctx, conn, svc, hostconfigEnabled, true, canaryVerifyExpect{
 		restarted:           out.restarted,
 		preSoakInvocationID: out.invocationID,
+		preSyncEpoch:        out.preSyncEpoch,
 		localSum:            localSum,
 		remoteBinary:        s.cfg.RemoteBinary,
 	})
+	if verr != nil && (ctx.Err() != nil || !s.leaseHeld()) {
+		return fmt.Errorf("%w: %w", errCanaryAborted, verr)
+	}
+	return verr
 }
 
 func resolveHostconfigFromEnv(fallback bool, envOut string) bool {
@@ -348,7 +385,11 @@ func verifyTargetOnConn(ctx context.Context, conn Conn, svc string, hostconfigEn
 		return fmt.Errorf("canary /readyz HTTP %q, want 200", code)
 	}
 
-	journalOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(journalProbeScript(svc)))
+	sinceEpoch := ""
+	if !expect.restarted {
+		sinceEpoch = expect.preSyncEpoch
+	}
+	journalOut, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(journalProbeScriptSince(svc, sinceEpoch)))
 	if err != nil {
 		return fmt.Errorf("canary journal probe failed: %w", err)
 	}
@@ -489,9 +530,15 @@ func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string) 
 }
 
 func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string) error {
+	if ctx.Err() != nil || !s.leaseHeld() {
+		return fmt.Errorf("%w: refusing rollout breaker update without active lease", errCanaryAborted)
+	}
 	s.lease.opMu.Lock()
 	defer s.lease.opMu.Unlock()
 
+	if ctx.Err() != nil || !s.leaseHeld() {
+		return fmt.Errorf("%w: refusing rollout breaker update without active lease", errCanaryAborted)
+	}
 	s.rolloutHalted.WithLabelValues(localSum).Set(1)
 	const maxRetries = 5
 	for range maxRetries {

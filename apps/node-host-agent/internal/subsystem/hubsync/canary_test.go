@@ -465,6 +465,10 @@ exit 0`)
 		if err := os.WriteFile(stamp, []byte("stale"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		armedMarker := fakeBin + ".rollback-armed"
+		if err := os.WriteFile(armedMarker, []byte(fmt.Sprintf("%d\n", time.Now().UTC().Unix())), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
 		if err != nil {
 			t.Fatal(err)
@@ -481,6 +485,9 @@ exit 0`)
 		}
 		if _, err := os.Stat(stamp); err != nil {
 			t.Fatalf("ExecStartPost did not create readiness stamp: %v", err)
+		}
+		if _, err := os.Stat(armedMarker); !os.IsNotExist(err) {
+			t.Fatalf("ExecStartPost did not disarm rollback marker %s: err=%v", armedMarker, err)
 		}
 		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "success"); err != nil {
 			t.Fatalf("ExecStopPost failed: %v", err)
@@ -499,6 +506,10 @@ exit 0`)
 		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		armedMarker := fakeBin + ".rollback-armed"
+		if err := os.WriteFile(armedMarker, []byte(fmt.Sprintf("%d\n", time.Now().UTC().Unix())), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
 		if err != nil {
 			t.Fatal(err)
@@ -514,6 +525,9 @@ exit 0`)
 		got, _ := os.ReadFile(fakeBin)
 		if string(got) != "old-good-bin" {
 			t.Fatalf("immediate startup crash did not restore .prev: got %q", string(got))
+		}
+		if _, err := os.Stat(armedMarker); !os.IsNotExist(err) {
+			t.Fatalf("rollback did not consume marker %s: err=%v", armedMarker, err)
 		}
 		// Re-running ExecStopPost when bin == prev must be a no-op (no infinite loop).
 		if err := os.WriteFile(fakeBin+".sentinel", []byte("keep"), 0o644); err != nil {
@@ -536,6 +550,10 @@ esac`)
 		if err := os.WriteFile(prevBin, []byte("old-good-bin"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		armedMarker := fakeBin + ".rollback-armed"
+		if err := os.WriteFile(armedMarker, []byte(fmt.Sprintf("%d\n", time.Now().UTC().Unix())), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
 		if err != nil {
 			t.Fatal(err)
@@ -556,6 +574,54 @@ esac`)
 		got, _ := os.ReadFile(fakeBin)
 		if string(got) != "old-good-bin" {
 			t.Fatalf("hung /readyz did not restore .prev: got %q", string(got))
+		}
+	})
+
+	t.Run("missing_rollback_armed_marker_blocks_stale_prev_downgrade", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, "exit 7")
+		if err := os.WriteFile(fakeBin, []byte("current-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("very-old-stale-prev"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "current-good-bin" {
+			t.Fatalf("missing rollback-armed marker still downgraded to stale .prev: got %q", string(got))
+		}
+	})
+
+	t.Run("expired_rollback_armed_marker_blocks_stale_prev_downgrade", func(t *testing.T) {
+		binDir, fakeBin, prevBin, stamp := setupFakeBin(t, "exit 7")
+		if err := os.WriteFile(fakeBin, []byte("current-good-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prevBin, []byte("very-old-stale-prev"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		staleEpoch := time.Now().UTC().Add(-20 * time.Minute).Unix()
+		if err := os.WriteFile(fakeBin+".rollback-armed", []byte(fmt.Sprintf("%d\n", staleEpoch)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, err := systemdUnit(Target{Name: "ctrl-01"}, fakeBin, "/etc/vars", "/etc/certs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if err := runExtractedUnitHook(t, extractUnitExecCmd(t, u, "ExecStopPost"), pathEnv, stamp, "exit-code"); err != nil {
+			t.Fatalf("ExecStopPost failed: %v", err)
+		}
+		got, _ := os.ReadFile(fakeBin)
+		if string(got) != "current-good-bin" {
+			t.Fatalf("expired rollback-armed marker downgraded to stale .prev: got %q", string(got))
 		}
 	})
 
@@ -1217,7 +1283,12 @@ func TestCanaryPreUploadTransientErrorAfterUpgradeDoesNotTripBreaker(t *testing.
 	}
 }
 
-func TestCanarySkippedAPILBUpdatesLastVarsFPWhenTailConverges(t *testing.T) {
+// TestCanarySkippedAPILBHaltsRolloutWhenDriftPending verifies locked BUG-03
+// fail-closed behavior: when Canary-1 (api-lb) is skipped due to missing guard
+// credentials while vars/binary drift is pending, targets 2..N are halted for
+// the cycle (without tripping the persistent breaker) and only converge once the
+// guard secret returns and Canary-1 completes verification.
+func TestCanarySkippedAPILBHaltsRolloutWhenDriftPending(t *testing.T) {
 	varsDir := t.TempDir()
 	for k, v := range map[string]string{
 		"defaults.yaml": "interdc_ssh_default_user: root\n",
@@ -1238,8 +1309,9 @@ func TestCanarySkippedAPILBUpdatesLastVarsFPWhenTailConverges(t *testing.T) {
 		dialer.conns[ip] = fc
 	}
 
-	// Start with guard secret present for Cycle 1.
+	// Cycle 1: guard secret present, baseline converges cleanly.
 	cs := newClientsetWithSecret()
+	reg := prometheus.NewRegistry()
 	cfg := testConfig(t, cs, dialer, binBytes)
 	cfg.VarsDir = varsDir
 	cfg.CanaryMode = envx.ModeOn
@@ -1248,13 +1320,14 @@ func TestCanarySkippedAPILBUpdatesLastVarsFPWhenTailConverges(t *testing.T) {
 		soaks++
 		return nil
 	}
-	s, err := New(cfg, nil)
+	s, err := New(cfg, reg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	holdLease(s)
 	s.Cycle(context.Background())
 	soaks = 0
+	prevFP := s.lastVarsFP
 
 	// Vars change, and guard secret disappears so api-lb canary is skipped (!guardOK).
 	if err := os.WriteFile(filepath.Join(varsDir, "defaults.yaml"), []byte("interdc_ssh_default_user: root\n# v2\n"), 0o644); err != nil {
@@ -1264,24 +1337,39 @@ func TestCanarySkippedAPILBUpdatesLastVarsFPWhenTailConverges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cycle 2: api-lb skipped, ctrl-01 tail converges + soaks once, and lastVarsFP updates.
+	// Cycle 2: api-lb skipped -> fail-closed halt! ctrl-01 tail must NOT receive v2 vars or soak,
+	// lastVarsFP must stay at Cycle 1's value, and persistent breaker must NOT trip.
 	s.Cycle(context.Background())
-	if soaks != 1 {
-		t.Fatalf("Cycle 2 soaks=%d want 1 (ctrl-01 InterDC tail)", soaks)
+	if soaks != 0 {
+		t.Fatalf("Cycle 2 soaks=%d want 0 (tail halted fail-closed)", soaks)
+	}
+	if got, _ := dialer.conns["10.0.3.2"].fileContent("/etc/node-host-agent/vars/defaults.yaml"); strings.Contains(string(got), "# v2") {
+		t.Fatalf("ctrl-01 tail received drifted vars despite skipped Canary-1: %q", string(got))
+	}
+	if s.lastVarsFP != prevFP {
+		t.Fatalf("lastVarsFP mutated during halted Cycle 2: got %q want %q", s.lastVarsFP, prevFP)
+	}
+	halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+	if halted[labelKey("sha256", sha256Hex(binBytes))] != 0 {
+		t.Fatalf("skipped canary falsely tripped persistent rollout_halted: %v", halted)
+	}
+
+	// Cycle 3: guard secret restored -> Canary-1 converges & verifies, ctrl-01 tail converges, lastVarsFP updates.
+	sec := newClientsetWithSecret()
+	guardSec, err := sec.CoreV1().Secrets(s.cfg.SecretNamespace).Get(context.Background(), s.cfg.SecretName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Secrets(s.cfg.SecretNamespace).Create(context.Background(), guardSec, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Cycle(context.Background())
+	if got, _ := dialer.conns["10.0.3.2"].fileContent("/etc/node-host-agent/vars/defaults.yaml"); !strings.Contains(string(got), "# v2") {
+		t.Fatalf("ctrl-01 tail did not receive v2 vars after guard recovery: %q", string(got))
 	}
 	wantFP := localVarsFingerprint(varsDir, s.cfg.NebulaCertsDir)
 	if s.lastVarsFP != wantFP {
-		t.Fatalf("lastVarsFP=%q want %q after tail converged", s.lastVarsFP, wantFP)
-	}
-	if s.lastConvergedSum != sha256Hex(binBytes) {
-		t.Fatalf("lastConvergedSum=%q want %q after tail converged", s.lastConvergedSum, sha256Hex(binBytes))
-	}
-
-	// Cycle 3: guard secret still absent, vars unchanged -> must NOT re-soak ctrl-01!
-	soaks = 0
-	s.Cycle(context.Background())
-	if soaks != 0 {
-		t.Fatalf("Cycle 3 re-soaked ctrl-01 (%d times) because lastVarsFP stayed stale", soaks)
+		t.Fatalf("lastVarsFP=%q want %q after recovery", s.lastVarsFP, wantFP)
 	}
 }
 
@@ -1574,5 +1662,300 @@ func TestVerifyCanaryJournalJSONAndLogfmt(t *testing.T) {
 				t.Fatalf("unexpected error: %v for %q", err, tc.journal)
 			}
 		})
+	}
+}
+
+func TestCanarySkippedAPILBSteadyStateConvergesTail(t *testing.T) {
+	varsDir := t.TempDir()
+	for k, v := range map[string]string{
+		"defaults.yaml": "interdc_ssh_default_user: root\n",
+		"cluster.yaml": "node_exporter_extra_hosts: []\n" +
+			"api_lb_guard_vms:\n  - name: api-lb\n    ip: \"10.0.3.1\"\n    hubsync_canary: true\n",
+		"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.3.2\"\n  agent: false\n",
+	} {
+		if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	binBytes := []byte("steady-bin")
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.3.1", "10.0.3.2"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+
+	cs := newClientsetWithSecret()
+	reg := prometheus.NewRegistry()
+	cfg := testConfig(t, cs, dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+	s, err := New(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	// Delete guard secret while NO binary/vars drift exists (!driftPending).
+	if err := cs.CoreV1().Secrets(s.cfg.SecretNamespace).Delete(context.Background(), s.cfg.SecretName, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Cycle(context.Background())
+
+	cycles := gatherVec(t, reg, "node_host_agent_hubsync_cycles_total")
+	if cycles[labelKey("target", "ctrl-01", "result", "ok")] != 2 {
+		t.Fatalf("steady-state skipped canary blocked tail converge: %v", cycles)
+	}
+}
+
+func TestCanaryPreSyncDialFailureWithDriftHaltsTailWithoutBreaker(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	cs := newClientsetWithSecret()
+	binV1 := []byte("good-v1")
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+		dialer.conns[ip] = fc
+	}
+	cfg := testConfig(t, cs, dialer, binV1)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+	reg := prometheus.NewRegistry()
+	s, err := New(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	binV2 := []byte("bad-or-new-v2")
+	if err := os.WriteFile(s.cfg.LocalBinary, binV2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dialer.err = map[string]error{"10.0.1.1": errors.New("ssh dial timeout")}
+	s.Cycle(context.Background())
+
+	// Tail targets 10.0.1.2 and 10.0.1.3 MUST still run binV1 (never updated with v2!).
+	for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+		cur, _ := dialer.conns[ip].fileContent("/usr/local/bin/node-host-agent")
+		if string(cur) != "good-v1" {
+			t.Fatalf("target %s received %q despite Canary-1 pre-sync dial timeout", ip, string(cur))
+		}
+	}
+	halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+	if halted[labelKey("sha256", sha256Hex(binV2))] != 0 {
+		t.Fatalf("pre-sync dial timeout tripped rollout_halted: %v", halted)
+	}
+}
+
+func TestCanaryInterDCTailSoaksOnBinaryUpdate(t *testing.T) {
+	varsDir := t.TempDir()
+	for k, v := range map[string]string{
+		"defaults.yaml": "interdc_ssh_default_user: root\n",
+		"cluster.yaml": "node_exporter_extra_hosts: []\n" +
+			"api_lb_guard_vms:\n  - name: api-lb\n    ip: \"10.0.3.1\"\n    hubsync_canary: true\n",
+		"interdc_nodes.yaml": "ctrl-01:\n  ip: \"10.0.3.2\"\n  agent: false\n",
+	} {
+		if err := os.WriteFile(filepath.Join(varsDir, k), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	binV1 := []byte("v1-bin")
+	dialer := newFakeDialer()
+	for _, ip := range []string{"10.0.3.1", "10.0.3.2"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `{"msg":"hostconfig: cycle done","errors":0}`)
+		dialer.conns[ip] = fc
+	}
+	cs := newClientsetWithSecret()
+	cfg := testConfig(t, cs, dialer, binV1)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	var soaks int
+	cfg.SleepFn = func(context.Context, time.Duration) error {
+		soaks++
+		return nil
+	}
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	// Upgrade binary only (varsFP unchanged) -> api-lb soaks once, then first InterDC target (ctrl-01) must ALSO soak!
+	soaks = 0
+	if err := os.WriteFile(s.cfg.LocalBinary, []byte("v2-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.Cycle(context.Background())
+	if soaks != 2 {
+		t.Fatalf("soaks=%d want 2 (1 non-InterDC Canary-1 + 1 InterDC tail ctrl-01 on binary update)", soaks)
+	}
+}
+
+func TestCanaryContextCancelOrLeaseLossAbortsWithoutTrippingBreaker(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancelCtx bool
+		dropLease bool
+	}{
+		{name: "context_canceled_during_soak", cancelCtx: true},
+		{name: "lease_lapsed_during_soak", dropLease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			varsDir := makeCanaryVarsDir(t, false)
+			binBytes := []byte("v2-bin")
+			sum := sha256Hex(binBytes)
+			dialer := newFakeDialer()
+			for _, ip := range []string{"10.0.1.1", "10.0.1.2"} {
+				fc := newFakeConn()
+				fc.seedFile("/usr/local/bin/node-host-agent", []byte("v1-bin"))
+				installCanaryVerifyHook(fc, "active\n", "200\n", `{"msg":"hostconfig: cycle done","errors":0}`)
+				dialer.conns[ip] = fc
+			}
+			cs := newClientsetWithSecret()
+			reg := prometheus.NewRegistry()
+			cfg := testConfig(t, cs, dialer, binBytes)
+			cfg.VarsDir = varsDir
+			cfg.CanaryMode = envx.ModeOn
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var s *Syncer
+			cfg.SleepFn = func(sctx context.Context, _ time.Duration) error {
+				if tc.cancelCtx {
+					cancel()
+					return sctx.Err()
+				}
+				if tc.dropLease {
+					s.mu.Lock()
+					s.held = false
+					s.leaseExpiresAt = time.Time{}
+					s.mu.Unlock()
+				}
+				return nil
+			}
+			var err error
+			s, err = New(cfg, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdLease(s)
+			s.Cycle(ctx)
+
+			halted := gatherVec(t, reg, "node_host_agent_hubsync_rollout_halted")
+			if halted[labelKey("sha256", sum)] != 0 {
+				t.Fatalf("rollout_halted=%v want 0 on %s", halted, tc.name)
+			}
+			cycles := gatherVec(t, reg, "node_host_agent_hubsync_cycles_total")
+			if cycles[labelKey("target", "all", "result", "rollout_halted")] != 0 {
+				t.Fatalf("all/rollout_halted incremented on %s: %v", tc.name, cycles)
+			}
+			leaseObj, err := cs.CoordinationV1().Leases("node-ops").Get(context.Background(), "node-host-agent-hubsync", metav1.GetOptions{})
+			if err == nil && leaseObj.Annotations[breakerAnnotationKey] != "" {
+				t.Fatalf("Lease mutated with breaker annotation on %s: %v", tc.name, leaseObj.Annotations)
+			}
+		})
+	}
+}
+
+func TestCanaryNonRestartedVarsSyncCapturesPreSyncEpoch(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	binBytes := []byte("steady-bin")
+	dialer := newFakeDialer()
+	var seenJournalCmd atomic.Value
+
+	fc1 := newFakeConn()
+	// Pre-seed binary + unit so only vars update happens without service restart.
+	u, err := systemdUnit(Target{Name: "node-a"}, "/usr/local/bin/node-host-agent", "/etc/node-host-agent/vars", "/etc/node-host-agent/nebula-certs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc1.seedFile("/usr/local/bin/node-host-agent", binBytes)
+	fc1.seedFile("/etc/systemd/system/node-host-agent.service", []byte(u))
+	fc1.runHook = func(cmd string) (string, error) {
+		switch {
+		case strings.TrimSpace(cmd) == "date -u +%s":
+			return "1733400123\n", nil
+		case strings.Contains(cmd, "systemctl is-active"):
+			return "active\n", nil
+		case strings.Contains(cmd, "/readyz"):
+			return "200\n", nil
+		case strings.Contains(cmd, "journalctl"):
+			seenJournalCmd.Store(cmd)
+			return `{"msg":"hostconfig: cycle done","errors":0}`, nil
+		default:
+			fc1.mu.Unlock()
+			defer fc1.mu.Lock()
+			saved := fc1.runHook
+			fc1.runHook = nil
+			out, err := fc1.Run(context.Background(), cmd)
+			fc1.runHook = saved
+			return out, err
+		}
+	}
+	dialer.conns["10.0.1.1"] = fc1
+	for _, ip := range []string{"10.0.1.2", "10.0.1.3"} {
+		fc := newFakeConn()
+		installCanaryVerifyHook(fc, "active\n", "200\n", `{"msg":"hostconfig: cycle done","errors":0}`)
+		dialer.conns[ip] = fc
+	}
+
+	cs := newClientsetWithSecret()
+	cfg := testConfig(t, cs, dialer, binBytes)
+	cfg.VarsDir = varsDir
+	cfg.CanaryMode = envx.ModeOn
+	cfg.SleepFn = func(context.Context, time.Duration) error { return nil }
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLease(s)
+	s.Cycle(context.Background())
+
+	jCmd, _ := seenJournalCmd.Load().(string)
+	if !strings.Contains(jCmd, "--since") || !strings.Contains(jCmd, "@1733400123") {
+		t.Fatalf("expected journal probe to scope with --since '@1733400123', got cmd: %q", jCmd)
+	}
+}
+
+func TestSyncAtomicPrevBackupAndRollbackMarker(t *testing.T) {
+	varsDir := makeCanaryVarsDir(t, false)
+	binV2 := []byte("new-bin-v2")
+	fc := newFakeConn()
+	fc.seedFile("/usr/local/bin/node-host-agent", []byte("old-healthy-v1"))
+	installCanaryVerifyHook(fc, "active\n", "200\n", `msg="hostconfig: cycle done" errors=0`)
+	dialer := newFakeDialer()
+	dialer.conns["10.0.1.1"] = fc
+
+	cfg := testConfig(t, newClientsetWithSecret(), dialer, binV2)
+	cfg.VarsDir = varsDir
+	cfg.RollbackMode = envx.ModeOn
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncTarget(context.Background(), Target{Name: "node-a", IP: "10.0.1.1"}, nil, nil, ""); err != nil {
+		t.Fatalf("syncTarget: %v", err)
+	}
+	prev, ok := fc.fileContent("/usr/local/bin/node-host-agent.prev")
+	if !ok || string(prev) != "old-healthy-v1" {
+		t.Fatalf(".prev=%q ok=%v want old-healthy-v1", string(prev), ok)
+	}
+	marker, ok := fc.fileContent("/usr/local/bin/node-host-agent.rollback-armed")
+	if !ok || strings.TrimSpace(string(marker)) == "" {
+		t.Fatalf(".rollback-armed marker missing or empty: ok=%v data=%q", ok, string(marker))
+	}
+	ops := strings.Join(fc.opsLog(), "\n")
+	if !strings.Contains(ops, "mv -f") || !strings.Contains(ops, ".prev") || !strings.Contains(ops, ".tmp.$$") {
+		t.Fatalf("expected atomic .prev.tmp.$$ backup script in ops:\n%s", ops)
 	}
 }

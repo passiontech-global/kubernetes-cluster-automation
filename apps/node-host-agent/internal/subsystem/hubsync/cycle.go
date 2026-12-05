@@ -5,6 +5,7 @@ package hubsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -144,6 +145,9 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 	}
 	halted, err := s.checkRolloutBreaker(ctx, localSum)
 	if err != nil {
+		if ctx.Err() != nil || !s.leaseHeld() {
+			return
+		}
 		s.cfg.Log.Error("hubsync: rollout circuit breaker check failed — halting converge (fail-closed)",
 			"sha256", localSum, "error", err)
 		s.cycles.WithLabelValues("all", "rollout_halted").Inc()
@@ -166,6 +170,7 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 	}
 	varsFP := localVarsFingerprint(s.cfg.VarsDir, certsDir)
 	varsFPChanged := s.lastVarsFP != "" && s.lastVarsFP != varsFP
+	driftPending := s.lastConvergedSum != localSum || s.lastVarsFP != varsFP
 
 	// Converge Canary-1 target first.
 	canary := ordered[0]
@@ -185,10 +190,24 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 		s.cycles.WithLabelValues(canary.Name, "secret_error").Inc()
 		s.targetUp.WithLabelValues(canary.Name).Set(0)
 		skipped++
+		if driftPending {
+			s.cfg.Log.Error("hubsync: canary target skipped while rollout drift pending — halting targets 2..N for this cycle",
+				"canary", canary.Name, "sha256", localSum, "halted_targets", len(ordered)-1)
+			complete = true
+			return
+		}
 	} else {
 		outcome, cerr := s.syncTargetWithOutcome(ctx, canary, token, ca, localSum)
-		drifted := outcome.binaryUpdated || outcome.varsUpdated || outcome.unitUpdated || outcome.restarted ||
-			outcome.binaryDrifted || outcome.varsDrifted || outcome.unitDrifted
+		if errors.Is(cerr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+			if !s.leaseHeld() {
+				s.cfg.Log.Warn("hubsync: lease lost or lapsed mid-cycle — aborting converge",
+					"done", 0, "remaining", len(ordered))
+			}
+			return
+		}
+		drifted := outcome.binaryUpdated || outcome.varsUpdated || outcome.certsUpdated ||
+			outcome.unitUpdated || outcome.restarted ||
+			outcome.binaryDrifted || outcome.varsDrifted || outcome.certsDrifted || outcome.unitDrifted
 		if cerr != nil {
 			s.cfg.Log.Error("hubsync: canary target converge failed",
 				"target", canary.Name, "ip", canary.IP, "error", cerr)
@@ -197,6 +216,9 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 			failed++
 			if drifted {
 				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+					if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+						return
+					}
 					s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
 						"sha256", localSum, "error", berr)
 				}
@@ -206,13 +228,30 @@ func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target
 				complete = true
 				return
 			}
+			if driftPending {
+				s.cfg.Log.Error("hubsync: canary target pre-sync failed while rollout drift pending — halting targets 2..N for this cycle",
+					"canary", canary.Name, "sha256", localSum, "halted_targets", len(ordered)-1)
+				complete = true
+				return
+			}
 		} else {
-			if outcome.binaryUpdated || outcome.varsUpdated || outcome.unitUpdated || outcome.restarted || varsFPChanged {
+			if outcome.binaryUpdated || outcome.varsUpdated || outcome.certsUpdated ||
+				outcome.unitUpdated || outcome.restarted || varsFPChanged {
 				if verr := s.verifyCanary(ctx, canary, outcome, localSum); verr != nil {
+					if errors.Is(verr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+						if !s.leaseHeld() {
+							s.cfg.Log.Warn("hubsync: lease lost or lapsed during canary soak — aborting converge",
+								"target", canary.Name, "remaining", len(ordered)-1)
+						}
+						return
+					}
 					s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
 						"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
 						"halted_targets", len(ordered)-1, "error", verr)
 					if berr := s.tripRolloutBreaker(ctx, localSum, verr.Error()); berr != nil {
+						if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+							return
+						}
 						s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
 							"sha256", localSum, "error", berr)
 					}
@@ -271,8 +310,25 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 			continue
 		}
 		out, cerr := s.syncAndVerifyTargetWithOutcome(ctx, t, token, ca, localSum, true)
-		if cerr == nil && t.InterDC && !interDCSoaked && (out.certsUpdated || out.varsUpdated || varsFPChanged) {
+		if errors.Is(cerr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+			if !s.leaseHeld() {
+				s.cfg.Log.Warn("hubsync: lease lost or lapsed mid-cycle — "+
+					"aborting converge", "done", i+1, "remaining",
+					len(targets)-i)
+			}
+			return
+		}
+		if cerr == nil && t.InterDC && !interDCSoaked &&
+			(out.binaryUpdated || out.unitUpdated || out.restarted || out.certsUpdated || out.varsUpdated || varsFPChanged) {
 			if verr := s.verifyCanary(ctx, t, out, localSum); verr != nil {
+				if errors.Is(verr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+					if !s.leaseHeld() {
+						s.cfg.Log.Warn("hubsync: lease lost or lapsed during interdc soak — "+
+							"aborting converge", "done", i+1, "remaining",
+							len(targets)-i)
+					}
+					return
+				}
 				cerr = verr
 			} else {
 				interDCSoaked = true
@@ -284,10 +340,14 @@ func (s *Syncer) convergeVerifiedTail(ctx context.Context, targets []Target,
 			s.cycles.WithLabelValues(t.Name, "error").Inc()
 			s.targetUp.WithLabelValues(t.Name).Set(0)
 			failed++
-			updatedOrDrifted := out.binaryUpdated || out.varsUpdated || out.unitUpdated || out.restarted ||
-				out.binaryDrifted || out.varsDrifted || out.unitDrifted
+			updatedOrDrifted := out.binaryUpdated || out.varsUpdated || out.certsUpdated ||
+				out.unitUpdated || out.restarted ||
+				out.binaryDrifted || out.varsDrifted || out.certsDrifted || out.unitDrifted
 			if updatedOrDrifted {
 				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+					if errors.Is(berr, errCanaryAborted) || ctx.Err() != nil || !s.leaseHeld() {
+						return
+					}
 					s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
 						"sha256", localSum, "error", berr)
 				}

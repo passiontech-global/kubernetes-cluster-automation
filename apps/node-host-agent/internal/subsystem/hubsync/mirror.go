@@ -61,6 +61,10 @@ func syncMirrorFiles(ctx context.Context, c Conn, localDir, remoteDir, mode stri
 }
 
 func syncMirrorFilesChanged(ctx context.Context, c Conn, localDir, remoteDir, mode string, names []string, sums map[string]string) (bool, error) {
+	return syncMirrorFilesHook(ctx, c, localDir, remoteDir, mode, names, sums, nil)
+}
+
+func syncMirrorFilesHook(ctx context.Context, c Conn, localDir, remoteDir, mode string, names []string, sums map[string]string, onBeforeMutate func()) (bool, error) {
 	changed := false
 	for _, name := range names {
 		data, err := os.ReadFile(path.Join(localDir, name))
@@ -75,6 +79,9 @@ func syncMirrorFilesChanged(ctx context.Context, c Conn, localDir, remoteDir, mo
 		rp := path.Join(remoteDir, name)
 		if sums[rp] == hex.EncodeToString(sum[:]) {
 			continue
+		}
+		if !changed && onBeforeMutate != nil {
+			onBeforeMutate()
 		}
 		changed = true
 		if err := putAtomic(ctx, c, rp, bytes.NewReader(data), m); err != nil {
@@ -133,6 +140,10 @@ func (s *Syncer) pruneRemoteDir(ctx context.Context, c Conn, remoteDir string, n
 }
 
 func (s *Syncer) pruneRemoteDirChanged(ctx context.Context, c Conn, remoteDir string, names []string) (bool, error) {
+	return s.pruneRemoteDirHook(ctx, c, remoteDir, names, nil)
+}
+
+func (s *Syncer) pruneRemoteDirHook(ctx context.Context, c Conn, remoteDir string, names []string, onBeforeMutate func()) (bool, error) {
 	if len(names) == 0 {
 		return false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
 			remoteDir)
@@ -141,7 +152,7 @@ func (s *Syncer) pruneRemoteDirChanged(ctx context.Context, c Conn, remoteDir st
 	if err != nil {
 		return false, fmt.Errorf("ls %s: %w", remoteDir, err)
 	}
-	removed, err := s.removeStaleEntriesChanged(ctx, c, remoteDir, names, strings.Split(out, "\n"))
+	removed, err := s.removeStaleEntriesHook(ctx, c, remoteDir, names, strings.Split(out, "\n"), onBeforeMutate)
 	if err != nil {
 		return removed, err
 	}
@@ -150,7 +161,7 @@ func (s *Syncer) pruneRemoteDirChanged(ctx context.Context, c Conn, remoteDir st
 
 const rmBatchSize = 64
 
-func (s *Syncer) removeStaleEntriesChanged(ctx context.Context, c Conn, remoteDir string, names, entries []string) (bool, error) {
+func (s *Syncer) removeStaleEntriesHook(ctx context.Context, c Conn, remoteDir string, names, entries []string, onBeforeMutate func()) (bool, error) {
 	local := make(map[string]bool, len(names))
 	for _, n := range names {
 		local[n] = true
@@ -166,6 +177,9 @@ func (s *Syncer) removeStaleEntriesChanged(ctx context.Context, c Conn, remoteDi
 	}
 	removed := false
 	for start := 0; start < len(targets); start += rmBatchSize {
+		if !removed && onBeforeMutate != nil {
+			onBeforeMutate()
+		}
 		end := min(start+rmBatchSize, len(targets))
 		batch := targets[start:end]
 		if _, err := c.Run(ctx, buildBatchRmCmd(batch)); err != nil {

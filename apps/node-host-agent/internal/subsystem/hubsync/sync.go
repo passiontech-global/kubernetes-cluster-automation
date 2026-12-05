@@ -50,6 +50,7 @@ type targetSyncPlan struct {
 
 type syncArtifactsResult struct {
 	remoteUnitSum string
+	preSyncEpoch  string
 	binaryUpdated bool
 	varsUpdated   bool
 	certsUpdated  bool
@@ -70,6 +71,7 @@ type syncOutcome struct {
 	restarted         bool
 	hostconfigEnabled bool
 	invocationID      string
+	preSyncEpoch      string
 }
 
 // planTargetSync builds the pure local sync plan for t without touching
@@ -168,17 +170,34 @@ func (s *Syncer) syncAndVerifyTargetWithOutcome(ctx context.Context, t Target, t
 	if err := prepareHost(tctx, conn, cfg, t, plan.prof); err != nil {
 		return out, err
 	}
-	art, err := s.syncArtifacts(tctx, conn, t, plan, token, ca, localSum, useProber)
+	preSyncEpoch := ""
+	epochCaptured := false
+	captureEpoch := func() {
+		if epochCaptured {
+			return
+		}
+		epochCaptured = true
+		preSyncEpoch = captureRemoteEpoch(tctx, conn)
+	}
+	art, err := s.syncArtifacts(tctx, conn, t, plan, token, ca, localSum, useProber, captureEpoch)
 	out.binaryUpdated = art.binaryUpdated
 	out.varsUpdated = art.varsUpdated
 	out.certsUpdated = art.certsUpdated
 	out.binaryDrifted = art.binaryDrifted
 	out.varsDrifted = art.varsDrifted
 	out.certsDrifted = art.certsDrifted
+	out.preSyncEpoch = art.preSyncEpoch
 	if err != nil {
 		return out, err
 	}
-	staleRunning, staleChecked, varsRemoved, certsRemoved, err := s.pruneRemoteMirrors(tctx, conn, bp, plan)
+	staleRunning, staleChecked, varsRemoved, certsRemoved, err := s.pruneRemoteMirrors(tctx, conn, bp, plan, func() {
+		if !art.binaryUpdated {
+			captureEpoch()
+		}
+	})
+	if out.preSyncEpoch == "" && preSyncEpoch != "" {
+		out.preSyncEpoch = preSyncEpoch
+	}
 	if varsRemoved {
 		out.varsUpdated = true
 		out.varsDrifted = true
@@ -200,10 +219,11 @@ func (s *Syncer) syncAndVerifyTargetWithOutcome(ctx context.Context, t Target, t
 	if err != nil {
 		return out, err
 	}
-	if verifyAfterUpdate && (out.binaryUpdated || out.varsUpdated || out.unitUpdated || out.restarted) {
+	if verifyAfterUpdate && (out.binaryUpdated || out.varsUpdated || out.certsUpdated || out.unitUpdated || out.restarted) {
 		if verr := verifyTargetOnConn(tctx, conn, plan.svc, out.hostconfigEnabled, false, canaryVerifyExpect{
 			restarted:           out.restarted,
 			preSoakInvocationID: out.invocationID,
+			preSyncEpoch:        out.preSyncEpoch,
 			localSum:            localSum,
 			remoteBinary:        cfg.RemoteBinary,
 		}); verr != nil {
@@ -225,9 +245,22 @@ func (s *Syncer) isRemoteServiceHealthy(ctx context.Context, conn Conn, svc stri
 	return true
 }
 
+func captureRemoteEpoch(ctx context.Context, conn Conn) string {
+	out, err := conn.Run(ctx, "date -u +%s")
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(out)
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || n <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(n, 10)
+}
+
 // syncArtifacts probes remote SHA-256 digests in one session and uploads
 // any drifted binary, vars/role mirrors, and api-lb guard credentials.
-func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan targetSyncPlan, token, ca []byte, localSum string, useProber bool) (syncArtifactsResult, error) {
+func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan targetSyncPlan, token, ca []byte, localSum string, useProber bool, captureEpoch func()) (syncArtifactsResult, error) {
 	cfg := s.cfg
 	if !useProber {
 		// Conn-only fallback: sweep non-mirror orphans before step a.
@@ -255,7 +288,13 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 		if cfg.rollbackEnabled() && remoteSums[cfg.RemoteBinary] != "" {
 			if s.isRemoteServiceHealthy(ctx, conn, plan.svc) {
 				prevPath := cfg.RemoteBinary + ".prev"
-				if _, err := conn.Run(ctx, "cp -pf "+fsx.ShellQuote(cfg.RemoteBinary)+" "+fsx.ShellQuote(prevPath)); err != nil {
+				qPrev := fsx.ShellQuote(prevPath)
+				qBin := fsx.ShellQuote(cfg.RemoteBinary)
+				backupScript := fmt.Sprintf(
+					`tmp=%s.tmp.$$; trap 'rm -f "$tmp"' EXIT INT TERM HUP; cp -pf %s "$tmp" && mv -f "$tmp" %s`,
+					qPrev, qBin, qPrev,
+				)
+				if _, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(backupScript)); err != nil {
 					return res, fmt.Errorf("backup previous binary %s: %w", prevPath, err)
 				}
 			} else {
@@ -275,6 +314,17 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 		if err != nil {
 			return res, err
 		}
+		if cfg.rollbackEnabled() {
+			markerPath := cfg.RemoteBinary + ".rollback-armed"
+			qMarker := fsx.ShellQuote(markerPath)
+			armScript := fmt.Sprintf(
+				`tmp=%s.tmp.$$; trap 'rm -f "$tmp"' EXIT INT TERM HUP; date -u +%%s > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" %s`,
+				qMarker, qMarker,
+			)
+			if _, err := conn.Run(ctx, "sh -c "+fsx.ShellQuote(armScript)); err != nil {
+				return res, fmt.Errorf("arm rollback marker %s: %w", markerPath, err)
+			}
+		}
 		res.binaryUpdated = true
 		cfg.Log.Info("hubsync: binary updated",
 			"target", t.Name, "path", cfg.RemoteBinary)
@@ -286,7 +336,15 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 	if plan.varsErr != nil {
 		return res, plan.varsErr
 	}
-	varsChanged, err := syncMirrorFilesChanged(ctx, conn, cfg.VarsDir, cfg.RemoteVarsDir, "0644", plan.varsNames, remoteSums)
+	epochTaken := false
+	preConfigMutate := func() {
+		if epochTaken || res.binaryDrifted || captureEpoch == nil {
+			return
+		}
+		epochTaken = true
+		captureEpoch()
+	}
+	varsChanged, err := syncMirrorFilesHook(ctx, conn, cfg.VarsDir, cfg.RemoteVarsDir, "0644", plan.varsNames, remoteSums, preConfigMutate)
 	if varsChanged {
 		res.varsDrifted = true
 		res.varsUpdated = true
@@ -295,7 +353,7 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 		return res, err
 	}
 	if !useProber {
-		removed, perr := s.pruneRemoteDirChanged(ctx, conn, cfg.RemoteVarsDir, plan.varsNames)
+		removed, perr := s.pruneRemoteDirHook(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, preConfigMutate)
 		if removed {
 			res.varsDrifted = true
 			res.varsUpdated = true
@@ -308,7 +366,7 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 		if mp.err != nil {
 			return res, mp.err
 		}
-		mChanged, merr := syncMirrorFilesChanged(ctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums)
+		mChanged, merr := syncMirrorFilesHook(ctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums, preConfigMutate)
 		if mChanged {
 			res.varsDrifted = true
 			res.varsUpdated = true
@@ -319,7 +377,7 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 			return res, merr
 		}
 		if !useProber {
-			removed, perr := s.pruneRemoteDirChanged(ctx, conn, mp.remote, mp.names)
+			removed, perr := s.pruneRemoteDirHook(ctx, conn, mp.remote, mp.names, preConfigMutate)
 			if removed {
 				res.varsDrifted = true
 				res.varsUpdated = true
@@ -348,7 +406,7 @@ func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan ta
 // orphan-tmp find, and service staleness probe in one session) and
 // removes stale mirror files and aged orphan staging files. When bp is
 // nil, per-dir pruning already ran inside syncArtifacts.
-func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProber, plan targetSyncPlan) (staleRunning, staleChecked, varsRemoved, certsRemoved bool, err error) {
+func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProber, plan targetSyncPlan, onBeforeMutate func()) (staleRunning, staleChecked, varsRemoved, certsRemoved bool, err error) {
 	if bp == nil {
 		return false, false, false, false, nil
 	}
@@ -370,13 +428,13 @@ func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProb
 	if err != nil {
 		return false, false, false, false, err
 	}
-	vRem, err := s.removeStaleEntriesChanged(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, lsMap[cfg.RemoteVarsDir])
+	vRem, err := s.removeStaleEntriesHook(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, lsMap[cfg.RemoteVarsDir], onBeforeMutate)
 	if err != nil {
 		return false, false, vRem, false, err
 	}
 	cRem := false
 	for _, mp := range plan.mPlans {
-		r, err := s.removeStaleEntriesChanged(ctx, conn, mp.remote, mp.names, lsMap[mp.remote])
+		r, err := s.removeStaleEntriesHook(ctx, conn, mp.remote, mp.names, lsMap[mp.remote], onBeforeMutate)
 		if r {
 			cRem = true
 		}

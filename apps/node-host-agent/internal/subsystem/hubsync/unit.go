@@ -86,9 +86,9 @@ func systemdUnitWithOptions(t Target, remoteBinary, remoteVarsDir, remoteCertsDi
 		rollbackBlock = fmt.Sprintf(`RuntimeDirectory=%s
 ExecStartPre=/bin/sh -c 'rm -f "${HUBSYNC_READY_STAMP:-/run/${1}/ready}"' _ "%s"
 TimeoutStartSec=150s
-ExecStartPost=/bin/sh -c 'stamp="${HUBSYNC_READY_STAMP:-/run/${1}/ready}"; i=0; while [ "$i" -lt 45 ]; do if curl -sf --max-time 2 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then : > "$stamp" && exit 0; fi; sleep 1; i=$((i+1)); done; exit 1' _ "%s"
-ExecStopPost=/bin/sh -c 'bin="$1"; stamp="${HUBSYNC_READY_STAMP:-/run/${2}/ready}"; prev="${bin}.prev"; if [ "${SERVICE_RESULT:-}" != "success" ] && [ ! -f "$stamp" ] && [ -x "$prev" ] && ! cmp -s "$bin" "$prev"; then cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin"; fi' _ "%s" "%s"
-`, escRunDir, escRunDir, escRunDir, escBin, escRunDir)
+ExecStartPost=/bin/sh -c 'stamp="${HUBSYNC_READY_STAMP:-/run/${1}/ready}"; bin="$2"; i=0; while [ "$i" -lt 45 ]; do if curl -sf --max-time 2 http://127.0.0.1:9117/readyz >/dev/null 2>&1; then : > "$stamp" && rm -f "${bin}.rollback-armed" && exit 0; fi; sleep 1; i=$((i+1)); done; exit 1' _ "%s" "%s"
+ExecStopPost=/bin/sh -c 'bin="$1"; stamp="${HUBSYNC_READY_STAMP:-/run/${2}/ready}"; prev="${bin}.prev"; marker="${bin}.rollback-armed"; if [ "${SERVICE_RESULT:-}" != "success" ] && [ ! -f "$stamp" ] && [ -x "$prev" ] && [ -f "$marker" ] && ! cmp -s "$bin" "$prev"; then ts=$(cat "$marker" 2>/dev/null || true); now=$(date -u +%%s 2>/dev/null || echo 0); case "$ts" in ""|*[!0-9]*) exit 0 ;; esac; age=$((now - ts)); if [ "$age" -ge 0 ] && [ "$age" -le 900 ]; then if cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin"; then rm -f "$marker"; else rm -f "${bin}.rollback.tmp"; fi; fi; fi' _ "%s" "%s"
+`, escRunDir, escRunDir, escRunDir, escBin, escBin, escRunDir)
 	}
 	return fmt.Sprintf(`[Unit]
 Description=node-host-agent (standalone host converge agent)
