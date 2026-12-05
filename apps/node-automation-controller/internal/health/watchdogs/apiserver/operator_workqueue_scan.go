@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-logr/logr"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -155,6 +156,10 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 	// empty slice the same way. Legacy versions in legacyGVRReplacedBy
 	// are skipped whenever the preferred version returned items.
 	lists := map[schema.GroupVersionResource][]unstructured.Unstructured{}
+	var (
+		capiClustersLoaded bool
+		pausedCAPIClusters map[string]bool
+	)
 	for _, res := range op.resources {
 		if pref, hasPref := legacyGVRReplacedBy[res.gvr]; hasPref && len(lists[pref]) > 0 {
 			continue
@@ -180,7 +185,13 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 			objKey := op.name + "/" + res.gvr.Resource + "/" +
 				o.GetNamespace() + "/" + o.GetName()
 			key := objKey + "/" + res.reason
-			if !res.stuck(o) {
+			paused, pErr := p.isPausedCAPIResource(ctx, log, res.gvr, o, &capiClustersLoaded, &pausedCAPIClusters)
+			if pErr != nil {
+				scan.evalFailed = true
+				rep.InfraErr(fmt.Errorf("list clusters (%s): %w", op.name, pErr))
+				break
+			}
+			if paused || !res.stuck(o) {
 				if _, ok := scan.resolved[key]; !ok {
 					scan.resolved[key] = opResolvedObj{o: o, gvr: res.gvr, objKey: objKey}
 				}
@@ -213,6 +224,64 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 		}
 	}
 	return scan
+}
+
+// isPausedCAPIResource reports whether a CAPI/k0smotron resource is deliberately
+// paused via cluster.x-k8s.io/paused="true", spec.paused=true (on Cluster),
+// or a paused parent Cluster.
+func (p *operatorWorkqueueCheck) isPausedCAPIResource(
+	ctx context.Context,
+	log logr.Logger,
+	gvr schema.GroupVersionResource,
+	o *unstructured.Unstructured,
+	clustersLoaded *bool,
+	pausedClusters *map[string]bool,
+) (bool, error) {
+	if kube.HasCAPIPausedAnno(ctx, o) {
+		return true, nil
+	}
+	if gvr == k8smeta.GVRCAPICluster || gvr == k8smeta.GVRCAPIClusterV1Beta1 {
+		return kube.CAPIClusterPaused(ctx, o), nil
+	}
+	var fallback string
+	switch gvr {
+	case k8smeta.GVRK0smotronControlPlane, k8smeta.GVRK0smotronControlPlaneV1Beta1:
+		fallback = o.GetName()
+	case k8smeta.GVRCAPIMachine, k8smeta.GVRCAPIMachineV1Beta2,
+		k8smeta.GVRRemoteMachine, k8smeta.GVRRemoteMachineV1Beta2:
+		fallback = ""
+	default:
+		return false, nil
+	}
+	if !*clustersLoaded {
+		loaded := map[string]bool{}
+		for _, clGVR := range k8smeta.CAPIClusterGVRs {
+			items, err := p.SafeAllUnstructured(ctx, clGVR)
+			if err != nil {
+				if kube.IsCRDAbsent(err) {
+					continue
+				}
+				if apierrors.IsForbidden(err) {
+					log.V(1).Info("CAPI Cluster list skipped (403) — using per-object paused annotations only",
+						"gvr", clGVR.String(), "error", err)
+					continue
+				}
+				return false, err
+			}
+			for i := range items {
+				cl := &items[i]
+				if kube.CAPIClusterPaused(ctx, cl) {
+					loaded[cl.GetNamespace()+"/"+cl.GetName()] = true
+				}
+			}
+			if len(items) > 0 {
+				break
+			}
+		}
+		*pausedClusters = loaded
+		*clustersLoaded = true
+	}
+	return kube.IsCAPIObjOrClusterPaused(ctx, o, *pausedClusters, fallback), nil
 }
 
 // settleOperatorWindows is the post-scan persistence maintenance for

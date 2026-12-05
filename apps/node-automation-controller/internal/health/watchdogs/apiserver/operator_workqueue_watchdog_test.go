@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -599,5 +600,120 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 		if !v1b1Scan.live[wantKey] {
 			t.Fatalf("expected stuck v1beta1 key %q in scan.live: %v", wantKey, v1b1Scan.live)
 		}
+	}
+}
+
+func TestOperatorWorkqueueSkipsPausedCAPIAndK0smotronObjects(t *testing.T) {
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "capi-controller-manager", opReasonNoConditions)
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "capi-controller-manager", kcmReasonStaleGen)
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "k0smotron-controller-manager", opReasonNoConditions)
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "k0smotron-controller-manager", kcmReasonStaleGen)
+
+	base := time.Now()
+	capiLease := shLease("capi-system", "controller-leader-election-capi", "capi-pod_1", 2*time.Second, base)
+	k0sLease := shLease("k0smotron", "k0smotron-operator-leader", "k0smotron-pod_1", 2*time.Second, base)
+	cs := fake.NewSimpleClientset(capiLease, k0sLease)
+	renewLeases := func(at time.Time) {
+		for _, l := range []*coordinationv1.Lease{
+			shLease("capi-system", "controller-leader-election-capi", "capi-pod_1", 2*time.Second, at),
+			shLease("k0smotron", "k0smotron-operator-leader", "k0smotron-pod_1", 2*time.Second, at),
+		} {
+			if _, err := cs.CoordinationV1().Leases(l.Namespace).Update(t.Context(), l, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Paused RemoteMachine (v1beta1, no status.conditions) + paused KCP (v1beta2, no status.conditions).
+	pausedRM := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "paused-rm", 1, 0)
+	pausedRM.SetAnnotations(map[string]string{kube.CAPIPausedAnno: " True "})
+
+	pausedKCP := probetest.UnstructuredObj("controlplane.cluster.x-k8s.io/v1beta2", "K0smotronControlPlane", "kmc-nonprod", "paused-cp", 2, 0)
+	pausedKCP.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "true"})
+
+	// 2. Paused Cluster via spec.paused=true (with stale gen and no conditions), plus unannotated child Machine + RemoteMachine.
+	pausedSpecCluster := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta2", "Cluster", "kmc-nonprod", "paused-spec-cl", 3, 1)
+	_ = unstructured.SetNestedField(pausedSpecCluster.Object, true, "spec", "paused")
+	childMachine := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta2", "Machine", "kmc-nonprod", "paused-child-m", 1, 0)
+	childMachine.SetLabels(map[string]string{kube.CAPIClusterLabel: "paused-spec-cl"})
+	childRM := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "paused-child-rm", 1, 0)
+	childRM.SetLabels(map[string]string{kube.CAPIClusterLabel: "paused-spec-cl"})
+
+	// 3. Paused Cluster via annotation.
+	pausedAnnoCluster := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta2", "Cluster", "kmc-nonprod", "paused-anno-cl", 1, 0)
+	pausedAnnoCluster.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "true"})
+
+	dyn := probetest.OpDyn(pausedRM, pausedKCP, pausedSpecCluster, childMachine, childRM, pausedAnnoCluster)
+	var rmPatches int
+	dyn.PrependReactor("patch", "remotemachines", func(ktesting.Action) (bool, runtime.Object, error) {
+		rmPatches++
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("paused CAPI/k0smotron objects must pass on sweep 1, got %+v", res)
+	}
+	t2 := base.Add(30 * time.Minute)
+	renewLeases(t2)
+	probetest.FreezeNow(p, t2)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("paused CAPI/k0smotron objects must remain passing past stuckMinAge, got %+v", res)
+	}
+	if rmPatches != 0 {
+		t.Fatalf("paused RemoteMachine triggered %d unexpected patch(es)", rmPatches)
+	}
+	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 0 {
+		t.Fatalf("expected no opFirstSeen entries for paused CAPI/k0smotron objects, got %v", keys)
+	}
+
+	// 4. Unpaused unready RemoteMachine and unpaused stale Cluster MUST still freeze and alert!
+	unpausedRM := probetest.UnstructuredObj("infrastructure.cluster.x-k8s.io/v1beta1", "RemoteMachine", "kmc-nonprod", "active-rm", 1, 0)
+	unpausedRM.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "false"})
+	unpausedCluster := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta2", "Cluster", "kmc-nonprod", "active-cl", 3, 1)
+
+	dyn2 := probetest.OpDyn(pausedRM, pausedKCP, pausedSpecCluster, childMachine, childRM, unpausedRM, unpausedCluster)
+	p2 := probetest.NewDeps(cs, dyn2)
+	renewLeases(base)
+	probetest.FreezeNow(p2, base)
+	chk2 := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	if res := probetest.Drive(t, t.Context(), p2, chk2); !res.Pass {
+		t.Fatalf("sweep 1 before stuckMinAge must pass, got %+v", res)
+	}
+	renewLeases(t2)
+	probetest.FreezeNow(p2, t2)
+	res2 := probetest.Drive(t, t.Context(), p2, chk2)
+	if res2.Pass {
+		t.Fatalf("unpaused stuck RemoteMachine + Cluster must FAIL past stuckMinAge, got %+v", res2)
+	}
+	if v, _ := shOpFrozenGauge(t, "k0smotron-controller-manager", opReasonNoConditions); v != 1 {
+		t.Fatalf("k0smotron no_status_conditions frozen gauge = %v, want 1", v)
+	}
+	if v, _ := shOpFrozenGauge(t, "capi-controller-manager", kcmReasonStaleGen); v != 1 {
+		t.Fatalf("capi stale_observed_generation frozen gauge = %v, want 1", v)
+	}
+
+	// 5. Pausing both previously-stuck objects clears their frozen gauges to 0 cleanly.
+	unpausedRM.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "true"})
+	if _, err := dyn2.Resource(k8smeta.GVRRemoteMachine).Namespace("kmc-nonprod").Update(t.Context(), unpausedRM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedField(unpausedCluster.Object, true, "spec", "paused")
+	if _, err := dyn2.Resource(k8smeta.GVRCAPICluster).Namespace("kmc-nonprod").Update(t.Context(), unpausedCluster, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t3 := base.Add(35 * time.Minute)
+	renewLeases(t3)
+	probetest.FreezeNow(p2, t3)
+	if res3 := probetest.Drive(t, t.Context(), p2, chk2); !res3.Pass {
+		t.Fatalf("expected Pass after pausing stuck objects, got %+v", res3)
+	}
+	if v, _ := shOpFrozenGauge(t, "k0smotron-controller-manager", opReasonNoConditions); v != 0 {
+		t.Fatalf("k0smotron no_status_conditions frozen gauge after pause = %v, want 0", v)
+	}
+	if v, _ := shOpFrozenGauge(t, "capi-controller-manager", kcmReasonStaleGen); v != 0 {
+		t.Fatalf("capi stale_observed_generation frozen gauge after pause = %v, want 0", v)
 	}
 }

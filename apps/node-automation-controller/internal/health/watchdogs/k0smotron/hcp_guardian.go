@@ -12,8 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -268,6 +270,24 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
 	}
 
+	pausedClusters, clErr := c.loadPausedCAPIClusters(ctx, log)
+	if clErr != nil {
+		unhealthyRep.CarryLedger(&c.unhealthyEmitted, CheckNameHCPGuardian)
+		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
+		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
+		closeSideReports()
+		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
+		return probefw.Result{Infra: fmt.Errorf("list CAPI Clusters: %w", clErr)}
+	}
+	filteredKCPs = filterUnpausedCAPI(ctx, filteredKCPs, pausedClusters, true)
+	filteredRMs = filterUnpausedCAPI(ctx, filteredRMs, pausedClusters, false)
+	if len(filteredKCPs) == 0 && len(filteredRMs) == 0 {
+		c.firstSeen.Clear()
+		c.pruneClients(nil)
+		closeSideReports()
+		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+	}
+
 	allPods, err := c.AllPods(ctx)
 	if err != nil {
 		unhealthyRep.CarryLedger(&c.unhealthyEmitted, CheckNameHCPGuardian)
@@ -441,6 +461,52 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	c.pruneClients(activeClusters)
 	closeSideReports()
 	return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+}
+
+func (c *HCPGuardianCheck) loadPausedCAPIClusters(ctx context.Context, log logr.Logger) (map[string]bool, error) {
+	paused := map[string]bool{}
+	for _, gvr := range k8smeta.CAPIClusterGVRs {
+		items, err := c.SafeAllUnstructured(ctx, gvr)
+		if err != nil {
+			if kube.IsCRDAbsent(err) {
+				continue
+			}
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("CAPI Cluster list skipped (403) — using per-object paused annotations only",
+					"gvr", gvr.String(), "error", err)
+				continue
+			}
+			return nil, err
+		}
+		for i := range items {
+			cl := &items[i]
+			if !c.matchesNamespace(cl.GetNamespace()) {
+				continue
+			}
+			if kube.CAPIClusterPaused(ctx, cl) {
+				paused[cl.GetNamespace()+"/"+cl.GetName()] = true
+			}
+		}
+		if len(items) > 0 {
+			break
+		}
+	}
+	return paused, nil
+}
+
+func filterUnpausedCAPI(ctx context.Context, objs []*unstructured.Unstructured, pausedClusters map[string]bool, fallbackObjName bool) []*unstructured.Unstructured {
+	out := make([]*unstructured.Unstructured, 0, len(objs))
+	for _, obj := range objs {
+		fallback := ""
+		if fallbackObjName {
+			fallback = obj.GetName()
+		}
+		if kube.IsCAPIObjOrClusterPaused(ctx, obj, pausedClusters, fallback) {
+			continue
+		}
+		out = append(out, obj)
+	}
+	return out
 }
 
 func (c *HCPGuardianCheck) pruneClients(active map[string]bool) {

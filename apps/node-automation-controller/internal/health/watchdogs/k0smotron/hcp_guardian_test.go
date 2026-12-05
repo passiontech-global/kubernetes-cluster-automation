@@ -36,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -702,6 +703,180 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		}
 		if !strings.Contains(res2.Why, reasonKineTTL) {
 			t.Fatalf("fresh kine_ttl dropped: %+v", res2)
+		}
+	})
+}
+
+func makeCAPICluster(apiVersion, ns, name string, specPaused bool, pausedAnno string) *unstructured.Unstructured {
+	obj := map[string]any{
+		"apiVersion": apiVersion,
+		"kind":       "Cluster",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": ns,
+			"uid":       string(types.UID("cl-" + ns + "-" + name)),
+		},
+	}
+	if pausedAnno != "" {
+		obj["metadata"].(map[string]any)["annotations"] = map[string]any{
+			kube.CAPIPausedAnno: pausedAnno,
+		}
+	}
+	if specPaused {
+		obj["spec"] = map[string]any{"paused": true}
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
+func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
+	const ns = "kmc-nonprod"
+
+	t.Run("skips paused RemoteMachine without conditions while unpaused unready RemoteMachine still alerts", func(t *testing.T) {
+		const cluster = "nonprod"
+		clusterKey := ns + "/" + cluster
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "rm-paused", reasonRemoteMachineStall)
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "rm-unpaused", reasonRemoteMachineStall)
+
+		base := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
+		kcp := makeKCP(ns, cluster, cluster, true, "")
+		rmPaused := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "infrastructure.cluster.x-k8s.io/v1beta1",
+			"kind":       "RemoteMachine",
+			"metadata": map[string]any{
+				"name":        "rm-paused",
+				"namespace":   ns,
+				"labels":      map[string]any{"cluster.x-k8s.io/cluster-name": cluster},
+				"annotations": map[string]any{kube.CAPIPausedAnno: " True "},
+				"uid":         "rm-paused-uid",
+			},
+		}}
+		rmUnpaused := makeRemoteMachine(ns, "rm-unpaused", cluster, false)
+		rmUnpaused.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "false"})
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
+		probetest.FreezeNow(d, base)
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("paused RemoteMachine sweep 1 must pass, got %+v", res)
+		}
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("paused RemoteMachine past stallMinAge must still pass, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+			"cluster": clusterKey, "pod": "rm-paused", "reason": reasonRemoteMachineStall,
+		}); m != nil {
+			t.Fatalf("unexpected unhealthy metric for paused RemoteMachine: %v", m)
+		}
+
+		// Adding an unpaused unready RemoteMachine in the same cluster still alerts past stallMinAge.
+		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
+		probetest.FreezeNow(d2, base)
+		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
+		if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass {
+			t.Fatalf("sweep 1 must wait for stallMinAge, got %+v", res)
+		}
+		probetest.FreezeNow(d2, base.Add(20*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), d2, chk2)
+		if res2.Pass || !strings.Contains(res2.Why, "rm-unpaused") || strings.Contains(res2.Why, "rm-paused") {
+			t.Fatalf("expected only rm-unpaused to alert, got %+v", res2)
+		}
+	})
+
+	t.Run("skips paused K0smotronControlPlane and objects whose parent Cluster is paused", func(t *testing.T) {
+		const pausedByAnnoCluster = "adopted-a"
+		const pausedBySpecCluster = "adopted-b"
+		const activeCluster = "active-c"
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, ns+"/"+activeCluster, "rm-active", reasonRemoteMachineStall)
+
+		base := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
+		// KCP directly paused via annotation (not Ready and missing cert Secret).
+		kcpDirectPaused := makeKCP(ns, pausedByAnnoCluster, pausedByAnnoCluster, false, "missing-ca")
+		kcpDirectPaused.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "true"})
+
+		// Parent Cluster paused via spec.paused=true -> unannotated KCP and RemoteMachine are skipped.
+		clSpecPaused := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, pausedBySpecCluster, true, "")
+		kcpChildPaused := makeKCP(ns, pausedBySpecCluster, pausedBySpecCluster, false, "")
+		rmChildPaused := makeRemoteMachine(ns, "rm-child-paused", pausedBySpecCluster, false)
+
+		// Parent Cluster paused via annotation -> unannotated RemoteMachine is skipped.
+		clAnnoPaused := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, pausedByAnnoCluster, false, "TRUE")
+		rmAnnoClusterPaused := makeRemoteMachine(ns, "rm-anno-cl-paused", pausedByAnnoCluster, false)
+
+		// Active unpaused Cluster -> unready RemoteMachine still alerts.
+		clActive := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, activeCluster, false, "")
+		kcpActive := makeKCP(ns, activeCluster, activeCluster, true, "")
+		rmActive := makeRemoteMachine(ns, "rm-active", activeCluster, false)
+
+		d := probetest.NewDeps(
+			fake.NewSimpleClientset(),
+			testutil.NewDynWithCRDs(
+				clSpecPaused, clAnnoPaused, clActive,
+				kcpDirectPaused, kcpChildPaused, kcpActive,
+				rmChildPaused, rmAnnoClusterPaused, rmActive,
+			),
+		)
+		probetest.FreezeNow(d, base)
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("sweep 1 must pass, got %+v", res)
+		}
+
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass || !strings.Contains(res.Why, "rm-active") {
+			t.Fatalf("expected active unready rm-active to alert, got %+v", res)
+		}
+		for _, skipped := range []string{pausedByAnnoCluster, pausedBySpecCluster, "rm-child-paused", "rm-anno-cl-paused", "missing-ca"} {
+			if strings.Contains(res.Why, skipped) {
+				t.Fatalf("paused CAPI object %q leaked into failure message: %+v", skipped, res)
+			}
+		}
+	})
+
+	t.Run("pausing an alerting RemoteMachine clears its series and resets stall timer on unpause", func(t *testing.T) {
+		const cluster = "toggle"
+		clusterKey := ns + "/" + cluster
+		testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "rm-toggle", reasonRemoteMachineStall)
+
+		base := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
+		kcp := makeKCP(ns, cluster, cluster, true, "")
+		rm := makeRemoteMachine(ns, "rm-toggle", cluster, false)
+		dyn := testutil.NewDynWithCRDs(kcp, rm)
+		d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatalf("expected unpaused unready RemoteMachine to fail past stallMinAge, got %+v", res)
+		}
+
+		// Pause RemoteMachine -> clears unhealthy gauge and prunes firstSeen.
+		rm.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "true"})
+		if _, err := dyn.Resource(k8smeta.GVRRemoteMachine).Namespace(ns).Update(t.Context(), rm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		probetest.FreezeNow(d, base.Add(25*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("expected paused RemoteMachine to pass, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+			"cluster": clusterKey, "pod": "rm-toggle", "reason": reasonRemoteMachineStall,
+		}); m != nil {
+			t.Fatalf("expected unhealthy metric deleted after pause, got %v", m)
+		}
+
+		// Unpause RemoteMachine -> starts a fresh stallMinAge window instead of firing immediately.
+		rm.SetAnnotations(nil)
+		if _, err := dyn.Resource(k8smeta.GVRRemoteMachine).Namespace(ns).Update(t.Context(), rm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		probetest.FreezeNow(d, base.Add(30*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("newly unpaused RemoteMachine must get a fresh stallMinAge window, got %+v", res)
 		}
 	})
 }
