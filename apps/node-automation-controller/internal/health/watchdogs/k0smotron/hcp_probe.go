@@ -51,7 +51,7 @@ func (c *HCPGuardianCheck) loadClusterKubeconfig(ctx context.Context, ns, cluste
 	candidates = append(candidates, "kmc-"+clusterName+"-kubeconfig")
 	var lastErr error
 	for _, secName := range candidates {
-		sec, err := c.CS.CoreV1().Secrets(ns).Get(ctx, secName, metav1.GetOptions{})
+		sec, err := c.GetSecret(ctx, ns, secName)
 		if apierrors.IsNotFound(err) {
 			lastErr = err
 			continue

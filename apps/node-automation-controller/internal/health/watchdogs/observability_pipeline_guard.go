@@ -226,6 +226,11 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 		probefw.PromSweepQuery{Name: "head_series", Query: headQuery, Optional: true},
 		probefw.PromSweepQuery{Name: "head_growth", Query: growthQuery, Optional: true},
 	)
+	vmQueueIdx := -1
+	if rawBackend == promq.BackendVictoriaMetrics {
+		vmQueueIdx = len(queries)
+		queries = append(queries, probefw.PromSweepQuery{Name: "vmagent_pending", Query: obsVMAgentPendingPromQL, Optional: true})
+	}
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 		Queries: queries,
 		Report:  &rep,
@@ -290,8 +295,8 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 		results[headIdx].Samples, results[headIdx].Err,
 		results[growthIdx].Samples, results[growthIdx].Err)
 	p.reconcileObsRings(ctx, log, &rep, p.Now())
-	if rawBackend == promq.BackendVictoriaMetrics {
-		p.reconcileVMAgentQueue(ctx, log, &rep, p.Now())
+	if rawBackend == promq.BackendVictoriaMetrics && vmQueueIdx >= 0 {
+		p.reconcileVMAgentQueue(ctx, log, &rep, p.Now(), results[vmQueueIdx])
 	}
 	// Recovery prune — a conclusive cycle in which a component is no
 	// longer degraded clears its episode marker so a later relapse

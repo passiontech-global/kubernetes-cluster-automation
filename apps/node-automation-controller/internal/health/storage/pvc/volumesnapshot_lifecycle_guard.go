@@ -359,6 +359,9 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 	})
 
 	pod := candidates[0]
+	if probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+		return
+	}
 	// If only tenant VolumeSnapshot status_error exists and the
 	// snapshot-controller itself is Ready, skip eviction so a single
 	// tenant's broken snapshot cannot churn the cluster-wide controller.

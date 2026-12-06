@@ -340,6 +340,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 				Obj:    np.node,
 				Action: "patch-compat-labels",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.CS.CoreV1().Nodes().Patch(pctx, np.name,
 					types.MergePatchType, patch, metav1.PatchOptions{})

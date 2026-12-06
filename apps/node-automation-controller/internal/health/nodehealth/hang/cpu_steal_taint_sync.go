@@ -397,6 +397,7 @@ func (p *cpuStealTaintSyncCheck) applyMutation(ctx context.Context, obj metav1.O
 		Action:        action,
 		Now:           now,
 		BudgetGranted: budgetGranted,
+		Policy:        p.Policy,
 	}, fn)
 }
 

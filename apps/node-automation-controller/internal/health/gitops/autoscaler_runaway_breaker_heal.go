@@ -111,7 +111,9 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayScalers(
 		} else if f.sts != nil {
 			tmplLabels = f.sts.Spec.Template.Labels
 		}
-		if probefw.IsProtectedSystemNamespace(f.ref.ns) || probefw.IsDBQuorumWorkload(tmplLabels) {
+		if probefw.IsProtectedSystemNamespace(f.ref.ns) ||
+			probefw.IsK0smotronHostedCPNamespace(f.ref.ns) ||
+			probefw.IsDBQuorumWorkload(tmplLabels) {
 			log.Info("skip autoscaler runaway pause on protected/DB workload",
 				"target", f.ref.ns+"/"+f.ref.kind+"/"+f.ref.name)
 			continue

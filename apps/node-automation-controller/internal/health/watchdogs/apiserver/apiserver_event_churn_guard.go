@@ -155,29 +155,39 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	}
 	flooderRep.Close(&p.flooderEmitted, eventChurnFlooderGauge.DeleteLabelValues)
 
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "event_write_churn", Query: eventChurnWriteQuery}},
-	})
-	if !sw.OK() {
+	runWriteProm, gateErr := p.ShouldRunAPIServerPromQL(ctx)
+	switch {
+	case !runWriteProm && gateErr != nil:
 		log.V(1).Info("apiserver-event-churn-guard: PromQL write-churn query unavailable",
-			"error", sw.Err)
+			"error", gateErr)
 		writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", &rep, nil)
-	} else {
-		for _, s := range sw.At(0).Samples {
-			if s.Value < eventChurnWriteRateThreshold {
-				continue
+	case !runWriteProm:
+		log.V(1).Info("apiserver-event-churn-guard: hosted control plane without apiserver metrics — skipping write-churn query")
+	default:
+		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+			Queries: []probefw.PromSweepQuery{{Name: "event_write_churn", Query: eventChurnWriteQuery}},
+		})
+		if !sw.OK() {
+			log.V(1).Info("apiserver-event-churn-guard: PromQL write-churn query unavailable",
+				"error", sw.Err)
+			writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", &rep, nil)
+		} else {
+			for _, s := range sw.At(0).Samples {
+				if s.Value < eventChurnWriteRateThreshold {
+					continue
+				}
+				res := s.Label("resource")
+				if res == "" {
+					res = "-"
+				}
+				client := s.Label("client")
+				if client == "" {
+					client = "-"
+				}
+				key := res + "|" + client
+				writeRep.Set(eventChurnWriteChurnGauge, s.Value, key, []string{res, client})
+				rep.Find(fmt.Sprintf("write churn %s (%s) %.1f/s", res, client, s.Value))
 			}
-			res := s.Label("resource")
-			if res == "" {
-				res = "-"
-			}
-			client := s.Label("client")
-			if client == "" {
-				client = "-"
-			}
-			key := res + "|" + client
-			writeRep.Set(eventChurnWriteChurnGauge, s.Value, key, []string{res, client})
-			rep.Find(fmt.Sprintf("write churn %s (%s) %.1f/s", res, client, s.Value))
 		}
 	}
 	writeRep.Close(&p.writeEmitted, eventChurnWriteChurnGauge.DeleteLabelValues)
@@ -395,6 +405,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 			Obj:    c.ev,
 			Action: "gc-stale-event",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			return p.CS.CoreV1().Events(c.ev.Namespace).Delete(dctx, c.ev.Name,
 				kube.UIDDeleteOptions(c.ev.UID, ""))

@@ -195,6 +195,7 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Tim
 				Obj:    sec,
 				Action: "kms-canary-write",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(cctx context.Context) error {
 				_, err := secrets.Create(cctx, sec, metav1.CreateOptions{})
 				return err
@@ -219,6 +220,7 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Tim
 				Obj:    existing,
 				Action: "kms-canary-write",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(pctx context.Context) error {
 				_, err := secrets.Update(pctx, updated, metav1.UpdateOptions{})
 				return err

@@ -146,39 +146,44 @@ func (d *Deps) AllCRDs(ctx context.Context) ([]apiextensionsv1.CustomResourceDef
 			return nil, fmt.Errorf("no dynamic client — %s census unverifiable",
 				k8smeta.GVRCustomResourceDefinition.Resource)
 		}
-		items, err := safeListUnstructuredGVR(lctx, d, k8smeta.GVRCustomResourceDefinition)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]apiextensionsv1.CustomResourceDefinition, 0, len(items))
-		for i := range items {
-			var crd apiextensionsv1.CustomResourceDefinition
-			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(items[i].Object, &crd); convErr != nil {
-				return nil, fmt.Errorf("decode crd %s: %w", items[i].GetName(), convErr)
+		var out []apiextensionsv1.CustomResourceDefinition
+		if err := safeListEachCRD(lctx, d, func(page []unstructured.Unstructured) error {
+			for i := range page {
+				var crd apiextensionsv1.CustomResourceDefinition
+				if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(page[i].Object, &crd); convErr != nil {
+					return fmt.Errorf("decode crd %s: %w", page[i].GetName(), convErr)
+				}
+				// Drop OpenAPI schemas immediately after decode so fallback
+				// CRD lists never retain 80-150 MiB of validation JSON in heap.
+				for vIdx := range crd.Spec.Versions {
+					crd.Spec.Versions[vIdx].Schema = nil
+				}
+				out = append(out, crd)
 			}
-			out = append(out, crd)
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 		return out, nil
 	})
 }
 
-func safeListUnstructuredGVR(ctx context.Context, d *Deps,
-	gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
+func safeListEachCRD(ctx context.Context, d *Deps, visit func([]unstructured.Unstructured) error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			msg := fmt.Sprint(r)
 			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
 				err = apierrors.NewNotFound(schema.GroupResource{
-					Group:    gvr.Group,
-					Resource: gvr.Resource,
+					Group:    k8smeta.GVRCustomResourceDefinition.Group,
+					Resource: k8smeta.GVRCustomResourceDefinition.Resource,
 				}, "")
 				return
 			}
 			panic(r)
 		}
 	}()
-	return kube.ListAll(ctx, snapshotListOpts(), kube.DynamicPage(d.Dyn.Resource(gvr)))
+	return kube.ListEach(ctx, snapshotListOpts(),
+		kube.DynamicPage(d.Dyn.Resource(k8smeta.GVRCustomResourceDefinition)), visit)
 }
 
 // OptionalCRDOpts configures Deps.ListOptionalCRD.

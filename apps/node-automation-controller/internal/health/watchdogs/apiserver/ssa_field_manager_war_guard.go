@@ -79,6 +79,8 @@ type ssaWarTrack struct {
 	switches         int
 	flaggedLastSweep bool
 	recentManagers   map[string]bool
+	overlapComputed  bool
+	overlapMgrs      []string
 }
 
 type ssaWarWorkload struct {
@@ -278,18 +280,22 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 	curGen := w.obj.GetGeneration()
 	latestMgr, latestTime, recentMgrs := ssaWarInspectManagers(nonStatus, now, prevLatest)
 
-	overlapMgrs := []string(nil)
-	if len(allEntries) >= ssaWarSprawlThreshold {
+	var overlapMgrs []string
+	if prev != nil && curRV != "" && prev.rv == curRV && prev.overlapComputed {
+		overlapMgrs = prev.overlapMgrs
+	} else if len(allEntries) >= ssaWarSprawlThreshold {
 		overlapMgrs = ssaWarOverlappingManagers(nonStatus)
 	}
 
 	if prev == nil {
 		tr := &ssaWarTrack{
-			rv:             curRV,
-			gen:            curGen,
-			latestManager:  latestMgr,
-			latestTime:     latestTime,
-			recentManagers: map[string]bool{},
+			rv:              curRV,
+			gen:             curGen,
+			latestManager:   latestMgr,
+			latestTime:      latestTime,
+			recentManagers:  map[string]bool{},
+			overlapComputed: true,
+			overlapMgrs:     overlapMgrs,
 		}
 		for _, m := range recentMgrs {
 			tr.recentManagers[m] = true
@@ -308,6 +314,9 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 		}
 		return ssaWarFinding{}, false
 	}
+
+	prev.overlapComputed = true
+	prev.overlapMgrs = overlapMgrs
 
 	rvDelta := ssaWarRVDelta(prev.rv, curRV)
 	genDelta := curGen - prev.gen

@@ -184,7 +184,8 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 
 	eligible := make([]*corev1.Pod, 0, len(candidates))
 	for _, pod := range candidates {
-		if probefw.IsProtectedSystemNamespace(pod.Namespace) {
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 			continue
 		}
 		if pod.Annotations["kubernetes.io/config.mirror"] != "" {

@@ -114,7 +114,7 @@ func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (ma
 			collectTypedCRDConversionService(&crds[i], refs)
 		}
 	} else if a.dyn != nil {
-		listErr := kube.ListEach(ctx, opts,
+		listErr := kube.ListEach(ctx, metav1.ListOptions{Limit: crdAuditPageSize},
 			kube.DynamicPage(a.dyn.Resource(k8smeta.GVRCustomResourceDefinition)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {

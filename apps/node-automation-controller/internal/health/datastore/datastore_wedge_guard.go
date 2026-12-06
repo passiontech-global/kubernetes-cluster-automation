@@ -114,20 +114,53 @@ func (c *dsWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 
-	c.checkElasticsearch(ctx, log, now, &rep)
-	c.checkKafkaAndValkey(ctx, log, now, &rep)
-	c.checkRedisPersistenceAndClickHouse(ctx, log, now, &rep)
+	esEndpoints := c.discoverElasticsearch(ctx, &rep)
+	hasKafka, hasValkey := c.discoverKafkaAndValkey(ctx, &rep)
+	hasRedis, hasClickHouse := c.discoverRedisAndClickHouse(ctx, &rep)
+
+	var queries []probefw.PromSweepQuery
+	if len(esEndpoints) > 0 {
+		queries = append(queries, probefw.PromSweepQuery{Name: "pvc_free", Query: dsWedgePVCFreeRatioQuery, Optional: true})
+	}
+	if hasKafka {
+		queries = append(queries, probefw.PromSweepQuery{Name: "kafka_urp", Query: dsWedgeKafkaURPQuery, Optional: true})
+	}
+	if hasValkey {
+		queries = append(queries,
+			probefw.PromSweepQuery{Name: "slot_pfail_fail", Query: dsWedgeValkeyFailQuery, Optional: true},
+			probefw.PromSweepQuery{Name: "slot_migrating_importing", Query: dsWedgeValkeyMigrateQuery, Optional: true},
+		)
+	}
+	if hasRedis {
+		queries = append(queries, probefw.PromSweepQuery{Name: "redis", Query: dsWedgeRedisMisconfQuery, Optional: true})
+	}
+	if hasClickHouse {
+		queries = append(queries, probefw.PromSweepQuery{Name: "clickhouse", Query: dsWedgeClickHouseQuery, Optional: true})
+	}
+	if len(queries) == 0 {
+		return rep.Result(&c.emitted, dsWedgeGauge.DeleteLabelValues,
+			"datastore wedges: ", ", ")
+	}
+
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+	if len(esEndpoints) > 0 {
+		c.evalElasticsearch(ctx, log, now, &rep, esEndpoints, sw)
+	}
+	if hasKafka || hasValkey {
+		c.evalKafkaAndValkey(ctx, log, now, &rep, hasKafka, hasValkey, sw)
+	}
+	if hasRedis || hasClickHouse {
+		c.evalRedisPersistenceAndClickHouse(ctx, log, now, &rep, hasRedis, hasClickHouse, sw)
+	}
 
 	return rep.Result(&c.emitted, dsWedgeGauge.DeleteLabelValues,
 		"datastore wedges: ", ", ")
 }
 
-func (c *dsWedgeGuardCheck) checkElasticsearch(
+func (c *dsWedgeGuardCheck) discoverElasticsearch(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
 	rep *probefw.SweepReport,
-) {
+) []dsWedgeESEndpoint {
 	endpoints := c.esEndpoints
 	if len(endpoints) == 0 {
 		svcs, err := c.AllServices(ctx)
@@ -136,13 +169,13 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 				rep.CarryLedgerWhere(&c.emitted, "service list forbidden (403)", func(_ string, lv []string) bool {
 					return len(lv) > 0 && lv[0] == "elasticsearch"
 				})
-				return
+				return nil
 			}
 			rep.CarryLedgerWhere(&c.emitted, "service list error", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "elasticsearch"
 			})
 			rep.InfraErr(fmt.Errorf("list services: %w", err))
-			return
+			return nil
 		}
 		for i := range svcs {
 			svc := &svcs[i]
@@ -160,28 +193,34 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 
 	if len(endpoints) == 0 {
 		clear(c.esStreaks)
-		return
+		return nil
 	}
+	return endpoints
+}
 
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "pvc_free", Query: dsWedgePVCFreeRatioQuery}},
-	})
+func (c *dsWedgeGuardCheck) evalElasticsearch(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	endpoints []dsWedgeESEndpoint,
+	sw probefw.PromSweepResult,
+) {
 	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
 		return
 	}
-	if !sw.OK() {
+	res, _ := sw.ByName("pvc_free")
+	if res.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus pvc query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
-		if sw.Err != nil {
-			rep.InfraErr(sw.Err)
-		}
+		rep.InfraErr(res.Err)
 		return
 	}
-	pvcSamples := sw.At(0).Samples
+	pvcSamples := res.Samples
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -439,12 +478,10 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		"service", epKey)
 }
 
-func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
+func (c *dsWedgeGuardCheck) discoverKafkaAndValkey(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
 	rep *probefw.SweepReport,
-) {
+) (bool, bool) {
 	hasKafka, hasValkey, podErr, svcErr := c.detectKafkaAndValkeyPresence(ctx)
 	if podErr != nil && !apierrors.IsForbidden(podErr) {
 		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
@@ -465,21 +502,18 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] != dsWedgeReasonBgsaveMisconf
 		})
 	}
-	if !hasKafka && !hasValkey {
-		return
-	}
+	return hasKafka, hasValkey
+}
 
-	var queries []probefw.PromSweepQuery
-	if hasKafka {
-		queries = append(queries, probefw.PromSweepQuery{Name: "kafka_urp", Query: dsWedgeKafkaURPQuery, Optional: true})
-	}
-	if hasValkey {
-		queries = append(queries,
-			probefw.PromSweepQuery{Name: "slot_pfail_fail", Query: dsWedgeValkeyFailQuery, Optional: true},
-			probefw.PromSweepQuery{Name: "slot_migrating_importing", Query: dsWedgeValkeyMigrateQuery, Optional: true},
-		)
-	}
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	hasKafka bool,
+	hasValkey bool,
+	sw probefw.PromSweepResult,
+) {
 	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") || (hasValkey && lv[0] == "valkey"))

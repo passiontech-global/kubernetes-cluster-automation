@@ -1,5 +1,5 @@
 // cluster_health_probes.go — the sweep module root: Setup and the
-// prober. The 147 checks it drives live in per-domain subpackages
+// prober. The 151 checks it drives live in per-domain subpackages
 // under internal/health on top of the shared probefw framework (checks
 // needing longer deadlines such as kine-cnpg-maint implement
 // probefw.PerCheckTimeoutProvider); the roster itself is a registry
@@ -161,6 +161,9 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 	// keeps the CS/Dyn fallback the test Deps shape relies on.
 	deps.Meta = d.Meta
 	deps.Census = d.Census
+	if d.Topology != nil {
+		deps.Topology = d.Topology
+	}
 	deps.ReadFile = d.ReadFile
 	p := &clusterHealthProber{
 		Deps:        deps,
@@ -307,6 +310,10 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 		if nodes, nerr := p.Deps.AllNodes(ctx); nerr == nil {
 			heal.ResolvePolicy(ctx, p.Deps.Policy).ObserveClusterNodes(nodes, p.Now())
 		}
+	}
+	if len(p.checks) > 0 {
+		topo := p.Deps.ClusterTopology(ctx)
+		probefw.ObserveTopologyMetric(topo)
 	}
 	// Deps.Heals accumulates one stamp per healed target under keys
 	// that outlive the object (pod/controller names) — bound the

@@ -43,29 +43,56 @@ type ghostTarget struct {
 	plan       *ghostPlan
 }
 
+type ghostPodSlice struct {
+	ns                string
+	name              string
+	uid               types.UID
+	creationTimestamp time.Time
+	podRefs           []corev1.ObjectReference
+}
+
 func isPodTargetRef(ref *corev1.ObjectReference) bool {
 	return ref != nil && ref.Kind == "Pod" && ref.Name != "" && ref.UID != ""
 }
 
-func sliceHasPodTargetRef(s *discoveryv1.EndpointSlice) bool {
+func extractGhostPodSlice(s *discoveryv1.EndpointSlice) (ghostPodSlice, bool) {
+	var refs []corev1.ObjectReference
 	for i := range s.Endpoints {
-		if isPodTargetRef(s.Endpoints[i].TargetRef) {
-			return true
+		ref := s.Endpoints[i].TargetRef
+		if !isPodTargetRef(ref) {
+			continue
 		}
+		refs = append(refs, *ref)
 	}
-	return false
+	if len(refs) == 0 {
+		return ghostPodSlice{}, false
+	}
+	return ghostPodSlice{
+		ns:                s.Namespace,
+		name:              s.Name,
+		uid:               s.UID,
+		creationTimestamp: s.CreationTimestamp.Time,
+		podRefs:           refs,
+	}, true
 }
 
 func (c *orphanEndpointSliceCleaner) listPodUIDs(ctx context.Context) (map[string]types.UID, error) {
 	podUIDByKey := map[string]types.UID{}
-	if c.census == nil && c.meta != nil {
+	if pods, warm := c.census.WarmPods(); warm {
+		for i := range pods {
+			podUIDByKey[pods[i].Namespace+"/"+pods[i].Name] = pods[i].UID
+		}
+		return podUIDByKey, nil
+	}
+	opts := metav1.ListOptions{
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+	}
+	if c.meta != nil {
 		pods, err := k8smeta.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
 			corev1.SchemeGroupVersion.WithResource("pods"),
 			metav1.NamespaceAll,
-			metav1.ListOptions{
-				Limit:           kube.DefaultListPageSize,
-				ResourceVersion: "0",
-			})
+			opts)
 		if err != nil {
 			return nil, err
 		}
@@ -74,11 +101,7 @@ func (c *orphanEndpointSliceCleaner) listPodUIDs(ctx context.Context) (map[strin
 		}
 		return podUIDByKey, nil
 	}
-	err := kube.ListPodsOrCensus(ctx, c.census, c.cs,
-		metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		},
+	err := kube.ListEach(ctx, opts, kube.Pods(c.cs, metav1.NamespaceAll),
 		func(page []corev1.Pod) error {
 			for i := range page {
 				podUIDByKey[page[i].Namespace+"/"+page[i].Name] = page[i].UID
@@ -92,7 +115,7 @@ func (c *orphanEndpointSliceCleaner) listPodUIDs(ctx context.Context) (map[strin
 }
 
 func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
-	log logr.Logger, now time.Time, podSlices []*discoveryv1.EndpointSlice) (int, error) {
+	log logr.Logger, now time.Time, podSlices []ghostPodSlice) (int, error) {
 	if len(podSlices) == 0 {
 		c.ghostStreak.Prune(func(string) bool { return false })
 		return 0, nil
@@ -115,19 +138,16 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 	for _, s := range podSlices {
 		seenInSlice := map[string]bool{}
 		var candidates []ghostCandidate
-		for j := range s.Endpoints {
-			ref := s.Endpoints[j].TargetRef
-			if !isPodTargetRef(ref) {
-				continue
-			}
+		for j := range s.podRefs {
+			ref := &s.podRefs[j]
 			refNS := ref.Namespace
 			if refNS == "" {
-				refNS = s.Namespace
+				refNS = s.ns
 			}
 			if liveUID, ok := podUIDByKey[refNS+"/"+ref.Name]; ok && liveUID == ref.UID {
 				continue
 			}
-			gkey := "ghost:" + s.Namespace + "/" + s.Name + "/" + string(s.UID) + "/" + string(ref.UID)
+			gkey := "ghost:" + s.ns + "/" + s.name + "/" + string(s.uid) + "/" + string(ref.UID)
 			if seenInSlice[gkey] {
 				continue
 			}
@@ -136,13 +156,13 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 			streak := c.ghostStreak.Hit(gkey)
 			if streak < orphanEndpointSliceStreak {
 				log.Info("ghost endpoint candidate: Pod UID missing — tracking",
-					"endpointslice", s.Namespace+"/"+s.Name,
+					"endpointslice", s.ns+"/"+s.name,
 					"pod", refNS+"/"+ref.Name,
 					"podUID", string(ref.UID),
 					"streak", streak)
 				continue
 			}
-			if now.Sub(s.CreationTimestamp.Time) < orphanEndpointSliceMinAge {
+			if now.Sub(s.creationTimestamp) < orphanEndpointSliceMinAge {
 				continue // too fresh — pod/slice propagation may still be landing
 			}
 			candidates = append(candidates, ghostCandidate{
@@ -154,9 +174,9 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		}
 		if len(candidates) > 0 {
 			ghostTargets = append(ghostTargets, ghostTarget{
-				ns:         s.Namespace,
-				name:       s.Name,
-				uid:        s.UID,
+				ns:         s.ns,
+				name:       s.name,
+				uid:        s.uid,
 				candidates: candidates,
 				plan:       &ghostPlan{},
 			})

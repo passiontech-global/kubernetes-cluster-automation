@@ -297,6 +297,7 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 			Action:        "gc-terminal-debug-pod",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
 			return rawErr

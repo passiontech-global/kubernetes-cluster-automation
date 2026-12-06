@@ -41,7 +41,8 @@ type namespaceTerminatingWedgedCheck struct {
 	// emitted is the emitted-gauge ledger — a tuple that stops
 	// being reported gets DeleteLabelValues'd rather than leaking a
 	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
+	emitted           state.GaugeLedger[string]
+	emptyScanCooldown state.CooldownSet
 }
 
 // newNamespaceTerminatingWedgedCheck builds the namespace-terminating-wedged check — its
@@ -55,9 +56,10 @@ const (
 	CheckNameNamespaceWedged = "namespace-terminating-wedged"
 
 	// namespace-terminating-wedged — namespace-terminating-wedged knobs.
-	nsTerminatingMinAge      = 20 * time.Minute
-	nsFinalizerSweepCooldown = 30 * time.Minute
-	nsFinalizerMaxStrips     = 20
+	nsTerminatingMinAge          = 20 * time.Minute
+	nsFinalizerSweepCooldown     = 30 * time.Minute
+	nsFinalizerEmptyScanCooldown = 15 * time.Minute
+	nsFinalizerMaxStrips         = 20
 )
 
 var (
@@ -98,7 +100,7 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 		}
 		rep.Emit(namespaceTerminatingWedgedGauge, ns.Name,
 			[]string{ns.Name}, nsStuckDiagnostic(ns, now))
-		p.nsFinalizerSweep(ctx, log, ns.Name, now, &discCache)
+		p.nsFinalizerSweep(ctx, log, ns, now, &discCache)
 	}
 	return rep.Result(&p.emitted, namespaceTerminatingWedgedGauge.DeleteLabelValues,
 		"namespaces wedged Terminating >"+nsTerminatingMinAge.String()+": ", " | ")
@@ -204,13 +206,15 @@ type nsDiscoveryCache struct {
 // per namespace; a discovery failure skips the sweep (detection
 // already FAILed the check).
 func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
-	log logr.Logger, nsName string, now time.Time, discCache *nsDiscoveryCache) {
+	log logr.Logger, ns *corev1.Namespace, now time.Time, discCache *nsDiscoveryCache) {
 
-	if p.Dyn == nil {
+	if p.Dyn == nil || ns == nil {
 		return
 	}
+	nsName := ns.Name
 	ck := probefw.SelfHealKey(CheckNameNamespaceWedged, "finalsweep/"+nsName)
-	if p.Heals.CooledDown(ck, nsFinalizerSweepCooldown, now) {
+	if p.Heals.CooledDown(ck, nsFinalizerSweepCooldown, now) ||
+		p.emptyScanCooldown.CooledDown(nsName, nsFinalizerEmptyScanCooldown, now) {
 		return
 	}
 	// Finalizer stripping is a live-object mutation — it rides the
@@ -256,6 +260,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		log.Info("WARN: partial discovery failure — sweeping the resolved groups",
 			"namespace", nsName, "error", err)
 	}
+	lists = filterListsByNamespaceConditions(ns, lists)
 	stripped := 0
 	// attempted tracks whether a patch was actually SENT, not whether
 	// it landed. heal.RefundGrant's contract (see platform/heal/budget)
@@ -263,6 +268,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	// nothing — an attempted write that 409/404'd or failed is still
 	// a spent token, not a free retry.
 	attempted := false
+	hadListErr := false
 	for _, rl := range lists {
 		if rl == nil {
 			continue
@@ -308,6 +314,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 					meta.IsNoMatchError(lerr) {
 					continue
 				}
+				hadListErr = true
 				p.IncError(ctx)
 				log.Info("WARN: namespace finalizer sweep — resource list failed",
 					"namespace", nsName, "gvr", gvr.String(), "error", lerr)
@@ -349,7 +356,134 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			"namespace", nsName, "stripped", stripped)
 	} else if !attempted {
 		p.RefundGrant(ctx, now)
+		if !hadListErr {
+			p.emptyScanCooldown.Stamp(nsName, now)
+		}
 	}
+}
+
+type nsConditionHint struct {
+	group    string
+	resource string
+	hasGroup bool
+}
+
+// filterListsByNamespaceConditions narrows ServerPreferredResources discovery
+// lists using NamespaceContentRemaining / NamespaceFinalizersRemaining condition
+// messages when present so empty/unrelated GVRs (100-250/ns) are skipped.
+// Fails open to the full list whenever conditions are missing, indicate
+// discovery/content failure, or parse/match nothing.
+func filterListsByNamespaceConditions(ns *corev1.Namespace, lists []*metav1.APIResourceList) []*metav1.APIResourceList {
+	if ns == nil || len(lists) == 0 {
+		return lists
+	}
+	var hints []nsConditionHint
+	for _, c := range ns.Status.Conditions {
+		if c.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch c.Type {
+		case corev1.NamespaceDeletionContentFailure,
+			corev1.NamespaceDeletionDiscoveryFailure,
+			corev1.NamespaceDeletionGVParsingFailure:
+			return lists
+		case corev1.NamespaceContentRemaining:
+			hints = append(hints, parseNamespaceContentRemainingHints(c.Message)...)
+		case corev1.NamespaceFinalizersRemaining:
+			hints = append(hints, parseNamespaceFinalizersRemainingHints(c.Message)...)
+		}
+	}
+	if len(hints) == 0 {
+		return lists
+	}
+	var filtered []*metav1.APIResourceList
+	for _, rl := range lists {
+		if rl == nil {
+			continue
+		}
+		gv, err := schema.ParseGroupVersion(rl.GroupVersion)
+		if err != nil {
+			continue
+		}
+		var matched []metav1.APIResource
+		for _, r := range rl.APIResources {
+			if hintsMatchAPIResource(hints, gv.Group, r.Name) {
+				matched = append(matched, r)
+			}
+		}
+		if len(matched) > 0 {
+			cp := *rl
+			cp.APIResources = matched
+			filtered = append(filtered, &cp)
+		}
+	}
+	if len(filtered) == 0 {
+		return lists
+	}
+	return filtered
+}
+
+func parseNamespaceContentRemainingHints(msg string) []nsConditionHint {
+	idx := strings.Index(msg, ":")
+	if idx < 0 {
+		return nil
+	}
+	body := msg[idx+1:]
+	var hints []nsConditionHint
+	for _, part := range strings.Split(body, ",") {
+		part = strings.TrimSpace(part)
+		if before, ok := strings.CutSuffix(part, " resource instances"); ok {
+			part = strings.TrimSpace(before)
+		} else if before, ok := strings.CutSuffix(part, " resource instance"); ok {
+			part = strings.TrimSpace(before)
+		}
+		if hasIdx := strings.Index(part, " has "); hasIdx > 0 {
+			token := strings.TrimSpace(part[:hasIdx])
+			if h, ok := parseGroupResourceToken(token); ok {
+				hints = append(hints, h)
+			}
+		}
+	}
+	return hints
+}
+
+func parseNamespaceFinalizersRemainingHints(msg string) []nsConditionHint {
+	idx := strings.Index(msg, ":")
+	if idx < 0 {
+		return nil
+	}
+	// NamespaceFinalizersRemaining lists finalizer tokens like
+	// "<domain>/finalizer in 2 resource instances" without resource plurals,
+	// unless structured resource.group tokens are present. Return any exact
+	// "has <N>" tokens if present; finalizer-only messages yield nil so we fail open.
+	return parseNamespaceContentRemainingHints(msg)
+}
+
+func parseGroupResourceToken(token string) (nsConditionHint, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" || strings.ContainsAny(token, " /") {
+		return nsConditionHint{}, false
+	}
+	res, grp, hasDot := strings.Cut(token, ".")
+	if res == "" {
+		return nsConditionHint{}, false
+	}
+	if !hasDot {
+		return nsConditionHint{resource: res}, true
+	}
+	return nsConditionHint{resource: res, group: grp, hasGroup: true}, true
+}
+
+func hintsMatchAPIResource(hints []nsConditionHint, group, resource string) bool {
+	for _, h := range hints {
+		if h.resource != resource {
+			continue
+		}
+		if !h.hasGroup || h.group == group {
+			return true
+		}
+	}
+	return false
 }
 
 // maybeStripFinalizers removes strippable finalizers from one
@@ -405,6 +539,7 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 		Obj:    obj,
 		Action: "strip-dead-owner-finalizer",
 		Now:    p.Now(),
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		// Past this point a mutation IS attempted — the heal budget's
 		// token is spent whether or not the apiserver accepts the patch.

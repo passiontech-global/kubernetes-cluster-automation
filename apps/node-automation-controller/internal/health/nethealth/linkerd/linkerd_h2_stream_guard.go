@@ -149,14 +149,24 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 	// Ready siblings per controller UID — the heal's "someone can
 	// absorb the traffic" proof.
 	readyByOwner := probefw.ReadyByOwner(pods)
+	hasMeshed := false
+	for i := range pods {
+		if kube.PodIsMeshed(&pods[i].Spec) {
+			hasMeshed = true
+			break
+		}
+	}
 
 	var rep, identityRep, oomRep, balancerRep probefw.SweepReport
 
 	// Phase 1 — candidate collection plus the cheap OOM report.
 	// The Prometheus prefilter narrows the per-pod log tails to
 	// suspect pods only; nil is "inconclusive" and the legacy
-	// full-mesh scan runs.
-	suspect := p.linkerdSuspectPods(ctx, log)
+	// full-mesh scan runs. Skip PromQL altogether when no meshed pods exist.
+	var suspect map[string]bool
+	if hasMeshed {
+		suspect = p.linkerdSuspectPods(ctx, log)
+	}
 	var cands []*corev1.Pod
 	// scanLive is the log-scan boundary's retention set: every meshed
 	// pod old enough to scan — NOT just this sweep's Prometheus
@@ -309,8 +319,10 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	// linkerd-h2-stream-guard — outbound balancer lockout: the client-side proxies
 	// whose failure-accrual kept a target dead after it recovered.
-	p.scanOutboundBalancers(ctx, log, now, pods, readyByOwner,
-		&rep, &balancerRep)
+	if hasMeshed {
+		p.scanOutboundBalancers(ctx, log, now, pods, readyByOwner,
+			&rep, &balancerRep)
+	}
 	balancerRep.Close(&p.balancerEmitted,
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues)
 

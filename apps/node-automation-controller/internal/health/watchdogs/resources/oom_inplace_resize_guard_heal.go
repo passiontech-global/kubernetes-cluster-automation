@@ -26,6 +26,9 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 ) {
 	var eligible []oomResizeCandidate
 	for _, cand := range candidates {
+		if probefw.IsK0smotronHostedCPNamespace(cand.pod.Namespace) {
+			continue
+		}
 		if cand.pod.Annotations["kubernetes.io/config.mirror"] != "" {
 			continue
 		}

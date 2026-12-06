@@ -473,6 +473,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 		Action:        "clear-resourceclaim-reserved-for",
 		Now:           now,
 		BudgetGranted: true,
+		Policy:        c.Policy,
 	}, func(pctx context.Context) error {
 		_, perr := c.Dyn.Resource(k8smeta.GVRResourceClaim).Namespace(claim.Namespace).
 			Patch(pctx, claim.Name, types.MergePatchType, payload, metav1.PatchOptions{}, "status")

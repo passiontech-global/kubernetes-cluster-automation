@@ -36,7 +36,8 @@ func (c *nativeSidecarHealthGuardCheck) healFindings(
 		if healedPod[pod.UID] || pod.DeletionTimestamp != nil {
 			continue
 		}
-		if probefw.IsProtectedSystemNamespace(pod.Namespace) {
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 			log.V(1).Info("skip native-sidecar heal: protected system namespace",
 				"pod", pod.Namespace+"/"+pod.Name)
 			continue
@@ -160,7 +161,8 @@ func (c *nativeSidecarHealthGuardCheck) tryBounceControllerPod(
 	readyByOwner map[types.UID]int,
 	now time.Time,
 ) bool {
-	if probefw.IsProtectedSystemNamespace(pod.Namespace) {
+	if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+		probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 		return false
 	}
 	ctrl := metav1.GetControllerOf(pod)

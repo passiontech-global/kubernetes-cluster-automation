@@ -121,7 +121,21 @@ func MarkPVCDeleted(ctx context.Context, uid types.UID) {
 	}
 	ov.mu.Lock()
 	ov.pvcTombstones[uid] = struct{}{}
+	ov.pvcTombstoneGen++
 	ov.mu.Unlock()
+}
+
+// PVCTombstoneGen reports the overlay's PVC tombstone generation — how
+// many MarkPVCDeleted calls this sweep has seen.
+func PVCTombstoneGen(ctx context.Context) uint64 {
+	ov := sweepOverlay(ctx)
+	if ov == nil {
+		return 0
+	}
+	ov.mu.RLock()
+	gen := ov.pvcTombstoneGen
+	ov.mu.RUnlock()
+	return gen
 }
 
 // FilterPVCTombstones returns pvcs minus this sweep's deleted-UID

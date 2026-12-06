@@ -79,7 +79,9 @@ func init() {
 type subPathWorkload = driftWorkload
 
 func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
-	if probefw.IsProtectedSystemNamespace(ns) || probefw.IsDBQuorumWorkload(templateLabels) {
+	if probefw.IsProtectedSystemNamespace(ns) ||
+		probefw.IsK0smotronHostedCPNamespace(ns) ||
+		probefw.IsDBQuorumWorkload(templateLabels) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(annos[kube.AnnoSubPathReloadOptOut])) {

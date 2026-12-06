@@ -6,6 +6,10 @@ package probefw
 import (
 	"context"
 	"errors"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
@@ -199,6 +203,122 @@ func (d *Deps) PromQuery(ctx context.Context, query string) ([]promq.Sample, err
 		return samples, queryErr
 	})
 	return v, err
+}
+
+// ErrNoPromEndpoint is returned when no Prometheus endpoint is configured.
+var ErrNoPromEndpoint = errNoPromEndpoint
+
+const (
+	apiserverMetricsCacheTTL   = 30 * time.Minute
+	apiserverMetricsProbeQuery = "count(apiserver_request_total)"
+)
+
+type apiMetricsCache struct {
+	mu        sync.Mutex
+	sf        singleflight.Group
+	set       bool
+	has       bool
+	endpoint  string
+	expiresAt time.Time
+}
+
+func (d *Deps) ensureAPIMetricsCache() *apiMetricsCache {
+	if c := d.apiMetrics.Load(); c != nil {
+		return c
+	}
+	nc := &apiMetricsCache{}
+	if d.apiMetrics.CompareAndSwap(nil, nc) {
+		return nc
+	}
+	return d.apiMetrics.Load()
+}
+
+// HasAPIServerMetrics reports whether Prometheus exposes any apiserver_*
+// series (via count(apiserver_request_total)), caching positive and
+// clean-empty responses per endpoint for 30m. Transient Prom errors and
+// unconfigured endpoints are never cached so checks remain fail-closed.
+func (d *Deps) HasAPIServerMetrics(ctx context.Context) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	endpoint, err := d.PromEndpointCtx(ctx)
+	if err != nil {
+		return false, err
+	}
+	nowFn := d.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	cache := d.ensureAPIMetricsCache()
+	cache.mu.Lock()
+	if cache.set && cache.endpoint == endpoint && now.Before(cache.expiresAt) {
+		has := cache.has
+		cache.mu.Unlock()
+		return has, nil
+	}
+	cache.mu.Unlock()
+
+	type probeRes struct {
+		has bool
+	}
+	v, qerr, _ := cache.sf.Do(endpoint, func() (any, error) {
+		nowInner := nowFn()
+		cache.mu.Lock()
+		if cache.set && cache.endpoint == endpoint && nowInner.Before(cache.expiresAt) {
+			has := cache.has
+			cache.mu.Unlock()
+			return probeRes{has: has}, nil
+		}
+		cache.mu.Unlock()
+
+		probeCtx := ctx
+		if probeCtx == nil {
+			probeCtx = context.Background()
+		}
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(probeCtx), snapshotListTimeout)
+		defer cancel()
+
+		samples, err := d.PromQuery(probeCtx, apiserverMetricsProbeQuery)
+		if err != nil {
+			return nil, err
+		}
+		has := len(samples) > 0 && samples[0].Value > 0
+
+		cache.mu.Lock()
+		cache.set = true
+		cache.has = has
+		cache.endpoint = endpoint
+		cache.expiresAt = nowInner.Add(apiserverMetricsCacheTTL)
+		cache.mu.Unlock()
+		return probeRes{has: has}, nil
+	})
+	if qerr != nil {
+		return false, qerr
+	}
+	res, ok := v.(probeRes)
+	if !ok {
+		return false, nil
+	}
+	return res.has, nil
+}
+
+// ShouldRunAPIServerPromQL reports whether apiserver_* PromQL queries should
+// execute in the current cluster topology. Self-hosted clusters always return
+// (true, nil). On hosted-k0smotron child clusters it checks the 30m-cached
+// HasAPIServerMetrics probe: returning (false, nil) when Prometheus confirms no
+// apiserver series exist, (false, ErrNoPromEndpoint) when unconfigured, or
+// (false, err) on transient Prometheus failure so callers stay fail-closed.
+func (d *Deps) ShouldRunAPIServerPromQL(ctx context.Context) (bool, error) {
+	if !d.ClusterTopology(ctx).IsHostedControlPlane() {
+		return true, nil
+	}
+	has, err := d.HasAPIServerMetrics(ctx)
+	if err != nil {
+		return false, err
+	}
+	return has, nil
 }
 
 // errPromCircuitOpen is the fast-fail PromQuery returns once the

@@ -282,42 +282,68 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	summaryRep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) bool {
-	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, kube.Secrets(c.CS, "kube-system"))
+	metaList, err := c.AllSecretMeta(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			log.V(1).Info("WARN: clustermesh secret scan skipped (403)", "error", err)
+			log.V(1).Info("WARN: clustermesh secret meta scan skipped (403)", "error", err)
 			meshRep.CarryLedgerTo(&c.meshEmitted, "secret list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[1] == mcTrustReasonTLSCertExpiring
 			})
 			return false
 		}
-		summaryRep.InfraErr(fmt.Errorf("list secrets: %w", err))
+		summaryRep.InfraErr(fmt.Errorf("list secret metadata: %w", err))
 		meshRep.CarryLedgerTo(&c.meshEmitted, "secret list error", summaryRep, func(_ string, lv []string) bool {
 			return len(lv) >= 2 && lv[1] == mcTrustReasonTLSCertExpiring
 		})
 		return false
 	}
 
-	var matched []*corev1.Secret
-	for i := range secrets {
-		s := &secrets[i]
-		if s.DeletionTimestamp != nil || s.Namespace != "kube-system" {
+	var matchedMeta []metav1.PartialObjectMetadata
+	for i := range metaList {
+		m := &metaList[i]
+		if m.DeletionTimestamp != nil || m.Namespace != "kube-system" {
 			continue
 		}
-		if strings.HasPrefix(s.Name, "clustermesh-apiserver-") {
-			matched = append(matched, s)
+		if strings.HasPrefix(m.Name, "clustermesh-apiserver-") {
+			matchedMeta = append(matchedMeta, *m)
 		}
 	}
-	if len(matched) == 0 {
+	if len(matchedMeta) == 0 {
 		return false
 	}
 
-	slices.SortFunc(matched, func(a, b *corev1.Secret) int {
+	slices.SortFunc(matchedMeta, func(a, b metav1.PartialObjectMetadata) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
+
+	var matched []*corev1.Secret
+	for i := range matchedMeta {
+		s, gerr := c.GetSecret(ctx, matchedMeta[i].Namespace, matchedMeta[i].Name)
+		if gerr != nil {
+			if apierrors.IsNotFound(gerr) {
+				continue
+			}
+			if apierrors.IsForbidden(gerr) {
+				log.V(1).Info("WARN: clustermesh secret get skipped (403)", "secret", matchedMeta[i].Namespace+"/"+matchedMeta[i].Name, "error", gerr)
+				meshRep.CarryLedgerTo(&c.meshEmitted, "secret get forbidden (403)", summaryRep, func(_ string, lv []string) bool {
+					return len(lv) >= 2 && lv[1] == mcTrustReasonTLSCertExpiring
+				})
+				continue
+			}
+			summaryRep.InfraErr(fmt.Errorf("get clustermesh secret %s/%s: %w", matchedMeta[i].Namespace, matchedMeta[i].Name, gerr))
+			meshRep.CarryLedgerTo(&c.meshEmitted, "secret get error", summaryRep, func(_ string, lv []string) bool {
+				return len(lv) >= 2 && lv[1] == mcTrustReasonTLSCertExpiring
+			})
+			continue
+		}
+		if s == nil || s.DeletionTimestamp != nil {
+			continue
+		}
+		matched = append(matched, s)
+	}
+	if len(matched) == 0 {
+		return true
+	}
 
 	for _, s := range matched {
 		soonest, ok := mcTrustEarliestSecretCertNotAfter(s)

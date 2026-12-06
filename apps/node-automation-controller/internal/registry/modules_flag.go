@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -180,6 +181,25 @@ func ResolveDryRunModules(raw string) (DryRunSelection, error) {
 //     error aborts boot: a module that fails to register is a
 //     broken operator, not a degraded one.
 func SetupModules(deps shared.Deps, mods []shared.Module) error {
+	if deps.Topology == nil {
+		cs := deps.ProbeCS
+		if cs == nil {
+			cs = deps.CS
+		}
+		dyn := deps.ProbeDyn
+		if dyn == nil {
+			dyn = deps.Dyn
+		}
+		deps.Topology = kube.NewTopologyDetector(kube.TopologyOpts{
+			CS:         cs,
+			Dyn:        dyn,
+			NodeReader: kube.CachedNodeReader(deps.CachedClient()),
+			Mode:       kube.TopologyModeFromEnv(),
+			OnObserve: func(t kube.ClusterTopology) {
+				metrics.ObserveClusterTopology(t.CPHosting, t.IsK0smotronManagement)
+			},
+		})
+	}
 	for _, m := range Modules {
 		metrics.PredeclareQueue(m.Name)
 	}

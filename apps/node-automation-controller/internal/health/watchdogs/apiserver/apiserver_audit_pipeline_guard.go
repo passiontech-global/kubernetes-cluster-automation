@@ -18,6 +18,7 @@ package apiserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -121,8 +122,33 @@ func NewAPIServerAuditPipelineGuardCheck(d *probefw.Deps) probefw.Check {
 }
 
 func runAPIServerAuditPipelineGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
-	queries := make([]probefw.PromSweepQuery, len(apiserverAuditQueries))
-	for i, q := range apiserverAuditQueries {
+	topo := sc.Deps.ClusterTopology(ctx)
+	if topo.IsHostedControlPlane() {
+		runAPIServer, gateErr := sc.Deps.ShouldRunAPIServerPromQL(ctx)
+		if !runAPIServer {
+			if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+				sc.Log.V(1).Info("apiserver-audit-pipeline-guard skipped: prometheus unconfigured")
+				return sc.CarryFinish("prometheus unconfigured")
+			}
+			if gateErr != nil {
+				sc.Log.V(1).Info("apiserver-audit-pipeline-guard skipped: prometheus unavailable", "error", gateErr)
+				return sc.CarryInfraFinish("prometheus unavailable", gateErr)
+			}
+			sc.Log.V(1).Info("apiserver-audit-pipeline-guard skipped: hosted control plane without apiserver metrics")
+			return sc.Finish()
+		}
+	}
+
+	specs := make([]apiserverAuditQuerySpec, 0, len(apiserverAuditQueries))
+	for _, q := range apiserverAuditQueries {
+		if topo.IsHostedControlPlane() &&
+			(q.reason == apiserverAuditReasonBlockingModeRisk || q.reason == apiserverAuditReasonRotationUnbounded) {
+			continue
+		}
+		specs = append(specs, q)
+	}
+	queries := make([]probefw.PromSweepQuery, len(specs))
+	for i, q := range specs {
 		queries[i] = probefw.PromSweepQuery{
 			Name:     q.reason,
 			Query:    q.query,
@@ -142,7 +168,7 @@ func runAPIServerAuditPipelineGuard(ctx context.Context, sc *probefw.SweepContex
 
 	policy := heal.ResolvePolicy(ctx, sc.Deps.Policy)
 
-	for i, q := range apiserverAuditQueries {
+	for i, q := range specs {
 		qres := sw.At(i)
 		if qres.Err != nil {
 			sc.Report.InfraErr(fmt.Errorf("promql %s: %w", q.reason, qres.Err))

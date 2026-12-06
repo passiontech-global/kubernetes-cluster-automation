@@ -20,6 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -40,6 +41,8 @@ func outlierDeployPod(ns, deploy, hash, name string, ready bool,
 	p.OwnerReferences = []metav1.OwnerReference{{
 		Kind: "ReplicaSet", Name: deploy + "-" + hash,
 		UID: owner, Controller: ptr.To(true)}}
+	p.Spec.NodeName = "node-1"
+	p.Spec.Containers = []corev1.Container{{Name: kube.LinkerdProxyContainer}}
 	return p
 }
 
@@ -535,5 +538,25 @@ func TestLinkerdOutlierPresenceGateSkipsPromQL(t *testing.T) {
 	}
 	if promHits.Load() != 0 {
 		t.Fatalf("expected 0 PromQL queries when 0 pods exist, got %d", promHits.Load())
+	}
+}
+
+func TestLinkerdOutlierUnmeshedPodsSkipsPromQL(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	plainPod := probetest.PodWithPhase("apps", "plain-0", corev1.PodRunning, true, 20*time.Minute)
+	p := probetest.NewDeps(fake.NewSimpleClientset(plainPod), probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when only unmeshed pods exist, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL queries when no meshed pods exist, got %d", promHits.Load())
 	}
 }

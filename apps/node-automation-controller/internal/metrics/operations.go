@@ -9,6 +9,9 @@
 package metrics
 
 import (
+	"strconv"
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
@@ -264,6 +267,35 @@ var EscalationDroppedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "Total non-blocking guardrail escalations dropped by reason.",
 }, []string{"reason"})
 
+// ClusterTopologyInfo marks (1) the active detected or overridden
+// 2D k0smotron cluster topology pair (cp_hosting, k0smotron_mgmt).
+var ClusterTopologyInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_cluster_topology_info",
+	Help: "1 for the active cluster control-plane topology (cp_hosting, k0smotron_mgmt).",
+}, []string{"cp_hosting", "k0smotron_mgmt"})
+
+var (
+	clusterTopologyMu     sync.Mutex
+	clusterTopologyActive bool
+	clusterTopologyLastCP string
+	clusterTopologyLastMg string
+)
+
+// ObserveClusterTopology exports 1 on the active (cp_hosting, k0smotron_mgmt)
+// label pair and removes any previously observed stale pair on transition.
+func ObserveClusterTopology(cpHosting string, k0smotronMgmt bool) {
+	mgmtLabel := strconv.FormatBool(k0smotronMgmt)
+	clusterTopologyMu.Lock()
+	defer clusterTopologyMu.Unlock()
+	if clusterTopologyActive && (clusterTopologyLastCP != cpHosting || clusterTopologyLastMg != mgmtLabel) {
+		ClusterTopologyInfo.DeleteLabelValues(clusterTopologyLastCP, clusterTopologyLastMg)
+	}
+	ClusterTopologyInfo.WithLabelValues(cpHosting, mgmtLabel).Set(1)
+	clusterTopologyActive = true
+	clusterTopologyLastCP = cpHosting
+	clusterTopologyLastMg = mgmtLabel
+}
+
 // operationsCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -285,6 +317,7 @@ var operationsCollectors = []prometheus.Collector{
 	OrphanedRunsCancelledTotal, SucceededJobsCollectedTotal,
 	HealPartitionGuardFrozen, HealPartitionGuardTripsTotal,
 	EscalationDroppedTotal,
+	ClusterTopologyInfo,
 }
 
 func init() {

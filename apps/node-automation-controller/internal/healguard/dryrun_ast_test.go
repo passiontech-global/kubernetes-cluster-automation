@@ -340,8 +340,10 @@ func isInsideGuardedScope(
 					return true
 				}
 			case *ast.KeyValueExpr:
-				if key, ok := p.Key.(*ast.Ident); ok && guardedFields[key.Name] && p.Value == lit {
-					return true
+				if key, ok := p.Key.(*ast.Ident); ok && p.Value == lit {
+					if guardedFields[key.Name] || isSanctionedCallbackField(pf, stack[:j], key.Name) {
+						return true
+					}
 				}
 			case *ast.FuncDecl, *ast.FuncLit:
 				j = -1
@@ -435,6 +437,31 @@ func sanctionedCallbackIndices(pf parsedFile, call *ast.CallExpr) (map[int]bool,
 		return map[int]bool{2: true}, true
 	}
 	return nil, false
+}
+
+// isSanctionedCallbackField reports whether fieldName: funcLit is passed directly
+// as PatchFn/StampFn in the WorkloadPatchOpts arg of heal.WorkloadPatchAndStamp.
+func isSanctionedCallbackField(pf parsedFile, ancestors []ast.Node, fieldName string) bool {
+	if (fieldName != "PatchFn" && fieldName != "StampFn") || len(ancestors) < 2 {
+		return false
+	}
+	cl, ok := ancestors[len(ancestors)-1].(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	call, ok := ancestors[len(ancestors)-2].(*ast.CallExpr)
+	if !ok || len(call.Args) < 2 || call.Args[1] != cl {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return pf.imports[pkg.Name] == healImportPath && sel.Sel.Name == "WorkloadPatchAndStamp"
 }
 
 // findThinWrappers identifies package-level functions/methods that accept
@@ -940,6 +967,11 @@ func hasEnclosingWrapper(
 			switch p := stack[j].(type) {
 			case *ast.CallExpr:
 				if isCallbackArg(pf, p, lit, thinWrappers, localWrappers) {
+					return true
+				}
+			case *ast.KeyValueExpr:
+				if key, ok := p.Key.(*ast.Ident); ok && p.Value == lit &&
+					isSanctionedCallbackField(pf, stack[:j], key.Name) {
 					return true
 				}
 			case *ast.FuncDecl, *ast.FuncLit:

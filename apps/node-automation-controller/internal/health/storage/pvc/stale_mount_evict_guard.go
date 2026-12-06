@@ -314,6 +314,10 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 			break
 		}
 		pod := cand.pod
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			continue
+		}
 		if metav1.GetControllerOf(pod) == nil {
 			sc.Log.Info("skip stale-mount eviction: unowned pod",
 				"pod", pod.Namespace+"/"+pod.Name, "node", cand.node)

@@ -71,6 +71,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			BudgetGranted: true,
 			TargetModule:  CheckNameGPUFleetStragglerGuard,
 			TargetKey:     nodeName,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			return kube.TaintNode(pctx, c.CS, n.Name, gpuStragglerTaintKey, gpuStragglerTaintValue, corev1.TaintEffectPreferNoSchedule)
 		})
@@ -121,6 +122,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			Obj:    n,
 			Action: "untaint-gpu-straggler",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(pctx context.Context) error {
 			return kube.UntaintNode(pctx, c.CS, n.Name, gpuStragglerTaintKey)
 		})

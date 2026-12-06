@@ -102,16 +102,38 @@ func (w *coreDNSWatchdog) probeFQDNUncached(ctx context.Context) (string, map[st
 	// headless service with a ready endpoint; the newest
 	// ClusterIP service is kept only as the fallback answer.
 	var clusterIPPick *svcCand
+	var censusSlices []discoveryv1.EndpointSlice
+	var censusSlicesErr error
+	var censusSlicesLoaded bool
 	for i := range cands {
 		svc := &cands[i]
 		if w.now.Now().Sub(svc.created) >= corednsLogSinceS*time.Second {
 			continue
 		}
-		eps, err := kube.ListAll(ctx,
-			metav1.ListOptions{
-				ResourceVersion: "0",
-				LabelSelector:   discoveryv1.LabelServiceName + "=" + svc.name},
-			kube.EndpointSlices(w.cs, svc.ns))
+		var eps []discoveryv1.EndpointSlice
+		var err error
+		if w.census != nil {
+			if !censusSlicesLoaded {
+				censusSlices, censusSlicesErr = w.census.EndpointSlices(ctx, w.cs)
+				censusSlicesLoaded = true
+			}
+			if censusSlicesErr != nil {
+				err = censusSlicesErr
+			} else {
+				for si := range censusSlices {
+					es := &censusSlices[si]
+					if es.Namespace == svc.ns && es.Labels[discoveryv1.LabelServiceName] == svc.name {
+						eps = append(eps, *es)
+					}
+				}
+			}
+		} else {
+			eps, err = kube.ListAll(ctx,
+				metav1.ListOptions{
+					ResourceVersion: "0",
+					LabelSelector:   discoveryv1.LabelServiceName + "=" + svc.name},
+				kube.EndpointSlices(w.cs, svc.ns))
+		}
 		if err != nil {
 			log.Info("dns: cannot list endpointslices — skipping probe candidate",
 				"service", svc.ns+"/"+svc.name, "error", err)
@@ -177,49 +199,61 @@ func (w *coreDNSWatchdog) probeFQDNFromSlicesWithSvcs(ctx context.Context, svcBy
 	}
 	maxRVBySvc := map[svcProbeKey]int64{}
 	addrsBySvc := map[svcProbeKey]*svcAddrs{}
-	err := kube.ListEach(ctx,
-		metav1.ListOptions{ResourceVersion: "0"},
-		kube.EndpointSlices(w.cs, metav1.NamespaceAll),
-		func(items []discoveryv1.EndpointSlice) error {
-			for i := range items {
-				es := &items[i]
-				svcName := es.Labels[discoveryv1.LabelServiceName]
-				if svcName == "" {
-					continue
+	visitSlices := func(items []discoveryv1.EndpointSlice) {
+		for i := range items {
+			es := &items[i]
+			svcName := es.Labels[discoveryv1.LabelServiceName]
+			if svcName == "" {
+				continue
+			}
+			key := svcProbeKey{es.Namespace, svcName}
+			sa := addrsBySvc[key]
+			ready := false
+			for _, ep := range es.Endpoints {
+				epReady := ep.Conditions.Ready != nil && *ep.Conditions.Ready
+				if epReady {
+					ready = true
 				}
-				key := svcProbeKey{es.Namespace, svcName}
-				sa := addrsBySvc[key]
-				ready := false
-				for _, ep := range es.Endpoints {
-					epReady := ep.Conditions.Ready != nil && *ep.Conditions.Ready
+				if len(ep.Addresses) > 0 {
+					if sa == nil {
+						sa = &svcAddrs{}
+						addrsBySvc[key] = sa
+					}
 					if epReady {
-						ready = true
+						sa.ready = append(sa.ready, ep.Addresses...)
+					} else {
+						sa.notReady = append(sa.notReady, ep.Addresses...)
 					}
-					if len(ep.Addresses) > 0 {
-						if sa == nil {
-							sa = &svcAddrs{}
-							addrsBySvc[key] = sa
-						}
-						if epReady {
-							sa.ready = append(sa.ready, ep.Addresses...)
-						} else {
-							sa.notReady = append(sa.notReady, ep.Addresses...)
-						}
-					}
-				}
-				if !ready {
-					continue
-				}
-				rv, err := strconv.ParseInt(es.ResourceVersion, 10, 64)
-				if err != nil {
-					continue
-				}
-				if prev, ok := maxRVBySvc[key]; !ok || rv > prev {
-					maxRVBySvc[key] = rv
 				}
 			}
-			return nil
-		})
+			if !ready {
+				continue
+			}
+			rv, perr := strconv.ParseInt(es.ResourceVersion, 10, 64)
+			if perr != nil {
+				continue
+			}
+			if prev, ok := maxRVBySvc[key]; !ok || rv > prev {
+				maxRVBySvc[key] = rv
+			}
+		}
+	}
+	var err error
+	if w.census != nil {
+		var items []discoveryv1.EndpointSlice
+		items, err = w.census.EndpointSlices(ctx, w.cs)
+		if err == nil {
+			visitSlices(items)
+		}
+	} else {
+		err = kube.ListEach(ctx,
+			metav1.ListOptions{ResourceVersion: "0"},
+			kube.EndpointSlices(w.cs, metav1.NamespaceAll),
+			func(items []discoveryv1.EndpointSlice) error {
+				visitSlices(items)
+				return nil
+			})
+	}
 	if err != nil {
 		log.Info("dns: cannot list endpointslices — fallback inconclusive", "error", err)
 		return "", nil, "", "", false

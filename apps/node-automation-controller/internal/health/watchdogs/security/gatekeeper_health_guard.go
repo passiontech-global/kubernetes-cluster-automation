@@ -26,6 +26,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,18 +85,21 @@ type gatekeeperHealthCheck struct {
 
 	healEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	oomBaselines  map[string]*probefw.ContainerTerminationBaseline
+	firstSeen      state.FirstSeenLedger
+	emitted        state.GaugeLedger[string]
+	eventCooldown  state.CooldownSet
+	oomBaselines   map[string]*probefw.ContainerTerminationBaseline
+	auditCadence   probefw.HeavyCadence
+	lastAuditStale bool
 }
 
 // NewGatekeeperHealthGuardCheck constructs the gatekeeper-health-guard check,
 // resolving NODE_AUTOMATION_GATEKEEPER_HEAL_ENABLED once at construction.
 func NewGatekeeperHealthGuardCheck(d *probefw.Deps) probefw.Check {
 	return &gatekeeperHealthCheck{
-		Deps:        d,
-		healEnabled: envx.Gate(gatekeeperHealEnv, true),
+		Deps:         d,
+		healEnabled:  envx.Gate(gatekeeperHealEnv, true),
+		auditCadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval, StaggerKey: CheckNameGatekeeperHealthGuard},
 	}
 }
 
@@ -216,53 +220,89 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	auditStale := false
-	if podErr == nil && auditRunning && len(constraintResources) > 0 {
-		slices.Sort(constraintResources)
-		for _, resName := range constraintResources {
-			gvr := schema.GroupVersionResource{
-				Group:    "constraints.gatekeeper.sh",
-				Version:  "v1beta1",
-				Resource: resName,
+	auditPred := func(_ string, lv []string) bool {
+		return len(lv) >= 4 && lv[3] == gatekeeperReasonAuditStale
+	}
+	switch {
+	case podErr != nil || !auditRunning || len(constraintResources) == 0:
+		p.lastAuditStale = false
+	default:
+		due, _ := p.auditCadence.DueIn(ctx, now)
+		if !due {
+			auditStale = p.lastAuditStale
+			rep.CarryLedgerWhere(&p.emitted, "constraint audit cadence", auditPred)
+		} else {
+			slices.Sort(constraintResources)
+			type constraintScanSlot struct {
+				resName string
+				items   []unstructured.Unstructured
+				err     error
 			}
-			items, cAvail, cBlocked := p.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
-				Kind:   resName,
-				Rep:    &rep,
-				Ledger: &p.emitted,
-				CarryPred: func(_ string, lv []string) bool {
-					return len(lv) >= 4 && lv[3] == gatekeeperReasonAuditStale
-				},
-			})
-			if cBlocked || !cAvail {
-				continue
-			}
-			for i := range items {
-				c := &items[i]
-				if c.GetDeletionTimestamp() != nil {
-					continue
-				}
-				tsStr, ok := k8smeta.NestedString(c.Object, "status", "auditTimestamp")
-				if !ok || tsStr == "" {
-					continue
-				}
-				ts, err := time.Parse(time.RFC3339, tsStr)
-				if err != nil {
-					continue
-				}
-				if now.Sub(ts) <= gatekeeperAuditMaxStale {
-					continue
-				}
-				auditStale = true
-				cKind := cmp.Or(c.GetKind(), "Constraint")
-				findings = append(findings, gatekeeperFinding{
-					apiVersion: "constraints.gatekeeper.sh/v1beta1",
-					kind:       cKind,
-					ns:         c.GetNamespace(),
-					name:       c.GetName(),
-					uid:        c.GetUID(),
-					reason:     gatekeeperReasonAuditStale,
-					detail: fmt.Sprintf("%s %s auditTimestamp stale (%s > %s) while gatekeeper-audit is Running",
-						cKind, c.GetName(), now.Sub(ts).Truncate(time.Minute), gatekeeperAuditMaxStale),
+			slots := make([]constraintScanSlot, len(constraintResources))
+			eg, ectx := errgroup.WithContext(ctx)
+			eg.SetLimit(4)
+			for i, resName := range constraintResources {
+				eg.Go(func() error {
+					gvr := schema.GroupVersionResource{
+						Group:    "constraints.gatekeeper.sh",
+						Version:  "v1beta1",
+						Resource: resName,
+					}
+					items, err := p.SafeAllUnstructured(ectx, gvr)
+					slots[i] = constraintScanSlot{resName: resName, items: items, err: err}
+					return nil
 				})
+			}
+			_ = eg.Wait()
+
+			hadConstraintErr := false
+			for _, slot := range slots {
+				if slot.err != nil {
+					if kube.IsCRDAbsent(slot.err) {
+						continue
+					}
+					hadConstraintErr = true
+					if apierrors.IsForbidden(slot.err) {
+						log.V(1).Info(slot.resName+" list skipped (403)", "error", slot.err)
+					} else {
+						rep.InfraErr(fmt.Errorf("list %s: %w", slot.resName, slot.err))
+					}
+					rep.CarryLedgerWhere(&p.emitted, slot.resName+" unavailable", auditPred)
+					continue
+				}
+				for i := range slot.items {
+					c := &slot.items[i]
+					if c.GetDeletionTimestamp() != nil {
+						continue
+					}
+					tsStr, ok := k8smeta.NestedString(c.Object, "status", "auditTimestamp")
+					if !ok || tsStr == "" {
+						continue
+					}
+					ts, err := time.Parse(time.RFC3339, tsStr)
+					if err != nil {
+						continue
+					}
+					if now.Sub(ts) <= gatekeeperAuditMaxStale {
+						continue
+					}
+					auditStale = true
+					cKind := cmp.Or(c.GetKind(), "Constraint")
+					findings = append(findings, gatekeeperFinding{
+						apiVersion: "constraints.gatekeeper.sh/v1beta1",
+						kind:       cKind,
+						ns:         c.GetNamespace(),
+						name:       c.GetName(),
+						uid:        c.GetUID(),
+						reason:     gatekeeperReasonAuditStale,
+						detail: fmt.Sprintf("%s %s auditTimestamp stale (%s > %s) while gatekeeper-audit is Running",
+							cKind, c.GetName(), now.Sub(ts).Truncate(time.Minute), gatekeeperAuditMaxStale),
+					})
+				}
+			}
+			p.lastAuditStale = auditStale
+			if !hadConstraintErr {
+				p.auditCadence.Record(now, probefw.Result{Pass: !auditStale})
 			}
 		}
 	}

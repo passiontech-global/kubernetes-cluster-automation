@@ -39,12 +39,10 @@ const (
 	dsWedgeEventClickHouseReadonly = "DatastoreClickHouseReadonly"
 )
 
-func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
+func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
 	rep *probefw.SweepReport,
-) {
+) (bool, bool) {
 	svcs, svcErr := c.AllServices(ctx)
 	pods, podErr := c.AllPods(ctx)
 
@@ -90,21 +88,21 @@ func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
 		rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) || lv[0] == "clickhouse")
 		})
-		return
+		return false, false
 	}
 
-	if !hasRedis && !hasClickHouse {
-		return
-	}
+	return hasRedis, hasClickHouse
+}
 
-	var queries []probefw.PromSweepQuery
-	if hasRedis {
-		queries = append(queries, probefw.PromSweepQuery{Name: "redis", Query: dsWedgeRedisMisconfQuery, Optional: true})
-	}
-	if hasClickHouse {
-		queries = append(queries, probefw.PromSweepQuery{Name: "clickhouse", Query: dsWedgeClickHouseQuery, Optional: true})
-	}
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	hasRedis bool,
+	hasClickHouse bool,
+	sw probefw.PromSweepResult,
+) {
 	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||

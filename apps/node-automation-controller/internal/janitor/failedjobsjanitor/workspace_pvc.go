@@ -152,6 +152,23 @@ func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, 
 func (j *failedJobsJanitor) claimedPVCNames(ctx context.Context,
 	ns string) (map[string]bool, error) {
 	claims := map[string]bool{}
+	visitPod := func(p *corev1.Pod) {
+		if p.Status.Phase == corev1.PodSucceeded ||
+			p.Status.Phase == corev1.PodFailed {
+			return
+		}
+		for _, claim := range kube.PodClaimedPVCs(p) {
+			claims[claim] = true
+		}
+	}
+	if warmPods, warm := j.census.WarmPods(); warm {
+		for i := range warmPods {
+			if warmPods[i].Namespace == ns {
+				visitPod(&warmPods[i])
+			}
+		}
+		return claims, nil
+	}
 	// Streamed pages — the scan only accumulates claim names, so each
 	// page's pod bodies die with the page (needs Spec.Volumes +
 	// Status.Phase, so metadata lists cannot serve it).
@@ -163,14 +180,7 @@ func (j *failedJobsJanitor) claimedPVCNames(ctx context.Context,
 		kube.Pods(j.cs, ns),
 		func(page []corev1.Pod) error {
 			for i := range page {
-				p := &page[i]
-				if p.Status.Phase == corev1.PodSucceeded ||
-					p.Status.Phase == corev1.PodFailed {
-					continue
-				}
-				for _, claim := range kube.PodClaimedPVCs(p) {
-					claims[claim] = true
-				}
+				visitPod(&page[i])
 			}
 			return nil
 		})

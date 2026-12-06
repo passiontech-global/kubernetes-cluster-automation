@@ -378,4 +378,58 @@ func TestGatekeeperHealthGuardOOMRecencyAndReadyGate(t *testing.T) {
 			t.Fatalf("sibling container OOM baseline was prematurely pruned: %+v", chk.oomBaselines)
 		}
 	})
+
+	t.Run("constraint audit skips dynamic lists inside HeavyCadence while preserving stale gauge", func(t *testing.T) {
+		gatekeeperUnhealthyGauge.Reset()
+		ct := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "templates.gatekeeper.sh/v1",
+			"kind":       "ConstraintTemplate",
+			"metadata":   map[string]any{"name": "k8suniqueingresshost"},
+			"spec": map[string]any{
+				"crd": map[string]any{"spec": map[string]any{"names": map[string]any{"kind": "K8sUniqueIngressHost"}}},
+			},
+			"status": map[string]any{"created": true},
+		}}
+		constraintStale := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "constraints.gatekeeper.sh/v1beta1",
+			"kind":       "K8sUniqueIngressHost",
+			"metadata":   map[string]any{"name": "must-have-owner", "uid": "c-stale-uid"},
+			"status": map[string]any{
+				"auditTimestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}}
+		auditPod := gatekeeperPod("gatekeeper-audit-0", true, base.Add(-1*time.Hour),
+			corev1.ContainerStatus{Name: "audit", Ready: true})
+		var constraintLists int
+		dyn := gatekeeperTestDyn(ct, constraintStale)
+		dyn.PrependReactor("list", "k8suniqueingresshosts", func(ktesting.Action) (bool, runtime.Object, error) {
+			constraintLists++
+			return false, nil, nil
+		})
+		cs := fake.NewSimpleClientset(auditPod)
+		d := probetest.NewDeps(cs, dyn)
+		chk := NewGatekeeperHealthGuardCheck(d)
+
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected auditTimestamp stale failure on sweep 1")
+		}
+		if constraintLists != 1 {
+			t.Fatalf("sweep 1 constraint lists = %d, want 1", constraintLists)
+		}
+
+		// Within 30m HeavyCadence: skips Constraint LIST while retaining active audit_timestamp_stale gauge.
+		probetest.FreezeNow(d, base.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected carried auditTimestamp stale failure on skipped HeavyCadence tick")
+		}
+		if constraintLists != 1 {
+			t.Fatalf("skipped HeavyCadence tick must not re-list constraints, got %d", constraintLists)
+		}
+		if m := probetest.FindMetric(t, "node_automation_gatekeeper_unhealthy", map[string]string{
+			"kind": "K8sUniqueIngressHost", "namespace": "", "name": "must-have-owner", "reason": gatekeeperReasonAuditStale,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried audit_timestamp_stale=1 gauge, got %v", m)
+		}
+	})
 }

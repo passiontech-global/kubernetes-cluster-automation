@@ -95,7 +95,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 				},
 			})
 			if err != nil {
-				heal.RefundGrant(now)
+				heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 				metrics.IncError(g.Queue)
 				log.Error(err, "marshal CEL critical-NS exclusion patch", "kind", p.Kind, "policy", p.Name)
 				emitExposed()

@@ -472,4 +472,26 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 			t.Fatalf("expected refunded target breaker to allow apps/web-0 on sweep 2, got %v", *evicted)
 		}
 	})
+
+	t.Run("k0smotron, capi-system, and kmc-* pods/PVCs are never evicted", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_PVC_RESIZE_BOUNCE_ENABLED", "true")
+
+		var objs []runtime.Object
+		for _, ns := range []string{"k0smotron", "capi-system", "kmc-prod"} {
+			pvc := pvcWithCondition(ns, "data-0", corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+			pvc.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+			pod := makePVCStallPod(ns, "cp-0", "data-0", stsOwner, nil)
+			objs = append(objs, pvc, pod)
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		evicted := capturePVCStallEvictions(cs, nil)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewPVCResizeStallGuardCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(*evicted) != 0 {
+			t.Fatalf("k0smotron/capi-system/kmc-* pods must never be evicted, got %v", *evicted)
+		}
+	})
 }

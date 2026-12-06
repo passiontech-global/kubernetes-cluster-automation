@@ -235,6 +235,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			Obj:    &cand.meta,
 			Action: "prune-crd-stored-versions",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.Dyn.Resource(k8smeta.GVRCustomResourceDefinition).Patch(
 				pctx, cand.name, types.MergePatchType, statusPayload, metav1.PatchOptions{}, "status",

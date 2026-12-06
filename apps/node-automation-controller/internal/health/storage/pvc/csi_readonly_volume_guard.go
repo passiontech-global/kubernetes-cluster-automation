@@ -301,6 +301,10 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 			break
 		}
 		pod := cand.pod
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			continue
+		}
 		if metav1.GetControllerOf(pod) == nil {
 			sc.Log.Info("skip csi-readonly eviction: unowned pod",
 				"pod", pod.Namespace+"/"+pod.Name, "node", cand.node, "pvc", cand.pvcKey)

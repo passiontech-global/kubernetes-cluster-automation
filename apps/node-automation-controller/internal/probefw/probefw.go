@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/client-go/dynamic"
@@ -138,6 +139,13 @@ type Deps struct {
 	// directly per sweep.
 	Census *kube.SharedCensus
 
+	// Topology is the 15m TTL 2D k0smotron topology detector shared across
+	// checks and core modules. Nil falls back to uncached DetectClusterTopology.
+	Topology *kube.TopologyDetector
+	topoMode string
+
+	apiMetrics atomic.Pointer[apiMetricsCache]
+
 	// Maintenance is the shared maintenance-mutex verdict every heal
 	// gate in the sweep memoizes on — wired from
 	// shared.Deps.Maintenance by the sweep module so ALL checks pay
@@ -201,10 +209,47 @@ func NewDeps(name string, cs kubernetes.Interface, dyn dynamic.Interface,
 	}
 	deps.Prom = promq.Client{HTTP: deps.HTTPClient, Timeout: cfg.Timeouts.Check}
 	deps.promEndpointOverride = envx.Getenv("HEALTH_PROMETHEUS_QUERY_URL", "")
+	deps.topoMode = kube.TopologyModeFromEnv()
+	deps.Topology = kube.NewTopologyDetector(kube.TopologyOpts{
+		Mode:      deps.topoMode,
+		OnObserve: ObserveTopologyMetric,
+	})
+	deps.apiMetrics.Store(&apiMetricsCache{})
 	heal.SetDryRunHookIfUnset(func(sig heal.DryRunSignal) {
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 	})
 	return deps
+}
+
+// ObserveTopologyMetric exports the active 2D cluster topology gauge pair.
+func ObserveTopologyMetric(t kube.ClusterTopology) {
+	metrics.ObserveClusterTopology(t.CPHosting, t.IsK0smotronManagement)
+}
+
+// ClusterTopology returns the cached 2D cluster control-plane topology,
+// reusing sweep-cached nodes when already loaded.
+func (d *Deps) ClusterTopology(ctx context.Context) kube.ClusterTopology {
+	opts := kube.TopologyOpts{
+		CS:         d.CS,
+		Dyn:        d.Dyn,
+		NodeReader: d.NodeReader,
+		Now:        d.Now,
+		Mode:       d.topoMode,
+		OnObserve:  ObserveTopologyMetric,
+	}
+	if ctx != nil {
+		if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok && s != nil {
+			if nodes, loaded := s.nodes.peek(); loaded {
+				opts.Nodes = nodes
+			}
+		}
+	}
+	if d.Topology != nil {
+		return d.Topology.TopologyWithOpts(ctx, opts)
+	}
+	res, _ := kube.DetectClusterTopology(ctx, opts)
+	ObserveTopologyMetric(res)
+	return res
 }
 
 // IncError increments the module's run-error counters unless ctx was

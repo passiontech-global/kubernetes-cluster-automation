@@ -255,6 +255,7 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		Obj:    wh,
 		Action: "kargo-warehouse-refresh",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, err := p.Dyn.Resource(k8smeta.GVRKargoWarehouse).
 			Namespace(wh.GetNamespace()).Patch(pctx, wh.GetName(),

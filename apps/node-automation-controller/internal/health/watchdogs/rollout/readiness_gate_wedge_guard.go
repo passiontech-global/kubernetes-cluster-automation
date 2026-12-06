@@ -150,6 +150,10 @@ func healReadinessGateOptedInPods(ctx context.Context, d *probefw.Deps, log logr
 			break
 		}
 		pod := f.pod
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			continue
+		}
 		podKey := pod.Namespace + "/" + pod.Name
 		if seenPod[podKey] {
 			continue

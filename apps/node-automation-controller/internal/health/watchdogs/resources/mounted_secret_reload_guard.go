@@ -212,7 +212,8 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 }
 
 func mountedSecretOptedIn(ns string, annos map[string]string) bool {
-	if probefw.IsProtectedSystemNamespace(ns) {
+	if probefw.IsProtectedSystemNamespace(ns) ||
+		probefw.IsK0smotronHostedCPNamespace(ns) {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(annos[annoReloadOnSecretChange]), "true")

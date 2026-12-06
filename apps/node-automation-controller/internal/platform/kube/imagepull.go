@@ -264,57 +264,56 @@ func CountImagePullRegistryOutage(ctx context.Context,
 // pod/namespace counts and per-registry outage aggregations.
 func ScanImagePullCensus(ctx context.Context,
 	cs kubernetes.Interface) (ImagePullCensus, error) {
+	return scanImagePullCensusWith(ctx, func(visit func([]corev1.Pod) error) error {
+		return ListEach(ctx,
+			metav1.ListOptions{Limit: DefaultListPageSize},
+			Pods(cs, metav1.NamespaceAll),
+			visit)
+	})
+}
+
+// ScanImagePullCensusOr scans non-terminal Pods using SharedCensus when warm
+// (or fallback ListEach when cold/nil) to avoid duplicate full-cluster Pod LISTs.
+func ScanImagePullCensusOr(ctx context.Context, census *SharedCensus,
+	cs kubernetes.Interface) (ImagePullCensus, error) {
+	return scanImagePullCensusWith(ctx, func(visit func([]corev1.Pod) error) error {
+		return ListPodsOrCensus(ctx, census, cs, metav1.ListOptions{
+			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+			Limit:         DefaultListPageSize,
+		}, visit)
+	})
+}
+
+func scanImagePullCensusWith(ctx context.Context,
+	scan func(func([]corev1.Pod) error) error) (ImagePullCensus, error) {
 
 	var out ImagePullCensus
 	nsSeen := map[string]bool{}
 	regPods := map[string]map[string]bool{}
 	regNS := map[string]map[string]bool{}
 
-	err := ListEach(ctx,
-		metav1.ListOptions{Limit: DefaultListPageSize},
-		Pods(cs, metav1.NamespaceAll),
-		func(items []corev1.Pod) error {
-			for i := range items {
-				p := &items[i]
-				if p.DeletionTimestamp != nil ||
-					p.Status.Phase == corev1.PodSucceeded ||
-					p.Status.Phase == corev1.PodFailed {
-					continue
-				}
-				podStalled := false
-				podKey := p.Namespace + "/" + p.Name
+	err := scan(func(items []corev1.Pod) error {
+		for i := range items {
+			p := &items[i]
+			if p.DeletionTimestamp != nil ||
+				p.Status.Phase == corev1.PodSucceeded ||
+				p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			podStalled := false
+			podKey := p.Namespace + "/" + p.Name
 
-				inspect := func(statuses []corev1.ContainerStatus, specList []corev1.Container) {
-					for _, cs := range statuses {
-						if pullWaitingReason(cs) == "" {
-							continue
-						}
-						podStalled = true
-						if !IsRegistryOutageMessage(cs.State.Waiting.Message) {
-							continue
-						}
-						img := findContainerImage(specList, cs.Name)
-						img = cmp.Or(img, cs.Image)
-						reg := NormalizedRegistryHost(img)
-						if reg == "" {
-							reg = "unknown"
-						}
-						if regPods[reg] == nil {
-							regPods[reg] = map[string]bool{}
-							regNS[reg] = map[string]bool{}
-						}
-						regPods[reg][podKey] = true
-						regNS[reg][p.Namespace] = true
+			inspect := func(statuses []corev1.ContainerStatus, specList []corev1.Container) {
+				for _, cs := range statuses {
+					if pullWaitingReason(cs) == "" {
+						continue
 					}
-				}
-
-				inspect(p.Status.ContainerStatuses, p.Spec.Containers)
-				inspect(p.Status.InitContainerStatuses, p.Spec.InitContainers)
-				inspectEphemeral(p, func(cs corev1.ContainerStatus, img string) {
 					podStalled = true
 					if !IsRegistryOutageMessage(cs.State.Waiting.Message) {
-						return
+						continue
 					}
+					img := findContainerImage(specList, cs.Name)
+					img = cmp.Or(img, cs.Image)
 					reg := NormalizedRegistryHost(img)
 					if reg == "" {
 						reg = "unknown"
@@ -325,15 +324,35 @@ func ScanImagePullCensus(ctx context.Context,
 					}
 					regPods[reg][podKey] = true
 					regNS[reg][p.Namespace] = true
-				})
-
-				if podStalled {
-					out.StallPods++
-					nsSeen[p.Namespace] = true
 				}
 			}
-			return nil
-		})
+
+			inspect(p.Status.ContainerStatuses, p.Spec.Containers)
+			inspect(p.Status.InitContainerStatuses, p.Spec.InitContainers)
+			inspectEphemeral(p, func(cs corev1.ContainerStatus, img string) {
+				podStalled = true
+				if !IsRegistryOutageMessage(cs.State.Waiting.Message) {
+					return
+				}
+				reg := NormalizedRegistryHost(img)
+				if reg == "" {
+					reg = "unknown"
+				}
+				if regPods[reg] == nil {
+					regPods[reg] = map[string]bool{}
+					regNS[reg] = map[string]bool{}
+				}
+				regPods[reg][podKey] = true
+				regNS[reg][p.Namespace] = true
+			})
+
+			if podStalled {
+				out.StallPods++
+				nsSeen[p.Namespace] = true
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return ImagePullCensus{}, err
 	}

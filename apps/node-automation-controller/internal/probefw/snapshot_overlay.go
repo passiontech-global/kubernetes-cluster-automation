@@ -31,6 +31,24 @@ func (s *sweepSnapshot) podCensusView(ctx context.Context,
 	return out
 }
 
+// pvcCensusView returns src minus this sweep's PVC tombstones,
+// memoized per (census identity, pvcTombstoneGen) identically to
+// podCensusView.
+func (s *sweepSnapshot) pvcCensusView(ctx context.Context,
+	src []corev1.PersistentVolumeClaim) []corev1.PersistentVolumeClaim {
+
+	gen := kube.PVCTombstoneGen(ctx)
+	s.pvcViewMu.Lock()
+	defer s.pvcViewMu.Unlock()
+	if s.pvcFiltered != nil && s.pvcViewGen == gen &&
+		elemSliceSame(s.pvcViewSrc, src) {
+		return s.pvcFiltered
+	}
+	out := kube.FilterPVCTombstones(ctx, src)
+	s.pvcViewGen, s.pvcViewSrc, s.pvcFiltered = gen, src, out
+	return out
+}
+
 // podNodeView returns the PodNodes placement map minus the pods the
 // overlay has tombstoned, memoized per (index source identity,
 // podTombstoneGen). idxSrc is the filtered census slice the index

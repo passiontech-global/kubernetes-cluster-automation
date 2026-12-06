@@ -219,7 +219,8 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 
 		for i := range pods {
 			p := &pods[i]
-			if probefw.IsProtectedSystemNamespace(p.Namespace) {
+			if probefw.IsProtectedSystemNamespace(p.Namespace) ||
+				probefw.IsK0smotronHostedCPNamespace(p.Namespace) {
 				continue
 			}
 			if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodPending {
@@ -280,7 +281,7 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 				}
 				c.relaxDeployment(ctx, log, &rep, tw.dep, confirmedDeadZones, now)
 			case "StatefulSet":
-				if kube.EffectiveAnnos(ctx, tw.sts)[kube.AnnoTopologyRelaxOptIn] != "true" {
+				if kube.EffectiveAnno(ctx, tw.sts, kube.AnnoTopologyRelaxOptIn) != "true" {
 					continue
 				}
 				c.relaxStatefulSet(ctx, log, &rep, tw.sts, confirmedDeadZones, now)
@@ -344,10 +345,10 @@ func topologyRecordedZones(ctx context.Context, deploys []appsv1.Deployment, sts
 		}
 	}
 	for i := range deploys {
-		add(kube.EffectiveAnnos(ctx, &deploys[i])[kube.AnnoTopologyRelaxedBy])
+		add(kube.EffectiveAnno(ctx, &deploys[i], kube.AnnoTopologyRelaxedBy))
 	}
 	for i := range stss {
-		add(kube.EffectiveAnnos(ctx, &stss[i])[kube.AnnoTopologyRelaxedBy])
+		add(kube.EffectiveAnno(ctx, &stss[i], kube.AnnoTopologyRelaxedBy))
 	}
 	return out
 }
@@ -411,7 +412,7 @@ func hasZoneScheduleAnywayConstraint(tscs []corev1.TopologySpreadConstraint) boo
 }
 
 func eligibleDeploymentForRelax(ctx context.Context, dep *appsv1.Deployment) bool {
-	if kube.EffectiveAnnos(ctx, dep)[kube.AnnoTopologyRelaxOptOut] == "true" {
+	if kube.EffectiveAnno(ctx, dep, kube.AnnoTopologyRelaxOptOut) == "true" {
 		return false
 	}
 	return !probefw.IsDBQuorumWorkload(dep.Spec.Template.Labels)

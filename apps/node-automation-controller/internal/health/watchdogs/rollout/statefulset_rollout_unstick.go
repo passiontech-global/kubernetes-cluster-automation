@@ -326,7 +326,9 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	sts *appsv1.StatefulSet, pod *corev1.Pod,
 	healed map[string]bool) {
 
-	if !p.healEnabled {
+	if !p.healEnabled ||
+		probefw.IsProtectedSystemNamespace(sts.Namespace) ||
+		probefw.IsK0smotronHostedCPNamespace(sts.Namespace) {
 		return
 	}
 	stsKey := sts.Namespace + "/" + sts.Name

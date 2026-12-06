@@ -30,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	discoveryfake "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
@@ -38,8 +40,18 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
+
+func newHCPMgmtDeps(cs *fake.Clientset, dyn dynamic.Interface) *probefw.Deps {
+	fd := cs.Discovery().(*discoveryfake.FakeDiscovery)
+	fd.Resources = append(fd.Resources, &metav1.APIResourceList{
+		GroupVersion: "controlplane.cluster.x-k8s.io/v1beta2",
+		APIResources: []metav1.APIResource{{Name: "k0smotroncontrolplanes", Kind: "K0smotronControlPlane"}},
+	})
+	return probetest.NewDeps(cs, dyn)
+}
 
 func makeKCP(ns, name, clusterName string, ready bool, certSecret string) *unstructured.Unstructured {
 	obj := map[string]any{
@@ -190,13 +202,13 @@ users:
 }
 
 func TestHCPGuardianAbsentCRDAndEmptyClusterPass(t *testing.T) {
-	d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+	d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("absent CRD must pass cleanly, got %+v", res)
 	}
 
-	d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClientWithCRDs())
+	d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClientWithCRDs())
 	chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 	if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty CRD list must pass cleanly, got %+v", res)
@@ -219,7 +231,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
 
@@ -274,7 +286,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -313,7 +325,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 30, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -373,7 +385,7 @@ func TestHCPGuardianLiveTLSHTTPKubeconfigProbe(t *testing.T) {
 	pod := makeHCPPod(ns, "kmc-prod-0", cluster, "127.0.0.1", int32(portNum), true)
 	kc := buildTestKubeconfigSecret(ns, cluster, caPEM, "secret-token-xyz")
 	cs := fake.NewSimpleClientset(pod, kc)
-	d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -411,7 +423,7 @@ func TestHCPGuardianOOMAndLogTailSignatures(t *testing.T) {
 		},
 	}}
 	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
-	d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -459,7 +471,7 @@ func TestHCPGuardianPKICertExpiryAndStallAudit(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(caSec)
 	dyn := testutil.NewDynWithCRDs(kcp, rm)
-	d := probetest.NewDeps(cs, dyn)
+	d := newHCPMgmtDeps(cs, dyn)
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -512,7 +524,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 				},
 			},
 		}}
-		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
 		base := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -532,7 +544,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 				map[string]any{"type": "Available", "status": "False"},
 			},
 		}
-		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
+		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
 		probetest.FreezeNow(d2, base)
 		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 		_ = probetest.Drive(t, t.Context(), d2, chk2)
@@ -554,7 +566,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		pod0 := makeHCPPod(ns, "kmc-kcfail-0", cluster, "10.244.1.20", 6443, true)
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, kc)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		base := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -626,7 +638,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		}
 		kcp := makeKCP(ns, cluster, cluster, true, "pkifail-ca")
 		cs := fake.NewSimpleClientset(caSec)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
@@ -667,7 +679,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		pod := makeHCPPod(ns, "kmc-logpair-0", cluster, "10.244.4.10", 6443, true)
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod, kc)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -753,7 +765,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		rmUnpaused := makeRemoteMachine(ns, "rm-unpaused", cluster, false)
 		rmUnpaused.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "false"})
 
-		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
@@ -771,7 +783,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		}
 
 		// Adding an unpaused unready RemoteMachine in the same cluster still alerts past stallMinAge.
-		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
+		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
 		probetest.FreezeNow(d2, base)
 		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 		if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass {
@@ -809,7 +821,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		kcpActive := makeKCP(ns, activeCluster, activeCluster, true, "")
 		rmActive := makeRemoteMachine(ns, "rm-active", activeCluster, false)
 
-		d := probetest.NewDeps(
+		d := newHCPMgmtDeps(
 			fake.NewSimpleClientset(),
 			testutil.NewDynWithCRDs(
 				clSpecPaused, clAnnoPaused, clActive,
@@ -844,7 +856,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		kcp := makeKCP(ns, cluster, cluster, true, "")
 		rm := makeRemoteMachine(ns, "rm-toggle", cluster, false)
 		dyn := testutil.NewDynWithCRDs(kcp, rm)
-		d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), dyn)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
 		probetest.FreezeNow(d, base)
@@ -898,7 +910,7 @@ func TestBug16HCPProbeClosesIdleConnectionsOnSecretRotationAndPrune(t *testing.T
 	oldTR := &idleCloseTrackTransport{}
 	oldClient := &http.Client{Transport: oldTR}
 	c := &HCPGuardianCheck{
-		Deps: probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs()),
+		Deps: newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs()),
 		clusterClient: map[string]cachedClusterClient{
 			key: {secretRV: "100", client: oldClient},
 		},
@@ -975,7 +987,7 @@ func TestHCPGuardianRemoteMachineForbiddenContinuesKCPAudit(t *testing.T) {
 		return false, nil, nil
 	})
 	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
-	d := probetest.NewDeps(cs, dyn)
+	d := newHCPMgmtDeps(cs, dyn)
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 	chk.logTailEnabled = false
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
@@ -1049,5 +1061,29 @@ func TestHCPGuardianRemoteMachineForbiddenContinuesKCPAudit(t *testing.T) {
 		"cluster": clusterKey, "pod": "kmc-" + cluster + "-0", "reason": reasonOOMKilled,
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected KCP pod oom_killed=1 emitted even when RemoteMachine returns 403, got %v", m)
+	}
+}
+
+func TestHCPGuardianNoOpOnNonManagementCluster(t *testing.T) {
+	var dynCalls atomic.Int32
+	dyn := testutil.NewDynWithCRDs(makeKCP("kmc-child", "child", "child", false, ""))
+	dyn.PrependReactor("list", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		dynCalls.Add(1)
+		return false, nil, nil
+	})
+	cs := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cp-1",
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+	})
+	d := probetest.NewDeps(cs, dyn)
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("non-management cluster must no-op cleanly, got %+v", res)
+	}
+	if got := dynCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 dynamic list calls on non-management cluster, got %d", got)
 	}
 }

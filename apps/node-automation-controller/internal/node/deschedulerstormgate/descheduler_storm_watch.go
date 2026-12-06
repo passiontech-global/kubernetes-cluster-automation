@@ -6,8 +6,6 @@
 package deschedulerstormgate
 
 import (
-	"maps"
-
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -31,17 +29,78 @@ var nodeSweepRequests = shared.SweepRequests("descheduler-storm-gate-sweep")
 var stormSignalChanges = shared.NodeUpdatePredicate(true, func(oldN, newN *corev1.Node) bool {
 	return oldN.Spec.Unschedulable != newN.Spec.Unschedulable ||
 		oldN.Annotations[kube.AnnoPreCordonedBy] != newN.Annotations[kube.AnnoPreCordonedBy] ||
-		!maps.Equal(condStatusMap(oldN), condStatusMap(newN)) ||
-		!maps.Equal(taintKeySet(oldN), taintKeySet(newN))
+		!condStatusEqual(oldN.Status.Conditions, newN.Status.Conditions) ||
+		!taintKeysEqual(oldN.Spec.Taints, newN.Spec.Taints)
 })
 
-// taintKeySet compares taint key membership independent of slice order.
-func taintKeySet(n *corev1.Node) map[string]bool {
-	m := make(map[string]bool, len(n.Spec.Taints))
-	for _, t := range n.Spec.Taints {
-		m[t.Key] = true
+func taintKeysEqual(a, b []corev1.Taint) bool {
+	if len(a) == len(b) {
+		sameOrder := true
+		for i := range a {
+			if a[i].Key != b[i].Key {
+				sameOrder = false
+				break
+			}
+		}
+		if sameOrder {
+			return true
+		}
 	}
-	return m
+	hasTaintKey := func(s []corev1.Taint, key string) bool {
+		for i := range s {
+			if s[i].Key == key {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range a {
+		if !hasTaintKey(b, a[i].Key) {
+			return false
+		}
+	}
+	for i := range b {
+		if !hasTaintKey(a, b[i].Key) {
+			return false
+		}
+	}
+	return true
+}
+
+func condStatusEqual(a, b []corev1.NodeCondition) bool {
+	if len(a) == len(b) {
+		sameOrder := true
+		for i := range a {
+			if a[i].Type != b[i].Type || a[i].Status != b[i].Status {
+				sameOrder = false
+				break
+			}
+		}
+		if sameOrder {
+			return true
+		}
+	}
+	lastCondStatus := func(s []corev1.NodeCondition, typ corev1.NodeConditionType) (corev1.ConditionStatus, bool) {
+		for i := len(s) - 1; i >= 0; i-- {
+			if s[i].Type == typ {
+				return s[i].Status, true
+			}
+		}
+		return "", false
+	}
+	for i := range a {
+		stA, _ := lastCondStatus(a, a[i].Type)
+		stB, ok := lastCondStatus(b, a[i].Type)
+		if !ok || stA != stB {
+			return false
+		}
+	}
+	for i := range b {
+		if _, ok := lastCondStatus(a, b[i].Type); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // condStatusMap is the jqFilter projection: condition type -> status,

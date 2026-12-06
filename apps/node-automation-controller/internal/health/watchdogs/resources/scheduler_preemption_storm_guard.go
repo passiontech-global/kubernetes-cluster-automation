@@ -78,6 +78,7 @@ type schedPreemptGuardCheck struct {
 	*probefw.Deps
 
 	healEnabled   bool
+	resumeClean   bool
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
@@ -266,7 +267,12 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	// M14: always reconcile TTL auto-resumes even when c.healEnabled is false so
 	// toggling the heal flag off never strands previously paused Jobs/CronJobs.
-	c.reconcileBatchResumes(ctx, log, now)
+	// Once a sweep confirms zero Jobs/CronJobs remain suspended with our TTL
+	// annotation while healing is disabled, skip further AllJobs/AllCronJobs
+	// lists until healing is enabled again.
+	if c.healEnabled || !c.resumeClean {
+		c.reconcileBatchResumes(ctx, log, now)
+	}
 	if c.healEnabled && len(batchPauseTargets) > 0 {
 		c.reconcileBatchSuspends(ctx, log, batchPauseTargets, now)
 	}

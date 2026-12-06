@@ -182,7 +182,7 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 			// exactly once, symmetric with heal.EvictPodV's per-pod
 			// refund. Real API failures keep their grant (an
 			// attempted write is not a free retry).
-			heal.RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 			if notFound {
 				// The pod vanished between census and evict — an
 				// ordinary race, not a PDB/L1/quorum refusal. Keep

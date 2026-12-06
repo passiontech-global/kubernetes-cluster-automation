@@ -156,7 +156,9 @@ func envDriftFreshPods(w envDriftWorkload, pods []*corev1.Pod, driftStart time.T
 }
 
 func (p *envSecretConfigDriftCheck) envDriftHealEligible(ctx context.Context, w envDriftWorkload) bool {
-	if probefw.IsProtectedSystemNamespace(w.ns) || probefw.IsDBQuorumWorkload(w.template) {
+	if probefw.IsProtectedSystemNamespace(w.ns) ||
+		probefw.IsK0smotronHostedCPNamespace(w.ns) ||
+		probefw.IsDBQuorumWorkload(w.template) {
 		return false
 	}
 	val := strings.TrimSpace(w.effectiveAnnos(ctx)[annoAutoReloadOnSecretDrift])

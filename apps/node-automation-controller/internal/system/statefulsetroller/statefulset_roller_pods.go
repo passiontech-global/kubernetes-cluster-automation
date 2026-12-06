@@ -68,7 +68,8 @@ func (r *statefulSetOnDeleteRoller) ownedPods(ctx context.Context,
 				}
 				ref := metav1.GetControllerOf(p)
 				if ref != nil && ref.Kind == "StatefulSet" && ref.Name == sts.Name {
-					out = append(out, p)
+					podCopy := *p
+					out = append(out, &podCopy)
 				}
 			}
 			return nil

@@ -125,6 +125,7 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 				Obj:    so,
 				Action: "stamp-keda-scaledobject",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(k8smeta.GVRKedaScaledObject).
 					Namespace(so.GetNamespace()).Patch(pctx, so.GetName(),

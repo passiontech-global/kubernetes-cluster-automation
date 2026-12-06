@@ -370,7 +370,7 @@ func (g *fenceReadinessGuard) resolveCredentials(
 		for _, ref := range tmpl.secretRefs {
 			sec, ok := cache[ref]
 			if !ok {
-				fetched, err := d.CS.CoreV1().Secrets(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
+				fetched, err := d.GetSecret(ctx, ref.namespace, ref.name)
 				if err != nil {
 					if apierrors.IsNotFound(err) {
 						return nil, fmt.Sprintf("template %s (%s) references missing Secret %s/%s", tmpl.key, tmpl.provider, ref.namespace, ref.name), nil

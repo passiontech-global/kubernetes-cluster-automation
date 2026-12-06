@@ -83,7 +83,7 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 		return
 	}
 
-	if allowed, reason := heal.TryAcquireTarget(a.queue, caInjectorTargetKey, now); !allowed {
+	if allowed, reason := heal.ResolvePolicy(ctx, nil).TryAcquireTarget(a.queue, caInjectorTargetKey, now); !allowed {
 		log.Info("defer cainjector bounce: target breaker open",
 			"target", caInjectorTargetKey, "reason", reason)
 		return
@@ -92,14 +92,14 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 	proceed, unverifiable, evicted, refused, evictErr := heal.EvictPodV(ctx, log, a.verdict,
 		a.cs, a.dyn, &a.caInjectorHeals, caInjectorTargetKey, caInjectorBounceCooldown, target, now)
 	if !proceed {
-		heal.RefundTarget(a.queue, caInjectorTargetKey, now)
+		heal.ResolvePolicy(ctx, nil).RefundTarget(a.queue, caInjectorTargetKey, now)
 		if unverifiable {
 			metrics.IncError(a.queue)
 		}
 		return
 	}
 	if refused {
-		heal.RefundTarget(a.queue, caInjectorTargetKey, now)
+		heal.ResolvePolicy(ctx, nil).RefundTarget(a.queue, caInjectorTargetKey, now)
 		log.Info("defer cainjector bounce: eviction refused (PDB/L1/conflict)",
 			"pod", target.Namespace+"/"+target.Name)
 		return

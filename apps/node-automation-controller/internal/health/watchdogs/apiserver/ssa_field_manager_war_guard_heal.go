@@ -80,7 +80,8 @@ func (c *ssaWarCheck) maybeApplyPause(
 	if c.flaggedSweeps[objKey] < ssaWarMinSustainedSweeps {
 		return
 	}
-	if probefw.IsProtectedSystemNamespace(w.ns) {
+	if probefw.IsProtectedSystemNamespace(w.ns) ||
+		probefw.IsK0smotronHostedCPNamespace(w.ns) {
 		return
 	}
 	pauseAnnoKey := ssaWarFluxPauseAnnoKey(w.obj)

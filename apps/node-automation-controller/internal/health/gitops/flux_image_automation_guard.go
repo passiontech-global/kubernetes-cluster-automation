@@ -402,6 +402,7 @@ func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 		BudgetGranted: true,
 		FluxKind:      "imageupdateautomation",
 		FluxKey:       ns + "/" + name,
+		Policy:        c.Policy,
 	}, func(pctx context.Context) error {
 		_, err := c.Dyn.Resource(gvr).Namespace(ns).Patch(
 			pctx, name, types.MergePatchType, payload, metav1.PatchOptions{},
@@ -463,6 +464,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 		Now:      now,
 		FluxKind: "imagerepository",
 		FluxKey:  ns + "/" + name,
+		Policy:   c.Policy,
 	}, func(pctx context.Context) error {
 		_, err := c.Dyn.Resource(gvr).Namespace(ns).Patch(
 			pctx, name, types.MergePatchType, payload, metav1.PatchOptions{},

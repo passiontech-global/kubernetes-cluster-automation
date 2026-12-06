@@ -142,6 +142,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				Now:      now,
 				FluxKind: "flowschema",
 				FluxKey:  "flowschema/" + fsName,
+				Policy:   c.Policy,
 			}, func(pctx context.Context) error {
 				_, uerr := c.CS.FlowcontrolV1().FlowSchemas().Update(pctx, updated, metav1.UpdateOptions{})
 				return uerr
@@ -167,6 +168,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			Obj:    desired,
 			Action: "create-apf-quarantine-flowschema",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(cctx context.Context) error {
 			_, cerr := c.CS.FlowcontrolV1().FlowSchemas().Create(cctx, desired, metav1.CreateOptions{})
 			return cerr
@@ -255,6 +257,7 @@ func (c *apfQuarantineBreakerCheck) deleteQuarantineFlowSchema(
 		Obj:    fs,
 		Action: "delete-apf-quarantine-flowschema",
 		Now:    now,
+		Policy: c.Policy,
 	}, func(dctx context.Context) error {
 		return c.CS.FlowcontrolV1().FlowSchemas().Delete(dctx, fs.Name, kube.UIDDeleteOptions(fs.UID, metav1.DeletePropagationBackground))
 	})
@@ -290,6 +293,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 			Obj:    want,
 			Action: "create-apf-quarantine-plc",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(cctx context.Context) error {
 			_, e := plcs.Create(cctx, want, metav1.CreateOptions{})
 			return e
@@ -327,6 +331,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 		Now:      now,
 		FluxKind: "prioritylevelconfiguration",
 		FluxKey:  "prioritylevelconfiguration/" + apfQuarantinePLCName,
+		Policy:   c.Policy,
 	}, func(pctx context.Context) error {
 		_, e := plcs.Update(pctx, updated, metav1.UpdateOptions{})
 		return e

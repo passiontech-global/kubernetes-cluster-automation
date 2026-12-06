@@ -188,7 +188,8 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 ) {
 	candidates := make([]*corev1.PersistentVolumeClaim, 0, len(stalledPVCs))
 	for _, pvc := range stalledPVCs {
-		if probefw.IsProtectedSystemNamespace(pvc.Namespace) {
+		if probefw.IsProtectedSystemNamespace(pvc.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pvc.Namespace) {
 			continue
 		}
 		pvcAnno := strings.TrimSpace(kube.EffectiveAnno(ctx, pvc, pvcResizeBounceAnno))
@@ -212,6 +213,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 	for i := range pods {
 		pod := &pods[i]
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) ||
 			probefw.IsDBQuorumWorkload(pod.Labels) ||
 			pod.DeletionTimestamp != nil ||
 			kube.IsPodDeleted(ctx, pod.UID) ||

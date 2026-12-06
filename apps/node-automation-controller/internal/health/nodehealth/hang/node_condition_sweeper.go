@@ -324,6 +324,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			Obj:    n,
 			Action: "clear-zombie-node-condition",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "status")
@@ -433,6 +434,7 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			Obj:    n,
 			Action: "clear-stale-kured-anno",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.MergePatchType, payload, metav1.PatchOptions{})

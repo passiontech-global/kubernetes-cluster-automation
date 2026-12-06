@@ -596,3 +596,53 @@ func TestNativeSidecarSystemNSAndSiblingAndDaemonSetScopeGuards(t *testing.T) {
 		t.Fatalf("expected only DaemonSet pod apps/ds-agent-n1 evicted (ScopeNode ignores unrelated cordoned node, solePod/kube-system/Deployment excluded), got %v", evicted)
 	}
 }
+
+func TestNativeSidecarHealthGuardSkipsProtectedAndHostedCPNamespaces(t *testing.T) {
+	now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	t.Setenv("NODE_AUTOMATION_NATIVE_SIDECAR_HEAL_ENABLED", "true")
+
+	var objects []runtime.Object
+	objects = append(objects, nativeSidecarReadyNode("worker-0"))
+	for _, ns := range []string{"k0smotron", "capi-system", "kmc-nonprod"} {
+		for _, suffix := range []string{"0", "1"} {
+			p := nativeSidecarMakePod(ns, "cp-"+suffix, "cp-rs", "envoy", 15*time.Minute, now)
+			p.Spec.NodeName = "worker-0"
+			p.Status.Phase = corev1.PodPending
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Ready: true}}
+			p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+				Name:    "envoy",
+				Ready:   false,
+				Started: ptr.To(true),
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137},
+				},
+			}}
+			objects = append(objects, p)
+		}
+	}
+
+	cs := fake.NewSimpleClientset(objects...)
+	var touched []string
+	cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pa := a.(k8stesting.PatchAction)
+		touched = append(touched, pa.GetNamespace()+"/"+pa.GetName())
+		return true, nil, nil
+	})
+	cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "eviction" {
+			ca := a.(k8stesting.CreateAction)
+			mo := ca.GetObject().(metav1.Object)
+			touched = append(touched, mo.GetNamespace()+"/"+mo.GetName())
+			return true, ca.GetObject(), nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(touched) != 0 {
+		t.Fatalf("k0smotron/capi-system/kmc-* pods must never be restarted or resized, got %v", touched)
+	}
+}

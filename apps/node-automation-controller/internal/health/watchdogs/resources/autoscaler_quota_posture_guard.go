@@ -148,18 +148,13 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		return
 	}
 
-	vpas, err := c.AllUnstructured(ctx, autoscalerPostureVPAGVR)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info("VerticalPodAutoscaler list skipped (403)", "error", err)
-			conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list forbidden (403)", summaryRep, nil)
-			return
-		}
-		summaryRep.InfraErr(fmt.Errorf("list vpas: %w", err))
-		conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list error", summaryRep, nil)
+	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+		Kind:       "VerticalPodAutoscaler",
+		Rep:        conflictRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.conflictEmitted,
+	})
+	if !avail || blocked {
 		return
 	}
 
@@ -243,21 +238,16 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		so        *unstructured.Unstructured
 		resources autoscalerPostureResourceMask
 	}{}
-	kedaBlocked := false
-	sos, err := c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			// KEDA not installed on cluster.
-		} else if apierrors.IsForbidden(err) {
-			log.V(1).Info("ScaledObject list skipped (403)", "error", err)
-			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
-		} else {
-			summaryRep.InfraErr(fmt.Errorf("list scaledobjects: %w", err))
-			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
-		}
-	} else {
+	sos, soAvail, kedaBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
+		Kind:       "ScaledObject",
+		Rep:        conflictRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.conflictEmitted,
+		CarryPred: func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == "ScaledObject"
+		},
+	})
+	if soAvail && !kedaBlocked {
 		for i := range sos {
 			so := &sos[i]
 			if so.GetDeletionTimestamp() != nil {

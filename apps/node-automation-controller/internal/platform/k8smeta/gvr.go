@@ -434,6 +434,10 @@ var (
 		Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "k0smotroncontrolplanes"}
 	K0smotronControlPlaneGVRs = []schema.GroupVersionResource{
 		GVRK0smotronControlPlane, GVRK0smotronControlPlaneV1Beta1}
+	GVRK0smotronCluster = schema.GroupVersionResource{
+		Group: "k0smotron.io", Version: "v1beta1", Resource: "clusters"}
+	GVRK0sClusterConfig = schema.GroupVersionResource{
+		Group: "k0s.k0sproject.io", Version: "v1beta1", Resource: "clusterconfigs"}
 	GVRRemoteCluster = schema.GroupVersionResource{
 		Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta1", Resource: "remoteclusters"}
 	GVRRemoteMachine = schema.GroupVersionResource{

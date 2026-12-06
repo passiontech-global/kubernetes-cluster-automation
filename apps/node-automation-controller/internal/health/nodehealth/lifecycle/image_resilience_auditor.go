@@ -514,6 +514,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 			continue
 		}
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) ||
 			probefw.IsDBQuorumWorkload(pod.Labels) ||
 			pod.Spec.PriorityClassName == priorityClassSystemClusterCrit ||
 			pod.Spec.PriorityClassName == priorityClassSystemNodeCrit {

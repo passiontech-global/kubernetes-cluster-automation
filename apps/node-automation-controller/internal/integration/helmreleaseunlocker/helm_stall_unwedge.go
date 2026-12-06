@@ -265,7 +265,7 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 			targetObj = dep
 		}
 		if heal.CheckDryRunAt(ctx, u.cs, targetObj, "unwedge-helmrelease", now) {
-			heal.RefundGrant(now)
+			heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 			continue
 		}
 		prevStamp, hadPrevStamp := u.stall.unwedged.Last(key)
@@ -355,7 +355,7 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 		"spec":     map[string]any{"replicas": desired},
 	})
 	if err != nil {
-		heal.RefundGrant(gateNow)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(gateNow)
 		return false, err
 	}
 	rsExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{

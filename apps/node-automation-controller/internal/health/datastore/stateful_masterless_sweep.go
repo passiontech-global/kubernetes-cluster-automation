@@ -202,6 +202,7 @@ func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
 			Obj:    obj,
 			Action: "stamp-stateful-masterless",
 			Now:    p.Now(),
+			Policy: p.Policy,
 		}, fn)
 		return err
 	}

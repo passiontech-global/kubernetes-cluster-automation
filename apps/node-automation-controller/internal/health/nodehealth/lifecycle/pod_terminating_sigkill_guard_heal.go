@@ -300,6 +300,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 			continue
 		}
 		if probefw.IsProtectedSystemNamespace(f.pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(f.pod.Namespace) ||
 			probefw.IsDBQuorumWorkload(f.pod.Labels) ||
 			isStatefulSetPod(f.pod) {
 			log.Info("skip force-delete of stuck Terminating pod — workload/namespace safety guard",
@@ -328,6 +329,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 			Action:        "force-delete-terminating-pod",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			rawErr = c.CS.CoreV1().Pods(f.pod.Namespace).Delete(dctx, f.pod.Name, opts)
 			return rawErr
@@ -636,6 +638,7 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 			Action:        "strip-job-tracking-finalizer",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.CS.CoreV1().Pods(f.ns).Patch(pctx, f.name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return err

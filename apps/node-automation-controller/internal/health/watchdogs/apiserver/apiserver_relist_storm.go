@@ -18,6 +18,7 @@ package apiserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -123,6 +124,22 @@ func (p *apiserverRelistStormCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, relistStormEventCooldown)
 	var rep probefw.SweepReport
+
+	runProm, gateErr := p.ShouldRunAPIServerPromQL(ctx)
+	if !runProm {
+		if gateErr != nil && !errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			rep.CarryAsInfra(&p.emitted, "prometheus unavailable", gateErr)
+			return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
+				"apiserver relist storm: ", ", ")
+		}
+		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			rep.CarryLedger(&p.emitted, "prometheus unconfigured")
+		} else {
+			p.seen.Forget("storm")
+		}
+		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
+			"apiserver relist storm: ", ", ")
+	}
 
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -297,6 +314,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 			Obj:    cj,
 			Action: "relist-storm-suspend",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(pctx,
 				cj.Name, types.MergePatchType, patch, metav1.PatchOptions{})
@@ -382,6 +400,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 			Obj:    cj,
 			Action: "relist-storm-restore",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(pctx,
 				cj.Name, types.MergePatchType, patch, metav1.PatchOptions{})

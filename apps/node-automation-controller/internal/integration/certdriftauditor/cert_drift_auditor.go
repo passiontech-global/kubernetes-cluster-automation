@@ -298,6 +298,13 @@ func (a *certDriftAuditor) apiSvcRefsCached() bool                 { return a.li
 // the top of run() so a failed sweep cannot leak a previous sweep's
 // Secret/CRD census into the next one.
 func (a *certDriftAuditor) beginLiveRun() {
+	a.clearLiveRun()
+}
+
+// clearLiveRun releases per-sweep caches at the start and end of run()
+// so webhooks, Secret metadata, CRD/APIService refs, and CA memos are not
+// retained on heap across the 15m idle interval.
+func (a *certDriftAuditor) clearLiveRun() {
 	a.liveRunSecretMeta = nil
 	a.liveRunSecretSet = false
 	a.liveRunMWC = nil
@@ -307,6 +314,9 @@ func (a *certDriftAuditor) beginLiveRun() {
 	a.liveRunCRDRefsSet = false
 	a.liveRunAPISvcRefs = nil
 	a.liveRunAPISvcRefsSet = false
+	a.liveRunInjectDrifted = nil
+	a.certMemo = nil
+	a.secretMemo = nil
 }
 
 // certSecretMemo caches one certSecretName resolution.
@@ -361,6 +371,7 @@ func Setup(d shared.Deps) error {
 
 func (a *certDriftAuditor) run(ctx context.Context) error {
 	a.beginLiveRun()
+	defer a.clearLiveRun()
 	// The audits are independent duties: a broken webhook list must
 	// not blind the TLS-expiry gauge (and vice versa), so all four
 	// run and their errors join (nil+nil+nil+nil → nil). The periodic

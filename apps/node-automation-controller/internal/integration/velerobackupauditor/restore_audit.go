@@ -131,7 +131,7 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 	if a.restoreHealed.CooledDown(key, veleroRestoreHealCooldown, now) {
 		return
 	}
-	if allowed, reason := heal.TryAcquireTarget(a.queue, key, now); !allowed {
+	if allowed, reason := heal.ResolvePolicy(ctx, nil).TryAcquireTarget(a.queue, key, now); !allowed {
 		log.Info("DEFER: velero server target breaker open",
 			"key", key, "reason", reason)
 		return
@@ -141,7 +141,7 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 		ctx, log, a.verdict, a.cs, a.dyn, &a.restoreHealed, key,
 		veleroRestoreHealCooldown, target, now)
 	if !proceed || refused || err != nil || !evicted {
-		heal.RefundTarget(a.queue, key, now)
+		heal.ResolvePolicy(ctx, nil).RefundTarget(a.queue, key, now)
 	}
 	if !proceed {
 		if unverifiable {

@@ -82,10 +82,37 @@ func ListPartialOrFallback(ctx context.Context,
 	gvr schema.GroupVersionResource,
 	namespace string,
 	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
+	return listPartialOrFallbackWithMode(ctx, meta, fallbackCS, fallbackDyn, gvr, namespace, opts, false)
+}
+
+// ListPartialSinglePageOrFallback executes a single-page metadata-only list
+// (ResourceVersion="0" without continue loop) for callers capping inspection
+// to one watch-cache page instead of consistent quorum pagination.
+func ListPartialSinglePageOrFallback(ctx context.Context,
+	meta metadata.Interface,
+	fallbackCS kubernetes.Interface,
+	fallbackDyn dynamic.Interface,
+	gvr schema.GroupVersionResource,
+	namespace string,
+	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
+	if opts.ResourceVersion == "" {
+		opts.ResourceVersion = "0"
+	}
+	return listPartialOrFallbackWithMode(ctx, meta, fallbackCS, fallbackDyn, gvr, namespace, opts, true)
+}
+
+func listPartialOrFallbackWithMode(ctx context.Context,
+	meta metadata.Interface,
+	fallbackCS kubernetes.Interface,
+	fallbackDyn dynamic.Interface,
+	gvr schema.GroupVersionResource,
+	namespace string,
+	opts metav1.ListOptions,
+	singlePage bool) ([]metav1.PartialObjectMetadata, error) {
 
 	var metaErr, fallbackErr error
 	if meta != nil {
-		items, err := listPartialViaMeta(ctx, meta, gvr, namespace, opts)
+		items, err := listPartialViaMeta(ctx, meta, gvr, namespace, opts, singlePage)
 		if err == nil {
 			return items, nil
 		}
@@ -105,8 +132,8 @@ func ListPartialOrFallback(ctx context.Context,
 	// List is the same read the pre-metadata code made. CRDs and
 	// uncovered built-ins fall through to the dynamic client.
 	if fallbackCS != nil && typedFallbackCovers(gvr) {
-		items, err := listPartialViaTyped(ctx, fallbackCS, gvr,
-			namespace, opts)
+		items, err := listPartialViaTypedMode(ctx, fallbackCS, gvr,
+			namespace, opts, singlePage)
 		if err == nil {
 			return items, nil
 		}
@@ -115,8 +142,8 @@ func ListPartialOrFallback(ctx context.Context,
 		}
 	}
 	if fallbackDyn != nil {
-		items, err := listPartialViaDynamic(ctx, fallbackDyn, gvr,
-			namespace, opts)
+		items, err := listPartialViaDynamicMode(ctx, fallbackDyn, gvr,
+			namespace, opts, singlePage)
 		if err == nil {
 			return items, nil
 		}
@@ -162,7 +189,7 @@ func metaUnsupported(err error) bool {
 // as ListAll).
 func listPartialViaMeta(ctx context.Context, meta metadata.Interface,
 	gvr schema.GroupVersionResource, namespace string,
-	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
+	opts metav1.ListOptions, singlePage bool) ([]metav1.PartialObjectMetadata, error) {
 
 	if opts.Limit <= 0 {
 		opts.Limit = kube.DefaultListPageSize
@@ -186,6 +213,9 @@ func listPartialViaMeta(ctx context.Context, meta metadata.Interface,
 			return nil, err
 		}
 		out = append(out, list.Items...)
+		if singlePage {
+			return out, nil
+		}
 		next := list.GetContinue()
 		if next == "" {
 			return out, nil
@@ -200,7 +230,13 @@ func listPartialViaMeta(ctx context.Context, meta metadata.Interface,
 // degraded-apiserver windows, not as the steady-state read path.
 func listPartialViaDynamic(ctx context.Context, dyn dynamic.Interface,
 	gvr schema.GroupVersionResource, namespace string,
-	opts metav1.ListOptions) (out []metav1.PartialObjectMetadata, err error) {
+	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
+	return listPartialViaDynamicMode(ctx, dyn, gvr, namespace, opts, false)
+}
+
+func listPartialViaDynamicMode(ctx context.Context, dyn dynamic.Interface,
+	gvr schema.GroupVersionResource, namespace string,
+	opts metav1.ListOptions, singlePage bool) (out []metav1.PartialObjectMetadata, err error) {
 
 	// The dynamic FAKE panics on a GVR its scheme never registered
 	// (the unregistered-List guard NewFakeDyn documents); the real
@@ -244,6 +280,9 @@ func listPartialViaDynamic(ctx context.Context, dyn dynamic.Interface,
 		}
 		for i := range list.Items {
 			out = append(out, partialFromUnstructured(&list.Items[i]))
+		}
+		if singlePage {
+			return out, nil
 		}
 		next := list.GetContinue()
 		if next == "" {

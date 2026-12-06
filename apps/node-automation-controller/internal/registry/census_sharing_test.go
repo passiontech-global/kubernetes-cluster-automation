@@ -127,16 +127,19 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 	}
 
 	// Pass 1 (cold census): filtered modules (admission-webhook-guard status.phase=Running,
-	// evicted-pod-janitor status.phase=Failed) honor their server-side FieldSelector;
-	// zombie-sidecar-reaper warms SharedCensus for the remaining 5 unfiltered modules (3 pod LISTs total).
-	if got := podLists.Load(); got != 3 {
-		t.Fatalf("cold shared census pod LISTs across 8 modules = %d, want 3 (selectors=%v)", got, podFieldSelectors)
+	// evicted-pod-janitor status.phase=Failed, zombie-sidecar-reaper status.phase=Running +
+	// job-name label selector) avoid warming SharedCensus with an unfiltered cluster Pod LIST;
+	// the first unfiltered module (pdb-deadlock-watchdog) warms SharedCensus once for the
+	// remaining modules (4 pod LISTs total, only 1 unfiltered).
+	if got := podLists.Load(); got != 4 {
+		t.Fatalf("cold shared census pod LISTs across 8 modules = %d, want 4 (selectors=%v)", got, podFieldSelectors)
 	}
-	if len(podFieldSelectors) != 3 ||
+	if len(podFieldSelectors) != 4 ||
 		podFieldSelectors[0] != "status.phase=Running" ||
 		podFieldSelectors[1] != "status.phase=Failed" ||
-		podFieldSelectors[2] != "" {
-		t.Fatalf("cold pod FieldSelectors = %v, want [status.phase=Running status.phase=Failed \"\"]", podFieldSelectors)
+		podFieldSelectors[2] != "status.phase=Running" ||
+		podFieldSelectors[3] != "" {
+		t.Fatalf("cold pod FieldSelectors = %v, want [status.phase=Running status.phase=Failed status.phase=Running \"\"]", podFieldSelectors)
 	}
 	if got := sliceLists.Load(); got != 1 {
 		t.Fatalf("shared census endpointslice LISTs across 8 modules = %d, want 1", got)
@@ -156,8 +159,8 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 			t.Fatalf("module %q warm run: %v", p.Name, err)
 		}
 	}
-	if got := podLists.Load(); got != 3 {
-		t.Fatalf("warm shared census pod LISTs = %d, want 3 (0 additional)", got)
+	if got := podLists.Load(); got != 4 {
+		t.Fatalf("warm shared census pod LISTs = %d, want 4 (0 additional)", got)
 	}
 	if got := sliceLists.Load(); got != 1 {
 		t.Fatalf("warm shared census endpointslice LISTs = %d, want 1 (0 additional)", got)

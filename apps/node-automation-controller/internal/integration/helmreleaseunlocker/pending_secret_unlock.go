@@ -133,25 +133,26 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	// GetStorageNamespace() — spec.storageNamespace || HR namespace;
 	// targetNamespace is NOT part of that chain.
 	storageNS := hrStorageNS(hr)
-	secrets, err := kube.ListAll(ctx,
+	secrets, err := k8smeta.ListPartialOrFallback(ctx, u.meta, u.cs, u.dyn,
+		corev1.SchemeGroupVersion.WithResource("secrets"), storageNS,
 		metav1.ListOptions{
 			ResourceVersion: "0",
 			Limit:           kube.DefaultListPageSize,
 			LabelSelector:   "owner=helm,name=" + release,
-			FieldSelector:   "type=helm.sh/release.v1"},
-		kube.Secrets(u.cs, storageNS))
+			FieldSelector:   "type=helm.sh/release.v1",
+		})
 	if err != nil {
 		return false, fmt.Errorf("list release secrets in %s for %s: %w",
 			storageNS, release, err)
 	}
 
-	var pending *corev1.Secret
+	var pending *metav1.PartialObjectMetadata
 	pendingRev := -1
 	maxRev := -1
 	var safeRevs []int // deployed/superseded revisions = rollback targets
 	for i := range secrets {
 		s := &secrets[i]
-		if s.Type != corev1.SecretType(helmSecretType) || s.Labels["name"] != release {
+		if !strings.HasPrefix(s.Name, "sh.helm.release.v1.") || s.Labels["name"] != release {
 			continue
 		}
 		rev, err := strconv.Atoi(s.Labels["version"])
@@ -238,7 +239,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	}
 
 	if heal.CheckDryRunAt(ctx, u.cs, hr, "unlock-pending-helmrelease", nowT) {
-		heal.RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		return false, nil
 	}
 
@@ -247,7 +248,7 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	// secret is never deleted on stale list cache state.
 	live, err := u.cs.CoreV1().Secrets(storageNS).Get(ctx, pending.Name, metav1.GetOptions{})
 	if err != nil {
-		heal.RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		if apierrors.IsNotFound(err) {
 			log.Info("skip: pending release secret already gone — raced with helm-controller",
 				"hr", key, "secret", storageNS+"/"+pending.Name)
@@ -255,14 +256,20 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		}
 		return false, fmt.Errorf("re-get pending secret %s/%s: %w", storageNS, pending.Name, err)
 	}
+	if live.Type != corev1.SecretType(helmSecretType) {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		log.Info("skip: matched secret is not helm release type — refusing delete",
+			"hr", key, "secret", live.Namespace+"/"+live.Name, "type", live.Type)
+		return false, nil
+	}
 	if live.UID != pending.UID {
-		heal.RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		log.Info("skip: pending release secret UID changed — raced before delete",
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "wantUID", pending.UID, "liveUID", live.UID)
 		return false, nil
 	}
 	if st := live.Labels["status"]; !strings.HasPrefix(st, "pending-") {
-		heal.RefundGrant(nowT)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		log.Info("skip: pending release secret no longer pending — refusing delete",
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "status", st)
 		return false, nil

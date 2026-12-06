@@ -177,6 +177,17 @@ func (c *HCPGuardianCheck) matchesNamespace(ns string) bool {
 // Run executes one sweep of k0smotron HCP watch-cache probing, container/log
 // fault detection, PKI certificate audit, and CAPI readiness checks.
 func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
+	var unhealthyRep, rvGapRep, pkiRep probefw.SweepReport
+	closeAll := func() probefw.Result {
+		rvGapRep.Close(&c.rvGapEmitted, hcpRVGapGauge.DeleteLabelValues)
+		pkiRep.Close(&c.pkiExpiryEmitted, hcpPKICertExpirySecondsGauge.DeleteLabelValues)
+		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+	}
+	if !c.ClusterTopology(ctx).IsK0smotronManagement {
+		c.firstSeen.Clear()
+		c.pruneClients(nil)
+		return closeAll()
+	}
 	if r := c.RequireDyn("k0smotron control planes unverifiable"); r != nil {
 		return *r
 	}
@@ -184,7 +195,6 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 
 	kcps, kcpErr := c.listFirstNonEmptyGVR(ctx, k8smeta.K0smotronControlPlaneGVRs)
-	var unhealthyRep, rvGapRep, pkiRep probefw.SweepReport
 	closeSideReports := func() {
 		rvGapRep.Close(&c.rvGapEmitted, hcpRVGapGauge.DeleteLabelValues)
 		pkiRep.Close(&c.pkiExpiryEmitted, hcpPKICertExpirySecondsGauge.DeleteLabelValues)
@@ -192,8 +202,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	if kube.IsCRDAbsent(kcpErr) {
 		c.firstSeen.Clear()
 		c.pruneClients(nil)
-		closeSideReports()
-		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
+		return closeAll()
 	}
 	if kcpErr != nil {
 		unhealthyRep.CarryLedger(&c.unhealthyEmitted, CheckNameHCPGuardian)

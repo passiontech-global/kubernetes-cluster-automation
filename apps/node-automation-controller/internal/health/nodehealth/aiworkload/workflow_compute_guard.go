@@ -432,6 +432,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 			FluxKey:       ns + "/" + name,
 			TargetModule:  CheckNameWorkflowComputeGuard,
 			TargetKey:     targetKey,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			return c.Dyn.Resource(k8smeta.GVRArgoWorkflow).Namespace(ns).
 				Delete(dctx, name, kube.UIDDeleteOptions(wf.GetUID(), ""))

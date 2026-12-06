@@ -258,6 +258,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 				Obj:    hr,
 				Action: "helmrelease-retry-stamp",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(gvr).Namespace(hr.GetNamespace()).
 					Patch(pctx, hr.GetName(), types.MergePatchType, data,

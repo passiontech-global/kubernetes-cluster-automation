@@ -953,6 +953,7 @@
     "node_automation_cloudflared_endpoint_bounced_total",
     "node_automation_cloudflared_tunnel_degraded",
     "node_automation_cluster_hygiene_issue",
+    "node_automation_cluster_topology_info",
     "node_automation_clustermesh_degraded",
     "node_automation_cnpg_cluster_unhealthy",
     "node_automation_cnpg_standby_reseeds_total",

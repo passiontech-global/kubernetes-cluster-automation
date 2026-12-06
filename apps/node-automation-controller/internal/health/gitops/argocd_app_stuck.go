@@ -150,6 +150,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 				Obj:    app,
 				Action: "stamp-argocd-app-stuck",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(argocdAppGVR).
 					Namespace(ns).Patch(pctx, name, types.MergePatchType,

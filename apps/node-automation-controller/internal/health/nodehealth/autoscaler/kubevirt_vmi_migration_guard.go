@@ -532,6 +532,7 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 		BudgetGranted: true,
 		TargetModule:  CheckNameKubeVirtVMIMigrationGuard,
 		TargetKey:     targetKey,
+		Policy:        c.Policy,
 	}, func(dctx context.Context) error {
 		return c.Dyn.Resource(kubevirtGVRVMIMigration).Namespace(mig.GetNamespace()).Delete(
 			dctx, mig.GetName(), kube.UIDDeleteOptions(mig.GetUID(), ""))

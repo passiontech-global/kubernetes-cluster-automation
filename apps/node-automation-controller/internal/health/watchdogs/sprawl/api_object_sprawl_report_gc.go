@@ -505,6 +505,7 @@ func (p *apiObjectSprawlReportGCCheck) deleteOrphanReport(ctx context.Context,
 		Obj:    obj,
 		Action: "gc-orphan-" + rk.kind,
 		Now:    now,
+		Policy: p.Policy,
 	}, func(dctx context.Context) error {
 		return p.Dyn.Resource(rk.gvr).Namespace(obj.GetNamespace()).Delete(dctx,
 			obj.GetName(), kube.UIDDeleteOptions(obj.GetUID(), ""))

@@ -147,6 +147,7 @@ func runSpotTerminationCoordGuard(ctx context.Context, sc *probefw.SweepContext)
 			Obj:    n,
 			Action: "stamp-spot-maintenance",
 			Now:    sc.Now,
+			Policy: sc.Deps.Policy,
 		}, func(pctx context.Context) error {
 			_, err := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.MergePatchType, patchBytes, metav1.PatchOptions{})

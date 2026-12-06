@@ -64,6 +64,7 @@ func (p *argoCDAppStuckCheck) refreshArgoCDApp(ctx context.Context,
 		Obj:    app,
 		Action: "argocd-refresh-hard",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, err := p.Dyn.Resource(argocdAppGVR).
 			Namespace(app.GetNamespace()).Patch(pctx, app.GetName(),

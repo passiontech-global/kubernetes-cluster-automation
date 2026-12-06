@@ -287,7 +287,7 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 		},
 	}, json.FormatNilMapAsNull(true))
 	if err != nil {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return false, false, fmt.Errorf("marshal CEL restore patch %s: %w", p.key(), err)
 	}
 

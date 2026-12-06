@@ -398,17 +398,14 @@ func ringPeerHasPod(nsPods []*corev1.Pod, peer ringPeerEntry) bool {
 }
 
 func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
-	ctx context.Context, log logr.Logger, rep *probefw.SweepReport, now time.Time) {
+	ctx context.Context, log logr.Logger, rep *probefw.SweepReport, now time.Time, res probefw.PromQueryResult) {
 
 	p.vmQueueHeals.PruneExpired(now, obsVMAgentEvictCooldown)
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "vmagent_pending", Query: obsVMAgentPendingPromQL}},
-	})
-	if !sw.OK() {
-		log.V(1).Info("vmagent persistentqueue PromQL query failed — skipping", "error", sw.Err)
+	if res.Err != nil {
+		log.V(1).Info("vmagent persistentqueue PromQL query failed — skipping", "error", res.Err)
 		return
 	}
-	samples := sw.At(0).Samples
+	samples := res.Samples
 	if len(samples) == 0 {
 		p.vmQueueSeen.Prune(func(string) bool { return false })
 		return

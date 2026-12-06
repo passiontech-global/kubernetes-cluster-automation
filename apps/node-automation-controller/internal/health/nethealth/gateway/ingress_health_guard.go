@@ -559,20 +559,20 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	workloadsLoaded map[string]bool,
 	rep *probefw.SweepReport,
 ) {
-	if workloadsLoaded[ns] {
+	if workloadsLoaded[ns] || workloadsLoaded["*"] {
 		return
 	}
-	workloadsLoaded[ns] = true
+	workloadsLoaded["*"] = true
 
 	if deps, err := p.AllDeployments(ctx); err != nil {
-		log.Info("WARN: ingress-health-guard deployment list failed", "namespace", ns, "error", err)
+		log.Info("WARN: ingress-health-guard deployment list failed", "error", err)
 	} else {
 		for i := range deps {
 			d := &deps[i]
-			if d.Namespace != ns {
+			if workloadsLoaded[d.Namespace] {
 				continue
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[d.Namespace] = append(workloadsByNS[d.Namespace], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, d),
 				templateLabels: d.Spec.Template.Labels,
 				replicas:       d.Spec.Replicas,
@@ -581,14 +581,14 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	}
 
 	if stss, err := p.AllStatefulSets(ctx); err != nil {
-		log.Info("WARN: ingress-health-guard statefulset list failed", "namespace", ns, "error", err)
+		log.Info("WARN: ingress-health-guard statefulset list failed", "error", err)
 	} else {
 		for i := range stss {
 			s := &stss[i]
-			if s.Namespace != ns {
+			if workloadsLoaded[s.Namespace] {
 				continue
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[s.Namespace] = append(workloadsByNS[s.Namespace], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, s),
 				templateLabels: s.Spec.Template.Labels,
 				replicas:       s.Spec.Replicas,
@@ -605,7 +605,8 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	}); roAvail && !roBlocked {
 		for i := range ros {
 			r := &ros[i]
-			if r.GetNamespace() != ns {
+			rns := r.GetNamespace()
+			if workloadsLoaded[rns] {
 				continue
 			}
 			tl, _ := k8smeta.NestedStringMap(r.Object, "spec", "template", "metadata", "labels")
@@ -614,7 +615,7 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 				v := int32(reps)
 				replicas = &v
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[rns] = append(workloadsByNS[rns], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, r),
 				templateLabels: tl,
 				replicas:       replicas,

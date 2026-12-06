@@ -16,7 +16,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -351,7 +350,7 @@ func (c *KineCNPGMaintCheck) buildConnConfig(ctx context.Context, tgt targetConf
 	if isPoolerHost(host) {
 		return dbConnConfig{}, fmt.Errorf("target %s configured with pooler host %q — refusing indirect connection", tgt.clusterKey(), host)
 	}
-	sec, err := c.CS.CoreV1().Secrets(tgt.namespace).Get(ctx, tgt.secretName, metav1.GetOptions{})
+	sec, err := c.GetSecret(ctx, tgt.namespace, tgt.secretName)
 	if err != nil {
 		return dbConnConfig{}, fmt.Errorf("get credentials secret %s/%s: %w", tgt.namespace, tgt.secretName, err)
 	}

@@ -819,56 +819,67 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 	anyClaims := map[string]bool{}
 	deadFailed := map[string]string{}
 	terminalPods := map[string][]*corev1.Pod{}
-	listErr := kube.ListEach(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
-		kube.Pods(j.cs, ns),
-		func(page []corev1.Pod) error {
-			for i := range page {
-				p := &page[i]
-				claims := kube.PodClaimedPVCs(p)
-				if len(claims) == 0 {
-					continue
-				}
-				var isInUse, isLive, isDeadFailed, isTerminalEligible bool
-				switch p.Status.Phase {
-				case corev1.PodSucceeded:
-					isTerminalEligible = true
-				case corev1.PodFailed:
-					if p.Spec.NodeName != "" {
-						if !ready[p.Spec.NodeName] {
-							isInUse = true
-							isDeadFailed = true
-						} else {
-							isTerminalEligible = true
-						}
-					}
-				default:
+	visitPod := func(p *corev1.Pod) {
+		claims := kube.PodClaimedPVCs(p)
+		if len(claims) == 0 {
+			return
+		}
+		var isInUse, isLive, isDeadFailed, isTerminalEligible bool
+		switch p.Status.Phase {
+		case corev1.PodSucceeded:
+			isTerminalEligible = true
+		case corev1.PodFailed:
+			if p.Spec.NodeName != "" {
+				if !ready[p.Spec.NodeName] {
 					isInUse = true
-					isLive = true
-				}
-				var pCopy *corev1.Pod
-				if isTerminalEligible {
-					cObj := *p
-					pCopy = &cObj
-				}
-				for _, claim := range claims {
-					anyClaims[claim] = true
-					if isInUse {
-						inUse[claim] = true
-					}
-					if isLive {
-						liveClaims[claim] = true
-					}
-					if isDeadFailed && deadFailed[claim] == "" {
-						deadFailed[claim] = p.Name
-					}
-					if pCopy != nil {
-						terminalPods[claim] = append(terminalPods[claim], pCopy)
-					}
+					isDeadFailed = true
+				} else {
+					isTerminalEligible = true
 				}
 			}
-			return nil
-		})
+		default:
+			isInUse = true
+			isLive = true
+		}
+		var pCopy *corev1.Pod
+		if isTerminalEligible {
+			cObj := *p
+			pCopy = &cObj
+		}
+		for _, claim := range claims {
+			anyClaims[claim] = true
+			if isInUse {
+				inUse[claim] = true
+			}
+			if isLive {
+				liveClaims[claim] = true
+			}
+			if isDeadFailed && deadFailed[claim] == "" {
+				deadFailed[claim] = p.Name
+			}
+			if pCopy != nil {
+				terminalPods[claim] = append(terminalPods[claim], pCopy)
+			}
+		}
+	}
+	var listErr error
+	if warmPods, warm := j.census.WarmPods(); warm {
+		for i := range warmPods {
+			if warmPods[i].Namespace == ns {
+				visitPod(&warmPods[i])
+			}
+		}
+	} else {
+		listErr = kube.ListEach(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.Pods(j.cs, ns),
+			func(page []corev1.Pod) error {
+				for i := range page {
+					visitPod(&page[i])
+				}
+				return nil
+			})
+	}
 	pr := nsPodClaimsProbe{
 		inUseClaims:        inUse,
 		liveClaims:         liveClaims,

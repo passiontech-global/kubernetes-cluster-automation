@@ -139,7 +139,7 @@ knobs (always-on, no gates).
 
 | Env var | Module | Default | Notes |
 |---|---|---|---|
-| `CLUSTER_HEALTH_PROBES_ENABLED` | cluster-health-probes | on unless `"false"` | Registration gate — the 147-check cluster-health sweep. |
+| `CLUSTER_HEALTH_PROBES_ENABLED` | cluster-health-probes | on unless `"false"` | Registration gate — the 151-check cluster-health sweep. |
 | `CLUSTER_HEALTH_PROBES_INTERVAL` | cluster-health-probes | `5m` | Sweep interval for the whole check roster. |
 | `HEALTH_CHECK_PARALLELISM` | cluster-health-probes | `8` (clamped `[1, 16]`) | Worker-pool concurrency for the cluster-health sweep; also sizes `runTimeout` from wave count. |
 | `HEALTH_CHECK_TIMEOUT` | cluster-health-probes | `30s` | Timeout wrapping each remote call (probe, PromQL query). |
@@ -149,6 +149,7 @@ knobs (always-on, no gates).
 | `HEALTH_HTTP_EXPECTED_CONTENT` | cluster-health-probes | `Healthy` (Prom) / `OK` (VM) | Substring the http-content-check body must contain; follows the auto-detected backend when unset. |
 | `HEALTH_PROMETHEUS_QUERY_URL` | cluster-health-probes / concourse-workdir-janitor | `""` (auto-detected / derived) | Full Prometheus/VictoriaMetrics `/api/v1/query` URL override; empty = auto-detect active backend (or derive `scheme://host` from explicit `HEALTH_HTTP_CONTENT_URL`). |
 | `NODE_AUTOMATION_OBS_BACKEND` | cluster-health-probes / admission-webhook-guard / statefulset-ondelete-roller / concourse-workdir-janitor | `auto` | Observability backend mode (`auto`, `prometheus`, `victoriametrics`). `auto` probes Prometheus (`:9090/-/healthy`), VMAuth (`:8427/health`), then VMSingle (`:8428/health`) with a 2m TTL cache; invalid values warn and fall back to `auto`. |
+| `CLUSTER_CP_TOPOLOGY` | cmd/manager / platform/kube | `auto` | 2D k0smotron control-plane topology mode (`auto`, `standalone`, `k0smotron-child`, `k0smotron-management`). `auto` detects `IsK0smotronManagement` (from k0smotron CRDs) and `CPHosting` (`self-hosted` default vs `hosted-k0smotron` child from `0` CP nodes + positive EndpointSlice-mirror/absent-reconciler-Lease or `ClusterConfig` evidence) with a 15m TTL cache, exporting `node_automation_cluster_topology_info`. Resolved at Deps construction; invalid values warn and fall back to `auto`. |
 | `HEALTH_POD_CHECK_NAMESPACE` | cluster-health-probes | `kube-system` | Namespace the pod-restarts and pod-status checks census. |
 | `HEALTH_MAX_POD_RESTARTS` | cluster-health-probes | `10` | pod-restarts ceiling — a recently-active container above this count FAILs (parsed values <0 rejected). |
 | `HEALTH_POD_SKIP_DURATION` | cluster-health-probes | `10m` | pod-status grace — pods younger than this may still be Pending without failing. |
@@ -422,7 +423,7 @@ knobs (always-on, no gates).
 
 | Env var | Module | Default | Notes |
 |---|---|---|---|
-| `NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED` | k0smotron-hcp-guardian | off unless `"true"` | Registration gate — `k0smotron-hcp-guardian` check row (monitors `K0smotronControlPlane` and `RemoteMachine` readiness stalls, probes per-pod `live_rv`/`cache_rv` via `<cluster>-kubeconfig`, UID-deletes wedged HCP pods >=3 cycles with hard last-healthy-sibling fence and 30m cooldown, audits `OOMKilled`/restart storms, bounded pod logs for `ccm-lease-loss`/`kine_ttl`, and `certificateRefs` X.509 expiry <30d). Requires cluster-health-probes. |
+| `NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED` | k0smotron-hcp-guardian | on unless `"false"` | Registration gate — `k0smotron-hcp-guardian` check row (monitors `K0smotronControlPlane` and `RemoteMachine` readiness stalls, probes per-pod `live_rv`/`cache_rv` via `<cluster>-kubeconfig`, UID-deletes wedged HCP pods >=3 cycles with hard last-healthy-sibling fence and 30m cooldown, audits `OOMKilled`/restart storms, bounded pod logs for `ccm-lease-loss`/`kine_ttl`, and `certificateRefs` X.509 expiry <30d). Clean no-op unless the cluster topology detects `IsK0smotronManagement`; requires cluster-health-probes. |
 | `NODE_AUTOMATION_K0SMOTRON_HCP_NAMESPACES` | cluster-health-probes (watchdogs/k0smotron) | `""` | Optional comma-separated list of namespaces to monitor in `k0smotron-hcp-guardian` (empty defaults to matching namespaces with prefix `kmc-`). Resolved at check construction. |
 | `NODE_AUTOMATION_K0SMOTRON_HCP_LOG_TAIL_ENABLED` | cluster-health-probes (watchdogs/k0smotron) | on unless `"false"` | Sub-feature gate — enables bounded pod log-tail scanning (`kube.ReadPodLogTailTimed`) for `ccm-lease-loss` and `kine_ttl` signatures in `k0smotron-hcp-guardian`. Resolved at check construction. |
 | `NODE_AUTOMATION_K0SMOTRON_HCP_WEDGE_CYCLES` | cluster-health-probes (watchdogs/k0smotron) | `3` | Consecutive frozen `cache_rv` cycles before `k0smotron-hcp-guardian` UID-deletes a wedged hosted control-plane pod (still gated by >=1 healthy sibling replica). Resolved at check construction. |

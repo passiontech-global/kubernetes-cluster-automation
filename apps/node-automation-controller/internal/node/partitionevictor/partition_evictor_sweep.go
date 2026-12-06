@@ -308,6 +308,19 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// anyway, so skip the PVC census and the heal-budget gate
 	// entirely on an all-fence-failed sweep.
 	fenced := 0
+	if s.e.census != nil {
+		taintedCount := 0
+		for _, name := range names {
+			if s.taintedNode[name] {
+				taintedCount++
+			}
+		}
+		if taintedCount > 1 {
+			if _, warm := s.e.census.WarmPods(); !warm {
+				_, _ = s.e.census.Pods(ctx, s.e.cs)
+			}
+		}
+	}
 	for _, name := range names {
 		if s.taintedNode[name] {
 			fenced++
@@ -381,7 +394,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 			// taintFlagged (charged already true) delivered a taint
 			// and are never refunded here.
 			if acquiredInEvict && nodeDelivered == 0 && nodeErr == 0 {
-				heal.RefundTarget(s.e.queue, name, s.now)
+				heal.ResolvePolicy(ctx, nil).RefundTarget(s.e.queue, name, s.now)
 			}
 		}()
 		for i := range pods {
@@ -439,7 +452,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 			// on a fenced node rather than the controller churning
 			// them off it forever. Defer, never an error.
 			if !charged {
-				if allowed, reason := heal.TryAcquireTarget(s.e.queue, name, s.now); !allowed {
+				if allowed, reason := heal.ResolvePolicy(ctx, nil).TryAcquireTarget(s.e.queue, name, s.now); !allowed {
 					s.log.Info("DEFER: heal target circuit open — evictions skipped",
 						"node", name, "reason", reason)
 					return false, false
@@ -495,6 +508,19 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		return false, false
 	}
 
+	if s.e.census != nil {
+		taintedCount := 0
+		for _, name := range names {
+			if s.taintedNode[name] {
+				taintedCount++
+			}
+		}
+		if taintedCount > 1 {
+			if _, warm := s.e.census.WarmPods(); !warm {
+				_, _ = s.e.census.Pods(ctx, s.e.cs)
+			}
+		}
+	}
 	for _, name := range names {
 		// Never evict off a node whose NoSchedule fence did not
 		// land this sweep — the taint API error or a closed breaker
@@ -544,7 +570,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// attempted actuation that failed is the documented "spent
 	// token" case.
 	if gateConsumed && deliveredN == 0 && errN == 0 {
-		heal.RefundGrant(s.now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(s.now)
 	}
 	s.log.Info("sweep done", "evicted", evicted, "flaggedNodes", len(s.flagged))
 }

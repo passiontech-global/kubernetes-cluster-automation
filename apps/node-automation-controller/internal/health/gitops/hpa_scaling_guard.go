@@ -137,6 +137,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 				Obj:    hpa,
 				Action: "stamp-hpa-scaling-guard",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
 					Patch(pctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})

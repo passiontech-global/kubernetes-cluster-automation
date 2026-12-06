@@ -151,45 +151,46 @@ type nsPodsCache struct {
 }
 
 func (c *nsPodsCache) get(ctx context.Context, ns string) ([]*corev1.Pod, error) {
+	if c.census != nil {
+		if !c.clusterLoaded {
+			c.clusterPods, c.clusterErr = c.census.Pods(ctx, c.cs)
+			if c.clusterErr != nil {
+				metrics.IncError(c.queue)
+			} else {
+				c.byNS = map[string]nsPodsEntry{}
+				for i := range c.clusterPods {
+					p := &c.clusterPods[i]
+					if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+						continue
+					}
+					e := c.byNS[p.Namespace]
+					e.pods = append(e.pods, p)
+					c.byNS[p.Namespace] = e
+				}
+			}
+			c.clusterLoaded = true
+		}
+		if c.clusterErr != nil {
+			return nil, c.clusterErr
+		}
+		return c.byNS[ns].pods, nil
+	}
 	if c.byNS != nil {
 		if e, ok := c.byNS[ns]; ok {
 			return e.pods, e.err
 		}
 	}
 	var pods []*corev1.Pod
-	var err error
-	if c.census != nil {
-		if !c.clusterLoaded {
-			c.clusterPods, c.clusterErr = c.census.Pods(ctx, c.cs)
-			if c.clusterErr != nil {
-				metrics.IncError(c.queue)
-			}
-			c.clusterLoaded = true
-		}
-		if c.clusterErr != nil {
-			err = c.clusterErr
-		} else {
-			for i := range c.clusterPods {
-				p := &c.clusterPods[i]
-				if p.Namespace != ns || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-					continue
-				}
-				pods = append(pods, p)
-			}
-		}
+	listed, err := kube.ListAll(ctx, metav1.ListOptions{
+		FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+		Limit:         kube.DefaultListPageSize,
+	}, kube.Pods(c.cs, ns))
+	if err != nil {
+		metrics.IncError(c.queue)
 	} else {
-		var listed []corev1.Pod
-		listed, err = kube.ListAll(ctx, metav1.ListOptions{
-			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
-			Limit:         kube.DefaultListPageSize,
-		}, kube.Pods(c.cs, ns))
-		if err != nil {
-			metrics.IncError(c.queue)
-		} else {
-			pods = make([]*corev1.Pod, 0, len(listed))
-			for i := range listed {
-				pods = append(pods, &listed[i])
-			}
+		pods = make([]*corev1.Pod, 0, len(listed))
+		for i := range listed {
+			pods = append(pods, &listed[i])
 		}
 	}
 	if c.byNS == nil {

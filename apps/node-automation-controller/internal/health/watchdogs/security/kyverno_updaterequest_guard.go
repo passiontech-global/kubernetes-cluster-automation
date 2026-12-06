@@ -303,6 +303,7 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 			Obj:    c.uid,
 			Action: "gc-kyverno-updaterequest",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			return p.Dyn.Resource(gvr).Namespace(c.ns).Delete(dctx, c.name,
 				kube.UIDDeleteOptions(c.uid.GetUID(), ""))

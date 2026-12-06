@@ -271,6 +271,7 @@ func (c *crdStoredVerCheck) maybeRetryFailedSVMs(
 			Action:        "delete-failed-storageversionmigration",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			return c.Dyn.Resource(gvr).Delete(dctx, name, delOpts)
 		})
@@ -291,6 +292,7 @@ func (c *crdStoredVerCheck) maybeRetryFailedSVMs(
 			Obj:    recreate,
 			Action: "recreate-storageversionmigration",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(cctx context.Context) error {
 			_, err := c.Dyn.Resource(gvr).Create(cctx, recreate, metav1.CreateOptions{})
 			return err

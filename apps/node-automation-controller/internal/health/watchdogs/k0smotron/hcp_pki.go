@@ -15,7 +15,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -55,7 +54,7 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 		if secNS == "" {
 			secNS = ns
 		}
-		sec, err := c.CS.CoreV1().Secrets(secNS).Get(ctx, secName, metav1.GetOptions{})
+		sec, err := c.GetSecret(ctx, secNS, secName)
 		if apierrors.IsNotFound(err) {
 			seenKey := "pki-missing/" + secNS + "/" + secName
 			liveKeys[seenKey] = true

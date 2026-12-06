@@ -200,7 +200,9 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 			if c.sandboxNoIPHealDisabled {
 				continue
 			}
-			if cand.hasStorage || probefw.IsProtectedSystemNamespace(pod.Namespace) {
+			if cand.hasStorage ||
+				probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+				probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 				log.V(1).Info("SKIP force-delete for PodSandboxNotReady terminating pod due to storage/system guard",
 					"pod", podKey, "hasStorage", cand.hasStorage, "namespace", pod.Namespace)
 				continue

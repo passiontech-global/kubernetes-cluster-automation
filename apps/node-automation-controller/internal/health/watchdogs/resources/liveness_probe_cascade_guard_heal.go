@@ -64,7 +64,7 @@ func (c *livenessCascadeGuardCheck) shouldBreakWorkload(ctx context.Context, ns 
 	if !c.breakEnabled {
 		return false
 	}
-	return !probefw.IsProtectedSystemNamespace(ns)
+	return !probefw.IsProtectedSystemNamespace(ns) && !probefw.IsK0smotronHostedCPNamespace(ns)
 }
 
 func (c *livenessCascadeGuardCheck) applyCascadeBreak(
