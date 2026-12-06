@@ -86,6 +86,7 @@ func init() {
 func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
+	p.emptyScanCooldown.PruneExpired(now, nsFinalizerEmptyScanCooldown)
 	nss, err := p.AllNamespaces(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list namespaces: %w", err)}

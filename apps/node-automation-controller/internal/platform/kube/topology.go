@@ -175,7 +175,11 @@ func (d *TopologyDetector) TopologyWithOpts(ctx context.Context, callOpts Topolo
 		}
 		d.mu.Unlock()
 
-		detectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topologyDetectTimeout)
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		detectCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), topologyDetectTimeout)
 		defer cancel()
 
 		res, retry := DetectClusterTopology(detectCtx, opts)
@@ -258,7 +262,7 @@ func DetectClusterTopology(ctx context.Context, opts TopologyOpts) (ClusterTopol
 		return ClusterTopology{CPHosting: CPHostingSelfHosted, IsK0smotronManagement: true}, false
 	}
 
-	isMgmt := detectK0smotronManagement(ctx, opts)
+	isMgmt, mgmtTransient := detectK0smotronManagement(ctx, opts)
 	if isMgmt {
 		// Management clusters run their own self-hosted control plane.
 		return ClusterTopology{CPHosting: CPHostingSelfHosted, IsK0smotronManagement: true}, false
@@ -266,11 +270,11 @@ func DetectClusterTopology(ctx context.Context, opts TopologyOpts) (ClusterTopol
 
 	nodes, transient, ok := topologyNodes(ctx, opts)
 	if !ok {
-		return ClusterTopology{CPHosting: CPHostingSelfHosted}, transient
+		return ClusterTopology{CPHosting: CPHostingSelfHosted}, mgmtTransient || transient
 	}
 	for i := range nodes {
 		if IsControlPlane(&nodes[i]) {
-			return ClusterTopology{CPHosting: CPHostingSelfHosted}, false
+			return ClusterTopology{CPHosting: CPHostingSelfHosted}, mgmtTransient
 		}
 	}
 
@@ -279,42 +283,56 @@ func DetectClusterTopology(ctx context.Context, opts TopologyOpts) (ClusterTopol
 	// hosted-k0smotron.
 	hosted, branchTransient := detectHostedChildEvidence(ctx, opts)
 	if hosted {
-		return ClusterTopology{CPHosting: CPHostingHostedK0smotron}, false
+		return ClusterTopology{CPHosting: CPHostingHostedK0smotron}, mgmtTransient
 	}
-	return ClusterTopology{CPHosting: CPHostingSelfHosted}, branchTransient
+	return ClusterTopology{CPHosting: CPHostingSelfHosted}, mgmtTransient || branchTransient
 }
 
-func detectK0smotronManagement(ctx context.Context, opts TopologyOpts) bool {
+func detectK0smotronManagement(ctx context.Context, opts TopologyOpts) (bool, bool) {
+	transient := false
 	if cr, ok := opts.NodeReader.(client.Reader); ok && CRDInformerEnabled() {
 		for _, name := range []string{crdNameK0smotronControlPlanes, crdNameK0smotronClusters} {
 			var crd apiextensionsv1.CustomResourceDefinition
-			if err := cr.Get(ctx, client.ObjectKey{Name: name}, &crd); err == nil {
-				return true
+			err := cr.Get(ctx, client.ObjectKey{Name: name}, &crd)
+			if err == nil {
+				return true, false
+			}
+			if !isNonTransientTopologyErr(err) {
+				transient = true
 			}
 		}
 	}
 
 	if opts.CS != nil && opts.CS.Discovery() != nil {
-		if discoveryHasK0smotronCRD(opts.CS) {
-			return true
+		found, discTransient := discoveryHasK0smotronCRD(opts.CS)
+		if found {
+			return true, false
+		}
+		if discTransient {
+			transient = true
 		}
 	}
 
 	if opts.Dyn != nil {
 		for _, name := range []string{crdNameK0smotronControlPlanes, crdNameK0smotronClusters} {
-			if _, err := safeGetUnstructured(ctx, opts.Dyn, crdspec.CustomResourceDefinitionGVR, "", name); err == nil {
-				return true
+			_, err := safeGetUnstructured(ctx, opts.Dyn, crdspec.CustomResourceDefinitionGVR, "", name)
+			if err == nil {
+				return true, false
+			}
+			if !isNonTransientTopologyErr(err) {
+				transient = true
 			}
 		}
 	}
-	return false
+	return false, transient
 }
 
-func discoveryHasK0smotronCRD(cs kubernetes.Interface) bool {
+func discoveryHasK0smotronCRD(cs kubernetes.Interface) (bool, bool) {
 	disc := cs.Discovery()
 	groups, err := disc.ServerGroups()
-	if err != nil || groups == nil {
-		return false
+	transient := err != nil && !isNonTransientTopologyErr(err)
+	if groups == nil {
+		return false, transient
 	}
 	var wantKCPVersions []string
 	var wantClusterVersions []string
@@ -332,33 +350,41 @@ func discoveryHasK0smotronCRD(cs kubernetes.Interface) bool {
 		}
 	}
 	for _, gv := range wantKCPVersions {
-		if groupHasResource(disc, gv, k0smotronControlPlaneRes) {
-			return true
+		found, resTransient := groupHasResource(disc, gv, k0smotronControlPlaneRes)
+		if found {
+			return true, false
+		}
+		if resTransient {
+			transient = true
 		}
 	}
 	for _, gv := range wantClusterVersions {
-		if groupHasResource(disc, gv, k0smotronClusterRes) {
-			return true
+		found, resTransient := groupHasResource(disc, gv, k0smotronClusterRes)
+		if found {
+			return true, false
+		}
+		if resTransient {
+			transient = true
 		}
 	}
-	return false
+	return false, transient
 }
 
 func groupHasResource(disc interface {
 	ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error)
-}, gv, resource string) bool {
+}, gv, resource string) (bool, bool) {
 	list, err := disc.ServerResourcesForGroupVersion(gv)
+	transient := err != nil && !isNonTransientTopologyErr(err)
 	if list == nil {
-		return false
+		return false, transient
 	}
 	// Tolerate partial discovery errors alongside populated resources.
-	_ = err
 	for i := range list.APIResources {
 		if list.APIResources[i].Name == resource {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, transient
 }
 
 func topologyNodes(ctx context.Context, opts TopologyOpts) ([]corev1.Node, bool, bool) {

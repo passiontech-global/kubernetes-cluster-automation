@@ -11,6 +11,7 @@ import (
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -182,7 +183,9 @@ func safeListEachCRD(ctx context.Context, d *Deps, visit func([]unstructured.Uns
 			panic(r)
 		}
 	}()
-	return kube.ListEach(ctx, snapshotListOpts(),
+	// Paginate dynamic CRD fallback in small chunks (crdAuditPageSize=25) so
+	// huge OpenAPI-laden CRD payloads are streamed and stripped per page.
+	return kube.ListEach(ctx, metav1.ListOptions{Limit: 25},
 		kube.DynamicPage(d.Dyn.Resource(k8smeta.GVRCustomResourceDefinition)), visit)
 }
 

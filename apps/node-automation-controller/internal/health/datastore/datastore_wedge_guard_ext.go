@@ -14,6 +14,7 @@ package datastore
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -103,20 +104,29 @@ func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
 	hasClickHouse bool,
 	sw probefw.PromSweepResult,
 ) {
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
 				(hasClickHouse && lv[0] == "clickhouse"))
 		})
+		if sw.Err != nil && !sw.Unconfigured {
+			rep.InfraErr(sw.Err)
+		}
 		return
 	}
 
 	if hasRedis {
-		res, _ := sw.ByName("redis")
+		res, ok := sw.ByName("redis")
+		if !ok && res.Err == nil {
+			res.Err = errors.New("missing prometheus result redis")
+		}
 		c.recordRedisBgsaveMisconf(ctx, log, now, res, rep)
 	}
 	if hasClickHouse {
-		res, _ := sw.ByName("clickhouse")
+		res, ok := sw.ByName("clickhouse")
+		if !ok && res.Err == nil {
+			res.Err = errors.New("missing prometheus result clickhouse")
+		}
 		c.recordClickHouseReadonly(ctx, log, now, res, rep)
 	}
 }

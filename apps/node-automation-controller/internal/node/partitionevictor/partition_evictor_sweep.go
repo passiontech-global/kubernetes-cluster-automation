@@ -308,19 +308,6 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// anyway, so skip the PVC census and the heal-budget gate
 	// entirely on an all-fence-failed sweep.
 	fenced := 0
-	if s.e.census != nil {
-		taintedCount := 0
-		for _, name := range names {
-			if s.taintedNode[name] {
-				taintedCount++
-			}
-		}
-		if taintedCount > 1 {
-			if _, warm := s.e.census.WarmPods(); !warm {
-				_, _ = s.e.census.Pods(ctx, s.e.cs)
-			}
-		}
-	}
 	for _, name := range names {
 		if s.taintedNode[name] {
 			fenced++
@@ -508,17 +495,9 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		return false, false
 	}
 
-	if s.e.census != nil {
-		taintedCount := 0
-		for _, name := range names {
-			if s.taintedNode[name] {
-				taintedCount++
-			}
-		}
-		if taintedCount > 1 {
-			if _, warm := s.e.census.WarmPods(); !warm {
-				_, _ = s.e.census.Pods(ctx, s.e.cs)
-			}
+	if s.e.census != nil && fenced > 1 {
+		if _, warm := s.e.census.WarmPods(); !warm {
+			_, _ = s.e.census.Pods(ctx, s.e.cs)
 		}
 	}
 	for _, name := range names {

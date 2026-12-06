@@ -131,6 +131,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 		BudgetGranted: true,
 		TargetModule:  CheckNameSSAFieldManagerWarGuard,
 		TargetKey:     targetKey,
+		Policy:        c.Policy,
 	}, w, payload)
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
@@ -198,6 +199,7 @@ func (c *ssaWarCheck) clearExpiredPauses(
 			Obj:    w.obj,
 			Action: "ssa-war-flux-pause-clear",
 			Now:    now,
+			Policy: c.Policy,
 		}, w, payload)
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
@@ -215,6 +217,9 @@ func (c *ssaWarCheck) clearExpiredPauses(
 }
 
 func (c *ssaWarCheck) patchWorkloadMerge(ctx context.Context, opts heal.MutationOpts, w ssaWarWorkload, payload []byte) (bool, error) {
+	if opts.Policy == nil {
+		opts.Policy = c.Policy
+	}
 	return heal.PatchObject(ctx, opts, func(pctx context.Context) error {
 		if w.kind == "Rollout" {
 			if c.Dyn == nil {

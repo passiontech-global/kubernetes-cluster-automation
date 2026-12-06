@@ -22,6 +22,7 @@ import (
 	"cmp"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -206,18 +207,25 @@ func (c *dsWedgeGuardCheck) evalElasticsearch(
 	endpoints []dsWedgeESEndpoint,
 	sw probefw.PromSweepResult,
 ) {
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
+		if sw.Err != nil && !sw.Unconfigured {
+			rep.InfraErr(sw.Err)
+		}
 		return
 	}
-	res, _ := sw.ByName("pvc_free")
-	if res.Err != nil {
+	res, ok := sw.ByName("pvc_free")
+	if !ok || res.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus pvc query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
-		rep.InfraErr(res.Err)
+		if res.Err != nil {
+			rep.InfraErr(res.Err)
+		} else {
+			rep.InfraErr(errors.New("missing prometheus result pvc_free"))
+		}
 		return
 	}
 	pvcSamples := res.Samples
@@ -514,17 +522,21 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 	hasValkey bool,
 	sw probefw.PromSweepResult,
 ) {
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
-			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") || (hasValkey && lv[0] == "valkey"))
+			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") ||
+				(hasValkey && len(lv) > 3 && lv[0] == "valkey" && lv[3] != dsWedgeReasonBgsaveMisconf))
 		})
+		if sw.Err != nil && !sw.Unconfigured {
+			rep.InfraErr(sw.Err)
+		}
 		return
 	}
 
 	if hasKafka {
 		// Kafka / Strimzi UnderReplicatedPartitions > 0 sustained >=15m with Ready brokers.
-		kRes, _ := sw.ByName("kafka_urp")
-		if kRes.Err != nil {
+		kRes, ok := sw.ByName("kafka_urp")
+		if !ok || kRes.Err != nil {
 			rep.CarryLedgerWhere(&c.emitted, "prometheus kafka query failed", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "kafka"
 			})
@@ -591,7 +603,10 @@ func (c *dsWedgeGuardCheck) evalKafkaAndValkey(
 	if hasValkey {
 		// Valkey / Redis Cluster PFAIL/FAIL or MIGRATING/IMPORTING slots.
 		for _, reason := range []string{"slot_pfail_fail", "slot_migrating_importing"} {
-			vRes, _ := sw.ByName(reason)
+			vRes, ok := sw.ByName(reason)
+			if !ok && vRes.Err == nil {
+				vRes.Err = fmt.Errorf("missing prometheus result %s", reason)
+			}
 			c.recordValkeyResult(ctx, log, now, vRes, reason, rep)
 		}
 	}

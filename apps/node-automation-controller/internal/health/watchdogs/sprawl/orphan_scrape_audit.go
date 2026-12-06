@@ -177,6 +177,7 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 					Obj:    t.obj,
 					Action: "gc-orphan-scrape-" + t.kind,
 					Now:    now,
+					Policy: p.Policy,
 				}, func(octx context.Context) error {
 					return p.Dyn.Resource(t.gvr).Namespace(t.ns).Delete(octx,
 						t.name, kube.UIDDeleteOptions(t.uid, ""))

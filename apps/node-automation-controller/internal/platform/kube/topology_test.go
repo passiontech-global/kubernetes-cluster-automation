@@ -16,7 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	discoveryfake "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -399,4 +401,122 @@ func TestTopologyDetectorCacheAndSingleflight(t *testing.T) {
 		t.Fatalf("after 31s retry TTL node list calls = %d, want 2", gotCalls)
 	}
 	_ = context.Background()
+}
+
+type failingDiscovery struct {
+	discovery.DiscoveryInterfaces
+	failGroups    *atomic.Bool
+	failResources *atomic.Bool
+}
+
+func (d *failingDiscovery) ServerGroups() (*metav1.APIGroupList, error) {
+	if d.failGroups != nil && d.failGroups.Load() {
+		return nil, errors.New("apiserver discovery timeout")
+	}
+	return d.DiscoveryInterfaces.ServerGroups()
+}
+
+func (d *failingDiscovery) ServerResourcesForGroupVersion(gv string) (*metav1.APIResourceList, error) {
+	if d.failResources != nil && d.failResources.Load() {
+		return nil, errors.New("apiserver resource discovery timeout")
+	}
+	return d.DiscoveryInterfaces.ServerResourcesForGroupVersion(gv)
+}
+
+type customDiscoveryCS struct {
+	kubernetes.Interface
+	disc discovery.DiscoveryInterfaces
+}
+
+func (c *customDiscoveryCS) Discovery() discovery.DiscoveryInterfaces {
+	return c.disc
+}
+
+func TestTopologyDetectorTransientManagementAndNilCtx(t *testing.T) {
+	t.Run("nil_context_and_discovery_server_groups_retry_ttl", func(t *testing.T) {
+		var mu sync.Mutex
+		curTime := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		}
+
+		baseCS := fake.NewSimpleClientset(cpNode("cp-1"))
+		fd := baseCS.Discovery().(*discoveryfake.FakeDiscovery)
+		var failGroups atomic.Bool
+		failGroups.Store(true)
+		cs := &customDiscoveryCS{
+			Interface: baseCS,
+			disc:      &failingDiscovery{DiscoveryInterfaces: fd, failGroups: &failGroups},
+		}
+
+		det := kube.NewTopologyDetector(kube.TopologyOpts{
+			CS:       cs,
+			Mode:     kube.TopologyModeAuto,
+			Now:      nowFn,
+			TTL:      15 * time.Minute,
+			RetryTTL: 30 * time.Second,
+		})
+
+		// Nil context must not panic, and transient discovery error must short-cache via RetryTTL.
+		var nilCtx context.Context
+		got := det.Topology(nilCtx)
+		if got.CPHosting != kube.CPHostingSelfHosted || got.IsK0smotronManagement {
+			t.Fatalf("got %+v on transient discovery error, want fail-safe self-hosted non-mgmt", got)
+		}
+
+		// Recovery while cached within RetryTTL stays false; after 31s (> RetryTTL) it detects mgmt=true.
+		fd.Resources = []*metav1.APIResourceList{{
+			GroupVersion: "k0smotron.io/v1beta1",
+			APIResources: []metav1.APIResource{{Name: "clusters", Kind: "Cluster"}},
+		}}
+		failGroups.Store(false)
+
+		mu.Lock()
+		curTime = curTime.Add(31 * time.Second)
+		mu.Unlock()
+		got = det.Topology(nilCtx)
+		if !got.IsK0smotronManagement || got.CPHosting != kube.CPHostingSelfHosted {
+			t.Fatalf("after 31s retry TTL got %+v, want IsK0smotronManagement=true, self-hosted", got)
+		}
+	})
+
+	t.Run("discovery_group_resources_error_marks_transient", func(t *testing.T) {
+		baseCS := fake.NewSimpleClientset(cpNode("cp-1"))
+		fd := baseCS.Discovery().(*discoveryfake.FakeDiscovery)
+		fd.Resources = []*metav1.APIResourceList{{
+			GroupVersion: "k0smotron.io/v1beta1",
+			APIResources: []metav1.APIResource{{Name: "clusters", Kind: "Cluster"}},
+		}}
+		var failResources atomic.Bool
+		failResources.Store(true)
+		cs := &customDiscoveryCS{
+			Interface: baseCS,
+			disc:      &failingDiscovery{DiscoveryInterfaces: fd, failResources: &failResources},
+		}
+		got, transient := kube.DetectClusterTopology(t.Context(), kube.TopologyOpts{
+			CS:   cs,
+			Mode: kube.TopologyModeAuto,
+		})
+		if !transient || got.IsK0smotronManagement || got.CPHosting != kube.CPHostingSelfHosted {
+			t.Fatalf("got (%+v, transient=%v), want self-hosted non-mgmt with transient=true", got, transient)
+		}
+	})
+
+	t.Run("dyn_crd_transient_error_marks_transient", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(cpNode("cp-1"))
+		dyn := testhelp.NewDynamicClient()
+		dyn.PrependReactor("get", "customresourcedefinitions", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("etcd timeout")
+		})
+		got, transient := kube.DetectClusterTopology(t.Context(), kube.TopologyOpts{
+			CS:   cs,
+			Dyn:  dyn,
+			Mode: kube.TopologyModeAuto,
+		})
+		if !transient || got.IsK0smotronManagement || got.CPHosting != kube.CPHostingSelfHosted {
+			t.Fatalf("got (%+v, transient=%v), want self-hosted non-mgmt with transient=true", got, transient)
+		}
+	})
 }

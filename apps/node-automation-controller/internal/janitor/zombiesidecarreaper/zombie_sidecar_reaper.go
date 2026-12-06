@@ -234,24 +234,29 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		metaPods, err = k8smeta.ListPartialOrFallback(ctx, r.meta, r.cs, r.dyn,
 			corev1.SchemeGroupVersion.WithResource("pods"), metav1.NamespaceAll, listOpts)
 		if err == nil && len(metaPods) > 0 {
-			fetched := make([]corev1.Pod, 0, len(metaPods))
-			for i := range metaPods {
-				m := &metaPods[i]
-				if m.Labels[batchv1JobNameLabel] == "" {
-					continue
-				}
-				pod, gerr := r.cs.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
-				if gerr != nil {
-					if apierrors.IsNotFound(gerr) {
+			const maxIndividualPodGets = 5
+			if len(metaPods) > maxIndividualPodGets {
+				err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
+			} else {
+				fetched := make([]corev1.Pod, 0, len(metaPods))
+				for i := range metaPods {
+					m := &metaPods[i]
+					if m.Labels[batchv1JobNameLabel] == "" {
 						continue
 					}
-					err = gerr
-					break
+					pod, gerr := r.cs.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{ResourceVersion: "0"})
+					if gerr != nil {
+						if apierrors.IsNotFound(gerr) {
+							continue
+						}
+						err = gerr
+						break
+					}
+					fetched = append(fetched, *pod)
 				}
-				fetched = append(fetched, *pod)
-			}
-			if err == nil && len(fetched) > 0 {
-				err = visitPods(fetched)
+				if err == nil && len(fetched) > 0 {
+					err = visitPods(fetched)
+				}
 			}
 		}
 	} else {

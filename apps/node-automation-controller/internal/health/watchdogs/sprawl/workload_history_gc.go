@@ -184,6 +184,7 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 					Obj:    t.obj,
 					Action: "gc-" + t.kind,
 					Now:    now,
+					Policy: p.Policy,
 				}, func(octx context.Context) error {
 					switch t.kind {
 					case sprawlKindReplicaSetZero:
