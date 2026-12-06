@@ -329,6 +329,27 @@ func TestCiliumCTFlushAuthorization(t *testing.T) {
 			t.Fatalf("expected RBAC warning logged exactly once across all cycles, got %d (%s)", warnTotal, logBuf.String())
 		}
 	})
+
+	t.Run("accepts_cilium_namespace_pod", func(t *testing.T) {
+		e, calls := ctFlushSetup(t, "", nil)
+		n, _ := e.CS.CoreV1().Nodes().Get(context.Background(), e.H.Cfg.NodeName, metav1.GetOptions{})
+		n.Annotations[nodecond.AnnoCiliumCTFlushUntil] = e.Now.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+		_, _ = e.CS.CoreV1().Nodes().Update(context.Background(), n, metav1.UpdateOptions{})
+
+		pod := ciliumAgentPod(e.H.Cfg.NodeName, "containerd://ciliumns999")
+		pod.Namespace = "cilium"
+
+		chk := wdepstest.Check[*cilium.CiliumCTFlushCheck](e.H, wdeps.CheckCiliumCTFlush)
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{pod},
+		})
+
+		if len(*calls) != 1 || (*calls)[0][8] != "ciliumns999" {
+			t.Fatalf("expected flush for cilium namespace pod container ciliumns999, got %v", *calls)
+		}
+	})
 }
 
 type syncWriter struct {

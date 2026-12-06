@@ -7,8 +7,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 )
 
 // reapplyDrains re-applies disables HAProxy forgot — runtime
@@ -52,27 +50,14 @@ func (p *Prober) reapplyDrains(ctx context.Context, stale map[string]bool,
 
 func (p *Prober) reapplyDisable(ctx context.Context, name, svname string, inPrimary bool) {
 	log := logger()
-	applied, err := p.haproxyServerApplied(ctx, "disable", svname, !inPrimary)
-	if err != nil {
+	if err := p.arbitratedDisable(ctx, svname, !inPrimary); err != nil {
 		log.Error("re-apply disable failed",
 			"backend", name, "server", svname, "error", err)
 		return
 	}
-	p.recordDrainOwners(applied, svname)
 	log.Info("ACTION: re-applied disable — HAProxy forgot drained server",
 		"backend", name)
 	p.actions.WithLabelValues(name, "disable").Inc()
-}
-
-func (p *Prober) recordDrainOwners(backends []string, svname string) {
-	if !p.drainArbitrationEnabled() || p.drainLedger == nil {
-		return
-	}
-	for _, be := range backends {
-		if err := p.drainLedger.EnterFrom(be, svname, hoststate.HAProxyOwnerAPIProber); err != nil {
-			logger().Warn("drain ledger enter failed", "backend", be, "server", svname, "error", err)
-		}
-	}
 }
 
 // drainStale runs the drain phase over the stale set in name
@@ -126,14 +111,11 @@ func (p *Prober) drainStale(ctx context.Context, stale map[string]bool,
 			continue
 		}
 		if p.eff.mode == ModeEnforce {
-			applied, err := p.haproxyServerApplied(ctx, "disable",
-				svname, !inPrimary)
-			if err != nil {
+			if err := p.arbitratedDisable(ctx, svname, !inPrimary); err != nil {
 				log.Error("disable via HAProxy socket failed",
 					"backend", name, "server", svname, "error", err)
 				continue
 			}
-			p.recordDrainOwners(applied, svname)
 			st.drained = true
 			// Staged drain (shell `fresh=$((fresh - 1))` parity):
 			// every successful primary disable spends one primaryFresh

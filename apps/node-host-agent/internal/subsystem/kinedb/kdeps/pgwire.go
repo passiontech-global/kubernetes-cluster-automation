@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var wireStaleCloseTimeout = pgWireDialTimeout
+
 func (d *Deps) wireDirectQuery(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
 	if !d.directWireEnabled() {
 		return "", false, nil
@@ -70,7 +72,9 @@ func (d *Deps) wirePoolQueryOnce(ctx context.Context, db, user, pass, appName, s
 	if qerr != nil {
 		if allowStaleRetry && !isWireQueryServerErr(qerr) && ctx.Err() == nil && qctx.Err() == nil {
 			qcancel()
-			_ = conn.Conn().Close(context.Background())
+			closeCtx, cancel := context.WithTimeout(context.Background(), wireStaleCloseTimeout)
+			defer cancel()
+			_ = conn.Conn().Close(closeCtx)
 			conn.Release()
 			return "", false, true, nil
 		}

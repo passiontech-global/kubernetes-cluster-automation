@@ -335,6 +335,8 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 				}
 			}
 		} else if b.up() {
+			svname, _ := actionTarget(*b, svnameByAddr)
+			p.retryOwnedCompanionEnables(ctx, svname)
 			v.fresh = true
 		}
 	}

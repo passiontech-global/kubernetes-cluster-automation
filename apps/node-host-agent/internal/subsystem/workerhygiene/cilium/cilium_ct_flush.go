@@ -124,7 +124,7 @@ func (c *CiliumCTFlushCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	containerID := findCiliumAgentContainerID(e.Pods, c.d.Cfg.NodeName)
 	if containerID == "" {
 		c.d.State.SuspectLog(wdeps.CheckCiliumCTFlush+"-nocontainer",
-			"suspect: cilium-ct-flush failed closed — running kube-system/cilium-agent containerID not found",
+			"suspect: cilium-ct-flush failed closed — running cilium-agent containerID not found (kube-system/cilium)",
 			ciliumCTSuspectCadence)
 		c.d.CycleResult(wdeps.CheckCiliumCTFlush, "ok")
 		return
@@ -263,7 +263,7 @@ func recordBoundedCTFlushVal(set *map[string]struct{}, order *[]string, val stri
 func findCiliumAgentContainerID(pods []corev1.Pod, nodeName string) string {
 	for i := range pods {
 		p := &pods[i]
-		if p.Namespace != "kube-system" || !strings.HasPrefix(p.Name, "cilium-") {
+		if (p.Namespace != "kube-system" && p.Namespace != "cilium") || !strings.HasPrefix(p.Name, "cilium-") {
 			continue
 		}
 		if nodeName != "" && p.Spec.NodeName != "" && p.Spec.NodeName != nodeName {

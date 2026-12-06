@@ -1187,3 +1187,244 @@ func TestWirePoolQueryPGbouncerNoPingAndStaleConnRetry(t *testing.T) {
 		}
 	}
 }
+
+type stallingTerminateConn struct {
+	net.Conn
+	claimStall       func() bool
+	stallTerminate   atomic.Bool
+	sawQuery         atomic.Bool
+	once             sync.Once
+	unblock          chan struct{}
+	deadlineCanceled atomic.Bool
+}
+
+func newStallingTerminateConn(raw net.Conn, claimStall func() bool) *stallingTerminateConn {
+	return &stallingTerminateConn{
+		Conn:       raw,
+		claimStall: claimStall,
+		unblock:    make(chan struct{}),
+	}
+}
+
+func (c *stallingTerminateConn) release() {
+	c.once.Do(func() { close(c.unblock) })
+}
+
+func (c *stallingTerminateConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == 'Q' && c.sawQuery.CompareAndSwap(false, true) {
+		if c.claimStall != nil && c.claimStall() {
+			c.stallTerminate.Store(true)
+		}
+	}
+	if c.stallTerminate.Load() && len(p) > 0 && p[0] == 'X' {
+		<-c.unblock
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stallingTerminateConn) SetWriteDeadline(t time.Time) error {
+	if c.stallTerminate.Load() && !t.IsZero() {
+		c.deadlineCanceled.Store(true)
+		c.release()
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallingTerminateConn) SetDeadline(t time.Time) error {
+	if c.stallTerminate.Load() && !t.IsZero() {
+		c.deadlineCanceled.Store(true)
+		c.release()
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stallingTerminateConn) Close() error {
+	c.release()
+	return c.Conn.Close()
+}
+
+func TestWirePoolQueryStaleConnRetryBoundsCloseDeadline(t *testing.T) {
+	prevTimeout := wireStaleCloseTimeout
+	wireStaleCloseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { wireStaleCloseTimeout = prevTimeout })
+
+	ctx := context.Background()
+	var qConns atomic.Int32
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				var hello []byte
+				hello = appendPGMsg(hello, 'R', []byte{0, 0, 0, 0})
+				hello = appendPGMsg(hello, 'Z', []byte{'I'})
+				if _, werr := conn.Write(hello); werr != nil {
+					return
+				}
+				var myQConn int32
+				qNum := 0
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if n > 0 {
+						if _, rerr := io.ReadFull(r, pay); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt != 'Q' {
+						continue
+					}
+					if myQConn == 0 {
+						myQConn = qConns.Add(1)
+					}
+					qNum++
+					if myQConn == 1 && qNum == 2 {
+						// Emit an unexpected DataRow + ReadyForQuery so Exec().ReadAll()
+						// returns a non-PgError while the connection stays open, forcing
+						// WirePoolQuery's stale-conn retry path to invoke conn.Close(closeCtx).
+						var badResp []byte
+						badResp = appendDataRow(badResp, []string{"unexpected"})
+						badResp = appendPGMsg(badResp, 'Z', []byte{'I'})
+						if _, werr := conn.Write(badResp); werr != nil {
+							return
+						}
+						continue
+					}
+					var resp []byte
+					resp = appendRowDesc(resp, []string{"database"})
+					resp = appendDataRow(resp, []string{"postgres"})
+					resp = appendPGMsg(resp, 'C', []byte("SHOW\x00"))
+					resp = appendPGMsg(resp, 'Z', []byte{'I'})
+					if _, werr := conn.Write(resp); werr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, lis.Addr().String(), fr)
+	t.Cleanup(func() {
+		d.Close()
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	poolCfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connCfg, err := d.buildConnConfigDB(lis.Addr().String(), "pgbouncer", "postgres", "pw", AppNameProbe, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stalledFirst atomic.Bool
+	var mu sync.Mutex
+	var conns []*stallingTerminateConn
+	dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+		raw, derr := (&net.Dialer{}).DialContext(dctx, network, addr)
+		if derr != nil {
+			return nil, derr
+		}
+		sc := newStallingTerminateConn(raw, func() bool {
+			return stalledFirst.CompareAndSwap(false, true)
+		})
+		mu.Lock()
+		conns = append(conns, sc)
+		mu.Unlock()
+		return sc, nil
+	}
+	connCfg.DialFunc = dialFn
+	poolCfg.ConnConfig = connCfg
+	poolCfg.MaxConns = pgWireMaxConns
+	poolCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pgPoolKey{
+		addr:     lis.Addr().String(),
+		user:     "postgres",
+		db:       "pgbouncer",
+		appName:  AppNameProbe,
+		isMaint:  false,
+		isDirect: false,
+	}
+	d.pgMu.Lock()
+	if d.pgPools == nil {
+		d.pgPools = make(map[pgPoolKey]pgPoolEntry)
+	}
+	d.pgPools[key] = pgPoolEntry{pass: "pw", sslMode: d.sslMode(false), pool: pool}
+	d.pgMu.Unlock()
+
+	if _, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true); qerr != nil || !used {
+		t.Fatalf("call 1 WirePoolQuery=(%v,%v)", used, qerr)
+	}
+
+	out, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres\n") {
+		t.Fatalf("call 2 WirePoolQuery=(%q,%v,%v)", out, used, qerr)
+	}
+	mu.Lock()
+	snapshot := slices.Clone(conns)
+	mu.Unlock()
+	var canceled bool
+	for _, sc := range snapshot {
+		if sc.deadlineCanceled.Load() {
+			canceled = true
+			break
+		}
+	}
+	if !canceled {
+		t.Fatalf("expected closeCtx timeout to cancel stalled Close(Terminate) write (conns=%d)", len(snapshot))
+	}
+}

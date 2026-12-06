@@ -9,12 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdepstest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/etcd"
@@ -345,6 +347,217 @@ func TestEtcdDeadLearnerRemovalGuardrails(t *testing.T) {
 					t.Fatalf("%s must fail closed, got %v", tc.name, got)
 				}
 			})
+		}
+	})
+
+	t.Run("recovered_catching_up_learner_after_over_1h_unreachable_is_not_removed", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":false,"error":"down"}
+		]`
+		// Cycle 1 (t=0): learner unreachable -> marker stamped.
+		chk.Run(context.Background())
+
+		// After >1h unreachable, learner recovers and begins catching up (500 < leader 1000).
+		e.Now = e.Now.Add(62 * time.Minute)
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":true}
+		]`
+		fg.clusterStatus = `[
+			{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":1,"revision":500},"leader":1,"isLearner":false,"raftIndex":1000,"raftAppliedIndex":1000}},
+			{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":16,"revision":100},"leader":1,"isLearner":true,"raftIndex":500,"raftAppliedIndex":500}}
+		]`
+		// Baseline cycle after recovery MUST NOT remove the learner.
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("baseline recovery cycle must not remove catching-up learner, got %v", got)
+		}
+
+		// Subsequent cycle shows RaftAppliedIndex advancing (500 -> 750) -> MUST NOT remove and marker clears immediately.
+		e.Now = e.Now.Add(time.Minute)
+		fg.clusterStatus = `[
+			{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":1,"revision":500},"leader":1,"isLearner":false,"raftIndex":1000,"raftAppliedIndex":1000}},
+			{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":16,"revision":200},"leader":1,"isLearner":true,"raftIndex":750,"raftAppliedIndex":750}}
+		]`
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("catching-up learner must not be removed, got %v", got)
+		}
+		markerPath := filepath.Join(e.H.State.Dir, "first-seen-dead-etcd-learner-10")
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("expected marker %s to be cleared on RaftAppliedIndex progress, err=%v", markerPath, err)
+		}
+	})
+
+	t.Run("post_restart_baseline_cycle_with_aged_marker_requires_two_samples", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":true}
+		]`
+		fg.clusterStatus = `[
+			{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":1,"revision":500},"leader":1,"isLearner":false,"raftIndex":1000,"raftAppliedIndex":1000}},
+			{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":16,"revision":100},"leader":1,"isLearner":true,"raftIndex":500,"raftAppliedIndex":500}}
+		]`
+		// Cycle 1 before restart stamps marker at t=0.
+		chk.Run(context.Background())
+
+		// Advance >1h and simulate agent restart (fresh GuardCheck / empty in-memory lastApplied).
+		e.Now = e.Now.Add(62 * time.Minute)
+		h2, err := controllerhygiene.New(e.H.Cfg, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Bind(h2.Deps)
+		chk2 := cdepstest.Check[*etcd.GuardCheck](h2, cdeps.CheckEtcd)
+
+		// Post-restart baseline cycle: even with aged marker and lagging index, must NOT remove yet.
+		chk2.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("post-restart baseline cycle must not remove learner, got %v", got)
+		}
+
+		// If learner progresses (500 -> 600), marker is cleared without removal.
+		e.Now = e.Now.Add(time.Minute)
+		fg.clusterStatus = `[
+			{"Endpoint":"https://10.0.0.1:2379","Status":{"header":{"member_id":1,"revision":500},"leader":1,"isLearner":false,"raftIndex":1000,"raftAppliedIndex":1000}},
+			{"Endpoint":"https://10.0.0.4:2379","Status":{"header":{"member_id":16,"revision":120},"leader":1,"isLearner":true,"raftIndex":600,"raftAppliedIndex":600}}
+		]`
+		chk2.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("progressing learner post-restart must not be removed, got %v", got)
+		}
+		markerPath := filepath.Join(e.H.State.Dir, "first-seen-dead-etcd-learner-10")
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("expected marker %s cleared after progress post-restart, err=%v", markerPath, err)
+		}
+
+		// Conversely, if a post-restart learner stays stuck at the same index across two cycles
+		// and a fresh >1h marker exists, the second post-restart cycle confirms 0 progress and removes it.
+		if err := os.WriteFile(markerPath, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		h3, err := controllerhygiene.New(e.H.Cfg, prometheus.NewRegistry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Bind(h3.Deps)
+		chk3 := cdepstest.Check[*etcd.GuardCheck](h3, cdeps.CheckEtcd)
+		chk3.Run(context.Background()) // Cycle 1 post-restart: baseline sample (600)
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("post-restart baseline must not remove stalled learner immediately, got %v", got)
+		}
+		e.Now = e.Now.Add(time.Minute)
+		chk3.Run(context.Background()) // Cycle 2 post-restart: still 600 -> confirmed zero progress
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 1 || got[0] != "10" {
+			t.Fatalf("expected second post-restart stalled cycle to remove learner 10, got %v", got)
+		}
+	})
+
+	t.Run("alarm_list_error_blocks_learner_removal", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":false,"error":"down"}
+		]`
+		markerPath := filepath.Join(e.H.State.Dir, "first-seen-dead-etcd-learner-10")
+		if err := os.WriteFile(markerPath, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		base := e.H.Cfg.EtcdctlFn
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "alarm" && args[1] == "list" {
+				return nil, errors.New("alarm list timeout")
+			}
+			return base(ctx, args...)
+		}
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("aerr != nil must block dead-learner removal, got %v", got)
+		}
+	})
+
+	t.Run("sticky_corrupt_alarm_with_alarm_list_error_blocks_removal", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":false,"error":"down"}
+		]`
+		// Pre-seed aged marker so removal would trigger if not blocked.
+		markerPath := filepath.Join(e.H.State.Dir, "first-seen-dead-etcd-learner-10")
+		if err := os.WriteFile(markerPath, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cycle 1: CORRUPT alarm arms sticky corruptArmed.
+		fg.alarms = "memberID:1 alarm:CORRUPT \n"
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("CORRUPT alarm must block removal, got %v", got)
+		}
+
+		// Cycle 2: alarm list fails (aerr != nil) -> sticky corruptBlocked() + aerr != nil must still block!
+		e.Now = e.Now.Add(62 * time.Minute)
+		base := e.H.Cfg.EtcdctlFn
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "alarm" && args[1] == "list" {
+				return nil, errors.New("alarm list rpc timeout")
+			}
+			return base(ctx, args...)
+		}
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("sticky corruptArmed + alarm list error must block learner removal, got %v", got)
+		}
+	})
+
+	t.Run("nospace_alarm_blocks_learner_removal", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":false,"error":"down"}
+		]`
+		fg.alarms = "memberID:1 alarm:NOSPACE \n"
+		// Avoid failing/running full rescue when testing learner gate: hold emergency heal or check ctlCalls.
+		e.H.Cfg.EtcdGuard.MinRun = time.Hour
+		chk.Run(context.Background())
+		e.Now = e.Now.Add(62 * time.Minute)
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("NOSPACE alarm must block dead-learner removal, got %v", got)
 		}
 	})
 }

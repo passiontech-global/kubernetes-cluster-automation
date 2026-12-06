@@ -54,6 +54,9 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 	if ctx.Err() != nil || c.d.Cfg.EtcdctlFn == nil {
 		return
 	}
+	if c.corruptBlocked() {
+		return
+	}
 	if st.isLearner || st.leader == 0 {
 		return
 	}
@@ -141,8 +144,8 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 			continue
 		}
 		markerKey := deadLearnerMarkerKey(m.ID)
-		deadOrStalled := c.isLearnerDeadOrStalled(m, healthByURL, statusByID, leaderApplied)
-		if !deadOrStalled {
+		mark, removable := c.isLearnerDeadOrStalled(m, healthByURL, statusByID, leaderApplied)
+		if !mark {
 			c.d.State.ClearBudget(markerKey)
 			continue
 		}
@@ -150,7 +153,7 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 		// Require sustained dead/stalled observation strictly > 1h
 		// (ConfirmMarker truncates minAge to whole Unix seconds).
 		_, confirmed := c.d.State.ConfirmMarker(markerKey, deadLearnerMinAge+time.Second)
-		if !confirmed {
+		if !confirmed || !removable {
 			continue
 		}
 
@@ -211,15 +214,20 @@ func (c *GuardCheck) isLearnerDeadOrStalled(
 	healthByURL map[string]bool,
 	statusByID map[uint64]etcdmaint.EndpointStatus,
 	leaderIndex uint64,
-) bool {
+) (mark, removable bool) {
 	if !memberHealthy(m, healthByURL) {
-		return true
+		c.lt.mu.Lock()
+		if c.lt.lastApplied != nil {
+			delete(c.lt.lastApplied, m.ID)
+		}
+		c.lt.mu.Unlock()
+		return true, true
 	}
 	// Reachable learner: check whether it is lagging behind the leader AND
 	// made zero RaftAppliedIndex progress since the previous cycle.
 	cur, ok := statusByID[m.ID]
 	if !ok {
-		return false
+		return false, false
 	}
 
 	c.lt.mu.Lock()
@@ -236,11 +244,15 @@ func (c *GuardCheck) isLearnerDeadOrStalled(
 	c.lt.lastApplied[m.ID] = cur.RaftAppliedIndex
 
 	if !seenPrev {
-		// First observation: baseline sample only if lagging behind leader.
-		return leaderIndex > cur.RaftAppliedIndex
+		// Baseline observation (first sight, recovery from unreachable, or
+		// first cycle after agent restart): start/retain the marker if lagging,
+		// but NEVER trigger removal until a subsequent cycle confirms zero
+		// RaftAppliedIndex progress.
+		return leaderIndex > cur.RaftAppliedIndex, false
 	}
 	// Zero progress while still lagging behind the leader.
-	return leaderIndex > cur.RaftAppliedIndex && cur.RaftAppliedIndex <= prev
+	stalled := leaderIndex > cur.RaftAppliedIndex && cur.RaftAppliedIndex <= prev
+	return stalled, stalled
 }
 
 func (c *GuardCheck) pruneStaleLearnerMarkers(present map[uint64]struct{}) {

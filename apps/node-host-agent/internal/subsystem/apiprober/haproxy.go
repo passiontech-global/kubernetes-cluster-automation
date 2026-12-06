@@ -2,6 +2,7 @@ package apiprober
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/haproxy"
@@ -55,18 +56,35 @@ func (p *Prober) haproxyServer(ctx context.Context, action, name string,
 	return err
 }
 
-// haproxyServerApplied issues "<action> server <backend>/<name>" and
-// returns the backends where HAProxy accepted the command.
-func (p *Prober) haproxyServerApplied(ctx context.Context, action, name string,
-	tolerateMissingPrimary bool) ([]string, error) {
-	return p.haproxyClient().ServerActionApplied(ctx, p.eff.backend, p.eff.companions,
-		action, name, tolerateMissingPrimary)
-}
-
 // haproxyServerBackend issues "<action> server <be>/<name>" on a single backend.
 func (p *Prober) haproxyServerBackend(ctx context.Context, be, action, name string,
 	tolerateMissing bool) (bool, error) {
 	return p.haproxyClient().ServerActionBackend(ctx, be, action, name, tolerateMissing)
+}
+
+func (p *Prober) arbitratedDisable(ctx context.Context, svname string, tolerateMissingPrimary bool) error {
+	if !p.drainArbitrationEnabled() || p.drainLedger == nil {
+		return p.haproxyServer(ctx, "disable", svname, tolerateMissingPrimary)
+	}
+	disablePrimary := func() (bool, error) {
+		return p.haproxyServerBackend(ctx, p.eff.backend, "disable", svname, tolerateMissingPrimary)
+	}
+	if _, err := p.drainLedger.ArbitrateDrain(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber, disablePrimary); err != nil {
+		return err
+	}
+	for _, be := range p.eff.companions {
+		if be == "" {
+			continue
+		}
+		disableComp := func() (bool, error) {
+			return p.haproxyServerBackend(ctx, be, "disable", svname, true)
+		}
+		if _, cerr := p.drainLedger.ArbitrateDrain(be, svname, hoststate.HAProxyOwnerAPIProber, disableComp); cerr != nil {
+			logger().Warn("haproxy companion backend command failed — tolerated",
+				"command", "disable", "backend", be, "server", svname, "error", cerr)
+		}
+	}
+	return nil
 }
 
 func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
@@ -78,48 +96,104 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 		return true, nil, nil
 	}
 
-	remaining, lerr := p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+	enablePrimary := func() (bool, error) {
+		return p.haproxyServerBackend(ctx, p.eff.backend, "enable", svname, tolerateMissingPrimary)
+	}
+	res, lerr := p.drainLedger.ArbitrateEnable(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber, enablePrimary)
 	if lerr != nil {
 		return false, nil, lerr
 	}
 	var primaryHeld []string
-	if len(remaining) > 0 {
-		primaryHeld = slices.Clone(remaining)
-	} else {
-		ok, perr := p.haproxyServerBackend(ctx, p.eff.backend, "enable", svname, tolerateMissingPrimary)
-		if perr != nil {
-			_ = p.drainLedger.EnterFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
-			return false, nil, perr
-		}
-		if !ok && !tolerateMissingPrimary {
-			_ = p.drainLedger.EnterFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
-		}
+	if len(res.RemainingOwners) > 0 {
+		primaryHeld = slices.Clone(res.RemainingOwners)
 	}
 
-	for _, be := range p.eff.companions {
-		if be == "" {
-			continue
-		}
-		rem, cerr := p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
-		if cerr != nil {
-			logger().Warn("haproxy companion ledger exit failed — tolerated",
-				"backend", be, "server", svname, "error", cerr)
-			continue
-		}
-		if len(rem) > 0 {
-			continue
-		}
-		if _, serr := p.haproxyServerBackend(ctx, be, "enable", svname, true); serr != nil {
-			_ = p.drainLedger.EnterFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
-			logger().Warn("haproxy companion enable failed — tolerated",
-				"backend", be, "server", svname, "error", serr)
-		}
-	}
+	p.tryEnableCompanions(ctx, svname)
 
 	if len(primaryHeld) > 0 {
 		return false, primaryHeld, nil
 	}
 	return true, nil, nil
+}
+
+func (p *Prober) companionTargetsForEnable(svname string) []string {
+	seen := make(map[string]struct{}, len(p.eff.companions))
+	targets := make([]string, 0, len(p.eff.companions))
+	for _, be := range p.eff.companions {
+		if be == "" || be == p.eff.backend {
+			continue
+		}
+		if _, dup := seen[be]; dup {
+			continue
+		}
+		seen[be] = struct{}{}
+		targets = append(targets, be)
+	}
+	// Also recover any stale companion claim recorded earlier (e.g. if
+	// CompanionBackends changed across reload/restart).
+	if snap := p.drainLedger.Snapshot(); len(snap) > 0 {
+		extra := make([]string, 0)
+		for be, srvs := range snap {
+			if be == p.eff.backend {
+				continue
+			}
+			if _, ok := seen[be]; ok {
+				continue
+			}
+			if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
+				extra = append(extra, be)
+			}
+		}
+		slices.Sort(extra)
+		targets = append(targets, extra...)
+	}
+	return targets
+}
+
+func (p *Prober) tryEnableCompanions(ctx context.Context, svname string) {
+	for _, be := range p.companionTargetsForEnable(svname) {
+		enableComp := func() (bool, error) {
+			return p.haproxyServerBackend(ctx, be, "enable", svname, true)
+		}
+		if _, cerr := p.drainLedger.ArbitrateEnable(be, svname, hoststate.HAProxyOwnerAPIProber, enableComp); cerr != nil {
+			logger().Warn("haproxy companion enable failed — tolerated",
+				"backend", be, "server", svname, "error", cerr)
+		}
+	}
+}
+
+func (p *Prober) retryOwnedCompanionEnables(ctx context.Context, svname string) {
+	if !p.drainArbitrationEnabled() || p.drainLedger == nil || p.eff.mode != ModeEnforce {
+		return
+	}
+	snap := p.drainLedger.Snapshot()
+	if len(snap) == 0 {
+		return
+	}
+	owned := map[string]struct{}{}
+	for be, srvs := range snap {
+		if be == p.eff.backend {
+			continue
+		}
+		if slices.Contains(srvs[svname], hoststate.HAProxyOwnerAPIProber) {
+			owned[be] = struct{}{}
+		}
+	}
+	for _, be := range slices.Sorted(maps.Keys(owned)) {
+		enableComp := func() (bool, error) {
+			return p.haproxyServerBackend(ctx, be, "enable", svname, true)
+		}
+		res, cerr := p.drainLedger.ArbitrateEnable(be, svname, hoststate.HAProxyOwnerAPIProber, enableComp)
+		if cerr != nil {
+			logger().Warn("haproxy companion enable retry failed — will retry next healthy cycle",
+				"backend", be, "server", svname, "error", cerr)
+			continue
+		}
+		if res.Enabled {
+			logger().Info("ACTION: enabled companion backend — fresh again",
+				"backend", be, "server", svname)
+		}
+	}
 }
 
 // shutdownSessions issues `shutdown sessions server <be>/<name>` on

@@ -228,6 +228,9 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 	// workerhygiene, janitor) is constructed or launched as a goroutine.
 	procRoot := envx.String(envnames.EnvProcRoot, "/proc")
 	if bootID := procfs.BootID(procRoot); bootID != "" {
+		if hc.DrainLedger != nil {
+			hc.DrainLedger.SetBootID(bootID)
+		}
 		st := hoststate.Shared(hc.WatchdogStateDir, hc.WatchdogLogFile, hc.Clock.Now, logger)
 		if res := st.ReconcileBoot(bootID); res.Rebooted {
 			logger().Warn("host OS reboot detected — cleared pre-reboot boot-scoped latches",

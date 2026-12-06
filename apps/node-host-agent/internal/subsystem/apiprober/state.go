@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +116,25 @@ func (p *Prober) pruneStaleBackends(dir string, backends []backend) {
 		// — drop every series whose backend label matches.
 		p.probeFailures.DeletePartialMatch(prometheus.Labels{"backend": name})
 		p.actions.DeletePartialMatch(prometheus.Labels{"backend": name})
+	}
+	p.pruneRetiredDrainClaims(live)
+}
+
+func (p *Prober) pruneRetiredDrainClaims(live map[string]bool) {
+	if !p.drainArbitrationEnabled() || p.drainLedger == nil {
+		return
+	}
+	snap := p.drainLedger.Snapshot()
+	for be, srvs := range snap {
+		for srv, owners := range srvs {
+			if live[srv] || !slices.Contains(owners, hoststate.HAProxyOwnerAPIProber) {
+				continue
+			}
+			_ = p.drainLedger.WithTargetLock(be, srv, func() error {
+				_, _, err := p.drainLedger.ExitFrom(be, srv, hoststate.HAProxyOwnerAPIProber)
+				return err
+			})
+		}
 	}
 }
 

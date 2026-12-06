@@ -296,13 +296,13 @@ func TestSharedSocketCCMLeaseLossAndAPIProberArbitration(t *testing.T) {
 
 	// (b) ccm_lease_loss exits ownership (simulate ccm releasing ownership without direct socket enable,
 	// e.g. cross-restart/external owner release -> owners == 0) -> apiprober cleanly re-enables it!
-	if _, err := ledger.ExitFrom("api_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+	if _, _, err := ledger.ExitFrom("api_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.ExitFrom("konnectivity_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+	if _, _, err := ledger.ExitFrom("konnectivity_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.ExitFrom("k0sjoin_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
+	if _, _, err := ledger.ExitFrom("k0sjoin_local_back", "ctl-01", hoststate.HAProxyOwnerCCMLeaseLoss); err != nil {
 		t.Fatal(err)
 	}
 	ch.State.ClearFile(cdeps.FileCCMLeaseDrained)
@@ -528,6 +528,122 @@ func TestSharedSocketConcurrentDualOwnerExitRace(t *testing.T) {
 			}
 			if got := drainedGaugeOwners(t, reg, "api_local_back", "ctl-01"); len(got) != 0 {
 				t.Fatalf("expected empty drain gauge, got %v", got)
+			}
+		})
+	}
+}
+
+func TestSharedSocketConcurrentAPIProberEnableVsCCMDrainNoTOCTOU(t *testing.T) {
+	for iter := range 10 {
+		t.Run(fmt.Sprintf("iter_%d", iter), func(t *testing.T) {
+			dir := t.TempDir()
+			ledger := hoststate.SharedHAProxyDrainLedger(dir)
+			reg := prometheus.NewRegistry()
+
+			var live1, cache1, live2, cache2 atomic.Int64
+			live1.Store(300)
+			cache1.Store(100) // stale cache -> apiprober drains ctl-01
+			live2.Store(100)
+			cache2.Store(100)
+			mkStub := func(live, cache *atomic.Int64) *httptest.Server {
+				return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					val := live.Load()
+					if r.URL.Query().Get("resourceVersion") == "0" {
+						val = cache.Load()
+					}
+					_, _ = fmt.Fprintf(w, `{"metadata":{"resourceVersion":"%d"}}`, val)
+				}))
+			}
+			s1 := mkStub(&live1, &cache1)
+			defer s1.Close()
+			s2 := mkStub(&live2, &cache2)
+			defer s2.Close()
+
+			ha := newSharedMockHAProxy(t, strings.TrimPrefix(s1.URL, "https://"), strings.TrimPrefix(s2.URL, "https://"))
+
+			chFix := cdepstest.New(t)
+			chFix.Cfg.WatchdogStateDir = dir
+			chFix.Cfg.Hub.PeerAPI = "https://10.0.0.2:6443"
+			chFix.Cfg.CCMLeaseLoss = cdeps.CCMLeaseLossConfig{
+				Enabled:       true,
+				Window:        30 * time.Minute,
+				MaxFailures:   2,
+				Mode:          "enforce",
+				RecoverCycles: 1,
+				SocketPath:    ha.sockPath,
+				BackendName:   "api_local_back",
+				ServerName:    "ctl-01",
+				DrainLedger:   ledger,
+				Servers: []watchdogconf.APIBackend{
+					{Name: "ctl-01", Addr: strings.TrimPrefix(s1.URL, "https://")},
+					{Name: "ctl-02", Addr: strings.TrimPrefix(s2.URL, "https://")},
+				},
+			}
+			ch, err := controllerhygiene.New(chFix.Cfg, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chFix.Bind(ch.Deps)
+			ccm := cdepstest.Check[*apiserver.CCMLeaseLossCheck](ch, cdeps.CheckCCMLeaseLoss)
+
+			ap, err := apiprober.New(apiprober.Config{
+				SocketPath:       ha.sockPath,
+				BackendName:      "api_local_back",
+				WatchdogStateDir: dir,
+				DrainLedger:      ledger,
+				Mode:             apiprober.ModeEnforce,
+				FailCycles:       1,
+				FrozenCycles:     1,
+				RecoverCycles:    1,
+				GapMin:           10,
+				HTTPClient:       s1.Client(),
+				InsecureTLS:      true,
+				TokenFile:        "",
+				GuardSrc:         apiprober.NewGuardReloader(t.TempDir()+"/absent.conf", apiprober.GuardDefaults{}),
+			}, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// apiprober drains ctl-01 first; ccm_lease_loss has not drained yet.
+			ap.Cycle(context.Background())
+			if !ha.isDisabled("api_local_back", "ctl-01") {
+				t.Fatal("expected ctl-01 MAINT after apiprober drain")
+			}
+
+			// Now prepare apiprober to recover ctl-01 WHILE ccm_lease_loss simultaneously drains ctl-01!
+			live1.Add(1)
+			cache1.Store(live1.Load())
+			live2.Add(1)
+			cache2.Store(live2.Load())
+			chFix.Journal = "cloud-controller-manager Failed to renew lease kube-system/k0s-ctrl: timed out\n" +
+				"cloud-controller-manager Failed to renew lease kube-system/k0s-ctrl: timed out\n"
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				ap.Cycle(context.Background())
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				ccm.Run(context.Background())
+			}()
+			close(start)
+			wg.Wait()
+
+			// Regardless of goroutine scheduling, ccm_lease_loss holds ownership and HAProxy MUST be MAINT!
+			owners := ledger.Owners("api_local_back", "ctl-01")
+			if !slices.Equal(owners, []string{hoststate.HAProxyOwnerCCMLeaseLoss}) {
+				t.Fatalf("owners=%v want [ccm_lease_loss]", owners)
+			}
+			if !ha.isDisabled("api_local_back", "ctl-01") {
+				t.Fatalf("TOCTOU race: ccm_lease_loss holds ledger claim %v yet HAProxy ctl-01 is UP! cmds=%v",
+					owners, ha.commands())
 			}
 		})
 	}

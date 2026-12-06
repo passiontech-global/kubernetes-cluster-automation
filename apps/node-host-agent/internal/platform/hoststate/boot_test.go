@@ -108,6 +108,10 @@ func TestReconcileBootEdgeCases(t *testing.T) {
 		testutil.WriteFile(t, fsErr, "1700000000 EXT4-fs error\n")
 		hwEv := filepath.Join(s.Dir, hwEvidenceFile)
 		testutil.WriteFile(t, hwEv, `{"boot_id":"boot-old","acute":{"gpu-remap:63":{"at":1700000000,"detail":"Xid 63"}}}`+"\n")
+		drainLedger := NewHAProxyDrainLedgerWithBootID(s.Dir, "boot-old")
+		if err := drainLedger.EnterFrom("api_local_back", "ctl-01", HAProxyOwnerAPIProber); err != nil {
+			t.Fatal(err)
+		}
 
 		res := s.ReconcileBoot("boot-new")
 		if !res.Rebooted {
@@ -129,6 +133,12 @@ func TestReconcileBootEdgeCases(t *testing.T) {
 		}
 		if _, err := os.Stat(hwEv); !os.IsNotExist(err) {
 			t.Fatalf("hw-evidence survived reboot: err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir, haproxyDrainLedgerFile)); !os.IsNotExist(err) {
+			t.Fatalf("haproxy-drain-ledger.json survived reboot: err=%v", err)
+		}
+		if got := drainLedger.Owners("api_local_back", "ctl-01"); len(got) != 0 {
+			t.Fatalf("in-memory drain ledger retained owners after ReconcileBoot: %v", got)
 		}
 		for _, bootScopedGPU := range []string{latchdefs.LatchGPURowRemapPending, latchdefs.LatchGPUHardwareError} {
 			if s.Exists(bootScopedGPU) || !slices.Contains(res.ClearedLatches, bootScopedGPU) {

@@ -178,9 +178,9 @@ func ParseShowStat(out, backendName string, resolveAddr func(string) string,
 
 // ServerAction issues "<action> server <be>/<name>" on the admin socket
 // for every backend in [primary]+companions. Only primary's result
-// propagates as an error; companion errors and "No such server" replies
-// are tolerated. When action == "disable", active long-lived sessions
-// are terminated via ShutdownSessions.
+// propagates as an error; companion errors and "No such server"/"No such
+// backend" replies are tolerated. When action == "disable", active long-lived
+// sessions are terminated via ShutdownSessions.
 func (c Client) ServerAction(ctx context.Context, primary string,
 	companions []string, action, name string, tolerateMissingPrimary bool) error {
 	_, err := c.ServerActionApplied(ctx, primary, companions, action, name, tolerateMissingPrimary)
@@ -190,7 +190,7 @@ func (c Client) ServerAction(ctx context.Context, primary string,
 // ServerActionApplied issues "<action> server <be>/<name>" on the admin
 // socket for every backend in [primary]+companions and returns the
 // backends where the command was accepted (omitting companions/primary
-// that returned "No such server" when tolerated).
+// that returned "No such server"/"No such backend" when tolerated).
 func (c Client) ServerActionApplied(ctx context.Context, primary string,
 	companions []string, action, name string, tolerateMissingPrimary bool) ([]string, error) {
 	backends := make([]string, 0, 1+len(companions))
@@ -223,23 +223,23 @@ func (c Client) ServerActionApplied(ctx context.Context, primary string,
 
 // ServerActionBackend issues "<action> server <be>/<name>" on a single
 // HAProxy backend and reports whether the command was accepted (false
-// when "No such server" was returned and tolerated).
+// when "No such server" or "No such backend" was returned and tolerated).
 func (c Client) ServerActionBackend(ctx context.Context, be, action, name string, tolerateMissing bool) (bool, error) {
 	out, err := c.SocketCmd(ctx, fmt.Sprintf("%s server %s/%s", action, be, name))
 	if err != nil {
 		return false, err
 	}
 	s := strings.TrimSpace(out)
-	noSuchServer := strings.Contains(s, "No such server")
+	missing := strings.Contains(s, "No such server") || strings.Contains(s, "No such backend")
 	switch {
 	case s == "":
 		// Command accepted.
-	case noSuchServer && tolerateMissing:
+	case missing && tolerateMissing:
 		return false, nil
 	default:
 		return false, fmt.Errorf("%s server %s/%s: %s", action, be, name, s)
 	}
-	if action == "disable" && !noSuchServer {
+	if action == "disable" && !missing {
 		c.ShutdownSessions(ctx, be, name)
 	}
 	return true, nil
@@ -254,7 +254,9 @@ func (c Client) ShutdownSessions(ctx context.Context, be, name string) {
 			"backend", be, "server", name, "error", err)
 		return
 	}
-	if s := strings.TrimSpace(out); s != "" && !strings.Contains(s, "No such server") {
+	if s := strings.TrimSpace(out); s != "" &&
+		!strings.Contains(s, "No such server") &&
+		!strings.Contains(s, "No such backend") {
 		c.log().Warn("haproxy shutdown sessions rejected — tolerated",
 			"backend", be, "server", name, "reply", s)
 	}

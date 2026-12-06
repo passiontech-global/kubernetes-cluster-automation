@@ -118,3 +118,34 @@ func TestServerActionAppliedReturnsOnlyAcceptedBackends(t *testing.T) {
 		t.Fatalf("applied=%q want %q", got, want)
 	}
 }
+
+func TestServerActionBackendToleratesNoSuchBackend(t *testing.T) {
+	c := Client{
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				buf := make([]byte, 256)
+				_, _ = c2.Read(buf)
+				_, _ = io.WriteString(c2, "No such backend.\n")
+			}()
+			return c1, nil
+		},
+		Timeout: time.Second,
+	}
+	ok, err := c.ServerActionBackend(context.Background(), "konnectivity_local_back", "enable", "ctl-01", true)
+	if err != nil {
+		t.Fatalf("ServerActionBackend(tolerateMissing=true) unexpected err=%v", err)
+	}
+	if ok {
+		t.Fatal("expected accepted=false on 'No such backend.'")
+	}
+
+	ok, err = c.ServerActionBackend(context.Background(), "api_local_back", "enable", "ctl-01", false)
+	if err == nil || !strings.Contains(err.Error(), "No such backend") {
+		t.Fatalf("ServerActionBackend(tolerateMissing=false) err=%v want 'No such backend'", err)
+	}
+	if ok {
+		t.Fatal("expected accepted=false on rejected primary")
+	}
+}

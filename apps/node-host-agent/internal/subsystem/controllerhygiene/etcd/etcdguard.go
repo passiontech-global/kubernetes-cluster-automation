@@ -114,7 +114,9 @@ func (c *GuardCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "corrupt_alarm").Inc()
 		return
 	}
-	c.maybeRemoveDeadLearner(ctx, st)
+	if aerr == nil && !c.corruptBlocked() && !nospace {
+		c.maybeRemoveDeadLearner(ctx, st)
+	}
 
 	var reason string
 	switch {

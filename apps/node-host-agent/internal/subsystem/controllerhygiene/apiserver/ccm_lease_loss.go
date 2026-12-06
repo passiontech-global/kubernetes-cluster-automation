@@ -162,14 +162,24 @@ func (c *CCMLeaseLossCheck) haproxyClient(cfg cdeps.CCMLeaseLossConfig) haproxy.
 
 func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
 	if target := c.d.State.ReadString(cdeps.FileCCMLeaseDrained); target != "" {
-		// Already drained by us in an earlier cycle — keep drained and ensure
-		// ledger claim exists across pre-S1 upgrades.
+		// Already drained by us in an earlier cycle — keep drained unless a
+		// partial recovery released primary while a companion stayed owned.
 		if cfg.DrainArbitration() && c.d.DrainLedger != nil {
-			if !slices.Contains(c.d.DrainLedger.Owners(cfg.BackendName, target), hoststate.HAProxyOwnerCCMLeaseLoss) {
-				_ = c.d.DrainLedger.EnterFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+			primaryOwned := slices.Contains(c.d.DrainLedger.Owners(cfg.BackendName, target), hoststate.HAProxyOwnerCCMLeaseLoss)
+			if primaryOwned {
+				return
 			}
+			if c.hasOwnedCompanion(cfg, target) {
+				// Partial recovery released primary while a companion remained
+				// owned — fall through to normal fence + ArbitrateDrain so primary
+				// is actually re-disabled in HAProxy.
+			} else {
+				c.reseedUpgradeDrainClaims(ctx, cfg, target)
+				return
+			}
+		} else {
+			return
 		}
-		return
 	}
 	if c.d.HoldEmergencyHeal(ctx) {
 		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-hold",
@@ -235,18 +245,32 @@ func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLease
 		return
 	}
 
-	applied, err := client.ServerActionApplied(ctx, cfg.BackendName, cfg.CompanionBackends, "disable", target, false)
-	if err != nil {
-		c.d.State.AppendLogWarn(fmt.Sprintf(
-			"suspect: ccm-lease-loss HAProxy drain %s/%s failed: %v", cfg.BackendName, target, err))
-		return
-	}
 	if cfg.DrainArbitration() && c.d.DrainLedger != nil {
-		for _, be := range applied {
-			if lerr := c.d.DrainLedger.EnterFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss); lerr != nil {
-				c.d.State.AppendLogWarn(fmt.Sprintf(
-					"suspect: ccm-lease-loss failed to record drain ledger %s/%s: %v", be, target, lerr))
+		disablePrimary := func() (bool, error) {
+			return client.ServerActionBackend(ctx, cfg.BackendName, "disable", target, false)
+		}
+		if _, err := c.d.DrainLedger.ArbitrateDrain(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss, disablePrimary); err != nil {
+			c.d.State.AppendLogWarn(fmt.Sprintf(
+				"suspect: ccm-lease-loss HAProxy drain %s/%s failed: %v", cfg.BackendName, target, err))
+			return
+		}
+		for _, be := range cfg.CompanionBackends {
+			if be == "" {
+				continue
 			}
+			disableComp := func() (bool, error) {
+				return client.ServerActionBackend(ctx, be, "disable", target, true)
+			}
+			if _, cerr := c.d.DrainLedger.ArbitrateDrain(be, target, hoststate.HAProxyOwnerCCMLeaseLoss, disableComp); cerr != nil {
+				c.d.State.AppendLogWarn(fmt.Sprintf(
+					"suspect: ccm-lease-loss HAProxy companion drain %s/%s failed — tolerated: %v", be, target, cerr))
+			}
+		}
+	} else {
+		if _, err := client.ServerActionApplied(ctx, cfg.BackendName, cfg.CompanionBackends, "disable", target, false); err != nil {
+			c.d.State.AppendLogWarn(fmt.Sprintf(
+				"suspect: ccm-lease-loss HAProxy drain %s/%s failed: %v", cfg.BackendName, target, err))
+			return
 		}
 	}
 	if err := c.d.State.WriteString(cdeps.FileCCMLeaseDrained, target); err != nil {
@@ -257,6 +281,47 @@ func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLease
 		"ACTION: ccm-lease-loss drained HAProxy server %s in %s (+%d companion backends)",
 		target, cfg.BackendName, len(cfg.CompanionBackends)))
 	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "drain").Inc()
+}
+
+func (c *CCMLeaseLossCheck) hasOwnedCompanion(cfg cdeps.CCMLeaseLossConfig, target string) bool {
+	if c.d.DrainLedger == nil {
+		return false
+	}
+	for _, be := range cfg.CompanionBackends {
+		if be != "" && slices.Contains(c.d.DrainLedger.Owners(be, target), hoststate.HAProxyOwnerCCMLeaseLoss) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *CCMLeaseLossCheck) reseedUpgradeDrainClaims(ctx context.Context, cfg cdeps.CCMLeaseLossConfig, target string) {
+	if c.d.DrainLedger == nil {
+		return
+	}
+	_ = c.d.DrainLedger.EnterFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+	if len(cfg.CompanionBackends) == 0 {
+		return
+	}
+	statOut, err := c.haproxyClient(cfg).SocketCmd(ctx, "show stat")
+	if err != nil {
+		return
+	}
+	for _, be := range cfg.CompanionBackends {
+		if be == "" {
+			continue
+		}
+		rows, perr := haproxy.ParseShowStat(statOut, be, nil, true, nil)
+		if perr != nil {
+			continue
+		}
+		for _, r := range rows {
+			if r.Name == target {
+				_ = c.d.DrainLedger.EnterFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+				break
+			}
+		}
+	}
 }
 
 func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) bool {
@@ -282,49 +347,53 @@ func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCM
 		return true
 	}
 
-	remaining, lerr := c.d.DrainLedger.ExitFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
-	if lerr != nil {
-		c.d.State.AppendLogWarn(fmt.Sprintf(
-			"suspect: ccm-lease-loss drain ledger exit %s/%s failed: %v", cfg.BackendName, target, lerr))
-		return false
-	}
+	primaryOwned := slices.Contains(c.d.DrainLedger.Owners(cfg.BackendName, target), hoststate.HAProxyOwnerCCMLeaseLoss)
+	retryCompanionsOnly := !primaryOwned && c.hasOwnedCompanion(cfg, target)
 	var heldPrimary []string
-	if len(remaining) > 0 {
-		heldPrimary = remaining
-	} else if _, err := client.ServerActionBackend(ctx, cfg.BackendName, "enable", target, false); err != nil {
-		if !isSocketAbsent(err) {
-			_ = c.d.DrainLedger.EnterFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+	if !retryCompanionsOnly {
+		enablePrimary := func() (bool, error) {
+			return client.ServerActionBackend(ctx, cfg.BackendName, "enable", target, false)
+		}
+		res, err := c.d.DrainLedger.ArbitrateEnable(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss, enablePrimary)
+		if err != nil {
+			if isSocketAbsent(err) {
+				c.clearAllDrainClaims(cfg, target)
+				c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
+				return true
+			}
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: ccm-lease-loss HAProxy re-enable %s/%s failed: %v", cfg.BackendName, target, err))
 			return false
 		}
-		for _, be := range cfg.CompanionBackends {
-			if be != "" {
-				_, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
-			}
-		}
-		c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
-		return true
+		heldPrimary = res.RemainingOwners
 	}
 
+	companionFailed := false
 	for _, be := range cfg.CompanionBackends {
 		if be == "" {
 			continue
 		}
-		rem, cerr := c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+		if retryCompanionsOnly && !slices.Contains(c.d.DrainLedger.Owners(be, target), hoststate.HAProxyOwnerCCMLeaseLoss) {
+			continue
+		}
+		enableComp := func() (bool, error) {
+			return client.ServerActionBackend(ctx, be, "enable", target, true)
+		}
+		res, cerr := c.d.DrainLedger.ArbitrateEnable(be, target, hoststate.HAProxyOwnerCCMLeaseLoss, enableComp)
 		if cerr != nil {
+			if isSocketAbsent(cerr) {
+				_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+				continue
+			}
 			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"suspect: ccm-lease-loss companion ledger exit %s/%s failed — tolerated: %v", be, target, cerr))
-			continue
+				"suspect: ccm-lease-loss HAProxy companion re-enable %s/%s failed: %v", be, target, cerr))
+			if res.HadOwner {
+				companionFailed = true
+			}
 		}
-		if len(rem) > 0 {
-			continue
-		}
-		if _, serr := client.ServerActionBackend(ctx, be, "enable", target, true); serr != nil && !isSocketAbsent(serr) {
-			_ = c.d.DrainLedger.EnterFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
-			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"suspect: ccm-lease-loss HAProxy companion re-enable %s/%s failed — tolerated: %v", be, target, serr))
-		}
+	}
+	if companionFailed {
+		return false
 	}
 
 	c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
@@ -338,6 +407,18 @@ func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCM
 		"ACTION: ccm-lease-loss re-enabled HAProxy server %s in %s", target, cfg.BackendName))
 	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "enable").Inc()
 	return true
+}
+
+func (c *CCMLeaseLossCheck) clearAllDrainClaims(cfg cdeps.CCMLeaseLossConfig, target string) {
+	if c.d.DrainLedger == nil {
+		return
+	}
+	_, _, _ = c.d.DrainLedger.ExitFrom(cfg.BackendName, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+	for _, be := range cfg.CompanionBackends {
+		if be != "" {
+			_, _, _ = c.d.DrainLedger.ExitFrom(be, target, hoststate.HAProxyOwnerCCMLeaseLoss)
+		}
+	}
 }
 
 func (c *CCMLeaseLossCheck) pickLocalServer(cfg cdeps.CCMLeaseLossConfig, rows []haproxy.StatRow) string {
