@@ -1032,8 +1032,23 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		dNoAPI.Cfg.HTTPContent.URL = promNoAPI.URL
 		dNoAPI.HTTPClient = promNoAPI.Client()
 		probetest.FreezeNow(dNoAPI, base)
-		if res := probetest.Drive(t, t.Context(), dNoAPI, NewAPIObjectSprawlReportGCCheck(dNoAPI)); !res.Pass {
+		chkNoAPI := NewAPIObjectSprawlReportGCCheck(dNoAPI).(*apiObjectSprawlReportGCCheck)
+		if res := probetest.Drive(t, t.Context(), dNoAPI, chkNoAPI); !res.Pass {
 			t.Fatalf("below Tier 1 threshold with !HasAPIServerMetrics must pass, got %+v", res)
+		}
+		// Subsequent 403 on CRD list after a healthy sweep stays Pass=true, Infra=nil and preserves group bytes.
+		dynHealthy403 := sprawlDyn().(*dynamicfake.FakeDynamicClient)
+		dynHealthy403.PrependReactor("list", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "", errors.New("rbac pending"))
+		})
+		chkNoAPI.Deps.Dyn = dynHealthy403
+		probetest.FreezeNow(dNoAPI, base.Add(35*time.Minute))
+		resHealthy403 := probetest.Drive(t, t.Context(), dNoAPI, chkNoAPI)
+		if !resHealthy403.Pass || resHealthy403.Infra != nil {
+			t.Fatalf("healthy below-budget cluster with CRD 403 must stay Pass=true Infra=nil, got %+v", resHealthy403)
+		}
+		if got := ptestutil.ToFloat64(kineCRDGroupBytesGauge.WithLabelValues("example.io")); got != 1024 {
+			t.Fatalf("healthy CRD 403 must carry informational group bytes=1024, got %v", got)
 		}
 
 		// 2. HasAPIServerMetrics == true + RSS > 75% -> Tier 2 triggers + escalates!
@@ -1099,13 +1114,6 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		escMu.Unlock()
 
 		// Next sweep with container_memory_rss Prom error carries tier2_apiserver_rss=1 instead of wiping!
-		promRSSErr, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
-			if strings.Contains(query, "apiserver_request_total") {
-				return []probetest.PromTestSample{{Value: 1}}
-			}
-			return nil
-		})
-		promRSSErr.Close() // closed server causes PromQuery error cleanly
 		promWithRSSErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query().Get("query")
 			if strings.Contains(q, "apiserver_request_total") {

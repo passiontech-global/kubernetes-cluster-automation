@@ -249,9 +249,11 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 	objects, crdGroupRep, crdBudgetRep *probefw.SweepReport,
 ) {
 	if census.forbidden {
-		// Keep previously exported CRD aggregate gauges intact on 403 and carry
-		// held group/budget alerts alongside SweepReport findings.
-		crdGroupRep.CarryLedgerTo(&p.emittedCRDGroupBytes, "customresourcedefinitions list forbidden (403)", objects, nil)
+		// Preserve informational CRD group-bytes gauges without injecting false
+		// findings on healthy clusters, and carry held budget alerts via CarryLedgerTo.
+		for k, lv := range p.emittedCRDGroupBytes.Last() {
+			crdGroupRep.Carry(k, lv)
+		}
 		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "customresourcedefinitions list forbidden (403)", objects, nil)
 		return
 	}
