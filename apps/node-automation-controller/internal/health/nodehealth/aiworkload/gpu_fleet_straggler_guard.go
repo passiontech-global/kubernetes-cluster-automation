@@ -398,7 +398,7 @@ func gpuStragglerIsGPUNode(n *corev1.Node) bool {
 		nodecond.GPURowRemapPending,
 		nodecond.GPUHardwareError,
 	} {
-		if kube.NodeCondition(n, corev1.NodeConditionType(ct)) != nil {
+		if cond := kube.NodeCondition(n, corev1.NodeConditionType(ct)); cond != nil && cond.Status == corev1.ConditionTrue {
 			return true
 		}
 	}

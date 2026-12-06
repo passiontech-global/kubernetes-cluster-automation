@@ -5,6 +5,7 @@ package cilium
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,9 +18,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -323,27 +327,28 @@ func TestCiliumBPFMapPressureCTFlushEnabledMaxOnePerSweepAndCooldown(t *testing.
 		t.Fatalf("sweep 2 must stamp max 1 node/sweep; w2 unexpectedly stamped %q", n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
 	}
 
-	// Sweep 3 (T+20m): w1 is within 1h cooldown, so w2 gets its 1-node slot.
+	// Sweep 3 (T+20m): w1's T+15m stamp expired and is GC'd by L3; w1 stays un-restamped
+	// within 1h cooldown, so w2 gets its 1-node slot.
 	t3 := base.Add(20 * time.Minute)
 	probetest.FreezeNow(d, t3)
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	n2, _ = cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
 	wantW2 := t3.Add(ciliumCTFlushTTL).UTC().Format(time.RFC3339)
-	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1 {
-		t.Fatalf("w1 cooldown violated: stamp changed to %q", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	if _, has := n1.Annotations[nodecond.AnnoCiliumCTFlushUntil]; has {
+		t.Fatalf("expected expired w1 stamp GC'd and held by cooldown, got %q", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil])
 	}
 	if n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW2 {
 		t.Fatalf("w2 AnnoCiliumCTFlushUntil = %q, want %q", n2.Annotations[nodecond.AnnoCiliumCTFlushUntil], wantW2)
 	}
 
-	// Sweep 4 (T+35m): both w1 and w2 within 1h cooldown -> neither changes.
+	// Sweep 4 (T+35m): w2's T+30m stamp expired and is GC'd; both w1 and w2 stay held by 1h cooldown.
 	probetest.FreezeNow(d, base.Add(35*time.Minute))
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	n2, _ = cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
-	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1 || n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW2 {
-		t.Fatalf("both nodes should be held by 1h cooldown (w1=%q w2=%q)", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" || n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" {
+		t.Fatalf("both nodes should have expired stamps GC'd and remain held by 1h cooldown (w1=%q w2=%q)", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
 	}
 
 	// Sweep 5 (T+66m): w1 1h cooldown expired -> re-stamped once.
@@ -466,4 +471,89 @@ func TestCiliumBPFMapPressureCTFlushBlockedByFleetHealthPartitionDryRunAndMainte
 			t.Fatalf("non-CT maps cilium_act/redirect_map must not trigger CT flush, got %q", n.Annotations[nodecond.AnnoCiliumCTFlushUntil])
 		}
 	})
+}
+
+func TestCiliumBPFMapPressureGCExpiredCTFlushAnnotations(t *testing.T) {
+	ciliumBPFMapPressureGauge.Reset()
+	t.Cleanup(ciliumBPFMapPressureGauge.Reset)
+
+	now := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
+
+	mkNode := func(name, stamp string) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Annotations: map[string]string{},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		if stamp != "" {
+			n.Annotations[nodecond.AnnoCiliumCTFlushUntil] = stamp
+		}
+		return n
+	}
+
+	activeVal := now.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	expiredVal := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+
+	// 1. Expired and unparseable stamps are deleted; active future stamp is preserved (even with CT flush gate disabled and 0 Prom pressure).
+	cs := fake.NewSimpleClientset(
+		mkNode("w-expired", expiredVal),
+		mkNode("w-active", activeVal),
+		mkNode("w-invalid", "not-a-timestamp"),
+		mkNode("w-clean", ""),
+	)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, now)
+
+	res := probetest.Drive(t, t.Context(), d, NewCiliumBPFMapPressureCheck(d))
+	if !res.Pass {
+		t.Fatalf("expected Pass with 0 Prom pressure, got %+v", res)
+	}
+	gotExpired, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-expired", metav1.GetOptions{})
+	if _, has := gotExpired.Annotations[nodecond.AnnoCiliumCTFlushUntil]; has {
+		t.Fatalf("expected expired AnnoCiliumCTFlushUntil deleted, got %q", gotExpired.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+	gotInvalid, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-invalid", metav1.GetOptions{})
+	if _, has := gotInvalid.Annotations[nodecond.AnnoCiliumCTFlushUntil]; has {
+		t.Fatalf("expected invalid AnnoCiliumCTFlushUntil deleted, got %q", gotInvalid.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+	gotActive, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-active", metav1.GetOptions{})
+	if gotActive.Annotations[nodecond.AnnoCiliumCTFlushUntil] != activeVal {
+		t.Fatalf("expected active future stamp preserved (%q), got %q", activeVal, gotActive.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+
+	// 2. Dry-run Policy suppresses GC patch.
+	csDry := fake.NewSimpleClientset(mkNode("w-expired", expiredVal))
+	dDry := probetest.NewDeps(csDry, probetest.OpDyn())
+	dDry.Cfg.HTTPContent.URL = srv.URL
+	dDry.HTTPClient = srv.Client()
+	polDry := heal.NewPolicy()
+	polDry.ConfigureDryRun(true, nil)
+	dDry.Policy = polDry
+	probetest.FreezeNow(dDry, now)
+	_ = probetest.Drive(t, t.Context(), dDry, NewCiliumBPFMapPressureCheck(dDry))
+	gotDry, _ := csDry.CoreV1().Nodes().Get(t.Context(), "w-expired", metav1.GetOptions{})
+	if gotDry.Annotations[nodecond.AnnoCiliumCTFlushUntil] != expiredVal {
+		t.Fatalf("dry-run must suppress GC patch, got %q", gotDry.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+
+	// 3. 403 Forbidden on Node patch fails gracefully without Infra error.
+	cs403 := fake.NewSimpleClientset(mkNode("w-expired", expiredVal))
+	cs403.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "w-expired", errors.New("forbidden"))
+	})
+	d403 := probetest.NewDeps(cs403, probetest.OpDyn())
+	d403.Cfg.HTTPContent.URL = srv.URL
+	d403.HTTPClient = srv.Client()
+	probetest.FreezeNow(d403, now)
+	res403 := probetest.Drive(t, t.Context(), d403, NewCiliumBPFMapPressureCheck(d403))
+	if !res403.Pass || res403.Infra != nil {
+		t.Fatalf("expected graceful Pass/Infra=nil on 403 GC patch, got %+v", res403)
+	}
 }

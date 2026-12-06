@@ -693,7 +693,8 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 			continue
 		}
 
-		_ = k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("scylla-schema-split-heal", divPod.Namespace+"/"+divPod.Name, now),
 			Namespace: divPod.Namespace,
 			Reason:    scyllaSchemaHealEventReason,
 			Note: fmt.Sprintf("UID-deleted single schema-divergent Scylla pod %s/%s (majority=%s, otherReady=%d >= quorum=%d/%d)",
@@ -706,7 +707,11 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 				UID:        divPod.UID,
 			},
 			ReportingInstance: p.Name,
-		})
+			Now:               now,
+		}); evErr != nil {
+			log.Info("WARN: scylla schema-split heal normal event failed (RBAC?)",
+				"pod", divPod.Namespace+"/"+divPod.Name, "error", evErr)
+		}
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -359,62 +361,18 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 		return
 	}
 
-	rssSamples, rssErr := p.PromQuery(ctx, `max by (pod) (container_memory_rss{namespace="kube-system",pod=~"kube-apiserver.*",container!="POD",container!=""})`)
-	if rssErr != nil {
-		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "kube-apiserver rss query error", objects, isTier2BudgetKey)
+	tier2 := p.evaluateTier2APIServerRSS(ctx)
+	if tier2.carryReason != "" {
+		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, tier2.carryReason, objects, isTier2BudgetKey)
 		return
 	}
-	if len(rssSamples) == 0 {
-		return
-	}
-	limitByPod := make(map[string]float64)
-	if limSamples, limErr := p.PromQuery(ctx, `max by (pod) (kube_pod_container_resource_limits{resource="memory",namespace="kube-system",pod=~"kube-apiserver.*"})`); limErr == nil {
-		for _, s := range limSamples {
-			if pod := s.Pod(); pod != "" && s.Value > 0 {
-				limitByPod[pod] = s.Value
-			}
-		}
-	}
-	if len(limitByPod) == 0 && p.CS != nil {
-		if pods, pErr := p.AllPods(ctx); pErr == nil {
-			for i := range pods {
-				pod := &pods[i]
-				if pod.Namespace != "kube-system" || !strings.HasPrefix(pod.Name, "kube-apiserver") {
-					continue
-				}
-				var totalLim int64
-				for j := range pod.Spec.Containers {
-					if q, ok := pod.Spec.Containers[j].Resources.Limits[corev1.ResourceMemory]; ok && q.Value() > 0 {
-						totalLim += q.Value()
-					}
-				}
-				if totalLim > 0 {
-					limitByPod[pod.Name] = float64(totalLim)
-				}
-			}
-		}
-	}
-
-	worstRatio := 0.0
-	worstPod := ""
-	for _, s := range rssSamples {
-		pod := s.Pod()
-		lim := limitByPod[pod]
-		if pod == "" || lim <= 0 || s.Value < 0 {
-			continue
-		}
-		if ratio := s.Value / lim; ratio > worstRatio {
-			worstRatio = ratio
-			worstPod = pod
-		}
-	}
-	if worstRatio <= kineTier2RSSRatioThreshold {
+	if tier2.ratio <= kineTier2RSSRatioThreshold {
 		return
 	}
 
 	topText := strings.Join(topSummary, ", ")
 	tier2Detail := fmt.Sprintf("kube-apiserver RSS %.1f%% (>75%%) on %s correlated with %d CRDs (%d bytes, top_groups=[%s])",
-		worstRatio*100, worstPod, census.count, census.totalBytes, topText)
+		tier2.ratio*100, tier2.targetLabel, census.count, census.totalBytes, topText)
 	crdBudgetRep.Flag(kineCRDBudgetAlertGauge, "tier2_apiserver_rss", []string{"tier2_apiserver_rss"})
 	objects.Find(tier2Detail)
 	if !p.kineBudgetEscalateCooldown.CooledDown("tier2_apiserver_rss", kineCRDBudgetEscalateCooldown, now) {
@@ -423,13 +381,197 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 			SourceModule:      CheckNameAPIObjectSprawlReportGC,
 			Severity:          "critical",
 			GuardrailReason:   "kine_apiserver_rss_crd_correlation",
-			TargetKind:        "Pod",
-			TargetNamespace:   "kube-system",
-			TargetName:        worstPod,
+			TargetKind:        tier2.targetKind,
+			TargetNamespace:   tier2.targetNamespace,
+			TargetName:        tier2.targetName,
 			EvidenceSummary:   tier2Detail,
 			ManualRunbookHint: "Inspect kube-apiserver memory growth vs CRD OpenAPI schema size and top CRD groups: " + topText,
 		})
 	}
+}
+
+type tier2RSSResult struct {
+	ratio           float64
+	targetLabel     string
+	targetKind      string
+	targetNamespace string
+	targetName      string
+	carryReason     string
+}
+
+func (p *apiObjectSprawlReportGCCheck) evaluateTier2APIServerRSS(ctx context.Context) tier2RSSResult {
+	rssSamples, rssErr := p.PromQuery(ctx, `max by (pod) (container_memory_rss{namespace="kube-system",pod=~"kube-apiserver.*",container!="POD",container!=""})`)
+	if rssErr != nil {
+		return tier2RSSResult{carryReason: "kube-apiserver rss query error"}
+	}
+	if len(rssSamples) > 0 {
+		limitByPod := make(map[string]float64)
+		if limSamples, limErr := p.PromQuery(ctx, `max by (pod) (kube_pod_container_resource_limits{resource="memory",namespace="kube-system",pod=~"kube-apiserver.*"})`); limErr == nil {
+			for _, s := range limSamples {
+				if pod := s.Pod(); pod != "" && s.Value > 0 {
+					limitByPod[pod] = s.Value
+				}
+			}
+		}
+		if len(limitByPod) == 0 && p.CS != nil {
+			if pods, pErr := p.AllPods(ctx); pErr == nil {
+				for i := range pods {
+					pod := &pods[i]
+					if pod.Namespace != "kube-system" || !strings.HasPrefix(pod.Name, "kube-apiserver") {
+						continue
+					}
+					var totalLim int64
+					for j := range pod.Spec.Containers {
+						if q, ok := pod.Spec.Containers[j].Resources.Limits[corev1.ResourceMemory]; ok && q.Value() > 0 {
+							totalLim += q.Value()
+						}
+					}
+					if totalLim > 0 {
+						limitByPod[pod.Name] = float64(totalLim)
+					}
+				}
+			}
+		}
+		worstRatio := 0.0
+		worstPod := ""
+		for _, s := range rssSamples {
+			pod := s.Pod()
+			lim := limitByPod[pod]
+			if pod == "" || lim <= 0 || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
+				continue
+			}
+			if ratio := s.Value / lim; ratio > worstRatio {
+				worstRatio = ratio
+				worstPod = pod
+			}
+		}
+		return tier2RSSResult{
+			ratio:           worstRatio,
+			targetLabel:     worstPod,
+			targetKind:      "Pod",
+			targetNamespace: "kube-system",
+			targetName:      worstPod,
+		}
+	}
+
+	// Standalone k0s and k0smotron management clusters run kube-apiserver as a
+	// k0scontroller host child process rather than a kube-system pod, so fall
+	// back to node_host_agent_k0scontroller_children_rss_bytes{child="kube-apiserver"}
+	// correlated against host node_memory_MemTotal_bytes (or Node capacity).
+	k0sSamples, k0sErr := p.PromQuery(ctx, `max by (node) (node_host_agent_k0scontroller_children_rss_bytes{child="kube-apiserver"})`)
+	if k0sErr != nil {
+		return tier2RSSResult{carryReason: "k0s kube-apiserver rss query error"}
+	}
+	if len(k0sSamples) == 0 {
+		return tier2RSSResult{}
+	}
+
+	memSamples, memErr := p.PromQuery(ctx, "node_memory_MemTotal_bytes")
+	memTotalByNode := make(map[string]float64)
+	memTotalByHost := make(map[string]float64)
+	var unlabeledMemTotal float64
+	var unlabeledMemCount int
+	if memErr == nil {
+		for _, s := range memSamples {
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
+				continue
+			}
+			if node := strings.TrimSpace(s.Node()); node != "" {
+				if prev := memTotalByNode[node]; s.Value > prev {
+					memTotalByNode[node] = s.Value
+				}
+				continue
+			}
+			if inst := strings.TrimSpace(s.Label("instance")); inst != "" {
+				host := splitHostOrRaw(inst)
+				if prev := memTotalByHost[host]; s.Value > prev {
+					memTotalByHost[host] = s.Value
+				}
+				continue
+			}
+			unlabeledMemTotal = s.Value
+			unlabeledMemCount++
+		}
+	}
+	if p.CS != nil {
+		if nodes, nErr := p.AllNodes(ctx); nErr == nil {
+			for i := range nodes {
+				n := &nodes[i]
+				if memTotalByNode[n.Name] == 0 {
+					if v := memTotalByHost[n.Name]; v > 0 {
+						memTotalByNode[n.Name] = v
+					} else {
+						for _, addr := range n.Status.Addresses {
+							if v := memTotalByHost[addr.Address]; v > 0 {
+								memTotalByNode[n.Name] = v
+								break
+							}
+						}
+					}
+				}
+				if memTotalByNode[n.Name] == 0 {
+					if capMem := n.Status.Capacity.Memory(); capMem != nil && capMem.Value() > 0 {
+						memTotalByNode[n.Name] = float64(capMem.Value())
+					}
+				}
+			}
+		}
+	}
+
+	worstRatio := 0.0
+	worstNode := ""
+	matchedAny := false
+	for _, s := range k0sSamples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
+			continue
+		}
+		node := strings.TrimSpace(s.Node())
+		if node == "" {
+			if inst := strings.TrimSpace(s.Label("instance")); inst != "" {
+				node = splitHostOrRaw(inst)
+			}
+		}
+		memTotal := memTotalByNode[node]
+		if memTotal <= 0 && node != "" {
+			memTotal = memTotalByHost[node]
+		}
+		if memTotal <= 0 && len(k0sSamples) == 1 {
+			if unlabeledMemCount == 1 {
+				memTotal = unlabeledMemTotal
+			} else if len(memTotalByNode) == 0 && len(memTotalByHost) == 1 {
+				for _, v := range memTotalByHost {
+					memTotal = v
+				}
+			}
+		}
+		if memTotal <= 0 {
+			continue
+		}
+		matchedAny = true
+		if ratio := s.Value / memTotal; ratio > worstRatio {
+			worstRatio = ratio
+			worstNode = cmp.Or(node, "k0scontroller")
+		}
+	}
+	if !matchedAny && memErr != nil {
+		return tier2RSSResult{carryReason: "node memtotal query error"}
+	}
+	if worstNode == "" {
+		return tier2RSSResult{}
+	}
+	return tier2RSSResult{
+		ratio:       worstRatio,
+		targetLabel: "k0scontroller/" + worstNode,
+		targetKind:  "Node",
+		targetName:  worstNode,
+	}
+}
+
+func splitHostOrRaw(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+		return host
+	}
+	return addr
 }
 
 func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context) (int64, time.Duration) {

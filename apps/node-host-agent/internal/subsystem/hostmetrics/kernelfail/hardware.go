@@ -212,8 +212,11 @@ func (r *Runner) noteGPUUVHang(msg string) {
 const hwEvidenceFile = "hw-evidence"
 
 // hwEvidenceDisk is the persisted hwScanState shape — unix-second
-// stamps so the file survives clock-format drift.
+// stamps + kernel boot_id so same-boot agent restarts keep acute
+// evidence within TTL while cross-boot OS reboots discard stale
+// pre-reboot kmsg entries.
 type hwEvidenceDisk struct {
+	BootID     string                 `json:"boot_id,omitempty"`
 	Acute      map[string]hwAcuteDisk `json:"acute"`
 	NVMeResets []int64                `json:"nvme_resets"`
 }
@@ -244,6 +247,7 @@ func (r *Runner) saveHwEvidence() {
 		return
 	}
 	d := hwEvidenceDisk{
+		BootID:     r.kernelBootID(),
 		Acute:      map[string]hwAcuteDisk{},
 		NVMeResets: make([]int64, 0, len(r.hw.nvmeResets)),
 	}
@@ -281,6 +285,15 @@ func (r *Runner) loadHwEvidence() {
 	if err := json.Unmarshal(data, &d, jsontext.AllowInvalidUTF8(true)); err != nil {
 		logger().Warn("hostmetrics: hw-evidence state unreadable — starting clean",
 			"path", p, "error", err)
+		return
+	}
+	curBootID := r.kernelBootID()
+	if d.BootID != "" && curBootID != "" && d.BootID != curBootID {
+		logger().Info("hostmetrics: discarding pre-reboot hw-evidence",
+			"path", p, "savedBootID", d.BootID, "currentBootID", curBootID)
+		if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+			logger().Debug("hostmetrics: stale hw-evidence remove failed", "path", p, "error", rerr)
+		}
 		return
 	}
 	if len(d.Acute) > 0 && r.hw.acute == nil {

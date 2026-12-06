@@ -9,6 +9,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
 // EventTime prefers the recurring-event clock (lastTimestamp), then
@@ -373,5 +375,45 @@ func TestEmitWarningEvent(t *testing.T) {
 	}
 	if nev.ReportingInstance != "node-automation-controller" {
 		t.Fatalf("defaulted ReportingInstance = %q, want node-automation-controller", nev.ReportingInstance)
+	}
+}
+
+func TestEmitEventDefaultsEmptyName(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	if err := EmitNormalEvent(t.Context(), cs, WarningEvent{
+		Namespace: "apps",
+		Reason:    "CiliumCTFlushAuthorized",
+		Note:      "missing explicit Name must default cleanly",
+		Regarding: corev1.ObjectReference{APIVersion: "v1", Kind: "Node", Name: "w1", UID: "u1"},
+		Now:       now,
+	}); err != nil {
+		t.Fatalf("EmitNormalEvent empty Name: %v", err)
+	}
+	if err := EmitWarningEvent(t.Context(), cs, WarningEvent{
+		Namespace: "apps",
+		Reason:    "CiliumCTFlushAuthorized",
+		Note:      "distinct Regarding at same Now must not collide",
+		Regarding: corev1.ObjectReference{APIVersion: "v1", Kind: "Node", Name: "w2", UID: "u2"},
+		Now:       now,
+	}); err != nil {
+		t.Fatalf("EmitWarningEvent empty Name: %v", err)
+	}
+
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) != 2 {
+		t.Fatalf("expected 2 created events, got %d", len(evs.Items))
+	}
+	for _, ev := range evs.Items {
+		if ev.Name == "" {
+			t.Fatal("created Event must never have empty metadata.name")
+		}
+		if !k8sname.IsValidDNS1123Subdomain(ev.Name) {
+			t.Fatalf("generated Event name %q is not a valid DNS-1123 subdomain", ev.Name)
+		}
 	}
 }

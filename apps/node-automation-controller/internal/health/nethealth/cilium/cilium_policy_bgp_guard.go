@@ -379,7 +379,8 @@ func (c *ciliumPolicyBGPGuardCheck) maybeHealSingleNodeGoBGP(
 		Scope:            heal.ScopeNode,
 		UseTargetBreaker: true,
 	}) == probefw.EvictApplied {
-		_ = k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("cilium-bgp-heal", targetPod.Namespace+"/"+targetPod.Name, now),
 			Namespace: targetPod.Namespace,
 			Reason:    ciliumBGPHealEventReason,
 			Note: fmt.Sprintf("Evicted cilium-agent pod %s/%s on node %s for single-node GoBGP peer stuck in Connect/Active >%s (%s; %d Ready siblings active)",
@@ -392,7 +393,11 @@ func (c *ciliumPolicyBGPGuardCheck) maybeHealSingleNodeGoBGP(
 				UID:        targetPod.UID,
 			},
 			ReportingInstance: c.Name,
-		})
+			Now:               now,
+		}); evErr != nil {
+			log.Info("WARN: cilium GoBGP heal normal event failed (RBAC?)",
+				"pod", targetPod.Namespace+"/"+targetPod.Name, "error", evErr)
+		}
 	}
 }
 

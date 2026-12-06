@@ -434,7 +434,8 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 	if apiVer == "" {
 		apiVer = volsyncReplicationSourceGVR.Group + "/" + volsyncReplicationSourceGVR.Version
 	}
-	_ = k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+	if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("volsync-restic-unlocked", ns+"/"+name, now),
 		Namespace: ns,
 		Reason:    volsyncEventUnlocked,
 		Note:      fmt.Sprintf("Patched ReplicationSource %s spec.restic.unlock=%q after >=30m stale repo lock with 0 active mover pods", targetKey, nonce),
@@ -446,7 +447,11 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 			UID:        obj.GetUID(),
 		},
 		ReportingInstance: c.Name,
-	})
+		Now:               now,
+	}); evErr != nil {
+		log.Info("WARN: volsync restic unlock normal event failed (RBAC?)",
+			"source", targetKey, "error", evErr)
+	}
 }
 
 func (c *volsyncDRRPOGuardCheck) auditMoverJobs(

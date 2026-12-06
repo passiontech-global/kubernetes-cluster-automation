@@ -160,9 +160,11 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 				fmt.Sprintf("r%d.aws.upbound.io", i), "aws.upbound.io", fmt.Sprintf("R%d", i), "1"))
 		}
 		hrXP := crossplaneTestHelmRelease("crossplane-system", "crossplane-aws-ec2", "provider-aws-ec2")
+		hrXP.SetUID("uid-hr-aws-ec2")
 		hrUnrelated := crossplaneTestHelmRelease("apps", "ingress-nginx", "ingress-nginx")
 		hrProviderOther := crossplaneTestHelmRelease("kube-system", "csi-secrets-store-provider-aws", "secrets-store-csi-driver-provider-aws")
 		prov := crossplaneHealthyProvider("provider-aws-ec2")
+		prov.SetUID("uid-prov-aws-ec2")
 		objs = append(objs, hrXP, hrUnrelated, hrProviderOther, prov)
 
 		cs := fake.NewSimpleClientset()
@@ -213,6 +215,43 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		gotProv, _ := dyn.Resource(crossplaneGVRProvider).Get(t.Context(), "provider-aws-ec2", metav1.GetOptions{})
 		if gotProv.GetAnnotations()[crossplanePausedAnno] != "true" || gotProv.GetAnnotations()[crossplaneCRDBudgetPauseAnno] == "" {
 			t.Fatalf("expected Crossplane Provider paused + restore anno, annos=%+v", gotProv.GetAnnotations())
+		}
+		// Emitted events must carry non-empty Name and Regarding (APIVersion, Kind, Namespace, Name, UID).
+		hrEvents, err := cs.EventsV1().Events("crossplane-system").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list crossplane-system events: %v", err)
+		}
+		foundHREvent := false
+		for _, ev := range hrEvents.Items {
+			if ev.Reason != "CrossplaneHelmReleasePausedForCRDBudget" {
+				continue
+			}
+			foundHREvent = true
+			if ev.Name == "" || ev.Regarding.APIVersion == "" || ev.Regarding.Kind != "HelmRelease" ||
+				ev.Regarding.Namespace != "crossplane-system" || ev.Regarding.Name != "crossplane-aws-ec2" || ev.Regarding.UID != "uid-hr-aws-ec2" {
+				t.Fatalf("HelmRelease pause event missing Name or Regarding fields: %+v", ev)
+			}
+		}
+		if !foundHREvent {
+			t.Fatalf("expected CrossplaneHelmReleasePausedForCRDBudget event, got %+v", hrEvents.Items)
+		}
+		defEvents, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list default events: %v", err)
+		}
+		foundProvEvent := false
+		for _, ev := range defEvents.Items {
+			if ev.Reason != "CrossplaneProviderPausedForCRDBudget" {
+				continue
+			}
+			foundProvEvent = true
+			if ev.Name == "" || ev.Regarding.APIVersion == "" || ev.Regarding.Kind != "Provider" ||
+				ev.Regarding.Name != "provider-aws-ec2" || ev.Regarding.UID != "uid-prov-aws-ec2" {
+				t.Fatalf("Provider pause event missing Name or Regarding fields: %+v", ev)
+			}
+		}
+		if !foundProvEvent {
+			t.Fatalf("expected CrossplaneProviderPausedForCRDBudget event, got %+v", defEvents.Items)
 		}
 		if crdDeletes != 0 {
 			t.Fatalf("must NEVER delete CRDs, got %d deletes", crdDeletes)

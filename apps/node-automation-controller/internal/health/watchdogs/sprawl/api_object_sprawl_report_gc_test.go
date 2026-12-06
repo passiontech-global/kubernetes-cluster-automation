@@ -941,7 +941,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 			if strings.Contains(q, "apiserver_request_total") {
 				return []probetest.PromTestSample{{Value: 1}}
 			}
-			if strings.Contains(q, "container_memory_rss") {
+			if strings.Contains(q, "container_memory_rss") || strings.Contains(q, "node_host_agent_k0scontroller_children_rss_bytes") || strings.Contains(q, "node_memory_MemTotal_bytes") {
 				rssQueries.Add(1)
 			}
 			return nil
@@ -1133,6 +1133,116 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		}
 		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier2_apiserver_rss")); got != 1 {
 			t.Fatalf("tier2_apiserver_rss carry gauge = %v, want 1", got)
+		}
+	})
+
+	t.Run("Tier 2 falls back to k0scontroller kube-apiserver RSS vs node MemTotal on standalone k0s and k0smotron management", func(t *testing.T) {
+		resetKineCRDGauges()
+		base := time.Date(2026, 12, 6, 19, 0, 0, 0, time.UTC)
+
+		crdOK := makeSmallCRD("small.example.io", "1")
+		tbl := kube.NewCRDSizeTable(64)
+		tbl.Record("small.example.io", "1", 1024)
+
+		var escMu sync.Mutex
+		var escEvts []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escEvts = append(escEvts, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+
+		pol := heal.NewPolicy()
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		// container_memory_rss is empty (k0scontroller runs kube-apiserver as a host child process, not a pod).
+		// node_host_agent_k0scontroller_children_rss_bytes{node="cp1",child="kube-apiserver"} = 6.4 GiB / 8 GiB = 80% > 75%.
+		promK0s, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "apiserver_request_total"):
+				return []probetest.PromTestSample{{Value: 1}}
+			case strings.Contains(query, "container_memory_rss"):
+				return nil
+			case strings.Contains(query, "node_host_agent_k0scontroller_children_rss_bytes"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"node": "cp1", "child": "kube-apiserver"},
+					Value:  float64(6554 << 20), // ~6.4 GiB / 8 GiB = 80% > 75%
+				}}
+			case strings.Contains(query, "node_memory_MemTotal_bytes"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"node": "cp1"},
+					Value:  float64(8192 << 20), // 8 GiB
+				}}
+			}
+			return nil
+		})
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(crdOK))
+		d.Policy = pol
+		d.CRDSize = tbl
+		d.Cfg.HTTPContent.URL = promK0s.URL
+		d.HTTPClient = promK0s.Client()
+		d.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeK0smotronMgmt, Now: func() time.Time { return base }})
+		probetest.FreezeNow(d, base)
+
+		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk.kineCadence = probefw.HeavyCadence{Interval: 30 * time.Minute}
+		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
+			return 1024, 10 * time.Millisecond, nil
+		}
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass || !strings.Contains(res.Why, "kube-apiserver RSS") || !strings.Contains(res.Why, "k0scontroller/cp1") {
+			t.Fatalf("expected Tier 2 k0scontroller RSS correlation failure, got %+v", res)
+		}
+		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier2_apiserver_rss")); got != 1 {
+			t.Fatalf("tier2_apiserver_rss gauge = %v, want 1", got)
+		}
+		pol.ShutdownEscalation(context.Background())
+		escMu.Lock()
+		if len(escEvts) != 1 || escEvts[0].GuardrailReason != "kine_apiserver_rss_crd_correlation" ||
+			escEvts[0].TargetKind != "Node" || escEvts[0].TargetName != "cp1" {
+			escMu.Unlock()
+			t.Fatalf("expected 1 Tier 2 Node escalation for cp1, got %+v", escEvts)
+		}
+		escMu.Unlock()
+
+		// Standalone k0s below 75% (4 GiB / 8 GiB = 50%) on the same check instance clears tier2_apiserver_rss and passes.
+		promHealthyK0s, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "apiserver_request_total"):
+				return []probetest.PromTestSample{{Value: 1}}
+			case strings.Contains(query, "container_memory_rss"):
+				return nil
+			case strings.Contains(query, "node_host_agent_k0scontroller_children_rss_bytes"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"node": "cp1", "child": "kube-apiserver"},
+					Value:  float64(4096 << 20), // 50% <= 75%
+				}}
+			case strings.Contains(query, "node_memory_MemTotal_bytes"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"node": "cp1"},
+					Value:  float64(8192 << 20),
+				}}
+			}
+			return nil
+		})
+		chk.Deps.Cfg.HTTPContent.URL = promHealthyK0s.URL
+		chk.Deps.HTTPClient = promHealthyK0s.Client()
+		chk.Deps.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeStandalone, Now: func() time.Time { return base }})
+		probetest.FreezeNow(chk.Deps, base.Add(40*time.Minute))
+		resHealthy := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if !resHealthy.Pass {
+			t.Fatalf("expected Pass at 50%% standalone k0s RSS, got %+v", resHealthy)
+		}
+		if m := probetest.FindMetric(t, "node_automation_kine_crd_openapi_budget_exceeded", map[string]string{"tier": "tier2_apiserver_rss"}); m != nil {
+			t.Fatalf("expected tier2_apiserver_rss metric cleared at 50%% RSS, got %v", m)
 		}
 	})
 }

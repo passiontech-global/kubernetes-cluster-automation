@@ -1,17 +1,26 @@
 package cilium_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -250,4 +259,85 @@ func TestCiliumCTFlushAuthorization(t *testing.T) {
 			t.Fatalf("expected census-assisted flush for census123, got %v", *calls)
 		}
 	})
+
+	t.Run("forbidden_clear_annotation_logs_once_no_retry_and_never_reflashes_same_stamp", func(t *testing.T) {
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		e, calls := ctFlushSetup(t, "", nil)
+		// Stamp 2h in the future so we can test both expiry transition AND >1h cooldown with same stamp.
+		longFuture := e.Now.Add(2 * time.Hour).UTC().Format(time.RFC3339)
+		n, _ := e.CS.CoreV1().Nodes().Get(context.Background(), e.H.Cfg.NodeName, metav1.GetOptions{})
+		n.Annotations[nodecond.AnnoCiliumCTFlushUntil] = longFuture
+		_, _ = e.CS.CoreV1().Nodes().Update(context.Background(), n, metav1.UpdateOptions{})
+
+		var patchCalls atomic.Int32
+		e.CS.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			patchCalls.Add(1)
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, e.H.Cfg.NodeName, errors.New("nodes patch forbidden"))
+		})
+
+		chk := wdepstest.Check[*cilium.CiliumCTFlushCheck](e.H, wdeps.CheckCiliumCTFlush)
+		cycle := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{ciliumAgentPod(e.H.Cfg.NodeName, "containerd://rbactest123")},
+		}
+
+		// Cycle 1: executes flush once, attempts clearAnnotation once -> 403 Forbidden logged once.
+		chk.Run(context.Background(), cycle)
+		if len(*calls) != 1 {
+			t.Fatalf("expected 1 flush exec on cycle 1, got %d", len(*calls))
+		}
+		if patchCalls.Load() != 1 {
+			t.Fatalf("expected 1 node patch attempt on cycle 1, got %d", patchCalls.Load())
+		}
+		logMu.Lock()
+		warnAfter1 := strings.Count(logBuf.String(), "annotation clear forbidden")
+		logMu.Unlock()
+		if warnAfter1 != 1 {
+			t.Fatalf("expected 1 RBAC warning log after cycle 1, got %d", warnAfter1)
+		}
+
+		// Cycle 2 (T+70m: past 1h cooldown, while SAME stamp is STILL valid in future & stuck on Node!):
+		// must NOT re-flush the same stamp and must NOT retry Nodes().Patch or spam WARN.
+		e.Now = e.Now.Add(70 * time.Minute)
+		chk.Run(context.Background(), cycle)
+		if len(*calls) != 1 {
+			t.Fatalf("same stamp must NEVER flush twice even past 1h cooldown, got %d execs", len(*calls))
+		}
+		if patchCalls.Load() != 1 {
+			t.Fatalf("expected no retry patch on cycle 2, got %d", patchCalls.Load())
+		}
+
+		// Cycle 3 & 4 (T+130m & T+140m: stamp is now expired on Node waiting for L3 GC):
+		// clearAnnotation must NOT retry Nodes().Patch or spam WARN!
+		e.Now = e.Now.Add(60 * time.Minute)
+		chk.Run(context.Background(), cycle)
+		e.Now = e.Now.Add(10 * time.Minute)
+		chk.Run(context.Background(), cycle)
+		if patchCalls.Load() != 1 {
+			t.Fatalf("expired 403'd stamp must not trigger retry patches, got %d", patchCalls.Load())
+		}
+		logMu.Lock()
+		warnTotal := strings.Count(logBuf.String(), "annotation clear forbidden")
+		logMu.Unlock()
+		if warnTotal != 1 {
+			t.Fatalf("expected RBAC warning logged exactly once across all cycles, got %d (%s)", warnTotal, logBuf.String())
+		}
+	})
+}
+
+type syncWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

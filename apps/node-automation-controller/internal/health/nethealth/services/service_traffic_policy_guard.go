@@ -391,7 +391,8 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			Scope:            heal.ScopeNode,
 			UseTargetBreaker: true,
 		}) == probefw.EvictApplied {
-			_ = k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+			if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("service-traffic-local-heal", pod.Namespace+"/"+pod.Name, now),
 				Namespace: pod.Namespace,
 				Reason:    serviceLocalHealEventReason,
 				Note: fmt.Sprintf("Evicted wedged non-Ready pod %s/%s on node %s restoring local endpoint for externalTrafficPolicy=Local Service %s (%d Ready sibling endpoints active)",
@@ -404,7 +405,11 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 					UID:        pod.UID,
 				},
 				ReportingInstance: c.Name,
-			})
+				Now:               now,
+			}); evErr != nil {
+				log.Info("WARN: service local endpoint heal normal event failed (RBAC?)",
+					"pod", pod.Namespace+"/"+pod.Name, "error", evErr)
+			}
 			return
 		}
 	}

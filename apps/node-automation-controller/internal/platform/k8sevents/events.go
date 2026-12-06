@@ -120,7 +120,9 @@ func CountRecentEvents(ctx context.Context, cs kubernetes.Interface,
 // the helper inventing one.
 type WarningEvent struct {
 	// Name is the full event object name — caller-composed so the
-	// per-site uniqueness conventions survive verbatim.
+	// per-site uniqueness conventions survive verbatim (when empty,
+	// emitEvent generates a DNS-1123-valid fallback from Reason +
+	// Regarding + Now so EventsV1().Create never sends an empty name).
 	Name string
 	// Namespace is the POST collection namespace — events.k8s.io/v1
 	// is namespaced, so this must be a real namespace (regarding's,
@@ -169,13 +171,26 @@ func emitEvent(ctx context.Context, cs kubernetes.Interface,
 	if now.IsZero() {
 		now = time.Now()
 	}
+	name := strings.TrimSpace(we.Name)
+	if name == "" {
+		prefix := we.Reason
+		if prefix == "" {
+			prefix = "event"
+		}
+		key := we.Reason + "/" + we.Regarding.Kind + "/" + we.Regarding.Namespace + "/" + we.Regarding.Name + "/" + string(we.Regarding.UID)
+		name = TruncatedEventName(prefix, key, now)
+	}
+	eventName := clipEventName(name, 253)
+	if eventName == "" {
+		eventName = TruncatedEventName("event", we.Reason+"/"+we.Regarding.Name, now)
+	}
 	reportingInstance := we.ReportingInstance
 	if reportingInstance == "" {
 		reportingInstance = "node-automation-controller"
 	}
 	ev := &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      clipEventName(we.Name, 253),
+			Name:      eventName,
 			Namespace: ns,
 		},
 		EventTime:           metav1.NewMicroTime(now),

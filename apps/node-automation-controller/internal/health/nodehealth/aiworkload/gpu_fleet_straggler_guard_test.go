@@ -116,6 +116,40 @@ func TestGPUFleetStragglerGuardNonGPUNoOp(t *testing.T) {
 	if promHits.Load() != 0 {
 		t.Fatalf("expected 0 DCGM PromQL queries on non-GPU cluster, got %d", promHits.Load())
 	}
+
+	// Regression: nodereporter publishes all 5 GPU/RDMA NodeConditions with Status=ConditionFalse
+	// on every CPU-only node. gpuStragglerIsGPUNode MUST require Status==ConditionTrue so CPU-only
+	// clusters keep taking the 0-PromQL fast-path.
+	cpuWithFalseConds := gpuTestNode("cpu-worker-nodereporter", 0, false, now)
+	for _, ct := range []string{
+		nodecond.GPUPCIeDegraded,
+		nodecond.RDMAFabricDegraded,
+		nodecond.GPUFabricDegraded,
+		nodecond.GPURowRemapPending,
+		nodecond.GPUHardwareError,
+	} {
+		cpuWithFalseConds.Status.Conditions = append(cpuWithFalseConds.Status.Conditions, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(ct),
+			Status:             corev1.ConditionFalse,
+			LastHeartbeatTime:  metav1.NewTime(now),
+			LastTransitionTime: metav1.NewTime(now),
+		})
+	}
+	if gpuStragglerIsGPUNode(cpuWithFalseConds) {
+		t.Fatal("CPU-only node with ConditionFalse GPU/RDMA conditions falsely classified as GPU node")
+	}
+	csFalse := fake.NewSimpleClientset(cpuWithFalseConds)
+	pFalse := probetest.NewDeps(csFalse, probetest.OpDyn())
+	pFalse.Cfg.HTTPContent.URL = srv.URL
+	pFalse.HTTPClient = srv.Client()
+	probetest.FreezeNow(pFalse, now)
+	resFalse := probetest.Drive(t, t.Context(), pFalse, NewGPUFleetStragglerGuardCheck(pFalse))
+	if !resFalse.Pass || resFalse.Infra != nil {
+		t.Fatalf("expected clean no-op Pass on CPU-only cluster with ConditionFalse GPU/RDMA conditions, got %+v", resFalse)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 DCGM PromQL queries on CPU-only cluster with ConditionFalse GPU/RDMA conditions, got %d", promHits.Load())
+	}
 }
 
 func TestGPUFleetStragglerPCIeConditionTaintAndCleanUntaint(t *testing.T) {

@@ -424,7 +424,7 @@ var LatchDefs = []LatchDef{
 	{Name: LatchPageAllocFailure, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchDiskPreFail, Owner: "hostmetrics"},
 	{Name: LatchHardwareCorrupted, Owner: "hostmetrics"},
-	{Name: LatchGPUHardwareError, Owner: "hostmetrics"},
+	{Name: LatchGPUHardwareError, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchHostNetworkProblems, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchClocksourceUnstable, Owner: "hostmetrics", BootScoped: true},
 	// workerhygiene — wave-2 self-healing guards.
@@ -507,7 +507,7 @@ var LatchDefs = []LatchDef{
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},
 
 	// Phase 3 self-healing latches.
-	{Name: LatchGPURowRemapPending, Owner: "hostmetrics"},
+	{Name: LatchGPURowRemapPending, Owner: "hostmetrics", BootScoped: true},
 }
 
 // SharedOwners returns the declared multi-owner producer ids for a

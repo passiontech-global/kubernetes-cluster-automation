@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +38,7 @@ const (
 	lastCiliumCTFlushFile  = "last-cilium-ct-flush"
 	ciliumCTFlushCooldown  = time.Hour
 	ciliumCTSuspectCadence = 15 * time.Minute
+	maxTrackedCTFlushVals  = 64
 )
 
 var validContainerIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -45,8 +47,13 @@ func ctFlushLogger() *slog.Logger { return logx.For("workerhygiene") }
 
 // CiliumCTFlushCheck consumes L3 Node AnnoCiliumCTFlushUntil flush authorizations.
 type CiliumCTFlushCheck struct {
-	d   *wdeps.Deps
-	seq atomic.Uint64
+	d              *wdeps.Deps
+	seq            atomic.Uint64
+	mu             sync.Mutex
+	forbiddenVals  map[string]struct{}
+	forbiddenOrder []string
+	flushedVals    map[string]struct{}
+	flushedOrder   []string
 }
 
 // NewCiliumCTFlush constructs the CiliumCTFlushCheck.
@@ -84,7 +91,13 @@ func (c *CiliumCTFlushCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckCiliumCTFlush, "abort")
 			return
 		}
-		c.clearAnnotation(ctx)
+		c.clearAnnotation(ctx, rawVal)
+		c.d.CycleResult(wdeps.CheckCiliumCTFlush, "ok")
+		return
+	}
+
+	if c.hasFlushedVal(rawVal) {
+		c.clearAnnotation(ctx, rawVal)
 		c.d.CycleResult(wdeps.CheckCiliumCTFlush, "ok")
 		return
 	}
@@ -125,7 +138,8 @@ func (c *CiliumCTFlushCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	execID := fmt.Sprintf("nha-ct-flush-%d-%d", now.UnixNano(), c.seq.Add(1))
 	err := c.d.Cfg.Seams.Ctr.TasksExec(ctx, execID, containerID, "cilium-dbg", "bpf", "ct", "flush")
 	c.d.State.RateSpend(lastCiliumCTFlushFile)
-	c.clearAnnotation(ctx)
+	c.recordFlushedVal(rawVal)
+	c.clearAnnotation(ctx, rawVal)
 
 	if err != nil {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
@@ -174,8 +188,11 @@ func (c *CiliumCTFlushCheck) readFlushAnnotation(ctx context.Context) (val strin
 	return v, has, true
 }
 
-func (c *CiliumCTFlushCheck) clearAnnotation(ctx context.Context) {
+func (c *CiliumCTFlushCheck) clearAnnotation(ctx context.Context, rawVal string) {
 	if c.d.Cfg.Client == nil || c.d.Cfg.NodeName == "" {
+		return
+	}
+	if c.hasForbiddenVal(rawVal) {
 		return
 	}
 	patch, err := json.Marshal(map[string]any{
@@ -190,9 +207,57 @@ func (c *CiliumCTFlushCheck) clearAnnotation(ctx context.Context) {
 	}
 	if _, err := c.d.Cfg.Client.CoreV1().Nodes().Patch(ctx, c.d.Cfg.NodeName,
 		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		if apierrors.IsForbidden(err) {
+			c.recordForbiddenVal(rawVal)
+			ctFlushLogger().Warn("cilium-ct-flush: annotation clear forbidden (RBAC) — awaiting controller GC",
+				"node", c.d.Cfg.NodeName, "value", rawVal, "error", err)
+			return
+		}
 		ctFlushLogger().Warn("cilium-ct-flush: failed to clear annotation",
 			"node", c.d.Cfg.NodeName, "error", err)
 	}
+}
+
+func (c *CiliumCTFlushCheck) hasForbiddenVal(val string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.forbiddenVals[val]
+	return ok
+}
+
+func (c *CiliumCTFlushCheck) recordForbiddenVal(val string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	recordBoundedCTFlushVal(&c.forbiddenVals, &c.forbiddenOrder, val)
+}
+
+func (c *CiliumCTFlushCheck) hasFlushedVal(val string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.flushedVals[val]
+	return ok
+}
+
+func (c *CiliumCTFlushCheck) recordFlushedVal(val string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	recordBoundedCTFlushVal(&c.flushedVals, &c.flushedOrder, val)
+}
+
+func recordBoundedCTFlushVal(set *map[string]struct{}, order *[]string, val string) {
+	if *set == nil {
+		*set = make(map[string]struct{})
+	}
+	if _, ok := (*set)[val]; ok {
+		return
+	}
+	if len(*order) >= maxTrackedCTFlushVals {
+		oldest := (*order)[0]
+		*order = (*order)[1:]
+		delete(*set, oldest)
+	}
+	(*set)[val] = struct{}{}
+	*order = append(*order, val)
 }
 
 func findCiliumAgentContainerID(pods []corev1.Pod, nodeName string) string {

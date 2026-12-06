@@ -444,7 +444,8 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 			continue
 		}
 
-		_ = k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("cnpg-primary-resize-recycle", pod.Namespace+"/"+pod.Name, now),
 			Namespace: pod.Namespace,
 			Reason:    cnpgPrimaryRecycleEventReason,
 			Note: fmt.Sprintf("UID-deleted CrashLoop/ENOSPC CNPG primary pod %s/%s for FileSystemResizePending PVC %s (readyInstances=%d >= 2; WAL and replication slots preserved)",
@@ -457,7 +458,11 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 				UID:        pod.UID,
 			},
 			ReportingInstance: p.Name,
-		})
+			Now:               now,
+		}); evErr != nil {
+			log.Info("WARN: CNPG primary resize recycle normal event failed (RBAC?)",
+				"pod", pod.Namespace+"/"+pod.Name, "error", evErr)
+		}
 		log.Info("DELETE: 1-shot recycled CNPG primary pod for FileSystemResizePending PVC",
 			"cluster", pod.Namespace+"/"+cand.clusterName, "pod", pod.Namespace+"/"+pod.Name, "pvc", cand.pvcKey, "readyInstances", readyInstances)
 	}

@@ -122,6 +122,7 @@ func (c *ciliumBPFMapPressureCheck) run(ctx context.Context, sc *probefw.SweepCo
 		return sc.Finish()
 	}
 	checkCiliumServiceIDPressure(ctx, sc)
+	c.gcExpiredCTFlushAnnotations(ctx, sc)
 
 	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` + c.thresholdStr
 	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
@@ -329,7 +330,8 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 		probefw.MergeAnnoPatchLocally(ctx, n, patchBytes)
 		c.ctHeals.Stamp("ct-flush/"+n.Name, sc.Now)
 		if sc.Deps.CS != nil {
-			_ = k8sevents.EmitNormalEvent(ctx, sc.Deps.CS, k8sevents.WarningEvent{
+			if evErr := k8sevents.EmitNormalEvent(ctx, sc.Deps.CS, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("cilium-ct-flush", n.Name, sc.Now),
 				Namespace: "kube-system",
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -340,10 +342,74 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 				Reason: ciliumCTFlushEventReason,
 				Note: fmt.Sprintf("Authorized Cilium conntrack emergency flush on node %s until %s (pressure=%.2f)",
 					n.Name, until, ctPressured[nodeName]),
-			})
+				ReportingInstance: CheckNameCiliumBPFMapPressure,
+				Now:               sc.Now,
+			}); evErr != nil {
+				sc.Log.Info("WARN: cilium CT flush normal event failed (RBAC?)",
+					"node", n.Name, "error", evErr)
+			}
 		}
 		// Max 1 node per sweep.
 		return
+	}
+}
+
+// gcExpiredCTFlushAnnotations deletes expired (or invalid) AnnoCiliumCTFlushUntil
+// stamps from Nodes via merge-patch null (respecting dry-run/Policy). L1
+// node-host-agent holds nodes/status RBAC only, so L3 owns metadata cleanup.
+func (c *ciliumBPFMapPressureCheck) gcExpiredCTFlushAnnotations(ctx context.Context, sc *probefw.SweepContext) {
+	if sc.Deps.CS == nil {
+		return
+	}
+	nodes, err := sc.Deps.AllNodes(ctx)
+	if err != nil {
+		sc.Log.V(1).Info("list nodes for cilium CT flush annotation GC skipped", "error", err)
+		return
+	}
+	if len(nodes) == 0 {
+		return
+	}
+	now := sc.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	clearPatch, merr := kube.MergePatchAnnos(map[string]any{
+		nodecond.AnnoCiliumCTFlushUntil: nil,
+	})
+	if merr != nil {
+		return
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		annos := kube.EffectiveAnnos(ctx, n)
+		raw, has := annos[nodecond.AnnoCiliumCTFlushUntil]
+		if !has {
+			continue
+		}
+		if until, valid := kube.ParseAnnoTime(raw); valid && until.After(now) {
+			continue
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     sc.Deps.CS,
+			Obj:    n,
+			Action: "cilium_ct_flush_gc",
+			Now:    now,
+			Policy: sc.Deps.Policy,
+		}, func(patchCtx context.Context) error {
+			_, patchErr := sc.Deps.CS.CoreV1().Nodes().Patch(patchCtx, n.Name, types.MergePatchType, clearPatch, metav1.PatchOptions{})
+			return patchErr
+		})
+		if perr != nil {
+			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) {
+				sc.Log.Info("WARN: cilium CT flush annotation GC skipped", "node", n.Name, "error", perr)
+				continue
+			}
+			sc.Log.Error(perr, "GC expired cilium CT flush annotation", "node", n.Name)
+			continue
+		}
+		if executed {
+			probefw.MergeAnnoPatchLocally(ctx, n, clearPatch)
+		}
 	}
 }
 

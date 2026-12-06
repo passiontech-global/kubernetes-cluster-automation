@@ -335,11 +335,27 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 
 	c.pauseCooldown.Stamp(cooldownKey, now)
 	crossplaneCRDBudgetPausesTotal.WithLabelValues("helmrelease").Inc()
+	hrAPIVersion := hr.GetAPIVersion()
+	if hrAPIVersion == "" {
+		hrAPIVersion = gvr.GroupVersion().String()
+	}
+	hrKind := hr.GetKind()
+	if hrKind == "" {
+		hrKind = "HelmRelease"
+	}
 	_ = em.Emit(ctx, "crd-pause-hr/"+fluxKey, k8sevents.WarningEvent{
-		Name:      k8sevents.TruncatedEventName("crossplane-hr-pause", name, now),
+		Name:      k8sevents.TruncatedEventName("crossplane-hr-pause", fluxKey, now),
 		Namespace: ns,
-		Reason:    "CrossplaneHelmReleasePausedForCRDBudget",
-		Note:      fmt.Sprintf("Suspended Crossplane HelmRelease %s due to cluster CRD/OpenAPI pre-OOM budget exceeded", fluxKey),
+		Regarding: corev1.ObjectReference{
+			APIVersion: hrAPIVersion,
+			Kind:       hrKind,
+			Namespace:  ns,
+			Name:       name,
+			UID:        hr.GetUID(),
+		},
+		Reason: "CrossplaneHelmReleasePausedForCRDBudget",
+		Note:   fmt.Sprintf("Suspended Crossplane HelmRelease %s due to cluster CRD/OpenAPI pre-OOM budget exceeded", fluxKey),
+		Now:    now,
 	})
 	return true
 }
@@ -423,11 +439,27 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 
 	c.pauseCooldown.Stamp(cooldownKey, now)
 	crossplaneCRDBudgetPausesTotal.WithLabelValues("provider").Inc()
+	provAPIVersion := prov.GetAPIVersion()
+	if provAPIVersion == "" {
+		provAPIVersion = crossplaneGVRProvider.GroupVersion().String()
+	}
+	provKind := prov.GetKind()
+	if provKind == "" {
+		provKind = "Provider"
+	}
 	_ = em.Emit(ctx, "crd-pause-prov/"+name, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("crossplane-prov-pause", name, now),
 		Namespace: "default",
-		Reason:    "CrossplaneProviderPausedForCRDBudget",
-		Note:      fmt.Sprintf("Paused Crossplane Provider %s due to cluster CRD/OpenAPI pre-OOM budget exceeded", name),
+		Regarding: corev1.ObjectReference{
+			APIVersion: provAPIVersion,
+			Kind:       provKind,
+			Namespace:  prov.GetNamespace(),
+			Name:       name,
+			UID:        prov.GetUID(),
+		},
+		Reason: "CrossplaneProviderPausedForCRDBudget",
+		Note:   fmt.Sprintf("Paused Crossplane Provider %s due to cluster CRD/OpenAPI pre-OOM budget exceeded", name),
+		Now:    now,
 	})
 	return true
 }
