@@ -22,12 +22,14 @@ const (
 	cjPromFallbackURL  = "http://kube-prometheus-stack-prometheus.prometheus-operator.svc:9090/-/healthy"
 
 	cjMetricBaggageclaimBytes = "node_host_agent_concourse_baggageclaim_bytes"
+	cjMetricSharedCacheBytes  = "node_host_agent_concourse_shared_cache_bytes"
 	cjMetricTrashBytes        = "node_host_agent_concourse_trash_bytes"
 )
 
 // concourseMetricsReader reads node-host-agent Concourse disk gauges for a node.
 type concourseMetricsReader interface {
 	BaggageclaimBytes(ctx context.Context, node string) (bytes int64, ok bool, err error)
+	SharedCacheBytes(ctx context.Context, node string) (bytes int64, ok bool, err error)
 	TrashBytes(ctx context.Context, node string) (bytes int64, ok bool, err error)
 }
 
@@ -62,6 +64,10 @@ func newConcoursePromMetrics() *cjPromMetrics {
 
 func (m *cjPromMetrics) BaggageclaimBytes(ctx context.Context, node string) (int64, bool, error) {
 	return m.queryNodeGaugeMax(ctx, cjMetricBaggageclaimBytes, node)
+}
+
+func (m *cjPromMetrics) SharedCacheBytes(ctx context.Context, node string) (int64, bool, error) {
+	return m.queryNodeGaugeMax(ctx, cjMetricSharedCacheBytes, node)
 }
 
 func (m *cjPromMetrics) TrashBytes(ctx context.Context, node string) (int64, bool, error) {

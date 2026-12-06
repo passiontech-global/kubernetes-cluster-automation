@@ -124,6 +124,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	hosthttpx "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -137,11 +138,13 @@ const (
 	cjSecretKey    = "local-users"
 	cjBaselineAnno = kube.AnnoConcourseBaselineNodeFSGiB
 
-	cjMaxWorkdirGiB     = 100 // work-dir cap — the disk limit Concourse lacks
-	cjMinNodefsPct      = 75  // nodefs pressure threshold (requires >= cjMinReclaimableGiB)
-	cjMinReclaimableGiB = 25  // minimum Concourse baggageclaim GiB to wipe on nodefs pressure
-	cjMinReclaimDropGiB = 5   // minimum post-wipe nodefs drop confirming sync reclaim (vs async .trash-*)
-	cjOSBaselineGiB     = 32  // OS + k0s + other pods beyond imageFs (no anno)
+	cjMaxWorkdirGiBEnv  = "CONCOURSE_JANITOR_MAX_WORKDIR_GIB"
+	cjMaxWorkdirGiB     = 65 // work-dir cap (baggageclaim) — the disk limit Concourse lacks
+	cjCombinedWarnGiB   = 85 // warn when shared_cache_bytes + baggageclaim_bytes exceeds this
+	cjMinNodefsPct      = 75 // nodefs pressure threshold (requires >= cjMinReclaimableGiB)
+	cjMinReclaimableGiB = 25 // minimum Concourse baggageclaim GiB to wipe on nodefs pressure
+	cjMinReclaimDropGiB = 5  // minimum post-wipe nodefs drop confirming sync reclaim (vs async .trash-*)
+	cjOSBaselineGiB     = 32 // OS + k0s + other pods beyond imageFs (no anno)
 
 	cjRunTimeout   = 190 * time.Minute // was activeDeadlineSeconds=11400
 	cjDrainTimeout = 30 * time.Minute  // wait for in-flight builds post-land
@@ -218,6 +221,7 @@ type cjConfig struct {
 	readyTimeout   time.Duration
 	fastPoll       time.Duration
 	slowPoll       time.Duration
+	maxWorkdirGiB  int64
 }
 
 type concourseWorkdirJanitor struct {
@@ -243,6 +247,18 @@ type concourseWorkdirJanitor struct {
 	workerLogTail func(ctx context.Context, pod *corev1.Pod) (string, error)
 }
 
+type cjSetupConfig struct {
+	prom          *cjPromMetrics
+	maxWorkdirGiB int64
+}
+
+func loadCJSetupConfig() cjSetupConfig {
+	return cjSetupConfig{
+		prom:          newConcoursePromMetrics(),
+		maxWorkdirGiB: int64(envx.GetenvIntMin(cjMaxWorkdirGiBEnv, cjMaxWorkdirGiB, 1)),
+	}
+}
+
 // Setup registers the 30-minute sweep (was the
 // CronJob schedule `7,37 * * * *`). The CONCOURSE_JANITOR_ENABLED
 // gate is opt-in — resolved by setupModules into Deps.Disabled, so
@@ -250,13 +266,13 @@ type concourseWorkdirJanitor struct {
 // volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
 	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
-	return shared.SetupWithConfig(d, newConcoursePromMetrics, func(pm *cjPromMetrics) error {
+	return shared.SetupWithConfig(d, loadCJSetupConfig, func(sc cjSetupConfig) error {
 		atcURL, _ := url.Parse(cjATCBase)
 		j := &concourseWorkdirJanitor{
 			cs:          cs,
 			queue:       d.Name,
 			stats:       &kubeletStatsReader{cs: cs},
-			prom:        pm,
+			prom:        sc.prom,
 			atc:         newATCClient(cjATCBase, hosthttpx.NewSameOriginClient(atcURL, cjATCTimeout, 16)),
 			dyn:         dyn,
 			maintenance: d.Maintenance,
@@ -273,10 +289,18 @@ func Setup(d shared.Deps) error {
 				readyTimeout:   cjReadyTimeout,
 				fastPoll:       cjFastPoll,
 				slowPoll:       cjSlowPoll,
+				maxWorkdirGiB:  sc.maxWorkdirGiB,
 			},
 		}
 		return shared.AddPeriodicWithTimeout(mgr, j.queue, 30*time.Minute, j.cfg.runTimeout, j.run)
 	})
+}
+
+func (j *concourseWorkdirJanitor) maxWorkdirGiB() int64 {
+	if j.cfg.maxWorkdirGiB > 0 {
+		return j.cfg.maxWorkdirGiB
+	}
+	return cjMaxWorkdirGiB
 }
 
 func (j *concourseWorkdirJanitor) nowTime() time.Time {
