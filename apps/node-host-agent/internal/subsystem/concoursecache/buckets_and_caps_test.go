@@ -90,20 +90,22 @@ func TestNodeDepsManifestsOverlaysFileCaps(t *testing.T) {
 	ovOld := ccFile(t, filepath.Join(nd, "overlays", "old.tar"), 4096, 2*time.Hour)
 	ovNew := ccFile(t, filepath.Join(nd, "overlays", "new.tar"), 4096, 1*time.Hour)
 
-	fiMan, err := os.Stat(manNew)
+	duMan := int64(diskUsage(context.Background(), filepath.Join(nd, "manifests")))
+	duOv := int64(diskUsage(context.Background(), filepath.Join(nd, "overlays")))
+	fiManOld, err := os.Stat(manOld)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fiOv, err := os.Stat(ovNew)
+	fiOvOld, err := os.Stat(ovOld)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	p := ccPruner(t, func(c *Config) {
-		c.NodeDepsManifestsHighMark = int64(entryBlocks(fiMan)) + 1
-		c.NodeDepsManifestsLowMark = int64(entryBlocks(fiMan))
-		c.NodeDepsOverlaysHighMark = int64(entryBlocks(fiOv)) + 1
-		c.NodeDepsOverlaysLowMark = int64(entryBlocks(fiOv))
+		c.NodeDepsManifestsHighMark = duMan - 1
+		c.NodeDepsManifestsLowMark = duMan - int64(entryBlocks(fiManOld))
+		c.NodeDepsOverlaysHighMark = duOv - 1
+		c.NodeDepsOverlaysLowMark = duOv - int64(entryBlocks(fiOvOld))
 	})
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
@@ -153,20 +155,27 @@ func TestBuildAppSarifCtrfGoAndCiToolBuckets(t *testing.T) {
 	ct4Young := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v2"), 16, 45*time.Minute)
 	ct5Old := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v1"), 16, 90*time.Minute)
 
-	fiGoNew, err := os.Stat(goNew)
+	duGo := int64(diskUsage(context.Background(), filepath.Join(sc, "go")))
+	fiGoExp, err := os.Stat(goExpired)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fiBuildNew, err := os.Stat(bNew)
+	fiGoOld, err := os.Stat(goOld)
 	if err != nil {
 		t.Fatal(err)
 	}
+	duBuild := int64(diskUsage(context.Background(), filepath.Join(sc, "build")))
+	duBuildApp := int64(diskUsage(context.Background(), filepath.Join(sc, "build-app")))
+	duBaExpired := int64(diskUsage(context.Background(), filepath.Join(sc, "build-app", "k-app-expired")))
+	duBaOld := int64(diskUsage(context.Background(), filepath.Join(sc, "build-app", "k-app-old")))
+	buildAfterAge := duBuild + duBuildApp - duBaExpired
+	goAfterAge := duGo - int64(entryBlocks(fiGoExp))
 
 	p := ccPruner(t, func(c *Config) {
-		c.BuildHighMark = int64(entryBlocks(fiBuildNew)) + 1
-		c.BuildLowMark = int64(entryBlocks(fiBuildNew))
-		c.GoPathHighMark = int64(entryBlocks(fiGoNew)) + 1
-		c.GoPathLowMark = int64(entryBlocks(fiGoNew))
+		c.BuildHighMark = buildAfterAge - 1
+		c.BuildLowMark = buildAfterAge - duBaOld
+		c.GoPathHighMark = goAfterAge - 1
+		c.GoPathLowMark = goAfterAge - int64(entryBlocks(fiGoOld))
 	})
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
@@ -211,18 +220,22 @@ func TestGoBuildAggregateCapAcrossSiblings(t *testing.T) {
 	duMain := int64(diskUsage(context.Background(), filepath.Join(sc, "go-build")))
 	duLint := int64(diskUsage(context.Background(), filepath.Join(sc, "go-build-lint-ci")))
 	// Set high mark strictly above each individual dir, below their sum.
-	high := max(duMain, duLint) + 1024
+	high := max(duMain, duLint) + 1
 	if high >= duMain+duLint {
 		t.Fatalf("unexpected du setup: main=%d lint=%d", duMain, duLint)
 	}
-	fiOne, err := os.Stat(fMainNew)
+	fiMainOld, err := os.Stat(fMainOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiLintOld, err := os.Stat(fLintOld)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	p := ccPruner(t, func(c *Config) {
 		c.GoBuildHighMark = high
-		c.GoBuildLowMark = int64(entryBlocks(fiOne)) // leaves room for fMainNew only
+		c.GoBuildLowMark = (duMain + duLint) - int64(entryBlocks(fiMainOld)+entryBlocks(fiLintOld))
 	})
 	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
 
@@ -346,7 +359,11 @@ func TestGlobalSafetyCapAndBucketMetrics(t *testing.T) {
 	unknown := ccFile(t, filepath.Join(sc, "future-cache", "blob"), 8*1024, time.Hour)
 
 	totalBefore := int64(diskUsage(context.Background(), sc))
-	fiOne, err := os.Stat(gbNew)
+	fiOld, err := os.Stat(gbOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiLint, err := os.Stat(gbLint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +379,7 @@ func TestGlobalSafetyCapAndBucketMetrics(t *testing.T) {
 		c.GoBuildHighMark = 1 << 30
 		c.GoBuildLowMark = 512 << 20
 		c.GlobalHighMark = totalBefore - 1
-		c.GlobalLowMark = int64(entryBlocks(fiOne)+entryBlocks(fiUnknown)) + 8192
+		c.GlobalLowMark = totalBefore - int64(entryBlocks(fiOld)+entryBlocks(fiLint))
 	})
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
