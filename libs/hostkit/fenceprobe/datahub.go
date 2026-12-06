@@ -71,7 +71,7 @@ func NewDatahubClient(cfg DatahubConfig) (*DatahubClient, error) {
 	return &DatahubClient{
 		baseURL: apiURL,
 		token:   cfg.APIKey,
-		client:  ensureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout),
+		client:  httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
 	}, nil
 }
 
@@ -224,6 +224,7 @@ func tmcServiceIPs(svc map[string]any) []string {
 	for _, key := range []string{"ip", "ip_address", "main_ip", "ipv4", "ipv6", "ips"} {
 		collect(svc[key])
 	}
+	slices.Sort(ips)
 	return ips
 }
 

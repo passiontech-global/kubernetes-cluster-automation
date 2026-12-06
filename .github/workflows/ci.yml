@@ -52,8 +52,9 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          ko_apps=$(git diff --name-only FETCH_HEAD...HEAD \
-            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode ko))
+          (cd libs/hostkit && go build -o "$RUNNER_TEMP/cidetect" ./releaseglob/cmd/cidetect)
+          git diff --name-only FETCH_HEAD...HEAD > "$RUNNER_TEMP/changed-files.txt"
+          ko_apps=$("$RUNNER_TEMP/cidetect" -root . -mode ko < "$RUNNER_TEMP/changed-files.txt")
           nac=false
           wd=false
           if grep -qx 'node-automation-controller' <<< "$ko_apps"; then
@@ -90,13 +91,9 @@ jobs:
         run: ko build --bare --sbom=none --push=false ./cmd/...
 
       - name: Run govulncheck
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "$BASE_REF"
-          affected=$(git diff --name-only FETCH_HEAD...HEAD \
-            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode govulncheck))
+          affected=$("$RUNNER_TEMP/cidetect" -root . -mode govulncheck < "$RUNNER_TEMP/changed-files.txt")
           if [ -z "$affected" ]; then
             echo "No affected Go modules changed; skipping govulncheck."
             exit 0

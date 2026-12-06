@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -776,4 +777,130 @@ func TestPowerUnknownAllowlistsAcrossProviders(t *testing.T) {
 			t.Fatalf("GetPowerStatus(63) = (%q, %v), want PowerOn", st, err)
 		}
 	})
+}
+
+func TestVirtualizorGetPowerStatusByIDAndDeterministicIPs(t *testing.T) {
+	t.Parallel()
+
+	var listCalls atomic.Int32
+	var startCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("act") {
+		case "listvs":
+			listCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vs": map[string]any{
+					"77": map[string]any{
+						"vpsid":    "77",
+						"hostname": "v-sorted",
+						"status":   "1",
+						"ips":      []any{"10.0.0.9", "10.0.0.2"},
+						"ip":       "10.0.0.5",
+					},
+				},
+			})
+		case "start":
+			startCalls.Add(1)
+			switch q.Get("svs") {
+			case "77":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+			case "78":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "0"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "migrating"})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewVirtualizorClient(VirtualizorConfig{APIURL: srv.URL, APIKey: "vk", APIPass: "vp", Insecure: "true"})
+	if err != nil {
+		t.Fatalf("NewVirtualizorClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if _, err := c.GetPowerStatusByID(t.Context(), "  "); err == nil {
+		t.Fatal("expected error for empty ID")
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "77"); err != nil || st != PowerOn {
+		t.Fatalf("GetPowerStatusByID(77) = (%q, %v), want PowerOn", st, err)
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "78"); err != nil || st != PowerOff {
+		t.Fatalf("GetPowerStatusByID(78) = (%q, %v), want PowerOff", st, err)
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "79"); err == nil || st != PowerUnknown {
+		t.Fatalf("GetPowerStatusByID(79) = (%q, %v), want PowerUnknown+err", st, err)
+	}
+	if listCalls.Load() != 0 || startCalls.Load() != 3 {
+		t.Fatalf("expected GetPowerStatusByID to skip listvs: list=%d start=%d", listCalls.Load(), startCalls.Load())
+	}
+
+	list, err := c.ListInstances(t.Context())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListInstances = (%+v, %v)", list, err)
+	}
+	wantIPs := []string{"10.0.0.2", "10.0.0.5", "10.0.0.9"}
+	if !slices.Equal(list[0].IPs, wantIPs) {
+		t.Fatalf("Virtualizor Instance.IPs = %v, want sorted %v", list[0].IPs, wantIPs)
+	}
+}
+
+func TestDatahubDeterministicIPsAndContaboAuthClientReused(t *testing.T) {
+	t.Parallel()
+
+	ips := tmcServiceIPs(map[string]any{
+		"ip":   "10.0.0.9",
+		"ipv4": "10.0.0.2",
+		"ips":  []any{"10.0.0.5", "10.0.0.1"},
+	})
+	wantIPs := []string{"10.0.0.1", "10.0.0.2", "10.0.0.5", "10.0.0.9"}
+	if !slices.Equal(ips, wantIPs) {
+		t.Fatalf("tmcServiceIPs = %v, want sorted %v", ips, wantIPs)
+	}
+
+	var authCalls atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := authCalls.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"tok-` + string(rune('0'+n)) + `"}`))
+	}))
+	defer authSrv.Close()
+
+	c, err := NewContaboClient(ContaboConfig{
+		APIURL:   "https://api.example.com/v1",
+		AuthURL:  authSrv.URL,
+		ClientID: "cid",
+		Username: "u",
+		Password: "p",
+	})
+	if err != nil {
+		t.Fatalf("NewContaboClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if c.authClient == nil {
+		t.Fatal("expected authClient initialized in NewContaboClient")
+	}
+	firstAuthClient := c.authClient
+	if _, err := c.RefreshToken(t.Context(), ""); err != nil {
+		t.Fatalf("first RefreshToken: %v", err)
+	}
+	if _, err := c.RefreshToken(t.Context(), "tok-1"); err != nil {
+		t.Fatalf("second RefreshToken: %v", err)
+	}
+	if c.authClient != firstAuthClient || authCalls.Load() != 2 {
+		t.Fatalf("expected same authClient across 2 fetches (calls=%d)", authCalls.Load())
+	}
+}
+
+func TestParseTimeoutRejectsNonFiniteAndOverflow(t *testing.T) {
+	t.Parallel()
+	const def = 15 * time.Second
+	if got := ParseTimeout("2.5", def); got != 2500*time.Millisecond {
+		t.Fatalf("ParseTimeout(2.5) = %v, want 2.5s", got)
+	}
+	for _, raw := range []string{"", "0", "-1", "NaN", "+Inf", "-Inf", "1e20", "abc"} {
+		if got := ParseTimeout(raw, def); got != def {
+			t.Fatalf("ParseTimeout(%q) = %v, want default %v", raw, got, def)
+		}
+	}
 }

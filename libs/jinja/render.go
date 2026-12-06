@@ -298,7 +298,7 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	if seq.isLiveAlias() {
 		seq.anyVal = slices.Clone(seq.anyVal)
 	}
-	if len(n.conds) > 0 || len(n.names) != 1 {
+	if len(n.conds) > 0 {
 		var kept []any
 		for i := range ln {
 			if err := burnLoopStep(steps); err != nil {

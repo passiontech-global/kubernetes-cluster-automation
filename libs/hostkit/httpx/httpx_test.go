@@ -799,3 +799,65 @@ func TestNewSameOriginClientAndDefaultProbeClient(t *testing.T) {
 		t.Fatalf("cross-origin target received %d hits, want 0", evilHits.Load())
 	}
 }
+
+func TestEnsureSameOriginClient(t *testing.T) {
+	base, err := url.Parse("https://api.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("nil_creates_pooled_same_origin_client", func(t *testing.T) {
+		c := EnsureSameOriginClient(nil, base, 7*time.Second, 6)
+		if c == nil {
+			t.Fatal("EnsureSameOriginClient(nil) returned nil")
+		}
+		if c.Timeout != 7*time.Second {
+			t.Fatalf("Timeout = %v, want 7s", c.Timeout)
+		}
+		tr, ok := c.Transport.(*http.Transport)
+		if !ok || tr.MaxIdleConnsPerHost != 6 {
+			t.Fatalf("Transport = %T (MaxIdleConnsPerHost), want 6", c.Transport)
+		}
+		if c.CheckRedirect == nil {
+			t.Fatal("CheckRedirect is nil, want SameOriginRedirectPolicy")
+		}
+		crossReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://evil.example/steal", nil)
+		if err := c.CheckRedirect(crossReq, nil); err == nil {
+			t.Fatal("CheckRedirect allowed cross-origin redirect")
+		}
+	})
+
+	t.Run("non_nil_without_CheckRedirect_clones_and_preserves_fields", func(t *testing.T) {
+		tr := &http.Transport{MaxIdleConnsPerHost: 12}
+		orig := &http.Client{Timeout: 3 * time.Second, Transport: tr}
+		got := EnsureSameOriginClient(orig, base, 99*time.Second, 4)
+		if got == orig {
+			t.Fatal("expected shallow clone when CheckRedirect is nil")
+		}
+		if orig.CheckRedirect != nil {
+			t.Fatal("original client CheckRedirect mutated")
+		}
+		if got.Timeout != 3*time.Second || got.Transport != tr {
+			t.Fatalf("cloned client lost Timeout/Transport: timeout=%v transport=%p", got.Timeout, got.Transport)
+		}
+		crossReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://evil.example/steal", nil)
+		if err := got.CheckRedirect(crossReq, nil); err == nil {
+			t.Fatal("cloned CheckRedirect allowed cross-origin redirect")
+		}
+	})
+
+	t.Run("non_nil_with_CheckRedirect_returned_unchanged", func(t *testing.T) {
+		sentinelErr := errors.New("custom redirect")
+		orig := &http.Client{
+			Timeout:       4 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return sentinelErr },
+		}
+		got := EnsureSameOriginClient(orig, base, 99*time.Second, 4)
+		if got != orig {
+			t.Fatal("expected original client unchanged when CheckRedirect already set")
+		}
+		if err := got.CheckRedirect(nil, nil); !errors.Is(err, sentinelErr) {
+			t.Fatalf("CheckRedirect err = %v, want sentinel", err)
+		}
+	})
+}

@@ -5,7 +5,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943
 ENV GOWORK=off
 WORKDIR /src
 COPY libs/hostkit/go.* libs/hostkit/
-COPY apps/fence-agents/go.mod apps/fence-agents/go.sum apps/fence-agents/
+COPY apps/fence-agents/go.* apps/fence-agents/
 WORKDIR /src/apps/fence-agents
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \

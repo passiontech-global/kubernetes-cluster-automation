@@ -39,3 +39,5 @@ apps/node-host-agent/scripts/
 apps/node-host-agent/agent
 apps/node-automation-controller/manager
 apps/webhook-dispatcher/dispatcher
+apps/fence-agents/fence-agents
+apps/holmesgpt-bridge/holmesgpt-bridge

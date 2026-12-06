@@ -95,22 +95,14 @@ func (s *virtualizorSession) GetPowerStatus(ctx context.Context, plug string) (f
 	if err != nil {
 		return "", err
 	}
-	res, err := s.send(ctx, map[string]string{
-		"act": "start",
-		"svs": id,
-	})
+	st, err := s.client.GetPowerStatusByID(ctx, id)
 	if err != nil {
-		return "", err
+		if st == "" {
+			return "", err
+		}
+		return toFencingPowerState(st), err
 	}
-	stVal := strings.ToLower(strings.TrimSpace(fenceprobe.AnyToString(res["status"])))
-	switch stVal {
-	case "0", "off", "stopped", "false":
-		return fencing.PowerOff, nil
-	case "1", "on", "running", "true":
-		return fencing.PowerOn, nil
-	default:
-		return fencing.PowerUnknown, fmt.Errorf("unrecognized virtualizor power status %q", stVal)
-	}
+	return toFencingPowerState(st), nil
 }
 
 func (s *virtualizorSession) SetPowerStatus(ctx context.Context, plug, action string) error {

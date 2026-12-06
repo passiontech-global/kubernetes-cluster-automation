@@ -526,6 +526,24 @@ func NewSameOriginClient(base *url.URL, timeout time.Duration, maxIdlePerHost in
 	}
 }
 
+// EnsureSameOriginClient returns an *http.Client enforcing
+// SameOriginRedirectPolicy(base). When hc is nil it constructs one via
+// NewSameOriginClient(base, timeout, maxIdlePerHost). When hc is non-nil
+// and has a nil CheckRedirect it returns a shallow copy of hc with
+// CheckRedirect set to SameOriginRedirectPolicy(base), leaving hc's
+// Transport and Timeout untouched; otherwise hc is returned unchanged.
+func EnsureSameOriginClient(hc *http.Client, base *url.URL, timeout time.Duration, maxIdlePerHost int) *http.Client {
+	if hc == nil {
+		return NewSameOriginClient(base, timeout, maxIdlePerHost)
+	}
+	if hc.CheckRedirect == nil {
+		cloned := *hc
+		cloned.CheckRedirect = SameOriginRedirectPolicy(base)
+		return &cloned
+	}
+	return hc
+}
+
 // PooledTransport returns an *http.Transport cloned from
 // http.DefaultTransport (keeping its dialer, HTTP/2 and 90s
 // IdleConnTimeout defaults) with the per-host idle pool raised to

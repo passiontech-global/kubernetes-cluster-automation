@@ -2,7 +2,6 @@
 package bridge
 
 import (
-	"strconv"
 	"strings"
 	"time"
 
@@ -54,18 +53,17 @@ func ConfigFromEnv() Config {
 	dedupTTLSec := max(0, envx.Int("DEDUP_TTL_SEC", 1800))
 	queueSize := max(1, envx.Int("QUEUE_MAXSIZE", 100))
 
-	parseFloatSec := func(raw string, def float64, floor float64) time.Duration {
-		raw = strings.TrimSpace(raw)
-		val := def
-		if raw != "" {
-			if f, err := strconv.ParseFloat(raw, 64); err == nil {
-				val = f
+	parseFloatSec := func(raw string, def time.Duration, floor time.Duration) time.Duration {
+		d := def
+		if strings.TrimSpace(raw) != "" {
+			if parsed, err := envx.ParseFloatSeconds(raw); err == nil {
+				d = parsed
 			}
 		}
-		if val < floor {
-			val = floor
+		if d < floor {
+			d = floor
 		}
-		return time.Duration(val * float64(time.Second))
+		return d
 	}
 
 	ignored := map[string]bool{
@@ -92,9 +90,9 @@ func ConfigFromEnv() Config {
 		DedupTTL:                 time.Duration(dedupTTLSec) * time.Second,
 		QueueMaxSize:             queueSize,
 		MinInvestigationInterval: parseFloatSec(envx.String("MIN_INVESTIGATION_INTERVAL_SEC", ""), 0, 0),
-		RateLimitCooldown:        parseFloatSec(envx.String("RATE_LIMIT_COOLDOWN_SEC", ""), 120, 0),
+		RateLimitCooldown:        parseFloatSec(envx.String("RATE_LIMIT_COOLDOWN_SEC", ""), 120*time.Second, 0),
 		TelegramMinInterval:      parseFloatSec(envx.String("TELEGRAM_MIN_INTERVAL_SEC", ""), 0, 0),
-		TelegramMaxRetryAfter:    parseFloatSec(envx.String("TELEGRAM_MAX_RETRY_AFTER_SEC", ""), 30, 1),
+		TelegramMaxRetryAfter:    parseFloatSec(envx.String("TELEGRAM_MAX_RETRY_AFTER_SEC", ""), 30*time.Second, time.Second),
 		IgnoredAlertnames:        ignored,
 		MinSeverity:              strings.ToLower(strings.TrimSpace(envx.String("MIN_SEVERITY", ""))),
 	}

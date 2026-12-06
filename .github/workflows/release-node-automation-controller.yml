@@ -64,7 +64,7 @@ jobs:
     uses: ./.github/workflows/release-app.yml
     with:
       app: node-automation-controller
-      # All eight hostkit subpackages the controller consumes, direct
+      # All 10 hostkit subpackages the controller consumes, direct
       # or transitive (envx/nodecond/timex pull logx where they log).
       lib_paths: "libs/hostkit/concourseauth/** libs/hostkit/envx/** libs/hostkit/fenceprobe/** libs/hostkit/httpx/** libs/hostkit/k8sname/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/nodecond/** libs/hostkit/poolx/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"
       version: ${{ inputs.version || '' }}

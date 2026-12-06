@@ -39,7 +39,76 @@ type CooldownSet struct {
 	mu         sync.RWMutex
 	last       map[string]time.Time
 	idx        timeIndex
+	maxAt      time.Time
 	maxEntries int
+}
+
+func updateTimeMaxAt(maxAt *time.Time, prev time.Time, hadPrev bool, at time.Time, m map[string]time.Time) {
+	atWall := at.Round(0)
+	if maxAt.IsZero() || atWall.After(*maxAt) {
+		*maxAt = atWall
+		return
+	}
+	if hadPrev && prev.Round(0).Equal(*maxAt) && atWall.Before(*maxAt) {
+		var newMax time.Time
+		for _, ts := range m {
+			w := ts.Round(0)
+			if newMax.IsZero() || w.After(newMax) {
+				newMax = w
+			}
+		}
+		*maxAt = newMax
+	}
+}
+
+func pruneExpiredTimeMap(m map[string]time.Time, idx *timeIndex, maxAt *time.Time, now time.Time, maxAge time.Duration) (pruned int, empty bool) {
+	now = now.Round(0)
+	for {
+		k, at, ok := idx.peekOldest()
+		if !ok {
+			break
+		}
+		cur, exists := m[k]
+		if !exists {
+			// Discard stale heap entries whose key is no longer in m.
+			idx.popOldest()
+			continue
+		}
+		if !cur.Round(0).Equal(at) {
+			// Resync stale heap timestamp before age check.
+			idx.upsert(k, cur)
+			continue
+		}
+		if now.Sub(at) > maxAge {
+			idx.popOldest()
+			delete(m, k)
+			pruned++
+			continue
+		}
+		break
+	}
+	if !maxAt.IsZero() && now.Sub(*maxAt) < -cooldownFutureSkew {
+		var newMax time.Time
+		for k, ts := range m {
+			at := ts.Round(0)
+			if delta := now.Sub(at); delta > maxAge || delta < -cooldownFutureSkew {
+				delete(m, k)
+				idx.remove(k)
+				pruned++
+				continue
+			}
+			if newMax.IsZero() || at.After(newMax) {
+				newMax = at
+			}
+		}
+		*maxAt = newMax
+	}
+	if len(m) == 0 {
+		idx.clear()
+		*maxAt = time.Time{}
+		return pruned, true
+	}
+	return pruned, false
 }
 
 // SetMaxEntries sets the entry ceiling for c (n < 0 means unlimited;
@@ -60,6 +129,7 @@ func (c *CooldownSet) SetMaxEntries(n int) {
 		if len(c.last) == 0 {
 			c.last = nil
 			c.idx.clear()
+			c.maxAt = time.Time{}
 		}
 	}
 }
@@ -110,6 +180,7 @@ func (c *CooldownSet) CooledDown(key string, cooldown time.Duration, now time.Ti
 	}
 	c.last[key] = now
 	c.idx.upsert(key, now)
+	updateTimeMaxAt(&c.maxAt, last, true, now, c.last)
 	return true
 }
 
@@ -123,7 +194,8 @@ func (c *CooldownSet) Stamp(key string, now time.Time) {
 	if c.last == nil {
 		c.last = map[string]time.Time{}
 	}
-	if _, exists := c.last[key]; !exists {
+	prev, exists := c.last[key]
+	if !exists {
 		if limit := resolveMaxEntries(c.maxEntries); limit > 0 {
 			for len(c.last) >= limit {
 				if k, _, ok := c.idx.popOldest(); ok {
@@ -136,6 +208,7 @@ func (c *CooldownSet) Stamp(key string, now time.Time) {
 	}
 	c.last[key] = now
 	c.idx.upsert(key, now)
+	updateTimeMaxAt(&c.maxAt, prev, exists, now, c.last)
 }
 
 // Forget drops key's stamp — the next CooledDown reads uncooled.
@@ -149,6 +222,7 @@ func (c *CooldownSet) Forget(key string) {
 	if len(c.last) == 0 {
 		c.last = nil
 		c.idx.clear()
+		c.maxAt = time.Time{}
 	}
 }
 
@@ -175,6 +249,7 @@ func (c *CooldownSet) Prune(keep func(key string, last time.Time) bool) int {
 	if len(c.last) == 0 {
 		c.last = nil
 		c.idx.clear()
+		c.maxAt = time.Time{}
 	}
 	return pruned
 }
@@ -203,17 +278,9 @@ func (c *CooldownSet) Entries() map[string]time.Time {
 func (c *CooldownSet) PruneExpired(now time.Time, maxAge time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	pruned := 0
-	for k, last := range c.last {
-		if delta := now.Sub(last); delta > maxAge || delta < -cooldownFutureSkew {
-			delete(c.last, k)
-			c.idx.remove(k)
-			pruned++
-		}
-	}
-	if len(c.last) == 0 {
+	pruned, empty := pruneExpiredTimeMap(c.last, &c.idx, &c.maxAt, now, maxAge)
+	if empty {
 		c.last = nil
-		c.idx.clear()
 	}
 	return pruned
 }
@@ -241,6 +308,7 @@ func (c *CooldownSet) Clear() {
 	defer c.mu.Unlock()
 	c.last = nil
 	c.idx.clear()
+	c.maxAt = time.Time{}
 }
 
 // FirstSeenLedger tracks when each key was first observed — the
@@ -248,6 +316,7 @@ func (c *CooldownSet) Clear() {
 type FirstSeenLedger struct {
 	seen       map[string]time.Time
 	idx        timeIndex
+	maxAt      time.Time
 	maxEntries int
 }
 
@@ -267,6 +336,7 @@ func (l *FirstSeenLedger) SetMaxEntries(n int) {
 		if len(l.seen) == 0 {
 			l.seen = nil
 			l.idx.clear()
+			l.maxAt = time.Time{}
 		}
 	}
 }
@@ -287,6 +357,7 @@ func (l *FirstSeenLedger) Observe(key string, now time.Time) (first time.Time, s
 		if now.Sub(t) < -cooldownFutureSkew {
 			l.seen[key] = now
 			l.idx.upsert(key, now)
+			updateTimeMaxAt(&l.maxAt, t, true, now, l.seen)
 			return now, false
 		}
 		return t, true
@@ -302,6 +373,7 @@ func (l *FirstSeenLedger) Observe(key string, now time.Time) (first time.Time, s
 	}
 	l.seen[key] = now
 	l.idx.upsert(key, now)
+	updateTimeMaxAt(&l.maxAt, time.Time{}, false, now, l.seen)
 	return now, false
 }
 
@@ -333,11 +405,13 @@ func (l *FirstSeenLedger) Seed(key string, first time.Time) {
 		}
 		l.seen[key] = first
 		l.idx.upsert(key, first)
+		updateTimeMaxAt(&l.maxAt, time.Time{}, false, first, l.seen)
 		return
 	}
 	if first.Before(t) {
 		l.seen[key] = first
 		l.idx.upsert(key, first)
+		updateTimeMaxAt(&l.maxAt, t, true, first, l.seen)
 	}
 }
 
@@ -364,6 +438,7 @@ func (l *FirstSeenLedger) Forget(key string) {
 	if len(l.seen) == 0 {
 		l.seen = nil
 		l.idx.clear()
+		l.maxAt = time.Time{}
 	}
 }
 
@@ -376,22 +451,15 @@ func (l *FirstSeenLedger) Len() int {
 func (l *FirstSeenLedger) Clear() {
 	l.seen = nil
 	l.idx.clear()
+	l.maxAt = time.Time{}
 }
 
 // PruneExpired evicts every entry older than maxAge (or further in the
 // future than cooldownFutureSkew) and returns the evicted count.
 func (l *FirstSeenLedger) PruneExpired(now time.Time, maxAge time.Duration) int {
-	pruned := 0
-	for k, first := range l.seen {
-		if delta := now.Sub(first); delta > maxAge || delta < -cooldownFutureSkew {
-			delete(l.seen, k)
-			l.idx.remove(k)
-			pruned++
-		}
-	}
-	if len(l.seen) == 0 {
+	pruned, empty := pruneExpiredTimeMap(l.seen, &l.idx, &l.maxAt, now, maxAge)
+	if empty {
 		l.seen = nil
-		l.idx.clear()
 	}
 	return pruned
 }
@@ -414,6 +482,7 @@ func (l *FirstSeenLedger) Prune(keep func(key string) bool) int {
 	if len(l.seen) == 0 {
 		l.seen = nil
 		l.idx.clear()
+		l.maxAt = time.Time{}
 	}
 	return pruned
 }

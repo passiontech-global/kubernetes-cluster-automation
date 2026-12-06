@@ -733,3 +733,43 @@ func TestFloat64RatioAndKnob(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFloatSeconds(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"0", 0},
+		{"0.0", 0},
+		{" 1.5 ", 1500 * time.Millisecond},
+		{"0.25", 250 * time.Millisecond},
+		{"30", 30 * time.Second},
+	}
+	for _, tc := range valid {
+		got, err := ParseFloatSeconds(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseFloatSeconds(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"-0.1",
+		"-1",
+		"NaN",
+		"nan",
+		"+Inf",
+		"-Inf",
+		"Inf",
+		"abc",
+		"1e20",
+		"9223372037",
+		"9223372036.854776",
+	}
+	for _, raw := range invalid {
+		if got, err := ParseFloatSeconds(raw); err == nil {
+			t.Fatalf("ParseFloatSeconds(%q) = (%v, nil), want error", raw, got)
+		}
+	}
+}

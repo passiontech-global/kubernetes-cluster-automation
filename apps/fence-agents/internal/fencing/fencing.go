@@ -12,10 +12,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // Exit codes matching ClusterLabs fence-agents fencing.py.
@@ -230,11 +230,11 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		if raw == "" {
 			return time.Duration(def) * time.Second, nil
 		}
-		f, err := strconv.ParseFloat(raw, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f*float64(time.Second) > float64(math.MaxInt64) {
+		d, err := envx.ParseFloatSeconds(raw)
+		if err != nil {
 			return 0, fmt.Errorf("invalid duration for --%s: %q", key, raw)
 		}
-		return time.Duration(f * float64(time.Second)), nil
+		return d, nil
 	}
 	shellTimeout, err := parseSec("shell-timeout", 20)
 	if err != nil {

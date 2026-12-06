@@ -2066,3 +2066,42 @@ func TestProcessJobShutdownCancelDeliversFallbackAndRollsBackSleepCancel(t *test
 		t.Fatalf("expected mid-delivery cancel to complete Telegram RCA under grace timeout, got %d", tgRCADelivered.Load())
 	}
 }
+
+func TestConfigFromEnvFloatSecondsRejectsNonFiniteAndOverflow(t *testing.T) {
+	for _, bad := range []string{"NaN", "+Inf", "-Inf", "-5", "1e20", "not-a-num"} {
+		t.Setenv("MIN_INVESTIGATION_INTERVAL_SEC", bad)
+		t.Setenv("RATE_LIMIT_COOLDOWN_SEC", bad)
+		t.Setenv("TELEGRAM_MIN_INTERVAL_SEC", bad)
+		t.Setenv("TELEGRAM_MAX_RETRY_AFTER_SEC", bad)
+		cfg := ConfigFromEnv()
+		if cfg.MinInvestigationInterval != 0 ||
+			cfg.RateLimitCooldown != 120*time.Second ||
+			cfg.TelegramMinInterval != 0 ||
+			cfg.TelegramMaxRetryAfter != 30*time.Second {
+			t.Fatalf("bad=%q produced unexpected durations: %+v", bad, cfg)
+		}
+	}
+
+	t.Setenv("MIN_INVESTIGATION_INTERVAL_SEC", "1.5")
+	t.Setenv("RATE_LIMIT_COOLDOWN_SEC", "45.5")
+	t.Setenv("TELEGRAM_MIN_INTERVAL_SEC", "0.25")
+	t.Setenv("TELEGRAM_MAX_RETRY_AFTER_SEC", "0.1")
+	cfg := ConfigFromEnv()
+	if cfg.MinInvestigationInterval != 1500*time.Millisecond ||
+		cfg.RateLimitCooldown != 45500*time.Millisecond ||
+		cfg.TelegramMinInterval != 250*time.Millisecond ||
+		cfg.TelegramMaxRetryAfter != time.Second {
+		t.Fatalf("valid float seconds produced unexpected durations: %+v", cfg)
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	for _, bad := range []string{"NaN", "+Inf", "-1", "1e20"} {
+		h := http.Header{"Retry-After": []string{bad}}
+		if got := parseRetryAfterHeader(h, now); got != 0 {
+			t.Fatalf("parseRetryAfterHeader(%q) = %v, want 0", bad, got)
+		}
+	}
+	if got := parseRetryAfterHeader(http.Header{"Retry-After": []string{"2.5"}}, now); got != 2500*time.Millisecond {
+		t.Fatalf("parseRetryAfterHeader(2.5) = %v, want 2.5s", got)
+	}
+}

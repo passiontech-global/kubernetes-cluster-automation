@@ -83,7 +83,7 @@ func NewVirtualizorClient(cfg VirtualizorConfig) (*VirtualizorClient, error) {
 			CheckRedirect: httpx.SameOriginRedirectPolicy(parsed),
 		}
 	} else {
-		client = ensureSameOriginClient(cfg.HTTPClient, parsed, timeout)
+		client = httpx.EnsureSameOriginClient(cfg.HTTPClient, parsed, timeout, 4)
 	}
 
 	return &VirtualizorClient{
@@ -240,6 +240,7 @@ func virtVPSIPs(vps map[string]any) []string {
 	}
 	collect(vps["ips"])
 	collect(vps["ip"])
+	slices.Sort(ips)
 	return ips
 }
 
@@ -323,17 +324,16 @@ func (c *VirtualizorClient) ResolveInstance(ctx context.Context, plug string) (I
 	return matches[0], nil
 }
 
-// GetPowerStatus queries the live power state of the VPS identified by plug
-// using Virtualizor's read-only act=start (without do=1) status probe and an
-// explicit fail-closed allowlist.
-func (c *VirtualizorClient) GetPowerStatus(ctx context.Context, plug string) (PowerState, error) {
-	inst, err := c.ResolveInstance(ctx, plug)
-	if err != nil {
-		return "", err
+// GetPowerStatusByID queries the live power state of the VPS identified by
+// its resolved ID using Virtualizor's read-only act=start (without do=1) status
+// probe and an explicit fail-closed allowlist.
+func (c *VirtualizorClient) GetPowerStatusByID(ctx context.Context, id string) (PowerState, error) {
+	if strings.TrimSpace(id) == "" {
+		return "", errors.New("vps id is required")
 	}
 	res, err := c.get(ctx, map[string]string{
 		"act": "start",
-		"svs": inst.ID,
+		"svs": id,
 	})
 	if err != nil {
 		return "", err
@@ -343,4 +343,15 @@ func (c *VirtualizorClient) GetPowerStatus(ctx context.Context, plug string) (Po
 		return PowerUnknown, fmt.Errorf("unrecognized virtualizor power status %q", strings.ToLower(strings.TrimSpace(AnyToString(res["status"]))))
 	}
 	return st, nil
+}
+
+// GetPowerStatus queries the live power state of the VPS identified by plug
+// using Virtualizor's read-only act=start (without do=1) status probe and an
+// explicit fail-closed allowlist.
+func (c *VirtualizorClient) GetPowerStatus(ctx context.Context, plug string) (PowerState, error) {
+	inst, err := c.ResolveInstance(ctx, plug)
+	if err != nil {
+		return "", err
+	}
+	return c.GetPowerStatusByID(ctx, inst.ID)
 }

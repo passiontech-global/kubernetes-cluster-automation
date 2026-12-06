@@ -188,7 +188,8 @@ func appendUniqueInt64s(out []any, seen *int64Seen, sv seqView, extraCap int, fi
 		return out, nil
 	}
 	for i, it := range sv.anyVal {
-		if seen.add(it.(int64)) {
+		val, _ := asPlainInt64(it)
+		if seen.add(val) {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
 			}
@@ -320,7 +321,8 @@ func diffInt64Seq(items, excl seqView, elems *int) (*List, error) {
 		}
 	} else {
 		for _, e := range excl.anyVal {
-			drop.add(e.(int64))
+			val, _ := asPlainInt64(e)
+			drop.add(val)
 		}
 	}
 	var out []any
@@ -341,7 +343,8 @@ func diffInt64Seq(items, excl seqView, elems *int) (*List, error) {
 		return &List{out}, nil
 	}
 	for i, it := range items.anyVal {
-		if !drop.has(it.(int64)) {
+		val, _ := asPlainInt64(it)
+		if !drop.has(val) {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
 			}
@@ -533,15 +536,35 @@ func seqAllInt64s(sv seqView) bool {
 	return allPlain[int64](sv.anyVal)
 }
 
-// allPlain reports whether every element is exactly T (string or int64) —
-// the gate for the O(N) hash-set dedupe fast paths. Any other type
-// (named string, float64, bool, uint64) disqualifies the input so
-// membership keeps running through deepEq (1 == 1.0 still dedupes).
+func asPlainInt64(v any) (int64, bool) {
+	switch t := v.(type) {
+	case int64:
+		return t, true
+	case int:
+		return int64(t), true
+	default:
+		return 0, false
+	}
+}
+
+// allPlain reports whether every element is exactly T (string or int64,
+// normalizing Go int to int64 on the int64 path) — the gate for the O(N)
+// hash-set dedupe fast paths. Any other type (named string, float64, bool,
+// uint64) disqualifies the input so membership keeps running through deepEq
+// (1 == 1.0 still dedupes).
 func allPlain[T string | int64](items []any) bool {
+	var zero T
+	_, wantInt64 := any(zero).(int64)
 	for _, it := range items {
-		if _, ok := it.(T); !ok {
-			return false
+		if _, ok := it.(T); ok {
+			continue
 		}
+		if wantInt64 {
+			if _, ok := it.(int); ok {
+				continue
+			}
+		}
+		return false
 	}
 	return true
 }

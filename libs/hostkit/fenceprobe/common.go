@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -131,13 +132,10 @@ func SliceContains(sl []string, target string) bool {
 }
 
 // ParseTimeout parses a floating-point second string, falling back to def when
-// raw is empty or non-positive/unparseable.
+// raw is empty or non-positive/unparseable/non-finite/overflowing.
 func ParseTimeout(raw string, def time.Duration) time.Duration {
-	if raw == "" {
-		return def
-	}
-	if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 {
-		return time.Duration(f * float64(time.Second))
+	if d, err := envx.ParseFloatSeconds(raw); err == nil && d > 0 {
+		return d
 	}
 	return def
 }
@@ -267,18 +265,6 @@ func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {
 		return nil, "", fmt.Errorf("fenceprobe: invalid %s %q: scheme and host required", fieldName, raw)
 	}
 	return u, trimmed, nil
-}
-
-func ensureSameOriginClient(hc *http.Client, base *url.URL, timeout time.Duration) *http.Client {
-	if hc == nil {
-		return httpx.NewSameOriginClient(base, timeout, 4)
-	}
-	if hc.CheckRedirect == nil {
-		cloned := *hc
-		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(base)
-		return &cloned
-	}
-	return hc
 }
 
 func appendUniqueNonEmpty(dst []string, vals ...string) []string {

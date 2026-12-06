@@ -434,3 +434,57 @@ func TestSeqAllInt64sEmptyStringSlice(t *testing.T) {
 		t.Fatalf("union on empty []string{} = %q, want %q", got, "[]|[1,2]")
 	}
 }
+
+func TestAllPlainIntNormalizedAndForUnpackLoopVars(t *testing.T) {
+	// Plain Go int values inside []any must hit the O(N) int64 fast path without
+	// panicking, while mixed int+float64 still falls back to deepEq (1 == 1.0).
+	svInts := seqView{kind: seqAny, anyVal: []any{1, int64(2), 1}}
+	if !seqAllInt64s(svInts) {
+		t.Fatal("seqAllInt64s([]any{1, int64(2), 1}) = false, want true")
+	}
+	if seqAllInt64s(seqView{kind: seqAny, anyVal: []any{1, 1.0}}) {
+		t.Fatal("seqAllInt64s([]any{1, 1.0}) = true, want false")
+	}
+	got, err := renderBounded(t,
+		`{{ a | unique | to_json }}|{{ a | difference(b) | to_json }}|{{ a | union(b) | to_json }}|{{ a | select('in', b) | to_json }}|{{ a | reject('in', b) | to_json }}`,
+		map[string]any{
+			"a": []any{1, 2, 1, int64(3)},
+			"b": []any{2, int64(4)},
+		},
+	)
+	if err != nil {
+		t.Fatalf("int seq filters failed: %v", err)
+	}
+	if want := "[1,2,3]|[1,1,3]|[1,2,3,4]|[2]|[1,1,3]"; got != want {
+		t.Fatalf("int seq filters = %q, want %q", got, want)
+	}
+
+	// Unpack loop without `if` condition skips pre-pass while preserving loop.* semantics;
+	// unpack loop with `if` condition runs pre-pass so loop.length/last/revindex reflect filtered items.
+	loopOut, err := renderBounded(t,
+		`{% for k, v in pairs %}{{ k }}={{ v }}({{ loop.index }}/{{ loop.length }}:{{ loop.revindex }}:{{ loop.last }});{% endfor %}|{% for k, v in pairs if v > 1 %}{{ k }}={{ v }}({{ loop.index }}/{{ loop.length }}:{{ loop.revindex }}:{{ loop.last }});{% endfor %}`,
+		map[string]any{
+			"pairs": []any{[]any{"a", 1}, []any{"b", 2}, []any{"c", 3}},
+		},
+	)
+	if err != nil {
+		t.Fatalf("for unpack loop failed: %v", err)
+	}
+	wantLoop := "a=1(1/3:3:False);b=2(2/3:2:False);c=3(3/3:1:True);|b=2(1/2:2:False);c=3(2/2:1:True);"
+	if loopOut != wantLoop {
+		t.Fatalf("for unpack loop = %q, want %q", loopOut, wantLoop)
+	}
+
+	// Verify |sort neither mutates its input nor breaks stability after removing extra copy.
+	orig := []any{map[string]any{"k": 2, "id": "a"}, map[string]any{"k": 1, "id": "b"}, map[string]any{"k": 2, "id": "c"}}
+	sortOut, err := renderBounded(t, `{{ items | sort(attribute='k') | map(attribute='id') | join(',') }}`, map[string]any{"items": orig})
+	if err != nil {
+		t.Fatalf("sort failed: %v", err)
+	}
+	if sortOut != "b,a,c" {
+		t.Fatalf("sort = %q, want b,a,c", sortOut)
+	}
+	if orig[0].(map[string]any)["id"] != "a" || orig[1].(map[string]any)["id"] != "b" {
+		t.Fatalf("sort mutated caller slice: %+v", orig)
+	}
+}

@@ -148,14 +148,7 @@ func NewTokenSource(cfg Config) *TokenSource {
 		}
 		parsedBase = u
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = httpx.NewSameOriginClient(parsedBase, defaultHTTPClientTimeout, 4)
-	} else if hc.CheckRedirect == nil {
-		cloned := *hc
-		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(parsedBase)
-		hc = &cloned
-	}
+	hc := httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedBase, defaultHTTPClientTimeout, 4)
 	return &TokenSource{
 		client:      hc,
 		baseURL:     base,

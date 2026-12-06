@@ -123,24 +123,13 @@ tasks:
     # Builds and pushes directly via docker buildx --push (avoiding
     # --load into the local daemon followed by a separate docker push).
     # Login is the caller's job; this task never authenticates itself.
-    script: |
-      set -eu
-      : "${KO_DOCKER_REPO:?KO_DOCKER_REPO unset}"
-      args=""
-      for t in $(echo "${TAGS:-latest}" | tr ',' ' '); do
-        args="$args -t ${KO_DOCKER_REPO}:$t"
-      done
-      cache_args=""
-      if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
-         { [ -n "${ACTIONS_CACHE_URL:-}" ] || [ -n "${ACTIONS_RESULTS_URL:-}" ]; }; then
-        cache_args="--cache-from type=gha,scope=node-host-agent --cache-to type=gha,scope=node-host-agent,mode=max,ignore-error=true"
-      fi
-      docker buildx build --push $cache_args --build-arg "VERSION=${VERSION:-dev}" $args -f "$PWD/Dockerfile" "$PWD/../.."
+    script: '../../scripts/docker-buildx-push.sh node-host-agent'
     toolchains: 'system'
     inputs:
       - '$VERSION'
       - '$TAGS'
       - '$KO_DOCKER_REPO'
+      - '/scripts/docker-buildx-push.sh'
       - 'cmd/**/*.go'
       - 'internal/**/*.go'
       - '!**/*_test.go'

@@ -85,19 +85,14 @@ func NewContaboClient(cfg ContaboConfig) (*ContaboClient, error) {
 		"password":      {cfg.Password},
 	}.Encode()
 
-	var authClient *http.Client
-	if cfg.AuthClient != nil {
-		authClient = ensureSameOriginClient(cfg.AuthClient, parsedAuth, timeout)
-	}
-
 	return &ContaboClient{
 		baseURL:    apiURL,
 		authURL:    authURL,
 		parsedAuth: parsedAuth,
 		timeout:    timeout,
 		formBody:   form,
-		client:     ensureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout),
-		authClient: authClient,
+		client:     httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
+		authClient: httpx.EnsureSameOriginClient(cfg.AuthClient, parsedAuth, timeout, 2),
 	}, nil
 }
 
@@ -154,10 +149,6 @@ func (c *ContaboClient) RefreshToken(ctx context.Context, staleToken string) (st
 
 func (c *ContaboClient) fetchToken(ctx context.Context) (string, error) {
 	hc := c.authClient
-	if hc == nil {
-		hc = httpx.NewSameOriginClient(c.parsedAuth, c.timeout, 2)
-		defer hc.CloseIdleConnections()
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.authURL, strings.NewReader(c.formBody))
 	if err != nil {
 		return "", httpx.StripURLError(err)
