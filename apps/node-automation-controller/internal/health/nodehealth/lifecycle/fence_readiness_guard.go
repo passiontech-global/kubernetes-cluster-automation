@@ -475,9 +475,12 @@ func normalizeIPString(raw string) string {
 		return ""
 	}
 	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		return addr.String()
+		return addr.Unmap().String()
 	}
-	return trimmed
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+		return pfx.Addr().Unmap().String()
+	}
+	return ""
 }
 
 func classifyFenceError(err error) string {

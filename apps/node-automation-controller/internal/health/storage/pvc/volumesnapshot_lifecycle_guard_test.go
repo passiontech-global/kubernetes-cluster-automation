@@ -815,8 +815,43 @@ func TestVolumeSnapshotLifecycleG9OrphanRetainObserveOnly(t *testing.T) {
 
 	pol.ShutdownEscalation(context.Background())
 	escMu.Lock()
-	defer escMu.Unlock()
 	if len(escEvts) != 1 || escEvts[0].TargetName != "vsc-orphan-retain" {
+		escMu.Unlock()
 		t.Fatalf("expected 1 escalation for vsc-orphan-retain, got %+v", escEvts)
+	}
+	escMu.Unlock()
+
+	// Sweep 3 at +26h with 403 on volumesnapshotcontents: carries gauge=1 AND Pass=false, Infra=nil!
+	dyn403 := probetest.OpDyn()
+	dyn403.PrependReactor("list", "volumesnapshotcontents", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshotcontents"}, "", context.DeadlineExceeded)
+	})
+	chk.(*volumeSnapshotLifecycleGuardCheck).Deps.Dyn = dyn403
+	probetest.FreezeNow(d, base.Add(26*time.Hour))
+	res403 := probetest.Drive(t, t.Context(), d, chk)
+	if res403.Pass || res403.Infra != nil {
+		t.Fatalf("403 with held orphan Retain VSC must return Pass=false Infra=nil, got %+v", res403)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-orphan-retain", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap",
+	}); !ok || v != 1 {
+		t.Fatalf("403 carry orphan Retain gauge = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Sweep 4 at +27h with 404 CRD-absent: prunes orphanRetainSeen & deletes stale gauge (Pass=true)!
+	dyn404 := probetest.OpDyn()
+	dyn404.PrependReactor("list", "volumesnapshotcontents", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshotcontents"}, "")
+	})
+	chk.(*volumeSnapshotLifecycleGuardCheck).Deps.Dyn = dyn404
+	probetest.FreezeNow(d, base.Add(27*time.Hour))
+	res404 := probetest.Drive(t, t.Context(), d, chk)
+	if !res404.Pass || res404.Infra != nil {
+		t.Fatalf("404 CRD-absent must pass cleanly and prune orphan Retain gauge, got %+v", res404)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-orphan-retain", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap",
+	}); ok {
+		t.Fatal("404 CRD-absent must prune stale orphan Retain gauge")
 	}
 }

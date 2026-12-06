@@ -433,11 +433,11 @@ func (p *coreDNSUpstreamCheck) auditHeadlessServiceFanout(
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("headless service fan-out audit skipped (403)", "error", err)
-			headlessRep.CarryLedger(&p.headlessEmitted, "services forbidden (403)")
+			headlessRep.CarryLedgerTo(&p.headlessEmitted, "services forbidden (403)", summaryRep, nil)
 			return
 		}
 		summaryRep.InfraErr(fmt.Errorf("list services for headless fanout: %w", err))
-		headlessRep.CarryLedger(&p.headlessEmitted, "services list error")
+		headlessRep.CarryLedgerTo(&p.headlessEmitted, "services list error", summaryRep, nil)
 		return
 	}
 
@@ -460,11 +460,11 @@ func (p *coreDNSUpstreamCheck) auditHeadlessServiceFanout(
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("headless service fan-out endpointslice audit skipped (403)", "error", err)
-			headlessRep.CarryLedger(&p.headlessEmitted, "endpointslices forbidden (403)")
+			headlessRep.CarryLedgerTo(&p.headlessEmitted, "endpointslices forbidden (403)", summaryRep, nil)
 			return
 		}
 		summaryRep.InfraErr(fmt.Errorf("list endpointslices for headless fanout: %w", err))
-		headlessRep.CarryLedger(&p.headlessEmitted, "endpointslices list error")
+		headlessRep.CarryLedgerTo(&p.headlessEmitted, "endpointslices list error", summaryRep, nil)
 		return
 	}
 

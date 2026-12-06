@@ -471,12 +471,15 @@ func TestFenceReadinessGuardTemplateAmbiguousAndEscalation(t *testing.T) {
 	if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/dh-a", "worker-1", "datahub", fenceReasonTemplateAmbiguous)); got != 1 {
 		t.Fatalf("template_ambiguous gauge = %v, want 1", got)
 	}
+	// Repeat sweep 10m later -> immediate-escalation cooldown dedup emits no duplicate.
+	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	pol.ShutdownEscalation(context.Background())
 
 	escMu.Lock()
 	defer escMu.Unlock()
 	if len(*escEvts) != 1 || (*escEvts)[0].GuardrailReason != fenceReasonTemplateAmbiguous {
-		t.Fatalf("expected 1 template_ambiguous escalation, got %+v", *escEvts)
+		t.Fatalf("expected 1 deduplicated template_ambiguous escalation, got %+v", *escEvts)
 	}
 }
 
@@ -490,12 +493,18 @@ func TestFenceReadinessGuardIPDrift(t *testing.T) {
 	}
 	wOK := makeWorkerWithReady("worker-ok", true, nil)
 	wOK.Status.Addresses = []corev1.NodeAddress{
-		{Type: corev1.NodeInternalIP, Address: "198.51.100.30"},
+		{Type: corev1.NodeInternalIP, Address: "::ffff:198.51.100.30"},
+		{Type: corev1.NodeExternalIP, Address: "2001:db8::42"},
+	}
+	wEmpty := makeWorkerWithReady("worker-empty", true, nil)
+	wEmpty.Status.Addresses = []corev1.NodeAddress{
+		{Type: corev1.NodeInternalIP, Address: "198.51.100.40"},
 	}
 
 	cs := fake.NewSimpleClientset(
 		wDrift,
 		wOK,
+		wEmpty,
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "medik8s", Name: "virt-creds"},
 			Data: map[string][]byte{
@@ -507,7 +516,7 @@ func TestFenceReadinessGuardIPDrift(t *testing.T) {
 	)
 	tmpl := makeFARTemplate("medik8s", "virt-tmpl", "fence_virtualizor", "virt-creds",
 		map[string]any{},
-		map[string]any{"worker-drift": "vps-drift", "worker-ok": "vps-ok"},
+		map[string]any{"worker-drift": "vps-drift", "worker-ok": "vps-ok", "worker-empty": "vps-empty"},
 		nil,
 	)
 	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
@@ -518,8 +527,9 @@ func TestFenceReadinessGuardIPDrift(t *testing.T) {
 		newLister: func(string, map[string]string) (fenceprobe.StatusLister, error) {
 			return &stubFenceLister{
 				instances: []fenceprobe.Instance{
-					{ID: "vps-drift", Names: []string{"worker-drift"}, IPs: []string{"198.51.100.20"}},
-					{ID: "vps-ok", Names: []string{"worker-ok"}, IPs: []string{"198.51.100.30"}},
+					{ID: "vps-drift", Names: []string{"worker-drift"}, IPs: []string{"198.51.100.20/32"}},
+					{ID: "vps-ok", Names: []string{"worker-ok"}, IPs: []string{"198.51.100.30/32", "2001:0db8::42/64"}},
+					{ID: "vps-empty", Names: []string{"worker-empty"}, IPs: nil},
 				},
 			}, nil
 		},
@@ -535,9 +545,14 @@ func TestFenceReadinessGuardIPDrift(t *testing.T) {
 	if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/virt-tmpl", "worker-drift", "virtualizor", fenceReasonIPDrift)); got != 1 {
 		t.Fatalf("ip_drift gauge for worker-drift = %v, want 1", got)
 	}
-	if m := probetest.FindMetric(t, "node_automation_fence_readiness_unhealthy", map[string]string{
-		"template": "medik8s/virt-tmpl", "node": "worker-ok",
-	}); m != nil {
-		t.Fatal("worker-ok matching provider IP must not emit unhealthy gauge")
+	for _, healthyNode := range []string{"worker-ok", "worker-empty"} {
+		if m := probetest.FindMetric(t, "node_automation_fence_readiness_unhealthy", map[string]string{
+			"template": "medik8s/virt-tmpl",
+			"node":     healthyNode,
+			"provider": "virtualizor",
+			"reason":   fenceReasonIPDrift,
+		}); m != nil {
+			t.Fatalf("%s must not emit ip_drift unhealthy gauge, got %v", healthyNode, m)
+		}
 	}
 }

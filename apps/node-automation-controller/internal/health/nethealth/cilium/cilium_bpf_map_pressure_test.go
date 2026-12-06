@@ -443,4 +443,27 @@ func TestCiliumBPFMapPressureCTFlushBlockedByFleetHealthPartitionDryRunAndMainte
 		cs := fake.NewSimpleClientset(objs...)
 		driveTwoSweeps(t, cs, heal.NewPolicy())
 	})
+
+	// 5. Non-CT maps sharing "ct" substring (e.g. cilium_act / redirect): ignored for CT flush.
+	t.Run("non_ct_map_ignored", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w1", "map_name": "cilium_act"}, Value: 0.98},
+				{Labels: map[string]string{"node": "w1", "map_name": "redirect_map"}, Value: 0.99},
+			}
+		})
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		chk := NewCiliumBPFMapPressureCheck(d)
+		for step := range 3 {
+			probetest.FreezeNow(d, base.Add(time.Duration(step)*5*time.Minute))
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if n.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" {
+			t.Fatalf("non-CT maps cilium_act/redirect_map must not trigger CT flush, got %q", n.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+		}
+	})
 }

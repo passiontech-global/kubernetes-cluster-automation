@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -58,6 +59,7 @@ type walGuardSweep struct {
 	promVolumeDegraded bool
 	promXIDDegraded    bool
 	promIdleTxDegraded bool
+	cnpgForbidden      bool
 }
 
 func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
@@ -94,6 +96,12 @@ func (s *walGuardSweep) scanCRConditions(ctx context.Context) (
 		items, err := s.p.AllUnstructured(ctx, rk.gvr)
 		switch {
 		case kube.IsCRDAbsent(err):
+			continue
+		case apierrors.IsForbidden(err):
+			s.log.V(1).Info("postgres cr list skipped (403)", "resource", rk.gvr.Resource, "error", err)
+			if rk.gvr == k8smeta.GVRCNPGCluster {
+				s.cnpgForbidden = true
+			}
 			continue
 		case err != nil:
 			return nil, fmt.Errorf("list %s: %w", rk.gvr.Resource, err)

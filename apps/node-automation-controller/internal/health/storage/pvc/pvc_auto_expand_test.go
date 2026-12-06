@@ -839,13 +839,16 @@ func TestPVCAutoExpandPostgresWAL80PercentIncludingKMC(t *testing.T) {
 	kmcWAL := makeBoundPVC("kmc-prod", "kine-pg-1-wal", "fast-csi", "10Gi", "10Gi", nil)
 	kmcWAL.Labels = map[string]string{"cnpg.io/cluster": "kine-pg"}
 	regularPVC := makeBoundPVC("apps", "web-data", "fast-csi", "10Gi", "10Gi", nil)
+	walletPVC := makeBoundPVC("apps", "wallet-1", "fast-csi", "10Gi", "10Gi", nil)
+	walletPVC.Labels = map[string]string{"cnpg.io/cluster": "wallet"}
 
-	cs := fake.NewSimpleClientset(sc, appWAL, kmcWAL, regularPVC)
+	cs := fake.NewSimpleClientset(sc, appWAL, kmcWAL, regularPVC, walletPVC)
 	// 0.18 free ratio = 82% utilization (>=80% pg_wal threshold, <85% regular PVC threshold).
 	srv := mockPromLowFreeServer(t,
 		[3]string{"apps", "pg-main-1-wal", "0.18"},
 		[3]string{"kmc-prod", "kine-pg-1-wal", "0.18"},
 		[3]string{"apps", "web-data", "0.18"},
+		[3]string{"apps", "wallet-1", "0.18"},
 	)
 	p := pvcAutoExpandProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
@@ -877,5 +880,9 @@ func TestPVCAutoExpandPostgresWAL80PercentIncludingKMC(t *testing.T) {
 	gotRegular, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "web-data", metav1.GetOptions{})
 	if gotRegular.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
 		t.Fatalf("non-WAL PVC at 82%% (<85%% threshold) must NOT expand, got %s", gotRegular.Spec.Resources.Requests.Storage().String())
+	}
+	gotWallet, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "wallet-1", metav1.GetOptions{})
+	if gotWallet.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
+		t.Fatalf("CNPG data PVC named wallet-1 must NOT be mistaken for pg_wal at 82%%, got %s", gotWallet.Spec.Resources.Requests.Storage().String())
 	}
 }

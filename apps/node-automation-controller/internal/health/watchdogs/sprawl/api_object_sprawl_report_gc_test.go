@@ -984,9 +984,34 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 
 		pol.ShutdownEscalation(context.Background())
 		escMu.Lock()
-		defer escMu.Unlock()
 		if len(escEvts) != 1 || escEvts[0].GuardrailReason != "kine_crd_openapi_budget_exceeded" {
+			escMu.Unlock()
 			t.Fatalf("expected 1 Tier 1 escalation, got %+v", escEvts)
+		}
+		escMu.Unlock()
+
+		// Subsequent sweep with 403 Forbidden on CRD list preserves count/totalBytes and carries group/budget alerts!
+		dyn403 := sprawlDyn().(*dynamicfake.FakeDynamicClient)
+		dyn403.PrependReactor("list", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "", errors.New("rbac pending"))
+		})
+		chk.Deps.Dyn = dyn403
+		probetest.FreezeNow(d, base.Add(35*time.Minute))
+		res403 := probetest.Drive(t, t.Context(), d, chk)
+		if res403.Pass || res403.Infra != nil {
+			t.Fatalf("CRD 403 with held budget alert must preserve Pass=false Infra=nil, got %+v", res403)
+		}
+		if got := ptestutil.ToFloat64(kineCRDCountGauge); got != 3 {
+			t.Fatalf("CRD 403 must not wipe kine_crd_count to 0, got %v", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDTotalBytesGauge); got != 11500 {
+			t.Fatalf("CRD 403 must not wipe kine_crd_total_bytes to 0, got %v", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDGroupBytesGauge.WithLabelValues("example.io")); got != 9000 {
+			t.Fatalf("CRD 403 must carry example.io group bytes, got %v", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier1_crd_budget")); got != 1 {
+			t.Fatalf("CRD 403 must carry tier1_crd_budget, got %v", got)
 		}
 	})
 
@@ -1067,9 +1092,39 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		}
 		pol.ShutdownEscalation(context.Background())
 		escMu.Lock()
-		defer escMu.Unlock()
 		if len(escEvts) != 1 || escEvts[0].GuardrailReason != "kine_apiserver_rss_crd_correlation" {
+			escMu.Unlock()
 			t.Fatalf("expected 1 Tier 2 escalation, got %+v", escEvts)
+		}
+		escMu.Unlock()
+
+		// Next sweep with container_memory_rss Prom error carries tier2_apiserver_rss=1 instead of wiping!
+		promRSSErr, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "apiserver_request_total") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+		promRSSErr.Close() // closed server causes PromQuery error cleanly
+		promWithRSSErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, "apiserver_request_total") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"1"]}]}}`))
+				return
+			}
+			http.Error(w, "prom rss timeout", http.StatusInternalServerError)
+		}))
+		defer promWithRSSErr.Close()
+		chkTier2.Deps.Cfg.HTTPContent.URL = promWithRSSErr.URL
+		chkTier2.Deps.HTTPClient = promWithRSSErr.Client()
+		probetest.FreezeNow(dTier2, base.Add(35*time.Minute))
+		resCarry := probetest.Drive(t, t.Context(), dTier2, chkTier2)
+		if resCarry.Pass || resCarry.Infra != nil {
+			t.Fatalf("Tier 2 Prom RSS error must carry tier2_apiserver_rss keeping Pass=false Infra=nil, got %+v", resCarry)
+		}
+		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier2_apiserver_rss")); got != 1 {
+			t.Fatalf("tier2_apiserver_rss carry gauge = %v, want 1", got)
 		}
 	})
 }

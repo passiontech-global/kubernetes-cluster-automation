@@ -223,6 +223,9 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 		cfg := &items[i]
 		node := cfg.GetName()
 		nodeDownSince := ciliumBGPNodeConditionDownSince(cfg)
+		if !nodeDownSince.IsZero() || ciliumBGPNodeHasDownCondition(cfg) {
+			downNodes[node] = true
+		}
 		instances, ok := k8smeta.NestedSlice(cfg.Object, "status", "bgpInstances")
 		if !ok {
 			continue
@@ -397,6 +400,11 @@ func carryPolicyByKind(rep, summaryRep *probefw.SweepReport, ledger *state.Gauge
 	rep.CarryLedgerTo(ledger, kind+" list skipped", summaryRep, func(_ string, lv []string) bool {
 		return len(lv) >= 1 && lv[0] == kind
 	})
+}
+
+func ciliumBGPNodeHasDownCondition(cfg *unstructured.Unstructured) bool {
+	cond, ok := k8smeta.ConditionOf(cfg.Object, "BGPPeerDown")
+	return ok && strings.EqualFold(cond.Status, "True")
 }
 
 func ciliumBGPNodeConditionDownSince(cfg *unstructured.Unstructured) time.Time {

@@ -687,6 +687,40 @@ func TestPVCResizeStallCNPGPrimaryRecycleGatesAndBreaker(t *testing.T) {
 		if _, err := csMaint.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
 			t.Fatalf("maintenance hold must preserve CNPG primary pod, got err=%v", err)
 		}
+
+		// ScopeAny: cordoned standby node (different from primary pod's node) also blocks primary recycle!
+		nodeStandbyCordoned := nodeCordoned.DeepCopy()
+		nodeStandbyCordoned.Name = "standby-node"
+		podOnW1 := pod.DeepCopy()
+		podOnW1.Spec.NodeName = "worker-uncordoned"
+		csScopeAny := fake.NewSimpleClientset(nodeStandbyCordoned, pvc, podOnW1)
+		dScopeAny := probetest.NewDeps(csScopeAny, probetest.OpDyn(cr))
+		probetest.FreezeNow(dScopeAny, base)
+		_ = probetest.Drive(t, t.Context(), dScopeAny, NewPVCResizeStallGuardCheck(dScopeAny))
+		if _, err := csScopeAny.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("ScopeAny must block CNPG primary recycle when another node is cordoned, got err=%v", err)
+		}
+
+		// Non-empty cnpg.io/fencedInstances OR Cluster self-heal="false" also block recycle!
+		crFenced := cr.DeepCopy()
+		crFenced.SetAnnotations(map[string]string{"cnpg.io/fencedInstances": `["pg-dry-2"]`})
+		csFenced := fake.NewSimpleClientset(pvc, pod)
+		dFenced := probetest.NewDeps(csFenced, probetest.OpDyn(crFenced))
+		probetest.FreezeNow(dFenced, base)
+		_ = probetest.Drive(t, t.Context(), dFenced, NewPVCResizeStallGuardCheck(dFenced))
+		if _, err := csFenced.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("non-empty fencedInstances must block CNPG primary recycle, got err=%v", err)
+		}
+
+		crSelfHealFalse := cr.DeepCopy()
+		crSelfHealFalse.SetAnnotations(map[string]string{"passiontech.dev/self-heal": "false"})
+		csOptOut := fake.NewSimpleClientset(pvc, pod)
+		dOptOut := probetest.NewDeps(csOptOut, probetest.OpDyn(crSelfHealFalse))
+		probetest.FreezeNow(dOptOut, base)
+		_ = probetest.Drive(t, t.Context(), dOptOut, NewPVCResizeStallGuardCheck(dOptOut))
+		if _, err := csOptOut.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("passiontech.dev/self-heal=false on CNPG Cluster must block primary recycle, got err=%v", err)
+		}
 	})
 }
 

@@ -388,7 +388,7 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 	// phase, a ready<count shortfall or disabled continuous archiving
 	// ride their own gauge — the WAL signatures above say the
 	// archiver is sick, these say the cluster underneath is.
-	p.checkCNPGClusterHealth(ctx, log, &rep, cnpgClusters, now)
+	p.checkCNPGClusterHealth(ctx, log, &rep, cnpgClusters, s.cnpgForbidden, now)
 
 	for k, f := range s.findings {
 		rep.Emit(postgresWALUnhealthyGauge, k,

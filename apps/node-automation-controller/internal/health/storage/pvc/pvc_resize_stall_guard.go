@@ -395,6 +395,17 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 				"cluster", pod.Namespace+"/"+cand.clusterName, "pod", pod.Name, "error", getErr)
 			continue
 		}
+		if heal.ObjectSelfHealMode(ctx, liveCR) != "" ||
+			strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, liveCR, kube.AnnoSelfHeal)), "false") {
+			log.Info("skip CNPG primary resize recycle: Cluster self-heal disabled/audit",
+				"cluster", pod.Namespace+"/"+cand.clusterName, "pod", pod.Name)
+			continue
+		}
+		if fenced := strings.TrimSpace(liveCR.GetAnnotations()["cnpg.io/fencedInstances"]); fenced != "" && fenced != "[]" {
+			log.Info("skip CNPG primary resize recycle: Cluster has fencedInstances",
+				"cluster", pod.Namespace+"/"+cand.clusterName, "fencedInstances", fenced)
+			continue
+		}
 		readyInstances, rok := k8smeta.NestedNumber(liveCR.Object, "status", "readyInstances")
 		if !rok || readyInstances < 2 {
 			log.Info("skip CNPG primary resize recycle: readyInstances < 2 (no standby ready)",
@@ -426,7 +437,7 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 			Pod:       pod,
 			Cooldown:  pvcResizeBounceCooldown,
 			Now:       now,
-			Scope:     heal.ScopeNode,
+			Scope:     heal.ScopeAny,
 		})
 		if !deleted {
 			p.cnpgPrimaryBreaker.Refund(CheckNamePVCResizeStallGuard, breakerKey, now)

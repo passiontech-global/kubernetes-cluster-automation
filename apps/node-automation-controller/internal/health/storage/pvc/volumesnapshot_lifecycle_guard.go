@@ -133,7 +133,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 	vscStuck, vscWedge, vscInfo, vscObjs, vscListed := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds, nil, false)
 	vsStuck, vsWedge, _, vsObjs, vsListed := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
 
-	c.auditOrphanRetainSnapshotContents(ctx, log, now, vscObjs, vscListed, vsObjs, vsListed, &orphanRetainRep, &rep)
+	c.auditOrphanRetainSnapshotContents(ctx, log, now, vscObjs, vscListed, vsObjs, vsListed, carriedKinds, &orphanRetainRep, &rep)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -165,15 +165,19 @@ func (c *volumeSnapshotLifecycleGuardCheck) auditOrphanRetainSnapshotContents(
 	vscListed bool,
 	vsObjs []unstructured.Unstructured,
 	vsListed bool,
+	carriedKinds map[string]bool,
 	orphanRetainRep *probefw.SweepReport,
 	rep *probefw.SweepReport,
 ) {
-	if !vscListed || !vsListed {
+	if carriedKinds["VolumeSnapshotContent"] || carriedKinds["VolumeSnapshot"] {
 		// Fail-closed: if either list skipped (403/infra), carry held series
-		// rather than assuming parent VolumeSnapshots disappeared.
-		if len(c.orphanRetainEmit.Last()) > 0 {
-			orphanRetainRep.CarryLedger(&c.orphanRetainEmit, "volumesnapshot/content list unavailable")
-		}
+		// alongside a SweepReport finding rather than dropping Pass=false.
+		orphanRetainRep.CarryLedgerTo(&c.orphanRetainEmit, "volumesnapshot/content list unavailable", rep, nil)
+		return
+	}
+	if !vscListed || !vsListed {
+		// Snapshot CRDs are absent (404/NoMatch): prune observation timers so Close deletes stale gauges.
+		c.orphanRetainSeen.Prune(func(string) bool { return false })
 		return
 	}
 

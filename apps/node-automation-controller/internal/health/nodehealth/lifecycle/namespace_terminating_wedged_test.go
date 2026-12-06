@@ -806,7 +806,9 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 	})
 
 	t.Run("condition GVR filter narrows lists and empty-scan cooldown avoids repeated 5m rescans", func(t *testing.T) {
+		base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 		ns := nsWedged("wedged-cond", 25*time.Minute)
+		ns.DeletionTimestamp = &metav1.Time{Time: base.Add(-25 * time.Minute)}
 		ns.Status.Conditions = []corev1.NamespaceCondition{{
 			Type:    corev1.NamespaceContentRemaining,
 			Status:  corev1.ConditionTrue,
@@ -826,7 +828,6 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 			return false, nil, nil
 		})
 
-		base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 		p := probetest.NewDeps(scs, dyn)
 		probetest.FreezeNow(p, base)
 		chk := NewNamespaceTerminatingWedgedCheck(p)

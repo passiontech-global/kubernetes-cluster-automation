@@ -175,7 +175,8 @@ func (c *ciliumBPFMapPressureCheck) run(ctx context.Context, sc *probefw.SweepCo
 }
 
 func isCiliumCTMapName(mapName string) bool {
-	return strings.Contains(strings.ToLower(mapName), "ct")
+	lower := strings.ToLower(strings.TrimSpace(mapName))
+	return strings.HasPrefix(lower, "ct") || strings.Contains(lower, "_ct")
 }
 
 func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, sc *probefw.SweepContext, ctPressured map[string]float64) {

@@ -45,6 +45,7 @@ const (
 	kineCRDCountDefault            = 150
 	kineCRDTotalBytesDefault       = 16 << 20 // 16 MiB aggregate CRD size
 	kineOpenAPIV3BytesDefault      = 4 << 20  // 4 MiB /openapi/v3 index
+	kineOpenAPIV3ProbeTimeout      = 10 * time.Second
 	kineOpenAPIV3LatencyThreshold  = 5 * time.Second
 	kineCRDTopNGroups              = 5
 	kineTier2RSSRatioThreshold     = 0.75
@@ -239,6 +240,7 @@ type kineCRDCensus struct {
 	count      int
 	totalBytes int64
 	groupBytes map[string]int64
+	forbidden  bool
 }
 
 func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
@@ -246,6 +248,13 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 	census kineCRDCensus,
 	objects, crdGroupRep, crdBudgetRep *probefw.SweepReport,
 ) {
+	if census.forbidden {
+		// Keep previously exported CRD aggregate gauges intact on 403 and carry
+		// held group/budget alerts alongside SweepReport findings.
+		crdGroupRep.CarryLedgerTo(&p.emittedCRDGroupBytes, "customresourcedefinitions list forbidden (403)", objects, nil)
+		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "customresourcedefinitions list forbidden (403)", objects, nil)
+		return
+	}
 	kineCRDCountGauge.Set(float64(census.count))
 	kineCRDTotalBytesGauge.Set(float64(census.totalBytes))
 
@@ -329,17 +338,31 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 	}
 
 	// Tier 2 (optional): correlate with kube-apiserver RSS > 75%.
-	// Cleanly skip when Prometheus lacks apiserver metrics or on hosted-k0smotron child clusters.
-	hasAPIServerMetrics, err := p.HasAPIServerMetrics(ctx)
-	if err != nil || !hasAPIServerMetrics {
+	// Check endpoint presence first (avoids unnecessary discovery in Prom-less tests),
+	// then IsHostedControlPlane() BEFORE HasAPIServerMetrics (0 Prom queries on hosted child).
+	isTier2BudgetKey := func(k string, _ []string) bool { return k == "tier2_apiserver_rss" }
+	if _, err := p.PromEndpointCtx(ctx); err != nil {
+		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "prometheus unavailable", objects, isTier2BudgetKey)
 		return
 	}
 	if p.ClusterTopology(ctx).IsHostedControlPlane() {
 		return
 	}
+	hasAPIServerMetrics, err := p.HasAPIServerMetrics(ctx)
+	if err != nil {
+		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "apiserver metrics probe error", objects, isTier2BudgetKey)
+		return
+	}
+	if !hasAPIServerMetrics {
+		return
+	}
 
 	rssSamples, rssErr := p.PromQuery(ctx, `max by (pod) (container_memory_rss{namespace="kube-system",pod=~"kube-apiserver.*",container!="POD",container!=""})`)
-	if rssErr != nil || len(rssSamples) == 0 {
+	if rssErr != nil {
+		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "kube-apiserver rss query error", objects, isTier2BudgetKey)
+		return
+	}
+	if len(rssSamples) == 0 {
 		return
 	}
 	limitByPod := make(map[string]float64)
@@ -422,8 +445,10 @@ func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context)
 	if rc == nil {
 		return 0, 0
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, kineOpenAPIV3ProbeTimeout)
+	defer cancel()
 	t0 := time.Now()
-	raw, err := rc.Get().AbsPath("/openapi/v3").DoRaw(ctx)
+	raw, err := rc.Get().AbsPath("/openapi/v3").DoRaw(probeCtx)
 	if err != nil {
 		// Fail graceful on 403 Forbidden / 404 NotFound / unsupported endpoint.
 		return 0, 0
@@ -473,8 +498,11 @@ func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 		k8smeta.GVRCustomResourceDefinition, metav1.NamespaceAll,
 		metav1.ListOptions{Limit: 25, ResourceVersion: "0"})
 	switch {
-	case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
-		return census, nil // CRD API absent or ungranted on this cluster — skip silently
+	case apierrors.IsForbidden(err):
+		census.forbidden = true
+		return census, nil
+	case kube.IsCRDAbsent(err):
+		return census, nil // CRD API absent on this cluster — skip silently
 	case err != nil:
 		return census, fmt.Errorf("list %s: %w",
 			k8smeta.GVRCustomResourceDefinition.Resource, err)

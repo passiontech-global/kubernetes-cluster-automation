@@ -568,8 +568,28 @@ func TestCoreDNSUpstreamG9HeadlessServiceFanoutObserveOnly(t *testing.T) {
 
 	pol.ShutdownEscalation(context.Background())
 	escMu.Lock()
-	defer escMu.Unlock()
 	if len(escEvts) != 1 || escEvts[0].TargetName != "big-headless" {
+		escMu.Unlock()
 		t.Fatalf("expected 1 headless escalation for big-headless, got %+v", escEvts)
+	}
+	escMu.Unlock()
+
+	// Next sweep with 403 Forbidden on services list: CarryLedgerTo preserves Pass=false, Infra=nil, and gauge=500!
+	cs403 := fake.NewSimpleClientset()
+	cs403.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(corev1.Resource("services"), "", fmt.Errorf("rbac denied"))
+	})
+	chk := NewCoreDNSUpstreamCheck(d)
+	// First drive chk cleanly so chk.headlessEmitted holds the 500-endpoint tuple.
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	chk.(*coreDNSUpstreamCheck).Deps.CS = cs403
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res403 := probetest.Drive(t, t.Context(), d, chk)
+	if res403.Pass || res403.Infra != nil {
+		t.Fatalf("403 with held headless fan-out tuple must return Pass=false Infra=nil, got %+v", res403)
+	}
+	if got := ptestutil.ToFloat64(coreDNSHeadlessFanoutGauge.WithLabelValues("mesh", "big-headless")); got != 500 {
+		t.Fatalf("403 carry headless fan-out gauge = %v, want 500", got)
 	}
 }

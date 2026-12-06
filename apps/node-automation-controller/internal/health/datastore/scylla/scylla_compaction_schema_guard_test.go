@@ -255,6 +255,87 @@ func TestScyllaSchemaSplitOptInSinglePodBounceAndSafetyGuards(t *testing.T) {
 			t.Fatalf("TargetBreaker must preserve scylla-dch-2 after 2h cooldown, err=%v", err)
 		}
 	})
+
+	t.Run("ScopeAny blocks delete when another node is cordoned", func(t *testing.T) {
+		testutil.CleanupMetric(t, scyllaSchemaSplitGauge, "scylla", "dc-any")
+		t.Setenv(EnvScyllaSchemaSplitHealEnabled, "true")
+		sts := makeScyllaSTS("scylla", "scylla-dca", "dc-any", 3)
+		p0 := scyllaSTSMember("scylla", "scylla-dca-0", "dc-any", "10.0.0.1", "scylla-dca", true)
+		p1 := scyllaSTSMember("scylla", "scylla-dca-1", "dc-any", "10.0.0.2", "scylla-dca", true)
+		p2 := scyllaSTSMember("scylla", "scylla-dca-2", "dc-any", "10.0.0.3", "scylla-dca", true)
+		// Node holding p0 (majority peer) is cordoned while p2's node is uncordoned -> ScopeAny must block!
+		cordonedOther := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: p0.Spec.NodeName},
+			Spec: corev1.NodeSpec{
+				Unschedulable: true,
+				Taints: []corev1.Taint{{
+					Key:       corev1.TaintNodeUnschedulable,
+					Effect:    corev1.TaintEffectNoSchedule,
+					TimeAdded: ptr.To(metav1.NewTime(base.Add(-5 * time.Minute))),
+				}},
+			},
+		}
+		cs := fake.NewSimpleClientset(sts, p0, p1, p2, cordonedOther)
+		var deletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			deletes.Add(1)
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
+			"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+			"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+			"10.0.0.3": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n",
+		})}
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewScyllaCompactionSchemaGuardCheck(d))
+		if deletes.Load() != 0 {
+			t.Fatalf("ScopeAny must block Scylla pod delete when another node is cordoned, got %d deletes", deletes.Load())
+		}
+	})
+
+	t.Run("failed Ready-pod metrics scrape fails closed (0 deletes, carried split gauge stays live)", func(t *testing.T) {
+		testutil.CleanupMetric(t, scyllaSchemaSplitGauge, "scylla", "dc-scrape")
+		t.Setenv(EnvScyllaSchemaSplitHealEnabled, "true")
+		sts := makeScyllaSTS("scylla", "scylla-dcs", "dc-scrape", 3)
+		p0 := scyllaSTSMember("scylla", "scylla-dcs-0", "dc-scrape", "10.0.0.1", "scylla-dcs", true)
+		p1 := scyllaSTSMember("scylla", "scylla-dcs-1", "dc-scrape", "10.0.0.2", "scylla-dcs", true)
+		p2 := scyllaSTSMember("scylla", "scylla-dcs-2", "dc-scrape", "10.0.0.3", "scylla-dcs", true)
+		cs := fake.NewSimpleClientset(sts, p0, p1, p2)
+		var deletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			deletes.Add(1)
+			return false, nil, nil
+		})
+		// p0 scrape fails (missing from transport map), p1 and p2 have differing fresh schemas,
+		// or carryLast holds stale p0 while p0 endpoint fails -> heal MUST fail-closed!
+		bodies := map[string]string{
+			"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+			"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+			"10.0.0.3": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+		}
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
+		chk := NewScyllaCompactionSchemaGuardCheck(d)
+
+		// Sweep 1: uniform healthy baseline populates carryLast for all 3 pods.
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
+			t.Fatalf("uniform sweep 1 must pass, got %+v", res)
+		}
+		// Sweep 2: p1 scrape dies while p2 reports v9 -> carried p0+p1 look like 2 vs 1 if not failed closed,
+		// OR p0 fails on sweep 2 -> clusterScrapeIncomplete must block deletion!
+		delete(bodies, "10.0.0.2")
+		bodies["10.0.0.3"] = "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n"
+		probetest.FreezeNow(d, base.Add(time.Minute))
+		res2 := probetest.Drive(t, t.Context(), d, chk)
+		if res2.Pass {
+			t.Fatalf("schema split with scrape failure must keep failing verdict, got %+v", res2)
+		}
+		if deletes.Load() != 0 {
+			t.Fatalf("failed Ready-pod scrape must fail-closed with 0 deletes, got %d", deletes.Load())
+		}
+	})
 }
 
 func TestScyllaUniformVersionsPass(t *testing.T) {

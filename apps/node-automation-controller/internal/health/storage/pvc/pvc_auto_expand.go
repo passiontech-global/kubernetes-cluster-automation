@@ -354,7 +354,11 @@ func pvcIsPostgresWAL(pvc *corev1.PersistentVolumeClaim) bool {
 		pvc.Labels["pgv2.percona.com/cluster"] != "" ||
 		pvc.Labels["everest.percona.com/cluster"] != ""
 	lowerName := strings.ToLower(pvc.Name)
-	if hasPGCluster && (strings.HasSuffix(lowerName, "-wal") || strings.Contains(lowerName, "wal")) {
+	if hasPGCluster && (strings.HasSuffix(lowerName, "-wal") ||
+		strings.Contains(lowerName, "-wal-") ||
+		strings.Contains(lowerName, "pg-wal") ||
+		strings.Contains(lowerName, "pg_wal") ||
+		strings.Contains(lowerName, "pgwal")) {
 		return true
 	}
 	return strings.HasSuffix(lowerName, "-pg-wal") ||

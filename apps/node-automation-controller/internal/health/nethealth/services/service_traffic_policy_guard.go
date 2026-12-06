@@ -98,6 +98,7 @@ type serviceTrafficPolicyGuardCheck struct {
 
 	policySeen       state.FirstSeenLedger
 	stuckMissingSeen state.FirstSeenLedger
+	unreadySeen      state.FirstSeenLedger
 
 	policyEmitted  state.GaugeLedger[string]
 	stuckEmitted   state.GaugeLedger[string]
@@ -172,6 +173,7 @@ func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(
 	summaryRep *probefw.SweepReport,
 ) {
 	policySeenKeep := map[string]bool{}
+	unreadySeenKeep := map[string]bool{}
 
 	for i := range svcs {
 		svc := &svcs[i]
@@ -259,11 +261,12 @@ func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(
 		if c.localHealEnabled && !podErr && len(readyBackends) >= 1 &&
 			!probefw.IsProtectedSystemNamespace(svc.Namespace) &&
 			!probefw.IsK0smotronHostedCPNamespace(svc.Namespace) {
-			c.maybeHealWedgedLocalEndpointPod(ctx, log, now, svc, slicesBySvc[svcKey], readyNodes, len(readyBackends))
+			c.maybeHealWedgedLocalEndpointPod(ctx, log, now, svc, slicesBySvc[svcKey], readyNodes, len(readyBackends), unreadySeenKeep)
 		}
 	}
 
 	c.policySeen.Prune(func(k string) bool { return policySeenKeep[k] })
+	c.unreadySeen.Prune(func(k string) bool { return unreadySeenKeep[k] })
 }
 
 func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
@@ -274,6 +277,7 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 	svcSlices []*discoveryv1.EndpointSlice,
 	readyNodes map[string]bool,
 	readyBackendCount int,
+	unreadySeenKeep map[string]bool,
 ) {
 	if c.CS == nil || readyBackendCount < 1 {
 		return
@@ -343,17 +347,28 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			continue
 		}
 		pod := nodePods[0]
+		ctrl := metav1.GetControllerOf(pod)
 		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) ||
-			pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+			pod.Status.Phase != corev1.PodRunning ||
 			pod.Annotations["kubernetes.io/config.mirror"] != "" ||
-			metav1.GetControllerOf(pod) == nil {
+			ctrl == nil || ctrl.Kind == "Job" ||
+			probefw.IsDBQuorumWorkload(pod.Labels) {
 			continue
 		}
-		if kube.PodReadyCond(pod) {
+		unreadySince, unready := probefw.PodUnreadySince(pod)
+		if !unready {
 			continue
 		}
-		if !pod.CreationTimestamp.IsZero() && now.Sub(pod.CreationTimestamp.Time) < serviceLocalHealPodMinAge {
-			continue
+		if !unreadySince.IsZero() {
+			if now.Sub(unreadySince) < serviceLocalHealPodMinAge {
+				continue
+			}
+		} else {
+			uk := svc.Namespace + "/" + svc.Name + "/" + kube.PodControllerKey(pod) + "/" + nodeName + "/" + string(pod.UID)
+			unreadySeenKeep[uk] = true
+			if !probefw.Persisted(&c.unreadySeen, uk, now, serviceLocalHealPodMinAge, log) {
+				continue
+			}
 		}
 		evictCandidates = append(evictCandidates, nonReadyPodRef{nodeName: nodeName, pod: pod})
 	}
@@ -364,11 +379,11 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 	svcKey := svc.Namespace + "/" + svc.Name
 	for _, cand := range evictCandidates {
 		pod := cand.pod
-		targetKey := svcKey + "/" + pod.Namespace + "/" + pod.Name
+		stableKey := svcKey + "/" + kube.PodControllerKey(pod) + "/" + cand.nodeName
 		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameServiceTrafficPolicyGuard,
-			HealKey:          probefw.SelfHealKey(CheckNameServiceTrafficPolicyGuard, "local-ep/"+pod.Namespace+"/"+pod.Name),
-			TargetKey:        targetKey,
+			HealKey:          probefw.SelfHealKey(CheckNameServiceTrafficPolicyGuard, stableKey),
+			TargetKey:        stableKey,
 			Pod:              pod,
 			Heals:            &c.Heals,
 			Cooldown:         serviceLocalHealCooldown,

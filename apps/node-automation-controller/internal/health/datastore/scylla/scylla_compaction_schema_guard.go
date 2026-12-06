@@ -13,7 +13,6 @@ package scylla
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -328,6 +327,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 
 	// cluster -> namespace -> distinct schema versions across members.
 	clusterVersions := map[string]map[string]map[float64]bool{}
+	clusterScrapeIncomplete := map[string]bool{}
 	var backlogRep, shardRep, overloadRep probefw.SweepReport
 	memberLive := map[string]bool{} // "ns/pod" still a scrape candidate — inconclusive keeps baselines + carry evidence
 	shardLive := map[string]bool{}  // "ns/pod" showing the skew THIS sweep (or carried) — the imbalance ledger's
@@ -371,18 +371,24 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	for j, pod := range members {
 		podKey := pod.Namespace + "/" + pod.Name
+		ck := pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		memberLive[podKey] = true
 		sc := scrapes[j]
 		if sc == nil {
 			// A dead metrics endpoint is inconclusive — the pod may
 			// be mid-restart; never read as healthy OR sick. Carry
 			// last sweep's evidence so the flap can't prune live
-			// series or reset first-seen windows.
+			// series or reset first-seen windows, and fail-closed on
+			// automated schema-split Pod deletion.
+			clusterScrapeIncomplete[ck] = true
 			log.Info("WARN: scylla pod metrics fetch failed — compaction/schema evidence inconclusive",
 				"pod", podKey)
 			p.carryScyllaPod(pod, podKey, &backlogRep, &shardRep,
 				&overloadRep, clusterVersions, shardLive)
 			continue
+		}
+		if len(sc.versions) == 0 {
+			clusterScrapeIncomplete[ck] = true
 		}
 		ev := scyllaPodEvidence{backlog: sc.backlog, versions: sc.versions}
 		if sc.backlog > scyllaCompactionBacklogMax {
@@ -413,7 +419,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		// restarted its counters, not evidence either way.
 		ev.overload = p.scyllaOverloadDelta(&overloadRep, pod, sc.overload)
 		p.carryLast[podKey] = ev
-		ck := pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
+		ck = pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		set := clusterVersions[ck]
 		if set == nil {
 			set = map[string]map[float64]bool{}
@@ -466,7 +472,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	if p.schemaSplitHealEnabled && len(splitClusters) > 0 {
 		slices.Sort(splitClusters)
-		p.maybeHealSingleDivergentSchemaPods(ctx, log, pods, splitClusters, clusterVersions)
+		p.maybeHealSingleDivergentSchemaPods(ctx, log, pods, splitClusters, clusterVersions, clusterScrapeIncomplete)
 	}
 
 	backlogRep.Close(&p.emittedBacklog, scyllaCompactionBacklogGauge.DeleteLabelValues)
@@ -487,6 +493,7 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 	allPods []corev1.Pod,
 	splitClusters []string,
 	clusterVersions map[string]map[string]map[float64]bool,
+	clusterScrapeIncomplete map[string]bool,
 ) {
 	if p.CS == nil {
 		return
@@ -535,9 +542,28 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 	pol := heal.ResolvePolicy(ctx, p.Policy)
 
 	for _, ck := range splitClusters {
+		if clusterScrapeIncomplete[ck] {
+			log.Info("skip scylla schema-split heal: Ready-pod metrics scrape failed or missing fresh schema reading (fail-closed)",
+				"cluster", ck)
+			continue
+		}
 		clusterPods := podsByCluster[ck]
 		members := clusterVersions[ck]
 		if len(clusterPods) == 0 || len(members) == 0 {
+			continue
+		}
+		incompleteReady := false
+		for podName, pod := range clusterPods {
+			if pod != nil && pod.DeletionTimestamp == nil &&
+				pod.Status.Phase == corev1.PodRunning && kube.PodReadyCond(pod) &&
+				len(members[podName]) == 0 {
+				incompleteReady = true
+				break
+			}
+		}
+		if incompleteReady {
+			log.Info("skip scylla schema-split heal: Ready pod missing fresh schema reading (fail-closed)",
+				"cluster", ck)
 			continue
 		}
 
@@ -653,16 +679,13 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 			continue
 		}
 
-		slices.SortFunc(divergent, func(a, b *corev1.Pod) int {
-			return cmp.Compare(a.Name, b.Name)
-		})
 		deleted := p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
 			Check:     CheckNameScyllaCompactionSchemaGuard,
 			TargetKey: ck,
 			Pod:       divPod,
 			Cooldown:  scyllaSchemaHealCooldown,
 			Now:       now,
-			Scope:     heal.ScopeNode,
+			Scope:     heal.ScopeAny,
 		})
 		if !deleted {
 			p.schemaHealBreaker.Refund(CheckNameScyllaCompactionSchemaGuard, ck, now)

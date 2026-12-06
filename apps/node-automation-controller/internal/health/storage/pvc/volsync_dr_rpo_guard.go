@@ -282,9 +282,13 @@ func volsyncSyncRepoLocked(obj *unstructured.Unstructured) bool {
 }
 
 func volsyncSyncSucceeded(obj *unstructured.Unstructured) bool {
+	latestRes, _ := k8smeta.NestedString(obj.Object, "status", "latestMoverStatus", "result")
+	if volsyncIsFailedMoverResult(latestRes) {
+		return false
+	}
 	for _, cond := range k8smeta.Conditions(obj.Object, "status", "conditions") {
-		if cond.Type == "Synchronizing" && cond.Status == "True" {
-			return true
+		if cond.Type == "Synchronizing" {
+			return cond.Status == "False" && volsyncIsHealthyIdleReason(cond.Reason)
 		}
 	}
 	return false
@@ -298,7 +302,9 @@ func volsyncHasActiveMoverPod(ctx context.Context, cs kubernetes.Interface, ns, 
 	prefix := "volsync-src-" + srcName
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.Status.Phase != corev1.PodRunning && p.Status.Phase != corev1.PodPending {
+		// Only skip definitively terminated pods; Running, Pending, Unknown, or empty
+		// Phase can still hold or be acquiring a repository lock.
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
 		if strings.HasPrefix(p.Name, prefix) ||
@@ -318,6 +324,9 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 	obj *unstructured.Unstructured,
 ) {
 	if c.CS == nil || c.Dyn == nil {
+		return
+	}
+	if resticCfg, hasRestic, _ := unstructured.NestedMap(obj.Object, "spec", "restic"); !hasRestic || resticCfg == nil {
 		return
 	}
 	if c.unlockBreaker == nil {

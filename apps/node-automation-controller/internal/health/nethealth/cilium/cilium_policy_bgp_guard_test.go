@@ -14,6 +14,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -639,9 +640,8 @@ func TestCiliumBGPHealSingleNodeStuckAndMultiNodeAbort(t *testing.T) {
 		var evictedPods []string
 		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 			if a.GetSubresource() == "eviction" {
-				sub := a.(k8stesting.CreateAction).GetObject()
-				_ = sub
-				evictedPods = append(evictedPods, a.(k8stesting.CreateAction).GetNamespace()+"/"+podW1.Name)
+				ev := a.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evictedPods = append(evictedPods, ev.Namespace+"/"+ev.Name)
 			}
 			return false, nil, nil
 		})
@@ -671,6 +671,41 @@ func TestCiliumBGPHealSingleNodeStuckAndMultiNodeAbort(t *testing.T) {
 		_ = probetest.Drive(t, t.Context(), d, chk)
 		if len(evictedPods) != 1 {
 			t.Fatalf("TargetBreaker limit=1 must block repeat eviction at +40m, got %v", evictedPods)
+		}
+	})
+
+	t.Run("2nd node BGPPeerDown=True with missing status.bgpInstances still triggers multi-node abort", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Connect", "lastTransitionTime": tsStale},
+			}},
+		})
+		bgpW2CondOnly := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumBGPNodeConfig",
+			"metadata":   map[string]any{"name": "w2"},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "BGPPeerDown", "status": "True", "lastTransitionTime": tsStale},
+				},
+			},
+		}}
+		podW1 := makeCiliumAgentDSPod("w1", true)
+		podW2 := makeCiliumAgentDSPod("w2", true)
+		cs := fake.NewSimpleClientset(podW1, podW2)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1, bgpW2CondOnly))
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, NewCiliumPolicyBGPGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf("multi-node BGP down (w2 via condition only) must abort GoBGP bounce, got %d evictions", evictions.Load())
 		}
 	})
 }
