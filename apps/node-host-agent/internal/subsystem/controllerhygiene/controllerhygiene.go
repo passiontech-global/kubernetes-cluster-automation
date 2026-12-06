@@ -308,7 +308,13 @@ func resolveDrainLedger(cfg Config) *hoststate.HAProxyDrainLedger {
 	if cfg.CCMLeaseLoss.DrainLedger != nil {
 		return cfg.CCMLeaseLoss.DrainLedger
 	}
+	if cfg.Base.DrainLedger != nil {
+		return cfg.Base.DrainLedger
+	}
 	if dir := cfg.WatchdogStateDir; dir != "" {
+		if dir != "/host/var/lib/node-watchdog" {
+			return hoststate.SharedHAProxyDrainLedger(dir)
+		}
 		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 			return hoststate.SharedHAProxyDrainLedger(dir)
 		}

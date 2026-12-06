@@ -122,3 +122,36 @@ func TestHAProxyDrainLedgerConcurrentAndCollector(t *testing.T) {
 		t.Fatalf("expected 0 drained series after release, got %d", len(post.GetMetric()))
 	}
 }
+
+func TestHAProxyDrainLedgerReadOnlyAndLockFailureSemantics(t *testing.T) {
+	t.Run("read_only_does_not_create_missing_dir", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "never-created")
+		l := NewHAProxyDrainLedger(missing)
+		if owners := l.Owners("be", "srv"); len(owners) != 0 {
+			t.Fatalf("unexpected owners=%v", owners)
+		}
+		if snap := l.Snapshot(); len(snap) != 0 {
+			t.Fatalf("unexpected snapshot=%v", snap)
+		}
+		if _, err := os.Stat(missing); !os.IsNotExist(err) {
+			t.Fatalf("read-only lookup created dir %s (err=%v)", missing, err)
+		}
+	})
+
+	t.Run("exclusive_lock_failure_returns_error_not_unlocked", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "blocker-file")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		l := NewHAProxyDrainLedger(blocker)
+		if err := l.EnterFrom("be", "srv", HAProxyOwnerAPIProber); err == nil {
+			t.Fatal("expected EnterFrom error when lock dir cannot be created")
+		}
+		if owners := l.Owners("be", "srv"); len(owners) != 0 {
+			t.Fatalf("EnterFrom must not mutate state when lock failed, got %v", owners)
+		}
+		if _, err := l.ExitFrom("be", "srv", HAProxyOwnerAPIProber); err == nil {
+			t.Fatal("expected ExitFrom error when lock dir cannot be created")
+		}
+	})
+}

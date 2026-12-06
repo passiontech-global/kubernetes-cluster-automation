@@ -2,8 +2,11 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/agent"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene"
 )
 
 // TestKubeClientOutOfCluster exercises the KUBECONFIG fallback. The
@@ -256,11 +261,11 @@ func disableAllSubsystems(t *testing.T) {
 // subtests share — ephemeral addrs, version "v", namespace "ns" —
 // with node/pod/standalone varying per subtest. standaloneFlag
 // stays a separate parameter: it is a CLI switch, not an
-// agent.Config field. The returned *systemd.Client is dropped:
-// these tests only assert the wiring report, never run unit actions.
+// agent.Config field. The daemon cleanup func is called immediately
+// since wiring/config subtests do not run subsystem ticks.
 func testBuildAgentConfig(nodeName, podName string,
 	standalone bool) (agent.Config, wireReport) {
-	cfg, report, _ := buildAgentConfig(agent.Config{
+	cfg, report, cleanup := buildAgentConfig(agent.Config{
 		NodeName:    nodeName,
 		PodName:     podName,
 		Namespace:   "ns",
@@ -268,7 +273,88 @@ func testBuildAgentConfig(nodeName, podName string,
 		MetricsAddr: "127.0.0.1:0",
 		ProbeAddr:   "127.0.0.1:0",
 	}, standalone)
+	cleanup()
 	return cfg, report
+}
+
+func TestBuildAgentConfigEscalateRemainsActiveUntilCleanup(t *testing.T) {
+	received := make(chan escalate.SelfHealPayload, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p escalate.SelfHealPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			select {
+			case received <- p:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	disableAllSubsystems(t)
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(envnames.EnvWatchdogStateDir, stateDir)
+	t.Setenv(envnames.EnvWatchdogLog, filepath.Join(root, "watchdog.log"))
+	t.Setenv(envnames.EnvWatchdogConf, filepath.Join(root, "absent.conf"))
+	t.Setenv(envnames.EnvEscalateWebhookURL, srv.URL)
+	t.Setenv(envnames.EnvEnableControllerhygiene, "true")
+
+	cfg, _, cleanup := buildAgentConfig(agent.Config{
+		NodeName:    "node-esc",
+		PodName:     "pod-esc",
+		Namespace:   "kube-system",
+		Version:     "v",
+		MetricsAddr: "127.0.0.1:0",
+		ProbeAddr:   "127.0.0.1:0",
+	}, true)
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			cleanup()
+		}
+	}()
+
+	var ch *controllerhygiene.Hygiene
+	for _, s := range cfg.Subsystems {
+		if h, ok := s.(*controllerhygiene.Hygiene); ok {
+			ch = h
+			break
+		}
+	}
+	if ch == nil {
+		t.Fatalf("controllerhygiene subsystem missing from built config (have %v)", subsystemNames(cfg))
+	}
+	if ch.Cfg.Escalate == nil || !ch.Cfg.Escalate.Enabled() {
+		t.Fatalf("Escalate client not wired or unexpectedly closed after buildAgentConfig returned")
+	}
+
+	ch.EscalateLatch("EtcdQuorumDegraded", "quorum lost token=supersecret", "check etcd")
+	select {
+	case got := <-received:
+		if got.GuardrailReason != "EtcdQuorumDegraded" || got.TargetName != "node-esc" || strings.Contains(got.EvidenceSummary, "supersecret") {
+			t.Fatalf("unexpected escalation payload after buildAgentConfig returned: %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for S4 escalation after buildAgentConfig returned")
+	}
+
+	cleanup()
+	cleaned = true
+	if ch.Cfg.Escalate.Queued() != 1 {
+		t.Fatalf("queued=%d want 1", ch.Cfg.Escalate.Queued())
+	}
+	// After cleanup, further calls must be inert no-ops (never panic or deliver).
+	ch.EscalateLatch("KineDBUnhealthy", "post-cleanup", "hint")
+	select {
+	case extra := <-received:
+		t.Fatalf("unexpected delivery after cleanup: %+v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 func subsystemNames(cfg agent.Config) []string {

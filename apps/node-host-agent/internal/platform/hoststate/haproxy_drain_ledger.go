@@ -339,26 +339,49 @@ func (l *HAProxyDrainLedger) withFileLock(exclusive bool, fn func() error) error
 	if l.lock == "" {
 		return fn()
 	}
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
-		// Fall back to in-memory lock only if stateDir cannot be created yet.
+	if exclusive {
+		if err := os.MkdirAll(l.dir, 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = flockRetry(int(f.Fd()), unix.LOCK_UN)
+			_ = f.Close()
+		}()
+		if err := flockRetry(int(f.Fd()), unix.LOCK_EX); err != nil {
+			return err
+		}
 		return fn()
 	}
-	f, err := os.OpenFile(l.lock, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(l.lock, os.O_RDONLY, 0)
 	if err != nil {
-		return fn()
+		if os.IsNotExist(err) {
+			// Read-only lookups on an uninitialized state dir must not create
+			// missing directories or fail before any writer initializes the lock.
+			return fn()
+		}
+		return err
 	}
 	defer func() {
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = flockRetry(int(f.Fd()), unix.LOCK_UN)
 		_ = f.Close()
 	}()
-	how := unix.LOCK_SH
-	if exclusive {
-		how = unix.LOCK_EX
-	}
-	if err := unix.Flock(int(f.Fd()), how); err != nil {
-		return fn()
+	if err := flockRetry(int(f.Fd()), unix.LOCK_SH); err != nil {
+		return err
 	}
 	return fn()
+}
+
+func flockRetry(fd, how int) error {
+	for {
+		err := unix.Flock(fd, how)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
 }
 
 var descHAProxyBackendDrained = prometheus.NewDesc(

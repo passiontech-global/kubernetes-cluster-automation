@@ -14,6 +14,7 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -66,12 +67,25 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 		return
 	}
 
-	hOut, err := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "health", "--cluster", "-w", "json")
-	if err != nil {
+	hOut, hErr := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "health", "--cluster", "-w", "json")
+	if ctx.Err() != nil {
 		return
 	}
-	healthRows, err := etcdmaint.ParseEndpointHealthJSON(hOut)
-	if err != nil {
+	// Real etcdctl endpoint health exits non-zero whenever ANY member
+	// (including a dead learner) is unhealthy; keep parsing non-empty
+	// JSON output and fail closed on parse errors or missing/unhealthy voters.
+	trimmedHealth := bytes.TrimSpace(hOut)
+	if len(trimmedHealth) == 0 {
+		if hErr != nil {
+			c.d.State.AppendLogWarn(fmt.Sprintf("suspect: etcdguard endpoint health failed: %v", hErr))
+		}
+		return
+	}
+	healthRows, err := etcdmaint.ParseEndpointHealthJSON(trimmedHealth)
+	if err != nil || len(healthRows) == 0 {
+		if hErr != nil {
+			c.d.State.AppendLogWarn(fmt.Sprintf("suspect: etcdguard endpoint health failed (%v): parse=%v", hErr, err))
+		}
 		return
 	}
 
@@ -133,8 +147,9 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 			continue
 		}
 
-		// Require sustained dead/stalled observation strictly > 1h.
-		_, confirmed := c.d.State.ConfirmMarker(markerKey, deadLearnerMinAge+time.Nanosecond)
+		// Require sustained dead/stalled observation strictly > 1h
+		// (ConfirmMarker truncates minAge to whole Unix seconds).
+		_, confirmed := c.d.State.ConfirmMarker(markerKey, deadLearnerMinAge+time.Second)
 		if !confirmed {
 			continue
 		}
@@ -170,11 +185,15 @@ func (c *GuardCheck) maybeRemoveDeadLearner(ctx context.Context, st etcdStatusIn
 }
 
 func (c *GuardCheck) fetchClusterStatusByID(ctx context.Context) map[uint64]etcdmaint.EndpointStatus {
-	out, err := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "status", "--cluster", "-w", "json")
-	if err != nil {
+	out, sErr := c.d.Cfg.EtcdctlFn(ctx, "endpoint", "status", "--cluster", "-w", "json")
+	if ctx.Err() != nil {
 		return nil
 	}
-	rows, err := etcdmaint.ParseClusterStatusJSON(out)
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 || (sErr != nil && trimmed[0] != '[' && trimmed[0] != '{') {
+		return nil
+	}
+	rows, err := etcdmaint.ParseClusterStatusJSON(trimmed)
 	if err != nil {
 		return nil
 	}
@@ -225,13 +244,21 @@ func (c *GuardCheck) isLearnerDeadOrStalled(
 }
 
 func (c *GuardCheck) pruneStaleLearnerMarkers(present map[uint64]struct{}) {
+	presentHex := make(map[string]struct{}, len(present))
+	for id := range present {
+		presentHex[etcdmaint.FormatMemberID(id)] = struct{}{}
+	}
+	c.d.State.PruneMarkers(deadLearnerMarkerPrefix, func(id string) bool {
+		_, ok := presentHex[id]
+		return ok
+	})
+
 	c.lt.mu.Lock()
 	defer c.lt.mu.Unlock()
 	for id := range c.lt.trackedIDs {
 		if _, ok := present[id]; !ok {
 			delete(c.lt.trackedIDs, id)
 			delete(c.lt.lastApplied, id)
-			c.d.State.ClearBudget(deadLearnerMarkerKey(id))
 		}
 	}
 }

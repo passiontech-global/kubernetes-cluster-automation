@@ -135,11 +135,10 @@ type wireReport struct {
 // --standalone CLI switch; the NODE_HOST_AGENT_STANDALONE env is
 // OR-ed in so either spelling selects standalone mode — it is NOT a
 // Config field because agent.Config is also the runtime's contract.
-// The returned *systemd.Client belongs to the CALLER's lifetime —
-// main defers Close for the whole daemon run (a defer here would
-// close the client the moment wiring returned, before any subsystem
-// ever ran a systemctl).
-func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wireReport, *systemd.Client) {
+// The returned cleanup closes daemon-lifetime handles (S4 escalation
+// client + host systemd D-Bus client) when main exits — closing inside
+// buildAgentConfig would tear them down before a.Run starts.
+func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wireReport, func()) {
 
 	// Standalone = on-host systemd mode (API LB VMs, interdc hubs,
 	// the kine DB VM): the enable-set inverts — every subsystem
@@ -223,7 +222,6 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 		Systemd:  sdClient,
 		HostExec: hostRunner,
 	})
-	defer hc.Close()
 
 	// Guarantee reboot detection and boot-scoped latch cleanup finish
 	// synchronously BEFORE any subsystem (nodereporter, hostmetrics,
@@ -283,7 +281,11 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 		}
 		w.setDaemonCtx(ctx)
 	}
-	return cfg, report, sdClient
+	cleanup := func() {
+		hc.Close()
+		sdClient.Close()
+	}
+	return cfg, report, cleanup
 }
 
 func main() {
@@ -343,7 +345,7 @@ func main() {
 	podName := envx.String("POD_NAME", "")
 	namespace := envx.String("POD_NAMESPACE", "")
 
-	cfg, report, sdClient := buildAgentConfig(agent.Config{
+	cfg, report, cleanup := buildAgentConfig(agent.Config{
 		NodeName:    nodeName,
 		PodName:     podName,
 		Namespace:   namespace,
@@ -352,11 +354,10 @@ func main() {
 		ProbeAddr:   probeAddr,
 		PprofAddr:   pprofAddr,
 	}, standaloneFlag)
-	// Daemon-lifetime Close: the systemd client backs every
-	// subsystem's unit actions for as long as the agent runs, so the
-	// D-Bus connection is torn down only when Run returns (the old
-	// buildAgentConfig-scoped defer closed it before the first cycle).
-	defer sdClient.Close()
+	// Daemon-lifetime Close: the S4 escalation worker and systemd
+	// D-Bus client stay alive for as long as the agent runs (closing
+	// inside buildAgentConfig would shut them down before a.Run starts).
+	defer cleanup()
 	a := agent.New(cfg)
 
 	// The enabled set is an operator's first question when a check

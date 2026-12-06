@@ -77,27 +77,22 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 		}
 		return true, nil, nil
 	}
-	nonSelfOwners := func(be string) []string {
-		var others []string
-		for _, o := range p.drainLedger.Owners(be, svname) {
-			if o != hoststate.HAProxyOwnerAPIProber {
-				others = append(others, o)
-			}
-		}
-		slices.Sort(others)
-		return others
-	}
 
-	primaryHeld := nonSelfOwners(p.eff.backend)
-	if len(primaryHeld) > 0 {
-		_, _ = p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+	remaining, lerr := p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+	if lerr != nil {
+		return false, nil, lerr
+	}
+	var primaryHeld []string
+	if len(remaining) > 0 {
+		primaryHeld = slices.Clone(remaining)
 	} else {
 		ok, perr := p.haproxyServerBackend(ctx, p.eff.backend, "enable", svname, tolerateMissingPrimary)
 		if perr != nil {
+			_ = p.drainLedger.EnterFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
 			return false, nil, perr
 		}
-		if ok || tolerateMissingPrimary {
-			_, _ = p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+		if !ok && !tolerateMissingPrimary {
+			_ = p.drainLedger.EnterFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
 		}
 	}
 
@@ -105,16 +100,20 @@ func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
 		if be == "" {
 			continue
 		}
-		if len(nonSelfOwners(be)) > 0 {
-			_, _ = p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
-			continue
-		}
-		if _, cerr := p.haproxyServerBackend(ctx, be, "enable", svname, true); cerr != nil {
-			logger().Warn("haproxy companion enable failed — tolerated",
+		rem, cerr := p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
+		if cerr != nil {
+			logger().Warn("haproxy companion ledger exit failed — tolerated",
 				"backend", be, "server", svname, "error", cerr)
 			continue
 		}
-		_, _ = p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
+		if len(rem) > 0 {
+			continue
+		}
+		if _, serr := p.haproxyServerBackend(ctx, be, "enable", svname, true); serr != nil {
+			_ = p.drainLedger.EnterFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
+			logger().Warn("haproxy companion enable failed — tolerated",
+				"backend", be, "server", svname, "error", serr)
+		}
 	}
 
 	if len(primaryHeld) > 0 {

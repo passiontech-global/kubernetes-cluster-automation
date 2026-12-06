@@ -12,6 +12,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -100,6 +101,8 @@ func DepsFromEnv(p EnvParams) Deps {
 	}
 
 	nodeName := envx.String(envnames.EnvNodeName, p.NodeName)
+	stateDir := envx.String(envnames.EnvWatchdogStateDir,
+		hostPath("/var/lib/node-watchdog"))
 	clock := timex.NewCell(nil)
 	esc := escalate.New(escalate.Config{
 		WebhookURL:  envx.String(envnames.EnvEscalateWebhookURL, ""),
@@ -110,10 +113,9 @@ func DepsFromEnv(p EnvParams) Deps {
 		Clock:       clock,
 	})
 	return Deps{
-		Watchdog:    wdCfg,
-		WatchdogSrc: wdReloader,
-		WatchdogStateDir: envx.String(envnames.EnvWatchdogStateDir,
-			hostPath("/var/lib/node-watchdog")),
+		Watchdog:         wdCfg,
+		WatchdogSrc:      wdReloader,
+		WatchdogStateDir: stateDir,
 		WatchdogLogFile: envx.String(envnames.EnvWatchdogLog,
 			hostPath("/var/log/node-watchdog.log")),
 		HostPath:    hostPath,
@@ -136,7 +138,8 @@ func DepsFromEnv(p EnvParams) Deps {
 		// One shared clock cell for every subsystem Config built
 		// from this bundle — production reads system time; a test
 		// Set() lands everywhere at once.
-		Clock:    clock,
-		Escalate: esc,
+		Clock:       clock,
+		Escalate:    esc,
+		DrainLedger: hoststate.SharedHAProxyDrainLedger(stateDir),
 	}
 }

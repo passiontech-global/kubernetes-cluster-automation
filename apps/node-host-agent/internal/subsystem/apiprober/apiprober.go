@@ -439,6 +439,9 @@ func resolveDrainLedger(cfg Config) *hoststate.HAProxyDrainLedger {
 	if cfg.DrainLedger != nil {
 		return cfg.DrainLedger
 	}
+	if cfg.Base.DrainLedger != nil {
+		return cfg.Base.DrainLedger
+	}
 	if dir := cfg.WatchdogStateDir; dir != "" {
 		if dir != defaultWatchdogStateDir {
 			return hoststate.SharedHAProxyDrainLedger(dir)

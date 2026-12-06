@@ -43,12 +43,12 @@ subsystem has no env gate.
 
 ### `cmd/agent`
 
-- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:161`
+- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:160`
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
-- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:310`
-- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:231`
+- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:312`
+- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:229`
 - `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:92`
-- `NODE_HOST_AGENT_STANDALONE` — `main.go:152`
+- `NODE_HOST_AGENT_STANDALONE` — `main.go:151`
 - `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:420`
 
 ### `internal/ops/nebulasign`
@@ -62,18 +62,18 @@ subsystem has no env gate.
 
 ### `internal/platform/hostctx`
 
-- `NODE_HOST_AGENT_ESCALATE_COOLDOWN` — `deps_env.go:109`
-- `NODE_HOST_AGENT_ESCALATE_TIMEOUT` — `deps_env.go:108`
-- `NODE_HOST_AGENT_ESCALATE_WEBHOOK_TOKEN` — `deps_env.go:106`
-- `NODE_HOST_AGENT_ESCALATE_WEBHOOK_URL` — `deps_env.go:105`
-- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `deps_env.go:131`
-- `NODE_HOST_AGENT_JOURNAL_DIRS` — `deps_env.go:96`
-- `NODE_HOST_AGENT_JOURNAL_UNREADABLE_NEEDED` — `deps_env.go:125`
-- `NODE_HOST_AGENT_NODE_NAME` — `deps_env.go:102, hostctx.go:32`
-- `NODE_HOST_AGENT_TEXTFILE_DIR` — `deps_env.go:133`
-- `NODE_HOST_AGENT_WATCHDOG_CONF` — `deps_env.go:76`
-- `NODE_HOST_AGENT_WATCHDOG_LOG` — `deps_env.go:117`
-- `NODE_HOST_AGENT_WATCHDOG_STATE_DIR` — `deps_env.go:115`
+- `NODE_HOST_AGENT_ESCALATE_COOLDOWN` — `deps_env.go:112`
+- `NODE_HOST_AGENT_ESCALATE_TIMEOUT` — `deps_env.go:111`
+- `NODE_HOST_AGENT_ESCALATE_WEBHOOK_TOKEN` — `deps_env.go:109`
+- `NODE_HOST_AGENT_ESCALATE_WEBHOOK_URL` — `deps_env.go:108`
+- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `deps_env.go:133`
+- `NODE_HOST_AGENT_JOURNAL_DIRS` — `deps_env.go:97`
+- `NODE_HOST_AGENT_JOURNAL_UNREADABLE_NEEDED` — `deps_env.go:127`
+- `NODE_HOST_AGENT_NODE_NAME` — `deps_env.go:103, hostctx.go:33`
+- `NODE_HOST_AGENT_TEXTFILE_DIR` — `deps_env.go:135`
+- `NODE_HOST_AGENT_WATCHDOG_CONF` — `deps_env.go:77`
+- `NODE_HOST_AGENT_WATCHDOG_LOG` — `deps_env.go:119`
+- `NODE_HOST_AGENT_WATCHDOG_STATE_DIR` — `deps_env.go:104`
 
 ### `internal/platform/promfile`
 

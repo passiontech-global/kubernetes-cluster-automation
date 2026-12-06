@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
@@ -71,11 +73,13 @@ type Client struct {
 	clock     *timex.Cell
 	http      *http.Client
 
-	mu       sync.Mutex
-	closed   bool
-	lastSent map[string]time.Time
-	queue    chan SelfHealPayload
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	lastSent    map[string]time.Time
+	queue       chan SelfHealPayload
+	drainCtx    context.Context
+	drainCancel context.CancelFunc
+	wg          sync.WaitGroup
 
 	queued  atomic.Int64
 	sent    atomic.Int64
@@ -84,7 +88,7 @@ type Client struct {
 	errors  atomic.Int64
 }
 
-var log = logx.For("escalate")
+func logger() *slog.Logger { return logx.For("escalate") }
 
 // New constructs an escalation Client. If cfg.WebhookURL is empty (or invalid),
 // it returns a disabled Client that spawns zero goroutines and performs no I/O.
@@ -99,7 +103,7 @@ func New(cfg Config) *Client {
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		log.Warn("escalate: invalid webhook URL — escalation disabled", "url", redactURLString(rawURL))
+		logger().Warn("escalate: invalid webhook URL — escalation disabled", "url", redactURLString(rawURL))
 		return &Client{clock: clock}
 	}
 
@@ -124,18 +128,21 @@ func New(cfg Config) *Client {
 		tgtKind = "Node"
 	}
 
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	c := &Client{
-		enabled:   true,
-		targetURL: parsed.String(),
-		token:     strings.TrimSpace(cfg.BearerToken),
-		nodeName:  nodeName,
-		tgtKind:   tgtKind,
-		timeout:   timeout,
-		cooldown:  cooldown,
-		clock:     clock,
-		http:      httpx.NewSameOriginClient(parsed, timeout, 2),
-		lastSent:  make(map[string]time.Time),
-		queue:     make(chan SelfHealPayload, qSize),
+		enabled:     true,
+		targetURL:   parsed.String(),
+		token:       strings.TrimSpace(cfg.BearerToken),
+		nodeName:    nodeName,
+		tgtKind:     tgtKind,
+		timeout:     timeout,
+		cooldown:    cooldown,
+		clock:       clock,
+		http:        httpx.NewSameOriginClient(parsed, timeout, 2),
+		lastSent:    make(map[string]time.Time),
+		queue:       make(chan SelfHealPayload, qSize),
+		drainCtx:    drainCtx,
+		drainCancel: drainCancel,
 	}
 	c.wg.Add(1)
 	go c.worker()
@@ -206,7 +213,8 @@ func (c *Client) ReportLatch(sourceModule, guardrailReason, targetName, evidence
 	}
 }
 
-// Close closes the queue and waits for the worker goroutine to drain queued events.
+// Close closes the queue and waits up to one delivery timeout for the worker
+// goroutine to flush queued events, then cancels remaining deliveries cleanly.
 func (c *Client) Close() {
 	if c == nil || !c.enabled {
 		return
@@ -217,12 +225,38 @@ func (c *Client) Close() {
 		close(c.queue)
 	}
 	c.mu.Unlock()
-	c.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+
+	grace := c.timeout
+	if grace <= 0 || grace > defaultTimeout {
+		grace = defaultTimeout
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if c.drainCancel != nil {
+			c.drainCancel()
+		}
+	case <-timer.C:
+		if c.drainCancel != nil {
+			c.drainCancel()
+		}
+		<-done
+	}
 }
 
 func (c *Client) worker() {
 	defer c.wg.Done()
 	for payload := range c.queue {
+		if c.drainCtx.Err() != nil {
+			return
+		}
 		c.deliver(payload)
 	}
 }
@@ -233,7 +267,7 @@ func (c *Client) deliver(payload SelfHealPayload) {
 		c.errors.Add(1)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.drainCtx, c.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -247,7 +281,7 @@ func (c *Client) deliver(payload SelfHealPayload) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		c.errors.Add(1)
-		log.Warn("escalate: webhook request failed",
+		logger().Warn("escalate: webhook request failed",
 			"reason", payload.GuardrailReason, "error", httpx.StripURLError(err))
 		return
 	}
@@ -257,7 +291,7 @@ func (c *Client) deliver(payload SelfHealPayload) {
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.errors.Add(1)
-		log.Warn("escalate: webhook returned non-2xx",
+		logger().Warn("escalate: webhook returned non-2xx",
 			"reason", payload.GuardrailReason, "status", resp.StatusCode)
 		return
 	}
@@ -308,11 +342,26 @@ func redactURLString(raw string) string {
 }
 
 func boundText(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	if len(s) <= maxLen {
 		return s
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return utf8Prefix(s, maxLen)
 	}
-	return s[:maxLen-3] + "..."
+	return utf8Prefix(s, maxLen-3) + "..."
+}
+
+func utf8Prefix(s string, maxBytes int) string {
+	end := 0
+	for end < len(s) {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if end+size > maxBytes {
+			break
+		}
+		end += size
+	}
+	return s[:end]
 }

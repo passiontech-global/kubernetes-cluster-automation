@@ -1,8 +1,10 @@
 package escalate
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -11,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -158,5 +161,75 @@ func TestNonBlockingOnSlowServerAndDropsWhenQueueFull(t *testing.T) {
 	c.Close()
 	if c.Errors() == 0 {
 		t.Fatal("expected HTTP 500 error counter > 0")
+	}
+}
+
+func TestCloseBoundsDrainOnBlackholedWebhook(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	c := New(Config{
+		WebhookURL: srv.URL + "/webhook/selfheal",
+		NodeName:   "node-a",
+		Timeout:    100 * time.Millisecond,
+		Cooldown:   time.Millisecond,
+		QueueSize:  16,
+	})
+	for i := range 10 {
+		if !c.ReportLatch("hostmetrics", "HardwareCorrupted", "target-"+string(rune('a'+i)), "evidence", "") {
+			t.Fatalf("expected enqueue %d", i)
+		}
+	}
+	start := time.Now()
+	c.Close()
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("Close() took %s with blackholed server (must bound drain instead of 10*100ms)", elapsed)
+	}
+}
+
+func TestBoundTextUTF8Safe(t *testing.T) {
+	for _, tc := range []struct {
+		in     string
+		maxLen int
+		want   string
+	}{
+		{in: "a🚀b", maxLen: 6, want: "a🚀b"},
+		{in: "a🚀b", maxLen: 5, want: "a..."},
+		{in: "a🚀b", maxLen: 4, want: "a..."},
+		{in: "🚀ab", maxLen: 4, want: "..."},
+		{in: "🚀ab", maxLen: 3, want: ""},
+		{in: "ab🚀", maxLen: 3, want: "ab"},
+		{in: "你好世界", maxLen: 7, want: "你..."},
+	} {
+		got := boundText(tc.in, tc.maxLen)
+		if !utf8.ValidString(got) {
+			t.Fatalf("boundText(%q, %d) produced invalid UTF-8: %q", tc.in, tc.maxLen, got)
+		}
+		if len(got) > tc.maxLen {
+			t.Fatalf("boundText(%q, %d) exceeded maxLen (%d > %d)", tc.in, tc.maxLen, len(got), tc.maxLen)
+		}
+		if got != tc.want {
+			t.Fatalf("boundText(%q, %d)=%q want %q", tc.in, tc.maxLen, got, tc.want)
+		}
+	}
+}
+
+func TestLoggerResolvesDynamicSlogDefault(t *testing.T) {
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	logger().Warn("dynamic handler test")
+
+	if !strings.Contains(buf.String(), `"logger":"escalate"`) || !strings.Contains(buf.String(), `"msg":"dynamic handler test"`) {
+		t.Fatalf("expected JSON log via swapped slog.Default(), got: %s", buf.String())
 	}
 }

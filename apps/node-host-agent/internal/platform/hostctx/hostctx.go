@@ -15,6 +15,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -97,6 +98,10 @@ type Deps struct {
 	// Escalate is the shared bounded S4 /webhook/selfheal client
 	// (disabled no-op with zero goroutines when webhook URL is unset).
 	Escalate *escalate.Client
+	// DrainLedger is the shared S1 HAProxy multi-owner drain ledger bound
+	// to WatchdogStateDir so apiprober and controllerhygiene arbitrate on
+	// the same instance even before WatchdogStateDir exists on disk.
+	DrainLedger *hoststate.HAProxyDrainLedger
 }
 
 // Close releases background resources held by Deps (such as the S4

@@ -2,6 +2,9 @@ package etcd_test
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -269,6 +272,79 @@ func TestEtcdDeadLearnerRemovalGuardrails(t *testing.T) {
 		chk.Run(ctx)
 		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
 			t.Fatalf("canceled ctx should not remove learner: %v", got)
+		}
+	})
+
+	t.Run("non_zero_exit_with_valid_health_json_removes_dead_learner_over_1h_and_prunes_stale_markers", func(t *testing.T) {
+		e, fg, chk := deadLearnerSetup(t, true)
+		staleMarker := filepath.Join(e.H.State.Dir, "first-seen-dead-etcd-learner-deadbeef")
+		if err := os.WriteFile(staleMarker, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fg.members = `{"members":[
+			{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+			{"ID":2,"name":"c2","clientURLs":["https://10.0.0.2:2379"],"isLearner":false},
+			{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+		]}`
+		fg.health = `[
+			{"endpoint":"https://10.0.0.1:2379","health":true},
+			{"endpoint":"https://10.0.0.2:2379","health":true},
+			{"endpoint":"https://10.0.0.4:2379","health":false,"error":"context deadline exceeded"}
+		]`
+		base := e.H.Cfg.EtcdctlFn
+		e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "endpoint" && args[1] == "health" {
+				return []byte(fg.health), errors.New("exit status 1")
+			}
+			return base(ctx, args...)
+		}
+
+		// Exact 1h elapsed must NOT confirm (> 1h required in second resolution).
+		chk.Run(context.Background())
+		if _, err := os.Stat(staleMarker); !os.IsNotExist(err) {
+			t.Fatalf("expected pre-restart stale marker %s to be pruned, err=%v", staleMarker, err)
+		}
+		e.Now = e.Now.Add(time.Hour)
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+			t.Fatalf("at exact 1h (not > 1h) must not remove yet, got %v", got)
+		}
+
+		e.Now = e.Now.Add(time.Second)
+		chk.Run(context.Background())
+		if got := memberRemoveCount(fg.ctlCalls); len(got) != 1 || got[0] != "10" {
+			t.Fatalf("expected learner 10 removed when health exits non-zero with valid JSON, got %v", got)
+		}
+	})
+
+	t.Run("non_zero_exit_empty_or_invalid_health_json_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			out  string
+		}{
+			{name: "empty", out: ""},
+			{name: "invalid_json", out: "Error: dial tcp timeout"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, fg, chk := deadLearnerSetup(t, true)
+				fg.members = `{"members":[
+					{"ID":1,"name":"c1","clientURLs":["https://10.0.0.1:2379"],"isLearner":false},
+					{"ID":16,"name":"l16","clientURLs":["https://10.0.0.4:2379"],"isLearner":true}
+				]}`
+				base := e.H.Cfg.EtcdctlFn
+				e.H.Cfg.EtcdctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+					if len(args) >= 2 && args[0] == "endpoint" && args[1] == "health" {
+						return []byte(tc.out), errors.New("exit status 1")
+					}
+					return base(ctx, args...)
+				}
+				chk.Run(context.Background())
+				e.Now = e.Now.Add(2 * time.Hour)
+				chk.Run(context.Background())
+				if got := memberRemoveCount(fg.ctlCalls); len(got) != 0 {
+					t.Fatalf("%s must fail closed, got %v", tc.name, got)
+				}
+			})
 		}
 	})
 }

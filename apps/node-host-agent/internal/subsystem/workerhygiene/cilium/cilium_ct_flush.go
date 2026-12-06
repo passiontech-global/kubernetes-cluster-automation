@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -38,10 +39,9 @@ const (
 	ciliumCTSuspectCadence = 15 * time.Minute
 )
 
-var (
-	validContainerIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-	ctFlushLog         = logx.For("workerhygiene")
-)
+var validContainerIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+func ctFlushLogger() *slog.Logger { return logx.For("workerhygiene") }
 
 // CiliumCTFlushCheck consumes L3 Node AnnoCiliumCTFlushUntil flush authorizations.
 type CiliumCTFlushCheck struct {
@@ -166,7 +166,7 @@ func (c *CiliumCTFlushCheck) readFlushAnnotation(ctx context.Context) (val strin
 		if apierrors.IsNotFound(err) {
 			return "", false, true
 		}
-		ctFlushLog.Warn("cilium-ct-flush: failed to read local node annotations",
+		ctFlushLogger().Warn("cilium-ct-flush: failed to read local node annotations",
 			"node", nodeName, "error", err)
 		return "", false, false
 	}
@@ -190,7 +190,7 @@ func (c *CiliumCTFlushCheck) clearAnnotation(ctx context.Context) {
 	}
 	if _, err := c.d.Cfg.Client.CoreV1().Nodes().Patch(ctx, c.d.Cfg.NodeName,
 		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		ctFlushLog.Warn("cilium-ct-flush: failed to clear annotation",
+		ctFlushLogger().Warn("cilium-ct-flush: failed to clear annotation",
 			"node", c.d.Cfg.NodeName, "error", err)
 	}
 }
