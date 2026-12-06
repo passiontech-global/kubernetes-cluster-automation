@@ -350,4 +350,69 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 			t.Fatalf("open TargetBreaker must block bounce, got %v", evs)
 		}
 	})
+
+	t.Run("ignores empty-message Evicted and permanent ComparisonError, cleans multiple tombstones, suspended GitRepo skipped, no scPods=unknown", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		fluxSourceLockStaleGauge.Reset()
+
+		// 1. Empty-message Evicted pod (e.g. preemption/OOM without ephemeral-storage signal) + permanent ComparisonError -> ignored.
+		permApp := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Application",
+			"metadata":   map[string]any{"namespace": "argocd", "name": "perm-err"},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{
+					"type":    "ComparisonError",
+					"message": "rpc error: code = Unknown desc = app path does not exist",
+				}},
+			},
+		}}
+		emptyEvicted := testArgoRepoPod("argocd-repo-server-preempt", corev1.PodFailed, false, "Evicted", "", 10*time.Minute, now)
+		live0 := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+		live1 := testArgoRepoPod("argocd-repo-server-1", corev1.PodRunning, true, "", "", 30*time.Minute, now)
+		csEmpty := fake.NewSimpleClientset(emptyEvicted, live0, live1)
+		chkEmpty := NewArgoCDAppStuckCheck(probetest.NewDeps(csEmpty, probetest.OpDyn(permApp))).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chkEmpty.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkEmpty.Deps, chkEmpty)
+		if evs := countPodEvictions(csEmpty); len(evs) != 0 {
+			t.Fatalf("empty-message Evicted + permanent ComparisonError must not bounce live pods, got %v", evs)
+		}
+
+		// 2. Multiple evicted tombstones cleaned up once rolling bounce succeeds.
+		app := testArgoStuckApp("argocd", "web")
+		tomb1 := testArgoRepoPod("argocd-repo-server-ev1", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		tomb2 := testArgoRepoPod("argocd-repo-server-ev2", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 9*time.Minute, now)
+		csMulti := fake.NewSimpleClientset(tomb1, tomb2, live0, live1)
+		dMulti := probetest.NewDeps(csMulti, probetest.OpDyn(app))
+		polMulti := heal.NewPolicy()
+		polMulti.ConfigureBudget(10, time.Hour)
+		dMulti.Policy = polMulti
+		chkMulti := NewArgoCDAppStuckCheck(dMulti).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chkMulti.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkMulti.Deps, chkMulti)
+		for _, tName := range []string{"argocd-repo-server-ev1", "argocd-repo-server-ev2"} {
+			if _, err := csMulti.CoreV1().Pods("argocd").Get(t.Context(), tName, metav1.GetOptions{}); err == nil {
+				t.Fatalf("expected evicted tombstone %s to be deleted", tName)
+			}
+		}
+
+		// 3. Suspended Flux GitRepository skipped; non-suspended with 0 source-controller pods uses backing="unknown".
+		grSusp := gitRepoWithLock("flux-system", "suspended-repo", "stale .git/index.lock", now.Add(-15*time.Minute))
+		_ = unstructured.SetNestedField(grSusp.Object, true, "spec", "suspend")
+		grActiveNoPod := gitRepoWithLock("flux-system", "active-repo", "stale .git/index.lock", now.Add(-15*time.Minute))
+		csFlux := fake.NewSimpleClientset()
+		chkFlux := NewFluxKustomizationHealthCheck(probetest.NewDeps(csFlux, probetest.OpDyn(grSusp, grActiveNoPod))).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chkFlux.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkFlux.Deps, chkFlux)
+		if m := probetest.FindMetric(t, "node_automation_flux_source_git_lock_stale", map[string]string{
+			"namespace": "flux-system", "name": "suspended-repo", "backing": "unknown",
+		}); m != nil {
+			t.Fatalf("suspended GitRepository must be skipped: %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_flux_source_git_lock_stale", map[string]string{
+			"namespace": "flux-system", "name": "active-repo", "backing": "unknown",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected backing=unknown metric when 0 source-controller pods present, got %v", m)
+		}
+	})
 }

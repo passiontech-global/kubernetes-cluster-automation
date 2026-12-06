@@ -80,6 +80,10 @@ func (c *gpuFleetStragglerGuardCheck) reconcileGPUXidRemediations(
 			sortedNodes = append(sortedNodes, n)
 		}
 	}
+	c.xidEvictCooldown.PruneExpired(now, gpuXidEvictCooldown)
+	c.xidPodCooldown.PruneExpired(now, gpuXidEvictCooldown)
+	c.xidCordonCooldown.PruneExpired(now, gpuXidEvictCooldown)
+	c.xidRMACooldown.PruneExpired(now, gpuXidRMAEscalateCool)
 	sort.Slice(sortedNodes, func(i, j int) bool {
 		return sortedNodes[i].Name < sortedNodes[j].Name
 	})
@@ -244,22 +248,17 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	recurredAfterReboot := n.Annotations[gpuXidRMARequiredAnno] != "" ||
 		(prevBootID != "" && curBootID != "" && prevBootID != curBootID)
 
-	breakerKey := "xid63/" + n.Name
-	if !recurredAfterReboot {
-		if allowed, _ := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
-			recurredAfterReboot = true
-		}
-	}
-
 	if recurredAfterReboot {
 		return c.handleXid63RMARecurrence(ctx, log, now, n, prevBootID, curBootID, em)
 	}
 
-	// Already cordoned and reboot-requested on the SAME boot -> wait for kured/operator reboot.
+	// Already cordoned and reboot-requested on the SAME boot -> wait for kured/operator reboot
+	// without burning TargetBreaker or budget slots across consecutive sweeps.
 	if n.Spec.Unschedulable && n.Annotations[gpuXidRebootRequestedAnno] != "" {
 		return false
 	}
 
+	breakerKey := "xid63/" + n.Name
 	cooldownKey := probefw.SelfHealKey(CheckNameGPUFleetStragglerGuard, breakerKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:    heal.ScopeAny,
@@ -270,9 +269,16 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		Cooldown: gpuXidEvictCooldown,
 		Now:      now,
 	})
+	if unverifiable {
+		c.IncError(ctx)
+	}
 	if unverifiable || !proceed {
-		c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now)
 		return false
+	}
+
+	if allowed, _ := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
+		c.RefundGrant(ctx, now)
+		return c.handleXid63RMARecurrence(ctx, log, now, n, prevBootID, curBootID, em)
 	}
 
 	bootStamp := cmp.Or(curBootID, "unknown-boot")
@@ -304,7 +310,6 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		return pErr
 	})
 	if err != nil {
-		c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now)
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("Xid 63 cordon+reboot patch forbidden", "node", n.Name, "err", err)
 		} else if !apierrors.IsNotFound(err) {
@@ -314,7 +319,6 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		return false
 	}
 	if !executed {
-		c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now)
 		return false
 	}
 
@@ -351,39 +355,53 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 	needPatch := !n.Spec.Unschedulable || n.Annotations[gpuXidRMARequiredAnno] == ""
 	mutated := false
 	if needPatch {
-		// Re-cordon & latch RMA sentinel even under maintenance holds unless dry-run.
-		ts := now.UTC().Format(time.RFC3339)
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:           c.CS,
-			Obj:          n,
-			Action:       "gpu-xid63-rma-cordon",
-			Now:          now,
-			TargetModule: CheckNameGPUFleetStragglerGuard,
-			TargetKey:    "xid63-rma/" + n.Name,
-			Policy:       c.Policy,
-		}, func(pctx context.Context) error {
-			patch, mErr := json.Marshal(map[string]any{
-				"spec": map[string]any{"unschedulable": true},
-				"metadata": map[string]any{
-					"annotations": map[string]any{
-						gpuXidRMARequiredAnno: ts,
-					},
-				},
-			})
-			if mErr != nil {
-				return mErr
-			}
-			_, pErr := c.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
-			return pErr
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+			Scope:              heal.ScopeAny,
+			NodeName:           n.Name,
+			Obj:                n,
+			SkipBudget:         true,
+			SkipPartitionGuard: true,
+			Now:                now,
 		})
-		if err != nil {
-			if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) {
-				c.IncError(ctx)
+		if unverifiable {
+			c.IncError(ctx)
+		}
+		if unverifiable || !proceed {
+			log.Info("DEFER: maintenance hold deferred Xid 63 RMA cordon patch", "node", n.Name)
+		} else {
+			ts := now.UTC().Format(time.RFC3339)
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:           c.CS,
+				Obj:          n,
+				Action:       "gpu-xid63-rma-cordon",
+				Now:          now,
+				TargetModule: CheckNameGPUFleetStragglerGuard,
+				TargetKey:    "xid63-rma/" + n.Name,
+				Policy:       c.Policy,
+			}, func(pctx context.Context) error {
+				patch, mErr := json.Marshal(map[string]any{
+					"spec": map[string]any{"unschedulable": true},
+					"metadata": map[string]any{
+						"annotations": map[string]any{
+							gpuXidRMARequiredAnno: ts,
+						},
+					},
+				})
+				if mErr != nil {
+					return mErr
+				}
+				_, pErr := c.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+				return pErr
+			})
+			if err != nil {
+				if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) {
+					c.IncError(ctx)
+				}
+				log.Error(err, "Xid 63 RMA cordon patch failed", "node", n.Name)
+			} else if executed {
+				mutated = true
+				c.InvalidateNodes(ctx)
 			}
-			log.Error(err, "Xid 63 RMA cordon patch failed", "node", n.Name)
-		} else if executed {
-			mutated = true
-			c.InvalidateNodes(ctx)
 		}
 	}
 

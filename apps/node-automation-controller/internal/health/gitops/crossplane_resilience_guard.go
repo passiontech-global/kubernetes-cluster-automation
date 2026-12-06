@@ -166,7 +166,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
-	var massRep, provRep, summaryRep probefw.SweepReport
+	var massRep, provRep, crdRep, summaryRep probefw.SweepReport
 	providers, err := c.SafeAllUnstructured(ctx, crossplaneGVRProvider)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -176,19 +176,24 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 		c.lastMRAuthStorms = nil
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return probefw.Result{Pass: true}
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: crossplane providers list skipped (403)", "error", err)
 		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list forbidden (403)", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list forbidden (403)", &summaryRep, nil)
+		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list forbidden (403)", &summaryRep, nil)
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 	case err != nil:
 		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list error", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list error", &summaryRep, nil)
+		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list error", &summaryRep, nil)
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providers: %w", err))
 		return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 	}

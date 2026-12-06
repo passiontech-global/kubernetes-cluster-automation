@@ -16,12 +16,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -39,8 +42,10 @@ import (
 const (
 	crossplaneCRDBudgetPauseEnv = "NODE_AUTOMATION_CROSSPLANE_CRD_BUDGET_PAUSE_ENABLED"
 
-	crossplaneCRDBudgetMaxCount = 400
-	crossplaneCRDBudgetMaxBytes = int64(128 * 1024 * 1024) // 128 MiB raw CRD/OpenAPI pre-OOM budget
+	crossplaneCRDBudgetMaxCount   = 400
+	crossplaneCRDBudgetMaxBytes   = int64(128 * 1024 * 1024) // 128 MiB raw CRD/OpenAPI pre-OOM budget
+	crossplaneCRDGetMissThreshold = 10
+	crossplaneCRDFallbackPageSize = int64(25)
 
 	crossplaneCRDBudgetPauseAnno       = "passiontech.dev/crossplane-crd-budget-paused"
 	crossplaneCRDBudgetPrevSuspendAnno = "passiontech.dev/crossplane-crd-budget-prev-suspend"
@@ -94,7 +99,6 @@ func (c *crossplaneResilienceGuardCheck) reconcileCrossplaneCRDBudget(
 			log.V(1).Info("WARN: AllCRDs skipped for Crossplane CRD budget", "error", err)
 			crdRep.CarryLedgerTo(&c.crdBudgetEmit, "crd list skipped", summaryRep, nil)
 		} else {
-			c.IncError(ctx)
 			summaryRep.InfraErr(fmt.Errorf("list CRDs for crossplane pre-OOM budget: %w", err))
 			crdRep.CarryLedgerTo(&c.crdBudgetEmit, "crd list error", summaryRep, nil)
 		}
@@ -107,19 +111,7 @@ func (c *crossplaneResilienceGuardCheck) reconcileCrossplaneCRDBudget(
 		sizeIdx = kube.CRDSizeIndex
 	}
 	crdCount := len(crds)
-	var totalBytes int64
-	for i := range crds {
-		crd := &crds[i]
-		if sizeIdx != nil {
-			if sz, ok := sizeIdx.Lookup(crd.Name, crd.ResourceVersion); ok {
-				totalBytes += sz
-				continue
-			}
-		}
-		if raw, mErr := json.Marshal(crd); mErr == nil {
-			totalBytes += int64(len(raw))
-		}
-	}
+	totalBytes := c.computeClusterCRDBytes(ctx, log, crds, sizeIdx)
 
 	crossplaneClusterCRDCountGauge.Set(float64(crdCount))
 	crossplaneClusterCRDBytesGauge.Set(float64(totalBytes))
@@ -185,6 +177,19 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 		crdCount, crossplaneCRDBudgetMaxCount, totalBytes/(1024*1024),
 		crossplaneCRDBudgetMaxBytes/(1024*1024))
 
+	// Build installed Crossplane Provider names so HelmRelease matching catches named
+	// Crossplane providers without false-matching unrelated *-provider-* charts.
+	installedProviders := make(map[string]bool, len(providers))
+	sortedProviders := slices.Clone(providers)
+	sort.Slice(sortedProviders, func(i, j int) bool {
+		return sortedProviders[i].GetName() < sortedProviders[j].GetName()
+	})
+	for i := range sortedProviders {
+		if pname := strings.ToLower(sortedProviders[i].GetName()); pname != "" {
+			installedProviders[pname] = true
+		}
+	}
+
 	// 1. Pause matching Crossplane HelmReleases (spec.suspend = true with restore annotation).
 	for _, hrGVR := range k8smeta.HelmReleaseGVRs {
 		var hrs []unstructured.Unstructured
@@ -204,9 +209,15 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 		if len(hrs) == 0 {
 			continue
 		}
+		sort.Slice(hrs, func(i, j int) bool {
+			if hrs[i].GetNamespace() != hrs[j].GetNamespace() {
+				return hrs[i].GetNamespace() < hrs[j].GetNamespace()
+			}
+			return hrs[i].GetName() < hrs[j].GetName()
+		})
 		for i := range hrs {
 			hr := &hrs[i]
-			if !isCrossplaneHelmRelease(hr) {
+			if !isCrossplaneHelmRelease(hr, installedProviders) {
 				continue
 			}
 			suspended, _, _ := unstructured.NestedBool(hr.Object, "spec", "suspend")
@@ -221,8 +232,8 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 	}
 
 	// 2. Pause Crossplane Providers (crossplane.io/paused = "true" with restore annotation).
-	for i := range providers {
-		prov := &providers[i]
+	for i := range sortedProviders {
+		prov := &sortedProviders[i]
 		annos := prov.GetAnnotations()
 		if annos[crossplanePausedAnno] == "true" || annos[crossplaneCRDBudgetPauseAnno] != "" {
 			continue
@@ -267,6 +278,9 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 		Cooldown: crossplaneCRDBudgetPauseCooldown,
 		Now:      now,
 	})
+	if unverifiable {
+		c.IncError(ctx)
+	}
 	if unverifiable || !proceed {
 		return false
 	}
@@ -307,8 +321,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 		return pErr
 	})
 	if err != nil {
-		c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, breakerKey, now)
-		c.RefundGrant(ctx, now)
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
 			log.V(1).Info("WARN: Crossplane HelmRelease pause skipped (403/404)", "hr", fluxKey, "error", err)
 		} else {
@@ -318,7 +330,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 		return false
 	}
 	if !executed {
-		c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, breakerKey, now)
 		return false
 	}
 
@@ -353,6 +364,9 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		Cooldown: crossplaneCRDBudgetPauseCooldown,
 		Now:      now,
 	})
+	if unverifiable {
+		c.IncError(ctx)
+	}
 	if unverifiable || !proceed {
 		return false
 	}
@@ -395,8 +409,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		return pErr
 	})
 	if err != nil {
-		c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, breakerKey, now)
-		c.RefundGrant(ctx, now)
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
 			log.V(1).Info("WARN: Crossplane Provider pause skipped (403/404)", "provider", name, "error", err)
 		} else {
@@ -406,7 +418,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		return false
 	}
 	if !executed {
-		c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, breakerKey, now)
 		return false
 	}
 
@@ -421,17 +432,102 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 	return true
 }
 
-func isCrossplaneHelmRelease(hr *unstructured.Unstructured) bool {
+func (c *crossplaneResilienceGuardCheck) computeClusterCRDBytes(
+	ctx context.Context,
+	log logr.Logger,
+	crds []apiextensionsv1.CustomResourceDefinition,
+	sizeIdx *kube.CRDSizeTable,
+) int64 {
+	var totalBytes int64
+	var misses []apiextensionsv1.CustomResourceDefinition
+	for i := range crds {
+		crd := &crds[i]
+		if sizeIdx != nil {
+			if sz, ok := sizeIdx.Lookup(crd.Name, crd.ResourceVersion); ok {
+				totalBytes += sz
+				continue
+			}
+		}
+		misses = append(misses, *crd)
+	}
+	if len(misses) == 0 {
+		return totalBytes
+	}
+
+	missByName := make(map[string]apiextensionsv1.CustomResourceDefinition, len(misses))
+	for i := range misses {
+		missByName[misses[i].Name] = misses[i]
+	}
+
+	if c.Dyn != nil {
+		if len(misses) <= crossplaneCRDGetMissThreshold {
+			for _, m := range misses {
+				obj, err := c.Dyn.Resource(k8smeta.GVRCustomResourceDefinition).Get(ctx, m.Name, metav1.GetOptions{})
+				if err != nil {
+					continue
+				}
+				if sz, sErr := kube.JSONSize(obj); sErr == nil && sz > 0 {
+					totalBytes += sz
+					if sizeIdx != nil {
+						sizeIdx.Record(m.Name, m.ResourceVersion, sz)
+					}
+					delete(missByName, m.Name)
+				}
+			}
+		} else {
+			// Bulk cold miss: stream paginated raw CRDs (schemas die with each page, zero heap pin).
+			lErr := c.safeListEach(ctx, k8smeta.GVRCustomResourceDefinition,
+				metav1.ListOptions{Limit: crossplaneCRDFallbackPageSize},
+				func(page []unstructured.Unstructured) error {
+					for i := range page {
+						name := page[i].GetName()
+						m, wanted := missByName[name]
+						if !wanted {
+							continue
+						}
+						if sz, sErr := kube.JSONSize(&page[i]); sErr == nil && sz > 0 {
+							totalBytes += sz
+							if sizeIdx != nil {
+								sizeIdx.Record(name, m.ResourceVersion, sz)
+							}
+							delete(missByName, name)
+						}
+					}
+					return nil
+				})
+			if lErr != nil {
+				log.V(1).Info("WARN: paginated unstripped CRD size fallback partial", "error", lErr)
+			}
+		}
+	}
+
+	for _, m := range missByName {
+		if sz, sErr := kube.JSONSize(&m); sErr == nil {
+			totalBytes += sz
+		}
+	}
+	return totalBytes
+}
+
+func isCrossplaneHelmRelease(hr *unstructured.Unstructured, installedProviders map[string]bool) bool {
 	if hr == nil {
 		return false
 	}
 	ns := strings.ToLower(hr.GetNamespace())
 	name := strings.ToLower(hr.GetName())
-	if strings.Contains(ns, "crossplane") || strings.Contains(name, "crossplane") || strings.Contains(name, "provider-") {
+	if strings.Contains(ns, "crossplane") || strings.Contains(name, "crossplane") || strings.Contains(name, "upbound") {
 		return true
 	}
 	chart, _, _ := unstructured.NestedString(hr.Object, "spec", "chart", "spec", "chart")
 	chartRef, _, _ := unstructured.NestedString(hr.Object, "spec", "chartRef", "name")
 	combined := strings.ToLower(chart + " " + chartRef)
-	return strings.Contains(combined, "crossplane") || strings.Contains(combined, "provider-")
+	if strings.Contains(combined, "crossplane") || strings.Contains(combined, "upbound") {
+		return true
+	}
+	for provName := range installedProviders {
+		if strings.Contains(name, provName) || strings.Contains(combined, provName) {
+			return true
+		}
+	}
+	return false
 }

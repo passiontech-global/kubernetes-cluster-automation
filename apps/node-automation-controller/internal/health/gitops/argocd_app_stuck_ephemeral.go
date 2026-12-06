@@ -31,9 +31,10 @@ import (
 )
 
 const (
-	argocdRepoServerEphemeralHealEnv  = "NODE_AUTOMATION_ARGOCD_REPOSERVER_EPHEMERAL_HEAL_ENABLED"
-	argocdRepoServerEphemeralCool     = 15 * time.Minute
-	argocdRepoServerEphemeralEventGap = 15 * time.Minute
+	argocdRepoServerEphemeralHealEnv   = "NODE_AUTOMATION_ARGOCD_REPOSERVER_EPHEMERAL_HEAL_ENABLED"
+	argocdRepoServerEphemeralCool      = 15 * time.Minute
+	argocdRepoServerEphemeralEventGap  = 15 * time.Minute
+	argocdMaxTombstonesCleanedPerSweep = 10
 )
 
 var (
@@ -60,6 +61,8 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 	alreadyStuck bool,
 ) string {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameArgoCDAppStuck)
+	p.ephemeralCooldown.PruneExpired(now, argocdRepoServerEphemeralCool)
+	p.ephemeralEventCooldown.PruneExpired(now, argocdRepoServerEphemeralEventGap)
 	var rep probefw.SweepReport
 
 	hasStuckApps := alreadyStuck || argoAppsHaveTmpOrComparisonError(apps)
@@ -184,11 +187,20 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 		}
 	}
 
-	// Clean up evicted tombstone once rolling bounce succeeded (or when no live pods remain under non-held state).
+	// Clean up evicted tombstones once rolling bounce succeeded (or when no live pods remain).
 	if len(tombstones) > 0 && (bounced || len(liveRunning) == 0) {
-		sort.Slice(tombstones, func(i, j int) bool { return tombstones[i].Name < tombstones[j].Name })
-		tomb := tombstones[0]
-		if tomb.DeletionTimestamp == nil {
+		sort.Slice(tombstones, func(i, j int) bool {
+			if tombstones[i].Namespace != tombstones[j].Namespace {
+				return tombstones[i].Namespace < tombstones[j].Namespace
+			}
+			return tombstones[i].Name < tombstones[j].Name
+		})
+		limit := min(len(tombstones), argocdMaxTombstonesCleanedPerSweep)
+		for i := range limit {
+			tomb := tombstones[i]
+			if tomb.DeletionTimestamp != nil {
+				continue
+			}
 			p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
 				Check:     CheckNameArgoCDAppStuck,
 				TargetKey: "argocd-repo-tombstone/" + tomb.Namespace + "/" + tomb.Name,
@@ -218,7 +230,7 @@ func isEphemeralOrTmpEviction(pod *corev1.Pod) bool {
 			strings.Contains(msg, "/tmp") ||
 			strings.Contains(msg, "disk") ||
 			strings.Contains(msg, "local storage") ||
-			msg == ""
+			strings.Contains(msg, "no space left on device")
 	}
 	return podHasTmpOrEphemeralSignal(pod)
 }
@@ -261,9 +273,13 @@ func argoAppsHaveTmpOrComparisonError(apps []unstructured.Unstructured) bool {
 			if !ok {
 				continue
 			}
-			msg := strings.ToLower(fmt.Sprint(m["message"]))
+			rawMsg, _ := m["message"].(string)
+			msg := strings.ToLower(rawMsg)
 			typ, _ := m["type"].(string)
-			if typ == "ComparisonError" || strings.Contains(msg, "/tmp") || strings.Contains(msg, "ephemeral-storage") || strings.Contains(msg, "no space left") {
+			if strings.Contains(msg, "/tmp") || strings.Contains(msg, "ephemeral-storage") || strings.Contains(msg, "no space left") {
+				return true
+			}
+			if typ == "ComparisonError" && !isPermanentComparisonError(rawMsg) {
 				return true
 			}
 		}

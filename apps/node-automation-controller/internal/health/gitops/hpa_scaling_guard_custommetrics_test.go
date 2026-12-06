@@ -173,4 +173,33 @@ func TestHPACustomMetricStabilizationAuditAndPromAdapterBounce(t *testing.T) {
 			t.Fatalf("0 Ready siblings must block prometheus-adapter bounce, got %v", evs)
 		}
 	})
+
+	t.Run("all-Ready adapters require sustained >=5m blindness or >=2 blind HPAs before bounce", func(t *testing.T) {
+		hpaCustomMetricPostureGauge.Reset()
+		singleFresh := customMetricHPA("apps", "api-fresh", ptr.To(int32(180)), "FailedGetPodsMetric")
+		singleFresh.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Minute))
+		pa0 := promAdapterPod("monitoring", "prometheus-adapter-0", true, 2*time.Hour, now)
+		pa1 := promAdapterPod("monitoring", "prometheus-adapter-1", true, time.Hour, now)
+
+		cs := fake.NewSimpleClientset(singleFresh, pa0, pa1)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(5, time.Hour)
+		d.Policy = pol
+		chk := NewHPAScalingGuardCheck(d).(*hpaScalingGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		// Sweep 1 (<5m, single blind HPA, all adapters Ready): no bounce!
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if evs := hpaCountEvictions(cs); len(evs) != 0 {
+			t.Fatalf("single fresh blind HPA with all-Ready adapters must not bounce immediately, got %v", evs)
+		}
+
+		// Sweep 2 at +5m (>=5m sustained blindness): bounces oldest Ready adapter with ReadySiblings>=1!
+		probetest.FreezeNow(chk.Deps, now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if evs := hpaCountEvictions(cs); len(evs) != 1 || evs[0] != "monitoring/prometheus-adapter-0" {
+			t.Fatalf("sustained >=5m blindness with ReadySiblings>=1 must bounce adapter, got %v", evs)
+		}
+	})
 }

@@ -37,6 +37,7 @@ const (
 	hpaPromAdapterBounceEnv     = "NODE_AUTOMATION_PROMETHEUS_ADAPTER_BOUNCE_ENABLED"
 	hpaCustomMetricMinStabSec   = int32(180)
 	hpaPromAdapterBounceCool    = 15 * time.Minute
+	hpaPromAdapterBlindMinAge   = 5 * time.Minute
 	hpaCustomPostureEventCool   = 6 * time.Hour
 	hpaCustomPostureLowStabKey  = "low_stabilization_window"
 	hpaPromAdapterComponentName = "prometheus-adapter"
@@ -66,11 +67,15 @@ func (p *hpaScalingGuardCheck) reconcileHPACustomMetricPostureAndAdapter(
 	now time.Time,
 ) string {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameHPAScalingGuard)
+	p.promAdapterCooldown.PruneExpired(now, hpaPromAdapterBounceCool)
+	p.customPostureEventCool.PruneExpired(now, hpaCustomPostureEventCool)
 	var postureRep probefw.SweepReport
 	em := k8sevents.NewEventEmitter(p.CS, log, &p.customPostureEventCool, hpaCustomPostureEventCool,
 		10, cmp.Or(p.Name, CheckNameHPAScalingGuard), now)
 
 	var blindHPAs []string
+	sustainedBlind := false
+	blindSeenKeep := map[string]bool{}
 	for i := range hpas {
 		hpa := &hpas[i]
 		if isCustomOrExternalOnlyHPA(hpa) && !hpaHasScaleDownStabilization(hpa, hpaCustomMetricMinStabSec) {
@@ -93,14 +98,25 @@ func (p *hpaScalingGuardCheck) reconcileHPACustomMetricPostureAndAdapter(
 			})
 		}
 
-		if !isKEDAManagedHPA(hpa) && hpaHasCustomMetricBlindness(hpa) {
-			blindHPAs = append(blindHPAs, hpa.Namespace+"/"+hpa.Name)
+		if !isKEDAManagedHPA(hpa) {
+			if blind, condAge := hpaHasCustomMetricBlindness(hpa, now); blind {
+				hkey := hpa.Namespace + "/" + hpa.Name
+				blindHPAs = append(blindHPAs, hkey)
+				blindSeenKeep[hkey] = true
+				p.promAdapterBlindSeen.Observe(hkey, now)
+				if condAge >= hpaPromAdapterBlindMinAge {
+					sustainedBlind = true
+				} else if seenAge, okSeen := p.promAdapterBlindSeen.Seen(hkey, now); okSeen && seenAge >= hpaPromAdapterBlindMinAge {
+					sustainedBlind = true
+				}
+			}
 		}
 	}
+	p.promAdapterBlindSeen.Prune(func(k string) bool { return blindSeenKeep[k] })
 	postureRep.Close(&p.customPostureEmitted, hpaCustomMetricPostureGauge.DeleteLabelValues)
 
 	if len(blindHPAs) > 0 && p.promAdapterBounceEnabled && !grantSpent {
-		p.maybeBouncePrometheusAdapter(ctx, log, blindHPAs, now)
+		p.maybeBouncePrometheusAdapter(ctx, log, blindHPAs, sustainedBlind || len(blindHPAs) >= 2, now)
 	}
 
 	if len(postureRep.Findings()) == 0 {
@@ -113,6 +129,7 @@ func (p *hpaScalingGuardCheck) maybeBouncePrometheusAdapter(
 	ctx context.Context,
 	log logr.Logger,
 	blindHPAs []string,
+	sustainedOrMultiBlind bool,
 	now time.Time,
 ) {
 	pods, err := p.AllPods(ctx)
@@ -143,6 +160,21 @@ func (p *hpaScalingGuardCheck) maybeBouncePrometheusAdapter(
 		}
 	}
 	if len(candidates) == 0 {
+		return
+	}
+
+	hasUnreadyAdapter := false
+	for _, cand := range candidates {
+		if !kube.PodReadyCond(cand) {
+			hasUnreadyAdapter = true
+			break
+		}
+	}
+	// When all prometheus-adapter pods report Ready=True, require either >=5m sustained
+	// custom-metric blindness or >=2 concurrently blind HPAs before bouncing.
+	if !hasUnreadyAdapter && !sustainedOrMultiBlind {
+		log.Info("OBSERVE: prometheus-adapter pods Ready and single blind HPA not yet sustained >=5m",
+			"blindHPAs", strings.Join(blindHPAs, ","))
 		return
 	}
 
@@ -216,22 +248,30 @@ func hpaHasScaleDownStabilization(hpa *autoscalingv2.HorizontalPodAutoscaler, mi
 	return *hpa.Spec.Behavior.ScaleDown.StabilizationWindowSeconds >= minSec
 }
 
-func hpaHasCustomMetricBlindness(hpa *autoscalingv2.HorizontalPodAutoscaler) bool {
+func hpaHasCustomMetricBlindness(hpa *autoscalingv2.HorizontalPodAutoscaler, now time.Time) (bool, time.Duration) {
 	for i := range hpa.Status.Conditions {
 		c := &hpa.Status.Conditions[i]
 		if c.Status != corev1.ConditionFalse {
 			continue
 		}
+		matched := false
 		switch c.Reason {
 		case "FailedGetPodsMetric", "FailedGetExternalMetric", "FailedGetObjectMetric":
-			return true
+			matched = true
 		case "FailedComputeMetricsReplicas":
 			if isCustomOrExternalOnlyHPA(hpa) {
-				return true
+				matched = true
 			}
 		}
+		if matched {
+			var age time.Duration
+			if !c.LastTransitionTime.IsZero() && now.After(c.LastTransitionTime.Time) {
+				age = now.Sub(c.LastTransitionTime.Time)
+			}
+			return true, age
+		}
 	}
-	return false
+	return false, 0
 }
 
 func isPrometheusAdapterPod(pod *corev1.Pod) bool {

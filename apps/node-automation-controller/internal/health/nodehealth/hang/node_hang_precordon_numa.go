@@ -83,6 +83,8 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 	ctx context.Context, log logr.Logger, nodes []corev1.Node, now time.Time,
 ) string {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	p.numaTaintCooldown.PruneExpired(now, numaTaintCooldown)
+	p.numaEventCooldown.PruneExpired(now, numaEventCooldown)
 	var rep probefw.SweepReport
 
 	pods, err := p.AllPods(ctx)
@@ -203,7 +205,7 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 			continue
 		}
 		_, hasBurst := burstNodes[n.Name]
-		expired := numaTaintExpired(n, now)
+		expired := numaTaintExpired(ctx, n, now)
 		if hasBurst && !expired {
 			continue
 		}
@@ -224,6 +226,9 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 			SkipPartitionGuard: true,
 			Now:                now,
 		})
+		if unverifiable {
+			p.IncError(ctx)
+		}
 		if unverifiable || !proceed {
 			log.Info("DEFER: maintenance hold deferred NUMA topology untaint",
 				"node", n.Name, "reason", action)
@@ -313,6 +318,9 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		Cooldown: numaTaintCooldown,
 		Now:      now,
 	})
+	if unverifiable {
+		p.IncError(ctx)
+	}
 	if unverifiable || !proceed {
 		return taintedCount
 	}
@@ -352,7 +360,6 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 			corev1.TaintEffectPreferNoSchedule)
 	})
 	if err != nil {
-		p.RefundTarget(ctx, CheckNameNodeHang, breakerKey, now)
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("taint node forbidden (numa topology)", "node", n.Name, "err", err)
 		} else if !apierrors.IsNotFound(err) {
@@ -362,7 +369,6 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		return taintedCount
 	}
 	if !executed {
-		p.RefundTarget(ctx, CheckNameNodeHang, breakerKey, now)
 		return taintedCount
 	}
 
@@ -447,11 +453,11 @@ func numaBurstOwnerKey(pod *corev1.Pod) string {
 	return ""
 }
 
-func numaTaintExpired(n *corev1.Node, now time.Time) bool {
+func numaTaintExpired(ctx context.Context, n *corev1.Node, now time.Time) bool {
 	if n == nil {
 		return false
 	}
-	raw := n.Annotations[numaTopologyTaintUntilAnno]
+	raw := kube.EffectiveAnno(ctx, n, numaTopologyTaintUntilAnno)
 	if raw == "" {
 		return false
 	}

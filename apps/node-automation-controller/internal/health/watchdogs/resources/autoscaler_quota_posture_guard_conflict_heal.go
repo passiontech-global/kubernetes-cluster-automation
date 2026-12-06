@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,6 +77,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 	summaryRep *probefw.SweepReport,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerQuotaPostureGuard)
+	c.vpaDisableCooldown.PruneExpired(now, autoscalerVPAOffCooldown)
 	if c.Dyn == nil {
 		return
 	}
@@ -86,7 +88,6 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 			log.V(1).Info("WARN: events list forbidden (VPA flapping conflict correlation)", "error", err)
 			flapConflictRep.CarryLedgerTo(&c.flapConflictEmitted, "events list forbidden", summaryRep, nil)
 		} else {
-			c.IncError(ctx)
 			summaryRep.InfraErr(fmt.Errorf("list events for VPA flapping correlation: %w", err))
 			flapConflictRep.CarryLedgerTo(&c.flapConflictEmitted, "events list error", summaryRep, nil)
 		}
@@ -114,7 +115,6 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 			log.V(1).Info("WARN: HPAs list forbidden (VPA flapping conflict correlation)", "error", err)
 			flapConflictRep.CarryLedgerTo(&c.flapConflictEmitted, "hpa list forbidden", summaryRep, nil)
 		} else {
-			c.IncError(ctx)
 			summaryRep.InfraErr(fmt.Errorf("list hpas for VPA flapping correlation: %w", err))
 			flapConflictRep.CarryLedgerTo(&c.flapConflictEmitted, "hpa list error", summaryRep, nil)
 		}
@@ -135,15 +135,20 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerPostureEventCooldown,
 		autoscalerFlapEventCap, cmp.Or(c.Name, CheckNameAutoscalerQuotaPostureGuard), now)
 
-	sort.Slice(vpas, func(i, j int) bool {
-		if vpas[i].GetNamespace() != vpas[j].GetNamespace() {
-			return vpas[i].GetNamespace() < vpas[j].GetNamespace()
+	// Clone before sorting so we never mutate the SweepSnapshot memoized slice in place.
+	sortedVPAs := slices.Clone(vpas)
+	sort.Slice(sortedVPAs, func(i, j int) bool {
+		if sortedVPAs[i].GetNamespace() != sortedVPAs[j].GetNamespace() {
+			return sortedVPAs[i].GetNamespace() < sortedVPAs[j].GetNamespace()
 		}
-		return vpas[i].GetName() < vpas[j].GetName()
+		return sortedVPAs[i].GetName() < sortedVPAs[j].GetName()
 	})
 
-	for i := range vpas {
-		vpa := &vpas[i]
+	for i := range sortedVPAs {
+		vpa := &sortedVPAs[i]
+		if vpa.GetDeletionTimestamp() != nil {
+			continue
+		}
 		mode, _ := k8smeta.NestedString(vpa.Object, "spec", "updatePolicy", "updateMode")
 		switch mode {
 		case "", "Auto", "Recreate", "InPlaceOrRecreate":
@@ -233,6 +238,9 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		Cooldown: autoscalerVPAOffCooldown,
 		Now:      now,
 	})
+	if unverifiable {
+		c.IncError(ctx)
+	}
 	if unverifiable || !proceed {
 		return
 	}
@@ -276,8 +284,6 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		return pErr
 	})
 	if err != nil {
-		c.RefundTarget(ctx, CheckNameAutoscalerQuotaPostureGuard, breakerKey, now)
-		c.RefundGrant(ctx, now)
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
 			log.V(1).Info("WARN: VPA updateMode=Off patch skipped (403/404)", "vpa", fluxKey, "error", err)
 		} else {
@@ -287,7 +293,6 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		return
 	}
 	if !executed {
-		c.RefundTarget(ctx, CheckNameAutoscalerQuotaPostureGuard, breakerKey, now)
 		return
 	}
 
@@ -322,8 +327,9 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 type autoscalerFlapEvent struct {
 	first time.Time
 	last  time.Time
-	dir   int // +1 up, -1 down
+	up    bool
 	rs    string
+	name  string
 	count int
 }
 
@@ -337,13 +343,6 @@ func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscal
 		if ts.IsZero() || ts.Before(cutoff) {
 			continue
 		}
-		first := ts
-		if !ev.FirstTimestamp.IsZero() && ev.FirstTimestamp.Time.Before(first) {
-			first = ev.FirstTimestamp.Time
-		}
-		if first.Before(cutoff) {
-			first = cutoff
-		}
 
 		dir := 0
 		switch ev.Reason {
@@ -353,15 +352,9 @@ func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscal
 			dir = -1
 		case "ScalingReplicaSet", "SuccessfulRescale":
 			low := strings.ToLower(ev.Message)
-			switch {
-			case strings.Contains(low, "scaled up") || strings.Contains(low, "new size:"):
-				// Fallback for SuccessfulRescale if direction is unambiguous:
-				if strings.Contains(low, "scaled up") || strings.Contains(low, "above target") {
-					dir = 1
-				} else if strings.Contains(low, "scaled down") || strings.Contains(low, "below target") {
-					dir = -1
-				}
-			case strings.Contains(low, "scaled down"):
+			if strings.Contains(low, "scaled up") || strings.Contains(low, "above target") {
+				dir = 1
+			} else if strings.Contains(low, "scaled down") || strings.Contains(low, "below target") {
 				dir = -1
 			}
 		default:
@@ -379,34 +372,40 @@ func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscal
 		if kind == "" || name == "" {
 			continue
 		}
-		cnt := int(ev.Count)
-		if ev.Series != nil && int(ev.Series.Count) > cnt {
-			cnt = int(ev.Series.Count)
-		}
-		if cnt < 1 {
-			cnt = 1
-		}
 		key := autoscalerPostureTargetKey{namespace: ev.InvolvedObject.Namespace, kind: kind, name: name}
 		grouped[key] = append(grouped[key], autoscalerFlapEvent{
-			first: first,
+			first: autoscalerScaleEventFirstTime(ev, ts),
 			last:  ts,
-			dir:   dir,
+			up:    dir > 0,
 			rs:    rs,
-			count: cnt,
+			name:  ev.Name,
+			count: autoscalerScaleEventInWindowCount(ev, ts, now),
 		})
 	}
 
 	out := make(map[autoscalerPostureTargetKey]int, len(grouped))
 	for key, evs := range grouped {
-		sort.Slice(evs, func(i, j int) bool {
-			if !evs[i].last.Equal(evs[j].last) {
-				return evs[i].last.Before(evs[j].last)
+		slices.SortFunc(evs, func(a, b autoscalerFlapEvent) int {
+			if d := a.last.Compare(b.last); d != 0 {
+				return d
 			}
-			return evs[i].first.Before(evs[j].first)
+			if d := cmp.Compare(a.rs, b.rs); d != 0 {
+				return d
+			}
+			if d := cmp.Compare(a.name, b.name); d != 0 {
+				return d
+			}
+			if a.up != b.up {
+				if !a.up {
+					return -1
+				}
+				return 1
+			}
+			return 0
 		})
 		flips := 0
 		for i := 1; i < len(evs); i++ {
-			if evs[i].dir == evs[i-1].dir {
+			if evs[i].up == evs[i-1].up {
 				continue
 			}
 			if evs[i].rs != "" && evs[i-1].rs != "" && evs[i].rs != evs[i-1].rs {
@@ -424,6 +423,47 @@ func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscal
 	return out
 }
 
+func autoscalerScaleEventInWindowCount(e *corev1.Event, last, now time.Time) int {
+	count := max(int(e.Count), 1)
+	if e.Series != nil && int(e.Series.Count) > count {
+		count = int(e.Series.Count)
+	}
+	if count <= 1 {
+		return 1
+	}
+	first := e.FirstTimestamp.Time
+	if first.IsZero() && !e.EventTime.IsZero() {
+		first = e.EventTime.Time
+	}
+	if first.IsZero() {
+		first = e.CreationTimestamp.Time
+	}
+	if !first.IsZero() && now.Sub(first) > autoscalerFlapWindow && last.After(first) {
+		cutoff := now.Add(-autoscalerFlapWindow)
+		inWin := last.Sub(cutoff)
+		if inWin <= 0 {
+			return 1
+		}
+		scaled := int(float64(count) * float64(inWin) / float64(last.Sub(first)))
+		return max(scaled, 1)
+	}
+	return count
+}
+
+func autoscalerScaleEventFirstTime(e *corev1.Event, last time.Time) time.Time {
+	first := e.FirstTimestamp.Time
+	if first.IsZero() && !e.EventTime.IsZero() {
+		first = e.EventTime.Time
+	}
+	if first.IsZero() {
+		first = e.CreationTimestamp.Time
+	}
+	if first.IsZero() || first.After(last) {
+		return last
+	}
+	return first
+}
+
 func autoscalerCorrelatedScaleFlips(evs []autoscalerFlapEvent) int {
 	byRS := map[string][]autoscalerFlapEvent{}
 	for _, ev := range evs {
@@ -431,33 +471,98 @@ func autoscalerCorrelatedScaleFlips(evs []autoscalerFlapEvent) int {
 	}
 	total := 0
 	for _, grp := range byRS {
-		sort.Slice(grp, func(i, j int) bool {
-			if !grp[i].first.Equal(grp[j].first) {
-				return grp[i].first.Before(grp[j].first)
-			}
-			return grp[i].last.Before(grp[j].last)
-		})
-		runs := 0
-		lastDir := 0
-		prevLast := time.Time{}
-		for _, ev := range grp {
-			if lastDir != 0 && ev.dir == lastDir {
-				if ev.last.After(prevLast) {
-					prevLast = ev.last
-				}
-				continue
-			}
-			if ev.count > 1 && lastDir != 0 && ev.first.Before(prevLast) {
-				runs += 2*ev.count - 1
-			} else {
-				runs++
-			}
-			lastDir = ev.dir
-			prevLast = ev.last
-		}
-		if runs >= 3 {
-			total += runs - 1
+		if rsFlips := autoscalerCorrelatedRSFlips(grp); rsFlips >= 2 {
+			total += rsFlips
 		}
 	}
 	return total
+}
+
+func autoscalerCorrelatedRSFlips(group []autoscalerFlapEvent) int {
+	if len(group) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(group)
+	slices.SortFunc(sorted, func(a, b autoscalerFlapEvent) int {
+		if d := a.first.Compare(b.first); d != 0 {
+			return d
+		}
+		if d := a.last.Compare(b.last); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+
+	type intervalCluster struct {
+		start, end time.Time
+		up, down   int
+	}
+	overlaps := func(aStart, aEnd, bStart, bEnd time.Time) bool {
+		if aStart.Before(bEnd) && bStart.Before(aEnd) {
+			return true
+		}
+		return aStart.Equal(aEnd) && bStart.Equal(bEnd) && aStart.Equal(bStart)
+	}
+
+	var clusters []intervalCluster
+	for _, ev := range sorted {
+		c := max(ev.count, 1)
+		n := len(clusters)
+		if n > 0 && overlaps(clusters[n-1].start, clusters[n-1].end, ev.first, ev.last) {
+			if ev.last.After(clusters[n-1].end) {
+				clusters[n-1].end = ev.last
+			}
+			if ev.up {
+				clusters[n-1].up += c
+			} else {
+				clusters[n-1].down += c
+			}
+			continue
+		}
+		cl := intervalCluster{start: ev.first, end: ev.last}
+		if ev.up {
+			cl.up = c
+		} else {
+			cl.down = c
+		}
+		clusters = append(clusters, cl)
+	}
+
+	flips := 0
+	lastDir := 0
+	for _, cl := range clusters {
+		switch {
+		case cl.up > 0 && cl.down == 0:
+			if lastDir == -1 {
+				flips++
+			}
+			lastDir = 1
+		case cl.down > 0 && cl.up == 0:
+			if lastDir == 1 {
+				flips++
+			}
+			lastDir = -1
+		case cl.up > 0 && cl.down > 0:
+			m := min(cl.up, cl.down)
+			if cl.up == cl.down {
+				if lastDir != 0 {
+					flips++
+				}
+				flips += 2*m - 1
+			} else if cl.up > cl.down {
+				if lastDir == -1 {
+					flips++
+				}
+				flips += 2 * m
+				lastDir = 1
+			} else {
+				if lastDir == 1 {
+					flips++
+				}
+				flips += 2 * m
+				lastDir = -1
+			}
+		}
+	}
+	return flips
 }

@@ -223,6 +223,73 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("sequential CI rollout and monotonic 1-up+4-down do NOT false-trigger VPA Off, and >=2 VPAs do not mutate snapshot", func(t *testing.T) {
+		autoscalerPostureFlapConflictGauge.Reset()
+		t.Setenv(autoscalerVPAConflictDisableEnv, "true")
+
+		// 1) Sequential CI rollout across distinct ReplicaSets + 2) Monotonic 1-up + 4-down overlapping burst.
+		hpaCI := conflictCPUHPA("apps", "ci-hpa", "Deployment", "ci-app")
+		hpaMono := conflictCPUHPA("apps", "mono-hpa", "Deployment", "mono-app")
+		vpaCI := autoscalerPostureTestVPA("apps", "z-ci-vpa", "Auto", "Deployment", "ci-app", nil)
+		vpaMono := autoscalerPostureTestVPA("apps", "a-mono-vpa", "Auto", "Deployment", "mono-app", nil)
+
+		var evObjs []runtime.Object
+		for i := range 8 {
+			rs := fmt.Sprintf("ci-app-rs%d", i)
+			msg := fmt.Sprintf("Scaled up replica set %s to 3", rs)
+			if i%2 == 1 {
+				msg = fmt.Sprintf("Scaled down replica set %s-old to 0", rs)
+			}
+			evObjs = append(evObjs, &corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: fmt.Sprintf("ci-%d", i)},
+				InvolvedObject: corev1.ObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "ci-app"},
+				Reason:         "ScalingReplicaSet",
+				Message:        msg,
+				LastTimestamp:  metav1.NewTime(now.Add(-time.Duration(10-i) * time.Minute)),
+			})
+		}
+		evObjs = append(evObjs,
+			&corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "mono-up"},
+				InvolvedObject: corev1.ObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "mono-app"},
+				Reason:         "ScalingReplicaSet",
+				Message:        "Scaled up replica set mono-app-1 to 6",
+				Count:          1,
+				FirstTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+				LastTimestamp:  metav1.NewTime(now.Add(-2 * time.Minute)),
+			},
+			&corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "mono-down"},
+				InvolvedObject: corev1.ObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "mono-app"},
+				Reason:         "ScalingReplicaSet",
+				Message:        "Scaled down replica set mono-app-1 to 2",
+				Count:          4,
+				FirstTimestamp: metav1.NewTime(now.Add(-18 * time.Minute)),
+				LastTimestamp:  metav1.NewTime(now.Add(-time.Minute)),
+			},
+			hpaCI, hpaMono,
+		)
+
+		cs := fake.NewSimpleClientset(evObjs...)
+		kinds := maps.Clone(testutil.DynListKinds())
+		kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+		// Unsorted order (z-ci-vpa before a-mono-vpa) verifies slices.Clone protects memoized snapshot slice.
+		dyn := testutil.NewFakeDyn(kinds, vpaCI, vpaMono)
+		d := probetest.NewDeps(cs, dyn)
+		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		for _, vName := range []string{"z-ci-vpa", "a-mono-vpa"} {
+			gotVPA, _ := dyn.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), vName, metav1.GetOptions{})
+			mode, _, _ := unstructured.NestedString(gotVPA.Object, "spec", "updatePolicy", "updateMode")
+			if mode != "Auto" {
+				t.Fatalf("%s must NOT be disabled on CI rollout or monotonic 1-up+4-down, got %q", vName, mode)
+			}
+		}
+	})
+
 	t.Run("respects dry-run and fails graceful on 403 RBAC", func(t *testing.T) {
 		autoscalerPostureFlapConflictGauge.Reset()
 		t.Setenv(autoscalerVPAConflictDisableEnv, "true")

@@ -212,5 +212,59 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		if len(escalations) == 0 || escalations[0].GuardrailReason != "init_container_wedge_breaker_open" {
 			t.Fatalf("expected holmesgpt escalation on TargetBreaker open, got %+v", escalations)
 		}
+
+		// 3. Open TargetBreaker on controller #1 must NOT starve controller #2's wedged pod.
+		wedged2 := initHealPod("apps", "other-wedged", "ReplicaSet", "other-rs", now.Add(-25*time.Minute), false, "CrashLoopBackOff")
+		ready2 := initHealPod("apps", "other-ready", "ReplicaSet", "other-rs", now.Add(-time.Hour), true, "")
+		csCont := fake.NewSimpleClientset(wedged, ready, wedged2, ready2)
+		dCont := probetest.NewDeps(csCont, probetest.OpDyn())
+		polCont := heal.NewPolicy()
+		polCont.ConfigureBudget(10, time.Hour)
+		polCont.ConfigureTargetBreaker(1, time.Hour)
+		_, _ = polCont.TryAcquireTarget(CheckNameInitContainerWedgeGuard, "apps/web-rs", now)
+		dCont.Policy = polCont
+		chkCont := NewInitContainerWedgeGuardCheck(dCont).(*initWedgeGuardCheck)
+		probetest.FreezeNow(chkCont.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkCont.Deps, chkCont)
+		if evs := rolloutEvictedPods(csCont); len(evs) != 1 || evs[0] != "apps/other-wedged" {
+			t.Fatalf("open TargetBreaker on web-rs must not starve other-rs, got %v", evs)
+		}
+	})
+
+	t.Run("slow prior init and recently-scheduled pod stay un-evicted", func(t *testing.T) {
+		initWedgeWedgedGauge.Reset()
+
+		// 1) Pod created 20m ago, scheduled only 2m ago (was Pending/Unscheduled 18m).
+		recentSched := initHealPod("apps", "sched-late", "ReplicaSet", "rs-sched", now.Add(-20*time.Minute), false, "CrashLoopBackOff")
+		recentSched.Status.Conditions = append(recentSched.Status.Conditions, corev1.PodCondition{
+			Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+		})
+		schedSib := initHealPod("apps", "sched-sib", "ReplicaSet", "rs-sched", now.Add(-time.Hour), true, "")
+
+		// 2) Pod created 20m ago, init-1 succeeded 2m ago, init-2 failed 2m ago.
+		priorInit := initHealPod("apps", "prior-init", "ReplicaSet", "rs-prior", now.Add(-20*time.Minute), false, "")
+		priorInit.Spec.InitContainers = []corev1.Container{{Name: "init-1"}, {Name: "init-2"}}
+		priorInit.Status.InitContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "init-1",
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   0,
+					FinishedAt: metav1.NewTime(now.Add(-2 * time.Minute)),
+				}},
+			},
+			{
+				Name:  "init-2",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			},
+		}
+		priorSib := initHealPod("apps", "prior-sib", "ReplicaSet", "rs-prior", now.Add(-time.Hour), true, "")
+
+		cs := fake.NewSimpleClientset(recentSched, schedSib, priorInit, priorSib)
+		chk := NewInitContainerWedgeGuardCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*initWedgeGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if evs := rolloutEvictedPods(cs); len(evs) != 0 {
+			t.Fatalf("recently-scheduled and slow-prior-init pods must not be evicted, got %v", evs)
+		}
 	})
 }

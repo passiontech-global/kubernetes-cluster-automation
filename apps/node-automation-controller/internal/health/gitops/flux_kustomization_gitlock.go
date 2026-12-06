@@ -70,6 +70,8 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 	now time.Time,
 ) string {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
+	p.sourceLockCooldown.PruneExpired(now, fluxSourceLockBounceCooldown)
+	p.sourceLockEventCool.PruneExpired(now, fluxSourceLockEventCooldown)
 	var rep probefw.SweepReport
 
 	repos, err := p.SafeAllUnstructured(ctx, k8smeta.GVRFluxGitRepository)
@@ -77,17 +79,19 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 		repos, err = p.SafeAllUnstructured(ctx, fluxGitRepoV1Beta2GVR)
 	}
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			if apierrors.IsForbidden(err) {
-				log.V(1).Info("WARN: GitRepository list forbidden (403)", "error", err)
-			}
-			rep.CarryLedger(&p.sourceLockEmitted, "gitrepository list skipped")
+		if kube.IsCRDAbsent(err) {
+			p.sourceLockFirstSeen.Prune(func(string) bool { return false })
 			rep.Close(&p.sourceLockEmitted, fluxSourceLockStaleGauge.DeleteLabelValues)
 			return ""
 		}
-		p.IncError(ctx)
-		log.Error(err, "list GitRepositories failed")
-		rep.CarryLedger(&p.sourceLockEmitted, "gitrepository list error")
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("WARN: GitRepository list forbidden (403)", "error", err)
+			rep.CarryLedger(&p.sourceLockEmitted, "gitrepository list skipped")
+		} else {
+			p.IncError(ctx)
+			log.Error(err, "list GitRepositories failed")
+			rep.CarryLedger(&p.sourceLockEmitted, "gitrepository list error")
+		}
 		rep.Close(&p.sourceLockEmitted, fluxSourceLockStaleGauge.DeleteLabelValues)
 		return ""
 	}
@@ -101,6 +105,9 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 	seenKeys := make(map[string]bool)
 	for i := range repos {
 		r := &repos[i]
+		if susp, _, _ := unstructured.NestedBool(r.Object, "spec", "suspend"); susp {
+			continue
+		}
 		cond, ok := gitRepoReadyFalseCondition(r)
 		if !ok || !strings.Contains(strings.ToLower(cond.Message), "index.lock") {
 			continue
@@ -152,10 +159,19 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 		return scPods[i].Name < scPods[j].Name
 	})
 
+	sort.Slice(lockedRepos, func(i, j int) bool {
+		if lockedRepos[i].GetNamespace() != lockedRepos[j].GetNamespace() {
+			return lockedRepos[i].GetNamespace() < lockedRepos[j].GetNamespace()
+		}
+		return lockedRepos[i].GetName() < lockedRepos[j].GetName()
+	})
 	pvcBacked, pvcDetails := sourceControllerPVCDetails(scPods)
-	backingLabel := "emptydir"
-	if pvcBacked {
-		backingLabel = "pvc"
+	backingLabel := "unknown"
+	if len(scPods) > 0 {
+		backingLabel = "emptydir"
+		if pvcBacked {
+			backingLabel = "pvc"
+		}
 	}
 
 	em := k8sevents.NewEventEmitter(p.CS, log, &p.sourceLockEventCool, fluxSourceLockEventCooldown,

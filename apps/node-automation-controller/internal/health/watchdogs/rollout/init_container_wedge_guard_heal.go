@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -60,6 +61,7 @@ func (c *initWedgeGuardCheck) reconcileInitWedgeAutoHeal(
 	em *k8sevents.EventEmitter,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameInitContainerWedgeGuard)
+	c.evictCooldown.PruneExpired(now, initWedgeEvictCooldown)
 	if !c.evictEnabled {
 		return
 	}
@@ -145,9 +147,11 @@ func (c *initWedgeGuardCheck) reconcileInitWedgeAutoHeal(
 				EvidenceSummary:   fmt.Sprintf("Pod %s/%s keeps wedging in %s (>15m); TargetBreaker tripped for controller %s", pod.Namespace, pod.Name, cand.reason, targetKey),
 				ManualRunbookHint: "Inspect initContainer logs and upstream dependencies (DB/schema migrations/init scripts); pod bounces did not resolve the init failure.",
 			})
+			continue
+		case probefw.EvictDryRun, probefw.EvictUnverifiable:
 			return
-		case probefw.EvictDeferred, probefw.EvictDryRun, probefw.EvictUnverifiable:
-			return
+		case probefw.EvictDeferred:
+			continue
 		}
 	}
 }
@@ -159,7 +163,7 @@ func initWedgeEligibleForEvict(pod *corev1.Pod, now time.Time) (reason string, s
 	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return "", time.Time{}, false
 	}
-	if pod.Annotations[initWedgeIgnoreAnnotation] == "true" {
+	if strings.EqualFold(strings.TrimSpace(pod.Annotations[initWedgeIgnoreAnnotation]), "true") {
 		return "", time.Time{}, false
 	}
 	if metav1.GetControllerOf(pod) == nil {
@@ -172,17 +176,29 @@ func initWedgeEligibleForEvict(pod *corev1.Pod, now time.Time) (reason string, s
 		return "", time.Time{}, false
 	}
 
-	podSince, hasSince := probefw.PodUnreadySince(pod)
-	// Strictly > 15m so <= 15m remains observe-only.
-	if !hasSince || now.Sub(podSince) <= initWedgeHealMinAge {
-		return "", time.Time{}, false
-	}
-
 	nativeSidecars := make(map[string]bool)
 	for _, c := range pod.Spec.InitContainers {
 		if kube.IsNativeSidecarContainer(c) {
 			nativeSidecars[c.Name] = true
 		}
+	}
+
+	podSince := initWedgePodSince(pod)
+	// Advance past any earlier succeeded initContainer so a pod whose first init
+	// ran 16m before init-2 failed 10s ago is never evicted prematurely.
+	for _, st := range pod.Status.InitContainerStatuses {
+		if nativeSidecars[st.Name] {
+			continue
+		}
+		if st.State.Terminated != nil && st.State.Terminated.ExitCode == 0 && !st.State.Terminated.FinishedAt.IsZero() {
+			if st.State.Terminated.FinishedAt.Time.After(podSince) {
+				podSince = st.State.Terminated.FinishedAt.Time
+			}
+		}
+	}
+	// Strictly > 15m so <= 15m remains observe-only.
+	if podSince.IsZero() || now.Sub(podSince) <= initWedgeHealMinAge {
+		return "", time.Time{}, false
 	}
 
 	matchedReason := ""

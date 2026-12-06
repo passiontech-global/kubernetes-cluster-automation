@@ -68,6 +68,7 @@ type hpaScalingGuardCheck struct {
 	promAdapterBounceEnabled bool
 	customPostureEmitted     state.GaugeLedger[string]
 	promAdapterCooldown      state.CooldownSet
+	promAdapterBlindSeen     state.FirstSeenLedger
 	customPostureEventCool   state.CooldownSet
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,8 +161,9 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		}
 		hrXP := crossplaneTestHelmRelease("crossplane-system", "crossplane-aws-ec2", "provider-aws-ec2")
 		hrUnrelated := crossplaneTestHelmRelease("apps", "ingress-nginx", "ingress-nginx")
+		hrProviderOther := crossplaneTestHelmRelease("kube-system", "csi-secrets-store-provider-aws", "secrets-store-csi-driver-provider-aws")
 		prov := crossplaneHealthyProvider("provider-aws-ec2")
-		objs = append(objs, hrXP, hrUnrelated, prov)
+		objs = append(objs, hrXP, hrUnrelated, hrProviderOther, prov)
 
 		cs := fake.NewSimpleClientset()
 		dyn := crossplaneNewDyn(nil, objs...)
@@ -196,11 +198,16 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		if !susp || gotHR.GetAnnotations()[crossplaneCRDBudgetPrevSuspendAnno] != "false" {
 			t.Fatalf("expected Crossplane HelmRelease suspended + restore anno, suspend=%v annos=%+v", susp, gotHR.GetAnnotations())
 		}
-		// Unrelated app HelmRelease untouched.
+		// Unrelated app HelmRelease and non-Crossplane *-provider-* HelmRelease untouched.
 		gotUnrel, _ := dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace("apps").Get(t.Context(), "ingress-nginx", metav1.GetOptions{})
 		unrelSusp, _, _ := unstructured.NestedBool(gotUnrel.Object, "spec", "suspend")
 		if unrelSusp {
 			t.Fatal("unrelated non-Crossplane HelmRelease must NOT be suspended")
+		}
+		gotCSI, _ := dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace("kube-system").Get(t.Context(), "csi-secrets-store-provider-aws", metav1.GetOptions{})
+		csiSusp, _, _ := unstructured.NestedBool(gotCSI.Object, "spec", "suspend")
+		if csiSusp {
+			t.Fatal("non-Crossplane csi-secrets-store-provider-aws HelmRelease must NOT be falsely suspended")
 		}
 		// Crossplane Provider paused + restore annotations.
 		gotProv, _ := dyn.Resource(crossplaneGVRProvider).Get(t.Context(), "provider-aws-ec2", metav1.GetOptions{})
@@ -269,6 +276,89 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		res403 := probetest.Drive(t, t.Context(), chk403.Deps, chk403)
 		if res403.Infra != nil {
 			t.Fatalf("expected nil Infra on 403 RBAC failure, got %+v", res403)
+		}
+	})
+
+	t.Run("unstripped CRD openAPIV3Schema fallback trips 128MiB budget when CRDSize is empty (Get and paginated safeListEach)", func(t *testing.T) {
+		crossplaneCRDBudgetExceededGauge.Reset()
+		// 1) Sparse miss (<=10 CRDs -> Dyn.Get unstripped fallback): 2 CRDs * 65MiB OpenAPI schema.
+		bigDesc := strings.Repeat("x", 65*1024*1024)
+		mkSchemaCRD := func(name string, desc string) *unstructured.Unstructured {
+			return &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "apiextensions.k8s.io/v1",
+				"kind":       "CustomResourceDefinition",
+				"metadata":   map[string]any{"name": name, "resourceVersion": "1"},
+				"spec": map[string]any{
+					"group": "upbound.io",
+					"names": map[string]any{"kind": name, "plural": name},
+					"scope": "Cluster",
+					"versions": []any{map[string]any{
+						"name": "v1", "served": true, "storage": true,
+						"schema": map[string]any{
+							"openAPIV3Schema": map[string]any{
+								"type":        "object",
+								"description": desc,
+							},
+						},
+					}},
+				},
+			}}
+		}
+		prov := crossplaneHealthyProvider("provider-aws-ec2")
+		hr := crossplaneTestHelmRelease("crossplane-system", "crossplane-aws-ec2", "provider-aws-ec2")
+		csSparse := fake.NewSimpleClientset()
+		dynSparse := crossplaneNewDyn(nil,
+			mkSchemaCRD("a.upbound.io", bigDesc),
+			mkSchemaCRD("b.upbound.io", bigDesc),
+			hr, prov,
+		)
+		dSparse := probetest.NewDeps(csSparse, dynSparse)
+		dSparse.CRDSize = kube.NewCRDSizeTable(10) // completely empty -> forces Get fallback
+		polSparse := heal.NewPolicy()
+		polSparse.ConfigureBudget(5, time.Hour)
+		dSparse.Policy = polSparse
+		chkSparse := NewCrossplaneResilienceGuardCheck(dSparse).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chkSparse.Deps, now)
+
+		resSparse := probetest.Drive(t, t.Context(), chkSparse.Deps, chkSparse)
+		if resSparse.Pass {
+			t.Fatalf("expected FAIL when unstripped openAPIV3Schema bytes >128MiB on Get fallback, got %+v", resSparse)
+		}
+		if m := probetest.FindMetric(t, "node_automation_crossplane_crd_budget_exceeded", map[string]string{
+			"reason": "bytes",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected bytes budget exceeded metric=1 on Get fallback, got %v", m)
+		}
+
+		// 2) Bulk cold miss (>10 CRDs -> paginated safeListEach fallback): 12 CRDs * 11.5MiB schema.
+		crossplaneCRDBudgetExceededGauge.Reset()
+		medDesc := strings.Repeat("y", 11*1024*1024+512*1024)
+		bulkObjs := make([]runtime.Object, 0, 14)
+		for i := range 12 {
+			bulkObjs = append(bulkObjs, mkSchemaCRD(fmt.Sprintf("bulk%02d.upbound.io", i), medDesc))
+		}
+		bulkObjs = append(bulkObjs,
+			crossplaneTestHelmRelease("crossplane-system", "crossplane-bulk", "crossplane"),
+			crossplaneHealthyProvider("provider-bulk"),
+		)
+		csBulk := fake.NewSimpleClientset()
+		dynBulk := crossplaneNewDyn(nil, bulkObjs...)
+		dBulk := probetest.NewDeps(csBulk, dynBulk)
+		dBulk.CRDSize = kube.NewCRDSizeTable(100) // completely empty -> forces paginated safeListEach fallback
+		polBulk := heal.NewPolicy()
+		polBulk.ConfigureBudget(5, time.Hour)
+		dBulk.Policy = polBulk
+		chkBulk := NewCrossplaneResilienceGuardCheck(dBulk).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chkBulk.Deps, now)
+
+		resBulk := probetest.Drive(t, t.Context(), chkBulk.Deps, chkBulk)
+		if resBulk.Pass {
+			t.Fatalf("expected FAIL when unstripped paginated CRDs exceed 128MiB, got %+v", resBulk)
+		}
+		gotHRBulk, _ := dynBulk.Resource(k8smeta.GVRHelmReleaseV2).Namespace("crossplane-system").Get(t.Context(), "crossplane-bulk", metav1.GetOptions{})
+		suspBulk, _, _ := unstructured.NestedBool(gotHRBulk.Object, "spec", "suspend")
+		if !suspBulk {
+			t.Fatal("expected Crossplane HelmRelease suspended on paginated unstripped CRD budget breach")
 		}
 	})
 }

@@ -331,8 +331,38 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	}
 	mu.Unlock()
 
+	// Clear gpu-x63-b so sweeps act on gpu-x63-a deterministically.
+	_ = cs.CoreV1().Nodes().Delete(t.Context(), "gpu-x63-b", metav1.DeleteOptions{})
+
+	// Consecutive sweeps (>=4) waiting for reboot on the SAME BootID ("boot-1") must NOT
+	// trip TargetBreaker or falsely escalate RMA!
+	for i := 1; i <= 4; i++ {
+		tWait := now.Add(time.Duration(i*3) * time.Minute)
+		nWait, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
+		nWait.Status.Conditions = []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			{
+				Type:              corev1.NodeConditionType(nodecond.GPURowRemapPending),
+				Status:            corev1.ConditionTrue,
+				Reason:            "Xid63WaitingReboot",
+				LastHeartbeatTime: metav1.NewTime(tWait.Add(-time.Minute)),
+			},
+		}
+		if _, err := cs.CoreV1().Nodes().Update(t.Context(), nWait, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		probetest.FreezeNow(chk.Deps, tWait)
+		chk.InvalidateNodes(t.Context())
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		nCheck, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
+		if nCheck.Annotations[gpuXidRMARequiredAnno] != "" {
+			t.Fatalf("sweep %d on same BootID must NOT trigger false RMA: annos=%+v", i, nCheck.Annotations)
+		}
+	}
+
 	// Simulate post-reboot recurrence: node comes back with new BootID="boot-1-restarted"
 	// (even if someone uncordoned it) and GPURowRemapPending=True is still active.
+	gotA, _ = cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
 	gotA.Spec.Unschedulable = false
 	gotA.Status.NodeInfo.BootID = "boot-1-restarted"
 	tRec := now.Add(20 * time.Minute)
@@ -348,8 +378,6 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	if _, err := cs.CoreV1().Nodes().Update(t.Context(), gotA, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	// Clear gpu-x63-b so sweep acts on gpu-x63-a deterministically.
-	_ = cs.CoreV1().Nodes().Delete(t.Context(), "gpu-x63-b", metav1.DeleteOptions{})
 	time.Sleep(5 * time.Millisecond)
 
 	probetest.FreezeNow(chk.Deps, tRec)
@@ -380,4 +408,63 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	mu.Lock()
 	defer mu.Unlock()
 	t.Fatalf("expected critical RMA escalation, got %+v", escalations)
+}
+
+func TestGPUFleetStragglerXidStaleHeartbeatIgnored(t *testing.T) {
+	gpuStragglerNodeGauge.Reset()
+	t.Cleanup(gpuStragglerNodeGauge.Reset)
+	t.Setenv(gpuXidRemediateEnv, "true")
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	stale := now.Add(-15 * time.Minute)
+	n1 := xidGPUNode("gpu-stale-fatal", "boot-1", true,
+		corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+		corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.GPUHardwareError),
+			Status:            corev1.ConditionTrue,
+			Reason:            "Xid79",
+			LastHeartbeatTime: metav1.NewTime(stale),
+		},
+	)
+	n2 := xidGPUNode("gpu-stale-x63", "boot-2", false,
+		corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+		corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.GPURowRemapPending),
+			Status:            corev1.ConditionTrue,
+			Reason:            "Xid63",
+			LastHeartbeatTime: metav1.NewTime(stale),
+		},
+	)
+	pod := xidGPUPod("ml", "train-stale", "gpu-stale-fatal", "Job", "job-s", "8", nil)
+
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
+	cs := fake.NewSimpleClientset(n1, n2, pod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	chk := NewGPUFleetStragglerGuardCheck(p).(*gpuFleetStragglerGuardCheck)
+	probetest.FreezeNow(chk.Deps, now)
+
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("stale >10m Xid heartbeats must pass cleanly, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+		"node": "gpu-stale-fatal", "reason": gpuXidReasonHardwareError,
+	}); m != nil {
+		t.Fatalf("stale GPUHardwareError must not emit gauge: %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+		"node": "gpu-stale-x63", "reason": gpuXidReasonRowRemapPending,
+	}); m != nil {
+		t.Fatalf("stale GPURowRemapPending must not emit gauge: %v", m)
+	}
+	gotN2, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-stale-x63", metav1.GetOptions{})
+	if gotN2.Spec.Unschedulable {
+		t.Fatal("stale GPURowRemapPending must NOT cordon node")
+	}
+	for _, a := range cs.Actions() {
+		if a.GetSubresource() == "eviction" {
+			t.Fatalf("stale GPUHardwareError must NOT evict pod: %+v", a)
+		}
+	}
 }
