@@ -81,6 +81,9 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 		}
 		rep.CarryLedger(&p.ephemeralEmitted, "pod list error")
 		rep.Close(&p.ephemeralEmitted, argoCDRepoServerEphemeralGauge.DeleteLabelValues)
+		if len(rep.Findings()) > 0 {
+			return "argocd-repo-server ephemeral-storage / /tmp fill: " + strings.Join(rep.Sorted(), ", ")
+		}
 		return ""
 	}
 
@@ -198,17 +201,45 @@ func (p *argoCDAppStuckCheck) reconcileArgoCDRepoServerEphemeral(
 		limit := min(len(tombstones), argocdMaxTombstonesCleanedPerSweep)
 		for i := range limit {
 			tomb := tombstones[i]
-			if tomb.DeletionTimestamp != nil {
+			if tomb.DeletionTimestamp != nil || tomb.Status.Phase != corev1.PodFailed ||
+				probefw.IsProtectedSystemNamespace(tomb.Namespace) ||
+				probefw.IsK0smotronHostedCPNamespace(tomb.Namespace) {
 				continue
 			}
-			p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
-				Check:     CheckNameArgoCDAppStuck,
-				TargetKey: "argocd-repo-tombstone/" + tomb.Namespace + "/" + tomb.Name,
-				Pod:       tomb,
-				Cooldown:  argocdRepoServerEphemeralCool,
-				Now:       now,
-				Scope:     heal.ScopeAny,
+			// Terminal-pod GC bypasses fleet heal budget and maintenance mutex
+			// (those defer live workload churn, not PodFailed tombstones).
+			executed, delErr := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    tomb,
+				Action: "gc-argocd-repo-tombstone",
+				Now:    now,
+				Policy: p.Policy,
+			}, func(dctx context.Context) error {
+				return p.CS.CoreV1().Pods(tomb.Namespace).Delete(dctx, tomb.Name, kube.UIDDeleteOptions(tomb.UID, ""))
 			})
+			switch {
+			case delErr == nil:
+				if !executed {
+					continue
+				}
+				p.Census.MarkPodDeleted(tomb.UID)
+				kube.MarkPodDeleted(ctx, tomb.UID)
+				log.Info("GC: deleted evicted argocd-repo-server tombstone pod",
+					"pod", tomb.Namespace+"/"+tomb.Name, "uid", tomb.UID)
+			case apierrors.IsNotFound(delErr):
+				p.Census.MarkPodDeleted(tomb.UID)
+				kube.MarkPodDeleted(ctx, tomb.UID)
+			case apierrors.IsForbidden(delErr):
+				log.V(1).Info("WARN: evicted argocd-repo-server tombstone delete forbidden (403)",
+					"pod", tomb.Namespace+"/"+tomb.Name, "error", delErr)
+			case apierrors.IsConflict(delErr):
+				log.V(1).Info("SKIP: evicted argocd-repo-server tombstone delete conflict (409)",
+					"pod", tomb.Namespace+"/"+tomb.Name, "error", delErr)
+			default:
+				p.IncError(ctx)
+				log.Error(delErr, "evicted argocd-repo-server tombstone delete failed",
+					"pod", tomb.Namespace+"/"+tomb.Name)
+			}
 		}
 	}
 

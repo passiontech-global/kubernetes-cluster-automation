@@ -291,6 +291,7 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 			Policy:   sc.Deps.Policy,
 		})
 		if unverifiable {
+			sc.Deps.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -317,10 +318,11 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 			return patchErr
 		})
 		if perr != nil {
-			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) {
+			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
 				sc.Log.Info("WARN: cilium CT flush authorization skipped", "node", n.Name, "error", perr)
 				return
 			}
+			sc.Deps.IncError(ctx)
 			sc.Log.Error(perr, "patch node for cilium CT flush authorization", "node", n.Name)
 			return
 		}

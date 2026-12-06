@@ -454,7 +454,7 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		obj.Namespace = ep.ns
 		obj.Name = ep.svcName
 	}
-	if heal.CheckDryRunAt(ctx, c.CS, &obj, "es-unblock-readonly", now) {
+	if heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, &obj, "es-unblock-readonly", now) {
 		c.RefundGrant(ctx, now)
 		return
 	}

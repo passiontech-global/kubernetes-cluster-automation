@@ -94,21 +94,6 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		return
 	}
 
-	flapping := detectActiveScalingFlips(events, now)
-	if len(flapping) == 0 {
-		return
-	}
-
-	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
-		Kind:       "VerticalPodAutoscaler",
-		Rep:        flapConflictRep,
-		SummaryRep: summaryRep,
-		Ledger:     &c.flapConflictEmitted,
-	})
-	if !avail || blocked || len(vpas) == 0 {
-		return
-	}
-
 	hpas, err := c.AllHPAs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
@@ -121,15 +106,32 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		return
 	}
 
-	hpaByTarget := make(map[autoscalerPostureTargetKey][]*autoscalingv2.HorizontalPodAutoscaler)
+	hpaByName := make(map[string]*autoscalingv2.HorizontalPodAutoscaler, len(hpas))
+	hpaByTarget := make(map[autoscalerPostureTargetKey][]*autoscalingv2.HorizontalPodAutoscaler, len(hpas))
 	for i := range hpas {
 		hpa := &hpas[i]
+		hpaByName[hpa.Namespace+"/"+hpa.Name] = hpa
 		key := autoscalerPostureTargetKey{
 			namespace: hpa.Namespace,
 			kind:      hpa.Spec.ScaleTargetRef.Kind,
 			name:      hpa.Spec.ScaleTargetRef.Name,
 		}
 		hpaByTarget[key] = append(hpaByTarget[key], hpa)
+	}
+
+	flapping := detectActiveScalingFlips(events, hpaByName, now)
+	if len(flapping) == 0 {
+		return
+	}
+
+	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+		Kind:       "VerticalPodAutoscaler",
+		Rep:        flapConflictRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.flapConflictEmitted,
+	})
+	if !avail || blocked || len(vpas) == 0 {
+		return
 	}
 
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerPostureEventCooldown,
@@ -333,7 +335,11 @@ type autoscalerFlapEvent struct {
 	count int
 }
 
-func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscalerPostureTargetKey]int {
+func detectActiveScalingFlips(
+	events []corev1.Event,
+	hpaByName map[string]*autoscalingv2.HorizontalPodAutoscaler,
+	now time.Time,
+) map[autoscalerPostureTargetKey]int {
 	cutoff := now.Add(-autoscalerFlapWindow)
 	grouped := map[autoscalerPostureTargetKey][]autoscalerFlapEvent{}
 
@@ -368,11 +374,17 @@ func detectActiveScalingFlips(events []corev1.Event, now time.Time) map[autoscal
 		if m := autoscalerFlapRSRe.FindStringSubmatch(ev.Message); len(m) > 1 {
 			rs = m[1]
 		}
+		ns := cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace)
 		kind, name := kube.NormalizeOwnerWorkload(ev.InvolvedObject.Kind, ev.InvolvedObject.Name)
+		if ev.InvolvedObject.Kind == "HorizontalPodAutoscaler" && hpaByName != nil {
+			if hpa := hpaByName[ns+"/"+ev.InvolvedObject.Name]; hpa != nil {
+				kind, name = kube.NormalizeOwnerWorkload(hpa.Spec.ScaleTargetRef.Kind, hpa.Spec.ScaleTargetRef.Name)
+			}
+		}
 		if kind == "" || name == "" {
 			continue
 		}
-		key := autoscalerPostureTargetKey{namespace: ev.InvolvedObject.Namespace, kind: kind, name: name}
+		key := autoscalerPostureTargetKey{namespace: ns, kind: kind, name: name}
 		grouped[key] = append(grouped[key], autoscalerFlapEvent{
 			first: autoscalerScaleEventFirstTime(ev, ts),
 			last:  ts,

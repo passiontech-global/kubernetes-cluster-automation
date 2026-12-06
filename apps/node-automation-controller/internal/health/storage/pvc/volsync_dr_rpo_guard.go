@@ -362,7 +362,11 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 		Now:      now,
 		Policy:   c.Policy,
 	})
-	if unverifiable || !proceed {
+	if unverifiable {
+		c.IncError(ctx)
+		return
+	}
+	if !proceed {
 		return
 	}
 
@@ -421,6 +425,7 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 			log.Info("WARN: volsync restic auto-unlock patch skipped", "source", targetKey, "error", perr)
 			return
 		}
+		c.IncError(ctx)
 		log.Error(perr, "patch volsync ReplicationSource spec.restic.unlock", "source", targetKey)
 		return
 	}

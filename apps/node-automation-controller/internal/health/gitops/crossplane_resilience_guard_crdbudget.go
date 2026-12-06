@@ -13,6 +13,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -501,7 +502,7 @@ func (c *crossplaneResilienceGuardCheck) computeClusterCRDBytes(
 				if sz, sErr := kube.JSONSize(obj); sErr == nil && sz > 0 {
 					totalBytes += sz
 					if sizeIdx != nil {
-						sizeIdx.Record(m.Name, m.ResourceVersion, sz)
+						sizeIdx.Record(m.Name, cmp.Or(obj.GetResourceVersion(), m.ResourceVersion), sz)
 					}
 					delete(missByName, m.Name)
 				}
@@ -520,7 +521,7 @@ func (c *crossplaneResilienceGuardCheck) computeClusterCRDBytes(
 						if sz, sErr := kube.JSONSize(&page[i]); sErr == nil && sz > 0 {
 							totalBytes += sz
 							if sizeIdx != nil {
-								sizeIdx.Record(name, m.ResourceVersion, sz)
+								sizeIdx.Record(name, cmp.Or(page[i].GetResourceVersion(), m.ResourceVersion), sz)
 							}
 							delete(missByName, name)
 						}
@@ -547,17 +548,35 @@ func isCrossplaneHelmRelease(hr *unstructured.Unstructured, installedProviders m
 	}
 	ns := strings.ToLower(hr.GetNamespace())
 	name := strings.ToLower(hr.GetName())
-	if strings.Contains(ns, "crossplane") || strings.Contains(name, "crossplane") || strings.Contains(name, "upbound") {
+	if strings.Contains(ns, "crossplane") || strings.Contains(ns, "upbound") ||
+		strings.Contains(name, "crossplane") || strings.Contains(name, "upbound") {
 		return true
 	}
 	chart, _, _ := unstructured.NestedString(hr.Object, "spec", "chart", "spec", "chart")
 	chartRef, _, _ := unstructured.NestedString(hr.Object, "spec", "chartRef", "name")
-	combined := strings.ToLower(chart + " " + chartRef)
-	if strings.Contains(combined, "crossplane") || strings.Contains(combined, "upbound") {
-		return true
+	chartSource, _, _ := unstructured.NestedString(hr.Object, "spec", "chart", "spec", "sourceRef", "name")
+	chartLower := strings.ToLower(strings.TrimSpace(chart))
+	chartRefLower := strings.ToLower(strings.TrimSpace(chartRef))
+	chartSourceLower := strings.ToLower(strings.TrimSpace(chartSource))
+	for _, s := range []string{chartLower, chartRefLower, chartSourceLower} {
+		if strings.Contains(s, "crossplane") || strings.Contains(s, "upbound") {
+			return true
+		}
 	}
+	for _, v := range hr.GetLabels() {
+		lv := strings.ToLower(v)
+		if strings.Contains(lv, "crossplane") || strings.Contains(lv, "upbound") {
+			return true
+		}
+	}
+	// Match installed Provider names only on exact release/chart match so
+	// short provider names (aws, helm, sql) never false-match unrelated
+	// charts like aws-load-balancer-controller.
 	for provName := range installedProviders {
-		if strings.Contains(name, provName) || strings.Contains(combined, provName) {
+		if provName == "" {
+			continue
+		}
+		if name == provName || chartLower == provName || chartRefLower == provName {
 			return true
 		}
 	}

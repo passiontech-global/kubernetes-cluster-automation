@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	actestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -556,4 +557,68 @@ func TestCiliumBPFMapPressureGCExpiredCTFlushAnnotations(t *testing.T) {
 	if !res403.Pass || res403.Infra != nil {
 		t.Fatalf("expected graceful Pass/Infra=nil on 403 GC patch, got %+v", res403)
 	}
+}
+
+func TestCiliumBPFMapPressureCTFlushIncErrorOnUnverifiableAndPatchFailure(t *testing.T) {
+	t.Setenv(EnvCiliumCTFlushEnabled, "true")
+	ciliumBPFMapPressureGauge.Reset()
+	t.Cleanup(ciliumBPFMapPressureGauge.Reset)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_bpf_map_pressure") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1", "map_name": "ct4_global"},
+				Value:  0.96,
+			}}
+		}
+		return nil
+	})
+	base := time.Date(2026, 12, 6, 8, 30, 0, 0, time.UTC)
+
+	t.Run("unverifiable maintenance gate increments queue error", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Name = "cilium-unv-err-q"
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		chk := NewCiliumBPFMapPressureCheck(d)
+
+		// Sweep 1 arms consecutive CT pressure count (1 -> 2 on sweep 2).
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		// Break maintenance gate (nil Dyn -> maintenanceScope returns unverifiable error).
+		d.Dyn = nil
+		before := actestutil.QueueErrorCount(t, d.Name)
+		probetest.FreezeNow(d, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if got := actestutil.QueueErrorCount(t, d.Name) - before; got != 1 {
+			t.Fatalf("expected IncError delta=1 on unverifiable maintenance gate, got %v", got)
+		}
+	})
+
+	t.Run("non-403/404/409 node patch error increments queue error", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd write failed"))
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Name = "cilium-patch-500-q"
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		d.Policy = pol
+		chk := NewCiliumBPFMapPressureCheck(d)
+
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		before := actestutil.QueueErrorCount(t, d.Name)
+		probetest.FreezeNow(d, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if got := actestutil.QueueErrorCount(t, d.Name) - before; got != 1 {
+			t.Fatalf("expected IncError delta=1 on 500 patch error, got %v", got)
+		}
+	})
 }

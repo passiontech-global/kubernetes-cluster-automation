@@ -85,11 +85,15 @@ func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
 	}
 
-	if svcErr != nil && podErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
-			return len(lv) > 3 && ((lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) || lv[0] == "clickhouse")
-		})
-		return false, false
+	if svcErr != nil || podErr != nil {
+		carryRedis := !hasRedis
+		carryCH := !hasClickHouse
+		if carryRedis || carryCH {
+			rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
+				return len(lv) > 3 && ((carryRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
+					(carryCH && lv[0] == "clickhouse"))
+			})
+		}
 	}
 
 	return hasRedis, hasClickHouse

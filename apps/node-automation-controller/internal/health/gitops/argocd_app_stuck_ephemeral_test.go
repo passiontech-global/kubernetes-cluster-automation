@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,11 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -413,6 +418,162 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 			"namespace": "flux-system", "name": "active-repo", "backing": "unknown",
 		}); m == nil || m.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected backing=unknown metric when 0 source-controller pods present, got %v", m)
+		}
+	})
+}
+
+func TestArgoCDTombstoneGCZeroBudgetAndMaintenanceExempt(t *testing.T) {
+	argoCDRepoServerEphemeralGauge.Reset()
+	t.Cleanup(argoCDRepoServerEphemeralGauge.Reset)
+	now := time.Date(2026, 12, 6, 13, 30, 0, 0, time.UTC)
+
+	t.Run("tombstone GC consumes zero fleet budget (only 1 grant for live bounce)", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		app := testArgoStuckApp("argocd", "web")
+		t1 := testArgoRepoPod("argocd-repo-server-ev1", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		t2 := testArgoRepoPod("argocd-repo-server-ev2", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 9*time.Minute, now)
+		t3 := testArgoRepoPod("argocd-repo-server-ev3", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 8*time.Minute, now)
+		live0 := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+		live1 := testArgoRepoPod("argocd-repo-server-1", corev1.PodRunning, true, "", "", 30*time.Minute, now)
+
+		cs := fake.NewSimpleClientset(t1, t2, t3, live0, live1)
+		d := probetest.NewDeps(cs, probetest.OpDyn(app))
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(2, time.Hour)
+		exhausted := 0
+		pol.SetBudgetExhaustedHook(func() { exhausted++ })
+		d.Policy = pol
+
+		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		if evs := countPodEvictions(cs); len(evs) != 1 {
+			t.Fatalf("expected 1 live pod bounce, got %v", evs)
+		}
+		for _, tName := range []string{"argocd-repo-server-ev1", "argocd-repo-server-ev2", "argocd-repo-server-ev3"} {
+			if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), tName, metav1.GetOptions{}); err == nil {
+				t.Fatalf("expected tombstone %s deleted without consuming fleet budget", tName)
+			}
+		}
+		if exhausted != 0 {
+			t.Fatalf("budget exhausted %d times during sweep, want 0", exhausted)
+		}
+		// Exactly 1 grant (of 2) remains for unrelated heal.
+		if ok, unv := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Policy: pol, CS: cs, Dyn: d.Dyn, Now: now}); !ok || unv {
+			t.Fatalf("expected 2nd budget grant still available (tombstone GC must consume 0 grants), got ok=%v unv=%v", ok, unv)
+		}
+		if ok, unv := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Policy: pol, CS: cs, Dyn: d.Dyn, Now: now}); ok || unv {
+			t.Fatalf("expected 3rd grant to fail (confirming live bounce consumed exactly 1 grant), got ok=%v unv=%v", ok, unv)
+		}
+	})
+
+	t.Run("tombstone GC proceeds when maintenance mutex active and skips protected/kmc namespaces", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		app := testArgoStuckApp("argocd", "web")
+		tApp := testArgoRepoPod("argocd-repo-server-ev1", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		tSys := testArgoRepoPod("argocd-repo-server-ev-sys", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		tSys.Namespace = "kube-system"
+		tKmc := testArgoRepoPod("argocd-repo-server-ev-kmc", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		tKmc.Namespace = "kmc-tenant1"
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kube-system", Name: "kured",
+				Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":""}`},
+			},
+		}
+		cs := fake.NewSimpleClientset(tApp, tSys, tKmc, kuredDS)
+		d := probetest.NewDeps(cs, probetest.OpDyn(app))
+		pol := heal.NewPolicy()
+		d.Policy = pol
+		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-ev1", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected tombstone in argocd deleted despite maintenance mutex")
+		}
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "argocd-repo-server-ev-sys", metav1.GetOptions{}); err != nil {
+			t.Fatalf("kube-system tombstone must be skipped: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("kmc-tenant1").Get(t.Context(), "argocd-repo-server-ev-kmc", metav1.GetOptions{}); err != nil {
+			t.Fatalf("kmc-* tombstone must be skipped: %v", err)
+		}
+	})
+}
+
+func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+
+	t.Run("argocd-app-stuck-ephemeral keeps Pass=false when pod list returns 403/error", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		t.Cleanup(argoCDRepoServerEphemeralGauge.Reset)
+
+		app := testArgoStuckApp("argocd", "web")
+		evictedPod := testArgoRepoPod("argocd-repo-server-ev1", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		// Keep a live pod without siblings so tombstone isn't deleted on sweep 1.
+		soleLive := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+		cs := fake.NewSimpleClientset(evictedPod, soleLive)
+		dyn := probetest.OpDyn(app)
+		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn)).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res1.Pass {
+			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
+		}
+
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("403"))
+		})
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res2.Pass {
+			t.Fatalf("sweep 2 with carried active ephemeral gauge MUST remain Pass=false, got %+v", res2)
+		}
+		if m := probetest.FindMetric(t, "node_automation_argocd_repo_server_ephemeral_oom", map[string]string{
+			"namespace": "argocd", "pod": "argocd-repo-server-ev1", "reason": "evicted_ephemeral_storage",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried ephemeral gauge=1, got %v", m)
+		}
+	})
+
+	t.Run("flux-kustomization-gitlock keeps Pass=false when GitRepository or Pod list returns 403", func(t *testing.T) {
+		fluxSourceLockStaleGauge.Reset()
+		t.Cleanup(fluxSourceLockStaleGauge.Reset)
+
+		gr := gitRepoWithLock("flux-system", "infra", "stale .git/index.lock", now.Add(-15*time.Minute))
+		p := sourceControllerPod("source-controller-0", true, true)
+		cs := fake.NewSimpleClientset(p)
+		dyn := probetest.OpDyn(gr)
+		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn)).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res1.Pass {
+			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
+		}
+
+		// Sweep 2a: Pod list 403 -> carried gauge keeps Pass=false.
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("403"))
+		})
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res2.Pass {
+			t.Fatalf("sweep 2a (pod 403) with carried gitlock gauge MUST remain Pass=false, got %+v", res2)
+		}
+
+		// Sweep 2b: GitRepository list 403 -> carried gauge keeps Pass=false.
+		dyn.PrependReactor("list", "gitrepositories", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "source.toolkit.fluxcd.io", Resource: "gitrepositories"}, "", errors.New("403"))
+		})
+		res3 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res3.Pass {
+			t.Fatalf("sweep 2b (gitrepository 403) with carried gitlock gauge MUST remain Pass=false, got %+v", res3)
+		}
+		if m := probetest.FindMetric(t, "node_automation_flux_source_git_lock_stale", map[string]string{
+			"namespace": "flux-system", "name": "infra", "backing": "pvc",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried gitlock gauge=1, got %v", m)
 		}
 	})
 }

@@ -378,7 +378,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 		}
 		fprobe, fok := census.unstickFresh[pvc.Namespace]
 		if !fok {
-			fprobe.claims, fprobe.err = j.claimedPVCNames(ctx, pvc.Namespace)
+			fprobe.claims, fprobe.err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 			if fprobe.err != nil {
 				metrics.IncError(j.queue)
 			}
@@ -391,7 +391,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 			return false
 		}
 	} else {
-		freshClaims, err = j.claimedPVCNames(ctx, pvc.Namespace)
+		freshClaims, err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 		if err != nil {
 			metrics.IncError(j.queue)
 			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
@@ -665,7 +665,7 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 
 	// Live quorum check against namespace pods right before deleting: any
 	// non-terminal pod scheduled since the census aborts the reap.
-	freshLive, err := j.claimedPVCNames(ctx, pvc.Namespace)
+	freshLive, err := j.claimedPVCNamesLive(ctx, pvc.Namespace)
 	if err != nil {
 		metrics.IncError(j.queue)
 		log.Error(err, "fresh live-pod check failed — skipping terminal pod reap (fail closed)",

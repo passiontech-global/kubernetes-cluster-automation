@@ -400,4 +400,76 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 			t.Fatal("expected Crossplane HelmRelease suspended on paginated unstripped CRD budget breach")
 		}
 	})
+
+	t.Run("short provider name aws does not match aws-load-balancer-controller and CRDSize records fetched RV", func(t *testing.T) {
+		crossplaneCRDBudgetExceededGauge.Reset()
+
+		// 1. Short provider names ("aws", "helm", "sql") must NOT suspend unrelated HelmReleases.
+		hrALB := crossplaneTestHelmRelease("kube-system", "aws-load-balancer-controller", "aws-load-balancer-controller")
+		hrHelm := crossplaneTestHelmRelease("monitoring", "kube-prometheus-stack", "helm-chart")
+		hrSQL := crossplaneTestHelmRelease("db", "app-mysql", "mysql")
+		hrExact := crossplaneTestHelmRelease("flux-system", "provider-aws-ec2", "provider-aws-ec2")
+		provAWS := crossplaneHealthyProvider("aws")
+		provHelm := crossplaneHealthyProvider("helm")
+		provSQL := crossplaneHealthyProvider("sql")
+		provEC2 := crossplaneHealthyProvider("provider-aws-ec2")
+
+		// Sparse miss CRD with older RV "1" in list vs newer RV "2" on direct Get.
+		crdListObj := crossplaneCRDBudgetObj("buckets.s3.aws.upbound.io", "s3.aws.upbound.io", "Bucket", "1")
+		crdFullObj := crossplaneCRDBudgetObj("buckets.s3.aws.upbound.io", "s3.aws.upbound.io", "Bucket", "2")
+		_ = unstructured.SetNestedMap(crdFullObj.Object, map[string]any{
+			"group": "s3.aws.upbound.io",
+			"names": map[string]any{"kind": "Bucket", "plural": "buckets"},
+			"scope": "Cluster",
+			"versions": []any{map[string]any{
+				"name": "v1beta1", "served": true, "storage": true,
+				"schema": map[string]any{
+					"openAPIV3Schema": map[string]any{
+						"type":        "object",
+						"description": strings.Repeat("z", 130*1024*1024),
+					},
+				},
+			}},
+		}, "spec")
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, crdListObj, hrALB, hrHelm, hrSQL, hrExact, provAWS, provHelm, provSQL, provEC2)
+		dyn.PrependReactor("get", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, crdFullObj.DeepCopy(), nil
+		})
+		sizeTbl := kube.NewCRDSizeTable(100)
+		d := probetest.NewDeps(cs, dyn)
+		d.CRDSize = sizeTbl
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		d.Policy = pol
+		chk := NewCrossplaneResilienceGuardCheck(d).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL on 130MiB CRD, got %+v", res)
+		}
+		for _, tc := range []struct{ ns, name string }{
+			{"kube-system", "aws-load-balancer-controller"},
+			{"monitoring", "kube-prometheus-stack"},
+			{"db", "app-mysql"},
+		} {
+			got, _ := dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace(tc.ns).Get(t.Context(), tc.name, metav1.GetOptions{})
+			susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend")
+			if susp {
+				t.Fatalf("unrelated HelmRelease %s/%s was falsely suspended", tc.ns, tc.name)
+			}
+		}
+		gotExact, _ := dyn.Resource(k8smeta.GVRHelmReleaseV2).Namespace("flux-system").Get(t.Context(), "provider-aws-ec2", metav1.GetOptions{})
+		if susp, _, _ := unstructured.NestedBool(gotExact.Object, "spec", "suspend"); !susp {
+			t.Fatal("exact-match provider-aws-ec2 HelmRelease should be suspended")
+		}
+		if _, ok := sizeTbl.Lookup("buckets.s3.aws.upbound.io", "2"); !ok {
+			t.Fatal("expected CRDSizeTable to record fetched obj RV=2")
+		}
+		if _, ok := sizeTbl.Lookup("buckets.s3.aws.upbound.io", "1"); ok {
+			t.Fatal("expected CRDSizeTable NOT to record stale list RV=1 when Get returned RV=2")
+		}
+	})
 }

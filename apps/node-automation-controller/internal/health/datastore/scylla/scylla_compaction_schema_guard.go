@@ -24,6 +24,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -444,6 +445,26 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
+	podsByCluster := indexScyllaPodsByCluster(pods)
+	var stsErr error
+	var stsReplicasByName map[string]int
+	var stsByCluster map[string]map[string]int
+	stsLoaded := false
+	ensureSTS := func() bool {
+		if stsLoaded {
+			return stsErr == nil
+		}
+		stsLoaded = true
+		var stsList []appsv1.StatefulSet
+		stsList, stsErr = p.AllStatefulSets(ctx)
+		if stsErr != nil {
+			log.V(1).Info("scylla schema-split: list statefulsets failed (fail-closed)", "error", stsErr)
+			return false
+		}
+		stsReplicasByName, stsByCluster = buildScyllaSTSReplicaMaps(stsList)
+		return true
+	}
+
 	var splitRep probefw.SweepReport
 	var splitClusters []string
 	for ck, members := range clusterVersions {
@@ -454,10 +475,13 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 			}
 		}
 		if len(distinct) <= 1 {
-			if p.schemaHealBreaker != nil {
-				p.schemaHealBreaker.RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
+			if !clusterScrapeIncomplete[ck] && len(distinct) == 1 && ensureSTS() &&
+				scyllaClusterAllMembersHealthy(ck, podsByCluster[ck], members, stsReplicasByName, stsByCluster) {
+				if p.schemaHealBreaker != nil {
+					p.schemaHealBreaker.RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
+				}
+				heal.ResolvePolicy(ctx, p.Policy).RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
 			}
-			heal.ResolvePolicy(ctx, p.Policy).RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
 			continue
 		}
 		ns, cluster, _ := strings.Cut(ck, "/")
@@ -503,37 +527,8 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 		log.V(1).Info("skip scylla schema-split heal: list statefulsets failed", "error", stsErr)
 		return
 	}
-	stsReplicasByName := make(map[string]int, len(stsList))
-	stsByCluster := make(map[string]map[string]int)
-	for i := range stsList {
-		sts := &stsList[i]
-		rep := 1
-		if sts.Spec.Replicas != nil {
-			rep = int(*sts.Spec.Replicas)
-		}
-		stsReplicasByName[sts.Namespace+"/"+sts.Name] = rep
-		if cl := sts.Labels[scyllaClusterLabel]; cl != "" {
-			ck := sts.Namespace + "/" + cl
-			if stsByCluster[ck] == nil {
-				stsByCluster[ck] = make(map[string]int)
-			}
-			stsByCluster[ck][sts.Namespace+"/"+sts.Name] = rep
-		}
-	}
-
-	podsByCluster := make(map[string]map[string]*corev1.Pod)
-	for i := range allPods {
-		pod := &allPods[i]
-		cl := pod.Labels[scyllaClusterLabel]
-		if cl == "" {
-			continue
-		}
-		ck := pod.Namespace + "/" + cl
-		if podsByCluster[ck] == nil {
-			podsByCluster[ck] = make(map[string]*corev1.Pod)
-		}
-		podsByCluster[ck][pod.Name] = pod
-	}
+	stsReplicasByName, stsByCluster := buildScyllaSTSReplicaMaps(stsList)
+	podsByCluster := indexScyllaPodsByCluster(allPods)
 
 	if p.schemaHealBreaker == nil {
 		p.schemaHealBreaker = heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow)
@@ -569,26 +564,7 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 
 		// Compute desired cluster size (want) from StatefulSets, falling back
 		// to observed pods when tests omit the StatefulSet CR.
-		want := 0
-		countedSTS := make(map[string]bool)
-		for stsKey, r := range stsByCluster[ck] {
-			countedSTS[stsKey] = true
-			want += r
-		}
-		for _, pod := range clusterPods {
-			if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "StatefulSet" {
-				stsKey := pod.Namespace + "/" + ctrl.Name
-				if !countedSTS[stsKey] {
-					if r, ok := stsReplicasByName[stsKey]; ok {
-						countedSTS[stsKey] = true
-						want += r
-					}
-				}
-			}
-		}
-		if want < len(clusterPods) {
-			want = len(clusterPods)
-		}
+		want := scyllaClusterDesiredReplicas(ck, clusterPods, stsReplicasByName, stsByCluster)
 		quorum := want/2 + 1
 		if want < 3 {
 			log.Info("skip scylla schema-split heal: cluster replicas < 3 cannot keep majority quorum",
@@ -722,4 +698,110 @@ func canonicalScyllaSchemaSig(versions map[float64]bool) string {
 	}
 	slices.Sort(vs)
 	return strings.Join(vs, ",")
+}
+
+func indexScyllaPodsByCluster(allPods []corev1.Pod) map[string]map[string]*corev1.Pod {
+	podsByCluster := make(map[string]map[string]*corev1.Pod)
+	for i := range allPods {
+		pod := &allPods[i]
+		cl := pod.Labels[scyllaClusterLabel]
+		if cl == "" {
+			continue
+		}
+		ck := pod.Namespace + "/" + cl
+		if podsByCluster[ck] == nil {
+			podsByCluster[ck] = make(map[string]*corev1.Pod)
+		}
+		podsByCluster[ck][pod.Name] = pod
+	}
+	return podsByCluster
+}
+
+func buildScyllaSTSReplicaMaps(stsList []appsv1.StatefulSet) (map[string]int, map[string]map[string]int) {
+	stsReplicasByName := make(map[string]int, len(stsList))
+	stsByCluster := make(map[string]map[string]int)
+	for i := range stsList {
+		sts := &stsList[i]
+		rep := 1
+		if sts.Spec.Replicas != nil {
+			rep = int(*sts.Spec.Replicas)
+		}
+		stsReplicasByName[sts.Namespace+"/"+sts.Name] = rep
+		if cl := sts.Labels[scyllaClusterLabel]; cl != "" {
+			ck := sts.Namespace + "/" + cl
+			if stsByCluster[ck] == nil {
+				stsByCluster[ck] = make(map[string]int)
+			}
+			stsByCluster[ck][sts.Namespace+"/"+sts.Name] = rep
+		}
+	}
+	return stsReplicasByName, stsByCluster
+}
+
+func scyllaClusterDesiredReplicas(
+	ck string,
+	clusterPods map[string]*corev1.Pod,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
+) int {
+	want := 0
+	countedSTS := make(map[string]bool)
+	for stsKey, r := range stsByCluster[ck] {
+		countedSTS[stsKey] = true
+		want += r
+	}
+	for _, pod := range clusterPods {
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "StatefulSet" {
+			stsKey := pod.Namespace + "/" + ctrl.Name
+			if !countedSTS[stsKey] {
+				if r, ok := stsReplicasByName[stsKey]; ok {
+					countedSTS[stsKey] = true
+					want += r
+				}
+			}
+		}
+	}
+	if want == 0 {
+		return len(clusterPods)
+	}
+	nonTerminating := 0
+	for _, pod := range clusterPods {
+		if pod != nil && pod.DeletionTimestamp == nil {
+			nonTerminating++
+		}
+	}
+	if want < nonTerminating {
+		want = nonTerminating
+	}
+	return want
+}
+
+// scyllaClusterAllMembersHealthy returns true only when every non-terminating
+// cluster pod is Running+Ready with a fresh schema version in members AND the
+// healthy count reaches the desired cluster size want.
+func scyllaClusterAllMembersHealthy(
+	ck string,
+	clusterPods map[string]*corev1.Pod,
+	members map[string]map[float64]bool,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
+) bool {
+	if len(clusterPods) == 0 {
+		return false
+	}
+	want := scyllaClusterDesiredReplicas(ck, clusterPods, stsReplicasByName, stsByCluster)
+	if want == 0 {
+		return false
+	}
+	healthy := 0
+	for podName, pod := range clusterPods {
+		if pod == nil || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning || !kube.PodReadyCond(pod) || len(members[podName]) == 0 {
+			return false
+		}
+		healthy++
+	}
+	return healthy == want
 }

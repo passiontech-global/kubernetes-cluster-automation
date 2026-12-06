@@ -371,3 +371,49 @@ func TestReinvocationBreakerHoldsAcrossSustainedP99SpikeWithoutSawtooth(t *testi
 		t.Fatalf("expected restored IfNeeded after healthy sweeps, got %s", *gotA.Webhooks[0].ReinvocationPolicy)
 	}
 }
+
+func TestReinvocationBreakerRestoreBypassesTrippedFluxPatchGate(t *testing.T) {
+	WebhookReinvocationBroken.Reset()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	never := admissionv1.NeverReinvocationPolicy
+	mwc := ifNeededMWC("mwc-flux-restore", "webhooks", "svc-a", "hook-a.example.com",
+		map[string]string{ReinvocationBrokenAnno: "hook-a.example.com"}, nil)
+	mwc.Webhooks[0].ReinvocationPolicy = &never
+	mwc.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "helm-controller"}}
+
+	cs := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "webhooks"}},
+		mwc,
+	)
+
+	pol := heal.NewPolicy()
+	pol.ConfigureFluxConflictLoop(2, 30*time.Minute)
+	fluxKey := "reinvocation_breaker/mwc-flux-restore"
+	_ = pol.FluxPatchGate("MutatingWebhookConfiguration", mwc, fluxKey, now)
+	if pol.FluxPatchGate("MutatingWebhookConfiguration", mwc, fluxKey, now.Add(time.Minute)) {
+		t.Fatal("expected FluxPatchGate to be tripped/open for test setup")
+	}
+
+	srv := mockPromServer(t, func(string) []promResult { return nil })
+	ctx := heal.WithPolicy(context.Background(), pol)
+	g, b := wgBreakerGuard(cs, &now)
+	g.PromEndpoint = srv.URL + "/api/v1/query"
+	g.ReinvocationBreakerEnabled = true
+
+	for i := 0; i < RecoverConfirmSweeps; i++ {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+	}
+	got, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "mwc-flux-restore", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get mwc: %v", err)
+	}
+	if *got.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy ||
+		got.Annotations[ReinvocationBrokenAnno] != "" {
+		t.Fatalf("reinvocation restore blocked by open FluxPatchGate: policy=%s anno=%q",
+			*got.Webhooks[0].ReinvocationPolicy, got.Annotations[ReinvocationBrokenAnno])
+	}
+}

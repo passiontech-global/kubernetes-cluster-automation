@@ -513,3 +513,49 @@ func TestKyvernoVerifyImagesGaugeCarryOnListError403AndNewlyAllowlistedRestore(t
 		t.Fatalf("newly allowlisted policy should restore to Enforce even during outage, got %v", restored.Object)
 	}
 }
+
+func TestKyvernoVerifyImagesRestoreBypassesTrippedFluxPatchGate(t *testing.T) {
+	KyvernoVerifyImagesBroken.Reset()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	polObj := kyvernoVerifyClusterPolicy(
+		"flux-restore-policy", "Audit",
+		map[string]any{KyvernoBrokenAnno: "Enforce"},
+		"https://rekor.sigstore.dev", nil,
+	)
+	polObj.SetManagedFields([]metav1.ManagedFieldsEntry{{Manager: "helm-controller"}})
+
+	cs := fake.NewSimpleClientset()
+	dyn := kyvernoDynFake(polObj)
+
+	hPol := heal.NewPolicy()
+	hPol.ConfigureFluxConflictLoop(2, 30*time.Minute)
+	fluxKey := "kyverno_verify_images/ClusterPolicy/flux-restore-policy"
+	// Trip FluxPatchGate open so gated patches on this policy would be denied.
+	_ = hPol.FluxPatchGate("ClusterPolicy", polObj, fluxKey, now)
+	if hPol.FluxPatchGate("ClusterPolicy", polObj, fluxKey, now.Add(time.Minute)) {
+		t.Fatal("expected FluxPatchGate to be tripped/open for test setup")
+	}
+
+	ctx := heal.WithPolicy(context.Background(), hPol)
+	g, b := wgBreakerGuard(cs, &now)
+	g.Dyn = dyn
+	g.Queue = "admission-webhook-guard-kyv-flux"
+	g.KyvernoVerifyImagesBreakerEnabled = true
+	g.RekorOutageProbe = func(context.Context, []string) bool { return false }
+
+	for i := 0; i < RecoverConfirmSweeps; i++ {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+	}
+	restored, err := dyn.Resource(gvrKyvernoClusterPolicy).Get(ctx, "flux-restore-policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get restored policy: %v", err)
+	}
+	if restored.Object["spec"].(map[string]any)["validationFailureAction"] != "Enforce" ||
+		restored.GetAnnotations()[KyvernoBrokenAnno] != "" {
+		t.Fatalf("restore patch blocked by open FluxPatchGate: got %v", restored.Object)
+	}
+}

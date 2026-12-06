@@ -616,14 +616,22 @@ func (s *circuitSweep) patchKyvernoAction(
 		return false, fmt.Errorf("marshal kyverno patch %s: %w", polKey, err)
 	}
 
+	var fluxKind, fluxKey string
+	// Exempt pure restore patches so a tripped FluxPatchGate on a sibling
+	// duty or earlier revert never strands enforcement fail-open.
+	if healAction != "kyverno-verify-images-restore" {
+		fluxKind = kind
+		fluxKey = "kyverno_verify_images/" + polKey
+	}
+
 	var patched *unstructured.Unstructured
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:       s.g.CS,
 		Obj:      pol,
 		Action:   healAction,
 		Now:      s.now,
-		FluxKind: kind,
-		FluxKey:  "kyverno_verify_images/" + polKey,
+		FluxKind: fluxKind,
+		FluxKey:  fluxKey,
 	}, func(ctx context.Context) error {
 		ns := pol.GetNamespace()
 		var res dynamic.ResourceInterface

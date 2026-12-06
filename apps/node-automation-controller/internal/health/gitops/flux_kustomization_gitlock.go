@@ -93,6 +93,9 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 			rep.CarryLedger(&p.sourceLockEmitted, "gitrepository list error")
 		}
 		rep.Close(&p.sourceLockEmitted, fluxSourceLockStaleGauge.DeleteLabelValues)
+		if len(rep.Findings()) > 0 {
+			return "flux GitRepository stale .git/index.lock: " + strings.Join(rep.Sorted(), ", ")
+		}
 		return ""
 	}
 	if len(repos) == 0 {
@@ -145,6 +148,9 @@ func (p *fluxKustomizationHealthCheck) reconcileFluxGitRepoIndexLock(
 		}
 		rep.CarryLedger(&p.sourceLockEmitted, "pod list error")
 		rep.Close(&p.sourceLockEmitted, fluxSourceLockStaleGauge.DeleteLabelValues)
+		if len(rep.Findings()) > 0 {
+			return "flux GitRepository stale .git/index.lock: " + strings.Join(rep.Sorted(), ", ")
+		}
 		return ""
 	}
 

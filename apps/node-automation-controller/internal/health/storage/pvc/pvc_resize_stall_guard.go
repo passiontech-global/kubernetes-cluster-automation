@@ -414,8 +414,8 @@ func (p *pvcResizeStallGuardCheck) recycleStalledCNPGPrimaryPods(
 		}
 		curPrimary, _ := k8smeta.NestedString(liveCR.Object, "status", "currentPrimary")
 		tgtPrimary, _ := k8smeta.NestedString(liveCR.Object, "status", "targetPrimary")
-		if curPrimary != "" && tgtPrimary != "" && curPrimary != tgtPrimary {
-			log.Info("skip CNPG primary resize recycle: cluster mid-failover",
+		if curPrimary == "" || (tgtPrimary != "" && curPrimary != tgtPrimary) {
+			log.Info("skip CNPG primary resize recycle: cluster mid-failover or primary unknown",
 				"cluster", pod.Namespace+"/"+cand.clusterName, "currentPrimary", curPrimary, "targetPrimary", tgtPrimary)
 			continue
 		}
@@ -476,10 +476,7 @@ func cnpgClusterNameFromPod(pod *corev1.Pod) string {
 }
 
 func cnpgPodMatchesPrimary(pod *corev1.Pod, curPrimary string) bool {
-	if curPrimary != "" {
-		return pod.Name == curPrimary
-	}
-	return pod.Labels["role"] == "primary" || pod.Labels["cnpg.io/instanceRole"] == "primary"
+	return curPrimary != "" && pod.Name == curPrimary
 }
 
 func cnpgPodHasCrashLoopOrENOSPC(pod *corev1.Pod) bool {

@@ -519,3 +519,74 @@ func TestScyllaSchemaSplitCarryForwardOnScrapeFailure(t *testing.T) {
 		t.Fatalf("carried split gauge = %v,%v want 1,true", v, ok)
 	}
 }
+
+func TestScyllaSchemaSplitBreakerDoesNotResetWhilePodRestartingOrScrapeIncomplete(t *testing.T) {
+	testutil.CleanupMetric(t, scyllaSchemaSplitGauge, "scylla", "dc-rst")
+	t.Setenv(EnvScyllaSchemaSplitHealEnabled, "true")
+	base := time.Date(2026, 12, 6, 16, 30, 0, 0, time.UTC)
+
+	sts := makeScyllaSTS("scylla", "scylla-rst", "dc-rst", 3)
+	p0 := scyllaSTSMember("scylla", "scylla-rst-0", "dc-rst", "10.0.0.1", "scylla-rst", true)
+	p1 := scyllaSTSMember("scylla", "scylla-rst-1", "dc-rst", "10.0.0.2", "scylla-rst", true)
+	p2 := scyllaSTSMember("scylla", "scylla-rst-2", "dc-rst", "10.0.0.3", "scylla-rst", true)
+	cs := fake.NewSimpleClientset(sts, p0, p1, p2)
+
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(10, 48*time.Hour)
+	pol.ConfigureTargetBreaker(1, 24*time.Hour)
+
+	bodies := map[string]string{
+		"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+		"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
+		"10.0.0.3": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n",
+	}
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	d.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
+	chk := NewScyllaCompactionSchemaGuardCheck(d)
+
+	// 1. First divergent sweep deletes scylla-rst-2 and arms TargetBreaker (limit=1).
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	if _, err := cs.CoreV1().Pods("scylla").Get(t.Context(), "scylla-rst-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected scylla-rst-2 deleted on sweep 1, err=%v", err)
+	}
+
+	// 2a. Missing pod (deleted, not yet recreated by STS; only p0+p1 scraped at version 7) -> MUST NOT reset breaker.
+	probetest.FreezeNow(d, base.Add(30*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	// 2b. Restarting pod (NotReady) -> MUST NOT reset breaker.
+	p2NotReady := scyllaSTSMember("scylla", "scylla-rst-2", "dc-rst", "10.0.0.3", "scylla-rst", false)
+	_, _ = cs.CoreV1().Pods("scylla").Create(t.Context(), p2NotReady, metav1.CreateOptions{})
+	probetest.FreezeNow(d, base.Add(time.Hour))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	// 2c. Ready pod with incomplete scrape (endpoint failing) -> MUST NOT reset breaker.
+	_ = cs.CoreV1().Pods("scylla").Delete(t.Context(), "scylla-rst-2", metav1.DeleteOptions{})
+	p2Ready := scyllaSTSMember("scylla", "scylla-rst-2", "dc-rst", "10.0.0.3", "scylla-rst", true)
+	_, _ = cs.CoreV1().Pods("scylla").Create(t.Context(), p2Ready, metav1.CreateOptions{})
+	delete(bodies, "10.0.0.3")
+	probetest.FreezeNow(d, base.Add(90*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	// 3. Past 2h cooldown: scylla-rst-2 becomes Ready with divergent schema 9 -> breaker MUST still block delete!
+	bodies["10.0.0.3"] = "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n"
+	probetest.FreezeNow(d, base.Add(2*time.Hour+5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	if _, err := cs.CoreV1().Pods("scylla").Get(t.Context(), "scylla-rst-2", metav1.GetOptions{}); err != nil {
+		t.Fatalf("TargetBreaker prematurely reset during restart/incomplete scrape; deleted scylla-rst-2: %v", err)
+	}
+
+	// 4. Positive control: when all want=3 pods are Running+Ready and report uniform fresh schema 7, breaker resets cleanly.
+	bodies["10.0.0.3"] = "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n"
+	probetest.FreezeNow(d, base.Add(2*time.Hour+10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	bodies["10.0.0.3"] = "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n"
+	probetest.FreezeNow(d, base.Add(2*time.Hour+15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	if _, err := cs.CoreV1().Pods("scylla").Get(t.Context(), "scylla-rst-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected scylla-rst-2 deleted after true uniform 3/3 recovery reset breaker, err=%v", err)
+	}
+}

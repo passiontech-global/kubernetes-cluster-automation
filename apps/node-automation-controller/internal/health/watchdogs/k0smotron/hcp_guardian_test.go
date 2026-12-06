@@ -1326,3 +1326,103 @@ func TestHCPGuardianKMCMemoryPressurePromCarryAndNonManagement(t *testing.T) {
 		t.Fatalf("non-management cluster made %d Prom queries, want 0", nonMgmtProm.Load())
 	}
 }
+
+func TestHCPGuardianKMCMemoryPressureExcludesPausedCNPGAndNaNInf(t *testing.T) {
+	const ns = "kmc-filter"
+	hcpUnhealthyGauge.Reset()
+	hcpPodMemoryRatioGauge.Reset()
+	t.Cleanup(func() {
+		hcpUnhealthyGauge.Reset()
+		hcpPodMemoryRatioGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+
+	// Active cluster + healthy HCP pod + CNPG Kine DB pod + non-HCP debug pod.
+	clActive := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, "cl-active", false, "")
+	kcpActive := makeKCP(ns, "cl-active", "cl-active", true, "")
+	podHCP := makeHCPPod(ns, "kmc-cl-active-apiserver-0", "cl-active", "10.0.0.10", 6443, true)
+	podHCP.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	podCNPG := makeHCPPod(ns, "kine-db-1", "cl-active", "10.0.0.11", 5432, true)
+	podCNPG.Labels["cnpg.io/cluster"] = "kine-db"
+	podCNPG.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	podDebug := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "debug-shell", UID: "uid-debug"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "debug",
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Paused CAPI cluster + paused cluster HCP pod.
+	clPaused := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, "cl-paused", true, "")
+	kcpPaused := makeKCP(ns, "cl-paused", "cl-paused", true, "")
+	podPaused := makeHCPPod(ns, "kmc-cl-paused-apiserver-0", "cl-paused", "10.0.0.12", 6443, true)
+	podPaused.Labels["cluster.x-k8s.io/cluster-name"] = "cl-paused"
+	podPaused.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	// Raw HTTP PromQL server so we can emit NaN / +Inf alongside high ratios for paused/CNPG/non-HCP pods.
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(q, "container_memory_working_set_bytes") {
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"debug"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"NaN"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"+Inf"]}]}}`,
+				ns, podPaused.Name, 950<<20,
+				ns, podCNPG.Name, 950<<20,
+				ns, podDebug.Name, 950<<20,
+				ns, podHCP.Name,
+				ns, podHCP.Name,
+			)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(promSrv.Close)
+
+	cs := fake.NewSimpleClientset(
+		podHCP, podCNPG, podDebug, podPaused,
+		buildTestKubeconfigSecret(ns, "cl-active", []byte("ca"), "tok"),
+	)
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(clActive, kcpActive, clPaused, kcpPaused))
+	d.Cfg.HTTPContent.URL = promSrv.URL
+	d.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass {
+		t.Fatalf("paused cluster, CNPG pod, non-HCP pod, and NaN/Inf samples must NOT fail check: %+v", res)
+	}
+	for _, tc := range []struct{ cluster, pod string }{
+		{ns + "/cl-paused", podPaused.Name},
+		{ns + "/cl-active", podCNPG.Name},
+		{ns + "/cl-active", podDebug.Name},
+		{ns + "/cl-active", podHCP.Name},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+			"cluster": tc.cluster, "pod": tc.pod, "reason": reasonMemoryPressure,
+		}); m != nil {
+			t.Fatalf("unexpected memory_pressure alert for %s/%s: %v", tc.cluster, tc.pod, m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_memory_ratio", map[string]string{
+			"cluster": tc.cluster, "pod": tc.pod,
+		}); m != nil {
+			t.Fatalf("unexpected hcp_memory_ratio metric for %s/%s: %v", tc.cluster, tc.pod, m)
+		}
+	}
+}

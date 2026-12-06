@@ -14,12 +14,14 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -467,4 +469,69 @@ func TestGPUFleetStragglerXidStaleHeartbeatIgnored(t *testing.T) {
 			t.Fatalf("stale GPUHardwareError must NOT evict pod: %+v", a)
 		}
 	}
+}
+
+func TestGPUFatalXidPerPodSelfHealDisabledOrDeferredContinuesToNextPod(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
+
+	runSub := func(t *testing.T, nodeName string, firstPodMutate func(*corev1.Pod)) {
+		t.Helper()
+		gpuStragglerNodeGauge.Reset()
+		t.Cleanup(gpuStragglerNodeGauge.Reset)
+		t.Setenv(gpuXidRemediateEnv, "true")
+
+		n := xidGPUNode(nodeName, "boot-1", true,
+			corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			corev1.NodeCondition{
+				Type:              corev1.NodeConditionType(nodecond.GPUHardwareError),
+				Status:            corev1.ConditionTrue,
+				Reason:            "Xid79",
+				LastHeartbeatTime: metav1.NewTime(now.Add(-time.Minute)),
+			},
+		)
+		podFirst := xidGPUPod("ml", "aaa-skip", nodeName, "Job", "job-a", "4", nil)
+		firstPodMutate(podFirst)
+		podSecond := xidGPUPod("ml", "zzz-evict", nodeName, "Job", "job-b", "4", nil)
+
+		srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
+		cs := fake.NewSimpleClientset(n, podFirst, podSecond)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			ca := a.(ktesting.CreateAction)
+			if ca.GetSubresource() == "eviction" {
+				ev := ca.GetObject().(*policyv1.Eviction)
+				evicted = append(evicted, ev.Namespace+"/"+ev.Name)
+			}
+			return true, ca.GetObject(), nil
+		})
+
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		pol.ConfigureTargetBreaker(5, time.Hour)
+		p.Policy = pol
+
+		chk := NewGPUFleetStragglerGuardCheck(p).(*gpuFleetStragglerGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		if len(evicted) != 1 || evicted[0] != "ml/zzz-evict" {
+			t.Fatalf("expected [ml/zzz-evict] evicted when 1st pod skipped, got %v", evicted)
+		}
+	}
+
+	t.Run("EvictSelfHealDisabled continues to next pod", func(t *testing.T) {
+		runSub(t, "gpu-multi-optout", func(p *corev1.Pod) {
+			p.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		})
+	})
+
+	t.Run("EvictDeferred continues to next pod", func(t *testing.T) {
+		runSub(t, "gpu-multi-defer", func(p *corev1.Pod) {
+			p.Annotations = map[string]string{
+				nodecond.AnnoLastPodHealedAt: now.Add(-time.Minute).UTC().Format(time.RFC3339),
+			}
+		})
+	})
 }

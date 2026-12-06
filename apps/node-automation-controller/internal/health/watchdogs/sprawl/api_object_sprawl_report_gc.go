@@ -63,6 +63,7 @@ type apiObjectSprawlReportGCCheck struct {
 	crdCountThreshold          int
 	crdTotalBytesThreshold     int64
 	openAPIV3BytesThreshold    int64
+	openAPIV3ProbeTimeout      time.Duration
 	openAPIV3ProbeFn           func(context.Context) (int64, time.Duration, error)
 
 	// historyGCEnabled is NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED

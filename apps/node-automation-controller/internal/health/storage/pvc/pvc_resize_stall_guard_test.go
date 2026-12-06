@@ -722,6 +722,47 @@ func TestPVCResizeStallCNPGPrimaryRecycleGatesAndBreaker(t *testing.T) {
 			t.Fatalf("passiontech.dev/self-heal=false on CNPG Cluster must block primary recycle, got err=%v", err)
 		}
 	})
+
+	t.Run("currentPrimary empty with targetPrimary set blocks recycle despite primary pod label", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+		t.Setenv(EnvCNPGPrimaryResizeRecycleEnabled, "true")
+
+		for _, tc := range []struct {
+			name       string
+			tgtPrimary string
+		}{
+			{name: "targetPrimary set during failover", tgtPrimary: "pg-failover-2"},
+			{name: "targetPrimary empty (no elected primary)", tgtPrimary: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cr, pvc, pod := makeCNPGResizeRecycleFixture("db", "pg-failover", "pg-failover-1", 2, "", base, "ENOSPC")
+				_ = unstructured.SetNestedField(cr.Object, tc.tgtPrimary, "status", "targetPrimary")
+				pod.Labels["role"] = "primary"
+				pod.Labels["cnpg.io/instanceRole"] = "primary"
+
+				cs := fake.NewSimpleClientset(pvc, pod)
+				var deletes atomic.Int32
+				cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					deletes.Add(1)
+					return false, nil, nil
+				})
+				d := probetest.NewDeps(cs, probetest.OpDyn(cr))
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(10, 48*time.Hour)
+				d.Policy = pol
+				probetest.FreezeNow(d, base)
+
+				_ = probetest.Drive(t, t.Context(), d, NewPVCResizeStallGuardCheck(d))
+				if deletes.Load() != 0 {
+					t.Fatalf("empty currentPrimary (%s) must block recycle even with primary pod label, got %d deletes", tc.name, deletes.Load())
+				}
+				if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-failover-1", metav1.GetOptions{}); err != nil {
+					t.Fatalf("pod must survive when currentPrimary is empty: %v", err)
+				}
+			})
+		}
+	})
 }
 
 func ptrMetaTime(t metav1.Time) *metav1.Time { return &t }

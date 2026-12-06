@@ -3,8 +3,10 @@
 package k0smotron
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -440,7 +442,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	c.auditKMCMemoryPressure(ctx, log, now, podsByNS, filteredKCPs, &unhealthyRep, &memRatioRep, emitter)
+	c.auditKMCMemoryPressure(ctx, log, now, podsByNS, filteredKCPs, pausedClusters, &unhealthyRep, &memRatioRep, emitter)
 
 	// Prune gone pods from probeStates.
 	for key := range c.probeStates {
@@ -514,6 +516,7 @@ func (c *HCPGuardianCheck) auditKMCMemoryPressure(
 	now time.Time,
 	podsByNS map[string][]*corev1.Pod,
 	filteredKCPs []*unstructured.Unstructured,
+	pausedClusters map[string]bool,
 	unhealthyRep, memRatioRep *probefw.SweepReport,
 	emitter *k8sevents.EventEmitter,
 ) {
@@ -523,25 +526,18 @@ func (c *HCPGuardianCheck) auditKMCMemoryPressure(
 		limits     map[string]float64
 	}
 
-	clusterByNS := make(map[string]string, len(filteredKCPs))
+	targets := make(map[string]kmcPodTarget)
 	for _, kcp := range filteredKCPs {
 		ns := kcp.GetNamespace()
-		if _, exists := clusterByNS[ns]; !exists {
-			clusterByNS[ns] = ns + "/" + kcpClusterName(kcp)
-		}
-	}
-
-	targets := make(map[string]kmcPodTarget)
-	for ns, nsPods := range podsByNS {
-		for _, pod := range nsPods {
+		clusterName := kcpClusterName(kcp)
+		clusterKey := ns + "/" + clusterName
+		for _, pod := range selectHCPPods(kcp, clusterName, podsByNS[ns]) {
 			if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
 				continue
 			}
-			clusterKey := clusterByNS[ns]
-			if cn := pod.Labels["cluster.x-k8s.io/cluster-name"]; cn != "" {
-				clusterKey = ns + "/" + cn
-			} else if clusterKey == "" {
-				clusterKey = ns + "/" + ns
+			podCluster := cmp.Or(pod.Labels[kube.CAPIClusterLabel], pod.Labels["cluster"], clusterName)
+			if kube.HasCAPIPausedAnno(ctx, pod) || pausedClusters[ns+"/"+podCluster] {
+				continue
 			}
 			limits := make(map[string]float64, len(pod.Spec.Containers))
 			for i := range pod.Spec.Containers {
@@ -591,7 +587,7 @@ func (c *HCPGuardianCheck) auditKMCMemoryPressure(
 	limitQuery := fmt.Sprintf(`max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory",%s})`, nsFilter)
 	if limitSamples, lerr := c.PromQuery(ctx, limitQuery); lerr == nil {
 		for _, ls := range limitSamples {
-			if ls.Value <= 0 {
+			if math.IsNaN(ls.Value) || math.IsInf(ls.Value, 0) || ls.Value <= 0 {
 				continue
 			}
 			key := ls.Metric["namespace"] + "/" + ls.Metric["pod"]
@@ -618,7 +614,7 @@ func (c *HCPGuardianCheck) auditKMCMemoryPressure(
 		podNS := s.Metric["namespace"]
 		podName := s.Metric["pod"]
 		ctr := s.Metric["container"]
-		if podNS == "" || podName == "" || ctr == "" || s.Value < 0 {
+		if podNS == "" || podName == "" || ctr == "" || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
 			continue
 		}
 		podKey := podNS + "/" + podName
@@ -825,7 +821,7 @@ func selectHCPPods(kcp *unstructured.Unstructured, clusterName string, nsPods []
 	kmcName := "kmc-" + clusterName
 	var out []*corev1.Pod
 	for _, pod := range nsPods {
-		if pod.Labels["cnpg.io/cluster"] != "" {
+		if pod.Labels["cnpg.io/cluster"] != "" || pod.Labels["postgresql.cnpg.io/cluster"] != "" {
 			continue
 		}
 		capiCluster := pod.Labels["cluster.x-k8s.io/cluster-name"]

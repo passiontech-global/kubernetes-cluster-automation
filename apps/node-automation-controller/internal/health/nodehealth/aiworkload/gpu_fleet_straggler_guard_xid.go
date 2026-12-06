@@ -221,7 +221,7 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 			})
 		} else {
 			log.Info("GPU fatal Xid pod eviction non-applied", "node", n.Name, "pod", pod.Namespace+"/"+pod.Name, "outcome", out)
-			if out == probefw.EvictDeferred || out == probefw.EvictUnverifiable || out == probefw.EvictDryRun || out == probefw.EvictSelfHealDisabled {
+			if out == probefw.EvictUnverifiable || out == probefw.EvictDryRun {
 				break
 			}
 		}

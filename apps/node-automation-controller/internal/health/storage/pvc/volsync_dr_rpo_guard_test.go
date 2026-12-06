@@ -3,6 +3,7 @@ package pvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -545,6 +546,34 @@ func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing
 		_ = probetest.Drive(t, t.Context(), dDry, NewVolSyncDRRPOGuardCheck(dDry))
 		if dryPatches.Load() != 0 {
 			t.Fatalf("dry-run must execute 0 patches, got %d", dryPatches.Load())
+		}
+
+		// Unverifiable maintenance gate (list nodes error) -> IncError incremented.
+		csUnv := k8sfake.NewSimpleClientset()
+		csUnv.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("nodes apiserver unavailable")
+		})
+		dUnv := probetest.NewDeps(csUnv, volsyncTestFakeDyn(rs.DeepCopy()))
+		dUnv.Name = "volsync-unv-err-q"
+		probetest.FreezeNow(dUnv, base)
+		beforeUnv := testutil.QueueErrorCount(t, dUnv.Name)
+		_ = probetest.Drive(t, t.Context(), dUnv, NewVolSyncDRRPOGuardCheck(dUnv))
+		if got := testutil.QueueErrorCount(t, dUnv.Name) - beforeUnv; got != 1 {
+			t.Fatalf("expected IncError delta=1 on unverifiable maintenance gate, got %v", got)
+		}
+
+		// Non-403/404/409 patch error (500 InternalError) -> IncError incremented.
+		dyn500 := volsyncTestFakeDyn(rs.DeepCopy())
+		dyn500.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd write timeout"))
+		})
+		d500 := probetest.NewDeps(k8sfake.NewSimpleClientset(), dyn500)
+		d500.Name = "volsync-500-err-q"
+		probetest.FreezeNow(d500, base)
+		before500 := testutil.QueueErrorCount(t, d500.Name)
+		_ = probetest.Drive(t, t.Context(), d500, NewVolSyncDRRPOGuardCheck(d500))
+		if got := testutil.QueueErrorCount(t, d500.Name) - before500; got != 1 {
+			t.Fatalf("expected IncError delta=1 on 500 patch error, got %v", got)
 		}
 	})
 }

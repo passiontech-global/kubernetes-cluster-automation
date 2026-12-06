@@ -333,4 +333,64 @@ func TestAutoscalerVPAConflictFlapHealOptInAndGuards(t *testing.T) {
 			t.Fatalf("expected nil Infra on 403 RBAC failure, got %+v", res403)
 		}
 	})
+
+	t.Run("StatefulSet HPA SuccessfulRescale events match VPA target and patch updateMode=Off", func(t *testing.T) {
+		autoscalerPostureFlapConflictGauge.Reset()
+		t.Setenv(autoscalerVPAConflictDisableEnv, "true")
+
+		hpa := conflictCPUHPA("apps", "db-hpa", "StatefulSet", "db")
+		vpa := autoscalerPostureTestVPA("apps", "db-vpa", "Auto", "StatefulSet", "db", nil)
+
+		var objs []runtime.Object
+		objs = append(objs, hpa)
+		for i := range 8 {
+			msg := "New size: 4; reason: cpu resource utilization (percentage of request) above target"
+			if i%2 == 1 {
+				msg = "New size: 2; reason: All metrics below target"
+			}
+			objs = append(objs, &corev1.Event{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "apps",
+					Name:      fmt.Sprintf("db-hpa-rescale-%d", i),
+				},
+				// Leave InvolvedObject.Namespace empty to exercise cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace).
+				InvolvedObject: corev1.ObjectReference{
+					APIVersion: "autoscaling/v2",
+					Kind:       "HorizontalPodAutoscaler",
+					Name:       "db-hpa",
+				},
+				Reason:        "SuccessfulRescale",
+				Message:       msg,
+				LastTimestamp: metav1.NewTime(now.Add(-time.Duration(10-i) * time.Minute)),
+			})
+		}
+
+		cs := fake.NewSimpleClientset(objs...)
+		kinds := maps.Clone(testutil.DynListKinds())
+		kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+		dyn := testutil.NewFakeDyn(kinds, vpa)
+
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(5, time.Hour)
+		pol.ConfigureTargetBreaker(3, time.Hour)
+		d.Policy = pol
+		chk := NewAutoscalerQuotaPostureGuardCheck(d).(*autoscalerPostureCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL for StatefulSet HPA+VPA SuccessfulRescale flapping, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_vpa_hpa_flapping_conflict", map[string]string{
+			"namespace": "apps", "vpa": "db-vpa", "target": "StatefulSet/db", "resources": "cpu",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected StatefulSet flapping conflict gauge=1, got %v", m)
+		}
+		gotVPA, _ := dyn.Resource(autoscalerPostureVPAGVR).Namespace("apps").Get(t.Context(), "db-vpa", metav1.GetOptions{})
+		mode, _, _ := unstructured.NestedString(gotVPA.Object, "spec", "updatePolicy", "updateMode")
+		if mode != "Off" {
+			t.Fatalf("expected StatefulSet VPA updateMode patched to Off, got %q", mode)
+		}
+	})
 }

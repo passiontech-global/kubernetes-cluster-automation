@@ -8,6 +8,7 @@ package sprawl
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -229,7 +230,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 
 	// G5 Tier 1 & Tier 2: aggregate CRD OpenAPI budget (works on all clusters
 	// including hosted-k0smotron) + optional kube-apiserver RSS correlation.
-	p.evaluateKineCRDOpenAPIBudget(ctx, crdCensus, objects, crdGroupRep, crdBudgetRep)
+	p.evaluateKineCRDOpenAPIBudget(ctx, crdCensus, objects, kineRep, crdGroupRep, crdBudgetRep)
 	return nil
 }
 
@@ -248,11 +249,15 @@ type kineCRDCensus struct {
 func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 	ctx context.Context,
 	census kineCRDCensus,
-	objects, crdGroupRep, crdBudgetRep *probefw.SweepReport,
+	objects, kineRep, crdGroupRep, crdBudgetRep *probefw.SweepReport,
 ) {
 	if census.forbidden {
-		// Preserve informational CRD group-bytes gauges without injecting false
-		// findings on healthy clusters, and carry held budget alerts via CarryLedgerTo.
+		// Preserve active CRD large-object gauges, informational CRD group-bytes
+		// gauges, and held budget alerts across CRD 403 Forbidden.
+		kineRep.CarryLedgerTo(&p.emittedLargeObjects, "customresourcedefinitions list forbidden (403)", objects,
+			func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "customresourcedefinition"
+			})
 		for k, lv := range p.emittedCRDGroupBytes.Last() {
 			crdGroupRep.Carry(k, lv)
 		}
@@ -281,9 +286,13 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 		topSummary = append(topSummary, fmt.Sprintf("%s=%dB", g.group, g.bytes))
 	}
 
-	openAPIBytes, openAPILatency := p.probeOpenAPIV3Budget(ctx)
-	kineOpenAPIV3BytesGauge.Set(float64(openAPIBytes))
-	kineOpenAPIV3LatencyMsGauge.Set(float64(openAPILatency.Milliseconds()))
+	openAPI := p.probeOpenAPIV3Budget(ctx)
+	if openAPI.hasBytes {
+		kineOpenAPIV3BytesGauge.Set(float64(openAPI.bytes))
+	}
+	if openAPI.hasLatency {
+		kineOpenAPIV3LatencyMsGauge.Set(float64(openAPI.latency.Milliseconds()))
+	}
 
 	countThresh := p.crdCountThreshold
 	if countThresh <= 0 {
@@ -305,12 +314,12 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 
 	tier1Exceeded := census.count >= countThresh ||
 		census.totalBytes >= bytesThresh ||
-		openAPIBytes >= openAPIThresh ||
-		openAPILatency >= kineOpenAPIV3LatencyThreshold
+		(openAPI.hasBytes && openAPI.bytes >= openAPIThresh) ||
+		(openAPI.hasLatency && openAPI.latency >= kineOpenAPIV3LatencyThreshold)
 	if tier1Exceeded {
 		topText := strings.Join(topSummary, ", ")
-		detail := fmt.Sprintf("kine crd/openapi budget exceeded: count=%d (limit %d) total_bytes=%d (limit %d) openapi_v3_bytes=%d top_groups=[%s]",
-			census.count, countThresh, census.totalBytes, bytesThresh, openAPIBytes, topText)
+		detail := fmt.Sprintf("kine crd/openapi budget exceeded: count=%d (limit %d) total_bytes=%d (limit %d) openapi_v3_bytes=%d openapi_v3_latency_ms=%d top_groups=[%s]",
+			census.count, countThresh, census.totalBytes, bytesThresh, openAPI.bytes, openAPI.latency.Milliseconds(), topText)
 		crdBudgetRep.Flag(kineCRDBudgetAlertGauge, "tier1_crd_budget", []string{"tier1_crd_budget"})
 		objects.Find(detail)
 
@@ -343,21 +352,15 @@ func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
 
 	// Tier 2 (optional): correlate with kube-apiserver RSS > 75%.
 	// Check endpoint presence first (avoids unnecessary discovery in Prom-less tests),
-	// then IsHostedControlPlane() BEFORE HasAPIServerMetrics (0 Prom queries on hosted child).
+	// then IsHostedControlPlane() so hosted child clusters issue 0 Prom queries;
+	// standalone k0s/non-hosted clusters query cAdvisor / k0scontroller RSS directly
+	// without requiring apiserver_request_total.
 	isTier2BudgetKey := func(k string, _ []string) bool { return k == "tier2_apiserver_rss" }
 	if _, err := p.PromEndpointCtx(ctx); err != nil {
 		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "prometheus unavailable", objects, isTier2BudgetKey)
 		return
 	}
 	if p.ClusterTopology(ctx).IsHostedControlPlane() {
-		return
-	}
-	hasAPIServerMetrics, err := p.HasAPIServerMetrics(ctx)
-	if err != nil {
-		crdBudgetRep.CarryLedgerTo(&p.emittedCRDBudget, "apiserver metrics probe error", objects, isTier2BudgetKey)
-		return
-	}
-	if !hasAPIServerMetrics {
 		return
 	}
 
@@ -406,15 +409,19 @@ func (p *apiObjectSprawlReportGCCheck) evaluateTier2APIServerRSS(ctx context.Con
 	}
 	if len(rssSamples) > 0 {
 		limitByPod := make(map[string]float64)
-		if limSamples, limErr := p.PromQuery(ctx, `max by (pod) (kube_pod_container_resource_limits{resource="memory",namespace="kube-system",pod=~"kube-apiserver.*"})`); limErr == nil {
+		limSamples, limErr := p.PromQuery(ctx, `max by (pod) (kube_pod_container_resource_limits{resource="memory",namespace="kube-system",pod=~"kube-apiserver.*"})`)
+		if limErr == nil {
 			for _, s := range limSamples {
-				if pod := s.Pod(); pod != "" && s.Value > 0 {
+				if pod := s.Pod(); pod != "" && !math.IsNaN(s.Value) && !math.IsInf(s.Value, 0) && s.Value > 0 {
 					limitByPod[pod] = s.Value
 				}
 			}
 		}
+		var podErr error
 		if len(limitByPod) == 0 && p.CS != nil {
-			if pods, pErr := p.AllPods(ctx); pErr == nil {
+			var pods []corev1.Pod
+			pods, podErr = p.AllPods(ctx)
+			if podErr == nil {
 				for i := range pods {
 					pod := &pods[i]
 					if pod.Namespace != "kube-system" || !strings.HasPrefix(pod.Name, "kube-apiserver") {
@@ -434,16 +441,21 @@ func (p *apiObjectSprawlReportGCCheck) evaluateTier2APIServerRSS(ctx context.Con
 		}
 		worstRatio := 0.0
 		worstPod := ""
+		matchedAny := false
 		for _, s := range rssSamples {
 			pod := s.Pod()
 			lim := limitByPod[pod]
 			if pod == "" || lim <= 0 || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
 				continue
 			}
+			matchedAny = true
 			if ratio := s.Value / lim; ratio > worstRatio {
 				worstRatio = ratio
 				worstPod = pod
 			}
+		}
+		if !matchedAny && (limErr != nil || podErr != nil) {
+			return tier2RSSResult{carryReason: "kube-apiserver memory limit query error"}
 		}
 		return tier2RSSResult{
 			ratio:           worstRatio,
@@ -574,30 +586,74 @@ func splitHostOrRaw(addr string) string {
 	return addr
 }
 
-func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context) (int64, time.Duration) {
+type openAPIV3ProbeOutcome struct {
+	bytes      int64
+	latency    time.Duration
+	hasBytes   bool
+	hasLatency bool
+}
+
+func isOpenAPIV3UnavailableErr(err error) bool {
+	if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+		return true
+	}
+	var se *apierrors.StatusError
+	if errors.As(err, &se) && (se.ErrStatus.Code == 403 || se.ErrStatus.Code == 404) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "403") || strings.Contains(msg, "404")
+}
+
+func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context) openAPIV3ProbeOutcome {
 	if p.openAPIV3ProbeFn != nil {
 		b, lat, err := p.openAPIV3ProbeFn(ctx)
-		if err != nil {
-			return 0, 0
+		if err == nil {
+			return openAPIV3ProbeOutcome{bytes: b, latency: lat, hasBytes: true, hasLatency: true}
 		}
-		return b, lat
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return openAPIV3ProbeOutcome{
+				latency:    cmp.Or(lat, kineOpenAPIV3ProbeTimeout),
+				hasLatency: true,
+			}
+		}
+		if isOpenAPIV3UnavailableErr(err) {
+			return openAPIV3ProbeOutcome{hasBytes: true, hasLatency: true}
+		}
+		return openAPIV3ProbeOutcome{}
 	}
 	if p.CS == nil || p.CS.Discovery() == nil {
-		return 0, 0
+		return openAPIV3ProbeOutcome{}
 	}
 	rc := p.CS.Discovery().RESTClient()
 	if rc == nil {
-		return 0, 0
+		return openAPIV3ProbeOutcome{}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, kineOpenAPIV3ProbeTimeout)
+	timeout := cmp.Or(p.openAPIV3ProbeTimeout, kineOpenAPIV3ProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	t0 := time.Now()
 	raw, err := rc.Get().AbsPath("/openapi/v3").DoRaw(probeCtx)
-	if err != nil {
-		// Fail graceful on 403 Forbidden / 404 NotFound / unsupported endpoint.
-		return 0, 0
+	if err == nil {
+		return openAPIV3ProbeOutcome{
+			bytes:      int64(len(raw)),
+			latency:    time.Since(t0),
+			hasBytes:   true,
+			hasLatency: true,
+		}
 	}
-	return int64(len(raw)), time.Since(t0)
+	if (errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded) && ctx.Err() == nil {
+		return openAPIV3ProbeOutcome{
+			latency:    time.Since(t0),
+			hasLatency: true,
+		}
+	}
+	if isOpenAPIV3UnavailableErr(err) {
+		// Fail graceful on 403 Forbidden / 404 NotFound / unsupported endpoint.
+		return openAPIV3ProbeOutcome{hasBytes: true, hasLatency: true}
+	}
+	// Transient 5xx / network error: avoid zeroing previously recorded gauges.
+	return openAPIV3ProbeOutcome{}
 }
 
 func crdGroupFromName(name string) string {
