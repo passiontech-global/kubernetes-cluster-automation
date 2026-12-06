@@ -21,6 +21,9 @@ import (
 const (
 	defaultShutdownDrainBudget     = 3 * time.Second
 	defaultSelfHealFastPathTimeout = 10 * time.Second
+	defaultTelegramDeliveryGrace   = 5 * time.Second
+	defaultFastPathMaxConcurrency  = 8
+	defaultFastPathQueueSize       = 32
 )
 
 // Job is one queued HolmesGPT investigation.
@@ -31,6 +34,7 @@ type Job struct {
 	Severity        string
 	FallbackSummary string
 	DedupKeys       []string
+	ReservedAt      time.Time
 }
 
 // RateLimitError carries an optional Retry-After duration.
@@ -59,6 +63,9 @@ type Bridge struct {
 
 	queue               chan Job
 	workerAlive         atomic.Bool
+	fastPathMu          sync.Mutex
+	fastPathQueue       []SelfHealPayload
+	fastPathWorkers     int
 	fastPathWG          sync.WaitGroup
 	shutdownDrainBudget time.Duration
 }
@@ -169,6 +176,15 @@ func strOr(v any, def string) string {
 		return def
 	}
 	return s
+}
+
+func (b *Bridge) closeIdleConnections() {
+	if b.client != nil {
+		b.client.CloseIdleConnections()
+	}
+	if b.tgClient != nil && b.tgClient != b.client {
+		b.tgClient.CloseIdleConnections()
+	}
 }
 
 func truncateRunes(s string, maxChars int) string {

@@ -243,6 +243,17 @@ func virtVPSIPs(vps map[string]any) []string {
 	return ips
 }
 
+func virtPowerState(raw any) PowerState {
+	switch strings.ToLower(strings.TrimSpace(AnyToString(raw))) {
+	case "0", "off", "stopped", "false":
+		return PowerOff
+	case "1", "on", "running", "true":
+		return PowerOn
+	default:
+		return PowerUnknown
+	}
+}
+
 func virtToInstance(mapKey string, vps map[string]any) Instance {
 	vpsID := cmp.Or(AnyToString(vps["vpsid"]), mapKey)
 	hostname := AnyToString(vps["hostname"])
@@ -252,7 +263,7 @@ func virtToInstance(mapKey string, vps map[string]any) Instance {
 		Alias:  hostname,
 		Names:  appendUniqueNonEmpty(nil, mapKey, hostname, vpsName),
 		IPs:    virtVPSIPs(vps),
-		Status: PowerOn,
+		Status: virtPowerState(vps["status"]),
 	}
 }
 
@@ -282,7 +293,7 @@ func (c *VirtualizorClient) ListInstances(ctx context.Context) ([]Instance, erro
 }
 
 // ResolveInstance resolves plug (map key, vpsid, hostname, vps_name, or IP) to
-// a single Virtualizor Instance.
+// a single Virtualizor Instance, failing closed on ambiguity.
 func (c *VirtualizorClient) ResolveInstance(ctx context.Context, plug string) (Instance, error) {
 	if plug == "" {
 		return Instance{}, errors.New("vps \"\" not found")
@@ -291,21 +302,25 @@ func (c *VirtualizorClient) ResolveInstance(ctx context.Context, plug string) (I
 	if err != nil {
 		return Instance{}, err
 	}
-	if v, ok := vses[plug]; ok {
-		return virtToInstance(plug, v), nil
-	}
 	keys := make([]string, 0, len(vses))
 	for k := range vses {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	var matches []Instance
 	for _, k := range keys {
 		inst := virtToInstance(k, vses[k])
 		if inst.MatchesPlug(plug) {
-			return inst, nil
+			matches = append(matches, inst)
 		}
 	}
-	return Instance{}, fmt.Errorf("vps %q not found", plug)
+	if len(matches) == 0 {
+		return Instance{}, fmt.Errorf("vps %q not found", plug)
+	}
+	if len(matches) > 1 {
+		return Instance{}, ambiguousInstanceError(plug, matches)
+	}
+	return matches[0], nil
 }
 
 // GetPowerStatus queries the live power state of the VPS identified by plug
@@ -323,13 +338,9 @@ func (c *VirtualizorClient) GetPowerStatus(ctx context.Context, plug string) (Po
 	if err != nil {
 		return "", err
 	}
-	stVal := strings.ToLower(strings.TrimSpace(AnyToString(res["status"])))
-	switch stVal {
-	case "0", "off", "stopped", "false":
-		return PowerOff, nil
-	case "1", "on", "running", "true":
-		return PowerOn, nil
-	default:
-		return "", fmt.Errorf("unrecognized virtualizor power status %q", stVal)
+	st := virtPowerState(res["status"])
+	if st != PowerOn && st != PowerOff {
+		return PowerUnknown, fmt.Errorf("unrecognized virtualizor power status %q", strings.ToLower(strings.TrimSpace(AnyToString(res["status"]))))
 	}
+	return st, nil
 }

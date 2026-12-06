@@ -109,7 +109,7 @@ func (s *virtualizorSession) GetPowerStatus(ctx context.Context, plug string) (f
 	case "1", "on", "running", "true":
 		return fencing.PowerOn, nil
 	default:
-		return "", fmt.Errorf("unrecognized virtualizor power status %q", stVal)
+		return fencing.PowerUnknown, fmt.Errorf("unrecognized virtualizor power status %q", stVal)
 	}
 }
 

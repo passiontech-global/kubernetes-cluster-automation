@@ -943,3 +943,97 @@ func TestInt64SeenAndSeqStrInFastPaths(t *testing.T) {
 		t.Fatalf("multi-word select/reject = (%q, %v), want %q", got, err, want)
 	}
 }
+
+func TestBoolFilterAnsibleParity(t *testing.T) {
+	ctx := map[string]any{
+		"s_false":       "false",
+		"s_false_upper": "FALSE",
+		"s_false_pad":   "  False  ",
+		"s_no":          "no",
+		"s_no_upper":    "NO",
+		"s_off":         "off",
+		"s_off_upper":   "Off",
+		"s_zero":        "0",
+		"s_empty":       "",
+		"s_space":       "   ",
+		"s_maybe":       "maybe",
+		"s_true":        "true",
+		"s_true_upper":  "TRUE",
+		"s_true_pad":    " True ",
+		"s_yes":         "yes",
+		"s_yes_upper":   "YES",
+		"s_on":          "on",
+		"s_on_upper":    "ON",
+		"s_one":         "1",
+		"s_one_pad":     " 1 ",
+		"b_true":        true,
+		"b_false":       false,
+		"i_zero":        int64(0),
+		"i_one":         int64(1),
+		"i_neg":         int64(-1),
+		"f_zero":        0.0,
+		"f_nonzero":     2.5,
+		"empty_list":    []any{},
+		"nonempty_list": []any{1},
+		"empty_map":     NewOMap(),
+		"nonempty_map": func() *OMap {
+			m := NewOMap()
+			m.Set("k", 1)
+			return m
+		}(),
+		"nilv": nil,
+	}
+	cases := []struct {
+		tpl, want string
+	}{
+		// False strings (Ansible to_bool / OMap.BoolDef parity).
+		{`{{ s_false | bool }}`, "False"},
+		{`{{ s_false_upper | bool }}`, "False"},
+		{`{{ s_false_pad | bool }}`, "False"},
+		{`{{ s_no | bool }}`, "False"},
+		{`{{ s_no_upper | bool }}`, "False"},
+		{`{{ s_off | bool }}`, "False"},
+		{`{{ s_off_upper | bool }}`, "False"},
+		{`{{ s_zero | bool }}`, "False"},
+		{`{{ s_empty | bool }}`, "False"},
+		{`{{ s_space | bool }}`, "False"},
+		{`{{ s_maybe | bool }}`, "False"},
+		// True strings.
+		{`{{ s_true | bool }}`, "True"},
+		{`{{ s_true_upper | bool }}`, "True"},
+		{`{{ s_true_pad | bool }}`, "True"},
+		{`{{ s_yes | bool }}`, "True"},
+		{`{{ s_yes_upper | bool }}`, "True"},
+		{`{{ s_on | bool }}`, "True"},
+		{`{{ s_on_upper | bool }}`, "True"},
+		{`{{ s_one | bool }}`, "True"},
+		{`{{ s_one_pad | bool }}`, "True"},
+		// Conditionals using | bool (must branch false for "false"/"no"/"off"/"0").
+		{`{% if 'false' | bool %}Y{% else %}N{% endif %}`, "N"},
+		{`{% if 'no' | bool %}Y{% else %}N{% endif %}`, "N"},
+		{`{% if 'off' | bool %}Y{% else %}N{% endif %}`, "N"},
+		{`{% if '0' | bool %}Y{% else %}N{% endif %}`, "N"},
+		{`{% if 'yes' | bool %}Y{% else %}N{% endif %}`, "Y"},
+		{`{% if (missing_var | default(false)) | bool %}Y{% else %}N{% endif %}`, "N"},
+		// Non-strings fall back to Truthy.
+		{`{{ b_true | bool }}`, "True"},
+		{`{{ b_false | bool }}`, "False"},
+		{`{{ i_zero | bool }}`, "False"},
+		{`{{ i_one | bool }}`, "True"},
+		{`{{ i_neg | bool }}`, "True"},
+		{`{{ f_zero | bool }}`, "False"},
+		{`{{ f_nonzero | bool }}`, "True"},
+		{`{{ empty_list | bool }}`, "False"},
+		{`{{ nonempty_list | bool }}`, "True"},
+		{`{{ empty_map | bool }}`, "False"},
+		{`{{ nonempty_map | bool }}`, "True"},
+		{`{{ nilv | bool }}`, "False"},
+		{`{{ missing_var | bool }}`, "False"},
+	}
+	for _, tc := range cases {
+		got, err := renderBounded(t, tc.tpl, ctx)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.tpl, got, err, tc.want)
+		}
+	}
+}

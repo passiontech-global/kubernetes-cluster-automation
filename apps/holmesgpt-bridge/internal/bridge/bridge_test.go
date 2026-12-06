@@ -42,7 +42,7 @@ func TestFilterAlertmanagerPayload(t *testing.T) {
 
 func TestFilterFluxPayloadAndDedupKeys(t *testing.T) {
 	infoEv := map[string]any{"severity": "info", "reason": "ReconciliationSucceeded"}
-	if FilterFluxPayload(infoEv) {
+	if FilterFluxPayload(infoEv, "") {
 		t.Fatal("expected info Flux event to be filtered")
 	}
 
@@ -55,7 +55,7 @@ func TestFilterFluxPayloadAndDedupKeys(t *testing.T) {
 			"name":      "vmstack",
 		},
 	}
-	if !FilterFluxPayload(errEv) {
+	if !FilterFluxPayload(errEv, "") {
 		t.Fatal("expected error Flux event to pass")
 	}
 	if k := FluxDedupKey(errEv); k != "flux:HelmRelease:monitoring:vmstack:ReconciliationFailed" {
@@ -1610,5 +1610,459 @@ func TestREV1HGB01RunDrainsInFlightWebhookBeforeStoppingWorker(t *testing.T) {
 	}
 	if tgRCACalled.Load() != 1 {
 		t.Fatalf("expected Holmes RCA Telegram delivery once, got %d", tgRCACalled.Load())
+	}
+}
+
+func TestPaceTelegramCancelledContextNoSlotPoisoning(t *testing.T) {
+	b := New(Config{
+		TelegramMinInterval: 2 * time.Second,
+	}, nil)
+	seed := time.Now()
+	b.tgMu.Lock()
+	b.lastTelegramSent = seed
+	b.tgMu.Unlock()
+
+	// Cancel 5 concurrent callers while waiting; none may advance lastTelegramSent.
+	for range 5 {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- b.paceTelegram(ctx)
+		}()
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		if err := <-done; err == nil {
+			t.Fatal("expected cancelled paceTelegram to return error")
+		}
+	}
+
+	b.tgMu.Lock()
+	got := b.lastTelegramSent
+	b.tgMu.Unlock()
+	if !got.Equal(seed) {
+		t.Fatalf("cancelled paceTelegram poisoned lastTelegramSent: got %v, want %v", got, seed)
+	}
+}
+
+func TestBoundedSelfHealFastPathConcurrency(t *testing.T) {
+	var inFlight, maxSeen, delivered atomic.Int32
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/sendMessage") {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			<-gate
+			inFlight.Add(-1)
+			delivered.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		QueueMaxSize:          100,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+
+	// Phase 1: saturate all 8 workers on <-gate so none are draining fastPathQueue.
+	for i := range defaultFastPathMaxConcurrency {
+		b.sendSelfHealCriticalAlertAsync(SelfHealPayload{
+			SourceModule:    "test-mod",
+			Severity:        "critical",
+			GuardrailReason: "reason",
+			TargetName:      fmt.Sprintf("inflight-%d", i),
+		})
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && inFlight.Load() < defaultFastPathMaxConcurrency {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if inFlight.Load() != defaultFastPathMaxConcurrency {
+		close(gate)
+		t.Fatalf("expected %d workers saturated on gate, got %d", defaultFastPathMaxConcurrency, inFlight.Load())
+	}
+
+	// Phase 2: concurrently enqueue defaultFastPathQueueSize+10 items while workers are blocked;
+	// exactly defaultFastPathQueueSize (32) queue and 10 drop cleanly without stranding or hanging.
+	const burst = defaultFastPathQueueSize + 10
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range burst {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			b.sendSelfHealCriticalAlertAsync(SelfHealPayload{
+				SourceModule:    "test-mod",
+				Severity:        "critical",
+				GuardrailReason: "reason",
+				TargetName:      fmt.Sprintf("node-%d", idx),
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if maxSeen.Load() > defaultFastPathMaxConcurrency {
+		close(gate)
+		t.Fatalf("fast-path concurrency exceeded cap %d: maxSeen=%d", defaultFastPathMaxConcurrency, maxSeen.Load())
+	}
+	close(gate)
+
+	done := make(chan struct{})
+	go func() {
+		b.fastPathWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fastPathWG.Wait hung (stranded item or lost wakeup)")
+	}
+	const wantDelivered = defaultFastPathMaxConcurrency + defaultFastPathQueueSize
+	if got := delivered.Load(); got != wantDelivered {
+		t.Fatalf("expected %d delivered fast-path alerts, got %d", wantDelivered, got)
+	}
+
+	// Verify another wave still spawns workers after queue drained cleanly.
+	b.sendSelfHealCriticalAlertAsync(SelfHealPayload{
+		SourceModule:    "test-mod",
+		Severity:        "critical",
+		GuardrailReason: "reason",
+		TargetName:      "node-after-drain",
+	})
+	b.fastPathWG.Wait()
+	if got := delivered.Load(); got != wantDelivered+1 {
+		t.Fatalf("expected %d delivered after second wave, got %d", wantDelivered+1, got)
+	}
+}
+
+func TestMinSeverityUnknownFailOpenAndFluxFiltering(t *testing.T) {
+	oldLog := slog.Default()
+	var logBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(oldLog)
+
+	// 1. Alertmanager unknown/custom severities ("page", "sev1", "high", "") fail open + warn (redacting secrets in item/severity).
+	amPayload := map[string]any{
+		"alerts": []any{
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "A1 password=leaksecret123", "severity": "page"}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "A2", "severity": "sev1"}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "A3", "severity": "high"}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "A4", "severity": ""}},
+			map[string]any{"status": "firing", "labels": map[string]any{"alertname": "A5", "severity": "info"}},
+		},
+	}
+	kept := FilterAlertmanagerPayload(amPayload, nil, "warning")
+	if len(kept) != 4 {
+		t.Fatalf("expected 4 unknown/custom alerts to fail open under MIN_SEVERITY=warning (dropping only info), got %d: %+v", len(kept), kept)
+	}
+	if !strings.Contains(logBuf.String(), "failing open") {
+		t.Fatalf("expected warning log for unknown severity fail-open, got: %q", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "leaksecret123") {
+		t.Fatalf("secret leaked in Alertmanager unknown-severity warning log: %q", logBuf.String())
+	}
+
+	// 2. Flux applies MIN_SEVERITY consistently and fails open on unknown severities (redacting secrets in name/severity).
+	fluxInfo := map[string]any{"severity": "info", "involvedObject": map[string]any{"kind": "Kustomization", "name": "k1"}}
+	fluxWarn := map[string]any{"severity": "warning", "involvedObject": map[string]any{"kind": "Kustomization", "name": "k2"}}
+	fluxErr := map[string]any{"severity": "error", "involvedObject": map[string]any{"kind": "Kustomization", "name": "k3"}}
+	fluxPage := map[string]any{"severity": "page", "involvedObject": map[string]any{"kind": "Kustomization", "name": "k4-123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789"}}
+
+	if !FilterFluxPayload(fluxInfo, "info") {
+		t.Fatal("expected info Flux event to pass with MIN_SEVERITY=info")
+	}
+	if FilterFluxPayload(fluxInfo, "warning") {
+		t.Fatal("expected info Flux event to be dropped with MIN_SEVERITY=warning")
+	}
+	if FilterFluxPayload(fluxWarn, "error") {
+		t.Fatal("expected warning Flux event to be dropped with MIN_SEVERITY=error")
+	}
+	if FilterFluxPayload(fluxErr, "critical") {
+		t.Fatal("expected error Flux event to be dropped with MIN_SEVERITY=critical")
+	}
+	if !FilterFluxPayload(fluxPage, "critical") {
+		t.Fatal("expected unknown Flux severity 'page' to fail open with MIN_SEVERITY=critical")
+	}
+	if strings.Contains(logBuf.String(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789") {
+		t.Fatalf("secret leaked in Flux unknown-severity warning log: %q", logBuf.String())
+	}
+
+	// 3. SelfHeal unknown severity fails open under MIN_SEVERITY=critical.
+	if !FilterSelfHealPayload(SelfHealPayload{SourceModule: "m", Severity: "high", GuardrailReason: "r", TargetName: "t"}, "critical") {
+		t.Fatal("expected unknown SelfHeal severity 'high' to fail open under MIN_SEVERITY=critical")
+	}
+}
+
+func TestRedactSensitiveTextExpandedAndJobTitles(t *testing.T) {
+	in := strings.Join([]string{
+		"tg=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789",
+		"tg_dash=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345678-",
+		"tg_bare=bot987654321:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345678-",
+		"url=https://api.telegram.org/bot999888777:SECRET_TOKEN_123456/sendMessage",
+		`password="my secret, pass; {123}"`,
+		`secret: 'single quoted, with; {spaces}'`,
+		`{"api_key": "json tok, with; {spaces}"}`,
+		"http://huser:hpass@proxy.local:8080/x",
+		"https://suser:spass@git.example.com/repo.git",
+		"rediss://ruser:rpass@cache.local:6379/0",
+		"rediss://:emptypass@cache.local:6379/0",
+		"amqps://auser:apass@mq.local:5671/vh",
+		"nats://nuser:npass@nats.local:4222",
+	}, "\n")
+	out := RedactSensitiveText(in)
+	for _, secret := range []string{
+		"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789",
+		"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345678-",
+		"bot987654321:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345678-",
+		"999888777:SECRET_TOKEN_123456",
+		"my secret, pass; {123}",
+		"single quoted, with; {spaces}",
+		"json tok, with; {spaces}",
+		"hpass",
+		"spass",
+		"rpass",
+		"emptypass",
+		"apass",
+		"npass",
+	} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret %q leaked in redacted output:\n%s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED_TELEGRAM_TOKEN]") || !strings.Contains(out, "/bot[REDACTED]/sendMessage") {
+		t.Fatalf("expected Telegram token redaction markers in:\n%s", out)
+	}
+
+	// Alertmanager & Flux Job.Title must be redacted at enqueue time.
+	b := New(Config{
+		ClusterName:  "prod",
+		HolmesURL:    "http://holmes.local/api/chat",
+		QueueMaxSize: 4,
+	}, nil)
+	mux := b.ServeMux()
+
+	amBody := `{"alerts":[{"status":"firing","fingerprint":"t1","labels":{"alertname":"BadAlert password=topsecret123","severity":"critical"}}]}`
+	recAM := httptest.NewRecorder()
+	mux.ServeHTTP(recAM, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(amBody)))
+	if recAM.Code != http.StatusAccepted {
+		t.Fatalf("unexpected AM status: %d", recAM.Code)
+	}
+	jobAM := <-b.queue
+	if strings.Contains(jobAM.Title, "topsecret123") {
+		t.Fatalf("secret leaked in Alertmanager Job.Title: %q", jobAM.Title)
+	}
+
+	fluxBody := `{"severity":"error","reason":"Failed","involvedObject":{"kind":"HelmRelease","namespace":"ns","name":"hr-123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789"}}`
+	recFlux := httptest.NewRecorder()
+	mux.ServeHTTP(recFlux, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/flux", strings.NewReader(fluxBody)))
+	if recFlux.Code != http.StatusAccepted {
+		t.Fatalf("unexpected Flux status: %d", recFlux.Code)
+	}
+	jobFlux := <-b.queue
+	if strings.Contains(jobFlux.Title, "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789") {
+		t.Fatalf("secret leaked in Flux Job.Title: %q", jobFlux.Title)
+	}
+}
+
+func TestHolmesAndTelegramRejectNon2xxAndTelegramOKFalse(t *testing.T) {
+	t.Run("callHolmes_rejects_3xx", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusMultipleChoices) // 300
+			_, _ = w.Write([]byte(`{"analysis":"should not pass"}`))
+		}))
+		defer srv.Close()
+
+		b := New(Config{HolmesURL: srv.URL, HolmesTimeout: 2 * time.Second}, srv.Client())
+		if _, err := b.callHolmes(t.Context(), "ask"); err == nil || !strings.Contains(err.Error(), "HTTP 300") {
+			t.Fatalf("expected HTTP 300 error from callHolmes, got: %v", err)
+		}
+	})
+
+	t.Run("sendTelegramMessage_rejects_3xx_and_ok_false", func(t *testing.T) {
+		var mode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusMultipleChoices)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case 1:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html>not json</html>`))
+			}
+		}))
+		defer srv.Close()
+
+		b := New(Config{
+			TelegramBotToken:      "tok",
+			TelegramChatID:        "-1001",
+			TelegramAPIBase:       srv.URL,
+			TelegramMaxRetryAfter: time.Second,
+		}, srv.Client())
+
+		if err := b.sendTelegramMessage(t.Context(), "hi", ""); err == nil || !strings.Contains(err.Error(), "HTTP 300") {
+			t.Fatalf("expected HTTP 300 error, got: %v", err)
+		}
+		mode.Store(1)
+		if err := b.sendTelegramMessage(t.Context(), "hi", ""); err == nil || !strings.Contains(err.Error(), "ok=false") {
+			t.Fatalf("expected ok=false error, got: %v", err)
+		}
+		mode.Store(2)
+		if err := b.sendTelegramMessage(t.Context(), "hi", ""); err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Fatalf("expected invalid JSON error, got: %v", err)
+		}
+	})
+}
+
+func TestProcessJobShutdownCancelDeliversFallbackAndRollsBackSleepCancel(t *testing.T) {
+	var tgDelivered atomic.Int32
+	holmesEntered := make(chan struct{})
+	releaseHolmes := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			close(holmesEntered)
+			select {
+			case <-r.Context().Done():
+			case <-releaseHolmes:
+			}
+			http.Error(w, "cancelled", http.StatusRequestTimeout)
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			tgDelivered.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseHolmes)
+
+	b := New(Config{
+		ClusterName:              "prod",
+		TelegramChatID:           "-1001",
+		TelegramBotToken:         "tok",
+		TelegramAPIBase:          srv.URL,
+		HolmesURL:                srv.URL + "/api/chat",
+		HolmesTimeout:            5 * time.Second,
+		DedupTTL:                 10 * time.Minute,
+		QueueMaxSize:             4,
+		TelegramMaxRetryAfter:    time.Second,
+		MinInvestigationInterval: 5 * time.Second,
+	}, srv.Client())
+	b.shutdownDrainBudget = 2 * time.Second
+
+	// 1. Cancel ctx while callHolmes is in-flight -> detached grace ctx still delivers fallback to Telegram.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		b.ProcessJob(ctx1, Job{
+			Source:          "alertmanager",
+			Title:           "Alert: NodeDown",
+			Prompt:          "check",
+			Severity:        "critical",
+			FallbackSummary: "alertname=NodeDown",
+		})
+	}()
+	<-holmesEntered
+	cancel1()
+	<-done1
+	if tgDelivered.Load() != 1 {
+		t.Fatalf("expected fallback Telegram delivery despite ctx cancellation during callHolmes, got %d", tgDelivered.Load())
+	}
+
+	// 2. Cancel ctx during MinInvestigationInterval sleep -> dedup reservation is rolled back.
+	ok, reservedAt := b.reserveDedupKey("am:fp:sleep-cancel")
+	if !ok {
+		t.Fatal("expected initial dedup reservation to succeed")
+	}
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		b.ProcessJob(ctx2, Job{
+			Source:     "alertmanager",
+			Title:      "Alert: SleepCancel",
+			Prompt:     "check",
+			Severity:   "warning",
+			DedupKeys:  []string{"am:fp:sleep-cancel"},
+			ReservedAt: reservedAt,
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel2()
+	<-done2
+
+	if reReserved, _ := b.reserveDedupKey("am:fp:sleep-cancel"); !reReserved {
+		t.Fatal("expected dedup reservation to be rolled back when MinInvestigationInterval sleep was cancelled")
+	}
+
+	// 3. Cancel ctx MID-TELEGRAM-DELIVERY after callHolmes succeeds -> grace window completes delivery.
+	tgEntered := make(chan struct{})
+	releaseTG := make(chan struct{})
+	var tgRCADelivered atomic.Int32
+	srvMid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"RCA ready"}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			close(tgEntered)
+			select {
+			case <-releaseTG:
+			case <-r.Context().Done():
+				http.Error(w, "aborted", http.StatusRequestTimeout)
+				return
+			}
+			tgRCADelivered.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srvMid.Close()
+
+	bMid := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srvMid.URL,
+		HolmesURL:             srvMid.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		TelegramMaxRetryAfter: time.Second,
+	}, srvMid.Client())
+	bMid.shutdownDrainBudget = 2 * time.Second
+
+	ctx3, cancel3 := context.WithCancel(t.Context())
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		bMid.ProcessJob(ctx3, Job{
+			Source:   "alertmanager",
+			Title:    "Alert: MidCancel",
+			Prompt:   "check",
+			Severity: "critical",
+		})
+	}()
+	<-tgEntered
+	cancel3()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseTG)
+	<-done3
+	if tgRCADelivered.Load() != 1 {
+		t.Fatalf("expected mid-delivery cancel to complete Telegram RCA under grace timeout, got %d", tgRCADelivered.Load())
 	}
 }

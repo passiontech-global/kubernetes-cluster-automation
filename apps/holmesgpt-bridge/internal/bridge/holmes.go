@@ -66,23 +66,26 @@ func (b *Bridge) callHolmes(ctx context.Context, prompt string) (string, error) 
 		return "", httpx.StripURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return "", httpx.StripURLError(err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _, err := httpx.ReadBounded(resp.Body, 4<<20)
+	defer httpx.DrainAndClose(resp.Body, 64<<10)
+	raw, truncated, err := httpx.ReadBounded(resp.Body, 4<<20)
 	if err != nil {
 		return "", err
 	}
 	text := string(raw)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		ra := parseRetryAfterHeader(resp.Header, b.now())
 		detail := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(text), 200))
 		if resp.StatusCode == http.StatusTooManyRequests || httpx.IsRateLimitMessage(text) {
 			return "", &RateLimitError{Msg: detail, RetryAfter: ra}
 		}
 		return "", errors.New(detail)
+	}
+	if truncated {
+		return "", fmt.Errorf("holmes response exceeds max size (%d bytes)", 4<<20)
 	}
 	var parsed struct {
 		Analysis string `json:"analysis"`
@@ -97,12 +100,25 @@ func (b *Bridge) callHolmes(ctx context.Context, prompt string) (string, error) 
 	return analysis, nil
 }
 
+func (b *Bridge) telegramDeliveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	grace := b.shutdownDrainBudget
+	if grace <= 0 {
+		grace = defaultTelegramDeliveryGrace
+	}
+	if ctx.Err() == nil {
+		return withShutdownGrace(ctx, grace)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), grace)
+}
+
 func (b *Bridge) handleHolmesRateLimited(ctx context.Context, job Job, cooldownUntil time.Time, reason string) {
 	b.incInvestigation(job.Source, "rate_limited")
 	b.shortenDedupToCooldown(job.DedupKeys, cooldownUntil)
 	if isCriticalOrErrorSeverity(job.Severity) {
 		fallbackBody := buildFallbackBody(reason, job.FallbackSummary)
-		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
+		defer tgCancel()
+		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
 			b.incInvestigation(job.Source, "telegram_error")
 			logx.For("holmesgpt-bridge").Warn("telegram fallback delivery failed during rate-limit cooldown",
 				"source", job.Source,
@@ -129,6 +145,7 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 		if !lastCall.IsZero() {
 			if wait := b.cfg.MinInvestigationInterval - b.now().Sub(lastCall); wait > 0 {
 				if err := sleepWithContext(ctx, wait); err != nil {
+					b.rollbackDedup(job.DedupKeys, job.ReservedAt)
 					return
 				}
 			}
@@ -163,7 +180,12 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 			"error", RedactSensitiveText(err.Error()),
 		)
 		fallbackBody := buildFallbackBody(err.Error(), job.FallbackSummary)
-		if serr := b.sendTelegramWithFallback(ctx, job.Title, fallbackBody, true); serr != nil {
+		tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
+		defer tgCancel()
+		if serr := b.sendTelegramWithFallback(tgCtx, job.Title, fallbackBody, true); serr != nil {
+			if ctx.Err() != nil {
+				b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+			}
 			b.incInvestigation(job.Source, "telegram_error")
 			log.Warn("telegram error-fallback delivery failed",
 				"source", job.Source,
@@ -175,7 +197,12 @@ func (b *Bridge) ProcessJob(ctx context.Context, job Job) {
 	}
 
 	redactedAnalysis := RedactSensitiveText(analysis)
-	if serr := b.sendTelegramWithFallback(ctx, job.Title, redactedAnalysis, false); serr != nil {
+	tgCtx, tgCancel := b.telegramDeliveryContext(ctx)
+	defer tgCancel()
+	if serr := b.sendTelegramWithFallback(tgCtx, job.Title, redactedAnalysis, false); serr != nil {
+		if ctx.Err() != nil {
+			b.rollbackDedup(job.DedupKeys, job.ReservedAt)
+		}
 		b.incInvestigation(job.Source, "telegram_error")
 		log.Warn("telegram delivery failed",
 			"source", job.Source,

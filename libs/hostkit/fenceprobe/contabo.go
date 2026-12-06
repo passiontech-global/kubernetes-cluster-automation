@@ -281,11 +281,18 @@ func contaboInstanceIPs(inst map[string]any) []string {
 	return ips
 }
 
-func contaboToInstance(inst map[string]any) Instance {
-	st := PowerOn
-	if strings.EqualFold(AnyToString(inst["status"]), "stopped") {
-		st = PowerOff
+func contaboPowerState(raw any) PowerState {
+	switch strings.ToLower(strings.TrimSpace(AnyToString(raw))) {
+	case "running", "on", "started":
+		return PowerOn
+	case "stopped", "off", "shutoff", "shutdown":
+		return PowerOff
+	default:
+		return PowerUnknown
 	}
+}
+
+func contaboToInstance(inst map[string]any) Instance {
 	id := AnyToString(inst["instanceId"])
 	alias := AnyToString(inst["name"])
 	displayName := AnyToString(inst["displayName"])
@@ -294,7 +301,7 @@ func contaboToInstance(inst map[string]any) Instance {
 		Alias:  alias,
 		Names:  appendUniqueNonEmpty(nil, alias, displayName),
 		IPs:    contaboInstanceIPs(inst),
-		Status: st,
+		Status: contaboPowerState(inst["status"]),
 	}
 }
 
@@ -312,7 +319,7 @@ func (c *ContaboClient) ListInstances(ctx context.Context) ([]Instance, error) {
 }
 
 // ResolveInstance resolves plug (numeric instanceId, name, displayName, or IP)
-// to a single Contabo Instance.
+// to a single Contabo Instance, failing closed on ambiguity.
 func (c *ContaboClient) ResolveInstance(ctx context.Context, plug string) (Instance, error) {
 	if plug == "" {
 		return Instance{}, errors.New("instance \"\" not found")
@@ -322,9 +329,18 @@ func (c *ContaboClient) ResolveInstance(ctx context.Context, plug string) (Insta
 		if err != nil {
 			return Instance{}, err
 		}
-		if data, ok := res["data"].([]any); ok && len(data) == 1 {
-			if m, ok := data[0].(map[string]any); ok {
-				return contaboToInstance(m), nil
+		if data, ok := res["data"].([]any); ok {
+			var matches []Instance
+			for _, item := range data {
+				if m, ok := item.(map[string]any); ok {
+					matches = append(matches, contaboToInstance(m))
+				}
+			}
+			if len(matches) == 1 {
+				return matches[0], nil
+			}
+			if len(matches) > 1 {
+				return Instance{}, ambiguousInstanceError(plug, matches)
 			}
 		}
 		return Instance{}, fmt.Errorf("instance %q not found", plug)
@@ -333,19 +349,30 @@ func (c *ContaboClient) ResolveInstance(ctx context.Context, plug string) (Insta
 	if err != nil {
 		return Instance{}, err
 	}
+	var matches []Instance
 	for _, inst := range list {
 		if inst.MatchesPlug(plug) {
-			return inst, nil
+			matches = append(matches, inst)
 		}
 	}
-	return Instance{}, fmt.Errorf("instance %q not found", plug)
+	if len(matches) == 0 {
+		return Instance{}, fmt.Errorf("instance %q not found", plug)
+	}
+	if len(matches) > 1 {
+		return Instance{}, ambiguousInstanceError(plug, matches)
+	}
+	return matches[0], nil
 }
 
-// GetPowerStatus returns the current power state of the instance identified by plug.
+// GetPowerStatus returns the current power state of the instance identified by plug,
+// failing closed if the provider reports an unknown or transitional state.
 func (c *ContaboClient) GetPowerStatus(ctx context.Context, plug string) (PowerState, error) {
 	inst, err := c.ResolveInstance(ctx, plug)
 	if err != nil {
 		return "", err
+	}
+	if inst.Status != PowerOn && inst.Status != PowerOff {
+		return PowerUnknown, fmt.Errorf("contabo instance %q power state is %s", plug, inst.Status)
 	}
 	return inst.Status, nil
 }

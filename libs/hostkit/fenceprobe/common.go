@@ -33,7 +33,7 @@ const (
 	maxDrainBytes       int64 = 64 << 10
 )
 
-// PowerState represents an instance's observed power state ("on" or "off").
+// PowerState represents an instance's observed power state ("on", "off", or "unknown").
 type PowerState string
 
 const (
@@ -41,6 +41,8 @@ const (
 	PowerOn PowerState = "on"
 	// PowerOff indicates the instance is powered off / stopped.
 	PowerOff PowerState = "off"
+	// PowerUnknown indicates the instance's power state could not be determined.
+	PowerUnknown PowerState = "unknown"
 )
 
 // Instance describes one fenceable provider instance returned by read-only
@@ -287,4 +289,19 @@ func appendUniqueNonEmpty(dst []string, vals ...string) []string {
 		dst = append(dst, v)
 	}
 	return dst
+}
+
+func ambiguousInstanceError(plug string, matches []Instance) error {
+	ids := make([]string, 0, len(matches))
+	for _, m := range matches {
+		switch {
+		case m.ID != "":
+			ids = append(ids, m.ID)
+		case m.Alias != "":
+			ids = append(ids, m.Alias)
+		default:
+			ids = append(ids, "<unknown>")
+		}
+	}
+	return fmt.Errorf("ambiguous plug %q matched %d instances: candidate IDs [%s]", plug, len(matches), strings.Join(ids, ", "))
 }

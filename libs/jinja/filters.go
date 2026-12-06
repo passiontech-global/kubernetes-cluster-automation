@@ -177,7 +177,7 @@ func init() {
 		},
 		"reject": func(v any, args []any, _ map[string]any, s *scope) (any, error) { return filterTest(v, args, false, s) },
 		"select": func(v any, args []any, _ map[string]any, s *scope) (any, error) { return filterTest(v, args, true, s) },
-		"bool":   func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return Truthy(v), nil },
+		"bool":   filterBool,
 		"int":    filterInt,
 		"float":  filterFloat,
 		"string": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return Stringify(v), nil },
@@ -224,6 +224,18 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		return fn(v, args, kw, s)
 	}
 	return nil, fmt.Errorf("%w: %q", errUnknownFilter, name)
+}
+
+func filterBool(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	if s, ok := v.(string); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "yes", "on", "1":
+			return true, nil
+		default:
+			return false, nil
+		}
+	}
+	return Truthy(v), nil
 }
 
 func filterDefault(v any, args []any, kw map[string]any, _ *scope) (any, error) {

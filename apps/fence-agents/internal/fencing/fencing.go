@@ -25,12 +25,13 @@ const (
 	ExitStatusOff = 2
 )
 
-// PowerState is "on" or "off".
+// PowerState is "on", "off", or "unknown".
 type PowerState string
 
 const (
-	PowerOn  PowerState = "on"
-	PowerOff PowerState = "off"
+	PowerOn      PowerState = "on"
+	PowerOff     PowerState = "off"
+	PowerUnknown PowerState = "unknown"
 )
 
 // Outlet represents one fenceable target returned by List().
@@ -457,16 +458,21 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 			_, _ = fmt.Fprintf(stderr, "%s: status failed: %v\n", spec.Name, err)
 			return ExitError
 		}
-		if st == PowerOff {
+		switch st {
+		case PowerOff:
 			if !opts.Quiet {
 				_, _ = fmt.Fprintln(stdout, "Status: OFF")
 			}
 			return ExitStatusOff
+		case PowerOn:
+			if !opts.Quiet {
+				_, _ = fmt.Fprintln(stdout, "Status: ON")
+			}
+			return ExitOK
+		default:
+			_, _ = fmt.Fprintf(stderr, "%s: status failed: unknown power state %q\n", spec.Name, st)
+			return ExitError
 		}
-		if !opts.Quiet {
-			_, _ = fmt.Fprintln(stdout, "Status: ON")
-		}
-		return ExitOK
 	}
 
 	waitAndPoll := func(target PowerState) error {

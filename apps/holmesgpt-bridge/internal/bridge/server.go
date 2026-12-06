@@ -249,11 +249,12 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 	sort.Strings(names)
 	return Job{
 		Source:          "alertmanager",
-		Title:           "Alert: " + strings.Join(names, ", "),
+		Title:           RedactSensitiveText("Alert: " + strings.Join(names, ", ")),
 		Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
 		Severity:        highestAlertSeverity(fresh),
 		FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
 		DedupKeys:       reservedKeys,
+		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, true
 }
 
@@ -262,7 +263,7 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []strin
 	if !ok {
 		return Job{}, nil, time.Time{}, false
 	}
-	if !FilterFluxPayload(payload) {
+	if !FilterFluxPayload(payload, b.cfg.MinSeverity) {
 		b.incWebhook("flux", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
 		return Job{}, nil, time.Time{}, false
@@ -278,11 +279,12 @@ func (b *Bridge) prepareFluxJob(w http.ResponseWriter, raw []byte) (Job, []strin
 	involved, _ := payload["involvedObject"].(map[string]any)
 	return Job{
 		Source:          "flux",
-		Title:           fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?")),
+		Title:           RedactSensitiveText(fmt.Sprintf("Flux %s/%s/%s", strOr(involved["kind"], "?"), strOr(involved["namespace"], "-"), strOr(involved["name"], "?"))),
 		Prompt:          BuildFluxPrompt(payload, b.cfg.ClusterName),
 		Severity:        strings.ToLower(strings.TrimSpace(strOr(payload["severity"], "error"))),
 		FallbackSummary: BuildFluxFallbackSummary(payload),
 		DedupKeys:       reservedKeys,
+		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, true
 }
 
@@ -323,26 +325,72 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		Severity:        normalizedSelfHealSeverity(sh.Severity),
 		FallbackSummary: BuildSelfHealFallbackSummary(sh),
 		DedupKeys:       reservedKeys,
+		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, immediateCrit, true
 }
 
 func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	b.fastPathMu.Lock()
+	if len(b.fastPathQueue) >= defaultFastPathQueueSize {
+		b.fastPathMu.Unlock()
+		logx.For("holmesgpt-bridge").Warn("selfheal fast-path queue full; skipping immediate telegram alert",
+			"source", "selfheal",
+			"title", BuildSelfHealTitle(p),
+		)
+		return
+	}
+	b.fastPathWG.Add(1)
+	b.fastPathQueue = append(b.fastPathQueue, p)
+	if b.fastPathWorkers < defaultFastPathMaxConcurrency {
+		b.fastPathWorkers++
+		go b.runFastPathWorker()
+	}
+	b.fastPathMu.Unlock()
+}
+
+func (b *Bridge) runFastPathWorker() {
+	defer func() {
+		b.fastPathMu.Lock()
+		b.fastPathWorkers--
+		if len(b.fastPathQueue) > 0 && b.fastPathWorkers < defaultFastPathMaxConcurrency {
+			b.fastPathWorkers++
+			go b.runFastPathWorker()
+		}
+		b.fastPathMu.Unlock()
+	}()
+	for {
+		b.fastPathMu.Lock()
+		if len(b.fastPathQueue) == 0 {
+			b.fastPathQueue = nil
+			b.fastPathMu.Unlock()
+			return
+		}
+		p := b.fastPathQueue[0]
+		copy(b.fastPathQueue, b.fastPathQueue[1:])
+		b.fastPathQueue[len(b.fastPathQueue)-1] = SelfHealPayload{}
+		b.fastPathQueue = b.fastPathQueue[:len(b.fastPathQueue)-1]
+		b.fastPathMu.Unlock()
+
+		func() {
+			defer b.fastPathWG.Done()
+			b.deliverFastPath(p)
+		}()
+	}
+}
+
+func (b *Bridge) deliverFastPath(p SelfHealPayload) {
 	title := BuildSelfHealTitle(p)
 	body := BuildSelfHealFastPathBody(p)
-	b.fastPathWG.Add(1)
-	go func() {
-		defer b.fastPathWG.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), defaultSelfHealFastPathTimeout)
-		defer cancel()
-		if err := b.sendTelegramWithFallback(ctx, title, body, true); err != nil {
-			b.incInvestigation("selfheal", "telegram_error")
-			logx.For("holmesgpt-bridge").Warn("selfheal fast-path telegram delivery failed",
-				"source", "selfheal",
-				"title", title,
-				"error", RedactSensitiveText(err.Error()),
-			)
-		}
-	}()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSelfHealFastPathTimeout)
+	defer cancel()
+	if err := b.sendTelegramWithFallback(ctx, title, body, true); err != nil {
+		b.incInvestigation("selfheal", "telegram_error")
+		logx.For("holmesgpt-bridge").Warn("selfheal fast-path telegram delivery failed",
+			"source", "selfheal",
+			"title", title,
+			"error", RedactSensitiveText(err.Error()),
+		)
+	}
 }
 
 func (b *Bridge) waitFastPath(budget time.Duration) {
@@ -509,6 +557,7 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	defer func() {
 		workerCancel()
 		<-workerDone
+		b.closeIdleConnections()
 	}()
 
 	serveCh := srv.Serve()
@@ -520,16 +569,28 @@ func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(htt
 	}
 
 	shutdownAll := func() {
-		sctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
-		defer cancel()
-		if err := srv.Shutdown(sctx); err != nil {
-			log.Warn("webhook server shutdown error", "error", err)
-		}
-		if metricsSrv != nil {
-			if err := metricsSrv.Shutdown(sctx); err != nil {
-				log.Warn("metrics server shutdown error", "error", err)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
+			defer cancel()
+			if err := srv.Shutdown(sctx); err != nil {
+				log.Warn("webhook server shutdown error", "error", err)
 			}
+		}()
+		if metricsSrv != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				mctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
+				defer cancel()
+				if err := metricsSrv.Shutdown(mctx); err != nil {
+					log.Warn("metrics server shutdown error", "error", err)
+				}
+			}()
 		}
+		wg.Wait()
 	}
 
 	select {
