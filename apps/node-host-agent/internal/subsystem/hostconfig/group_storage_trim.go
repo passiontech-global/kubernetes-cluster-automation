@@ -1,0 +1,51 @@
+// group_storage_trim.go — gated weekly fstrim.timer drop-in + unit
+// enablement (fstrim_timer_enabled).
+package hostconfig
+
+import (
+	"os"
+	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
+)
+
+const (
+	fstrimTimerUnit      = "fstrim.timer"
+	fstrimTimerDropInDir = "/etc/systemd/system/fstrim.timer.d"
+	fstrimTimerDropIn    = fstrimTimerDropInDir + "/99-node-ops.conf"
+	fstrimTimerBody      = managedDropInPrefix + ` - weekly fstrim schedule
+[Timer]
+OnCalendar=
+OnCalendar=Sun *-*-* 04:00:00
+RandomizedDelaySec=1h
+Persistent=true
+`
+)
+
+func (c *cyc) convergeFstrimTimer() {
+	r, ctx := c.r, c.ctx
+	if c.vb("fstrim_timer_enabled") {
+		if !r.unitFileExists(fstrimTimerUnit) {
+			logger().Warn("base: fstrim_timer_enabled=true but fstrim.timer unit not found — skipped")
+			return
+		}
+		_ = r.ensureDir(fstrimTimerDropInDir, 0o755)
+		ch, err := r.writeManaged(fstrimTimerDropIn, []byte(fstrimTimerBody), 0o644)
+		if ch {
+			r.daemonReload(ctx)
+		}
+		r.ensureService(ctx, fstrimTimerUnit, true, true)
+		if err == nil && ch {
+			r.restartService(ctx, fstrimTimerUnit)
+		}
+		return
+	}
+	if _, u := c.t.Vars.Get("fstrim_timer_enabled").(jinja.Undefined); !u {
+		if b, err := os.ReadFile(r.hp(fstrimTimerDropIn)); err == nil &&
+			strings.HasPrefix(string(b), managedDropInPrefix) {
+			if ch, _ := r.removeManaged(fstrimTimerDropIn); ch {
+				r.daemonReload(ctx)
+			}
+		}
+	}
+}

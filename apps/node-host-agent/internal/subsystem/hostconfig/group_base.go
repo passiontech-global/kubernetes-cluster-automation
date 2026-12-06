@@ -178,6 +178,8 @@ func (c *cyc) groupBase() {
 	c.conntrackHashsize()
 	// Wave-4 #9: converge transparent hugepage sysfs + tmpfiles.d drop-in.
 	c.convergeTHP()
+	// Weekly fstrim.timer drop-in + enablement (gated by fstrim_timer_enabled).
+	c.convergeFstrimTimer()
 	// A4 assert: effective == expected (informational fail like
 	// ansible) — best-effort verify; the apply failures above are
 	// what count the group error. Skipped entirely when
