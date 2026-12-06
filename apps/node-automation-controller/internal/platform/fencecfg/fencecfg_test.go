@@ -3,6 +3,7 @@ package fencecfg
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -359,4 +360,95 @@ func (s *stubStatusLister) ListInstances(context.Context) ([]fenceprobe.Instance
 }
 func (s *stubStatusLister) GetPowerStatus(context.Context, string) (fenceprobe.PowerState, error) {
 	return s.state, s.err
+}
+
+type stubNetErr struct{ msg string }
+
+func (e stubNetErr) Error() string   { return e.msg }
+func (e stubNetErr) Timeout() bool   { return false }
+func (e stubNetErr) Temporary() bool { return true }
+
+var _ net.Error = stubNetErr{}
+
+func TestNewClientUntypedNilAndTemplateNilSafe(t *testing.T) {
+	t.Parallel()
+
+	var nilTmpl *Template
+	if nilTmpl.MatchesNode(makeNode("w1", nil)) {
+		t.Fatal("nil *Template.MatchesNode must return false")
+	}
+
+	cases := []struct {
+		name     string
+		provider string
+		params   map[string]string
+	}{
+		{"contabo bad url", ProviderContabo, map[string]string{"api-url": "://bad"}},
+		{"datahub bad url", ProviderDatahub, map[string]string{"api-url": "://bad"}},
+		{"virtualizor missing url", ProviderVirtualizor, map[string]string{}},
+		{"virtualizor bad insecure", ProviderVirtualizor, map[string]string{"api-url": "https://panel.example.com", "insecure": "maybe"}},
+		{"unsupported provider", "ipmilan", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lister, err := NewClientWithTimeout(tc.provider, tc.params, 2*time.Second)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if lister != nil {
+				t.Fatalf("expected untyped nil StatusLister on error, got %T (%v)", lister, lister)
+			}
+			CloseClient(lister)
+		})
+	}
+}
+
+func TestProbeErrorClassificationAndPowerUnknownHandling(t *testing.T) {
+	t.Parallel()
+
+	// Auth errors containing "not found" must classify as ErrAuthFailed, not ErrInstanceNotFound.
+	for _, msg := range []string{
+		`token request HTTP 401: {"error":"invalid_client","error_description":"Client not found"}`,
+		`virtualizor error: API key not found`,
+	} {
+		lister := &stubStatusLister{state: fenceprobe.PowerUnknown, err: errors.New(msg)}
+		_, err := ProbeNodePower(t.Context(), lister, ProviderContabo, "101", time.Second)
+		if !errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrInstanceNotFound) || errors.Is(err, ErrPowerUnknown) {
+			t.Fatalf("ProbeNodePower(%q) err = %v, want ErrAuthFailed only", msg, err)
+		}
+	}
+
+	// Token-endpoint 404, context errors, and net.Error ("host not found") must classify as ErrProviderUnreachable.
+	for _, rawErr := range []error{
+		errors.New("token request HTTP 404: Not Found"),
+		context.DeadlineExceeded,
+		context.Canceled,
+		stubNetErr{msg: "lookup api.example.com: host not found"},
+	} {
+		lister := &stubStatusLister{state: fenceprobe.PowerUnknown, err: rawErr}
+		_, err := ProbeNodePower(t.Context(), lister, ProviderContabo, "101", time.Second)
+		if !errors.Is(err, ErrProviderUnreachable) || errors.Is(err, ErrInstanceNotFound) || errors.Is(err, ErrPowerUnknown) {
+			t.Fatalf("ProbeNodePower(%v) err = %v, want ErrProviderUnreachable only", rawErr, err)
+		}
+	}
+
+	// Existing sentinels must be preserved without re-wrapping under another sentinel.
+	sentinels := []error{ErrAmbiguousInstance, ErrInstanceNotFound, ErrAuthFailed, ErrPowerUnknown, ErrProviderUnreachable}
+	for i, sentinel := range sentinels {
+		got := wrapProbeError(sentinel)
+		if !errors.Is(got, sentinel) || got.Error() != sentinel.Error() {
+			t.Fatalf("wrapProbeError(%v) = %v, want exact sentinel", sentinel, got)
+		}
+		for j, other := range sentinels {
+			if i != j && errors.Is(got, other) {
+				t.Fatalf("wrapProbeError(%v) unexpectedly matched %v", sentinel, other)
+			}
+		}
+	}
+
+	// Unknown power state with nil error still returns ErrPowerUnknown.
+	res, err := ProbeNodePower(t.Context(), &stubStatusLister{state: fenceprobe.PowerUnknown}, ProviderDatahub, "101", time.Second)
+	if !errors.Is(err, ErrPowerUnknown) || res.PowerState != fenceprobe.PowerUnknown {
+		t.Fatalf("ProbeNodePower(PowerUnknown, nil) = (%+v, %v), want ErrPowerUnknown", res, err)
+	}
 }

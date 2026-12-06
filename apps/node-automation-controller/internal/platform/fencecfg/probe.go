@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"time"
 
@@ -66,7 +67,7 @@ func NewClientWithTimeout(provider string, params map[string]string, timeout tim
 	}
 	switch provider {
 	case ProviderContabo:
-		return fenceprobe.NewContaboClient(fenceprobe.ContaboConfig{
+		c, err := fenceprobe.NewContaboClient(fenceprobe.ContaboConfig{
 			APIURL:       params["api-url"],
 			AuthURL:      params["auth-url"],
 			ClientID:     params["client-id"],
@@ -75,20 +76,32 @@ func NewClientWithTimeout(provider string, params map[string]string, timeout tim
 			Password:     params["password"],
 			Timeout:      timeout,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	case ProviderDatahub:
-		return fenceprobe.NewDatahubClient(fenceprobe.DatahubConfig{
+		c, err := fenceprobe.NewDatahubClient(fenceprobe.DatahubConfig{
 			APIURL:  params["api-url"],
 			APIKey:  params["api-key"],
 			Timeout: timeout,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	case ProviderVirtualizor:
-		return fenceprobe.NewVirtualizorClient(fenceprobe.VirtualizorConfig{
+		c, err := fenceprobe.NewVirtualizorClient(fenceprobe.VirtualizorConfig{
 			APIURL:   params["api-url"],
 			APIKey:   params["api-key"],
 			APIPass:  params["api-pass"],
 			Insecure: params["insecure"],
 			Timeout:  timeout,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
 	default:
 		return nil, fmt.Errorf("unsupported fence provider %q", provider)
 	}
@@ -131,6 +144,9 @@ func HasMatchingInstance(instances []fenceprobe.Instance, plug string) bool {
 // and returns a ProbeResult cleanly distinguishing PowerOn, PowerOff,
 // PowerUnknown, ErrAmbiguousInstance, ErrInstanceNotFound, ErrAuthFailed, and
 // ErrProviderUnreachable.
+//
+// The caller owns lister and is responsible for calling CloseClient(lister)
+// when finished (unlike ListInstances, which closes lister before returning).
 func ProbeNodePower(
 	ctx context.Context,
 	lister fenceprobe.StatusLister,
@@ -178,7 +194,7 @@ func ProbeNodePower(
 
 func finishPowerCheck(res ProbeResult, st fenceprobe.PowerState, err error) (ProbeResult, error) {
 	if err != nil {
-		if st == fenceprobe.PowerUnknown || isPowerUnknownMessage(err) {
+		if errors.Is(err, ErrPowerUnknown) || isPowerUnknownMessage(err) {
 			res.PowerState = fenceprobe.PowerUnknown
 			return res, fmt.Errorf("%w: %w", ErrPowerUnknown, err)
 		}
@@ -194,7 +210,8 @@ func finishPowerCheck(res ProbeResult, st fenceprobe.PowerState, err error) (Pro
 
 // ProbeNodeFromTemplates matches node against templates, resolves referenced
 // credential Secrets, constructs a read-only provider client via factory
-// (defaulting to NewClient), and probes the node's live power status.
+// (defaulting to NewClientWithTimeout using timeout), and probes the node's
+// live power status.
 func ProbeNodeFromTemplates(
 	ctx context.Context,
 	getSecret SecretGetter,
@@ -213,7 +230,9 @@ func ProbeNodeFromTemplates(
 		return match, ProbeResult{Provider: match.Provider, Plug: match.Plug, PowerState: fenceprobe.PowerUnknown}, err
 	}
 	if factory == nil {
-		factory = NewClient
+		factory = func(provider string, p map[string]string) (fenceprobe.StatusLister, error) {
+			return NewClientWithTimeout(provider, p, timeout)
+		}
 	}
 	lister, err := factory(match.Provider, params)
 	if err != nil {
@@ -274,14 +293,25 @@ func wrapProbeError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrAmbiguousInstance) ||
+		errors.Is(err, ErrInstanceNotFound) ||
+		errors.Is(err, ErrAuthFailed) ||
+		errors.Is(err, ErrPowerUnknown) ||
+		errors.Is(err, ErrProviderUnreachable) {
+		return err
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &netErr) {
+		return fmt.Errorf("%w: %w", ErrProviderUnreachable, err)
+	}
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "ambiguous plug "):
 		return fmt.Errorf("%w: %w", ErrAmbiguousInstance, err)
-	case strings.Contains(msg, "not found"), strings.Contains(msg, "http 404"):
-		return fmt.Errorf("%w: %w", ErrInstanceNotFound, err)
 	case ClassifyError(err) == ReasonAuthFailed:
 		return fmt.Errorf("%w: %w", ErrAuthFailed, err)
+	case !strings.Contains(msg, "token request") && (strings.Contains(msg, "not found") || strings.Contains(msg, "http 404")):
+		return fmt.Errorf("%w: %w", ErrInstanceNotFound, err)
 	default:
 		return fmt.Errorf("%w: %w", ErrProviderUnreachable, err)
 	}

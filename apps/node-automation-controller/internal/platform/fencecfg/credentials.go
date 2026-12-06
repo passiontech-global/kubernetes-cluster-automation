@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -96,9 +97,14 @@ func ResolveCredentials(
 			if sec == nil || len(sec.Data) == 0 {
 				return nil, fmt.Errorf("%w: template %s (%s) references empty Secret %s/%s", ErrSecretEmpty, tmpl.Key, tmpl.Provider, ref.Namespace, ref.Name)
 			}
-			for rawK, rawV := range sec.Data {
+			secKeys := make([]string, 0, len(sec.Data))
+			for rawK := range sec.Data {
+				secKeys = append(secKeys, rawK)
+			}
+			slices.Sort(secKeys)
+			for _, rawK := range secKeys {
 				normK := NormalizeParamKey(rawK)
-				val := strings.TrimSpace(string(rawV))
+				val := strings.TrimSpace(string(sec.Data[rawK]))
 				if normK != "" && val != "" {
 					params[normK] = val
 				}

@@ -86,7 +86,7 @@ type NodeMatch struct {
 
 // MatchesNode reports whether t's selector matches node's labels.
 func (t *Template) MatchesNode(node *corev1.Node) bool {
-	if node == nil {
+	if t == nil || node == nil {
 		return false
 	}
 	if t.Selector == nil || t.Selector.Empty() {
