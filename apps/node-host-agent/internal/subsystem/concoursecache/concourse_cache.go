@@ -47,6 +47,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -148,14 +149,16 @@ type Config struct {
 	Mode               os.FileMode
 
 	GoBuildMaxAge   time.Duration // find -mtime +2
+	GoBuildGraceAge time.Duration // in-flight floor (default 2h)
 	GoBuildHighMark int64         // aggregate du > 12GiB across go-build + go-build-*
 	GoBuildLowMark  int64         // trim oldest files to <= 6GiB
 
-	ArtifactMaxAge time.Duration // build+build-app+coverage+sarif+ctrf -mtime +1
-	BuildHighMark  int64         // du > 6GiB (shared across build + build-app)
-	BuildLowMark   int64         // oldest <key> dirs to <= 3GiB
-	TurboHighMark  int64         // du > 4GiB
-	TurboLowMark   int64         // oldest files to <= 2GiB
+	ArtifactMaxAge     time.Duration // build+build-app+coverage+sarif+ctrf -mtime +1
+	CtrfLedgerMaxBytes int64         // warn threshold for ctrf/flake-ledger.jsonl (default 8MiB)
+	BuildHighMark      int64         // du > 6GiB (shared across build + build-app)
+	BuildLowMark       int64         // oldest <key> dirs to <= 3GiB
+	TurboHighMark      int64         // du > 4GiB
+	TurboLowMark       int64         // oldest files to <= 2GiB
 
 	StaleMaxAge time.Duration // affected -mtime +2
 	GraphMaxAge time.Duration // nx+moon+turbo -mtime +7
@@ -168,12 +171,17 @@ type Config struct {
 	CiToolKeepCount int           // keep latest N ci-tool-* binaries (default 3)
 	CiToolMinAge    time.Duration // min age before pruning excess ci-tool-* (default 60m)
 
-	MiseHighMark int64         // du > 10GiB (6GiB at DiskHigh)
-	MiseLowMark  int64         // oldest unused installs/<tool>/<ver> to <= 6GiB (4GiB at DiskHigh)
-	MiseMaxAge   time.Duration // unused > 30d (3d at DiskCrit)
+	MiseHighMark         int64         // du > 10GiB (pressure: MisePressureHighMark)
+	MiseLowMark          int64         // oldest unused installs/<tool>/<ver> to <= 6GiB
+	MisePressureHighMark int64         // DiskHigh/DiskCrit high mark (default 6GiB)
+	MisePressureLowMark  int64         // DiskHigh/DiskCrit low mark (default 4GiB)
+	MiseMaxAge           time.Duration // unused > 30d
+	MiseCritMaxAge       time.Duration // DiskCrit max age (default 72h)
 
-	GoModHighMark int64 // du > 10GiB (6GiB at DiskHigh)
-	GoModLowMark  int64 // oldest entries to <= 6GiB (4GiB at DiskHigh)
+	GoModHighMark         int64 // du > 10GiB (pressure: GoModPressureHighMark)
+	GoModLowMark          int64 // oldest entries to <= 6GiB
+	GoModPressureHighMark int64 // DiskHigh/DiskCrit high mark (default 6GiB)
+	GoModPressureLowMark  int64 // DiskHigh/DiskCrit low mark (default 4GiB)
 
 	NodeDepsDirMaxAge         time.Duration // <cksum> dirs & manifests/overlays files -mtime +7
 	NodeDepsLockAge           time.Duration // *.lock/*.tmp-*/.oci-*/.old.*/.oci-work-*/.cas-work-*/.cas-restore-* -mmin +60
@@ -184,12 +192,15 @@ type Config struct {
 	NodeDepsOverlaysHighMark  int64         // node-deps/overlays files > 1GiB
 	NodeDepsOverlaysLowMark   int64         // trim to <= 512MiB
 
-	CasPkgsMaxAge   time.Duration // cas-pkgs/<shard>/<sha> TTL > 8d (1h at DiskCrit)
-	CasPkgsHighMark int64         // du > 6GiB
-	CasPkgsLowMark  int64         // LRU oldest-mtime to <= 4GiB
+	CasPkgsMaxAge     time.Duration // cas-pkgs/<shard>/<sha> TTL > 8d
+	CasPkgsCritMaxAge time.Duration // DiskCrit TTL (default 1h)
+	CasPkgsHighMark   int64         // du > 6GiB
+	CasPkgsLowMark    int64         // LRU oldest-mtime to <= 4GiB
 
 	GlobalHighMark int64 // safety cap on total shared-cache (main+pr) > 45GiB
 	GlobalLowMark  int64 // target <= 35GiB when safety cap fires
+
+	ConfigPath string // optional YAML/JSON policy file path (reloaded on Sweep)
 
 	TrashInterval time.Duration // async .trash-* scan cadence (default 30s)
 	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
@@ -222,6 +233,10 @@ type Config struct {
 	reclaimSlabFn func()
 	// Clock supplies the current time — the shared timex.Cell seam; nil → system time.
 	Clock *timex.Cell
+
+	baseNoFile   *Config
+	envOverrides envPolicyOverrides
+	loadedPolicy *policyFile
 }
 
 func (c *Config) applyDefaults() {
@@ -241,6 +256,9 @@ func (c *Config) applyDefaults() {
 	if c.GoBuildMaxAge <= 0 {
 		c.GoBuildMaxAge = 72 * time.Hour // -mtime +2
 	}
+	if c.GoBuildGraceAge <= 0 {
+		c.GoBuildGraceAge = ccGoBuildGraceAge
+	}
 	if c.GoBuildHighMark <= 0 {
 		c.GoBuildHighMark = ccGoBuildHigh
 	}
@@ -249,6 +267,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.ArtifactMaxAge <= 0 {
 		c.ArtifactMaxAge = 48 * time.Hour // -mtime +1
+	}
+	if c.CtrfLedgerMaxBytes <= 0 {
+		c.CtrfLedgerMaxBytes = ccCtrfLedgerMaxBytes
 	}
 	if c.BuildHighMark <= 0 {
 		c.BuildHighMark = ccBuildHigh
@@ -292,14 +313,29 @@ func (c *Config) applyDefaults() {
 	if c.MiseLowMark <= 0 {
 		c.MiseLowMark = ccMiseLow
 	}
+	if c.MisePressureHighMark <= 0 {
+		c.MisePressureHighMark = ccMiseHighPressure
+	}
+	if c.MisePressureLowMark <= 0 {
+		c.MisePressureLowMark = ccMiseLowPressure
+	}
 	if c.MiseMaxAge <= 0 {
 		c.MiseMaxAge = ccMiseMaxAge
+	}
+	if c.MiseCritMaxAge <= 0 {
+		c.MiseCritMaxAge = ccMiseCritMaxAge
 	}
 	if c.GoModHighMark <= 0 {
 		c.GoModHighMark = ccGoModHigh
 	}
 	if c.GoModLowMark <= 0 {
 		c.GoModLowMark = ccGoModLow
+	}
+	if c.GoModPressureHighMark <= 0 {
+		c.GoModPressureHighMark = ccGoModHighPressure
+	}
+	if c.GoModPressureLowMark <= 0 {
+		c.GoModPressureLowMark = ccGoModLowPressure
 	}
 	if c.NodeDepsDirMaxAge <= 0 {
 		c.NodeDepsDirMaxAge = 8 * 24 * time.Hour // -mtime +7
@@ -327,6 +363,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.CasPkgsMaxAge <= 0 {
 		c.CasPkgsMaxAge = ccCasPkgsMaxAge
+	}
+	if c.CasPkgsCritMaxAge <= 0 {
+		c.CasPkgsCritMaxAge = ccCasPkgsCritMaxAge
 	}
 	if c.CasPkgsHighMark <= 0 {
 		c.CasPkgsHighMark = ccCasPkgsHigh
@@ -389,7 +428,9 @@ func (c *Config) applyDefaults() {
 // worker PVC — <openebsRoot>/pvc-*/shared-cache — directly on the
 // host, the native replacement for exec'ing prune.sh into each pod.
 type Pruner struct {
-	cfg Config
+	cfg      Config
+	initBase Config
+	reloader *fileconf.Reloader[*policyFile]
 
 	cycles                 *prometheus.CounterVec // result: ok|abort
 	filesDeleted           *prometheus.CounterVec // bucket label
@@ -450,7 +491,34 @@ func newBucketTotalsMap() map[string]uint64 {
 // on reg — same contract as the orphan sweeper's New.
 func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 	cfg.applyDefaults()
-	p := &Pruner{cfg: cfg}
+	initBase := cfg
+	if cfg.baseNoFile != nil {
+		initBase = *cfg.baseNoFile
+		initBase.applyDefaults()
+		initBase.OwnerUID = cfg.OwnerUID
+		initBase.OwnerGID = cfg.OwnerGID
+		initBase.Mode = cfg.Mode
+		initBase.TrashInterval = cfg.TrashInterval
+		initBase.TrashMinAge = cfg.TrashMinAge
+		initBase.SlowScanInterval = cfg.SlowScanInterval
+		initBase.statfsFn = cfg.statfsFn
+		initBase.reclaimSlabFn = cfg.reclaimSlabFn
+		initBase.Clock = cfg.Clock
+		initBase.ConfigPath = cfg.ConfigPath
+		initBase.envOverrides = cfg.envOverrides
+	}
+	p := &Pruner{
+		cfg:      cfg,
+		initBase: initBase,
+	}
+	if cfg.ConfigPath != "" {
+		p.reloader = fileconf.New(cfg.ConfigPath, parsePolicyYAML, cfg.loadedPolicy, fileconf.Options{
+			Log:          logger(),
+			WarnMsg:      "concourse-cache: policy reload failed — retaining last valid config",
+			RecoveredMsg: "concourse-cache: policy file reloaded after error",
+			WarnEveryGet: true,
+		})
+	}
 	p.cycles = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "node_host_agent_concourse_cache_cycles_total",
 		Help: "Concourse shared-cache prune passes by result (ok|abort).",

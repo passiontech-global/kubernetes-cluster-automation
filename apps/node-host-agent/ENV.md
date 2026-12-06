@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (286 knobs
+source location of every reference in that package (287 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -101,12 +101,13 @@ subsystem has no env gate.
 
 ### `internal/subsystem/concoursecache`
 
-- `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB` — `config_env.go:51`
-- `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB` — `config_env.go:53`
-- `NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL` — `config_env.go:96`
-- `NODE_HOST_AGENT_CONCOURSE_CAS_PKGS_CAP_GIB` — `config_env.go:73`
-- `NODE_HOST_AGENT_CONCOURSE_GOBUILD_CAP_GIB` — `config_env.go:69`
-- `NODE_HOST_AGENT_SWEEP_BASE_DIR` — `config_env.go:94`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_CONFIG_PATH` — `config_env.go:106`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB` — `config_env.go:75`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB` — `config_env.go:81`
+- `NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL` — `config_env.go:130`
+- `NODE_HOST_AGENT_CONCOURSE_CAS_PKGS_CAP_GIB` — `config_env.go:93`
+- `NODE_HOST_AGENT_CONCOURSE_GOBUILD_CAP_GIB` — `config_env.go:87`
+- `NODE_HOST_AGENT_SWEEP_BASE_DIR` — `config_env.go:128`
 
 ### `internal/subsystem/controllerhygiene/cdeps`
 
