@@ -7,11 +7,13 @@
 package webhookguard
 
 import (
+	"context"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -28,10 +30,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -803,6 +807,269 @@ func TestWebhookGuardConfigAndAutoDetectFailover(t *testing.T) {
 		defer mu.Unlock()
 		if len(warnings) != 3 {
 			t.Fatalf("expected 3 warnings for malformed namespaces, got %d (%v)", len(warnings), warnings)
+		}
+	})
+}
+
+func TestWebhookGuardPromOutageFailsClosedAcrossSubSystems(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	var promUp atomic.Bool
+	promUp.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !promUp.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "broken-vwc",
+			Annotations: map[string]string{kube.AnnoCircuitBrokenWebhooks: "slow.example.com"},
+		},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:          "slow.example.com",
+			FailurePolicy: ptr.To(admissionv1.Ignore),
+			ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "wh-svc")},
+		}},
+	}
+	vap := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "broken-vap",
+			Annotations: map[string]string{kube.AnnoCircuitBrokenCELPolicy: "2026-12-06T11:30:00Z cel_eval_error"},
+		},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionv1.Ignore),
+		},
+	}
+	es := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "backend",
+			Name:      "wh-svc-abc",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "wh-svc"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.10"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	cs := fake.NewSimpleClientset(
+		wgNamespace("kube-system"), wgNamespace("backend"),
+		wgService("backend", "wh-svc"), es, vwc, vap,
+	)
+
+	const qName = "admission-webhook-guard-prom-outage-test"
+	g := &webhookGuard{Guard: guardstate.Guard{
+		CS:             cs,
+		Dyn:            wgDyn(),
+		Queue:          qName,
+		Now:            func() time.Time { return now },
+		EndpointProber: func(context.Context, string, int32) bool { return true },
+		AutoDetectProm: true,
+		ObsBackendMode: promq.ObsBackendAuto,
+		PromClient:     promq.Client{HTTP: srv.Client(), Timeout: 2 * time.Second},
+		PromResolver: &promq.EndpointResolver{
+			AutoDetect:  true,
+			NegativeTTL: -1,
+			DetectFn: func(context.Context, *http.Client, promq.ObsBackendMode) (promq.ObsTarget, bool) {
+				if !promUp.Load() {
+					return promq.ObsTarget{}, false
+				}
+				return promq.ObsTarget{QueryURL: srv.URL + "/api/v1/query"}, true
+			},
+		},
+	}}
+
+	// Sweep 1 (Prom up): healthy sweep #1 (< RecoverConfirmSweeps=2), policies stay Ignore.
+	if err := g.run(ctx); err != nil {
+		t.Fatalf("sweep 1: %v", err)
+	}
+	if !g.promEverDetected || g.PromUnreachable {
+		t.Fatalf("after sweep 1: promEverDetected=%v PromUnreachable=%v, want (true, false)", g.promEverDetected, g.PromUnreachable)
+	}
+
+	// Transient Prom outage: PromResolver returns ("", false) -> must fail closed (PromUnreachable=true)
+	// and hold both webhook and CEL policy at Ignore across multiple sweeps.
+	promUp.Store(false)
+	for i := range 3 {
+		now = now.Add(5 * time.Minute)
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("outage sweep %d: %v", i+1, err)
+		}
+		if !g.PromUnreachable {
+			t.Fatalf("outage sweep %d: expected PromUnreachable=true", i+1)
+		}
+		gotVWC, _ := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "broken-vwc", metav1.GetOptions{})
+		if *gotVWC.Webhooks[0].FailurePolicy != admissionv1.Ignore {
+			t.Fatalf("outage sweep %d: webhook restored to %v while Prometheus unreachable", i+1, *gotVWC.Webhooks[0].FailurePolicy)
+		}
+		gotVAP, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "broken-vap", metav1.GetOptions{})
+		if *gotVAP.Spec.FailurePolicy != admissionv1.Ignore {
+			t.Fatalf("outage sweep %d: CEL policy restored to %v while Prometheus unreachable", i+1, *gotVAP.Spec.FailurePolicy)
+		}
+	}
+
+	// Prom recovers -> two clean sweeps restore both webhook and CEL policy Ignore -> Fail.
+	promUp.Store(true)
+	for i := range 2 {
+		now = now.Add(5 * time.Minute)
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("recovery sweep %d: %v", i+1, err)
+		}
+	}
+	if g.PromUnreachable {
+		t.Fatal("expected PromUnreachable=false after Prometheus recovery")
+	}
+	gotVWC, _ := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "broken-vwc", metav1.GetOptions{})
+	if *gotVWC.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected webhook restored to Fail after Prom recovery, got %v", *gotVWC.Webhooks[0].FailurePolicy)
+	}
+	gotVAP, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "broken-vap", metav1.GetOptions{})
+	if *gotVAP.Spec.FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected CEL policy restored to Fail after Prom recovery, got %v", *gotVAP.Spec.FailurePolicy)
+	}
+}
+
+func wgHookRunErrors(t *testing.T, queue string) float64 {
+	t.Helper()
+	fams, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fams {
+		if f.GetName() != "shell_operator_hook_run_errors_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "queue" && lp.GetValue() == queue {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func TestWebhookGuardNoDoubleIncErrorOnSharedSnapshotFailures(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
+
+	t.Run("ServicesErr counted once across orphansweep and postureaudit", func(t *testing.T) {
+		vwc := &admissionv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc-err-vwc"},
+			Webhooks: []admissionv1.ValidatingWebhook{{
+				Name:          "wh.example.com",
+				FailurePolicy: ptr.To(admissionv1.Fail),
+				ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "err-svc")},
+			}},
+		}
+		cs := fake.NewSimpleClientset(wgNamespace("kube-system"), wgNamespace("backend"), vwc)
+		cs.PrependReactor("get", "services", func(a ktesting.Action) (bool, runtime.Object, error) {
+			ga := a.(ktesting.GetAction)
+			if ga.GetNamespace() == "backend" && ga.GetName() == "err-svc" {
+				return true, nil, errors.New("service apiserver timeout")
+			}
+			return false, nil, nil
+		})
+		const qName = "admission-webhook-guard-nodup-svc"
+		before := wgHookRunErrors(t, qName)
+		g := &webhookGuard{Guard: guardstate.Guard{
+			CS: cs, Dyn: wgDyn(), Queue: qName, Now: func() time.Time { return now },
+		}}
+		if err := g.run(ctx); err != nil {
+			t.Fatalf("g.run returned duplicate error %v (would double-IncError in Periodic)", err)
+		}
+		after := wgHookRunErrors(t, qName)
+		if after-before != 1 {
+			t.Fatalf("HookRunErrorsTotal delta = %v, want 1", after-before)
+		}
+	})
+
+	t.Run("ReadyCounts error not double-counted by unmeshed after circuitbreaker", func(t *testing.T) {
+		mwc := &admissionv1.MutatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "linkerd-proxy-injector-cfg"},
+			Webhooks: []admissionv1.MutatingWebhook{{
+				Name:          kube.LinkerdInjectorWebhook,
+				FailurePolicy: ptr.To(admissionv1.Fail),
+				ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("linkerd", "linkerd-proxy-injector")},
+			}},
+		}
+		meshedNS := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "meshed",
+				Annotations: map[string]string{kube.LinkerdInjectKey: "enabled"},
+			},
+		}
+		unmeshedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "meshed",
+				Name:              "web-0",
+				UID:               types.UID("u-0"),
+				CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodPhase("Running")},
+		}
+		cs := fake.NewSimpleClientset(
+			wgNamespace("kube-system"), wgNamespace("linkerd"), meshedNS,
+			wgService("linkerd", "linkerd-proxy-injector"), mwc, unmeshedPod,
+		)
+		cs.PrependReactor("list", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("endpointslices timeout")
+		})
+		const qName = "admission-webhook-guard-nodup-ready"
+		before := wgHookRunErrors(t, qName)
+		g := &webhookGuard{Guard: guardstate.Guard{
+			CS: cs, Dyn: wgDyn(), Queue: qName, Now: func() time.Time { return now },
+		}}
+		if err := g.run(ctx); err == nil {
+			t.Fatal("expected g.run to return ReadyCounts error from circuitbreaker for Periodic accounting")
+		}
+		after := wgHookRunErrors(t, qName)
+		if after-before != 0 {
+			t.Fatalf("in-sweep HookRunErrorsTotal delta = %v, want 0 (Periodic counts returned error once)", after-before)
+		}
+	})
+
+	t.Run("MWCErr not double-counted by unmeshed after orphansweep/circuitbreaker", func(t *testing.T) {
+		meshedNS := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "meshed",
+				Annotations: map[string]string{kube.LinkerdInjectKey: "enabled"},
+			},
+		}
+		unmeshedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "meshed",
+				Name:              "web-0",
+				UID:               types.UID("u-0"),
+				CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodPhase("Running")},
+		}
+		cs := fake.NewSimpleClientset(
+			wgNamespace("kube-system"), meshedNS, unmeshedPod,
+		)
+		cs.PrependReactor("list", "mutatingwebhookconfigurations", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("mwc apiserver timeout")
+		})
+		const qName = "admission-webhook-guard-nodup-mwc"
+		before := wgHookRunErrors(t, qName)
+		g := &webhookGuard{Guard: guardstate.Guard{
+			CS: cs, Dyn: wgDyn(), Queue: qName, Now: func() time.Time { return now },
+		}}
+		if err := g.run(ctx); err == nil {
+			t.Fatal("expected g.run to return MWCErr for Periodic accounting")
+		}
+		after := wgHookRunErrors(t, qName)
+		if after-before != 0 {
+			t.Fatalf("in-sweep HookRunErrorsTotal delta = %v, want 0 (Periodic counts returned MWCErr once)", after-before)
 		}
 	})
 }

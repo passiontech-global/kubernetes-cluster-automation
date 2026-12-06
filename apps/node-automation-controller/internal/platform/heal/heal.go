@@ -236,6 +236,9 @@ func DeletePod(ctx context.Context, cs kubernetes.Interface,
 		kube.ReleaseWorkloadDisruption(ctx, pod)
 		return false, err
 	case err != nil:
+		// Any non-executed API error (403, 5xx, transport failure) left
+		// the pod untouched — release the disruption slot for siblings.
+		kube.ReleaseWorkloadDisruption(ctx, pod)
 		return false, err
 	}
 	recordPodKilled(ctx, heals, key, pod, now)
@@ -294,6 +297,9 @@ func ForceDeletePod(ctx context.Context, cs kubernetes.Interface,
 		kube.ReleaseWorkloadDisruption(ctx, pod)
 		return false, err
 	case err != nil:
+		// Any non-executed API error (403, 5xx, transport failure) left
+		// the pod untouched — release the disruption slot for siblings.
+		kube.ReleaseWorkloadDisruption(ctx, pod)
 		return false, err
 	}
 	recordPodKilled(ctx, heals, key, pod, now)
@@ -391,6 +397,9 @@ func evictPod(ctx context.Context, cs kubernetes.Interface,
 		return false, true, false, nil
 	}
 	if err != nil {
+		// Any non-executed API error (403, 5xx, transport failure) left
+		// the pod untouched — release the disruption slot for siblings.
+		kube.ReleaseWorkloadDisruption(ctx, pod)
 		return false, false, false, err
 	}
 	recordPodKilled(ctx, heals, key, pod, now)

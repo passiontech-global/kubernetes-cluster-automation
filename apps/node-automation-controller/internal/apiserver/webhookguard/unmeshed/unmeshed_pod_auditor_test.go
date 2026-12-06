@@ -1041,3 +1041,40 @@ func TestUnmeshedPodsListStaysPagedWithoutRV0(t *testing.T) {
 			rec.opts[0], guardstate.ListPageSize)
 	}
 }
+
+func TestUnmeshedRemediationCapsAttemptsAcrossRefusalsAndLogsOnlyActualEvict(t *testing.T) {
+	lines := upCaptureLogs(t)
+	objs := []runtime.Object{
+		upNamespace("kube-system", ""),
+		upNamespace("meshed", "enabled"),
+		upNamespace("linkerd", ""),
+		upInjectorCfg(), upReadySlice(),
+	}
+	for i := range 6 {
+		objs = append(objs, upPod("meshed", fmt.Sprintf("web-%d", i)))
+	}
+	cs := fake.NewSimpleClientset(objs...)
+	evictions := 0
+	cs.PrependReactor("create", "pods",
+		func(a ktesting.Action) (bool, runtime.Object, error) {
+			ca, ok := a.(ktesting.CreateAction)
+			if !ok || ca.GetSubresource() != "eviction" {
+				return false, nil, nil
+			}
+			evictions++
+			return true, nil, apierrors.NewTooManyRequests("pdb allows no disruptions", 0)
+		})
+	a, g := upGuard(cs)
+	if err := a.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if evictions != unmeshedDeleteAttempts {
+		t.Fatalf("eviction attempts across refusals = %d, want cap of %d",
+			evictions, unmeshedDeleteAttempts)
+	}
+	for _, line := range *lines {
+		if strings.Contains(line, "EVICT:") {
+			t.Fatalf("logged EVICT before/on refused eviction: %q", line)
+		}
+	}
+}

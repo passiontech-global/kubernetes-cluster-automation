@@ -70,11 +70,12 @@ type Guard struct {
 	// PromResolver (or AutoDetectProm + ObsBackendMode) resolves
 	// PromEndpoint per sweep when no explicit URL override was
 	// configured at Setup.
-	PromEndpoint   string
-	PromClient     promq.Client
-	PromResolver   *promq.EndpointResolver
-	AutoDetectProm bool
-	ObsBackendMode promq.ObsBackendMode
+	PromEndpoint    string
+	PromUnreachable bool // true when previously detected Prometheus is currently unreachable (fail closed)
+	PromClient      promq.Client
+	PromResolver    *promq.EndpointResolver
+	AutoDetectProm  bool
+	ObsBackendMode  promq.ObsBackendMode
 	// WebhookErrorRateThreshold, WebhookLatencyP99Seconds, and
 	// LatencyBreakerTripEnabled tune slow/5xx admission degradation and
 	// circuit tripping.
@@ -135,6 +136,12 @@ type Snapshot struct {
 	// servicesErrCounted ensures shared ServicesErr increments the module's
 	// error counter at most once across duties sharing this Snapshot (M18).
 	servicesErrCounted bool
+	// readyErrCounted ensures shared readyErr increments the module's
+	// error counter at most once across circuitbreaker and unmeshed.
+	readyErrCounted bool
+	// mwcErrCounted ensures shared MWCErr increments the module's error counter
+	// at most once across orphansweep, circuitbreaker, and unmeshed.
+	mwcErrCounted bool
 
 	// readyOnce/ready/readyErr lazily cache the EndpointSlice ready
 	// census — the circuit breaker and the injector-health check
@@ -263,6 +270,26 @@ func (s *Snapshot) CountServicesErrOnce() bool {
 		return false
 	}
 	s.servicesErrCounted = true
+	return true
+}
+
+// CountReadyErrOnce marks the shared ReadyCounts error as counted for error
+// metrics and returns true on the first call for this Snapshot.
+func (s *Snapshot) CountReadyErrOnce() bool {
+	if s == nil || s.readyErrCounted {
+		return false
+	}
+	s.readyErrCounted = true
+	return true
+}
+
+// CountMWCErrOnce marks the shared MWCErr as counted for error metrics
+// and returns true on the first call for this Snapshot.
+func (s *Snapshot) CountMWCErrOnce() bool {
+	if s == nil || s.mwcErrCounted {
+		return false
+	}
+	s.mwcErrCounted = true
 	return true
 }
 

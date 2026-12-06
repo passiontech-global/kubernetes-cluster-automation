@@ -779,7 +779,7 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 			"pod", live.Namespace+"/"+live.Name, "phase", live.Status.Phase,
 			"pvc", pvc.Namespace+"/"+pvc.Name,
 			"finishedFor", now.Sub(finishedAt).Truncate(time.Minute))
-		_ = k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("pvc-term-pod."+live.Name, ledgerKey, now),
 			Namespace: live.Namespace,
 			Regarding: corev1.ObjectReference{
@@ -792,7 +792,12 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 			Reason: pvcTerminalPodReapEventReason,
 			Note: fmt.Sprintf("Reaped blocking %s pod %s/%s (finished %s ago) holding kubernetes.io/pvc-protection on Terminating PVC %s/%s",
 				live.Status.Phase, live.Namespace, live.Name, now.Sub(finishedAt).Truncate(time.Minute), fullPVC.Namespace, fullPVC.Name),
-		})
+			ReportingInstance: cmp.Or(j.queue, "failed-jobs-janitor"),
+			Now:               now,
+		}); evErr != nil {
+			log.Error(evErr, "StuckPVCTerminalPodReaped event create failed",
+				"pod", live.Namespace+"/"+live.Name, "pvc", pvc.Namespace+"/"+pvc.Name)
+		}
 	}
 	return deleted
 }

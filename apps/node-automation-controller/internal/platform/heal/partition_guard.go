@@ -13,7 +13,47 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
+
+// partitionFaultConditions enumerates every NodeCondition=True treated as a
+// shared fault/pressure signal by PartitionGuard. Positive readiness/health
+// conditions (KernelReady, NetworkReady, etc.) and L1 cooperative coordination
+// signals (LocalRemediationInProgress) are intentionally excluded so benign
+// node-agent/kernel rollouts cannot trigger a cluster-wide heal freeze.
+var partitionFaultConditions = func() map[corev1.NodeConditionType]bool {
+	m := make(map[corev1.NodeConditionType]bool, len(nodecond.HeartbeatSweptNames)+16)
+	for _, name := range nodecond.HeartbeatSweptNames {
+		m[corev1.NodeConditionType(name)] = true
+	}
+	for _, name := range []string{
+		nodecond.KernelDeadlock,
+		nodecond.ReadonlyFilesystem,
+		nodecond.InodePressure,
+		nodecond.HostNetworkProblems,
+		nodecond.ClusterNetworkProblems,
+		nodecond.HostNetworkProblem,
+		nodecond.ClusterNetworkProblem,
+		nodecond.SpotTerminationPending,
+	} {
+		m[corev1.NodeConditionType(name)] = true
+	}
+	for _, ct := range []corev1.NodeConditionType{
+		corev1.NodeMemoryPressure,
+		corev1.NodeDiskPressure,
+		corev1.NodePIDPressure,
+		corev1.NodeNetworkUnavailable,
+	} {
+		m[ct] = true
+	}
+	delete(m, corev1.NodeReady)
+	delete(m, corev1.NodeConditionType(nodecond.CondLocalRemediation))
+	return m
+}()
+
+func isPartitionFaultCondition(ct corev1.NodeConditionType) bool {
+	return partitionFaultConditions[ct]
+}
 
 // Default PartitionGuard thresholds — pinned by unit tests.
 const (
@@ -80,6 +120,7 @@ type workerObs struct {
 // PartitionGuard tracks worker Node Ready and NodeCondition transitions
 // across sweeps to detect correlated cluster partitions/outages.
 type PartitionGuard struct {
+	obsMu    sync.Mutex // serializes ObserveNodes (transition + outside-lock hook delivery)
 	mu       sync.Mutex
 	cfg      PartitionGuardConfig
 	workers  map[string]*workerObs
@@ -137,6 +178,9 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+
+	g.obsMu.Lock()
+	defer g.obsMu.Unlock()
 
 	g.mu.Lock()
 	if !g.cfg.Enabled {
@@ -201,7 +245,7 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 				}
 			}
 			for _, c := range n.Status.Conditions {
-				if c.Type == corev1.NodeReady || c.Status != corev1.ConditionTrue {
+				if c.Status != corev1.ConditionTrue || !isPartitionFaultCondition(c.Type) {
 					continue
 				}
 				obs.trueConds[c.Type] = true
@@ -229,7 +273,7 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 
 			currTrue := make(map[corev1.NodeConditionType]bool)
 			for _, c := range n.Status.Conditions {
-				if c.Type == corev1.NodeReady || c.Status != corev1.ConditionTrue {
+				if c.Status != corev1.ConditionTrue || !isPartitionFaultCondition(c.Type) {
 					continue
 				}
 				currTrue[c.Type] = true

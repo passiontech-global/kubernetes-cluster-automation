@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -32,6 +33,9 @@ type deadNodeSweeper struct {
 	// Unknown-window verdicts. nil reads as system time — the
 	// standard unarmed-seam convention.
 	now shared.Clock
+	// verdict backs the cooperative maintenance mutex for heuristic
+	// branch-(b) fencing (confirmed medik8s SNR/FAR CRs bypass it).
+	verdict *maintenance.Verdict
 	// Probe seam — same trick as kubeletReaper: the node/proxy REST
 	// path cannot be served by the fake clientset, so tests stub the
 	// healthz outcome per node.
@@ -60,7 +64,7 @@ type deadNodeSweeper struct {
 func Setup(d shared.Deps) error {
 	return shared.SetupNoConfig(d, func() error {
 		s := &deadNodeSweeper{cs: d.CS, dyn: d.Dyn, queue: d.Name,
-			nodeReader: d.CachedClient(), now: shared.SystemClock}
+			nodeReader: d.CachedClient(), verdict: d.Maintenance, now: shared.SystemClock}
 		s.probeFn = s.probe
 		return shared.AddPeriodic(d.Mgr, s.queue, 5*time.Minute, s.run)
 	})

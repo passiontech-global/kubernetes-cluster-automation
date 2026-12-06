@@ -154,12 +154,13 @@ func configFromEnv() guardConfig {
 // unchanged by the split.
 type webhookGuard struct {
 	guardstate.Guard
-	breaker      circuitbreaker.Breaker
-	timeoutClamp timeoutclamp.Sweeper
-	critical     criticalns.Sweeper
-	celPolicy    celpolicy.Sweeper
-	postureAudit postureaudit.Sweeper
-	auditor      unmeshed.Auditor
+	promEverDetected bool
+	breaker          circuitbreaker.Breaker
+	timeoutClamp     timeoutclamp.Sweeper
+	critical         criticalns.Sweeper
+	celPolicy        celpolicy.Sweeper
+	postureAudit     postureaudit.Sweeper
+	auditor          unmeshed.Auditor
 }
 
 // Setup registers the 5-minute sweep (was crontab */5). dyn feeds
@@ -208,15 +209,25 @@ func (g *webhookGuard) run(ctx context.Context) error {
 			Mode:       g.ObsBackendMode,
 		}
 	}
+	if g.PromEndpoint != "" {
+		g.promEverDetected = true
+	}
 	if g.PromResolver != nil {
 		if endpoint, detected := g.PromResolver.Resolve(ctx, g.PromClient.HTTP); g.PromResolver.AutoDetect {
 			if detected {
 				g.PromEndpoint = endpoint
+				g.promEverDetected = true
+				g.PromUnreachable = false
 			} else {
 				g.PromEndpoint = ""
+				// Keep PromUnreachable true if Prometheus was ever detected (fail closed
+				// on transient outage), while preserving B6 absent-Prom no-error behavior.
+				g.PromUnreachable = g.promEverDetected
 			}
 		} else if g.PromEndpoint == "" && detected {
 			g.PromEndpoint = endpoint
+			g.promEverDetected = true
+			g.PromUnreachable = false
 		}
 	}
 	// The orphan sweep, the circuit breaker, the CRD conversion-

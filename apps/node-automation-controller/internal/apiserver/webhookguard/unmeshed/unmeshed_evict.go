@@ -8,6 +8,7 @@ package unmeshed
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -87,7 +88,15 @@ func (a *Auditor) remediate(ctx context.Context, snap *guardstate.Snapshot,
 
 	healthy, err := guardstate.InjectorHealthy(snap)
 	if err != nil {
-		metrics.IncError(g.Queue)
+		var shouldCount bool
+		if snap.MWCErr != nil && errors.Is(err, snap.MWCErr) {
+			shouldCount = snap.CountMWCErrOnce()
+		} else {
+			shouldCount = snap.CountReadyErrOnce()
+		}
+		if shouldCount {
+			metrics.IncError(g.Queue)
+		}
 		log.Info("WARN: injector health unverifiable — remediation skipped (fail closed)",
 			"error", err, "candidates", len(candidates))
 		return
@@ -158,9 +167,6 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 			break
 		}
 
-		log.Info("EVICT: unmeshed pod — owner controller recreates it meshed",
-			"pod", p.Namespace+"/"+p.Name,
-			"age", now.Sub(p.CreationTimestamp.Time).Truncate(time.Second))
 		// The kill goes through the policy/v1 Eviction API, NOT a raw
 		// Delete (unmeshed-pod-auditor): the apiserver enforces PodDisruptionBudgets
 		// and consumes a disruption slot atomically, so an already
@@ -170,6 +176,7 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 		// same-named pod recreated in between was admitted after
 		// the injector recovered and is not ours to reap.
 		_, refused, notFound, err := heal.EvictPodNotFound(ctx, g.CS, nil, "", p, now)
+		attempts++
 		if refused {
 			// No mutation executed, so this pod's grant goes back —
 			// exactly once, symmetric with heal.EvictPodV's per-pod
@@ -187,7 +194,6 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 				"pod", p.Namespace+"/"+p.Name)
 			continue
 		}
-		attempts++
 		if err != nil {
 			// A real API failure is an absorbed sub-failure —
 			// metered, never returned; its grant stays spent.
@@ -195,6 +201,9 @@ func (a *Auditor) evictCandidates(ctx context.Context, g *guardstate.Guard,
 			metrics.IncError(g.Queue)
 			continue
 		}
+		log.Info("EVICT: unmeshed pod — owner controller recreates it meshed",
+			"pod", p.Namespace+"/"+p.Name,
+			"age", now.Sub(p.CreationTimestamp.Time).Truncate(time.Second))
 		metrics.UnmeshedPodsRecreatedTotal.WithLabelValues(p.Namespace).Inc()
 		deleted++
 		g.Census.MarkPodDeleted(p.UID)

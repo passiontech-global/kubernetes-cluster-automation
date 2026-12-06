@@ -215,18 +215,30 @@ const (
 // bridging platform/heal's correlated cluster freeze transitions to
 // Prometheus metrics and a deduped Warning Event.
 func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
+	var hookMu sync.Mutex
 	var eventDedupe state.CooldownSet
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
 	heal.SetPartitionGuardHook(func(sig heal.PartitionGuardSignal) {
-		if !sig.Frozen {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+
+		// Re-read the authoritative frozen state rather than relying solely
+		// on sig.Frozen so concurrent policy resets or out-of-order hook
+		// deliveries cannot invert HealPartitionGuardFrozen.
+		frozen, _ := heal.DefaultPolicy().PartitionFrozen()
+		if frozen {
+			metrics.HealPartitionGuardFrozen.Set(1)
+		} else {
 			metrics.HealPartitionGuardFrozen.Set(0)
+		}
+
+		if !sig.Frozen {
 			ctrl.Log.WithName("heal").Info("cluster partition guard cleared — destructive heals resumed",
 				"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
 			return
 		}
-		metrics.HealPartitionGuardFrozen.Set(1)
 		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
 		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
 			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)

@@ -165,17 +165,25 @@ func emitEvent(ctx context.Context, cs kubernetes.Interface,
 	if ns == "" {
 		ns = metav1.NamespaceDefault
 	}
+	now := we.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	reportingInstance := we.ReportingInstance
+	if reportingInstance == "" {
+		reportingInstance = "node-automation-controller"
+	}
 	ev := &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clipEventName(we.Name, 253),
 			Namespace: ns,
 		},
-		EventTime:           metav1.NewMicroTime(we.Now),
+		EventTime:           metav1.NewMicroTime(now),
 		Reason:              we.Reason,
 		Note:                clipEventField(we.Note, 1024),
 		Type:                eventType,
 		ReportingController: "node-automation-controller",
-		ReportingInstance:   we.ReportingInstance,
+		ReportingInstance:   reportingInstance,
 		Action:              we.Reason,
 		Regarding:           we.Regarding,
 	}

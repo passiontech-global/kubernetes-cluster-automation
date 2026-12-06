@@ -858,4 +858,32 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			t.Fatal("worker-0 not deleted when flyOK=false and K8s sibling is Ready")
 		}
 	})
+
+	t.Run("readyWorkerSiblings counts only empty or running ATC states", func(t *testing.T) {
+		sib := cjReadySibling()
+		sibPods := []corev1.Pod{
+			*cjSettledWorkerPod("concourse-worker-0", "u0", "n0", nil),
+			*sib,
+		}
+		for _, tc := range []struct {
+			state string
+			want  int
+		}{
+			{"", 1},
+			{"running", 1},
+			{"stalled", 0},
+			{"landing", 0},
+			{"retiring", 0},
+			{"retired", 0},
+			{"landed", 0},
+		} {
+			got := readyWorkerSiblings(sibPods, "concourse-worker-0", map[string]string{sib.Name: tc.state})
+			if got != tc.want {
+				t.Fatalf("readyWorkerSiblings(state=%q) = %d, want %d", tc.state, got, tc.want)
+			}
+		}
+		if got := readyWorkerSiblings(sibPods, "concourse-worker-0", nil); got != 1 {
+			t.Fatalf("readyWorkerSiblings(atcStates=nil) = %d, want 1", got)
+		}
+	})
 }

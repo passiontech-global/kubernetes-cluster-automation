@@ -123,10 +123,8 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 	}
 	target := pickWedgedVeleroServerPod(pods, earliestStart)
 	if target == nil {
-		if a.restoreTargetKey != "" {
-			heal.RecordTargetHealthy(a.queue, a.restoreTargetKey)
-			a.restoreTargetKey = ""
-		}
+		// Only auditRestores (when stuckCount == 0) may call heal.RecordTargetHealthy;
+		// bounceWedgedVeleroServer only runs when stuckCount > 0.
 		return
 	}
 	key := "velero-server/" + kube.PodControllerKey(target)

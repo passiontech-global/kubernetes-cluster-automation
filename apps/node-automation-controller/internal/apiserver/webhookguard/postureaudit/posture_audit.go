@@ -150,7 +150,11 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 						// Get still enter nsList and carry their series forward (M17).
 						targetNS[h.svcNS] = true
 						if !apierrors.IsForbidden(err) {
-							errs = append(errs, fmt.Errorf("get webhook service %s: %w", sk, err))
+							if snap.CountServicesErrOnce() {
+								errs = append(errs, fmt.Errorf("get webhook service %s: %w", sk, err))
+							} else {
+								log.Error(err, "get webhook service failed — posture check skipped", "service", sk)
+							}
 						}
 					}
 				} else {

@@ -232,4 +232,31 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	if len(evs2.Items) != 1 {
 		t.Fatalf("expected deduped Warning Event within 15m cooldown, got %d", len(evs2.Items))
 	}
+
+	// Concurrent trip/clear races must never leave HealPartitionGuardFrozen inverted
+	// relative to the live DefaultPolicy().PartitionFrozen() state.
+	for i := range 20 {
+		stepNow := now.Add(time.Duration(4+i) * time.Minute)
+		down := append([]corev1.Node(nil), workers...)
+		up := make([]corev1.Node, len(workers))
+		for j, w := range workers {
+			w.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			up[j] = w
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			heal.ObserveClusterNodes(up, stepNow)
+		}()
+		heal.ObserveClusterNodes(down, stepNow)
+		<-done
+		frozen, _ := heal.DefaultPolicy().PartitionFrozen()
+		wantGauge := 0.0
+		if frozen {
+			wantGauge = 1.0
+		}
+		if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != wantGauge {
+			t.Fatalf("iter %d: HealPartitionGuardFrozen = %v, want %v (PartitionFrozen=%v)", i, got, wantGauge, frozen)
+		}
+	}
 }

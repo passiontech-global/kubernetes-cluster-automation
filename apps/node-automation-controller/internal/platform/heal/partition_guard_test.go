@@ -1,6 +1,7 @@
 package heal
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func makePartitionWorker(name string, ready bool, conds ...corev1.NodeCondition) corev1.Node {
@@ -269,5 +271,122 @@ func TestPartitionGuardRequiresMinAffectedNodesAndSkipPartitionGuardGate(t *test
 		Policy: p3, CS: cs, Dyn: dyn, Key: "emergency-recovery", Now: now.Add(2 * time.Minute), SkipPartitionGuard: true,
 	}); !ok || unver {
 		t.Fatalf("SkipPartitionGuard=true Allowed during freeze = (%v, %v), want (true, false)", ok, unver)
+	}
+}
+
+func TestPartitionGuardIgnoresPositiveAndLocalRemediationConditions(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// Rollout of KernelReady=True, LocalRemediationInProgress=True, or CustomHealthy=True
+	// on 100% of workers (both at cold-start and mid-stream) must NEVER trip frozen.
+	g := NewPartitionGuard(DefaultPartitionGuardConfig())
+	workers := []corev1.Node{
+		makePartitionWorker("w0", true),
+		makePartitionWorker("w1", true),
+		makePartitionWorker("w2", true),
+		makePartitionWorker("w3", true),
+	}
+	g.ObserveNodes(workers, now)
+
+	benign := []corev1.NodeCondition{
+		{Type: "KernelReady", Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now.Add(time.Minute))},
+		{Type: "CustomHealthy", Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now.Add(time.Minute))},
+		{Type: corev1.NodeConditionType(nodecond.CondLocalRemediation), Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now.Add(time.Minute))},
+	}
+	for i := range workers {
+		workers[i] = makePartitionWorker(workers[i].Name, true, benign...)
+	}
+	g.ObserveNodes(workers, now.Add(time.Minute))
+	if frozen, reason := g.Status(); frozen {
+		t.Fatalf("benign positive/L1 conditions tripped PartitionGuard (%q)", reason)
+	}
+
+	// Fault/pressure conditions MUST still trip the guard.
+	for _, ct := range []corev1.NodeConditionType{
+		corev1.NodeConditionType(nodecond.KernelDeadlock),
+		corev1.NodeConditionType(nodecond.SpotTerminationPending),
+		corev1.NodeConditionType(nodecond.HostNetworkProblems),
+		corev1.NodeMemoryPressure,
+	} {
+		tg := NewPartitionGuard(DefaultPartitionGuardConfig())
+		w := []corev1.Node{
+			makePartitionWorker("w0", true),
+			makePartitionWorker("w1", true),
+			makePartitionWorker("w2", true),
+			makePartitionWorker("w3", true),
+		}
+		tg.ObserveNodes(w, now)
+		for i := range 2 {
+			w[i] = makePartitionWorker(w[i].Name, true, corev1.NodeCondition{Type: ct, Status: corev1.ConditionTrue})
+		}
+		tg.ObserveNodes(w, now.Add(time.Minute))
+		if frozen, reason := tg.Status(); !frozen || reason != "condition:"+string(ct) {
+			t.Fatalf("fault condition %q: Status = (%v, %q), want (true, condition:%s)", ct, frozen, reason, ct)
+		}
+	}
+}
+
+func TestPartitionGuardSerializesConcurrentHookDelivery(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	g := NewPartitionGuard(DefaultPartitionGuardConfig())
+
+	healthy := []corev1.Node{
+		makePartitionWorker("w0", true),
+		makePartitionWorker("w1", true),
+		makePartitionWorker("w2", true),
+	}
+	down := []corev1.Node{
+		makePartitionWorker("w0", false),
+		makePartitionWorker("w1", false),
+		makePartitionWorker("w2", true),
+	}
+	g.ObserveNodes(healthy, now)
+
+	tripEntered := make(chan struct{})
+	releaseTrip := make(chan struct{})
+	var mu sync.Mutex
+	var events []bool
+	var observedFrozen []bool
+
+	g.SetHook(func(sig PartitionGuardSignal) {
+		mu.Lock()
+		events = append(events, sig.Frozen)
+		observedFrozen = append(observedFrozen, g.IsFrozen())
+		mu.Unlock()
+		if sig.Frozen {
+			close(tripEntered)
+			<-releaseTrip
+		}
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		g.ObserveNodes(down, now.Add(time.Minute))
+	}()
+
+	<-tripEntered
+	go func() {
+		defer wg.Done()
+		g.ObserveNodes(healthy, now.Add(2*time.Minute))
+	}()
+
+	// Give clear goroutine a chance to block on obsMu while trip hook is running.
+	time.Sleep(15 * time.Millisecond)
+	close(releaseTrip)
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 || !events[0] || events[1] {
+		t.Fatalf("hook delivery sequence = %v, want [true false] in strict transition order", events)
+	}
+	if !observedFrozen[0] || observedFrozen[1] {
+		t.Fatalf("IsFrozen observed inside hooks = %v, want [true false]", observedFrozen)
 	}
 }

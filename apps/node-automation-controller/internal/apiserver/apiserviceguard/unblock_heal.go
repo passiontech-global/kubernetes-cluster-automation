@@ -339,15 +339,14 @@ func corpusHasToken(corpus, token string) bool {
 	return false
 }
 
-// isTokenBoundary reports whether b ends a token inside the
+// isTokenBoundary reports whether b precedes a token inside the
 // stuck-namespace corpus — the corpus joins conditions/events with
-// spaces and newlines, and quoted references (failed calling webhook
-// "<group>") keep their quotes after lowercasing.
+// spaces/newlines/tabs, and references may be quoted or bracketed.
 func isTokenBoundary(b byte) bool {
-	return b == ' ' || b == '\n' || b == '"'
+	return b == ' ' || b == '\n' || b == '\t' || b == '"' || b == '\'' || b == '(' || b == '['
 }
 
 func isTokenTrailBoundary(b byte) bool {
 	return b == ' ' || b == '\n' || b == '\t' || b == '"' || b == '\'' ||
-		b == ':' || b == ',' || b == ';' || b == ')' || b == ']'
+		b == ':' || b == ',' || b == ';' || b == ')' || b == ']' || b == '/'
 }
