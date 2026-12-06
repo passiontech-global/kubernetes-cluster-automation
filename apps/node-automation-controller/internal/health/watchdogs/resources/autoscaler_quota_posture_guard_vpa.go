@@ -58,6 +58,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		Kind:       "VerticalPodAutoscaler",
 		Rep:        vpaUnschedRep,
 		SummaryRep: summaryRep,
+		Ledger:     &c.vpaUnschedEmitted,
 	})
 	if vpaBlocked || !vpaAvail {
 		return

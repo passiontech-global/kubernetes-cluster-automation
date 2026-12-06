@@ -189,9 +189,17 @@ func WireTargetBreaker(cs kubernetes.Interface) {
 // WireDryRun installs the process-global dry-run hook bridging
 // platform/heal's central dry-run/audit/disabled enforcement to
 // node_automation_dry_run_actions_total and a fallback Kubernetes
-// clientset for callers that do not pass cs directly.
+// clientset for callers that do not pass cs directly, as well as the
+// node reader used for L3 diagnostic condition digests in escalations.
 func WireDryRun(cs kubernetes.Interface) {
 	heal.SetDryRunEventCS(cs)
+	if cs != nil {
+		heal.SetEscalationNodeReader(func(ctx context.Context, name string) (*corev1.Node, error) {
+			return cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		})
+	} else {
+		heal.SetEscalationNodeReader(nil)
+	}
 	heal.SetDryRunHook(func(sig heal.DryRunSignal) {
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 	})
@@ -215,18 +223,30 @@ const (
 // bridging platform/heal's correlated cluster freeze transitions to
 // Prometheus metrics and a deduped Warning Event.
 func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
+	var hookMu sync.Mutex
 	var eventDedupe state.CooldownSet
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
 	heal.SetPartitionGuardHook(func(sig heal.PartitionGuardSignal) {
-		if !sig.Frozen {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+
+		// Re-read the authoritative frozen state rather than relying solely
+		// on sig.Frozen so concurrent policy resets or out-of-order hook
+		// deliveries cannot invert HealPartitionGuardFrozen.
+		frozen, _ := heal.DefaultPolicy().PartitionFrozen()
+		if frozen {
+			metrics.HealPartitionGuardFrozen.Set(1)
+		} else {
 			metrics.HealPartitionGuardFrozen.Set(0)
+		}
+
+		if !sig.Frozen {
 			ctrl.Log.WithName("heal").Info("cluster partition guard cleared — destructive heals resumed",
 				"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
 			return
 		}
-		metrics.HealPartitionGuardFrozen.Set(1)
 		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
 		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
 			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)

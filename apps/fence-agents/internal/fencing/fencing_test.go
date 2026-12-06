@@ -38,7 +38,7 @@ func (f *fakeSession) List(_ context.Context) ([]Outlet, error) {
 
 func (f *fakeSession) Close() error { return nil }
 
-func testSpec(sess *fakeSession) AgentSpec {
+func testSpec(sess Session) AgentSpec {
 	return AgentSpec{
 		Name:      "fence_test",
 		ShortDesc: "Test agent",
@@ -242,5 +242,67 @@ func TestRunSkipsCharDeviceStdinReadsPipeStdin(t *testing.T) {
 	if code := Run(t.Context(), spec, nil, "v1.0.0", pipeStdin, &out, &errBuf); code != ExitOK ||
 		!strings.Contains(out.String(), "Status: ON") {
 		t.Fatalf("expected pipe stdin to be read, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+type sequenceStatusSession struct {
+	fakeSession
+	states      []PowerState
+	idx         int
+	keepUnknown bool
+}
+
+func (s *sequenceStatusSession) SetPowerStatus(_ context.Context, _ string, action string) error {
+	s.setActions = append(s.setActions, action)
+	return nil
+}
+
+func (s *sequenceStatusSession) GetPowerStatus(_ context.Context, _ string) (PowerState, error) {
+	s.statusCalls++
+	if s.keepUnknown {
+		return PowerUnknown, nil
+	}
+	if s.idx >= len(s.states) {
+		return s.states[len(s.states)-1], nil
+	}
+	st := s.states[s.idx]
+	s.idx++
+	return st, nil
+}
+
+func TestPowerUnknownStatusFailsClosedAndWaitAndPollRetries(t *testing.T) {
+	// 1. action=status returning PowerUnknown must fail closed (ExitError), never ExitOK.
+	unknownSess := &fakeSession{state: PowerUnknown}
+	var out, errBuf bytes.Buffer
+	code := Run(t.Context(), testSpec(unknownSess), []string{"--api-key=k", "--plug=n1", "-o", "status"}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitError || out.Len() != 0 {
+		t.Fatalf("expected ExitError and empty stdout on PowerUnknown status, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 2. waitAndPoll retries through PowerUnknown and succeeds once PowerOff arrives.
+	seqSess := &sequenceStatusSession{
+		fakeSession: fakeSession{state: PowerOn},
+		states:      []PowerState{PowerUnknown, PowerUnknown, PowerOff},
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run(t.Context(), testSpec(seqSess), []string{
+		"--api-key=k", "--plug=n1", "-o", "off",
+		"--power-wait=0", "--power-timeout=3",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitOK || seqSess.statusCalls != 3 {
+		t.Fatalf("expected waitAndPoll to retry PowerUnknown until PowerOff, got code=%d calls=%d err=%q", code, seqSess.statusCalls, errBuf.String())
+	}
+
+	// 3. waitAndPoll times out fail-closed when state remains PowerUnknown.
+	stuckUnknown := &sequenceStatusSession{keepUnknown: true}
+	out.Reset()
+	errBuf.Reset()
+	code = Run(t.Context(), testSpec(stuckUnknown), []string{
+		"--api-key=k", "--plug=n1", "-o", "on",
+		"--power-wait=0", "--power-timeout=0.05",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitError || !strings.Contains(errBuf.String(), "last=unknown") {
+		t.Fatalf("expected ExitError with last=unknown on timeout, got code=%d err=%q", code, errBuf.String())
 	}
 }

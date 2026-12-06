@@ -115,9 +115,10 @@ type esEmptyKey struct {
 }
 
 type externalSecretNudge struct {
-	cs   kubernetes.Interface // connect-pod heal target lists + deletes
-	dyn  dynamic.Interface
-	meta metadata.Interface // ListPartialOrFallback's preferred read for the secret index
+	cs     kubernetes.Interface // connect-pod heal target lists + deletes
+	dyn    dynamic.Interface
+	meta   metadata.Interface // ListPartialOrFallback's preferred read for the secret index
+	census *kube.SharedCensus
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -201,6 +202,7 @@ func Setup(d shared.Deps) error {
 			cs:         d.CS,
 			dyn:        d.Dyn,
 			meta:       d.Meta,
+			census:     d.Census,
 			queue:      d.Name,
 			now:        shared.SystemClock,
 			storeReady: map[string]bool{},

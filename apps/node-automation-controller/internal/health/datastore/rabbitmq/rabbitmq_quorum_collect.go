@@ -11,6 +11,7 @@ import (
 	"context"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -20,17 +21,17 @@ import (
 )
 
 // rabbitCensus is one sweep's view of the RabbitMQ fleet: member
-// pods keyed both ways a signal can name them, the unlabeled subset
-// ReadyByOwner needs for the fallback grouping, and the
-// downscaled-cluster set that excuses parked members from every
-// finding below.
+// pods keyed both ways a signal can name them, the downscaled-cluster
+// set that excuses parked members from every finding below, and the
+// StatefulSet census backing Raft quorum safety.
 type rabbitCensus struct {
 	byName     map[string]*corev1.Pod // "ns/name" — findings key on it
 	byPodName  map[string]*corev1.Pod // bare name — raft-term series fallback
 	ambiguous  map[string]bool        // bare names colliding across namespaces
 	members    []*corev1.Pod
-	unlabeled  []*corev1.Pod
 	downscaled map[string]bool
+	stsByKey   map[string]*appsv1.StatefulSet // "ns/stsName" -> owning StatefulSet
+	stsErr     error
 }
 
 // collectRabbitCensus lists the pods and the RabbitmqCluster CRs,
@@ -52,11 +53,21 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 		log.Info("WARN: list rabbitmqclusters failed — downscaler awareness off",
 			"error", err)
 	}
+	stss, stsErr := d.AllStatefulSets(ctx)
+	if stsErr != nil {
+		log.Info("WARN: list statefulsets failed — rabbitmq quorum-safe heal blocked",
+			"error", stsErr)
+	}
 	c := &rabbitCensus{
 		byName:     map[string]*corev1.Pod{},
 		byPodName:  map[string]*corev1.Pod{},
 		ambiguous:  map[string]bool{},
 		downscaled: downscaled,
+		stsByKey:   map[string]*appsv1.StatefulSet{},
+		stsErr:     stsErr,
+	}
+	for i := range stss {
+		c.stsByKey[stss[i].Namespace+"/"+stss[i].Name] = &stss[i]
 	}
 	for i := range pods {
 		pod := &pods[i]
@@ -77,9 +88,6 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 		}
 		c.byPodName[pod.Name] = pod
 		c.members = append(c.members, pod)
-		if rabbitClusterKey(pod) == "" {
-			c.unlabeled = append(c.unlabeled, pod)
-		}
 	}
 	return c, nil
 }

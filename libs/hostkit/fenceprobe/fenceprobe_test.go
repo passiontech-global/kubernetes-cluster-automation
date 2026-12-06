@@ -3,9 +3,11 @@ package fenceprobe
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -371,11 +373,11 @@ func TestVirtualizorClientAllowlistTLSAndValidation(t *testing.T) {
 		{"running", map[string]any{"status": "running"}, PowerOn, false},
 		{"bool true", map[string]any{"status": true}, PowerOn, false},
 		{"string true", map[string]any{"status": "TRUE"}, PowerOn, false},
-		{"empty fails closed", map[string]any{"status": ""}, "", true},
-		{"missing fails closed", map[string]any{}, "", true},
-		{"unknown fails closed", map[string]any{"status": "unknown"}, "", true},
-		{"error status fails closed", map[string]any{"status": "error"}, "", true},
-		{"numeric 2 fails closed", map[string]any{"status": 2}, "", true},
+		{"empty fails closed", map[string]any{"status": ""}, PowerUnknown, true},
+		{"missing fails closed", map[string]any{}, PowerUnknown, true},
+		{"unknown fails closed", map[string]any{"status": "unknown"}, PowerUnknown, true},
+		{"error status fails closed", map[string]any{"status": "error"}, PowerUnknown, true},
+		{"numeric 2 fails closed", map[string]any{"status": 2}, PowerUnknown, true},
 		{"error field fails closed", map[string]any{"status": "0", "error": "panel locked"}, "", true},
 		{"empty error allowed", map[string]any{"status": "0", "error": ""}, PowerOff, false},
 	}
@@ -388,6 +390,9 @@ func TestVirtualizorClientAllowlistTLSAndValidation(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error for %v, got %q", tc.payload, got)
+				}
+				if tc.want != "" && got != tc.want {
+					t.Fatalf("GetPowerStatus(%v) error state = %q, want %q", tc.payload, got, tc.want)
 				}
 				return
 			}
@@ -452,5 +457,453 @@ func TestHelpers(t *testing.T) {
 	}
 	if id := NewRequestID(); len(id) != 36 || strings.Count(id, "-") != 4 {
 		t.Fatalf("NewRequestID = %q", id)
+	}
+}
+
+func TestResolveInstanceAmbiguityFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("contabo_duplicate_name_and_ip", func(t *testing.T) {
+		t.Parallel()
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/compute/instances" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data": []map[string]any{
+						{"instanceId": 101, "name": "dup-node", "status": "running", "ipv4": "10.0.0.1"},
+						{"instanceId": 102, "name": "dup-node", "status": "stopped", "ipv4": "10.0.0.2"},
+						{"instanceId": 103, "name": "uniq-node", "status": "running", "ipv4": "10.0.0.1"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer apiSrv.Close()
+
+		c, err := NewContaboClient(ContaboConfig{APIURL: apiSrv.URL, AuthURL: authSrv.URL})
+		if err != nil {
+			t.Fatalf("NewContaboClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		if _, err := c.ResolveInstance(t.Context(), "dup-node"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "101") ||
+			!strings.Contains(err.Error(), "102") {
+			t.Fatalf("expected ambiguity error listing 101 & 102, got: %v", err)
+		}
+		if _, err := c.ResolveInstance(t.Context(), "10.0.0.1"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "101") ||
+			!strings.Contains(err.Error(), "103") {
+			t.Fatalf("expected ambiguity error listing 101 & 103, got: %v", err)
+		}
+		inst, err := c.ResolveInstance(t.Context(), "uniq-node")
+		if err != nil || inst.ID != "103" {
+			t.Fatalf("expected unique instance 103, got (%+v, %v)", inst, err)
+		}
+	})
+
+	t.Run("datahub_duplicate_hostname_and_ip", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/portal/vps/services" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{"vpsid": 51, "hostname": "dup-host", "ips": []string{"10.1.0.1"}, "power_state": "running"},
+						{"vpsid": 52, "hostname": "dup-host", "ips": []string{"10.1.0.2"}, "power_state": "stopped"},
+						{"vpsid": 53, "hostname": "other-host", "ips": []string{"10.1.0.2"}, "power_state": "running"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		c, err := NewDatahubClient(DatahubConfig{APIURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatalf("NewDatahubClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		if _, err := c.ResolveInstance(t.Context(), "dup-host"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "51") ||
+			!strings.Contains(err.Error(), "52") {
+			t.Fatalf("expected ambiguity error listing 51 & 52, got: %v", err)
+		}
+		if _, err := c.ResolveInstance(t.Context(), "10.1.0.2"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "52") ||
+			!strings.Contains(err.Error(), "53") {
+			t.Fatalf("expected ambiguity error listing 52 & 53, got: %v", err)
+		}
+		// Unique IP still resolves cleanly even when hostname is duplicated.
+		inst, err := c.ResolveInstance(t.Context(), "10.1.0.1")
+		if err != nil || inst.ID != "51" {
+			t.Fatalf("expected IP-first unique match 51, got (%+v, %v)", inst, err)
+		}
+	})
+
+	t.Run("virtualizor_duplicate_hostname_and_ip", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("act") == "listvs" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{
+						"54": map[string]any{"vpsid": "54", "hostname": "dup-virt", "ips": []string{"10.2.0.1"}},
+						"55": map[string]any{"vpsid": "55", "hostname": "dup-virt", "ips": []string{"10.2.0.2"}},
+						"56": map[string]any{"vpsid": "56", "hostname": "uniq-virt", "ips": []string{"10.2.0.2"}},
+					},
+				})
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewVirtualizorClient(VirtualizorConfig{APIURL: srv.URL, APIKey: "vk", APIPass: "vp", Insecure: "true"})
+		if err != nil {
+			t.Fatalf("NewVirtualizorClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		if _, err := c.ResolveInstance(t.Context(), "dup-virt"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "54") ||
+			!strings.Contains(err.Error(), "55") {
+			t.Fatalf("expected ambiguity error listing 54 & 55, got: %v", err)
+		}
+		if _, err := c.ResolveInstance(t.Context(), "10.2.0.2"); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous") ||
+			!strings.Contains(err.Error(), "55") ||
+			!strings.Contains(err.Error(), "56") {
+			t.Fatalf("expected ambiguity error listing 55 & 56, got: %v", err)
+		}
+		inst, err := c.ResolveInstance(t.Context(), "54")
+		if err != nil || inst.ID != "54" {
+			t.Fatalf("expected unique vps 54, got (%+v, %v)", inst, err)
+		}
+	})
+}
+
+func TestPowerUnknownAllowlistsAcrossProviders(t *testing.T) {
+	t.Parallel()
+
+	t.Run("contabo_unknown_states", func(t *testing.T) {
+		t.Parallel()
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+		}))
+		defer authSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/compute/instances":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"_pagination": map[string]any{"totalPages": 1},
+					"data": []map[string]any{
+						{"instanceId": 1, "name": "n-stop", "status": "stopping"},
+						{"instanceId": 2, "name": "n-err", "status": "error"},
+						{"instanceId": 3, "name": "n-empty", "status": ""},
+						{"instanceId": 4, "name": "n-run", "status": "running"},
+						{"instanceId": 5, "name": "n-off", "status": "stopped"},
+					},
+				})
+			case "/compute/instances/1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"instanceId": 1, "name": "n-stop", "status": "stopping"}}})
+			case "/compute/instances/2":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"instanceId": 2, "name": "n-err", "status": "error"}}})
+			case "/compute/instances/3":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"instanceId": 3, "name": "n-empty"}}})
+			}
+		}))
+		defer apiSrv.Close()
+
+		c, err := NewContaboClient(ContaboConfig{APIURL: apiSrv.URL, AuthURL: authSrv.URL})
+		if err != nil {
+			t.Fatalf("NewContaboClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		list, err := c.ListInstances(t.Context())
+		if err != nil || len(list) != 5 {
+			t.Fatalf("ListInstances = (%+v, %v)", list, err)
+		}
+		want := []PowerState{PowerUnknown, PowerUnknown, PowerUnknown, PowerOn, PowerOff}
+		for i, w := range want {
+			if list[i].Status != w {
+				t.Fatalf("list[%d].Status = %q, want %q", i, list[i].Status, w)
+			}
+		}
+		for _, plug := range []string{"1", "2", "3", "n-stop", "n-err", "n-empty"} {
+			st, err := c.GetPowerStatus(t.Context(), plug)
+			if err == nil || st == PowerOn || st == PowerOff {
+				t.Fatalf("GetPowerStatus(%q) must fail closed on unknown state, got (%q, %v)", plug, st, err)
+			}
+		}
+	})
+
+	t.Run("datahub_unknown_states", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{"vpsid": 10, "hostname": "d-stopping", "power_state": "stopping"},
+						{"vpsid": 11, "hostname": "d-err", "power_state": "error"},
+						{"vpsid": 12, "hostname": "d-empty"},
+						{"vpsid": 13, "hostname": "d-num2", "status": 2},
+						{"vpsid": 14, "hostname": "d-on", "status": 1},
+					},
+				})
+			case "/portal/vps/services/10":
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 10, "hostname": "d-stopping", "power_state": "stopping"})
+			case "/portal/vps/services/11":
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 11, "hostname": "d-err", "power_state": "error"})
+			case "/portal/vps/services/12":
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 12, "hostname": "d-empty"})
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewDatahubClient(DatahubConfig{APIURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatalf("NewDatahubClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		list, err := c.ListInstances(t.Context())
+		if err != nil || len(list) != 5 {
+			t.Fatalf("ListInstances = (%+v, %v)", list, err)
+		}
+		want := []PowerState{PowerUnknown, PowerUnknown, PowerUnknown, PowerUnknown, PowerOn}
+		for i, w := range want {
+			if list[i].Status != w {
+				t.Fatalf("list[%d].Status = %q, want %q", i, list[i].Status, w)
+			}
+		}
+		for _, plug := range []string{"10", "11", "12", "d-stopping", "d-err", "d-empty", "d-num2"} {
+			st, err := c.GetPowerStatus(t.Context(), plug)
+			if err == nil || st == PowerOn || st == PowerOff {
+				t.Fatalf("GetPowerStatus(%q) must fail closed on unknown state, got (%q, %v)", plug, st, err)
+			}
+		}
+		if TMCIsOff(map[string]any{"power_state": "stopping"}) ||
+			TMCIsOff(map[string]any{"power_state": "error"}) ||
+			TMCIsOff(map[string]any{"status": 0.5}) ||
+			TMCIsOff(map[string]any{"status": -0.5}) ||
+			TMCIsOff(map[string]any{"status": 1.9}) ||
+			TMCIsOff(map[string]any{"status": math.NaN()}) ||
+			TMCIsOff(map[string]any{}) {
+			t.Fatal("TMCIsOff must return false for stopping/error/non-integer floats/empty")
+		}
+		if st := tmcPowerState(map[string]any{"status": 0.5}); st != PowerUnknown {
+			t.Fatalf("tmcPowerState(0.5) = %q, want PowerUnknown", st)
+		}
+		if st := tmcPowerState(map[string]any{"status": -0.5}); st != PowerUnknown {
+			t.Fatalf("tmcPowerState(-0.5) = %q, want PowerUnknown", st)
+		}
+		if st := tmcPowerState(map[string]any{"status": 1.9}); st != PowerUnknown {
+			t.Fatalf("tmcPowerState(1.9) = %q, want PowerUnknown", st)
+		}
+		if st := tmcPowerState(map[string]any{"status": math.NaN()}); st != PowerUnknown {
+			t.Fatalf("tmcPowerState(NaN) = %q, want PowerUnknown", st)
+		}
+	})
+
+	t.Run("virtualizor_unknown_states", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		statusByID := map[string]any{
+			"60": "",
+			"61": "stopping",
+			"62": "0",
+			"63": "1",
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("act") {
+			case "listvs":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{
+						"60": map[string]any{"vpsid": "60", "hostname": "v-missing"},
+						"61": map[string]any{"vpsid": "61", "hostname": "v-stopping", "status": "stopping"},
+						"62": map[string]any{"vpsid": "62", "hostname": "v-off", "status": "0"},
+						"63": map[string]any{"vpsid": "63", "hostname": "v-on", "status": "1"},
+					},
+				})
+			case "start":
+				mu.Lock()
+				st := statusByID[q.Get("svs")]
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewVirtualizorClient(VirtualizorConfig{APIURL: srv.URL, APIKey: "vk", APIPass: "vp", Insecure: "true"})
+		if err != nil {
+			t.Fatalf("NewVirtualizorClient: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		list, err := c.ListInstances(t.Context())
+		if err != nil || len(list) != 4 {
+			t.Fatalf("ListInstances = (%+v, %v)", list, err)
+		}
+		want := []PowerState{PowerUnknown, PowerUnknown, PowerOff, PowerOn}
+		for i, w := range want {
+			if list[i].Status != w {
+				t.Fatalf("list[%d].Status = %q, want %q", i, list[i].Status, w)
+			}
+		}
+		for _, plug := range []string{"60", "61", "v-missing", "v-stopping"} {
+			st, err := c.GetPowerStatus(t.Context(), plug)
+			if err == nil || st != PowerUnknown {
+				t.Fatalf("GetPowerStatus(%q) must fail closed with PowerUnknown, got (%q, %v)", plug, st, err)
+			}
+		}
+		if st, err := c.GetPowerStatus(t.Context(), "62"); err != nil || st != PowerOff {
+			t.Fatalf("GetPowerStatus(62) = (%q, %v), want PowerOff", st, err)
+		}
+		if st, err := c.GetPowerStatus(t.Context(), "63"); err != nil || st != PowerOn {
+			t.Fatalf("GetPowerStatus(63) = (%q, %v), want PowerOn", st, err)
+		}
+	})
+}
+
+func TestVirtualizorGetPowerStatusByIDAndDeterministicIPs(t *testing.T) {
+	t.Parallel()
+
+	var listCalls atomic.Int32
+	var startCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("act") {
+		case "listvs":
+			listCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vs": map[string]any{
+					"77": map[string]any{
+						"vpsid":    "77",
+						"hostname": "v-sorted",
+						"status":   "1",
+						"ips":      []any{"10.0.0.9", "10.0.0.2"},
+						"ip":       "10.0.0.5",
+					},
+				},
+			})
+		case "start":
+			startCalls.Add(1)
+			switch q.Get("svs") {
+			case "77":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+			case "78":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "0"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "migrating"})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewVirtualizorClient(VirtualizorConfig{APIURL: srv.URL, APIKey: "vk", APIPass: "vp", Insecure: "true"})
+	if err != nil {
+		t.Fatalf("NewVirtualizorClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if _, err := c.GetPowerStatusByID(t.Context(), "  "); err == nil {
+		t.Fatal("expected error for empty ID")
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "77"); err != nil || st != PowerOn {
+		t.Fatalf("GetPowerStatusByID(77) = (%q, %v), want PowerOn", st, err)
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), " 77 "); err != nil || st != PowerOn {
+		t.Fatalf("GetPowerStatusByID(\" 77 \") = (%q, %v), want PowerOn", st, err)
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "78"); err != nil || st != PowerOff {
+		t.Fatalf("GetPowerStatusByID(78) = (%q, %v), want PowerOff", st, err)
+	}
+	if st, err := c.GetPowerStatusByID(t.Context(), "79"); err == nil || st != PowerUnknown {
+		t.Fatalf("GetPowerStatusByID(79) = (%q, %v), want PowerUnknown+err", st, err)
+	}
+	if listCalls.Load() != 0 || startCalls.Load() != 4 {
+		t.Fatalf("expected GetPowerStatusByID to skip listvs: list=%d start=%d", listCalls.Load(), startCalls.Load())
+	}
+
+	list, err := c.ListInstances(t.Context())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListInstances = (%+v, %v)", list, err)
+	}
+	wantIPs := []string{"10.0.0.2", "10.0.0.5", "10.0.0.9"}
+	if !slices.Equal(list[0].IPs, wantIPs) {
+		t.Fatalf("Virtualizor Instance.IPs = %v, want sorted %v", list[0].IPs, wantIPs)
+	}
+}
+
+func TestDatahubDeterministicIPsAndContaboAuthClientReused(t *testing.T) {
+	t.Parallel()
+
+	ips := tmcServiceIPs(map[string]any{
+		"ip":   "10.0.0.9",
+		"ipv4": "10.0.0.2",
+		"ips":  []any{"10.0.0.5", "10.0.0.1"},
+	})
+	wantIPs := []string{"10.0.0.1", "10.0.0.2", "10.0.0.5", "10.0.0.9"}
+	if !slices.Equal(ips, wantIPs) {
+		t.Fatalf("tmcServiceIPs = %v, want sorted %v", ips, wantIPs)
+	}
+
+	var authCalls atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := authCalls.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"tok-` + string(rune('0'+n)) + `"}`))
+	}))
+	defer authSrv.Close()
+
+	c, err := NewContaboClient(ContaboConfig{
+		APIURL:   "https://api.example.com/v1",
+		AuthURL:  authSrv.URL,
+		ClientID: "cid",
+		Username: "u",
+		Password: "p",
+	})
+	if err != nil {
+		t.Fatalf("NewContaboClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if c.authClient == nil {
+		t.Fatal("expected authClient initialized in NewContaboClient")
+	}
+	firstAuthClient := c.authClient
+	if _, err := c.RefreshToken(t.Context(), ""); err != nil {
+		t.Fatalf("first RefreshToken: %v", err)
+	}
+	if _, err := c.RefreshToken(t.Context(), "tok-1"); err != nil {
+		t.Fatalf("second RefreshToken: %v", err)
+	}
+	if c.authClient != firstAuthClient || authCalls.Load() != 2 {
+		t.Fatalf("expected same authClient across 2 fetches (calls=%d)", authCalls.Load())
+	}
+}
+
+func TestParseTimeoutRejectsNonFiniteAndOverflow(t *testing.T) {
+	t.Parallel()
+	const def = 15 * time.Second
+	if got := ParseTimeout("2.5", def); got != 2500*time.Millisecond {
+		t.Fatalf("ParseTimeout(2.5) = %v, want 2.5s", got)
+	}
+	for _, raw := range []string{"", "0", "1e-12", "-1", "NaN", "+Inf", "-Inf", "1e20", "9223372036.854775807", "abc"} {
+		if got := ParseTimeout(raw, def); got != def {
+			t.Fatalf("ParseTimeout(%q) = %v, want default %v", raw, got, def)
+		}
 	}
 }

@@ -8,9 +8,11 @@ package nethealth
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
@@ -107,77 +109,109 @@ func (n *NetHealth) restoreRouteGuard(ctx context.Context) {
 	n.state.AppendLog("ACTION: route-guard re-ran nebula-up.sh after netlink delete")
 }
 
+type routeSession interface {
+	Routes() ([]netlink.Route, error)
+	RulesV4() ([]netlink.Rule, error)
+	LinkIndex(name string) (int, error)
+	RouteReplaceDefault(dev string, src net.IP, table int) error
+	RuleAdd(rule netlinkx.Rule) error
+}
+
+type cfgRouteSession struct {
+	cfg *Config
+}
+
+func (c cfgRouteSession) Routes() ([]netlink.Route, error)   { return c.cfg.routesFn(1) }
+func (c cfgRouteSession) RulesV4() ([]netlink.Rule, error)   { return c.cfg.rulesFn(1) }
+func (c cfgRouteSession) LinkIndex(name string) (int, error) { return c.cfg.linkIndexFn(1, name) }
+func (c cfgRouteSession) RouteReplaceDefault(dev string, src net.IP, table int) error {
+	return c.cfg.routeReplaceDefaultFn(1, dev, src, table)
+}
+func (c cfgRouteSession) RuleAdd(rule netlinkx.Rule) error { return c.cfg.ruleAddFn(1, rule) }
+
 func (n *NetHealth) restoreRouteGuardNetlink(spec NebulaRestoreSpec) {
-	currentRoutes, err := n.cfg.routesFn(1)
-	if err != nil {
-		n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-		n.state.AppendLog(fmt.Sprintf("route-guard: netlink routes dump failed: %v", err))
-		logger().Warn("route-guard: netlink routes dump failed", "error", err)
-		return
-	}
-	currentRules, err := n.cfg.rulesFn(1)
-	if err != nil {
-		n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-		n.state.AppendLog(fmt.Sprintf("route-guard: netlink rules dump failed: %v", err))
-		logger().Warn("route-guard: netlink rules dump failed", "error", err)
-		return
-	}
-	devIdx, err := n.cfg.linkIndexFn(1, spec.Dev)
-	if err != nil {
-		n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-		n.state.AppendLog(fmt.Sprintf("route-guard: netlink link lookup %s failed: %v", spec.Dev, err))
-		logger().Warn("route-guard: netlink link lookup failed", "dev", spec.Dev, "error", err)
-		return
-	}
-	spec.DevIfIndex = devIdx
-
-	plan := ComputeNebulaRestorePlan(currentRoutes, currentRules, spec)
-	if plan.SkippedReason != "" {
-		n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-		n.state.AppendLog("route-guard: " + plan.SkippedReason)
-		logger().Warn("route-guard: restore plan rejected", "reason", plan.SkippedReason)
-		return
-	}
-	if plan.IsEmpty() {
-		logger().Debug("route-guard: netlink state already converged — no mutations",
-			"dev", spec.Dev, "pub", spec.PubTable, "mark", spec.MarkTable)
-		return
-	}
-
-	for _, rt := range plan.RoutesToAdd {
-		if rt.Dev == "" || rt.Dev == "lo" || netlinkx.IsReservedRouteTable(rt.Table) {
+	run := func(sess routeSession) error {
+		currentRoutes, err := sess.Routes()
+		if err != nil {
 			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-			n.state.AppendLog(fmt.Sprintf("route-guard: refusing unsafe route restore (dev=%q table=%d)", rt.Dev, rt.Table))
-			return
+			n.state.AppendLog(fmt.Sprintf("route-guard: netlink routes dump failed: %v", err))
+			logger().Warn("route-guard: netlink routes dump failed", "error", err)
+			return nil
 		}
-		if err := n.cfg.routeReplaceDefaultFn(1, rt.Dev, rt.Src, rt.Table); err != nil {
+		currentRules, err := sess.RulesV4()
+		if err != nil {
 			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-			n.state.AppendLog(fmt.Sprintf("route-guard: netlink route replace dev %s src %s table %d failed: %v",
-				rt.Dev, rt.Src, rt.Table, err))
-			logger().Warn("route-guard: netlink route replace failed",
-				"dev", rt.Dev, "src", rt.Src, "table", rt.Table, "error", err)
-			return
+			n.state.AppendLog(fmt.Sprintf("route-guard: netlink rules dump failed: %v", err))
+			logger().Warn("route-guard: netlink rules dump failed", "error", err)
+			return nil
 		}
-	}
+		devIdx, err := sess.LinkIndex(spec.Dev)
+		if err != nil {
+			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+			n.state.AppendLog(fmt.Sprintf("route-guard: netlink link lookup %s failed: %v", spec.Dev, err))
+			logger().Warn("route-guard: netlink link lookup failed", "dev", spec.Dev, "error", err)
+			return nil
+		}
+		spec.DevIfIndex = devIdx
 
-	for _, ru := range plan.RulesToAdd {
-		if netlinkx.IsProtectedKernelRule(ru) || ru.Table <= 0 ||
-			ru.Table == unix.RT_TABLE_COMPAT || ru.Table == unix.RT_TABLE_DEFAULT || ru.Table == unix.RT_TABLE_LOCAL {
+		plan := ComputeNebulaRestorePlan(currentRoutes, currentRules, spec)
+		if plan.SkippedReason != "" {
 			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-			n.state.AppendLog(fmt.Sprintf("route-guard: refusing protected rule restore (pref=%d table=%d)", ru.Priority, ru.Table))
-			return
+			n.state.AppendLog("route-guard: " + plan.SkippedReason)
+			logger().Warn("route-guard: restore plan rejected", "reason", plan.SkippedReason)
+			return nil
 		}
-		if err := n.cfg.ruleAddFn(1, ru); err != nil {
-			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
-			n.state.AppendLog(fmt.Sprintf("route-guard: netlink rule add pref %d table %d failed: %v",
-				ru.Priority, ru.Table, err))
-			logger().Warn("route-guard: netlink rule add failed",
-				"pref", ru.Priority, "table", ru.Table, "error", err)
-			return
+		if plan.IsEmpty() {
+			logger().Debug("route-guard: netlink state already converged — no mutations",
+				"dev", spec.Dev, "pub", spec.PubTable, "mark", spec.MarkTable)
+			return nil
 		}
-	}
 
-	n.actions.WithLabelValues(checkRouteGuard, "restored").Inc()
-	n.state.AppendLog(fmt.Sprintf("ACTION: route-guard restored %d routes and %d rules via netlinkx",
-		len(plan.RoutesToAdd), len(plan.RulesToAdd)))
+		for _, rt := range plan.RoutesToAdd {
+			if rt.Dev == "" || rt.Dev == "lo" || netlinkx.IsReservedRouteTable(rt.Table) {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: refusing unsafe route restore (dev=%q table=%d)", rt.Dev, rt.Table))
+				return nil
+			}
+			if err := sess.RouteReplaceDefault(rt.Dev, rt.Src, rt.Table); err != nil {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: netlink route replace dev %s src %s table %d failed: %v",
+					rt.Dev, rt.Src, rt.Table, err))
+				logger().Warn("route-guard: netlink route replace failed",
+					"dev", rt.Dev, "src", rt.Src, "table", rt.Table, "error", err)
+				return nil
+			}
+		}
+
+		for _, ru := range plan.RulesToAdd {
+			if netlinkx.IsProtectedKernelRule(ru) || ru.Table <= 0 ||
+				ru.Table == unix.RT_TABLE_COMPAT || ru.Table == unix.RT_TABLE_DEFAULT || ru.Table == unix.RT_TABLE_LOCAL {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: refusing protected rule restore (pref=%d table=%d)", ru.Priority, ru.Table))
+				return nil
+			}
+			if err := sess.RuleAdd(ru); err != nil {
+				n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+				n.state.AppendLog(fmt.Sprintf("route-guard: netlink rule add pref %d table %d failed: %v",
+					ru.Priority, ru.Table, err))
+				logger().Warn("route-guard: netlink rule add failed",
+					"pref", ru.Priority, "table", ru.Table, "error", err)
+				return nil
+			}
+		}
+
+		n.actions.WithLabelValues(checkRouteGuard, "restored").Inc()
+		n.state.AppendLog(fmt.Sprintf("ACTION: route-guard restored %d routes and %d rules via netlinkx",
+			len(plan.RoutesToAdd), len(plan.RulesToAdd)))
+		return nil
+	}
+	if n.cfg.routeSessionFn != nil {
+		if err := n.cfg.routeSessionFn(1, run); err != nil {
+			n.cycles.WithLabelValues(checkRouteGuard, "restore_error").Inc()
+			n.state.AppendLog(fmt.Sprintf("route-guard: netlink session open failed: %v", err))
+			logger().Warn("route-guard: netlink session open failed", "error", err)
+		}
+		return
+	}
+	_ = run(cfgRouteSession{cfg: &n.cfg})
 }

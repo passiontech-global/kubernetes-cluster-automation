@@ -27,9 +27,17 @@ import (
 // natsSTS builds a StatefulSet carrying the canonical helm label the
 // discovery step matches on.
 func natsSTS(ns, name string) *appsv1.StatefulSet {
-	return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
-		Namespace: ns, Name: name,
-		Labels: map[string]string{"app.kubernetes.io/name": "nats"}}}
+	return natsSTSScaled(ns, name, 3)
+}
+
+func natsSTSScaled(ns, name string, replicas int32) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns, Name: name,
+			Labels: map[string]string{"app.kubernetes.io/name": "nats"},
+		},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(replicas)},
+	}
 }
 
 // natsMemberPod builds a member pod of the named StatefulSet — the
@@ -626,4 +634,146 @@ func TestNatsLogScanWorkerPoolBound(t *testing.T) {
 	if natsLogScanWorkers != 4 {
 		t.Fatalf("nats log workers = %d, want 4", natsLogScanWorkers)
 	}
+}
+
+func TestNatsJetstreamQuorumDynamicFiveNodeCluster(t *testing.T) {
+	for _, pod := range []string{"nats-0", "nats-1", "nats-2", "nats-3", "nats-4"} {
+		testutil.CleanupMetric(t, natsJetstreamUnhealthyGauge, "mq", pod, "stream_leaderless")
+	}
+
+	t.Run("three of five ready blocks delete because two leaves under quorum", func(t *testing.T) {
+		base := time.Now()
+		objs := []runtime.Object{
+			natsSTSScaled("mq", "nats", 5),
+			natsMemberPod("mq", "nats", "nats-0", true),
+			natsMemberPod("mq", "nats", "nats-1", true),
+			natsMemberPod("mq", "nats", "nats-2", true),
+			natsMemberPod("mq", "nats", "nats-3", false),
+			natsMemberPod("mq", "nats", "nats-4", false),
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+			t.Fatal("persisted stream_leaderless must FAIL")
+		}
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
+			t.Fatal("3/5 Ready (otherReady=2 < quorum=3) must NOT bounce nats-0")
+		}
+	})
+
+	t.Run("four of five ready allows delete because three maintains quorum", func(t *testing.T) {
+		base := time.Now()
+		objs := []runtime.Object{
+			natsSTSScaled("mq", "nats", 5),
+			natsMemberPod("mq", "nats", "nats-0", true),
+			natsMemberPod("mq", "nats", "nats-1", true),
+			natsMemberPod("mq", "nats", "nats-2", true),
+			natsMemberPod("mq", "nats", "nats-3", true),
+			natsMemberPod("mq", "nats", "nats-4", false),
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
+			t.Fatal("4/5 Ready (otherReady=3 >= quorum=3) must bounce nats-0")
+		}
+	})
+}
+
+func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T) {
+	for _, pod := range []string{"nats-0", "nats-1", "nats-2"} {
+		testutil.CleanupMetric(t, natsJetstreamUnhealthyGauge, "mq", pod, "stream_leaderless")
+	}
+
+	t.Run("nil StatefulSet Spec.Replicas refuses delete", func(t *testing.T) {
+		base := time.Now()
+		stsNoReplicas := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "mq", Name: "nats",
+			Labels: map[string]string{"app.kubernetes.io/name": "nats"},
+		}}
+		cs := fake.NewSimpleClientset(
+			stsNoReplicas,
+			natsMemberPod("mq", "nats", "nats-0", true),
+			natsMemberPod("mq", "nats", "nats-1", true),
+			natsMemberPod("mq", "nats", "nats-2", true),
+		)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
+			t.Fatal("missing StatefulSet Spec.Replicas must fail closed")
+		}
+	})
+
+	t.Run("unowned pod does not inflate Ready count or get deleted", func(t *testing.T) {
+		base := time.Now()
+		unowned1 := probetest.PodWithPhase("mq", "nats-1", corev1.PodRunning, true, time.Hour)
+		unowned1.Labels = map[string]string{"app.kubernetes.io/name": "nats"}
+		unowned0 := probetest.PodWithPhase("mq", "nats-0", corev1.PodRunning, true, time.Hour)
+		unowned0.Labels = map[string]string{"app.kubernetes.io/name": "nats"}
+		cs := fake.NewSimpleClientset(
+			natsSTS("mq", "nats"),
+			unowned0,
+			unowned1,
+			natsMemberPod("mq", "nats", "nats-2", true),
+		)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
+			t.Fatal("unowned pod without StatefulSet controller ref must never be deleted")
+		}
+	})
+
+	t.Run("UID-mismatched StatefulSet owner does not inflate readyBySTS", func(t *testing.T) {
+		base := time.Now()
+		sts := natsSTS("mq", "nats")
+		sts.UID = types.UID("sts-nats")
+		spoofed := natsMemberPod("mq", "nats", "nats-1", true)
+		spoofed.OwnerReferences[0].UID = types.UID("stale-sts-uid")
+		cs := fake.NewSimpleClientset(
+			sts,
+			natsMemberPod("mq", "nats", "nats-0", true),
+			spoofed,
+			natsMemberPod("mq", "nats", "nats-2", true),
+		)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
+			t.Fatal("UID-mismatched Ready sibling must not count toward quorum")
+		}
+	})
 }

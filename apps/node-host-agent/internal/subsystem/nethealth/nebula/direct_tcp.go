@@ -6,7 +6,6 @@ package nebula
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -55,7 +54,7 @@ func directTCPRule(port int, setPort func(*netlink.Rule, *netlink.RulePortRange)
 // planMissingDirectTCPRules selects the exact missing pref-1499
 // direct-underlay TCP bypass rules from rules for valid ports in 1..65535.
 func planMissingDirectTCPRules(rules []netlink.Rule, ports []int) []missingDirectTCPRule {
-	snapshot := slices.Clone(rules)
+	snapshot := netlinkx.FilterIPv4Rules(rules)
 	var missing []missingDirectTCPRule
 	for _, port := range ports {
 		if port <= 0 || port > 65535 {
@@ -124,7 +123,7 @@ func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 // extract (with opposite-port unset).
 func hasDirectTCPRule(rules []netlink.Rule, port int, extract, other func(netlink.Rule) *netlink.RulePortRange) bool {
 	for _, r := range rules {
-		if r.Priority != 1499 || r.IPProto != unix.IPPROTO_TCP || r.Table != unix.RT_TABLE_MAIN {
+		if r.Family != unix.AF_INET || r.Priority != 1499 || r.IPProto != unix.IPPROTO_TCP || r.Table != unix.RT_TABLE_MAIN {
 			continue
 		}
 		if other != nil && other(r) != nil {

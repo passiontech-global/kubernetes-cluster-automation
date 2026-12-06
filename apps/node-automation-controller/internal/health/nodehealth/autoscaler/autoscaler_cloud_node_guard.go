@@ -475,6 +475,7 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 			Action:        "untaint-stale-ca-taint",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			for _, tk := range taintKeys {
 				if uerr := kube.UntaintNode(pctx, c.CS, cand.node.Name, tk); uerr != nil {

@@ -6,6 +6,7 @@ package postgres
 import (
 	json "encoding/json/v2"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -690,5 +691,100 @@ func TestCNPGUnfencePatchConflictAndNotFoundRefundGrant(t *testing.T) {
 				t.Fatalf("post-patch budget grant available = %v, want %v", proceed, tc.wantRefund)
 			}
 		})
+	}
+}
+
+func TestCNPGMaxSlotWALKeepSizePostureAudit(t *testing.T) {
+	cnpgMaxSlotWALKeepSizePostureGauge.Reset()
+	t.Cleanup(cnpgMaxSlotWALKeepSizePostureGauge.Reset)
+
+	// 1. Missing parameter -> posture metric(reason=missing) + finding + WarningEvent; strictly observe-only.
+	crMissing := cnpgClusterPrimary("db", "pg-missing", "pg-missing-1", "pg-missing-1")
+	unstructured.RemoveNestedField(crMissing.Object, "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	// 2. Explicitly negative ("-1MB" / "-1") -> posture metric(reason=unbounded) + finding.
+	crUnbounded := cnpgClusterPrimary("kmc-test", "pg-unbounded", "pg-unbounded-1", "pg-unbounded-1")
+	_ = unstructured.SetNestedField(crUnbounded.Object, "-1MB", "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	// 3. Explicit bounded parameter ("5GB") -> healthy.
+	crBounded := cnpgClusterPrimary("db", "pg-ok", "pg-ok-1", "pg-ok-1")
+	_ = unstructured.SetNestedField(crBounded.Object, "5GB", "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	dyn := probetest.OpDyn(crMissing, crUnbounded, crBounded)
+	var writes int
+	dyn.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+	dyn.PrependReactor("update", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	chk := NewPostgresWALArchiveGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected posture finding FAIL when max_slot_wal_keep_size is missing or -1")
+	}
+	if writes != 0 {
+		t.Fatalf("posture audit must be observe-only (0 writes), got %d", writes)
+	}
+	if !strings.Contains(res.Why, "pg-missing") || !strings.Contains(res.Why, "pg-unbounded") || strings.Contains(res.Why, "pg-ok") {
+		t.Fatalf("unexpected res.Why = %q", res.Why)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-missing", "reason": "missing",
+	}); !ok || v != 1 {
+		t.Fatalf("missing posture gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "kmc-test", "name": "pg-unbounded", "reason": "unbounded",
+	}); !ok || v != 1 {
+		t.Fatalf("unbounded posture gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-ok", "reason": "missing",
+	}); ok {
+		t.Fatal("bounded cluster pg-ok must not emit posture gauge")
+	}
+	evs, _ := cs.EventsV1().Events("db").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) == 0 {
+		t.Fatal("expected CNPGMaxSlotWALKeepSizeRisk Warning Event in db namespace")
+	}
+
+	// 4. 403 Forbidden on CNPG Cluster list carries posture risk cleanly without Infra error.
+	dyn403 := probetest.OpDyn()
+	dyn403.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(k8smeta.GVRCNPGCluster.GroupResource(), "", errors.New("rbac pending"))
+	})
+	chk.(*postgresWALArchiveGuardCheck).Deps.Dyn = dyn403
+	res403 := probetest.Drive(t, t.Context(), chk.(*postgresWALArchiveGuardCheck).Deps, chk)
+	if res403.Infra != nil || res403.Pass {
+		t.Fatalf("403 with held CNPG posture risk must return Pass=false Infra=nil, got %+v", res403)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-missing", "reason": "missing",
+	}); !ok || v != 1 {
+		t.Fatalf("403 must carry missing posture gauge, got (%v, %v)", v, ok)
+	}
+
+	// 5. 404 CRD-absent prunes stale posture gauge and passes cleanly.
+	dyn404 := probetest.OpDyn()
+	dyn404.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(k8smeta.GVRCNPGCluster.GroupResource(), "")
+	})
+	chk.(*postgresWALArchiveGuardCheck).Deps.Dyn = dyn404
+	res404 := probetest.Drive(t, t.Context(), chk.(*postgresWALArchiveGuardCheck).Deps, chk)
+	if !res404.Pass || res404.Infra != nil {
+		t.Fatalf("404 CRD-absent must pass cleanly and prune stale posture series, got %+v", res404)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-missing", "reason": "missing",
+	}); ok {
+		t.Fatal("404 CRD-absent must prune stale CNPG posture gauge")
 	}
 }

@@ -116,6 +116,30 @@ func (s *Ctr) PruneContent(ctx context.Context) error {
 		"k0s", "ctr", "-n", "k8s.io", "content", "prune")
 }
 
+// TasksExec runs a command inside containerID in the k8s.io containerd
+// namespace using `k0s ctr -n k8s.io tasks exec --exec-id <execID> <containerID> <cmdArgs...>`.
+// Uses the Exec seam so unit tests inspect argv cleanly without real containerd.
+func (s *Ctr) TasksExec(ctx context.Context, execID, containerID string, cmdArgs ...string) error {
+	if execID == "" || strings.HasPrefix(execID, "-") || hasControlChars(execID) {
+		return errors.New("wdeps: invalid exec-id for ctr tasks exec")
+	}
+	if containerID == "" || strings.HasPrefix(containerID, "-") || hasControlChars(containerID) {
+		return errors.New("wdeps: invalid container ID for ctr tasks exec")
+	}
+	if len(cmdArgs) == 0 {
+		return errors.New("wdeps: empty command args for ctr tasks exec")
+	}
+	for _, a := range cmdArgs {
+		if a == "" || hasControlChars(a) {
+			return errors.New("wdeps: invalid command arg for ctr tasks exec")
+		}
+	}
+	argv := make([]string, 0, 8+len(cmdArgs))
+	argv = append(argv, "k0s", "ctr", "-n", "k8s.io", "tasks", "exec", "--exec-id", execID, containerID)
+	argv = append(argv, cmdArgs...)
+	return s.Exec(ctx, argv...)
+}
+
 // CtrLease is one `k0s ctr -n k8s.io leases ls` row — the lease id,
 // its created-at stamp and whether it carries a gc.expire label
 // (containerd's own "may GC after T" annotation — a lease WITHOUT

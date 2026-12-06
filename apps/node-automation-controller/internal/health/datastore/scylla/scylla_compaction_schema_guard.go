@@ -21,21 +21,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // scyllaCompactionSchemaGuardCheck is the compaction/schema
 // split-brain watchdog.
 type scyllaCompactionSchemaGuardCheck struct {
 	*probefw.Deps
+
+	schemaSplitHealEnabled bool
+	schemaHealBreaker      *heal.TargetBreaker
 
 	// emittedBacklog/emittedSplit are the emitted-gauge ledgers —
 	// tuples that stop being reported get DeleteLabelValues'd rather
@@ -82,20 +91,31 @@ type scyllaPodEvidence struct {
 	versions     map[float64]bool   // last coordinator schema-version set
 }
 
-// NewScyllaCompactionSchemaGuardCheck builds the guard — its only
-// state is the two emitted-gauge ledgers; the check is
-// detection-only and carries no heal state.
+// NewScyllaCompactionSchemaGuardCheck builds the guard and resolves
+// NODE_AUTOMATION_SCYLLA_SCHEMA_SPLIT_HEAL_ENABLED (opt-in default false).
 func NewScyllaCompactionSchemaGuardCheck(d *probefw.Deps) probefw.Check {
-	return &scyllaCompactionSchemaGuardCheck{Deps: d}
+	return &scyllaCompactionSchemaGuardCheck{
+		Deps:                   d,
+		schemaSplitHealEnabled: envx.Gate(EnvScyllaSchemaSplitHealEnabled, false),
+		schemaHealBreaker:      heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow),
+	}
 }
 
 const (
 	CheckNameScyllaCompactionSchemaGuard = "scylla-compaction-schema-guard"
 
+	// EnvScyllaSchemaSplitHealEnabled opts in to single-node schema-divergent
+	// Scylla StatefulSet pod UID-delete recovery when quorum holds (O2H-3).
+	EnvScyllaSchemaSplitHealEnabled = "NODE_AUTOMATION_SCYLLA_SCHEMA_SPLIT_HEAL_ENABLED"
+
 	// scylla-compaction-schema-guard knobs.
-	scyllaCompactionBacklogMax = 100
-	scyllaMetricsPort          = 9180
-	scyllaMetricsTimeout       = 8 * time.Second
+	scyllaCompactionBacklogMax    = 100
+	scyllaMetricsPort             = 9180
+	scyllaMetricsTimeout          = 8 * time.Second
+	scyllaSchemaHealCooldown      = 2 * time.Hour
+	scyllaSchemaHealBreakerLimit  = 2
+	scyllaSchemaHealBreakerWindow = 24 * time.Hour
+	scyllaSchemaHealEventReason   = "ScyllaSchemaDivergentPodDeleted"
 
 	// The per-pod metrics-scrape fan-out cap (Component 3 pool).
 	scyllaScrapeWorkers = 4
@@ -308,6 +328,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 
 	// cluster -> namespace -> distinct schema versions across members.
 	clusterVersions := map[string]map[string]map[float64]bool{}
+	clusterScrapeIncomplete := map[string]bool{}
 	var backlogRep, shardRep, overloadRep probefw.SweepReport
 	memberLive := map[string]bool{} // "ns/pod" still a scrape candidate — inconclusive keeps baselines + carry evidence
 	shardLive := map[string]bool{}  // "ns/pod" showing the skew THIS sweep (or carried) — the imbalance ledger's
@@ -351,18 +372,24 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	for j, pod := range members {
 		podKey := pod.Namespace + "/" + pod.Name
+		ck := pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		memberLive[podKey] = true
 		sc := scrapes[j]
 		if sc == nil {
 			// A dead metrics endpoint is inconclusive — the pod may
 			// be mid-restart; never read as healthy OR sick. Carry
 			// last sweep's evidence so the flap can't prune live
-			// series or reset first-seen windows.
+			// series or reset first-seen windows, and fail-closed on
+			// automated schema-split Pod deletion.
+			clusterScrapeIncomplete[ck] = true
 			log.Info("WARN: scylla pod metrics fetch failed — compaction/schema evidence inconclusive",
 				"pod", podKey)
 			p.carryScyllaPod(pod, podKey, &backlogRep, &shardRep,
 				&overloadRep, clusterVersions, shardLive)
 			continue
+		}
+		if len(sc.versions) == 0 {
+			clusterScrapeIncomplete[ck] = true
 		}
 		ev := scyllaPodEvidence{backlog: sc.backlog, versions: sc.versions}
 		if sc.backlog > scyllaCompactionBacklogMax {
@@ -393,7 +420,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		// restarted its counters, not evidence either way.
 		ev.overload = p.scyllaOverloadDelta(&overloadRep, pod, sc.overload)
 		p.carryLast[podKey] = ev
-		ck := pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
+		ck = pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		set := clusterVersions[ck]
 		if set == nil {
 			set = map[string]map[float64]bool{}
@@ -418,7 +445,28 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
+	podsByCluster := indexScyllaPodsByCluster(pods)
+	var stsErr error
+	var stsReplicasByName map[string]int
+	var stsByCluster map[string]map[string]int
+	stsLoaded := false
+	ensureSTS := func() bool {
+		if stsLoaded {
+			return stsErr == nil
+		}
+		stsLoaded = true
+		var stsList []appsv1.StatefulSet
+		stsList, stsErr = p.AllStatefulSets(ctx)
+		if stsErr != nil {
+			log.V(1).Info("scylla schema-split: list statefulsets failed (fail-closed)", "error", stsErr)
+			return false
+		}
+		stsReplicasByName, stsByCluster = buildScyllaSTSReplicaMaps(stsList)
+		return true
+	}
+
 	var splitRep probefw.SweepReport
+	var splitClusters []string
 	for ck, members := range clusterVersions {
 		distinct := map[float64]bool{}
 		for _, versions := range members {
@@ -427,6 +475,13 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 			}
 		}
 		if len(distinct) <= 1 {
+			if !clusterScrapeIncomplete[ck] && len(distinct) == 1 && ensureSTS() &&
+				scyllaClusterAllMembersHealthy(ck, podsByCluster[ck], members, stsReplicasByName, stsByCluster) {
+				if p.schemaHealBreaker != nil {
+					p.schemaHealBreaker.RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
+				}
+				heal.ResolvePolicy(ctx, p.Policy).RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
+			}
 			continue
 		}
 		ns, cluster, _ := strings.Cut(ck, "/")
@@ -437,6 +492,11 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 		slices.Sort(vs)
 		splitRep.Find(fmt.Sprintf("%s versions=[%s]", ck, strings.Join(vs, ",")))
+		splitClusters = append(splitClusters, ck)
+	}
+	if p.schemaSplitHealEnabled && len(splitClusters) > 0 {
+		slices.Sort(splitClusters)
+		p.maybeHealSingleDivergentSchemaPods(ctx, log, pods, splitClusters, clusterVersions, clusterScrapeIncomplete)
 	}
 
 	backlogRep.Close(&p.emittedBacklog, scyllaCompactionBacklogGauge.DeleteLabelValues)
@@ -449,4 +509,299 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		probefw.Section("schema splits: %s", splitRep.Sorted()),
 		probefw.Section("shard imbalance: %s", shardRep.Sorted()),
 		probefw.Section("overload stalls: %s", overloadRep.Sorted()))
+}
+
+func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
+	ctx context.Context,
+	log logr.Logger,
+	allPods []corev1.Pod,
+	splitClusters []string,
+	clusterVersions map[string]map[string]map[float64]bool,
+	clusterScrapeIncomplete map[string]bool,
+) {
+	if p.CS == nil {
+		return
+	}
+	stsList, stsErr := p.AllStatefulSets(ctx)
+	if stsErr != nil {
+		log.V(1).Info("skip scylla schema-split heal: list statefulsets failed", "error", stsErr)
+		return
+	}
+	stsReplicasByName, stsByCluster := buildScyllaSTSReplicaMaps(stsList)
+	podsByCluster := indexScyllaPodsByCluster(allPods)
+
+	if p.schemaHealBreaker == nil {
+		p.schemaHealBreaker = heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow)
+	}
+	now := p.Now()
+	pol := heal.ResolvePolicy(ctx, p.Policy)
+
+	for _, ck := range splitClusters {
+		if clusterScrapeIncomplete[ck] {
+			log.Info("skip scylla schema-split heal: Ready-pod metrics scrape failed or missing fresh schema reading (fail-closed)",
+				"cluster", ck)
+			continue
+		}
+		clusterPods := podsByCluster[ck]
+		members := clusterVersions[ck]
+		if len(clusterPods) == 0 || len(members) == 0 {
+			continue
+		}
+		incompleteReady := false
+		for podName, pod := range clusterPods {
+			if pod != nil && pod.DeletionTimestamp == nil &&
+				pod.Status.Phase == corev1.PodRunning && kube.PodReadyCond(pod) &&
+				len(members[podName]) == 0 {
+				incompleteReady = true
+				break
+			}
+		}
+		if incompleteReady {
+			log.Info("skip scylla schema-split heal: Ready pod missing fresh schema reading (fail-closed)",
+				"cluster", ck)
+			continue
+		}
+
+		// Compute desired cluster size (want) from StatefulSets, falling back
+		// to observed pods when tests omit the StatefulSet CR.
+		want := scyllaClusterDesiredReplicas(ck, clusterPods, stsReplicasByName, stsByCluster)
+		quorum := want/2 + 1
+		if want < 3 {
+			log.Info("skip scylla schema-split heal: cluster replicas < 3 cannot keep majority quorum",
+				"cluster", ck, "want", want)
+			continue
+		}
+
+		// Group pods with schema readings by canonical signature string.
+		sigPods := make(map[string][]*corev1.Pod)
+		for podName, verSet := range members {
+			if len(verSet) == 0 {
+				continue
+			}
+			pod := clusterPods[podName]
+			if pod == nil || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || !kube.PodReadyCond(pod) {
+				continue
+			}
+			sig := canonicalScyllaSchemaSig(verSet)
+			sigPods[sig] = append(sigPods[sig], pod)
+		}
+		if len(sigPods) <= 1 {
+			continue
+		}
+
+		// Require a single strict majority signature (no ties) and exactly 1 divergent pod.
+		var majSig string
+		majCount := 0
+		tie := false
+		for sig, list := range sigPods {
+			switch {
+			case len(list) > majCount:
+				majSig = sig
+				majCount = len(list)
+				tie = false
+			case len(list) == majCount:
+				tie = true
+			}
+		}
+		if tie || majCount == 0 {
+			log.Info("skip scylla schema-split heal: no unique schema majority",
+				"cluster", ck)
+			continue
+		}
+
+		var divergent []*corev1.Pod
+		for sig, list := range sigPods {
+			if sig == majSig {
+				continue
+			}
+			divergent = append(divergent, list...)
+		}
+		if len(divergent) != 1 {
+			log.Info("skip scylla schema-split heal: >=2 divergent pods detected (multi-node split guard)",
+				"cluster", ck, "divergentCount", len(divergent))
+			continue
+		}
+
+		divPod := divergent[0]
+		ctrl := metav1.GetControllerOf(divPod)
+		if ctrl == nil || ctrl.Kind != "StatefulSet" {
+			log.Info("skip scylla schema-split heal: divergent pod is not StatefulSet-owned",
+				"cluster", ck, "pod", divPod.Namespace+"/"+divPod.Name)
+			continue
+		}
+		if probefw.IsProtectedSystemNamespace(divPod.Namespace) || probefw.IsK0smotronHostedCPNamespace(divPod.Namespace) {
+			continue
+		}
+
+		// Require healthy remaining quorum on majority schema excluding divergent pod.
+		otherReady := majCount
+		if otherReady < quorum {
+			log.Info("skip scylla schema-split heal: remaining ready majority below quorum",
+				"cluster", ck, "otherReady", otherReady, "quorum", quorum, "want", want)
+			continue
+		}
+
+		localOK, localReason := p.schemaHealBreaker.TryAcquireTarget(CheckNameScyllaCompactionSchemaGuard, ck, now)
+		if !localOK {
+			log.Info("skip scylla schema-split heal: TargetBreaker open",
+				"cluster", ck, "reason", localReason)
+			continue
+		}
+		polOK, polReason := pol.TryAcquireTarget(CheckNameScyllaCompactionSchemaGuard, ck, now)
+		if !polOK {
+			p.schemaHealBreaker.Refund(CheckNameScyllaCompactionSchemaGuard, ck, now)
+			log.Info("skip scylla schema-split heal: policy TargetBreaker open",
+				"cluster", ck, "reason", polReason)
+			continue
+		}
+
+		deleted := p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+			Check:     CheckNameScyllaCompactionSchemaGuard,
+			TargetKey: ck,
+			Pod:       divPod,
+			Cooldown:  scyllaSchemaHealCooldown,
+			Now:       now,
+			Scope:     heal.ScopeAny,
+		})
+		if !deleted {
+			p.schemaHealBreaker.Refund(CheckNameScyllaCompactionSchemaGuard, ck, now)
+			pol.RefundTarget(CheckNameScyllaCompactionSchemaGuard, ck, now)
+			continue
+		}
+
+		if evErr := k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("scylla-schema-split-heal", divPod.Namespace+"/"+divPod.Name, now),
+			Namespace: divPod.Namespace,
+			Reason:    scyllaSchemaHealEventReason,
+			Note: fmt.Sprintf("UID-deleted single schema-divergent Scylla pod %s/%s (majority=%s, otherReady=%d >= quorum=%d/%d)",
+				divPod.Namespace, divPod.Name, majSig, otherReady, quorum, want),
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  divPod.Namespace,
+				Name:       divPod.Name,
+				UID:        divPod.UID,
+			},
+			ReportingInstance: p.Name,
+			Now:               now,
+		}); evErr != nil {
+			log.Info("WARN: scylla schema-split heal normal event failed (RBAC?)",
+				"pod", divPod.Namespace+"/"+divPod.Name, "error", evErr)
+		}
+	}
+}
+
+func canonicalScyllaSchemaSig(versions map[float64]bool) string {
+	vs := make([]string, 0, len(versions))
+	for v := range versions {
+		vs = append(vs, strconv.FormatFloat(v, 'f', -1, 64))
+	}
+	slices.Sort(vs)
+	return strings.Join(vs, ",")
+}
+
+func indexScyllaPodsByCluster(allPods []corev1.Pod) map[string]map[string]*corev1.Pod {
+	podsByCluster := make(map[string]map[string]*corev1.Pod)
+	for i := range allPods {
+		pod := &allPods[i]
+		cl := pod.Labels[scyllaClusterLabel]
+		if cl == "" {
+			continue
+		}
+		ck := pod.Namespace + "/" + cl
+		if podsByCluster[ck] == nil {
+			podsByCluster[ck] = make(map[string]*corev1.Pod)
+		}
+		podsByCluster[ck][pod.Name] = pod
+	}
+	return podsByCluster
+}
+
+func buildScyllaSTSReplicaMaps(stsList []appsv1.StatefulSet) (map[string]int, map[string]map[string]int) {
+	stsReplicasByName := make(map[string]int, len(stsList))
+	stsByCluster := make(map[string]map[string]int)
+	for i := range stsList {
+		sts := &stsList[i]
+		rep := 1
+		if sts.Spec.Replicas != nil {
+			rep = int(*sts.Spec.Replicas)
+		}
+		stsReplicasByName[sts.Namespace+"/"+sts.Name] = rep
+		if cl := sts.Labels[scyllaClusterLabel]; cl != "" {
+			ck := sts.Namespace + "/" + cl
+			if stsByCluster[ck] == nil {
+				stsByCluster[ck] = make(map[string]int)
+			}
+			stsByCluster[ck][sts.Namespace+"/"+sts.Name] = rep
+		}
+	}
+	return stsReplicasByName, stsByCluster
+}
+
+func scyllaClusterDesiredReplicas(
+	ck string,
+	clusterPods map[string]*corev1.Pod,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
+) int {
+	want := 0
+	countedSTS := make(map[string]bool)
+	for stsKey, r := range stsByCluster[ck] {
+		countedSTS[stsKey] = true
+		want += r
+	}
+	for _, pod := range clusterPods {
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "StatefulSet" {
+			stsKey := pod.Namespace + "/" + ctrl.Name
+			if !countedSTS[stsKey] {
+				if r, ok := stsReplicasByName[stsKey]; ok {
+					countedSTS[stsKey] = true
+					want += r
+				}
+			}
+		}
+	}
+	if want == 0 {
+		return len(clusterPods)
+	}
+	nonTerminating := 0
+	for _, pod := range clusterPods {
+		if pod != nil && pod.DeletionTimestamp == nil {
+			nonTerminating++
+		}
+	}
+	if want < nonTerminating {
+		want = nonTerminating
+	}
+	return want
+}
+
+// scyllaClusterAllMembersHealthy returns true only when every non-terminating
+// cluster pod is Running+Ready with a fresh schema version in members AND the
+// healthy count reaches the desired cluster size want.
+func scyllaClusterAllMembersHealthy(
+	ck string,
+	clusterPods map[string]*corev1.Pod,
+	members map[string]map[float64]bool,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
+) bool {
+	if len(clusterPods) == 0 {
+		return false
+	}
+	want := scyllaClusterDesiredReplicas(ck, clusterPods, stsReplicasByName, stsByCluster)
+	if want == 0 {
+		return false
+	}
+	healthy := 0
+	for podName, pod := range clusterPods {
+		if pod == nil || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning || !kube.PodReadyCond(pod) || len(members[podName]) == 0 {
+			return false
+		}
+		healthy++
+	}
+	return healthy == want
 }

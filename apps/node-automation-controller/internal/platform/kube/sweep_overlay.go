@@ -93,6 +93,9 @@ type SweepOverlay struct {
 	// census/map once", and between bumps every check shares the
 	// ONE cached view instead of re-copying the census per call.
 	podTombstoneGen uint64
+	// pvcTombstoneGen counts MarkPVCDeleted calls — generation key for
+	// AllPVCs tombstone filtering on sweepSnapshot.
+	pvcTombstoneGen uint64
 	// ownerDisrupt is the set of "<ns>/<kind>/<name>" workload
 	// identities that already spent their one-disruption slot this
 	// sweep. Presence IS the reservation — the overlay dies with

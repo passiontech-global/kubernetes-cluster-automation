@@ -27,21 +27,21 @@ import (
 )
 
 type typedMetaLister func(ctx context.Context, cs kubernetes.Interface, ns string,
-	opts metav1.ListOptions, apiVersion string) ([]metav1.PartialObjectMetadata, error)
+	opts metav1.ListOptions, apiVersion string, singlePage bool) ([]metav1.PartialObjectMetadata, error)
 
 func nsMetaLister[T any](kind string, page func(kubernetes.Interface, string) kube.PageFunc[T],
 	om func(*T) *metav1.ObjectMeta) typedMetaLister {
 	return func(ctx context.Context, cs kubernetes.Interface, ns string,
-		opts metav1.ListOptions, apiVersion string) ([]metav1.PartialObjectMetadata, error) {
-		return typedMetaList(ctx, opts, apiVersion, page(cs, ns), kind, om)
+		opts metav1.ListOptions, apiVersion string, singlePage bool) ([]metav1.PartialObjectMetadata, error) {
+		return typedMetaList(ctx, opts, apiVersion, page(cs, ns), kind, om, singlePage)
 	}
 }
 
 func clusterMetaLister[T any](kind string, page func(kubernetes.Interface) kube.PageFunc[T],
 	om func(*T) *metav1.ObjectMeta) typedMetaLister {
 	return func(ctx context.Context, cs kubernetes.Interface, _ string,
-		opts metav1.ListOptions, apiVersion string) ([]metav1.PartialObjectMetadata, error) {
-		return typedMetaList(ctx, opts, apiVersion, page(cs), kind, om)
+		opts metav1.ListOptions, apiVersion string, singlePage bool) ([]metav1.PartialObjectMetadata, error) {
+		return typedMetaList(ctx, opts, apiVersion, page(cs), kind, om, singlePage)
 	}
 }
 
@@ -137,12 +137,18 @@ func typedFallbackCovers(gvr schema.GroupVersionResource) bool {
 func listPartialViaTyped(ctx context.Context, cs kubernetes.Interface,
 	gvr schema.GroupVersionResource, namespace string,
 	opts metav1.ListOptions) ([]metav1.PartialObjectMetadata, error) {
+	return listPartialViaTypedMode(ctx, cs, gvr, namespace, opts, false)
+}
+
+func listPartialViaTypedMode(ctx context.Context, cs kubernetes.Interface,
+	gvr schema.GroupVersionResource, namespace string,
+	opts metav1.ListOptions, singlePage bool) ([]metav1.PartialObjectMetadata, error) {
 
 	lister, ok := typedMetaListers[gvr]
 	if !ok {
 		return nil, fmt.Errorf("typed fallback has no client for %s", gvr)
 	}
-	return lister(ctx, cs, namespace, opts, gvr.GroupVersion().String())
+	return lister(ctx, cs, namespace, opts, gvr.GroupVersion().String(), singlePage)
 }
 
 // typedMetaList runs one typed paged List and projects each item to
@@ -151,9 +157,19 @@ func listPartialViaTyped(ctx context.Context, cs kubernetes.Interface,
 // group/version plus the resource's kind.
 func typedMetaList[T any](ctx context.Context, opts metav1.ListOptions,
 	apiVersion string, page kube.PageFunc[T], kind string,
-	om func(*T) *metav1.ObjectMeta) ([]metav1.PartialObjectMetadata, error) {
+	om func(*T) *metav1.ObjectMeta, singlePage bool) ([]metav1.PartialObjectMetadata, error) {
 
-	items, err := kube.ListAll(ctx, opts, page)
+	var (
+		items []T
+		err   error
+	)
+	if singlePage {
+		var next string
+		items, next, err = page(ctx, kube.PageOpts(opts))
+		_ = next
+	} else {
+		items, err = kube.ListAll(ctx, opts, page)
+	}
 	if err != nil {
 		return nil, err
 	}

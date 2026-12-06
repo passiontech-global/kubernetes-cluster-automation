@@ -868,3 +868,69 @@ func TestSessionCachesPlugToIDCyclingNoRepagination(t *testing.T) {
 		}
 	})
 }
+
+func TestProvidersFailClosedOnAmbiguousAndUnknownPowerState(t *testing.T) {
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+	}))
+	defer authSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/compute/instances":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"_pagination": map[string]any{"totalPages": 1},
+				"data": []map[string]any{
+					{"instanceId": 100, "name": "dup-node", "status": "stopping"},
+					{"instanceId": 101, "name": "dup-node", "status": "running"},
+					{"instanceId": 102, "name": "uniq-err", "status": "error"},
+				},
+			})
+		case "/compute/instances/102":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"instanceId": 102, "name": "uniq-err", "status": "error"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	sess, err := ContaboSpec().Connect(t.Context(), map[string]string{
+		"api-url":       apiSrv.URL,
+		"auth-url":      authSrv.URL,
+		"client-id":     "cid",
+		"client-secret": "csec",
+		"username":      "u",
+		"password":      "p",
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// List returns PowerUnknown cleanly without failing.
+	outlets, err := sess.List(t.Context())
+	if err != nil || len(outlets) != 3 {
+		t.Fatalf("List = (%+v, %v)", outlets, err)
+	}
+	if outlets[0].Status != fencing.PowerUnknown || outlets[1].Status != fencing.PowerOn || outlets[2].Status != fencing.PowerUnknown {
+		t.Fatalf("unexpected outlet statuses: %+v", outlets)
+	}
+
+	// Ambiguous plug fails closed on both GetPowerStatus and SetPowerStatus.
+	if _, err := sess.GetPowerStatus(t.Context(), "dup-node"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error on GetPowerStatus, got %v", err)
+	}
+	if err := sess.SetPowerStatus(t.Context(), "dup-node", "off"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error on SetPowerStatus, got %v", err)
+	}
+
+	// Transitional/error state fails closed on GetPowerStatus (both uncached and cached ID paths).
+	if st, err := sess.GetPowerStatus(t.Context(), "uniq-err"); err == nil || st == fencing.PowerOn {
+		t.Fatalf("expected error on uncached unknown state, got (%q, %v)", st, err)
+	}
+	if st, err := sess.GetPowerStatus(t.Context(), "uniq-err"); err == nil || st == fencing.PowerOn {
+		t.Fatalf("expected error on cached unknown state, got (%q, %v)", st, err)
+	}
+}

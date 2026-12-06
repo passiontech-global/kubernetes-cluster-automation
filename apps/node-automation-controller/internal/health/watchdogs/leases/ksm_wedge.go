@@ -13,7 +13,6 @@ package leases
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +104,18 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 	}
 	wedgeLive := map[string]bool{}
 	scanLive := map[string]bool{}
+	// Memoize the single cluster-wide by-(pod) Prometheus error query across
+	// every KSM pod in this sweep that passes/misses its log tail check.
+	var promErrsByPod map[string]float64
+	var promErrsErr error
+	var promErrsLoaded bool
+	getPromErrs := func(ctx context.Context) (map[string]float64, error) {
+		if !promErrsLoaded {
+			promErrsByPod, promErrsErr = p.ksmReflectorErrorIncreasesByPod(ctx)
+			promErrsLoaded = true
+		}
+		return promErrsByPod, promErrsErr
+	}
 	for i := range pods {
 		pod := &pods[i]
 		if !isKSMPod(pod) || pod.DeletionTimestamp != nil ||
@@ -125,6 +136,7 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 				Obj:    pod,
 				Action: "stamp-ksm-wedge",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.CS.CoreV1().Pods(pod.Namespace).Patch(pctx,
 					pod.Name, types.MergePatchType, data,
@@ -136,7 +148,7 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 			}
 			return err
 		}
-		reason, err := p.ksmWedgeReason(ctx, pod)
+		reason, err := p.ksmWedgeReasonWithProm(ctx, pod, getPromErrs)
 		if err != nil {
 			// Inconclusive, not clean — a broken log/metrics read
 			// must not read as "no wedge": keep the first-seen
@@ -228,6 +240,12 @@ func isKSMPod(pod *corev1.Pod) bool {
 // BOTH channels failed — inconclusive.
 func (p *controllerLeaseGuardCheck) ksmWedgeReason(ctx context.Context,
 	pod *corev1.Pod) (string, error) {
+	return p.ksmWedgeReasonWithProm(ctx, pod, p.ksmReflectorErrorIncreasesByPod)
+}
+
+func (p *controllerLeaseGuardCheck) ksmWedgeReasonWithProm(ctx context.Context,
+	pod *corev1.Pod,
+	getPromErrs func(context.Context) (map[string]float64, error)) (string, error) {
 
 	probe := p.ksmLogProbe
 	if probe == nil {
@@ -256,14 +274,14 @@ func (p *controllerLeaseGuardCheck) ksmWedgeReason(ctx context.Context,
 	if reason != "" {
 		return reason, nil
 	}
-	errs, err := p.ksmReflectorErrorIncrease(ctx, pod)
+	byPod, err := getPromErrs(ctx)
 	if err != nil {
 		if logErr != nil {
 			return "", fmt.Errorf("log tail: %w (prometheus: %w)", logErr, err)
 		}
 		return "", fmt.Errorf("prometheus: %w", err)
 	}
-	if errs >= ksmReflectorErrorMinIncrease {
+	if byPod[pod.Name] >= ksmReflectorErrorMinIncrease {
 		return leaseReasonKSMReflectorErrors, nil
 	}
 	if logErr != nil {
@@ -310,35 +328,32 @@ func ksmLogTailWedge(ctx context.Context, cs kubernetes.Interface,
 	return reason, newest, streamNewest, nil
 }
 
-// ksmReflectorErrorIncrease is the metrics half of the wedge OR: KSM
-// exports per-resource list/watch counters labelled result="error" —
-// a wedged stream shows a continuous increase. The caller applies
-// ksmReflectorErrorMinIncrease as the wedge floor: an increase below
-// it is routine retry noise, not wedge evidence. A missing series is
-// clean; a query failure is inconclusive.
-func (p *controllerLeaseGuardCheck) ksmReflectorErrorIncrease(
-	ctx context.Context, pod *corev1.Pod) (float64, error) {
+const ksmReflectorErrorsByPodQuery = `(sum by (pod) (increase(kube_state_metrics_list_total{result="error"}[10m])) or (sum by (pod) (increase(kube_state_metrics_watch_total{result="error"}[10m])) * 0)) + (sum by (pod) (increase(kube_state_metrics_watch_total{result="error"}[10m])) or (sum by (pod) (increase(kube_state_metrics_list_total{result="error"}[10m])) * 0))`
 
-	// Each side defaults to vector(0): bare `sum + sum` yields an
-	// EMPTY vector when only one of the two error counters exists
-	// (PromQL arithmetic drops absent operands) — e.g. a wedge that
-	// only ever produced watch errors would sum to nothing and the
-	// signal would never fire.
-	q := fmt.Sprintf(
-		`(sum(increase(kube_state_metrics_list_total{result="error",pod=%s}[10m])) or vector(0)) + (sum(increase(kube_state_metrics_watch_total{result="error",pod=%s}[10m])) or vector(0))`,
-		strconv.Quote(pod.Name), strconv.Quote(pod.Name))
+// ksmReflectorErrorIncreasesByPod fetches the batched per-pod reflector error
+// increases for all KSM pods in one PromQL query: KSM exports per-resource
+// list/watch counters labelled result="error" — a wedged stream shows a
+// continuous increase. The caller applies ksmReflectorErrorMinIncrease as the
+// wedge floor. A missing series is clean; a query failure is inconclusive.
+func (p *controllerLeaseGuardCheck) ksmReflectorErrorIncreasesByPod(
+	ctx context.Context) (map[string]float64, error) {
+
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "ksm_reflector_err", Query: q}},
+		Queries: []probefw.PromSweepQuery{{Name: "ksm_reflector_err", Query: ksmReflectorErrorsByPodQuery}},
 	})
 	if sw.Unconfigured {
-		return 0, nil
+		return nil, nil
 	}
 	if !sw.OK() {
-		return 0, sw.Err
+		return nil, sw.Err
 	}
-	total := 0.0
+	out := map[string]float64{}
 	for _, s := range sw.At(0).Samples {
-		total += s.Value
+		podName := s.Pod()
+		if podName == "" {
+			continue
+		}
+		out[podName] += s.Value
 	}
-	return total, nil
+	return out, nil
 }

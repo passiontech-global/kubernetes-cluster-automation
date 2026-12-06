@@ -162,7 +162,7 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 		return
 	}
 	if !deleted {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		log.Info("DEFER: connect pod delete refused (hold/disruption reservation)",
 			"pod", pod.Namespace+"/"+pod.Name)
 		return
@@ -204,48 +204,64 @@ func (n *externalSecretNudge) scanConnectSyncPods(ctx context.Context,
 	// census must not reset live heal clocks.
 	live := map[string]bool{}
 	listedOK := map[string]bool{}
-	for _, ns := range esConnectNamespaces {
-		pods, err := kube.ListAll(ctx,
-			metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize},
-			kube.Pods(n.cs, ns))
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				// A 404 namespace is VERIFIED gone — its pods are
-				// gone with it, so the prune below must clear this
-				// namespace's syncDegradedSince entries instead of
-				// keeping them as "unverifiable" forever.
-				listedOK[ns] = true
-			} else {
-				metrics.IncError(n.queue)
-				log.Error(err, "connect pod list failed", "namespace", ns)
-			}
-			continue
+	visitConnectPod := func(ns string, p *corev1.Pod) {
+		key := ns + "/" + p.Name
+		live[key] = true
+		if p.DeletionTimestamp != nil ||
+			p.Status.Phase != corev1.PodRunning ||
+			!strings.HasPrefix(p.Name, esConnectPodPrefix) {
+			n.syncDegradedSince.Forget(key)
+			return
 		}
-		listedOK[ns] = true
-		for i := range pods {
-			p := &pods[i]
-			key := ns + "/" + p.Name
-			live[key] = true
-			if p.DeletionTimestamp != nil ||
-				p.Status.Phase != corev1.PodRunning ||
-				!strings.HasPrefix(p.Name, esConnectPodPrefix) {
-				n.syncDegradedSince.Forget(key)
+		if oldest == nil ||
+			p.CreationTimestamp.Time.Before(oldest.CreationTimestamp.Time) {
+			oldest = p
+		}
+		if why, bad := connectSyncDegraded(p, now); bad {
+			degraded[key] = p
+			n.syncDegradedSince.Observe(key, now)
+			if since, ok := n.syncDegradedSince.Seen(key, now); ok {
+				log.Info("connect-sync degraded",
+					"pod", key, "why", why,
+					"degradedFor", since.Truncate(time.Minute))
+			}
+		} else {
+			n.syncDegradedSince.Forget(key)
+		}
+	}
+	if warmPods, warm := n.census.WarmPods(); warm {
+		wantNS := make(map[string]bool, len(esConnectNamespaces))
+		for _, ns := range esConnectNamespaces {
+			wantNS[ns] = true
+			listedOK[ns] = true
+		}
+		for i := range warmPods {
+			p := &warmPods[i]
+			if wantNS[p.Namespace] {
+				visitConnectPod(p.Namespace, p)
+			}
+		}
+	} else {
+		for _, ns := range esConnectNamespaces {
+			pods, err := kube.ListAll(ctx,
+				metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize},
+				kube.Pods(n.cs, ns))
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					// A 404 namespace is VERIFIED gone — its pods are
+					// gone with it, so the prune below must clear this
+					// namespace's syncDegradedSince entries instead of
+					// keeping them as "unverifiable" forever.
+					listedOK[ns] = true
+				} else {
+					metrics.IncError(n.queue)
+					log.Error(err, "connect pod list failed", "namespace", ns)
+				}
 				continue
 			}
-			if oldest == nil ||
-				p.CreationTimestamp.Time.Before(oldest.CreationTimestamp.Time) {
-				oldest = p
-			}
-			if why, bad := connectSyncDegraded(p, now); bad {
-				degraded[key] = p
-				n.syncDegradedSince.Observe(key, now)
-				if since, ok := n.syncDegradedSince.Seen(key, now); ok {
-					log.Info("connect-sync degraded",
-						"pod", key, "why", why,
-						"degradedFor", since.Truncate(time.Minute))
-				}
-			} else {
-				n.syncDegradedSince.Forget(key)
+			listedOK[ns] = true
+			for i := range pods {
+				visitConnectPod(ns, &pods[i])
 			}
 		}
 	}

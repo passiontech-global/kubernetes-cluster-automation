@@ -5,9 +5,9 @@ package hostconfig
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -16,6 +16,31 @@ import (
 )
 
 const nebulaReloadCooldown = 15 * time.Minute
+
+// writeStagedTempFile writes data into a temporary file under dir with mode
+// permissions and returns the created file's host path. Callers own cleanup.
+func writeStagedTempFile(dir, pattern string, data []byte, mode os.FileMode) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	hostPath := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(hostPath)
+		return "", err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(hostPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(hostPath)
+		return "", err
+	}
+	return hostPath, nil
+}
 
 func fileSHA256Hex(path string) string {
 	b, err := os.ReadFile(path)
@@ -103,10 +128,6 @@ func (c *cyc) groupNebula() {
 	hostCert, certOK := certFile("nebula-" + t.MeshName + ".crt")
 
 	var certChanged, cfgChanged bool
-	if caCert != "" {
-		ch, _ := r.writeManaged("/etc/nebula/"+net+"/ca.crt", []byte(caCert), 0o644)
-		certChanged = certChanged || ch
-	}
 	// keypair on node when missing (key never leaves the node).
 	keyPath := "/etc/nebula/" + net + "/host.key"
 	if !r.fileExists(keyPath) {
@@ -116,10 +137,7 @@ func (c *cyc) groupNebula() {
 				"key", keyPath, "error", err)
 		}
 	}
-	if certOK {
-		ch, _ := r.writeManaged("/etc/nebula/"+net+"/host.crt", []byte(hostCert), 0o644)
-		certChanged = certChanged || ch
-	} else {
+	if !certOK {
 		c.err("T5b: signed cert not in vars CM — nebula will not start",
 			"cert", "nebula-"+t.MeshName+".crt")
 	}
@@ -131,42 +149,57 @@ func (c *cyc) groupNebula() {
 		return
 	}
 	if certOK {
-		// Validate rendered config via `nebula -test` on a temp file in the
-		// live host directory BEFORE overwriting /etc/nebula/<net>/config.yaml,
-		// so an invalid config never replaces a working one on disk.
+		// Stage CA cert, host cert, and rendered config to temporary paths
+		// in the live host directory and run `nebula -test` against the
+		// staged cert references BEFORE promoting live ca.crt, host.crt, or
+		// config.yaml, so an invalid cert or config never replaces live files.
 		liveDir := r.hp("/etc/nebula/" + net)
-		tmpFile, tmpErr := os.CreateTemp(liveDir, ".config.yaml.tmp-*")
+		testCfgStr := string(rendered)
+		if caCert != "" {
+			tmpCAHost, tmpErr := writeStagedTempFile(liveDir, ".ca.crt.tmp-*", []byte(caCert), 0o644)
+			if tmpErr != nil {
+				c.err("T5b: create temp nebula CA cert for -test",
+					"dir", "/etc/nebula/"+net, "error", tmpErr)
+				return
+			}
+			defer func() { _ = os.Remove(tmpCAHost) }()
+			tmpCATarget := "/etc/nebula/" + net + "/" + filepath.Base(tmpCAHost)
+			testCfgStr = strings.ReplaceAll(testCfgStr,
+				"ca: /etc/nebula/"+net+"/ca.crt", "ca: "+tmpCATarget)
+		}
+		tmpCertHost, tmpErr := writeStagedTempFile(liveDir, ".host.crt.tmp-*", []byte(hostCert), 0o644)
+		if tmpErr != nil {
+			c.err("T5b: create temp nebula host cert for -test",
+				"dir", "/etc/nebula/"+net, "error", tmpErr)
+			return
+		}
+		defer func() { _ = os.Remove(tmpCertHost) }()
+		tmpCertTarget := "/etc/nebula/" + net + "/" + filepath.Base(tmpCertHost)
+		testCfgStr = strings.ReplaceAll(testCfgStr,
+			"cert: /etc/nebula/"+net+"/host.crt", "cert: "+tmpCertTarget)
+
+		tmpCfgHost, tmpErr := writeStagedTempFile(liveDir, ".config.yaml.tmp-*", []byte(testCfgStr), 0o644)
 		if tmpErr != nil {
 			c.err("T5b: create temp nebula config for -test",
 				"dir", "/etc/nebula/"+net, "error", tmpErr)
 			return
 		}
-		tmpHostPath := tmpFile.Name()
-		defer func() { _ = os.Remove(tmpHostPath) }()
-		if _, werr := tmpFile.Write(rendered); werr != nil {
-			_ = tmpFile.Close()
-			c.err("T5b: write temp nebula config for -test",
-				"config", tmpHostPath, "error", werr)
-			return
-		}
-		if cerr := tmpFile.Chmod(0o644); cerr != nil {
-			_ = tmpFile.Close()
-			c.err("T5b: chmod temp nebula config for -test",
-				"config", tmpHostPath, "error", cerr)
-			return
-		}
-		if cerr := tmpFile.Close(); cerr != nil {
-			c.err("T5b: close temp nebula config for -test",
-				"config", tmpHostPath, "error", cerr)
-			return
-		}
-		tmpTargetPath := "/etc/nebula/" + net + "/" + filepath.Base(tmpHostPath)
-		if out, terr := r.run(ctx, "nebula", "-config", tmpTargetPath, "-test"); terr != nil {
+		defer func() { _ = os.Remove(tmpCfgHost) }()
+		tmpCfgTarget := "/etc/nebula/" + net + "/" + filepath.Base(tmpCfgHost)
+		if out, terr := r.run(ctx, "nebula", "-config", tmpCfgTarget, "-test"); terr != nil {
 			c.err("T5b: nebula -test failed — not writing config or starting/reloading",
 				"config", "/etc/nebula/"+net+"/config.yaml", "unit", unit,
 				"out", out, "error", terr)
 			return
 		}
+	}
+	if caCert != "" {
+		ch, _ := r.writeManaged("/etc/nebula/"+net+"/ca.crt", []byte(caCert), 0o644)
+		certChanged = certChanged || ch
+	}
+	if certOK {
+		ch, _ := r.writeManaged("/etc/nebula/"+net+"/host.crt", []byte(hostCert), 0o644)
+		certChanged = certChanged || ch
 	}
 	oldCfg, _ := os.ReadFile(r.hp("/etc/nebula/" + net + "/config.yaml"))
 	ch, _ := r.writeManaged("/etc/nebula/"+net+"/config.yaml", rendered, 0o644)
@@ -392,11 +425,11 @@ func (c *cyc) nebulaNeedsRestart(old, new []byte) bool {
 	}
 	ot := strip(sub(oldV, "tun"))
 	nt := strip(sub(newV, "tun"))
-	return fmt.Sprint(ot) != fmt.Sprint(nt)
+	return !reflect.DeepEqual(ot, nt)
 }
 
 func deepEqJ(a, b any) bool {
-	return fmt.Sprintf("%#v", topologyPlain(a)) == fmt.Sprintf("%#v", topologyPlain(b))
+	return reflect.DeepEqual(topologyPlain(a), topologyPlain(b))
 }
 
 func (c *cyc) tablePub() string {

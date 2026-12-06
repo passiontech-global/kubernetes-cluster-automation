@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -55,6 +56,7 @@ func readWedgedInitIdentity(stateDir, id string) (int, string) {
 
 func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 	ctx context.Context,
+	ce *wdeps.CycleEnv,
 	entries []os.DirEntry,
 	pids []int,
 	liveDirs, sbDirs, shimIDs map[string]bool,
@@ -114,8 +116,12 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 							id, cerr))
 						continue
 					}
-					dead = true
-				} else if !sandboxTypeRe.Match(cfg) {
+					c.d.State.AppendLog(fmt.Sprintf(
+						"suspect: ctr task %.12s config.json missing while init pid=%d live — skipped (fail closed)",
+						id, ipid))
+					continue
+				}
+				if !sandboxTypeRe.Match(cfg) {
 					dead = true
 					liveInitPID = ipid
 				}
@@ -157,12 +163,13 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 				c.d.Cfg.Ctr.MaxTaskClean))
 			break
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, ce) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"cleanup: ctr-tasks wedged task cleanup %.12s held — cluster maintenance in progress",
 				id))
 			break
 		}
+		initKillFailed := false
 		if pidData, err := os.ReadFile(filepath.Join(d, "init.pid")); err != nil && !os.IsNotExist(err) {
 			taskReadErr = true
 			c.d.State.AppendLog(fmt.Sprintf(
@@ -183,24 +190,35 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 						comm, startTime, ok := c.d.Proc.Identity(pid)
 						switch {
 						case !ok:
+							if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+								taskReadErr = true
+							}
 							c.d.State.AppendLog(fmt.Sprintf(
 								"suspect: init pid=%d of %.12s stat unreadable — kill refused",
 								pid, id))
+							initKillFailed = true
 						case wantPID > 0 && wantStart != "" && (pid != wantPID || startTime != wantStart):
 							c.d.State.AppendLog(fmt.Sprintf(
 								"suspect: init pid=%d starttime=%s of %.12s changed from pid=%d starttime=%s — kill refused (recycled pid?)",
 								pid, startTime, id, wantPID, wantStart))
 						default:
-							c.d.State.AppendLog(fmt.Sprintf(
-								"ACTION: kill -9 init %d of %.12s - log.json missing", pid, id))
 							if err := c.d.KillPIDVerified(pid, syscall.SIGKILL, comm, startTime); err != nil {
+								if !errors.Is(err, syscall.ESRCH) && !procfs.IsGone(err) {
+									c.d.State.AppendLog(fmt.Sprintf(
+										"suspect: kill init %d of %.12s failed: %v — skip rm", pid, id, err))
+									initKillFailed = true
+								}
+							} else {
 								c.d.State.AppendLog(fmt.Sprintf(
-									"suspect: kill init %d of %.12s failed: %v", pid, id, err))
+									"ACTION: kill -9 init %d of %.12s - log.json missing", pid, id))
 							}
 						}
 					}
 				}
 			}
+		}
+		if initKillFailed {
+			continue
 		}
 		if !killableBuilt {
 			killableBuilt = true
@@ -276,7 +294,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 					c.d.Cfg.Ctr.MaxTaskClean))
 				break
 			}
-			if c.d.HoldLocalAction(ctx) {
+			if c.d.CycleHoldLocalAction(ctx, ce) {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"cleanup: ctr-tasks orphan sandbox cleanup %.12s held — cluster maintenance in progress",
 					id))
@@ -309,14 +327,37 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 	return taskReadErr
 }
 
+// mountinfoReadable reports whether mountinfoFile exists and parses at least
+// one real mount entry, so lazyUnmountRootfs never treats a missing/empty
+// mountinfo as proof that rootfs is unmounted.
+func mountinfoReadable(mountinfoFile string) bool {
+	if mountinfoFile == "" {
+		return false
+	}
+	miBytes, err := os.ReadFile(mountinfoFile)
+	if err != nil {
+		return false
+	}
+	entries, _ := wdeps.ParseMountinfo(miBytes)
+	for _, ent := range entries {
+		if ent.HasMount {
+			return true
+		}
+	}
+	return false
+}
+
 // lazyUnmountRootfs lazily unmounts <d>/rootfs in the HOST mount
-// namespace when it exists. Returns false if the rootfs exists and
-// could not be verified/unmounted so os.RemoveAll never deletes into a
-// still-mounted filesystem.
+// namespace when it exists and is still mounted. Returns false if the
+// rootfs exists and could not be verified/unmounted so os.RemoveAll
+// never deletes into a still-mounted filesystem.
 func (c *CtrTasksCheck) lazyUnmountRootfs(ctx context.Context, d, id string) bool {
 	rootfs := filepath.Join(d, "rootfs")
 	if _, err := os.Stat(rootfs); err != nil {
 		return os.IsNotExist(err)
+	}
+	if mountinfoReadable(c.d.Cfg.MountinfoFile) && !hasMountOrSubmount(rootfs, c.d.Cfg.MountinfoFile) {
+		return true
 	}
 	host := fsx.HostSidePath(rootfs)
 	out, err := c.d.LazyUmount(ctx, host)

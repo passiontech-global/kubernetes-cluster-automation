@@ -37,9 +37,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -270,7 +272,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 				"node", nodeName, "reason", reason)
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameIstioAmbientEnvoyGuard, TargetKey: nodeName, Pod: cniPod, Cooldown: istioAmbientHealCooldown, Now: now}) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameIstioAmbientEnvoyGuard, TargetKey: nodeName, Pod: cniPod, Cooldown: istioAmbientHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			healed++
 			log.Info("ACTION: bounced istio-cni-node pod after sustained ambient probe drops",
 				"node", nodeName, "pod", cniPod.Namespace+"/"+cniPod.Name)
@@ -396,6 +398,15 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 }
 
 func istioAmbientIsCNINodePod(p *corev1.Pod) bool {
+	switch p.Namespace {
+	case "istio-system", "kube-system", "istio-cni":
+	default:
+		return false
+	}
+	ctrl := metav1.GetControllerOf(p)
+	if ctrl == nil || ctrl.Kind != "DaemonSet" {
+		return false
+	}
 	return p.Name == "istio-cni-node" ||
 		strings.HasPrefix(p.Name, "istio-cni-node-") ||
 		p.Labels["app"] == "istio-cni-node" ||

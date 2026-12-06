@@ -39,6 +39,7 @@ import (
 type GuardCheck struct {
 	d                 *cdeps.Deps
 	qt                quorumTracker
+	lt                learnerTracker
 	haMu              sync.Mutex
 	leaderDeferCycles int
 }
@@ -113,6 +114,9 @@ func (c *GuardCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "corrupt_alarm").Inc()
 		return
 	}
+	if aerr == nil && !c.corruptBlocked() && !nospace {
+		c.maybeRemoveDeadLearner(ctx, st)
+	}
 
 	var reason string
 	switch {
@@ -143,6 +147,14 @@ func (c *GuardCheck) Run(ctx context.Context) {
 			reason, int(c.d.Cfg.EtcdGuard.MinRun.Minutes())),
 			c.d.Cfg.SuspectLogCadence)
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "cooldown").Inc()
+		return
+	}
+	if c.d.HoldEmergencyHeal(ctx) {
+		c.d.State.SuspectLog(cdeps.CheckEtcd+"-hold", fmt.Sprintf(
+			"suspect: etcdguard %s — cluster maintenance in progress — holding emergency rescue",
+			reason), c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "maint_hold").Inc()
+		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "maint_hold").Inc()
 		return
 	}
 	if nospace && !c.waitNospaceHAStagger(ctx, st) {
@@ -271,6 +283,15 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 			st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragCooldown),
 			c.d.Cfg.SuspectLogCadence)
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "frag_cooldown").Inc()
+		return
+	}
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.SuspectLog(cdeps.CheckEtcd+"-frag-hold", fmt.Sprintf(
+			"suspect: etcdguard frag defrag (db_size=%dMiB in_use=%dMiB frag_ratio=%.2f) — cluster maintenance in progress — holding defrag",
+			st.dbSize>>20, st.dbUse>>20, fragRatio),
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckEtcd, "frag_maint_hold").Inc()
+		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "maint_hold").Inc()
 		return
 	}
 

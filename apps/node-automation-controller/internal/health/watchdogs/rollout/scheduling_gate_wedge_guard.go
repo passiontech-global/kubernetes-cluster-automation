@@ -174,6 +174,10 @@ func healSchedulingGateOptedInPods(ctx context.Context, d *probefw.Deps, log log
 			continue
 		}
 
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			continue
+		}
 		podKey := pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameSchedulingGateWedgeGuard, podKey)
 		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: schedulingGateHealCooldown, Now: now})
@@ -211,6 +215,7 @@ func healSchedulingGateOptedInPods(ctx context.Context, d *probefw.Deps, log log
 			Action:        "clear-pod-scheduling-gates",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        d.Policy,
 		}, func(ctx context.Context) error {
 			_, perr := d.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return perr

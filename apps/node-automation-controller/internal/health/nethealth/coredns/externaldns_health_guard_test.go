@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -390,6 +391,56 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		probetest.FreezeNow(p, base.Add(5*time.Minute))
 		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("expected clean Pass on stale already-scanned log line, got %+v", res)
+		}
+	})
+
+	t.Run("prom_error_carries_active_sync_stalled_gauge", func(t *testing.T) {
+		extDNSUnhealthyGauge.Reset()
+		t.Cleanup(extDNSUnhealthyGauge.Reset)
+
+		var failProm atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failProm.Load() {
+				http.Error(w, "prom down", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "last_sync_timestamp_seconds") {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"external-dns","pod":"external-dns-1"},"value":[1700000000,"1900"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		pod := makeReadyPod("external-dns", "external-dns-1")
+		cs := fake.NewSimpleClientset(pod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) { return "", nil }
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		probetest.FreezeNow(p, base)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 1 expected sync_stalled FAIL")
+		}
+		if m := probetest.FindMetric(t, "node_automation_externaldns_unhealthy", map[string]string{
+			"namespace": "external-dns", "workload": "external-dns-rs", "reason": extDNSReasonSyncStalled,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 1 expected sync_stalled gauge=1, got %v", m)
+		}
+
+		failProm.Store(true)
+		probetest.FreezeNow(p, base.Add(2*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 2 expected carried sync_stalled failure on Prom error")
+		}
+		if m := probetest.FindMetric(t, "node_automation_externaldns_unhealthy", map[string]string{
+			"namespace": "external-dns", "workload": "external-dns-rs", "reason": extDNSReasonSyncStalled,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("Prom outage must carry active sync_stalled gauge=1, got %v", m)
 		}
 	})
 }

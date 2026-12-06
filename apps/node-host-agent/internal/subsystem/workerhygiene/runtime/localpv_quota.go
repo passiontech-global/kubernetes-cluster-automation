@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -129,30 +128,28 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 	if !anyPressured {
 		return true
 	}
-	pvs, err := c.d.Cfg.Client.CoreV1().PersistentVolumes().
-		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	pvs, err := c.d.CyclePVs(ctx, e)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: localpv-quota PV list failed: %v — quota scan inconclusive", err))
 		return true
 	}
 	pvCap := map[string]int64{}
-	for _, pv := range pvs.Items {
+	for _, pv := range pvs {
 		if q, ok := pv.Spec.Capacity[corev1.ResourceStorage]; ok {
 			pvCap[pv.Name] = q.Value()
 		}
 	}
 	// claim->pod map: pod.Spec.Volumes[].PersistentVolumeClaim —
 	// resolve each claim to its PV name via a cluster-wide PVC list.
-	pvcs, err := c.d.Cfg.Client.CoreV1().PersistentVolumeClaims("").
-		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	pvcs, err := c.d.CyclePVCs(ctx, e)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: localpv-quota PVC list failed: %v — quota scan inconclusive", err))
 		return true
 	}
 	claimPV := map[string]string{} // "<ns>/<claim>" -> volumeName
-	for _, pvc := range pvcs.Items {
+	for _, pvc := range pvcs {
 		claimPV[pvc.Namespace+"/"+pvc.Name] = pvc.Spec.VolumeName
 	}
 	podByPV := map[string]*corev1.Pod{}

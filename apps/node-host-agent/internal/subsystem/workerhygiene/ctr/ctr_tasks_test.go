@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -34,10 +35,64 @@ func seedHostRootShim(t *testing.T, e *env, pid int) {
 
 // --- check 6: ctr-tasks (31) ---
 
+// installRealisticUmountStub replaces HostExec with a realistic umount handler:
+// `umount -l <target>` succeeds (and drops the line from MountinfoFile) ONLY when
+// <target> is currently mounted in MountinfoFile; otherwise it returns exit status 32
+// ("not mounted") matching real util-linux umount.
+func installRealisticUmountStub(t *testing.T, e *env) {
+	t.Helper()
+	runCmd := func(_ context.Context, argv []string) (string, error) {
+		e.SDCmds = append(e.SDCmds, argv)
+		if len(argv) >= 3 && argv[0] == "umount" && argv[1] == "-l" {
+			target := filepath.Clean(argv[2])
+			data, err := os.ReadFile(e.H.Cfg.MountinfoFile)
+			if err != nil {
+				return "", err
+			}
+			var kept []string
+			found := false
+			for _, ln := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+				if ln == "" {
+					continue
+				}
+				fields := strings.Fields(ln)
+				if len(fields) >= 5 && filepath.Clean(fields[4]) == target {
+					found = true
+					continue
+				}
+				kept = append(kept, ln)
+			}
+			if !found {
+				return fmt.Sprintf("umount: %s: not mounted\n", target), errors.New("exit status 32")
+			}
+			body := ""
+			if len(kept) > 0 {
+				body = strings.Join(kept, "\n") + "\n"
+			}
+			if werr := os.WriteFile(e.H.Cfg.MountinfoFile, []byte(body), 0o644); werr != nil {
+				return "", werr
+			}
+			return "", nil
+		}
+		joined := strings.Join(argv, " ")
+		if reply, ok := e.SDReply.Lookup(joined); ok {
+			return reply, nil
+		}
+		return "", syscall.ENOENT
+	}
+	e.H.Cfg.HostExec = hostexec.New(hostexec.Config{
+		HostRoot:       "/",
+		RunCmd:         runCmd,
+		RunCmdCombined: runCmd,
+	})
+}
+
 // TestCtrTasksUmountsRootfsBeforeRemove: a wedged task
 // bundle whose rootfs is still a mount must be lazily unmounted in
 // the HOST mount namespace BEFORE the dir removal — RemoveAll would
-// hit EBUSY and leak the mountpoint into the mountinfo table.
+// hit EBUSY and leak the mountpoint into the mountinfo table. Conversely,
+// an already-unmounted rootfs dir (absent from mountinfo) must skip
+// LazyUmount so real umount's exit-32 does not wedge cleanup forever.
 func TestCtrTasksUmountsRootfsBeforeRemove(t *testing.T) {
 	e := fixture(t)
 	dir := filepath.Join(e.CtrDir, "ef0ce17"+strings.Repeat("f", 57))
@@ -46,7 +101,11 @@ func TestCtrTasksUmountsRootfsBeforeRemove(t *testing.T) {
 	wdepstest.WriteFile(t, filepath.Join(dir, "log.json"), "{}\n")
 	// The still-mounted rootfs — contents on the leaked mount.
 	wdepstest.WriteFile(t, filepath.Join(dir, "rootfs", "bin", "sh"), "#!/bin/sh\n")
-	e.SDReply.Set("umount", "")
+	writeMountinfo(t, e, []string{
+		"1 1 0:1 / / rw - ext4 /dev/vda1 rw\n",
+		miLine(filepath.Join(dir, "rootfs")),
+	})
+	installRealisticUmountStub(t, e)
 
 	e.H.Cycle(context.Background()) // marker only
 	if e.SDRan("umount") {
@@ -70,17 +129,30 @@ func TestCtrTasksUmountsRootfsBeforeRemove(t *testing.T) {
 	wdepstest.WriteFile(t, filepath.Join(dir2, "init.pid"), "77778")
 	wdepstest.WriteFile(t, filepath.Join(dir2, "config.json"), `{"annotations":{}}`)
 	wdepstest.WriteFile(t, filepath.Join(dir2, "log.json"), "{}\n")
+	// Already-unmounted dir3 WITH an empty rootfs dir on disk (absent from mountinfo):
+	// calling umount -l here would return exit 32; hasMountOrSubmount must skip umount
+	// so RemoveAll cleans dir3 cleanly instead of wedging forever.
+	dir3 := filepath.Join(e.CtrDir, "deadbeef"+strings.Repeat("1", 56))
+	wdepstest.WriteFile(t, filepath.Join(dir3, "init.pid"), "77779")
+	wdepstest.WriteFile(t, filepath.Join(dir3, "config.json"), `{"annotations":{}}`)
+	wdepstest.WriteFile(t, filepath.Join(dir3, "log.json"), "{}\n")
+	if err := os.MkdirAll(filepath.Join(dir3, "rootfs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	e.H.Cycle(context.Background())
 	e.Now = e.Now.Add(6 * time.Minute)
-	n := 0
-	for _, c := range e.SDCmds {
-		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "umount") && strings.Contains(joined, dir2) {
-			n++
+	e.H.Cycle(context.Background())
+	for _, targetDir := range []string{dir2, dir3} {
+		if _, err := os.Stat(targetDir); !os.IsNotExist(err) {
+			t.Fatalf("already-unmounted wedged dir %s was not removed (exit-32 wedge?): %v", targetDir, err)
 		}
-	}
-	if n != 0 {
-		t.Fatalf("umount fired for a dir without rootfs: %d", n)
+		for _, c := range e.SDCmds {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "umount") && strings.Contains(joined, targetDir) {
+				t.Fatalf("umount fired for unmounted dir %s: %s", targetDir, joined)
+			}
+		}
 	}
 }
 
@@ -1243,4 +1315,64 @@ func TestCtrTasksOrphanShimKillFailureSkipsActionAndMetric(t *testing.T) {
 	if got := testutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCtrTasks, "shim_kill")); got != 0 {
 		t.Fatalf("shim_kill metric = %v, want 0", got)
 	}
+}
+
+func TestCtrTasksConfigENOENTAndInitKillFailureFailClosed(t *testing.T) {
+	t.Run("live_init_missing_log_json_and_config_json_ENOENT_fails_closed", func(t *testing.T) {
+		e := fixture(t)
+		id := "cafe0001" + strings.Repeat("a", 56)
+		dir := filepath.Join(e.CtrDir, id)
+		wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "9910\n")
+		// Live init process, missing log.json AND missing config.json (ENOENT).
+		e.MkProc(t, 9910, "S", "", "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9910", "cgroup"),
+			"0::/kubepods.slice/pod.slice/cri-containerd-"+id+".scope\n")
+
+		e.H.Cycle(context.Background())
+		e.Now = e.Now.Add(10 * time.Minute)
+		e.H.Cycle(context.Background())
+
+		if len(e.Kills) != 0 {
+			t.Fatalf("killed live init despite config.json ENOENT: %+v", e.Kills)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("removed task dir despite config.json ENOENT: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, "wedged-seen-"+id)); !os.IsNotExist(err) {
+			t.Fatalf("stamped wedged-seen marker on config.json ENOENT")
+		}
+	})
+
+	t.Run("init_kill_failure_aborts_removeall_and_preserves_marker", func(t *testing.T) {
+		e := fixture(t)
+		id := "cafe0002" + strings.Repeat("b", 56)
+		dir := filepath.Join(e.CtrDir, id)
+		wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "9911\n")
+		wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
+		e.MkProc(t, 9911, "S", "", "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9911", "cgroup"),
+			"0::/kubepods.slice/pod.slice/cri-containerd-"+id+".scope\n")
+
+		origKill := e.H.Cfg.Seams.Host.KillFn
+		e.H.Cfg.Seams.Host.KillFn = func(pid int, sig syscall.Signal) error {
+			if pid == 9911 && sig == syscall.SIGKILL {
+				return syscall.EPERM
+			}
+			return origKill(pid, sig)
+		}
+
+		e.H.Cycle(context.Background())
+		e.Now = e.Now.Add(10 * time.Minute)
+		e.H.Cycle(context.Background())
+
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("removed task dir despite init SIGKILL EPERM failure: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, "wedged-seen-"+id)); err != nil {
+			t.Fatalf("dropped wedged-seen marker after init SIGKILL failure: %v", err)
+		}
+		if !strings.Contains(e.LogLines(t), "skip rm") {
+			t.Fatalf("expected skip rm log on init kill failure:\n%s", e.LogLines(t))
+		}
+	})
 }

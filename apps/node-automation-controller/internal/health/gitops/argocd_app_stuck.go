@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // argoCDAppStuckCheck is the ArgoCD stuck-application watchdog with
@@ -57,14 +58,23 @@ type argoCDAppStuckCheck struct {
 	// (app, resource) pair — the N+1 Get storm the map collapses to
 	// one lookup per distinct workload. Reset at the top of every
 	// Run (ownerSeen's shape in api-object-sprawl-report-gc).
-	downscaledSeen map[string]bool
+	// repoServerOOMHealEnabled gates default-ON rolling bounce of argocd-repo-server
+	// pods on ephemeral-storage eviction / /tmp fill alongside stuck ArgoCD apps.
+	repoServerOOMHealEnabled bool
+	ephemeralCooldown        state.CooldownSet
+	ephemeralEmitted         state.GaugeLedger[string]
+	ephemeralEventCooldown   state.CooldownSet
+	downscaledSeen           map[string]bool
 }
 
 // newArgoCDAppStuckCheck builds the argocd-app-stuck check — its state is the
 // seen/emitted ledgers (zero value usable); heal cooldowns ride the
 // shared Deps.Heals set.
 func NewArgoCDAppStuckCheck(d *probefw.Deps) probefw.Check {
-	return &argoCDAppStuckCheck{Deps: d}
+	return &argoCDAppStuckCheck{
+		Deps:                     d,
+		repoServerOOMHealEnabled: envx.Gate(argocdRepoServerEphemeralHealEnv, true),
+	}
 }
 
 const (
@@ -150,6 +160,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 				Obj:    app,
 				Action: "stamp-argocd-app-stuck",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(argocdAppGVR).
 					Namespace(ns).Patch(pctx, name, types.MergePatchType,
@@ -267,7 +278,18 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 	if comparisonErrors >= 2 {
 		p.restartArgoCDRepoServer(ctx, log, now)
 	}
-	return rep.Verdict("argocd applications stuck: ", ", ")
+
+	ephemWhy := p.reconcileArgoCDRepoServerEphemeral(ctx, log, now, apps, comparisonErrors > 0 || rep.Flagged() > 0)
+	res := rep.Verdict("argocd applications stuck: ", ", ")
+	if ephemWhy != "" {
+		res.Pass = false
+		if res.Why == "" {
+			res.Why = ephemWhy
+		} else {
+			res.Why = res.Why + "; " + ephemWhy
+		}
+	}
+	return res
 }
 
 // permanentComparisonErrorSubstrings lists deterministic repository and

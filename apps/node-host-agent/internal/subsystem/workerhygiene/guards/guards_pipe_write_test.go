@@ -410,3 +410,27 @@ func TestR13PipeWriteEACCESPreservesStreakEventedAndGauge(t *testing.T) {
 		assertEventCount(t, e, 2)
 	})
 }
+
+func TestPipeWriteSkipsWchanReadForHostProcs(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	ctx := context.Background()
+	mkPipeWriteProc(t, e, 710, "hostdaemon", "S", "pipe_write", "")
+	wchanPath := filepath.Join(e.ProcDir, "710", "wchan")
+	if err := os.Chmod(wchanPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(wchanPath, 0o644) })
+
+	wdepstest.Check[*guards.PipeWriteCheck](e.H, wdeps.CheckPipeWrite).
+		Run(ctx, pipeWriteEnv(&corev1.Pod{}, 710))
+
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckPipeWrite, "ok")); got != 1 {
+		t.Fatalf("host proc with unreadable wchan must skip wchan read via cgroup filter: ok=%v want 1", got)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckPipeWrite, "abort")); got != 0 {
+		t.Fatalf("host proc with unreadable wchan must not abort: abort=%v want 0", got)
+	}
+}

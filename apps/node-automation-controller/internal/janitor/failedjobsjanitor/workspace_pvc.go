@@ -142,6 +142,16 @@ func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, 
 	return true, latestFinished, nil
 }
 
+func recordPodClaimedPVCs(claims map[string]bool, p *corev1.Pod) {
+	if p.Status.Phase == corev1.PodSucceeded ||
+		p.Status.Phase == corev1.PodFailed {
+		return
+	}
+	for _, claim := range kube.PodClaimedPVCs(p) {
+		claims[claim] = true
+	}
+}
+
 // claimedPVCNames lists the claim names non-terminal pods in ns still
 // reference — the same per-namespace scan the va-stuck-terminating pvc-protection
 // unstick runs (Succeeded/Failed pods released their volumes; every
@@ -149,7 +159,25 @@ func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, 
 // claimant, fail closed). Generic ephemeral volumes count too: their
 // implicit <pod>-<volume> claim carries the same kubelet
 // pvc-protection finalizer a pre-provisioned claim does.
+// Collect scans may reuse SharedCensus.WarmPods; destructive live-confirm
+// gates MUST call claimedPVCNamesLive directly.
 func (j *failedJobsJanitor) claimedPVCNames(ctx context.Context,
+	ns string) (map[string]bool, error) {
+	if warmPods, warm := j.census.WarmPods(); warm {
+		claims := map[string]bool{}
+		for i := range warmPods {
+			if warmPods[i].Namespace == ns {
+				recordPodClaimedPVCs(claims, &warmPods[i])
+			}
+		}
+		return claims, nil
+	}
+	return j.claimedPVCNamesLive(ctx, ns)
+}
+
+// claimedPVCNamesLive performs a fresh quorum pod scan (no ResourceVersion="0",
+// bypassing SharedCensus.WarmPods) for destructive Confirm gates.
+func (j *failedJobsJanitor) claimedPVCNamesLive(ctx context.Context,
 	ns string) (map[string]bool, error) {
 	claims := map[string]bool{}
 	// Streamed pages — the scan only accumulates claim names, so each
@@ -163,14 +191,7 @@ func (j *failedJobsJanitor) claimedPVCNames(ctx context.Context,
 		kube.Pods(j.cs, ns),
 		func(page []corev1.Pod) error {
 			for i := range page {
-				p := &page[i]
-				if p.Status.Phase == corev1.PodSucceeded ||
-					p.Status.Phase == corev1.PodFailed {
-					continue
-				}
-				for _, claim := range kube.PodClaimedPVCs(p) {
-					claims[claim] = true
-				}
+				recordPodClaimedPVCs(claims, &page[i])
 			}
 			return nil
 		})
@@ -312,7 +333,7 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 			}
 			claims, ok := confirmClaims[t.ns]
 			if !ok {
-				claims, err = j.claimedPVCNames(ctx, t.ns)
+				claims, err = j.claimedPVCNamesLive(ctx, t.ns)
 				confirmClaims[t.ns] = claims // nil on error
 				if err != nil {
 					return false, err // cannot prove — keep, report once via OnError

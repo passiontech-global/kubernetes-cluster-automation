@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -121,114 +120,86 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 	log := logf.FromContext(ctx)
 	res := ctrl.Result{RequeueAfter: shared.RequeueAfter(30 * time.Minute)}
 
-	// (a) worker role on every non-control-plane node lacking it.
+	// (a) List nodes once via informer cache; build desired label diffs
+	// across worker-role enforcement, labels.txt, and compat twins, then
+	// emit ONE coalesced PatchNodeLabels API call per node (combining all
+	// 3 passes).
 	nodes, err := kube.ListNodesCached(ctx, r.nodeReader, r.cs)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
 	}
-	// The listed snapshot doubles as the labels.txt lookup index —
-	// a per-entry Nodes().Get would N+1 the apiserver for a file
-	// that names every node in the cluster.
 	byName := make(map[string]*corev1.Node, len(nodes))
-	labeled := 0
+	desiredByNode := map[string]map[string]string{}
+	addDesired := func(name, key, val string) {
+		m := desiredByNode[name]
+		if m == nil {
+			m = map[string]string{}
+			desiredByNode[name] = m
+		}
+		m[key] = val
+	}
 	for i := range nodes {
 		n := &nodes[i]
 		byName[n.Name] = n
 		if kube.IsControlPlane(n) {
 			continue
 		}
-		if _, ok := n.Labels[workerRoleLabel]; ok {
-			continue
+		if _, ok := n.Labels[workerRoleLabel]; !ok {
+			addDesired(n.Name, workerRoleLabel, "")
 		}
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     r.cs,
-			Obj:    n,
-			Action: "patch-node-worker-label",
-		}, func(ctx context.Context) error {
-			return kube.PatchNodeLabels(ctx, r.cs, n.Name, map[string]string{workerRoleLabel: ""})
-		})
-		if err != nil {
-			// bash exit "$failed" here — the metric must surface a
-			// persistent patch failure even though the sweep continues.
-			metrics.IncError(r.queue)
-			log.Info("WARN: cannot label worker role on node", "node", n.Name, "error", err)
-			continue
-		}
-		if !executed {
-			continue
-		}
-		// Mirror the patch into a DeepCopy'd node in byName so we never
-		// mutate shared objects returned by ListNodesCached while still
-		// letting the labels.txt and compat passes below see the update.
-		mirrorNodeLabels(byName, n, map[string]string{workerRoleLabel: ""})
-		labeled++
-		log.Info("labeled worker role", "node", n.Name, "label", workerRoleLabel+"=")
 	}
 
 	// (b) labels.txt — re-read every run: the ConfigMap volume refreshes
-	// without a pod restart. Missing or empty file => nothing to do.
-	data, err := os.ReadFile(r.configPath)
-	if err != nil {
-		// A missing file just means no ConfigMap is mounted on this
-		// cluster — anything else (permissions, dangling symlink,
-		// volume failure) silently disables file labels, so say so
-		// and meter it like every other absorbed failure.
-		if !os.IsNotExist(err) {
+	// without a pod restart.
+	if data, rerr := os.ReadFile(r.configPath); rerr != nil {
+		if !os.IsNotExist(rerr) {
 			metrics.IncError(r.queue)
 			log.Info("WARN: cannot read labels file — skipping file labels",
-				"path", r.configPath, "error", err)
+				"path", r.configPath, "error", rerr)
 		}
-		labeled += r.syncCompatLabels(ctx, log, byName)
-		log.Info("sweep done", "labeled", labeled)
-		return res, nil
-	}
-	if len(data) == 0 {
-		labeled += r.syncCompatLabels(ctx, log, byName)
-		log.Info("sweep done", "labeled", labeled)
-		return res, nil
-	}
-	// (c) Parse labels.txt into a per-node desired label map (last line
-	// wins per key) BEFORE patching, then emit one coalesced patch per
-	// node so duplicate conflicting keys in labels.txt converge in a
-	// single patch instead of oscillating on every reconcile (M30).
-	desiredByNode := map[string]map[string]string{}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		// '#' starts a comment anywhere on the line — full-line
-		// comments and trailing "n1 n2 # why" notes alike. Neither a
-		// label key=value nor a node name can contain '#', so cutting
-		// at the first one is unambiguous.
-		line, _, _ = strings.Cut(line, "#")
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		label := fields[0]
-		key, val, hasEq := strings.Cut(label, "=")
-		if !hasEq {
-			// A bare "<token> <nodes>" line applies an empty-valued
-			// label — almost always a ConfigMap typo, so flag it.
-			log.Info("WARN: labels.txt line has no key=value — applying empty value",
-				"line", line, "path", r.configPath)
-		}
-		for _, name := range fields[1:] {
-			if _, ok := byName[name]; !ok {
-				// Likely a deleted node still listed in labels.txt —
-				// warn and move on, never hot-loop (bash exit 0).
-				// The run absorbs the miss (returns nil), so count it
-				// here: a ghost entry that lingers for weeks would
-				// otherwise stay invisible to alerting.
-				metrics.IncError(r.queue)
-				log.Info("WARN: node in labels.txt not found", "node", name, "label", label)
+	} else if len(data) > 0 {
+		for line := range strings.SplitSeq(string(data), "\n") {
+			line, _, _ = strings.Cut(line, "#")
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
 				continue
 			}
-			m := desiredByNode[name]
-			if m == nil {
-				m = map[string]string{}
-				desiredByNode[name] = m
+			label := fields[0]
+			key, val, hasEq := strings.Cut(label, "=")
+			if !hasEq {
+				log.Info("WARN: labels.txt line has no key=value — applying empty value",
+					"line", line, "path", r.configPath)
 			}
-			m[key] = val
+			for _, name := range fields[1:] {
+				if _, ok := byName[name]; !ok {
+					metrics.IncError(r.queue)
+					log.Info("WARN: node in labels.txt not found", "node", name, "label", label)
+					continue
+				}
+				addDesired(name, key, val)
+			}
 		}
 	}
+
+	// (c) compatHeal: compute GA->deprecated twins on top of effective labels
+	// so worker role + labels.txt + compat land in a single Patch per node.
+	if r.compatHeal {
+		for _, n := range byName {
+			effective := n.Labels
+			if pending := desiredByNode[n.Name]; len(pending) > 0 {
+				effective = maps.Clone(n.Labels)
+				if effective == nil {
+					effective = map[string]string{}
+				}
+				maps.Copy(effective, pending)
+			}
+			for k, v := range kube.CompatNodeLabels(effective) {
+				addDesired(n.Name, k, v)
+			}
+		}
+	}
+
+	labeled := 0
 	nodeNames := make([]string, 0, len(desiredByNode))
 	for name := range desiredByNode {
 		nodeNames = append(nodeNames, name)
@@ -238,8 +209,6 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		node := byName[name]
 		diff := map[string]string{}
 		for key, val := range desiredByNode[name] {
-			// Comma-ok matters for empty-valued labels: a missing key
-			// reads as "" through the plain map lookup.
 			if cur, ok := node.Labels[key]; ok && cur == val {
 				continue
 			}
@@ -248,16 +217,16 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		if len(diff) == 0 {
 			continue
 		}
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     r.cs,
 			Obj:    node,
 			Action: "patch-node-label",
 		}, func(ctx context.Context) error {
 			return kube.PatchNodeLabels(ctx, r.cs, name, diff)
 		})
-		if err != nil {
+		if perr != nil {
 			metrics.IncError(r.queue)
-			log.Info("WARN: cannot label node", "node", name, "labels", diff, "error", err)
+			log.Info("WARN: cannot label node", "node", name, "labels", diff, "error", perr)
 			continue
 		}
 		if !executed {
@@ -267,52 +236,8 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		labeled += len(diff)
 		log.Info("labeled", "node", name, "labels", diff)
 	}
-	labeled += r.syncCompatLabels(ctx, log, byName)
 	log.Info("sweep done", "labeled", labeled)
 	return res, nil
-}
-
-// syncCompatLabels is the P0.2b one-way GA→deprecated label sync:
-// infra DaemonSets still selecting beta.kubernetes.io/*,
-// failure-domain.beta.kubernetes.io/* or the master role labels
-// starve on nodes carrying only the GA keys; filling the deprecated
-// twins (kube.CompatNodeLabels — the same mapping the
-// critical-daemonset-starvation check patches on demand) restores
-// scheduling without touching the workloads. Same per-node
-// WARN-and-continue tolerance as the labels.txt pass; returns the
-// number of nodes patched.
-func (r *nodeLabeler) syncCompatLabels(ctx context.Context,
-	log logr.Logger, byName map[string]*corev1.Node) int {
-
-	if !r.compatHeal {
-		return 0
-	}
-	patched := 0
-	for _, n := range byName {
-		compat := kube.CompatNodeLabels(n.Labels)
-		if len(compat) == 0 {
-			continue
-		}
-		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     r.cs,
-			Obj:    n,
-			Action: "patch-node-compat-labels",
-		}, func(ctx context.Context) error {
-			return kube.PatchNodeLabels(ctx, r.cs, n.Name, compat)
-		})
-		if err != nil {
-			metrics.IncError(r.queue)
-			log.Info("WARN: cannot sync compat labels", "node", n.Name, "error", err)
-			continue
-		}
-		if !executed {
-			continue
-		}
-		mirrorNodeLabels(byName, n, compat)
-		patched++
-		log.Info("synced compat labels", "node", n.Name, "labels", compat)
-	}
-	return patched
 }
 
 // mirrorNodeLabels DeepCopys n before applying kv to Labels and updates

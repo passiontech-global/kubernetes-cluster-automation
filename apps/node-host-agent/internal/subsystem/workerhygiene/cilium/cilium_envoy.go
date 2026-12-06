@@ -99,6 +99,9 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				"suspect: cilium subsystem health degraded: " +
 					strings.Join(bad, ","))
 		}
+	} else if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+		return
 	}
 	// Trigger 1: the agent was SIGKILLed this cycle — envoy may hold
 	// the stale socket, restart it alongside (B1). Also reset streaks
@@ -110,7 +113,10 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.xdsInit = false
 	}
 	if c.d.CiliumAgentKilled {
-		c.killCiliumEnvoy(ctx, tasks, "cilium-agent restarted this cycle")
+		if c.killCiliumEnvoyInCycle(ctx, e, tasks, "cilium-agent restarted this cycle") {
+			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+			return
+		}
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
 		return
 	}
@@ -123,6 +129,10 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// same last-cilium-envoy-restart budget. Runs BEFORE the ready
 	// probe's early-return so a green /ready can't hide the wedge.
 	if reject, inconclusive := c.evalEnvoyXDS(ctx); inconclusive {
+		if ctx.Err() != nil {
+			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+			return
+		}
 		// Stats page unreadable — inconclusive, keep the streak
 		// (a dead envoy fails its own ready probe next).
 	} else if reject {
@@ -130,6 +140,10 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	} else {
 		c.xdsFails = 0
 		c.d.State.Exit(latchdefs.LatchCiliumEnvoyXDSReject, nil)
+	}
+	if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+		return
 	}
 	if c.xdsFails >= c.d.Cfg.ConsecNeeded {
 		// NPD contract: the ACTION entry line feeds
@@ -144,9 +158,12 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				fmt.Sprintf("update_rejected=%d fails=%d",
 					c.xdsLast, c.xdsFails))
 		}
-		c.killCiliumEnvoy(ctx, tasks,
+		if c.killCiliumEnvoyInCycle(ctx, e, tasks,
 			fmt.Sprintf("xDS update_rejected deltas %d consecutive cycles",
-				c.xdsFails))
+				c.xdsFails)) {
+			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+			return
+		}
 		// The kill just SIGKILLed envoy — fall through to the /ready
 		// probe and it would probe the corpse, instantly burn a
 		// /ready fail (and risk a second kill next cycle on a streak
@@ -163,6 +180,10 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
 		return
 	}
+	if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+		return
+	}
 	if c.d.StreakPending(&c.fails, fmt.Sprintf(
 		"suspect: cilium-envoy-down ready probe code=%d err=%v",
 		code, err)) {
@@ -171,8 +192,11 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumEnvoyDown,
 		fmt.Sprintf("ready_probe_fails=%d", c.fails))
-	c.killCiliumEnvoy(ctx, tasks,
-		fmt.Sprintf("unready %d consecutive cycles", c.fails))
+	if c.killCiliumEnvoyInCycle(ctx, e, tasks,
+		fmt.Sprintf("unready %d consecutive cycles", c.fails)) {
+		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
+		return
+	}
 	c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
 }
 
@@ -182,16 +206,28 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // The xDS bookkeeping resets on a successful kill: the replacement
 // envoy starts its update_rejected counters from zero, so the old
 // baseline sum and streak must not leak into its first reads.
-func (c *CiliumEnvoyCheck) killCiliumEnvoy(ctx context.Context, tasks []wdeps.CtrTask, why string) {
-	if c.d.HoldEmergencyHeal(ctx) {
+// Returns aborted=true if ctx was cancelled/expired before acting.
+func (c *CiliumEnvoyCheck) killCiliumEnvoy(ctx context.Context, tasks []wdeps.CtrTask, why string) bool {
+	return c.killCiliumEnvoyInCycle(ctx, nil, tasks, why)
+}
+
+func (c *CiliumEnvoyCheck) killCiliumEnvoyInCycle(ctx context.Context, e *wdeps.CycleEnv, tasks []wdeps.CtrTask, why string) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	held := c.d.CycleHoldEmergencyHeal(ctx, e)
+	if ctx.Err() != nil {
+		return true
+	}
+	if held {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-envoy kill held (%s) — maintenance window", why))
-		return
+		return false
 	}
 	if !c.d.State.RateTrySpend("last-cilium-envoy-restart", c.d.Cfg.MinRestartInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-envoy kill skipped (%s) — restart cooldown (<30m)", why))
-		return
+		return false
 	}
 	c.d.StampLocalRemediation(ctx)
 	if killNamedTasks(c.d, tasks, "cilium-envoy") {
@@ -201,10 +237,11 @@ func (c *CiliumEnvoyCheck) killCiliumEnvoy(ctx context.Context, tasks []wdeps.Ct
 		c.xdsFails = 0
 		c.xdsInit = false
 		c.d.Actions.WithLabelValues(wdeps.CheckCiliumEnvoy, "sigkill").Inc()
-		return
+		return false
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"suspect: cilium-envoy kill skipped (%s) — no running task to kill", why))
+	return false
 }
 
 // ParseEnvoyXDSRejected sums the cds/lds/rds update_rejected

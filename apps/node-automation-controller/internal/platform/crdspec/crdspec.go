@@ -139,6 +139,8 @@ var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "kubeadmcontrolplanes"}, Kind: "KubeadmControlPlane", ListKind: "KubeadmControlPlaneList"},
 	{GVR: schema.GroupVersionResource{Group: "controlplane.cluster.x-k8s.io", Version: "v1beta2", Resource: "k0smotroncontrolplanes"}, Kind: "K0smotronControlPlane", ListKind: "K0smotronControlPlaneList"},
 	{GVR: schema.GroupVersionResource{Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "k0smotroncontrolplanes"}, Kind: "K0smotronControlPlane", ListKind: "K0smotronControlPlaneList"},
+	{GVR: schema.GroupVersionResource{Group: "k0smotron.io", Version: "v1beta1", Resource: "clusters"}, Kind: "Cluster", ListKind: "ClusterList"},
+	{GVR: schema.GroupVersionResource{Group: "k0s.k0sproject.io", Version: "v1beta1", Resource: "clusterconfigs"}, Kind: "ClusterConfig", ListKind: "ClusterConfigList"},
 	{GVR: schema.GroupVersionResource{Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta1", Resource: "remoteclusters"}, Kind: "RemoteCluster", ListKind: "RemoteClusterList"},
 	{GVR: schema.GroupVersionResource{Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta1", Resource: "remotemachines"}, Kind: "RemoteMachine", ListKind: "RemoteMachineList"},
 	{GVR: schema.GroupVersionResource{Group: "infrastructure.cluster.x-k8s.io", Version: "v1beta2", Resource: "remotemachines"}, Kind: "RemoteMachine", ListKind: "RemoteMachineList"},

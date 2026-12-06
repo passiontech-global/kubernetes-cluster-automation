@@ -64,6 +64,9 @@ const (
 	// gpuAcutePrefix marks the acute-evidence classes that feed
 	// LatchGPUHardwareError instead of LatchHardwareCorrupted.
 	gpuAcutePrefix = "gpu:"
+	// gpuRowRemapAcutePrefix marks Xid 63 evidence classes feeding
+	// LatchGPURowRemapPending ONLY (never LatchGPUHardwareError).
+	gpuRowRemapAcutePrefix = "gpu-remap:"
 )
 
 // hwScanState is the Runner-held cross-tick hardware evidence.
@@ -155,7 +158,41 @@ func (r *Runner) noteGPUXid(msg string) {
 	if m := gpuFatalXidRe.FindStringSubmatch(msg); m != nil {
 		code = m[1]
 	}
-	r.hwNoteAcute(gpuAcutePrefix+code, "NVIDIA fatal Xid "+code)
+	detail := "NVIDIA fatal Xid " + code
+	if info := sanitizeGPUDetail(msg); info != "" {
+		detail += ": " + info
+	}
+	r.hwNoteAcute(gpuAcutePrefix+code, detail)
+}
+
+// noteGPURowRemapPending handles Xid 63 (ECC row-remapping pending reboot).
+// It populates LatchGPURowRemapPending ONLY without latching GPUHardwareError.
+func (r *Runner) noteGPURowRemapPending(msg string) {
+	detail := "NVIDIA Xid 63 (row-remap pending reboot)"
+	if info := sanitizeGPUDetail(msg); info != "" {
+		detail += ": " + info
+	}
+	r.hwNoteAcute(gpuRowRemapAcutePrefix+"63", detail)
+}
+
+func sanitizeGPUDetail(msg string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(msg))
+	if clean == "" {
+		return ""
+	}
+	const maxLen = 120
+	if len(clean) > maxLen {
+		return clean[:maxLen-3] + "..."
+	}
+	return clean
 }
 
 // noteGPUUVHang handles gpuUVHangRe — an nvidia-uvm channel error or
@@ -175,8 +212,11 @@ func (r *Runner) noteGPUUVHang(msg string) {
 const hwEvidenceFile = "hw-evidence"
 
 // hwEvidenceDisk is the persisted hwScanState shape — unix-second
-// stamps so the file survives clock-format drift.
+// stamps + kernel boot_id so same-boot agent restarts keep acute
+// evidence within TTL while cross-boot OS reboots discard stale
+// pre-reboot kmsg entries.
 type hwEvidenceDisk struct {
+	BootID     string                 `json:"boot_id,omitempty"`
 	Acute      map[string]hwAcuteDisk `json:"acute"`
 	NVMeResets []int64                `json:"nvme_resets"`
 }
@@ -207,6 +247,7 @@ func (r *Runner) saveHwEvidence() {
 		return
 	}
 	d := hwEvidenceDisk{
+		BootID:     r.kernelBootID(),
 		Acute:      map[string]hwAcuteDisk{},
 		NVMeResets: make([]int64, 0, len(r.hw.nvmeResets)),
 	}
@@ -244,6 +285,15 @@ func (r *Runner) loadHwEvidence() {
 	if err := json.Unmarshal(data, &d, jsontext.AllowInvalidUTF8(true)); err != nil {
 		logger().Warn("hostmetrics: hw-evidence state unreadable — starting clean",
 			"path", p, "error", err)
+		return
+	}
+	curBootID := r.kernelBootID()
+	if d.BootID != "" && curBootID != "" && d.BootID != curBootID {
+		logger().Info("hostmetrics: discarding pre-reboot hw-evidence",
+			"path", p, "savedBootID", d.BootID, "currentBootID", curBootID)
+		if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+			logger().Debug("hostmetrics: stale hw-evidence remove failed", "path", p, "error", rerr)
+		}
 		return
 	}
 	if len(d.Acute) > 0 && r.hw.acute == nil {
@@ -316,7 +366,7 @@ func (r *Runner) edacCounters() []edacMC {
 // partitioned into the hardware-corruption set and the GPU set.
 // Map iteration order is random — sort the output so the
 // STATE-ENTER evidence string is deterministic.
-func (r *Runner) acuteEvidence(now time.Time) (hw, gpu []string) {
+func (r *Runner) acuteEvidence(now time.Time) (hw, gpu, gpuRemap []string) {
 	pruned := false
 	for class, a := range r.hw.acute {
 		if now.Sub(a.at) >= hwAcuteEvidenceTTL {
@@ -324,9 +374,12 @@ func (r *Runner) acuteEvidence(now time.Time) (hw, gpu []string) {
 			pruned = true
 			continue
 		}
-		if strings.HasPrefix(class, gpuAcutePrefix) {
+		switch {
+		case strings.HasPrefix(class, gpuRowRemapAcutePrefix):
+			gpuRemap = append(gpuRemap, a.detail)
+		case strings.HasPrefix(class, gpuAcutePrefix):
 			gpu = append(gpu, a.detail)
-		} else {
+		default:
 			hw = append(hw, a.detail)
 		}
 	}
@@ -335,7 +388,8 @@ func (r *Runner) acuteEvidence(now time.Time) (hw, gpu []string) {
 	}
 	slices.Sort(hw)
 	slices.Sort(gpu)
-	return hw, gpu
+	slices.Sort(gpuRemap)
+	return hw, gpu, gpuRemap
 }
 
 // updateHardwareHealth drives state-hardware-corrupted and
@@ -376,7 +430,7 @@ func (r *Runner) updateHardwareHealth() {
 		evidence = append(evidence, fmt.Sprintf(
 			"nvme controller resets=%d in %s", len(r.hw.nvmeResets), nvmeResetWindow))
 	}
-	acuteHW, acuteGPU := r.acuteEvidence(now)
+	acuteHW, acuteGPU, acuteGPURemap := r.acuteEvidence(now)
 	evidence = append(evidence, acuteHW...)
 
 	r.writeHardwareProm(corruptedKB, corruptedOK, eds)
@@ -384,14 +438,30 @@ func (r *Runner) updateHardwareHealth() {
 	if len(evidence) == 0 {
 		r.deps.Store.Exit(latchdefs.LatchHardwareCorrupted, nil)
 	} else {
-		r.deps.Store.Enter(latchdefs.LatchHardwareCorrupted,
-			strings.Join(evidence, "; "))
+		reason := strings.Join(evidence, "; ")
+		wasActive := r.deps.Store.Exists(latchdefs.LatchHardwareCorrupted)
+		r.deps.Store.Enter(latchdefs.LatchHardwareCorrupted, reason)
+		if !wasActive && r.deps.Escalate != nil {
+			r.deps.Escalate.ReportLatch(
+				"hostmetrics",
+				"HardwareCorrupted",
+				r.deps.NodeName,
+				reason,
+				"Inspect kernel dmesg/MCE/EDAC hardware corruption logs and cordon/replace failing hardware.",
+			)
+		}
 	}
 	if len(acuteGPU) == 0 {
 		r.deps.Store.Exit(latchdefs.LatchGPUHardwareError, nil)
 	} else {
 		r.deps.Store.Enter(latchdefs.LatchGPUHardwareError,
 			strings.Join(acuteGPU, "; "))
+	}
+	if len(acuteGPURemap) == 0 {
+		r.deps.Store.Exit(latchdefs.LatchGPURowRemapPending, nil)
+	} else {
+		r.deps.Store.Enter(latchdefs.LatchGPURowRemapPending,
+			strings.Join(acuteGPURemap, "; "))
 	}
 }
 

@@ -285,6 +285,8 @@ jobs:
           "apps/$APP/bin/$APP" --version
 
       - name: Package assets
+        env:
+          AMD64_ALIAS: ${{ inputs.amd64_alias }}
         run: |
           set -euo pipefail
           mkdir -p "apps/$APP/dist"
@@ -301,7 +303,7 @@ jobs:
           # download` artifact can never restore the exec bit
           # (release assets always download 0644; installers chmod
           # +x after fetch regardless of what was uploaded).
-          if [ "${{ inputs.amd64_alias }}" = "true" ]; then
+          if [ "$AMD64_ALIAS" = "true" ]; then
             cp "apps/$APP/dist/$APP-linux-x86_64" "apps/$APP/dist/$APP-linux-amd64"
             chmod +x "apps/$APP/dist/$APP-linux-amd64"
             (cd "apps/$APP/dist" && sha256sum "$APP-linux-amd64" > "$APP-linux-amd64.sha256")

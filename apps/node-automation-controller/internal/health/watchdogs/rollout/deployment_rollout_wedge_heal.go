@@ -59,6 +59,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			Obj:    pod,
 			Action: "gc-terminal-rollout-pod",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			return p.CS.CoreV1().Pods(ns).Delete(dctx, pod.Name,
 				metav1.DeleteOptions{
@@ -126,6 +127,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 						Obj:    d,
 						Action: "zero-stale-rs",
 						Now:    now,
+						Policy: p.Policy,
 					}, func(ctx context.Context) error {
 						_, e := p.CS.AppsV1().ReplicaSets(ns).Patch(ctx, rs.name,
 							types.MergePatchType, payload, metav1.PatchOptions{})
@@ -241,6 +243,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 				Obj:    d,
 				Action: "stamp-deployment-unstick",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.CS.AppsV1().Deployments(ns).Patch(pctx, name,
 					types.MergePatchType, data, metav1.PatchOptions{})
@@ -301,7 +304,7 @@ func isHelmManagedDeployment(ctx context.Context, d *appsv1.Deployment) bool {
 	if d.Labels["app.kubernetes.io/managed-by"] == "Helm" {
 		return true
 	}
-	return kube.EffectiveAnnos(ctx, d)["meta.helm.sh/release-name"] != ""
+	return kube.EffectiveAnno(ctx, d, "meta.helm.sh/release-name") != ""
 }
 
 func intOrStringPositive(v *intstr.IntOrString, defaultPositive bool) bool {
@@ -447,7 +450,9 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	rsList []rsCensusRow,
 	now time.Time,
 ) bool {
-	if probefw.IsProtectedSystemNamespace(d.Namespace) || probefw.IsDBQuorumWorkload(d.Spec.Template.Labels) {
+	if probefw.IsProtectedSystemNamespace(d.Namespace) ||
+		probefw.IsK0smotronHostedCPNamespace(d.Namespace) ||
+		probefw.IsDBQuorumWorkload(d.Spec.Template.Labels) {
 		return false
 	}
 	if !p.deploymentPDBAllowsDisruption(ctx, d) {
@@ -491,6 +496,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		Action:        "scale-down-old-rs",
 		Now:           now,
 		BudgetGranted: true,
+		Policy:        p.Policy,
 	}, func(ctx context.Context) error {
 		_, perr := p.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
 			types.MergePatchType, payload, metav1.PatchOptions{})

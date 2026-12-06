@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -22,6 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -80,6 +81,7 @@ var retainedNodeAnnotations = []string{
 	"io.cilium.network.ipv6-health-ip",
 	"io.cilium.network.ipv4-cilium-host",
 	"io.cilium.network.ipv6-cilium-host",
+	nodecond.AnnoCiliumCTFlushUntil,
 }
 
 func projectPod(p *corev1.Pod) (string, CensusPod) {
@@ -718,12 +720,4 @@ func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSli
 	}
 	c.ensureSlicesStarted()
 	return c.slices.snapshot(ctx, true)
-}
-
-// CopyRetainedNodeAnnotations copies only the Cilium health/host annotations.
-func CopyRetainedNodeAnnotations(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	return maps.Clone(src)
 }

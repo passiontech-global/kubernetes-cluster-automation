@@ -22,6 +22,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -42,6 +43,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // hpaScalingGuardCheck is the HPA watchdog with the zero-target
@@ -62,11 +64,20 @@ type hpaScalingGuardCheck struct {
 	maxSaturatedSeen    state.FirstSeenLedger
 	maxSaturatedEmitted state.GaugeLedger[string]
 	maxSaturatedEvents  state.CooldownSet
+
+	promAdapterBounceEnabled bool
+	customPostureEmitted     state.GaugeLedger[string]
+	promAdapterCooldown      state.CooldownSet
+	promAdapterBlindSeen     state.FirstSeenLedger
+	customPostureEventCool   state.CooldownSet
 }
 
 // NewHPAScalingGuardCheck builds the hpa-scaling-guard check.
 func NewHPAScalingGuardCheck(d *probefw.Deps) probefw.Check {
-	return &hpaScalingGuardCheck{Deps: d}
+	return &hpaScalingGuardCheck{
+		Deps:                     d,
+		promAdapterBounceEnabled: envx.Gate(hpaPromAdapterBounceEnv, true),
+	}
 }
 
 const (
@@ -114,6 +125,8 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		p.seen.Prune(func(string) bool { return false })
 		p.maxSaturatedSeen.Prune(func(string) bool { return false })
 		maxRep.Close(&p.maxSaturatedEmitted, hpaMaxReplicasSaturatedGauge.DeleteLabelValues)
+		var emptyPosture probefw.SweepReport
+		emptyPosture.Close(&p.customPostureEmitted, hpaCustomMetricPostureGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted, hpaScalingUnhealthyGauge.DeleteLabelValues,
 			"hpas scaling-unhealthy: ", ", ")
 	case err != nil:
@@ -136,6 +149,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 				Obj:    hpa,
 				Action: "stamp-hpa-scaling-guard",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
 					Patch(pctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
@@ -201,8 +215,17 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		p.emitHPAEvent(ctx, log, rep.Findings(), now)
 	}
-	return rep.Result(&p.emitted, hpaScalingUnhealthyGauge.DeleteLabelValues,
+	res := rep.Result(&p.emitted, hpaScalingUnhealthyGauge.DeleteLabelValues,
 		fmt.Sprintf("hpas scaling-unhealthy >=%s: ", hpaUnhealthyMinAge), ", ")
+	if customWhy := p.reconcileHPACustomMetricPostureAndAdapter(ctx, log, hpas, grantSpent, now); customWhy != "" {
+		res.Pass = false
+		if res.Why == "" {
+			res.Why = customWhy
+		} else {
+			res.Why = res.Why + "; " + customWhy
+		}
+	}
+	return res
 }
 
 func hpaConditionOf(hpa *autoscalingv2.HorizontalPodAutoscaler,
@@ -415,7 +438,8 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 			Name:       name,
 			UID:        hpa.UID,
 		},
-		ReportingInstance: p.Name,
+		ReportingInstance: cmp.Or(p.Name, CheckNameHPAScalingGuard),
+		Now:               now,
 	})
 	return true
 }

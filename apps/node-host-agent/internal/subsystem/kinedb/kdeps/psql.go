@@ -220,11 +220,20 @@ func (d *Deps) PsqlQueryDB(ctx context.Context, pg, user, pass, db, appName, sql
 // Backend-health probes, session reapers, and advisory-lock polling must use
 // this so a wedged PgBouncer pooler cannot mask healthy or wedged Postgres.
 func (d *Deps) PsqlDirectQuery(ctx context.Context, pg, user, pass, appName, sql string) (string, error) {
-	if out, used, err := d.wireDirectQuery(ctx, pgWireDatabase, user, pass, appName, sql); used {
+	return d.PsqlDirectQueryDB(ctx, pg, user, pass, pgWireDatabase, appName, sql)
+}
+
+// PsqlDirectQueryDB runs sql directly against db (bypassing PgBouncer WireAddr),
+// using DirectWireAddr when configured or direct `runtime exec psql -d <db>` via stdin.
+func (d *Deps) PsqlDirectQueryDB(ctx context.Context, pg, user, pass, db, appName, sql string) (string, error) {
+	if db == "" {
+		db = pgWireDatabase
+	}
+	if out, used, err := d.wireDirectQuery(ctx, db, user, pass, appName, sql); used {
 		return out, err
 	}
 	return d.ExecEnv(ctx, d.PsqlQueryEnv(pass, appName),
-		d.PsqlMaintArgs(pg, user, true, "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-"),
+		d.PsqlMaintArgsDB(pg, user, db, true, "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-"),
 		ensureSQLStdin(sql))
 }
 

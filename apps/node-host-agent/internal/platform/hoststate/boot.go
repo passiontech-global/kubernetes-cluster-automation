@@ -30,6 +30,12 @@ const (
 	// (30m TTL) so a pre-reboot kernel fs-error cannot keep
 	// state-fs-readonly latched after an OS reboot.
 	kmsgFsErrorFile = "kmsg-fs-error"
+
+	// hwEvidenceFile mirrors kernelfail's hw-evidence file (1h acute
+	// kmsg TTL) so pre-reboot Xid 63 / fatal Xid / MCE kmsg evidence
+	// cannot re-latch state-gpu-row-remap-pending or
+	// state-gpu-hardware-error after a clean OS reboot.
+	hwEvidenceFile = "hw-evidence"
 )
 
 // BootReconcileResult summarizes one ReconcileBoot check.
@@ -51,7 +57,7 @@ type BootReconcileResult struct {
 //     preserving all latches and NPD permanent-condition parity.
 //   - Changed boot_id (savedBootID != "" && savedBootID != currentBootID):
 //     records npd-reboot-pending, clears every latchdefs.BootScopedLatches()
-//     entry plus kmsg-fs-error, updates boot-id, and logs ACTION lines.
+//     entry plus kmsg-fs-error and hw-evidence, updates boot-id, and logs ACTION lines.
 func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	currentBootID = strings.TrimSpace(currentBootID)
 	if s == nil || s.Dir == "" || currentBootID == "" {
@@ -121,6 +127,14 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	if rerr := os.Remove(fsErrPath); rerr != nil && !os.IsNotExist(rerr) {
 		s.log().Debug("pre-reboot kmsg-fs-error remove failed", "path", fsErrPath, "error", rerr)
 	}
+	hwEvPath := filepath.Join(s.Dir, hwEvidenceFile)
+	if rerr := os.Remove(hwEvPath); rerr != nil && !os.IsNotExist(rerr) {
+		s.log().Debug("pre-reboot hw-evidence remove failed", "path", hwEvPath, "error", rerr)
+	}
+	drainLedgerPath := filepath.Join(s.Dir, haproxyDrainLedgerFile)
+	if rerr := os.Remove(drainLedgerPath); rerr != nil && !os.IsNotExist(rerr) {
+		s.log().Debug("pre-reboot haproxy-drain-ledger remove failed", "path", drainLedgerPath, "error", rerr)
+	}
 	// Only advance boot-id once npd-reboot-pending is safely persisted on
 	// disk: if pendingPath failed to write, keep the old boot-id on disk
 	// so a crash before nodereporter syncs still re-detects the reboot.
@@ -132,6 +146,10 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	res.Rebooted = true
 	res.ClearedLatches = cleared
 	s.shared.mu.Unlock()
+
+	if l := lookupSharedHAProxyDrainLedger(s.Dir); l != nil {
+		l.SetBootID(currentBootID)
+	}
 
 	// AppendLog re-enters s.shared.mu for rotation checks — must stay outside mu.
 	for _, name := range cleared {

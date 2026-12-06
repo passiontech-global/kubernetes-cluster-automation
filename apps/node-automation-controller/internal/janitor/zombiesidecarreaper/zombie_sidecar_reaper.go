@@ -58,13 +58,16 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -92,6 +95,7 @@ const (
 type zombieSidecarReaper struct {
 	cs     kubernetes.Interface
 	census *kube.SharedCensus
+	meta   metadata.Interface
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -125,7 +129,7 @@ type zombieSidecarReaper struct {
 // contract as volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
 	return shared.SetupNoConfig(d, func() error {
-		r := &zombieSidecarReaper{cs: d.CS, census: d.Census, dyn: d.Dyn, queue: d.Name,
+		r := &zombieSidecarReaper{cs: d.CS, census: d.Census, meta: d.Meta, dyn: d.Dyn, queue: d.Name,
 			now: shared.SystemClock, shutdownFn: zombieSidecarShutdown,
 			poked: map[string]bool{}}
 		return shared.AddPeriodic(d.Mgr, r.queue, zombieSidecarReaperInterval, r.run)
@@ -217,15 +221,47 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		return nil
 	}
 	listOpts := metav1.ListOptions{
-		Limit: kube.DefaultListPageSize,
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+		FieldSelector:   "status.phase=Running",
+		LabelSelector:   batchv1JobNameLabel,
 	}
-	if r.census == nil {
-		// Unshared direct list only needs Running Job pods; when r.census != nil,
-		// ListPodsOrCensus warms/shares the unfiltered cluster pod census.
-		listOpts.FieldSelector = "status.phase=Running"
-		listOpts.LabelSelector = batchv1JobNameLabel
+	var err error
+	if items, warm := r.census.WarmPods(); warm {
+		err = visitPods(items)
+	} else if r.meta != nil {
+		var metaPods []metav1.PartialObjectMetadata
+		metaPods, err = k8smeta.ListPartialOrFallback(ctx, r.meta, r.cs, r.dyn,
+			corev1.SchemeGroupVersion.WithResource("pods"), metav1.NamespaceAll, listOpts)
+		if err == nil && len(metaPods) > 0 {
+			const maxIndividualPodGets = 5
+			if len(metaPods) > maxIndividualPodGets {
+				err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
+			} else {
+				fetched := make([]corev1.Pod, 0, len(metaPods))
+				for i := range metaPods {
+					m := &metaPods[i]
+					if m.Labels[batchv1JobNameLabel] == "" {
+						continue
+					}
+					pod, gerr := r.cs.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{ResourceVersion: "0"})
+					if gerr != nil {
+						if apierrors.IsNotFound(gerr) {
+							continue
+						}
+						err = gerr
+						break
+					}
+					fetched = append(fetched, *pod)
+				}
+				if err == nil && len(fetched) > 0 {
+					err = visitPods(fetched)
+				}
+			}
+		}
+	} else {
+		err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
 	}
-	err := kube.ListPodsOrCensus(ctx, r.census, r.cs, listOpts, visitPods)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}

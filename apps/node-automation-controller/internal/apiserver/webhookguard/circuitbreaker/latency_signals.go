@@ -10,6 +10,7 @@ package circuitbreaker
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -82,8 +83,10 @@ type latencyKey struct {
 }
 
 type latencySignals struct {
-	breaches   map[string]string // sub-webhook name -> reason ("error_rate"|"latency_p99")
-	queryError bool
+	breaches                 map[string]string  // sub-webhook name -> reason ("error_rate"|"latency_p99")
+	p99Breaches              map[string]float64 // sub-webhook name -> observed p99 seconds (>= latThresh)
+	queryError               bool
+	promSuppressedByTopology bool
 }
 
 func (b *Breaker) effDegradedThreshold() time.Duration {
@@ -101,8 +104,27 @@ func (b *Breaker) effLatencyTripThreshold() time.Duration {
 }
 
 func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) latencySignals {
-	if g == nil || g.PromEndpoint == "" {
+	if g == nil {
 		return latencySignals{}
+	}
+	if g.PromEndpoint == "" {
+		if g.PromUnreachable {
+			metrics.IncError(g.Queue)
+			logf.FromContext(ctx).Error(errors.New("prometheus endpoint temporarily unreachable"),
+				"webhook latency/error-rate prometheus query skipped — failing closed")
+			return latencySignals{queryError: true}
+		}
+		return latencySignals{}
+	}
+	runProm, topoErr := g.ShouldRunAPIServerPromQL(ctx)
+	if topoErr != nil {
+		metrics.IncError(g.Queue)
+		logf.FromContext(ctx).Error(topoErr, "check apiserver metrics availability failed")
+		return latencySignals{queryError: true}
+	}
+	if !runProm {
+		logf.FromContext(ctx).V(1).Info("hosted-k0smotron child lacks apiserver metrics — apiserver_admission_webhook_* queries degraded cleanly")
+		return latencySignals{promSuppressedByTopology: true}
 	}
 	errThresh := g.WebhookErrorRateThreshold
 	if errThresh <= 0 {
@@ -120,6 +142,7 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 	}
 	log := logf.FromContext(ctx)
 	breaches := map[string]string{}
+	p99Breaches := map[string]float64{}
 
 	errSamples, err := g.PromClient.InstantQuery(ctx, g.PromEndpoint, promErrorRateQuery)
 	if err != nil {
@@ -146,12 +169,13 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 	for _, s := range latSamples {
 		name := s.Label("name", "webhook")
 		if name != "" && s.Value >= latThresh {
+			p99Breaches[name] = s.Value
 			if _, already := breaches[name]; !already {
 				breaches[name] = reasonLatencyP99
 			}
 		}
 	}
-	return latencySignals{breaches: breaches}
+	return latencySignals{breaches: breaches, p99Breaches: p99Breaches}
 }
 
 // latencyVerdict summarizes metric-driven degradation decisions for a single
@@ -183,16 +207,24 @@ func (s *circuitSweep) evaluateLatency(ctx context.Context, cfg guardstate.Webho
 		// evalStillBroken forever with no way to confirm recovery.
 		serviceBacked := h.Service != nil && h.Service.Namespace != "" && h.Service.Name != ""
 		if s.latency.queryError {
-			// When Prometheus cannot be queried, preserve any already-emitted
-			// metric-degraded sub-webhook so a broken entry does not prematurely recover.
-			for lk := range s.b.degradedEmitted.Last() {
-				if lk.kind == cfg.Kind && lk.cfg == cfg.Name && lk.webhook == h.Name {
-					if out.holdForMetrics == nil {
-						out.holdForMetrics = map[string]bool{}
+			// When Prometheus cannot be queried, hold every already-broken
+			// sub-webhook (including across controller restarts before
+			// degradedEmitted is populated) and every previously emitted
+			// metric-degraded sub-webhook so broken entries never recover blind.
+			held := broken[h.Name]
+			if !held {
+				for lk := range s.b.degradedEmitted.Last() {
+					if lk.kind == cfg.Kind && lk.cfg == cfg.Name && lk.webhook == h.Name {
+						held = true
+						break
 					}
-					out.holdForMetrics[h.Name] = true
-					break
 				}
+			}
+			if held {
+				if out.holdForMetrics == nil {
+					out.holdForMetrics = map[string]bool{}
+				}
+				out.holdForMetrics[h.Name] = true
 			}
 			continue
 		}

@@ -1,11 +1,16 @@
 package probe
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
@@ -1029,5 +1034,135 @@ func TestProbeSequenceCliffScalarSubquery(t *testing.T) {
 		if strings.HasPrefix(line, "kine_db_id_int4_hazard ") || strings.HasPrefix(line, "kine_db_sequence_utilization_ratio ") {
 			t.Fatalf("fabricated metric for absent table:\n%s", content2)
 		}
+	}
+}
+
+func TestOrphanPreparedXactsBypassesPgBouncerWireAddr(t *testing.T) {
+	// Simulate a PgBouncer listener returning "no such database" / error if called:
+	// pg_prepared_xacts SELECT tries WireAddr and falls back to CLI, while
+	// ROLLBACK PREPARED uses PsqlDirectQueryDB and must NEVER hit WireAddr at all.
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var wireQueries []string
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				writeMsg := func(typ byte, payload []byte) {
+					var hdr [5]byte
+					hdr[0] = typ
+					binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(payload)))
+					_, _ = conn.Write(hdr[:])
+					if len(payload) > 0 {
+						_, _ = conn.Write(payload)
+					}
+				}
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:]))
+					if n < 8 || n > 65536 {
+						return
+					}
+					payload := make([]byte, n-4)
+					if _, rerr := io.ReadFull(r, payload); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(payload[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				writeMsg('R', []byte{0, 0, 0, 0})
+				writeMsg('Z', []byte{'I'})
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					body := make([]byte, n)
+					if _, rerr := io.ReadFull(r, body); rerr != nil {
+						return
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt == 'Q' {
+						q := strings.TrimRight(string(body), "\x00")
+						mu.Lock()
+						wireQueries = append(wireQueries, q)
+						mu.Unlock()
+					}
+					var eb []byte
+					eb = append(eb, 'S')
+					eb = append(eb, "ERROR\x00"...)
+					eb = append(eb, 'C')
+					eb = append(eb, "08P01\x00"...)
+					eb = append(eb, 'M')
+					eb = append(eb, "FATAL: no such database: kine\x00"...)
+					eb = append(eb, 0)
+					writeMsg('E', eb)
+					writeMsg('Z', []byte{'I'})
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, fr, _ := kdepstest.Config(t, hygieneRules)
+	cfg.UseWire = true
+	cfg.WireAddr = lis.Addr().String()
+	d := kdepstest.Deps(t, cfg)
+	t.Cleanup(d.Close)
+	p := New(d)
+
+	fr.On("pg_prepared_xacts", "kine|gid-direct-1\n")
+	fr.On("ROLLBACK PREPARED 'gid-direct-1'", "ROLLBACK PREPARED\n")
+
+	var notes []string
+	var h hygieneResult
+	p.hygienePreparedXacts(context.Background(), "pg", "postgres", "secret", &h, func(s string) {
+		notes = append(notes, s)
+	})
+	if h.preparedRolled != 1 || len(notes) != 0 {
+		t.Fatalf("prepared=%+v notes=%v", h, notes)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, q := range wireQueries {
+		if strings.Contains(q, "ROLLBACK PREPARED") {
+			t.Fatalf("ROLLBACK PREPARED unexpectedly routed through WireAddr: %v", wireQueries)
+		}
+	}
+	if !strings.Contains(fr.Joined(), "-d kine -tA -v ON_ERROR_STOP=1 -f - ROLLBACK PREPARED 'gid-direct-1'") {
+		t.Fatalf("ROLLBACK PREPARED did not target -d kine directly:\n%s", fr.Joined())
 	}
 }

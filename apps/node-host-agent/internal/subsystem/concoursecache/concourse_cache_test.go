@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -365,26 +366,24 @@ func TestBuildSizeCap(t *testing.T) {
 	ccPresent(t, filepath.Join(dir, "k-new"))
 }
 
-// affected + ytt: 72h files die, but empty dirs are NEVER swept —
-// the script gave these buckets no dir cleanup.
-func TestAffectedYtt(t *testing.T) {
+// affected: 72h files die, but empty dirs are NEVER swept —
+// the script gave this bucket no dir cleanup.
+func TestAffected(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("ay"))
 
-	for _, bucket := range []string{"affected", "ytt"} {
-		old := ccFile(t, filepath.Join(sc, bucket, "dead"), 4, 73*time.Hour)
-		fresh := ccFile(t, filepath.Join(sc, bucket, "live"), 4, 71*time.Hour)
-		empty := filepath.Join(sc, bucket, "empty-sub")
-		ccDir(t, empty, 0)
+	old := ccFile(t, filepath.Join(sc, "affected", "dead"), 4, 73*time.Hour)
+	fresh := ccFile(t, filepath.Join(sc, "affected", "live"), 4, 71*time.Hour)
+	empty := filepath.Join(sc, "affected", "empty-sub")
+	ccDir(t, empty, 0)
 
-		p := ccPruner(t, nil)
-		if err := p.Sweep(context.Background(), root); err != nil {
-			t.Fatal(err)
-		}
-		ccMissing(t, old)
-		ccPresent(t, fresh)
-		ccPresent(t, empty) // no -type d -empty for this bucket
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
 	}
+	ccMissing(t, old)
+	ccPresent(t, fresh)
+	ccPresent(t, empty) // no -type d -empty for this bucket
 }
 
 // nx + moon: 8d files die, empty dirs are swept.
@@ -597,7 +596,7 @@ func TestContextCancelled(t *testing.T) {
 func TestSweepSharedCacheFunc(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("fn"))
-	old := ccFile(t, filepath.Join(sc, "ytt", "stale"), 4, 73*time.Hour)
+	old := ccFile(t, filepath.Join(sc, "affected", "stale"), 4, 73*time.Hour)
 	if err := SweepSharedCache(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
@@ -1458,22 +1457,22 @@ func TestSweepRejectsSymlinkedSharedCacheAndBucketIntraSymlink(t *testing.T) {
 	}
 
 	// Case 2: intra-root symlink bucket go-build -> go-mod, plus
-	// escaping intermediate and leaf symlinks inside ytt & node-deps.
+	// escaping intermediate and leaf symlinks inside affected & node-deps.
 	sc := mkSharedCache(t, root, ccPVCName("intra"))
 	precious := ccFile(t, filepath.Join(sc, "go-mod", "keep"), 8, 200*time.Hour)
 	if err := os.Symlink("go-mod", filepath.Join(sc, "go-build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(sc, "ytt"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(sc, "affected"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(sc, "ytt", "escape-dir")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(sc, "affected", "escape-dir")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideOld, filepath.Join(sc, "ytt", "escape-leaf")); err != nil {
+	if err := os.Symlink(outsideOld, filepath.Join(sc, "affected", "escape-leaf")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(precious, filepath.Join(sc, "ytt", "intra-leaf")); err != nil {
+	if err := os.Symlink(precious, filepath.Join(sc, "affected", "intra-leaf")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1561,5 +1560,58 @@ func TestGoBuildIndexFIFOAndDirDoNotBlockOrCrash(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Sweep blocked opening FIFO at go-build -a index path")
+	}
+}
+
+func TestRemoveTrashTreeGentleMixedErrorsAndCancelRace(t *testing.T) {
+	ccNoPerms(t)
+	root := t.TempDir()
+	pvc := ccPVCName("trashrace")
+	pvcPath := filepath.Join(root, pvc)
+	mkSharedCache(t, root, pvc)
+
+	trashPath := filepath.Join(pvcPath, ".trash-race")
+	// Two top-level unremovable files sort before b-big/sub so every worker
+	// deterministically writes *os.PathError to firstErr before entering
+	// b-big/sub, where cancellation writes context.Canceled concurrently.
+	ro0 := filepath.Join(trashPath, "a-ro-0")
+	ro1 := filepath.Join(trashPath, "a-ro-1")
+	ccFile(t, ro0, 16, 0)
+	ccFile(t, ro1, 16, 0)
+	bigSubDir := filepath.Join(trashPath, "b-big", "sub")
+	for i := range ccTrashYieldEvery * 4 {
+		ccFile(t, filepath.Join(bigSubDir, fmt.Sprintf("f-%04d", i)), 16, 0)
+	}
+	if err := os.Chmod(trashPath, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(trashPath, 0o755) })
+
+	pvcRoot, err := openDirRootNoSymlink(pvcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pvcRoot.Close() }()
+	trashRoot, err := openSubRootNoSymlink(pvcRoot, ".trash-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = trashRoot.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancel()
+	}()
+
+	var freed atomic.Int64
+	err = removeTrashTreeGentle(ctx, pvcRoot, trashRoot, ".trash-race", &freed)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("removeTrashTreeGentle err=%v, want context.Canceled", err)
+	}
+	for _, p := range []string{ro0, ro1} {
+		if _, serr := os.Stat(p); serr != nil {
+			t.Fatalf("expected unremovable %s to remain on disk: %v", p, serr)
+		}
 	}
 }

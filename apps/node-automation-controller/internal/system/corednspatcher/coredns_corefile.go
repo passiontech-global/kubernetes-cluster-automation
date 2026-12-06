@@ -12,6 +12,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ const (
 	// 9984 entries at 5s TTL (a bare `cache 30` negative-caches
 	// NXDOMAIN for the full SOA TTL and kills fresh-deploy Jobs).
 	corefileDenialDirective = "denial 9984 5"
+	corefileMaxDenialTTL    = 5
 	corefileSuccessLine     = "success 9984 30"
 )
 
@@ -191,6 +193,9 @@ func corefileCacheHeal(corefile, serveStale string) (string, bool) {
 			var sb strings.Builder
 			sb.WriteString(indent + prefix + " {\n")
 			for _, line := range existing {
+				if clamped, ok := clampDenialDirective(line); ok {
+					line = clamped
+				}
 				sb.WriteString(indent + "    " + line + "\n")
 			}
 			for _, m := range missing {
@@ -217,6 +222,10 @@ func corefileCacheHeal(corefile, serveStale string) (string, bool) {
 					f := strings.Fields(t)[0]
 					if f == "denial" {
 						missing.denial = false
+						if clampedLine, clamped := clampCorefileDenialLine(lines[j]); clamped {
+							lines[j] = clampedLine
+							changed = true
+						}
 					} else if f == "serve_stale" {
 						missing.serveStale = false
 					}
@@ -282,6 +291,68 @@ func cacheBlockMissing(inner, serveStale string) []string {
 		out = append(out, "serve_stale "+serveStale+" immediate")
 	}
 	return out
+}
+
+// clampDenialDirective clamps denial <size> (no explicit TTL, defaulting to
+// cache maxTTL), denial <size> <ttl> (> 5s -> 5s), and any optional 3rd arg
+// minttl (> min(ttl, 5)) down to safe <= 5s negative caching limits.
+func clampDenialDirective(directive string) (string, bool) {
+	fields := strings.Fields(directive)
+	if len(fields) < 2 || fields[0] != "denial" {
+		return directive, false
+	}
+	size, serr := strconv.Atoi(fields[1])
+	if serr != nil {
+		return directive, false
+	}
+	if len(fields) == 2 {
+		if size == 0 {
+			return directive, false
+		}
+		fields = append(fields, strconv.Itoa(corefileMaxDenialTTL))
+		return strings.Join(fields, " "), true
+	}
+	ttl, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return directive, false
+	}
+	changed := false
+	if ttl > corefileMaxDenialTTL {
+		fields[2] = strconv.Itoa(corefileMaxDenialTTL)
+		ttl = corefileMaxDenialTTL
+		changed = true
+	}
+	if len(fields) >= 4 {
+		if minTTL, merr := strconv.Atoi(fields[3]); merr == nil {
+			capTTL := min(ttl, corefileMaxDenialTTL)
+			if minTTL > capTTL {
+				fields[3] = strconv.Itoa(capTTL)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return directive, false
+	}
+	return strings.Join(fields, " "), true
+}
+
+// clampCorefileDenialLine clamps a multi-line Corefile denial line while
+// preserving leading indentation and any trailing `# ...` comment.
+func clampCorefileDenialLine(line string) (string, bool) {
+	codeEnd := commentStart(line)
+	codePart := line[:codeEnd]
+	commentPart := ""
+	if codeEnd < len(line) {
+		commentPart = " " + strings.TrimSpace(line[codeEnd:])
+	}
+	indentLen := len(codePart) - len(strings.TrimLeft(codePart, " \t"))
+	indent := codePart[:indentLen]
+	clamped, ok := clampDenialDirective(strings.TrimSpace(codePart))
+	if !ok {
+		return line, false
+	}
+	return indent + clamped + commentPart, true
 }
 
 // serveStaleLines renders the serve_stale directive as indented

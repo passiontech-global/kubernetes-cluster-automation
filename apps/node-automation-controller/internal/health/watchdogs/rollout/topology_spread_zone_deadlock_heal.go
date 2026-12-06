@@ -232,7 +232,7 @@ func (c *topologySpreadZoneDeadlockCheck) restoreRelaxedWorkloads(ctx context.Co
 	const restoreLog = "ACTION: restored zone TopologySpreadConstraints ScheduleAnyway -> DoNotSchedule after zone recovery"
 	for i := range deploys {
 		dep := &deploys[i]
-		anno := kube.EffectiveAnnos(ctx, dep)[kube.AnnoTopologyRelaxedBy]
+		anno := kube.EffectiveAnno(ctx, dep, kube.AnnoTopologyRelaxedBy)
 		if anno == "" || dep.Spec.Paused {
 			continue
 		}
@@ -245,7 +245,7 @@ func (c *topologySpreadZoneDeadlockCheck) restoreRelaxedWorkloads(ctx context.Co
 	}
 	for i := range stss {
 		sts := &stss[i]
-		anno := kube.EffectiveAnnos(ctx, sts)[kube.AnnoTopologyRelaxedBy]
+		anno := kube.EffectiveAnno(ctx, sts, kube.AnnoTopologyRelaxedBy)
 		if anno == "" {
 			continue
 		}

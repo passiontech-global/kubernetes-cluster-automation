@@ -486,20 +486,102 @@ func TestScaleFlappingEventCountAggregatesCompactEvents(t *testing.T) {
 	t.Cleanup(func() { workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "burst-web") })
 
 	base := time.Now()
-	cs := fake.NewSimpleClientset()
-	evUp := scaleEvent("apps", "Deployment", "burst-web", true, base.Add(-4*time.Minute))
-	evUp.Count = 4
-	evDown := scaleEvent("apps", "Deployment", "burst-web", false, base.Add(-2*time.Minute))
-	evDown.Count = 4
-	for _, e := range []*corev1.Event{evUp, evDown} {
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
+	t.Run("overlapping correlated up/down bursts detect flapping", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		evUp := scaleEvent("apps", "Deployment", "burst-web", true, base.Add(-4*time.Minute))
+		evUp.FirstTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		evUp.Count = 4
+		evDown := scaleEvent("apps", "Deployment", "burst-web", false, base.Add(-2*time.Minute))
+		evDown.FirstTimestamp = metav1.NewTime(base.Add(-9 * time.Minute))
+		evDown.Count = 4
+		for _, e := range []*corev1.Event{evUp, evDown} {
+			if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	p := probetest.NewDeps(cs, probetest.OpDyn())
-	p.Now = func() time.Time { return base }
-	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
-	if res.Pass {
-		t.Fatal("compacted Event.Count scale-up/scale-down pair totaling 8 flips must FAIL")
-	}
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Now = func() time.Time { return base }
+		res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
+		if res.Pass {
+			t.Fatal("overlapping compacted Event.Count scale-up/scale-down pair totaling 7 flips must FAIL")
+		}
+	})
+
+	t.Run("monotonic ramp-up then ramp-down counts only one chronological flip", func(t *testing.T) {
+		workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "ramp-web")
+		t.Cleanup(func() { workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "ramp-web") })
+
+		cs := fake.NewSimpleClientset()
+		evUp := scaleEvent("apps", "Deployment", "ramp-web", true, base.Add(-20*time.Minute))
+		evUp.FirstTimestamp = metav1.NewTime(base.Add(-35 * time.Minute))
+		evUp.Count = 5
+		evDown := scaleEvent("apps", "Deployment", "ramp-web", false, base.Add(-2*time.Minute))
+		evDown.FirstTimestamp = metav1.NewTime(base.Add(-10 * time.Minute))
+		evDown.Count = 5
+		for _, e := range []*corev1.Event{evUp, evDown} {
+			if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Now = func() time.Time { return base }
+		res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
+		if !res.Pass {
+			t.Fatalf("disjoint monotonic ramp-up then ramp-down must PASS (1 flip), got %+v", res)
+		}
+	})
+
+	t.Run("seven sequential rolling updates in 1h do not accumulate single-retirement flips", func(t *testing.T) {
+		workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "cicd-web")
+		t.Cleanup(func() { workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "cicd-web") })
+
+		cs := fake.NewSimpleClientset()
+		var seq []*corev1.Event
+		minOff := 55
+		// Initial rs-1 live, then 7 sequential rollouts: rs-2..rs-8.
+		seq = append(seq, scaleRSEvent("apps", "cicd-web", "rs-1", true, base.Add(-time.Duration(minOff)*time.Minute)))
+		for i := 2; i <= 8; i++ {
+			minOff -= 3
+			seq = append(seq, scaleRSEvent("apps", "cicd-web", fmt.Sprintf("rs-%d", i), true, base.Add(-time.Duration(minOff)*time.Minute)))
+			minOff -= 3
+			seq = append(seq, scaleRSEvent("apps", "cicd-web", fmt.Sprintf("rs-%d", i-1), false, base.Add(-time.Duration(minOff)*time.Minute)))
+		}
+		for _, e := range seq {
+			if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Now = func() time.Time { return base }
+		res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
+		if !res.Pass {
+			t.Fatalf("7 normal sequential rolling updates in 1h must PASS, got %+v", res)
+		}
+	})
+
+	t.Run("real tug-of-war split across two RSes with 3 flips each still fails", func(t *testing.T) {
+		workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "split-flap")
+		t.Cleanup(func() { workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "split-flap") })
+
+		cs := fake.NewSimpleClientset()
+		var seq []*corev1.Event
+		minOff := 50
+		for _, rs := range []string{"rs-a", "rs-b"} {
+			for i := range 4 {
+				seq = append(seq, scaleRSEvent("apps", "split-flap", rs, i%2 == 0, base.Add(-time.Duration(minOff)*time.Minute)))
+				minOff -= 2
+			}
+		}
+		for _, e := range seq {
+			if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Now = func() time.Time { return base }
+		res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
+		if res.Pass {
+			t.Fatal("tug-of-war split across two RSes (3+3 flips) must FAIL")
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"net"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // Linux kernel reserved IPv4 routing table IDs (uapi/linux/rtnetlink.h)
@@ -74,6 +75,21 @@ type RulePortRange = netlink.RulePortRange
 
 // NewRule returns an empty policy rule with kernel wildcard defaults.
 func NewRule() *Rule { return netlink.NewRule() }
+
+// FilterIPv4Rules returns only rules with Family == unix.AF_INET so IPv6 rules
+// in mixed dumps can never mask IPv4 rules or enter IPv4 rule builders/mutations.
+func FilterIPv4Rules(rules []Rule) []Rule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]Rule, 0, len(rules))
+	for _, r := range rules {
+		if r.Family == unix.AF_INET {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 // NewRulePortRange returns a single or inclusive port range for Rule rules.
 func NewRulePortRange(start, end uint16) *RulePortRange {

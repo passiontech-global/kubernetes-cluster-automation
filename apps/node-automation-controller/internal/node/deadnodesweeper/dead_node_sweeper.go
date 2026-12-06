@@ -13,9 +13,11 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -97,6 +99,8 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 	// The PV access-mode census is likewise fetched once per sweep —
 	// every non-SNR suspect resolves attachment volume names off it.
 	pvModes := &pvCache{}
+	tplCache := &fenceTemplateCache{}
+	secretCache := make(map[fencecfg.SecretRef]*corev1.Secret)
 	// Up to 2 Ready worker canaries for the whole sweep: transport-level
 	// probe verdicts must be certified against a Ready worker kubelet
 	// (control-plane nodes are excluded because k0s CPs run no kubelet;
@@ -171,21 +175,32 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 				continue
 			}
 			hasVolumes = holds
-			if holds && !fenceUnfencedStateful() {
-				s.statefulSkipEmitted.Set(metrics.DeadNodeUnfencedStatefulSkipped, 1,
-					nodeName, nodeName)
-				log.Info("SKIP: dead node holds stateful volumes/pods without medik8s SNR CR — fail closed against split-brain",
-					"node", nodeName, "stuckPods", count)
-				heal.Escalate(ctx, heal.EscalationEvent{
-					SourceModule:      s.queue,
-					Severity:          "critical",
-					GuardrailReason:   "unfenced_stateful_blocked",
-					TargetKind:        "Node",
-					TargetName:        nodeName,
-					EvidenceSummary:   fmt.Sprintf("Dead node %s holds %d stuck stateful volume/pod attachment(s) without medik8s SNR CR; out-of-service taint blocked to prevent split-brain", nodeName, count),
-					ManualRunbookHint: fmt.Sprintf("Verify host %s is powered off out-of-band via BMC/Fencing before creating SelfNodeRemediation or tainting node out-of-service", nodeName),
-				})
+
+			verdict, hwSource := s.confirmHardwarePower(ctx, n, count, tplCache, secretCache)
+			switch verdict {
+			case hardwarePowerBlocked:
+				carryStatefulSkip(nodeName)
 				continue
+			case hardwarePowerOff:
+				reason = fmt.Sprintf("%s; hardware fenceprobe PowerOff (%s)", reason, hwSource)
+			default:
+				if holds && !fenceUnfencedStateful() {
+					s.statefulSkipEmitted.Set(metrics.DeadNodeUnfencedStatefulSkipped, 1,
+						nodeName, nodeName)
+					log.Info("SKIP: dead node holds stateful volumes/pods without medik8s SNR CR — fail closed against split-brain",
+						"node", nodeName, "stuckPods", count)
+					heal.Escalate(ctx, heal.EscalationEvent{
+						SourceModule:      s.queue,
+						Severity:          "critical",
+						GuardrailReason:   "unfenced_stateful_blocked",
+						TargetKind:        "Node",
+						TargetName:        nodeName,
+						EvidenceSummary:   fmt.Sprintf("Dead node %s holds %d stuck stateful volume/pod attachment(s) without medik8s SNR CR; out-of-service taint blocked to prevent split-brain", nodeName, count),
+						ManualRunbookHint: fmt.Sprintf("Verify host %s is powered off out-of-band via BMC/Fencing before creating SelfNodeRemediation or tainting node out-of-service", nodeName),
+						Node:              n,
+					})
+					continue
+				}
 			}
 		}
 

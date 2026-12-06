@@ -9,8 +9,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -276,5 +278,67 @@ func TestPVCLifecycleCSINodeSkipsAlreadyTaintedNode(t *testing.T) {
 	_ = probetest.Drive(t, t.Context(), p, NewPVCLifecycleGuardCheck(p))
 	if patches.Load() != 0 {
 		t.Fatalf("expected 0 node patch calls for already-tainted node (M16), got %d", patches.Load())
+	}
+}
+
+func TestPVCLifecycleCSINodeAndVA403CarriesActiveGauge(t *testing.T) {
+	csiVolumePressureGauge.Reset()
+	t.Cleanup(csiVolumePressureGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_CSI_PRESSURE_TAINT_ENABLED", "false")
+
+	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "default-sc", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}, Provisioner: "ebs.csi"}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-403"}}
+	csiNode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-403"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{{Name: "ebs.csi.aws.com", Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))}}},
+		},
+	}
+	cs := fake.NewSimpleClientset(sc, node, csiNode)
+	seedCSIVolumeAttachments(t, cs, "worker-403", "ebs.csi.aws.com", 9)
+
+	var denyResource atomic.Value
+	denyResource.Store("")
+	cs.PrependReactor("list", "volumeattachments", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyResource.Load().(string) == "va" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "volumeattachments"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "csinodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyResource.Load().(string) == "csi" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "csinodes"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewPVCLifecycleGuardCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected CSINode volume pressure failure")
+	}
+
+	// 403 on VolumeAttachments must carry active CSINode volume-pressure gauge.
+	denyResource.Store("va")
+	resVA := probetest.Drive(t, t.Context(), p, chk)
+	if resVA.Pass || resVA.Infra != nil {
+		t.Fatalf("403 volumeattachments must carry active failure without Infra, got %+v", resVA)
+	}
+	if m := probetest.FindMetric(t, "node_automation_csinode_volume_pressure", map[string]string{
+		"node": "worker-403", "driver": "ebs.csi.aws.com",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 volumeattachments must carry gauge=1, got %v", m)
+	}
+
+	// 403 on CSINodes must also carry active CSINode volume-pressure gauge.
+	denyResource.Store("csi")
+	resCSI := probetest.Drive(t, t.Context(), p, chk)
+	if resCSI.Pass || resCSI.Infra != nil {
+		t.Fatalf("403 csinodes must carry active failure without Infra, got %+v", resCSI)
+	}
+	if m := probetest.FindMetric(t, "node_automation_csinode_volume_pressure", map[string]string{
+		"node": "worker-403", "driver": "ebs.csi.aws.com",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 csinodes must carry gauge=1, got %v", m)
 	}
 }

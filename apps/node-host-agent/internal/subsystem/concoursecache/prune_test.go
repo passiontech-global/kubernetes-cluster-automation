@@ -712,9 +712,11 @@ func TestGoBuildLateAgeFreedSkipsRedundantSizeTrim(t *testing.T) {
 		c.GoBuildHighMark = int64(survivingWant) + 1024
 		c.GoBuildLowMark = 1
 	})
-	gotSz, ok := p.pruneGoBuildDirRoot(context.Background(), dirRoot, "go-build", p.cfg, logger())
+	walked := map[string]uint64{}
+	p.pruneGoBuildRoot(context.Background(), scRoot, p.cfg, walked, logger())
+	gotSz, ok := walked["go-build"]
 	if !ok {
-		t.Fatal("pruneGoBuildDirRoot returned ok=false")
+		t.Fatal("pruneGoBuildRoot did not record go-build size")
 	}
 	ccMissing(t, expired)
 	ccPresent(t, live)
@@ -831,4 +833,34 @@ func TestApplyDefaultsOwnerUIDGIDIndependent(t *testing.T) {
 	if cOnlyGID.OwnerUID != ccOwner || cOnlyGID.OwnerGID != 1000 {
 		t.Fatalf("OwnerGID=1000 got (%d,%d), want (%d,1000)", cOnlyGID.OwnerUID, cOnlyGID.OwnerGID, ccOwner)
 	}
+}
+
+func TestGoBuildGraceIndexProtectsOldReferencedOutput(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gbgi"))
+	dir := filepath.Join(sc, "go-build")
+
+	aid := strings.Repeat("a", 64)
+	oid := strings.Repeat("b", 64)
+	// Index "-a" is within ccGoBuildGraceAge (<2h), while its referenced "-d"
+	// output exceeds GoBuildMaxAge (>72h).
+	indexPath, outputPath := ccGoIndexPair(t, dir, aid, oid, 30*time.Minute)
+	veryOld := time.Now().Add(-80 * time.Hour)
+	if err := os.Chtimes(outputPath, veryOld, veryOld); err != nil {
+		t.Fatal(err)
+	}
+
+	orphanOld := ccFile(t, filepath.Join(dir, "cc", strings.Repeat("c", 64)+"-d"), 100, 80*time.Hour)
+	trimCandidate := ccFile(t, filepath.Join(dir, "dd", strings.Repeat("d", 64)+"-a"), 100, 3*time.Hour)
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoBuildHighMark = 1
+		c.GoBuildLowMark = 1
+	})
+	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
+
+	ccPresent(t, indexPath)     // <2h grace index stays exempt from size-cap candidates
+	ccPresent(t, outputPath)    // protected by the grace-window "-a" index despite >72h age & size cap
+	ccMissing(t, orphanOld)     // unreferenced old "-d" still age-pruned
+	ccMissing(t, trimCandidate) // non-grace "-a" trimmed by size cap
 }

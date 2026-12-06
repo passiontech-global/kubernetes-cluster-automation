@@ -902,3 +902,27 @@ func TestKineCNPGMaintBug09TimeoutDryRunAndMaintenanceGate(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildPGXConfigSpecialCredentialChars(t *testing.T) {
+	cfg := dbConnConfig{
+		Host:     "cnpg-kine-rw.db.svc.cluster.local",
+		Port:     "5432",
+		User:     "svc:admin+user@corp",
+		Password: "p:w+d/d?=#&% space!",
+		Database: "kine",
+		SSLMode:  "disable",
+	}
+	pcfg, err := buildPGXConfig(cfg)
+	if err != nil {
+		t.Fatalf("buildPGXConfig failed: %v", err)
+	}
+	if pcfg.User != cfg.User {
+		t.Fatalf("parsed User = %q, want %q (plus/special chars must not turn into spaces)", pcfg.User, cfg.User)
+	}
+	if pcfg.Password != cfg.Password {
+		t.Fatalf("parsed Password = %q, want %q", pcfg.Password, cfg.Password)
+	}
+	if pcfg.Database != cfg.Database {
+		t.Fatalf("parsed Database = %q, want %q", pcfg.Database, cfg.Database)
+	}
+}

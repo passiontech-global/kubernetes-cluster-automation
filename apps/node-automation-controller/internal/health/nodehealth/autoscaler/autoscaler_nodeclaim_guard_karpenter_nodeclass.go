@@ -109,6 +109,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 				Obj:    p,
 				Action: "karpenter-antithrash-pod",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(pctx context.Context) error {
 				_, err := c.CS.CoreV1().Pods(p.Namespace).Patch(
 					pctx, p.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -199,6 +200,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 			Now:          now,
 			TargetModule: CheckNameAutoscalerNodeClaimGuard,
 			TargetKey:    targetKey,
+			Policy:       c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.CS.CoreV1().Pods(p.Namespace).Patch(
 				pctx, p.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -263,6 +265,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 			Now:          now,
 			TargetModule: CheckNameAutoscalerNodeClaimGuard,
 			TargetKey:    targetKey,
+			Policy:       c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(
 				pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -329,6 +332,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 			Now:          now,
 			TargetModule: CheckNameAutoscalerNodeClaimGuard,
 			TargetKey:    targetKey,
+			Policy:       c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.Dyn.Resource(nodeClaimGVRNodePool).Patch(
 				pctx, np.GetName(), types.MergePatchType, patch, metav1.PatchOptions{},

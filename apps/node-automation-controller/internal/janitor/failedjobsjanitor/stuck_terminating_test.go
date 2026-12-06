@@ -720,6 +720,28 @@ func TestReapBlockingTerminalPVCPodsGuardsAndUIDRVPrecondition(t *testing.T) {
 			t.Fatalf("expected %s to keep pvc-protection for KCM (or non-empty pods), got %v", pvcName, got.Finalizers)
 		}
 	}
+
+	// Emitted events.k8s.io/v1 Warning Events must carry explicit EventTime and ReportingInstance.
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	reapEvents := 0
+	for _, ev := range evs.Items {
+		if ev.Reason != pvcTerminalPodReapEventReason {
+			continue
+		}
+		reapEvents++
+		if !ev.EventTime.Time.Equal(now) {
+			t.Fatalf("event %s EventTime = %v, want %v", ev.Name, ev.EventTime.Time, now)
+		}
+		if ev.ReportingInstance != "failed-jobs-janitor" {
+			t.Fatalf("event %s ReportingInstance = %q, want failed-jobs-janitor", ev.Name, ev.ReportingInstance)
+		}
+	}
+	if reapEvents != 2 {
+		t.Fatalf("expected 2 %s events, got %d", pvcTerminalPodReapEventReason, reapEvents)
+	}
 }
 
 func TestReapBlockingTerminalPVCPodsCapDryRunAndMaintenance(t *testing.T) {

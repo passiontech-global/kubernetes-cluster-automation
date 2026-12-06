@@ -15,10 +15,14 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -32,12 +36,15 @@ type coreDNSUpstreamCheck struct {
 	// emitted is the emitted-gauge ledger — a tuple that stops
 	// being reported gets DeleteLabelValues'd rather than leaking a
 	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
+	emitted         state.GaugeLedger[string]
+	headlessEmitted state.GaugeLedger[string]
 	// seen is the PromQL-path first-seen ledger — an upstream
 	// failure signature must persist coreDNSUpstreamMinAge before
 	// the isolated-failure heal fires, same posture the readiness
 	// fallback gets from its 10m unready window.
-	seen state.FirstSeenLedger
+	seen                  state.FirstSeenLedger
+	headlessEventCooldown state.CooldownSet
+	headlessEscCooldown   state.CooldownSet
 }
 
 // newCoreDNSUpstreamCheck builds the coredns-upstream check — its only state
@@ -55,7 +62,11 @@ const (
 	coreDNSFallbackMinAge   = 10 * time.Minute
 	// coreDNSUpstreamMinAge is the PromQL-path persistence window —
 	// a single-sweep upstream blip must not delete a DNS pod.
-	coreDNSUpstreamMinAge = 10 * time.Minute
+	coreDNSUpstreamMinAge           = 10 * time.Minute
+	coreDNSHeadlessFanoutThreshold  = 500
+	coreDNSHeadlessEventCooldown    = 30 * time.Minute
+	coreDNSHeadlessEscalateCooldown = time.Hour
+	coreDNSHeadlessEventReason      = "HeadlessServiceEndpointFanoutRisk"
 )
 
 var (
@@ -64,11 +75,18 @@ var (
 		Name: "node_automation_coredns_upstream_failing",
 		Help: "1 while the coredns/node-local-dns pod reports isolated upstream failures — coredns-upstream.",
 	}, []string{"namespace", "pod"})
+
+	coreDNSHeadlessFanoutGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_headless_service_endpoint_fanout_risk",
+		Help: "Ready endpoint count of Headless Services (clusterIP=None) >=500 Ready endpoints (CoreDNS fan-out risk, observe-only).",
+	}, []string{"namespace", "service"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
-		coreDNSUpstreamFailingGauge)
+		coreDNSUpstreamFailingGauge,
+		coreDNSHeadlessFanoutGauge,
+	)
 }
 
 // isDNSPod reports whether the pod is a CoreDNS or
@@ -108,7 +126,9 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if len(dnsByName) == 0 {
 		p.seen.Prune(func(string) bool { return false })
-		var rep probefw.SweepReport
+		var rep, headlessRep probefw.SweepReport
+		p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+		headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
 			"coredns/node-local-dns upstream failures: ", ", ")
 	}
@@ -260,6 +280,9 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 	}
+	var headlessRep probefw.SweepReport
+	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+	headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
 		"coredns/node-local-dns upstream failures: ", ", ")
 }
@@ -389,6 +412,153 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 			rep.Find(k)
 		}
 	}
+	var headlessRep probefw.SweepReport
+	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+	headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
 		"coredns/node-local-dns unready pods (prometheus fallback): ", ", ")
+}
+
+func (p *coreDNSUpstreamCheck) auditHeadlessServiceFanout(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	headlessRep *probefw.SweepReport,
+	summaryRep *probefw.SweepReport,
+) {
+	p.headlessEventCooldown.PruneExpired(now, coreDNSHeadlessEventCooldown)
+	p.headlessEscCooldown.PruneExpired(now, coreDNSHeadlessEscalateCooldown)
+
+	svcs, err := p.AllServices(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("headless service fan-out audit skipped (403)", "error", err)
+			headlessRep.CarryLedgerTo(&p.headlessEmitted, "services forbidden (403)", summaryRep, nil)
+			return
+		}
+		summaryRep.InfraErr(fmt.Errorf("list services for headless fanout: %w", err))
+		headlessRep.CarryLedgerTo(&p.headlessEmitted, "services list error", summaryRep, nil)
+		return
+	}
+
+	headlessSvcs := make(map[string]*corev1.Service)
+	for i := range svcs {
+		svc := &svcs[i]
+		if svc.DeletionTimestamp != nil {
+			continue
+		}
+		if svc.Spec.ClusterIP != corev1.ClusterIPNone && !slices.Contains(svc.Spec.ClusterIPs, corev1.ClusterIPNone) {
+			continue
+		}
+		headlessSvcs[svc.Namespace+"/"+svc.Name] = svc
+	}
+	if len(headlessSvcs) == 0 {
+		return
+	}
+
+	epSlices, err := p.AllEndpointSlices(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("headless service fan-out endpointslice audit skipped (403)", "error", err)
+			headlessRep.CarryLedgerTo(&p.headlessEmitted, "endpointslices forbidden (403)", summaryRep, nil)
+			return
+		}
+		summaryRep.InfraErr(fmt.Errorf("list endpointslices for headless fanout: %w", err))
+		headlessRep.CarryLedgerTo(&p.headlessEmitted, "endpointslices list error", summaryRep, nil)
+		return
+	}
+
+	readyEndpointsBySvc := make(map[string]map[string]struct{})
+	for i := range epSlices {
+		s := &epSlices[i]
+		if s.DeletionTimestamp != nil {
+			continue
+		}
+		svcName := s.Labels[discoveryv1.LabelServiceName]
+		if svcName == "" {
+			continue
+		}
+		svcKey := s.Namespace + "/" + svcName
+		if headlessSvcs[svcKey] == nil {
+			continue
+		}
+		seen := readyEndpointsBySvc[svcKey]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			readyEndpointsBySvc[svcKey] = seen
+		}
+		for j := range s.Endpoints {
+			ep := &s.Endpoints[j]
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
+				continue
+			}
+			epKey := headlessEndpointKey(s.Namespace, s.Name, j, ep)
+			seen[epKey] = struct{}{}
+		}
+	}
+
+	svcKeys := make([]string, 0, len(headlessSvcs))
+	for k := range headlessSvcs {
+		svcKeys = append(svcKeys, k)
+	}
+	slices.Sort(svcKeys)
+
+	for _, svcKey := range svcKeys {
+		svc := headlessSvcs[svcKey]
+		readyCount := len(readyEndpointsBySvc[svcKey])
+		if readyCount < coreDNSHeadlessFanoutThreshold {
+			continue
+		}
+		detail := fmt.Sprintf("headless Service %s/%s has %d Ready endpoints (>=%d CoreDNS fan-out risk)",
+			svc.Namespace, svc.Name, readyCount, coreDNSHeadlessFanoutThreshold)
+		headlessRep.Set(coreDNSHeadlessFanoutGauge, float64(readyCount), svcKey, []string{svc.Namespace, svc.Name})
+		summaryRep.Find(detail)
+		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.headlessEventCooldown, "headless-fanout."+svcKey,
+			coreDNSHeadlessEventCooldown, now, k8sevents.WarningEvent{
+				Namespace: svc.Namespace,
+				Reason:    coreDNSHeadlessEventReason,
+				Note:      detail,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Service",
+					Namespace:  svc.Namespace,
+					Name:       svc.Name,
+					UID:        svc.UID,
+				},
+				ReportingInstance: p.Name,
+			})
+		if !p.headlessEscCooldown.CooledDown(svcKey, coreDNSHeadlessEscalateCooldown, now) {
+			p.headlessEscCooldown.Stamp(svcKey, now)
+			heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameCoreDNSUpstream,
+				Severity:          "warning",
+				GuardrailReason:   "headless_service_endpoint_fanout",
+				TargetKind:        "Service",
+				TargetNamespace:   svc.Namespace,
+				TargetName:        svc.Name,
+				EvidenceSummary:   detail,
+				ManualRunbookHint: fmt.Sprintf("Inspect headless Service %s/%s (%d Ready endpoints); large headless Services inflate DNS responses and kube-dns/CoreDNS CPU/conntrack fan-out", svc.Namespace, svc.Name, readyCount),
+			})
+		}
+	}
+}
+
+func headlessEndpointKey(ns, sliceName string, idx int, ep *discoveryv1.Endpoint) string {
+	if ep.TargetRef != nil && ep.TargetRef.Name != "" {
+		refNS := ep.TargetRef.Namespace
+		if refNS == "" {
+			refNS = ns
+		}
+		if ep.TargetRef.UID != "" {
+			return string(ep.TargetRef.UID)
+		}
+		return ep.TargetRef.Kind + "/" + refNS + "/" + ep.TargetRef.Name
+	}
+	if len(ep.Addresses) > 0 {
+		return "addr/" + strings.Join(ep.Addresses, ",")
+	}
+	return fmt.Sprintf("slice/%s/%d", sliceName, idx)
 }

@@ -26,6 +26,7 @@ package apiserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -160,6 +161,22 @@ func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, writeStormEventCooldown)
 	var rep probefw.SweepReport
+
+	runProm, gateErr := p.ShouldRunAPIServerPromQL(ctx)
+	if !runProm {
+		if gateErr != nil && !errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			rep.CarryAsInfra(&p.emitted, "prometheus unavailable", gateErr)
+			return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
+				"apiserver write storm: ", ", ")
+		}
+		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			rep.CarryLedger(&p.emitted, "prometheus unconfigured")
+		} else {
+			p.seen.Forget("storm")
+		}
+		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
+			"apiserver write storm: ", ", ")
+	}
 
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -351,6 +368,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			Obj:    t.obj,
 			Action: "write-storm-suspend",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(pctx,
 				t.name, types.MergePatchType, patch, metav1.PatchOptions{})
@@ -420,6 +438,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 			Obj:    t.obj,
 			Action: "write-storm-restore",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(pctx,
 				t.name, types.MergePatchType, patch, metav1.PatchOptions{})

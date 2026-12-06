@@ -41,7 +41,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -154,22 +153,11 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.eventCooldown.PruneExpired(now, otelColEventCooldown)
 
 	var rep probefw.SweepReport
-	var crs []unstructured.Unstructured
-	crListOK := true
-	if c.Dyn != nil {
-		items, err := c.SafeAllUnstructured(ctx, otelColGVR)
-		switch {
-		case err == nil:
-			crs = items
-		case kube.IsCRDAbsent(err):
-		case apierrors.IsForbidden(err):
-			log.V(1).Info("OpenTelemetryCollector list skipped (403)", "error", err)
-			crListOK = false
-		default:
-			rep.InfraErr(fmt.Errorf("list opentelemetrycollectors: %w", err))
-			crListOK = false
-		}
-	}
+	crs, _, blocked := c.ListOptionalCRD(ctx, log, otelColGVR, probefw.OptionalCRDOpts{
+		Kind:       "OpenTelemetryCollector",
+		SummaryRep: &rep,
+	})
+	crListOK := !blocked
 
 	allPods, podsErr := c.AllPods(ctx)
 	if podsErr != nil {

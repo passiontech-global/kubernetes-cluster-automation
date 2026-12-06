@@ -18,6 +18,7 @@ package apiserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -156,6 +157,22 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, apfQuarantineEventCooldown, apfQuarantineMaxEventsSweep, cmp.Or(c.Name, CheckNameAPFQuarantineBreaker), now)
+
+	runProm, gateErr := c.ShouldRunAPIServerPromQL(ctx)
+	if !runProm {
+		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			return c.carryForwardResult(nil)
+		}
+		if gateErr != nil {
+			log.V(1).Info("apf-quarantine-breaker skipped: prometheus unavailable", "error", gateErr)
+			return c.carryForwardResult(gateErr)
+		}
+		c.streaks.Prune(func(string) bool { return false })
+		var stormRep, activeRep probefw.SweepReport
+		activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
+		return stormRep.Result(&c.stormEmitted, apfQuarantineStormGauge.DeleteLabelValues,
+			"apf quarantine storm: ", ", ")
+	}
 
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{

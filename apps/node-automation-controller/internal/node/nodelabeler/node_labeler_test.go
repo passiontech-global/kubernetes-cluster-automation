@@ -193,11 +193,12 @@ key-without-equals-sign-and-no-nodes
 		t.Fatal("control-plane node got a worker role label")
 	}
 
-	// Patch budget: w1 worker + w1 workload, w2 worker + w2 (workload+tier
-	// coalesced), cp1 vip = 5. The already-correct label on w1, the ghost
-	// node, comments, blanks and the node-less row produce none.
-	if n := nodePatchActions(cs); n != 5 {
-		t.Fatalf("expected 5 coalesced node patches, got %d", n)
+	// Patch budget: w1 (worker + workload coalesced), w2 (worker +
+	// workload + tier coalesced), cp1 (vip) = 3. The already-correct
+	// label on w1, the ghost node, comments, blanks and the node-less
+	// row produce none.
+	if n := nodePatchActions(cs); n != 3 {
+		t.Fatalf("expected 3 coalesced node patches, got %d", n)
 	}
 }
 
@@ -210,15 +211,15 @@ func TestNodeLabelerIdempotent(t *testing.T) {
 	if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	if first := nodePatchActions(cs); first != 2 { // worker role + workload label
-		t.Fatalf("expected 2 patches on first pass, got %d", first)
+	if first := nodePatchActions(cs); first != 1 { // worker role + workload label coalesced
+		t.Fatalf("expected 1 coalesced patch on first pass, got %d", first)
 	}
 
 	if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	if n := nodePatchActions(cs); n != 2 {
-		t.Fatalf("second reconcile issued %d extra patches — not idempotent", n-2)
+	if n := nodePatchActions(cs); n != 1 {
+		t.Fatalf("second reconcile issued %d extra patches — not idempotent", n-1)
 	}
 }
 

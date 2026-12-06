@@ -378,7 +378,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 		}
 		fprobe, fok := census.unstickFresh[pvc.Namespace]
 		if !fok {
-			fprobe.claims, fprobe.err = j.claimedPVCNames(ctx, pvc.Namespace)
+			fprobe.claims, fprobe.err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 			if fprobe.err != nil {
 				metrics.IncError(j.queue)
 			}
@@ -391,7 +391,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 			return false
 		}
 	} else {
-		freshClaims, err = j.claimedPVCNames(ctx, pvc.Namespace)
+		freshClaims, err = j.claimedPVCNamesLive(ctx, pvc.Namespace)
 		if err != nil {
 			metrics.IncError(j.queue)
 			log.Error(err, "fresh pod re-query failed — keeping pvc-protection finalizer (fail closed)",
@@ -665,7 +665,7 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 
 	// Live quorum check against namespace pods right before deleting: any
 	// non-terminal pod scheduled since the census aborts the reap.
-	freshLive, err := j.claimedPVCNames(ctx, pvc.Namespace)
+	freshLive, err := j.claimedPVCNamesLive(ctx, pvc.Namespace)
 	if err != nil {
 		metrics.IncError(j.queue)
 		log.Error(err, "fresh live-pod check failed — skipping terminal pod reap (fail closed)",
@@ -779,7 +779,7 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 			"pod", live.Namespace+"/"+live.Name, "phase", live.Status.Phase,
 			"pvc", pvc.Namespace+"/"+pvc.Name,
 			"finishedFor", now.Sub(finishedAt).Truncate(time.Minute))
-		_ = k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitWarningEvent(ctx, j.cs, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("pvc-term-pod."+live.Name, ledgerKey, now),
 			Namespace: live.Namespace,
 			Regarding: corev1.ObjectReference{
@@ -792,7 +792,12 @@ func (j *failedJobsJanitor) reapBlockingTerminalPVCPodsWithCensus(
 			Reason: pvcTerminalPodReapEventReason,
 			Note: fmt.Sprintf("Reaped blocking %s pod %s/%s (finished %s ago) holding kubernetes.io/pvc-protection on Terminating PVC %s/%s",
 				live.Status.Phase, live.Namespace, live.Name, now.Sub(finishedAt).Truncate(time.Minute), fullPVC.Namespace, fullPVC.Name),
-		})
+			ReportingInstance: cmp.Or(j.queue, "failed-jobs-janitor"),
+			Now:               now,
+		}); evErr != nil {
+			log.Error(evErr, "StuckPVCTerminalPodReaped event create failed",
+				"pod", live.Namespace+"/"+live.Name, "pvc", pvc.Namespace+"/"+pvc.Name)
+		}
 	}
 	return deleted
 }
@@ -814,56 +819,67 @@ func (c *pvcCensus) probeNamespacePodClaims(ctx context.Context,
 	anyClaims := map[string]bool{}
 	deadFailed := map[string]string{}
 	terminalPods := map[string][]*corev1.Pod{}
-	listErr := kube.ListEach(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
-		kube.Pods(j.cs, ns),
-		func(page []corev1.Pod) error {
-			for i := range page {
-				p := &page[i]
-				claims := kube.PodClaimedPVCs(p)
-				if len(claims) == 0 {
-					continue
-				}
-				var isInUse, isLive, isDeadFailed, isTerminalEligible bool
-				switch p.Status.Phase {
-				case corev1.PodSucceeded:
-					isTerminalEligible = true
-				case corev1.PodFailed:
-					if p.Spec.NodeName != "" {
-						if !ready[p.Spec.NodeName] {
-							isInUse = true
-							isDeadFailed = true
-						} else {
-							isTerminalEligible = true
-						}
-					}
-				default:
+	visitPod := func(p *corev1.Pod) {
+		claims := kube.PodClaimedPVCs(p)
+		if len(claims) == 0 {
+			return
+		}
+		var isInUse, isLive, isDeadFailed, isTerminalEligible bool
+		switch p.Status.Phase {
+		case corev1.PodSucceeded:
+			isTerminalEligible = true
+		case corev1.PodFailed:
+			if p.Spec.NodeName != "" {
+				if !ready[p.Spec.NodeName] {
 					isInUse = true
-					isLive = true
-				}
-				var pCopy *corev1.Pod
-				if isTerminalEligible {
-					cObj := *p
-					pCopy = &cObj
-				}
-				for _, claim := range claims {
-					anyClaims[claim] = true
-					if isInUse {
-						inUse[claim] = true
-					}
-					if isLive {
-						liveClaims[claim] = true
-					}
-					if isDeadFailed && deadFailed[claim] == "" {
-						deadFailed[claim] = p.Name
-					}
-					if pCopy != nil {
-						terminalPods[claim] = append(terminalPods[claim], pCopy)
-					}
+					isDeadFailed = true
+				} else {
+					isTerminalEligible = true
 				}
 			}
-			return nil
-		})
+		default:
+			isInUse = true
+			isLive = true
+		}
+		var pCopy *corev1.Pod
+		if isTerminalEligible {
+			cObj := *p
+			pCopy = &cObj
+		}
+		for _, claim := range claims {
+			anyClaims[claim] = true
+			if isInUse {
+				inUse[claim] = true
+			}
+			if isLive {
+				liveClaims[claim] = true
+			}
+			if isDeadFailed && deadFailed[claim] == "" {
+				deadFailed[claim] = p.Name
+			}
+			if pCopy != nil {
+				terminalPods[claim] = append(terminalPods[claim], pCopy)
+			}
+		}
+	}
+	var listErr error
+	if warmPods, warm := j.census.WarmPods(); warm {
+		for i := range warmPods {
+			if warmPods[i].Namespace == ns {
+				visitPod(&warmPods[i])
+			}
+		}
+	} else {
+		listErr = kube.ListEach(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.Pods(j.cs, ns),
+			func(page []corev1.Pod) error {
+				for i := range page {
+					visitPod(&page[i])
+				}
+				return nil
+			})
+	}
 	pr := nsPodClaimsProbe{
 		inUseClaims:        inUse,
 		liveClaims:         liveClaims,

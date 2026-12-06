@@ -72,6 +72,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 			Kind:       "ScaledObject",
 			Rep:        gitopsRep,
 			SummaryRep: summaryRep,
+			Ledger:     &c.gitopsEmitted,
 			CarryPred: func(_ string, lv []string) bool {
 				return len(lv) >= 5 && strings.HasPrefix(lv[4], "ScaledObject/")
 			},
@@ -87,6 +88,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 			Kind:       "Application",
 			Rep:        gitopsRep,
 			SummaryRep: summaryRep,
+			Ledger:     &c.gitopsEmitted,
 			CarryPred: func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[3] == "argocd"
 			},

@@ -27,6 +27,9 @@ func TestCJPromMetricsQuery(t *testing.T) {
 					`{"metric":{"node":"worker-1","pod":"nha-old"},"value":[1700000000,"%d"]},`+
 					`{"metric":{"node":"worker-1","pod":"nha-new"},"value":[1700000000,"%d"]}]}}`,
 					12*gib, 30*gib)
+			case strings.Contains(q, cjMetricSharedCacheBytes) && strings.Contains(q, `node="worker-1"`):
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"node":"worker-1"},"value":[1700000000,"%d"]}]}}`, 40*gib)
 			case strings.Contains(q, cjMetricTrashBytes) && strings.Contains(q, `node="worker-1"`):
 				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[`+
 					`{"metric":{"node":"worker-1"},"value":[1700000000,"%d"]}]}}`, 4*gib)
@@ -44,6 +47,10 @@ func TestCJPromMetricsQuery(t *testing.T) {
 		bc, ok, err := pm.BaggageclaimBytes(ctx, "worker-1")
 		if err != nil || !ok || bc != 30*gib {
 			t.Fatalf("BaggageclaimBytes = (%d, %v, %v), want (%d, true, nil)", bc, ok, err, 30*gib)
+		}
+		sc, ok, err := pm.SharedCacheBytes(ctx, "worker-1")
+		if err != nil || !ok || sc != 40*gib {
+			t.Fatalf("SharedCacheBytes = (%d, %v, %v), want (%d, true, nil)", sc, ok, err, 40*gib)
 		}
 		tr, ok, err := pm.TrashBytes(ctx, "worker-1")
 		if err != nil || !ok || tr != 4*gib {

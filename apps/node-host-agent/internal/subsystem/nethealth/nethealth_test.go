@@ -156,6 +156,7 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 		*buf = e.timex
 		return 0, e.adjErr
 	}
+	n.cfg.routeSessionFn = nil
 	n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return e.nlRules, nil
 	}
@@ -202,7 +203,7 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 // priority + lookup table + optional host dst ("to <ip>", the
 // /32-or-/128 shape iproute2 prints for a bare address).
 func nlRule(pref, table int, dst string) netlink.Rule {
-	r := netlink.Rule{Priority: pref, Table: table}
+	r := netlink.Rule{Family: unix.AF_INET, Priority: pref, Table: table}
 	if dst != "" {
 		ip := net.ParseIP(dst)
 		if ip == nil {
@@ -210,6 +211,8 @@ func nlRule(pref, table int, dst string) netlink.Rule {
 		}
 		if ip4 := ip.To4(); ip4 != nil {
 			ip = ip4
+		} else {
+			r.Family = unix.AF_INET6
 		}
 		bits := 8 * len(ip)
 		r.Dst = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
@@ -452,12 +455,12 @@ func TestApplyDefaultsZeroConfig(t *testing.T) {
 			c.runHostCmd != nil, c.runMountCmd != nil, c.dnsProbe != nil,
 			c.tcpProbe != nil, c.ping != nil, c.probeHTTP != nil, c.unixGet != nil)
 	}
-	if c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
+	if c.routeSessionFn == nil || c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
 		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil ||
 		c.routesFn == nil || c.routeReplaceDefaultFn == nil || c.linkIndexFn == nil ||
 		c.conntrackListFn == nil || c.conntrackDeleteFn == nil {
-		t.Fatalf("default netlink seam missing: rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
-			c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
+		t.Fatalf("default netlink seam missing: session=%v rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
+			c.routeSessionFn != nil, c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
 			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil,
 			c.routesFn != nil, c.routeReplaceDefaultFn != nil, c.linkIndexFn != nil,
 			c.conntrackListFn != nil, c.conntrackDeleteFn != nil)

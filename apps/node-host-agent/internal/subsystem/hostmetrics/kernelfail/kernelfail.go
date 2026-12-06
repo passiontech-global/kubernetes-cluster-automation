@@ -58,6 +58,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -297,10 +298,15 @@ type Deps struct {
 	// Collector's cfg.Clock carries, so a post-New Clock.Set lands
 	// here exactly like the old cfg.Clock.Now() reads did.
 	Clock *timex.Cell
+	// Escalate is the optional S4 webhook escalation client.
+	Escalate *escalate.Client
 
 	// StatfsFn reads fs usage for mount free-space checks (e.g. XFS
 	// fragmentation early warning). Nil defaults to unix.Statfs.
 	StatfsFn func(string, *unix.Statfs_t) error
+	// StatfsTimeout bounds a single statfs call (default 2s when <= 0)
+	// so a D-state mount cannot wedge the latch runner tick loop.
+	StatfsTimeout time.Duration
 	// Adjtimex reads kernel clock-sync state for the chronyc
 	// fallback — the one Config seam private to the parent
 	// package, so it crosses as a bound closure over cfg (late

@@ -125,6 +125,47 @@ func (d *Deps) CiliumEncryptPeers(ctx context.Context, e *CycleEnv) (int, error)
 	return n, nil
 }
 
+// CiliumEndpoints fetches /v1/endpoint from the cilium agent socket,
+// using e.CiliumEndpointOnce when set (one scrape per cycle shared across
+// cilium-init, cilium-ipam-reap, and cilium-fqdn) and falling back to an
+// uncached UnixGet when nil.
+func (d *Deps) CiliumEndpoints(ctx context.Context, e *CycleEnv) ([]byte, error) {
+	if e != nil && e.CiliumEndpointOnce != nil {
+		return e.CiliumEndpointOnce(ctx)
+	}
+	return d.Cfg.Seams.Cilium.UnixGet(ctx, d.Cfg.Cilium.Socket, "/v1/endpoint")
+}
+
+// CiliumService fetches /v1/service from the cilium agent socket,
+// using e.CiliumServiceOnce when set (one scrape per cycle shared across
+// cilium-lrp and cilium-kpr-stale) and falling back to UnixGet when nil.
+func (d *Deps) CiliumService(ctx context.Context, e *CycleEnv) ([]byte, error) {
+	if e != nil && e.CiliumServiceOnce != nil {
+		return e.CiliumServiceOnce(ctx)
+	}
+	return d.Cfg.Seams.Cilium.UnixGet(ctx, d.Cfg.Cilium.Socket, "/v1/service")
+}
+
+// CiliumServiceBackends returns the local BPF service map's backend
+// counts keyed "<namespace>/<name>", reusing e.CiliumServiceOnce when set.
+func (d *Deps) CiliumServiceBackends(ctx context.Context, e *CycleEnv) (map[string]int, error) {
+	body, err := d.CiliumService(ctx, e)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCiliumServiceBackends(body)
+}
+
+// CiliumServiceBackendIPs returns unique normalized backend IPs keyed by
+// "<namespace>/<name>", reusing e.CiliumServiceOnce when set.
+func (d *Deps) CiliumServiceBackendIPs(ctx context.Context, e *CycleEnv) (map[string][]string, error) {
+	body, err := d.CiliumService(ctx, e)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCiliumServiceBackendIPs(body)
+}
+
 // ServiceBackends returns the local BPF service map's backend
 // counts keyed "<namespace>/<name>" — the cilium-lrp desync
 // evidence source. GET /v1/service off the agent socket through

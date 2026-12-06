@@ -11,8 +11,6 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 )
 
 // maxProfilerValuesPerKey caps the per-key distinct-hash set at the
@@ -49,17 +47,10 @@ func hashLabelValue(s string) uint64 {
 }
 
 func (p *securityLabelProfiler) observe(id *unstructured.Unstructured) {
-	sec, found := k8smeta.NestedStringMap(id.Object, "security-labels")
-	if !found {
-		sec, _ = k8smeta.NestedStringMap(id.Object, "spec", "security-labels")
-	}
-	if len(sec) == 0 {
-		return
-	}
-	if p.values == nil {
-		p.values = map[string]map[uint64]struct{}{}
-	}
-	for k, v := range sec {
+	visitSecurityLabels(id, func(k, v string) bool {
+		if p.values == nil {
+			p.values = map[string]map[uint64]struct{}{}
+		}
 		set := p.values[k]
 		if set == nil {
 			set = map[uint64]struct{}{}
@@ -68,7 +59,8 @@ func (p *securityLabelProfiler) observe(id *unstructured.Unstructured) {
 		if len(set) < maxProfilerValuesPerKey {
 			set[hashLabelValue(v)] = struct{}{}
 		}
-	}
+		return true
+	})
 }
 
 func (p *securityLabelProfiler) top(n int) []string {

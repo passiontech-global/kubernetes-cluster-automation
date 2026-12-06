@@ -121,7 +121,7 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	activeInfo, activeErr := collectActiveCSIHandles(ctx, c.d.Cfg.PodsDir, c.d.Cfg.Client, e, tasks)
+	activeInfo, activeErr := collectActiveCSIHandles(ctx, c.d, c.d.Cfg.PodsDir, c.d.Cfg.Client, e, tasks)
 	if activeErr != nil {
 		c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-voldata",
 			fmt.Sprintf("suspect: %s read active pod CSI vol_data failed: %v — fail closed",
@@ -213,7 +213,7 @@ func (c *CSIGlobalMountCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return activePinned[id]
 	})
 
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog(wdeps.CheckCSIGlobalMount+"-held",
 			fmt.Sprintf("suspect: %s unmount held — cluster maintenance in progress",
 				wdeps.CheckCSIGlobalMount),

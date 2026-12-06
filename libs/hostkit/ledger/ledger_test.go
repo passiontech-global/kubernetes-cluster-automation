@@ -785,3 +785,111 @@ func TestTimedSeenSetBackwardOverwriteRecomputesMaxAt(t *testing.T) {
 		t.Fatalf("multi-key backward overwrite maxAt = %v, want %v", s.maxAt, tMid)
 	}
 }
+
+func TestCooldownAndFirstSeenPruneExpiredHeapWatermarkAndStaleEntries(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+
+	t.Run("cooldown_heap_pop_watermark_and_stale_entries", func(t *testing.T) {
+		var c CooldownSet
+		c.Stamp("a", t0)
+		c.Stamp("b", t0.Add(30*time.Second))
+		c.Stamp("c", t0.Add(2*time.Minute))
+		if !c.maxAt.Equal(t0.Add(2 * time.Minute)) {
+			t.Fatalf("maxAt = %v, want t0+2m", c.maxAt)
+		}
+
+		// Backward overwrite of maxAt holder tightens maxAt monotonically to next max.
+		c.Stamp("c", t0.Add(45*time.Second))
+		if !c.maxAt.Equal(t0.Add(45 * time.Second)) {
+			t.Fatalf("maxAt after backward overwrite = %v, want t0+45s", c.maxAt)
+		}
+
+		// Inject a stale orphan heap entry and a mismatched heap timestamp to verify
+		// PruneExpired discards/resyncs stale heap entries without counting false evictions.
+		c.idx.upsert("orphan-stale", t0.Add(-10*time.Hour))
+		c.idx.upsert("b", t0.Add(-10*time.Hour))
+
+		if pruned := c.PruneExpired(t0.Add(90*time.Second), time.Minute); pruned != 1 {
+			t.Fatalf("PruneExpired = %d, want 1 (only 'a')", pruned)
+		}
+		if c.Len() != 2 {
+			t.Fatalf("Len = %d, want 2", c.Len())
+		}
+		if _, ok := c.Last("a"); ok {
+			t.Fatal("expected 'a' to be pruned")
+		}
+		if _, ok := c.Last("b"); !ok {
+			t.Fatal("expected 'b' to remain after heap timestamp resync")
+		}
+		if _, ok := c.Last("c"); !ok {
+			t.Fatal("expected 'c' to remain")
+		}
+
+		// Future-skewed entry triggers watermark scan and recomputes maxAt.
+		c.Stamp("future", t0.Add(10*time.Minute))
+		if !c.maxAt.Equal(t0.Add(10 * time.Minute)) {
+			t.Fatalf("maxAt = %v, want t0+10m", c.maxAt)
+		}
+		if pruned := c.PruneExpired(t0.Add(90*time.Second), time.Minute); pruned != 1 {
+			t.Fatalf("PruneExpired(future) = %d, want 1", pruned)
+		}
+		if !c.maxAt.Equal(t0.Add(45 * time.Second)) {
+			t.Fatalf("recomputed maxAt = %v, want t0+45s", c.maxAt)
+		}
+
+		// Advancing past remaining entries empties map and resets maxAt.
+		if pruned := c.PruneExpired(t0.Add(5*time.Minute), time.Minute); pruned != 2 {
+			t.Fatalf("PruneExpired(drain) = %d, want 2", pruned)
+		}
+		if c.Len() != 0 || c.last != nil || !c.maxAt.IsZero() {
+			t.Fatalf("expected empty CooldownSet and zero maxAt, len=%d map=%v maxAt=%v", c.Len(), c.last, c.maxAt)
+		}
+	})
+
+	t.Run("first_seen_heap_pop_watermark_and_stale_entries", func(t *testing.T) {
+		var l FirstSeenLedger
+		l.Observe("a", t0)
+		l.Observe("b", t0.Add(30*time.Second))
+		l.Seed("c", t0.Add(5*time.Minute))
+		if !l.maxAt.Equal(t0.Add(5 * time.Minute)) {
+			t.Fatalf("maxAt = %v, want t0+5m", l.maxAt)
+		}
+		// Earlier Seed on maxAt holder tightens maxAt.
+		l.Seed("c", t0.Add(40*time.Second))
+		if !l.maxAt.Equal(t0.Add(40 * time.Second)) {
+			t.Fatalf("maxAt after earlier Seed = %v, want t0+40s", l.maxAt)
+		}
+
+		l.idx.upsert("orphan-stale", t0.Add(-10*time.Hour))
+		l.idx.upsert("b", t0.Add(-10*time.Hour))
+
+		if pruned := l.PruneExpired(t0.Add(90*time.Second), time.Minute); pruned != 1 {
+			t.Fatalf("PruneExpired = %d, want 1 (only 'a')", pruned)
+		}
+		if l.Len() != 2 {
+			t.Fatalf("Len = %d, want 2", l.Len())
+		}
+		if _, ok := l.Seen("b", t0.Add(90*time.Second)); !ok {
+			t.Fatal("expected 'b' to remain")
+		}
+
+		// Observe self-heal on future-skewed entry updates watermark monotonically.
+		l.Seed("future", t0.Add(10*time.Minute))
+		if !l.maxAt.Equal(t0.Add(10 * time.Minute)) {
+			t.Fatalf("maxAt = %v, want t0+10m", l.maxAt)
+		}
+		if pruned := l.PruneExpired(t0.Add(90*time.Second), time.Minute); pruned != 1 {
+			t.Fatalf("PruneExpired(future) = %d, want 1", pruned)
+		}
+		if !l.maxAt.Equal(t0.Add(40 * time.Second)) {
+			t.Fatalf("recomputed maxAt = %v, want t0+40s", l.maxAt)
+		}
+
+		if pruned := l.PruneExpired(t0.Add(5*time.Minute), time.Minute); pruned != 2 {
+			t.Fatalf("PruneExpired(drain) = %d, want 2", pruned)
+		}
+		if l.Len() != 0 || l.seen != nil || !l.maxAt.IsZero() {
+			t.Fatalf("expected empty FirstSeenLedger and zero maxAt, len=%d map=%v maxAt=%v", l.Len(), l.seen, l.maxAt)
+		}
+	})
+}

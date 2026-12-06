@@ -44,7 +44,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 
 	var errPolicies map[string]bool
 	var promErrs map[string]error
-	if allowTrips || hasAnyBrokenPolicy(censuses) || g.PromEndpoint != "" {
+	if allowTrips || hasAnyBrokenPolicy(censuses) || g.PromEndpoint != "" || g.PromUnreachable {
 		errPolicies, promErrs = queryCELErrorPolicies(ctx, g)
 		if joined := errors.Join(promErrs[KindValidatingPolicy], promErrs[KindMutatingPolicy]); joined != nil {
 			metrics.IncError(g.Queue)
@@ -317,7 +317,17 @@ func tripReason(paramFault, celErrFault, costBudgetFault bool) string {
 }
 
 func queryCELErrorPolicies(ctx context.Context, g *guardstate.Guard) (map[string]bool, map[string]error) {
-	if g == nil || g.PromEndpoint == "" {
+	if g == nil {
+		return nil, nil
+	}
+	if g.PromEndpoint == "" {
+		if g.PromUnreachable {
+			err := errors.New("prometheus endpoint temporarily unreachable")
+			return nil, map[string]error{
+				KindValidatingPolicy: err,
+				KindMutatingPolicy:   err,
+			}
+		}
 		return nil, nil
 	}
 	out := map[string]bool{}

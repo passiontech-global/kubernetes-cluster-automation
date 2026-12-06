@@ -54,6 +54,9 @@ func TestHPAScalingGuardMaxReplicasSaturated(t *testing.T) {
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected Warning Event in prod, got err=%v count=%d", err, len(evs.Items))
 	}
+	if evs.Items[0].ReportingInstance != chk.Name || evs.Items[0].ReportingInstance == "" {
+		t.Fatalf("ReportingInstance = %q, want non-empty (%q)", evs.Items[0].ReportingInstance, chk.Name)
+	}
 
 	// Drop currentReplicas below maxReplicas -> recovers and prunes series.
 	typedHPA, err := cs.AutoscalingV2().HorizontalPodAutoscalers("prod").Get(t.Context(), "api-hpa", metav1.GetOptions{})

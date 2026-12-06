@@ -259,6 +259,11 @@ type sweepSnapshot struct {
 	podNodesViewGen uint64
 	podNodesViewSrc []corev1.Pod
 
+	pvcViewMu   sync.Mutex
+	pvcViewGen  uint64
+	pvcViewSrc  []corev1.PersistentVolumeClaim
+	pvcFiltered []corev1.PersistentVolumeClaim
+
 	// promQueries dedupes identical instant PromQL strings inside
 	// one sweep — several checks issue the same vector (kube-state
 	// series, linkerd metrics) and each used to pay a full

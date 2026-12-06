@@ -258,7 +258,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 	tlsKey := ns + "/" + name + "/" + ingressReasonTLSInvalid
 
 	var tlsIssues []string
-	var hadTransientErr bool
+	var hadForbidden, hadTransientErr bool
 	var lastErr error
 
 	for _, tls := range ing.Spec.TLS {
@@ -276,6 +276,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 				delete(p.secretCache, secNN)
 				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s not found", ns, secretName))
 			case apierrors.IsForbidden(err):
+				hadForbidden = true
 			default:
 				hadTransientErr = true
 				lastErr = err
@@ -326,8 +327,10 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 		})
 		return
 	}
-	if hadTransientErr {
-		rep.InfraErr(fmt.Errorf("get TLS secret for ingress %s/%s: %w", ns, name, lastErr))
+	if hadTransientErr || hadForbidden {
+		if hadTransientErr {
+			rep.InfraErr(fmt.Errorf("get TLS secret for ingress %s/%s: %w", ns, name, lastErr))
+		}
 		if lv, ok := p.emitted.Last()[tlsKey]; ok {
 			rep.Carry(tlsKey, lv)
 			rep.Find(fmt.Sprintf("%s/%s (%s)", ns, name, ingressReasonTLSInvalid))
@@ -556,20 +559,20 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	workloadsLoaded map[string]bool,
 	rep *probefw.SweepReport,
 ) {
-	if workloadsLoaded[ns] {
+	if workloadsLoaded[ns] || workloadsLoaded["*"] {
 		return
 	}
-	workloadsLoaded[ns] = true
+	workloadsLoaded["*"] = true
 
 	if deps, err := p.AllDeployments(ctx); err != nil {
-		log.Info("WARN: ingress-health-guard deployment list failed", "namespace", ns, "error", err)
+		log.Info("WARN: ingress-health-guard deployment list failed", "error", err)
 	} else {
 		for i := range deps {
 			d := &deps[i]
-			if d.Namespace != ns {
+			if workloadsLoaded[d.Namespace] {
 				continue
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[d.Namespace] = append(workloadsByNS[d.Namespace], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, d),
 				templateLabels: d.Spec.Template.Labels,
 				replicas:       d.Spec.Replicas,
@@ -578,14 +581,14 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	}
 
 	if stss, err := p.AllStatefulSets(ctx); err != nil {
-		log.Info("WARN: ingress-health-guard statefulset list failed", "namespace", ns, "error", err)
+		log.Info("WARN: ingress-health-guard statefulset list failed", "error", err)
 	} else {
 		for i := range stss {
 			s := &stss[i]
-			if s.Namespace != ns {
+			if workloadsLoaded[s.Namespace] {
 				continue
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[s.Namespace] = append(workloadsByNS[s.Namespace], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, s),
 				templateLabels: s.Spec.Template.Labels,
 				replicas:       s.Spec.Replicas,
@@ -602,7 +605,8 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	}); roAvail && !roBlocked {
 		for i := range ros {
 			r := &ros[i]
-			if r.GetNamespace() != ns {
+			rns := r.GetNamespace()
+			if workloadsLoaded[rns] {
 				continue
 			}
 			tl, _ := k8smeta.NestedStringMap(r.Object, "spec", "template", "metadata", "labels")
@@ -611,7 +615,7 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 				v := int32(reps)
 				replicas = &v
 			}
-			workloadsByNS[ns] = append(workloadsByNS[ns], ingressWorkload{
+			workloadsByNS[rns] = append(workloadsByNS[rns], ingressWorkload{
 				annotations:    kube.EffectiveAnnos(ctx, r),
 				templateLabels: tl,
 				replicas:       replicas,
@@ -635,17 +639,24 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 		}},
 		Limit: 1,
 	})
-	if sw.Skipped() {
-		return
-	}
-	q := sw.At(0)
-	if q.Err != nil {
+	carryReload := func() {
 		for k, lv := range p.emitted.Last() {
 			if len(lv) == 3 && lv[2] == ingressReasonConfigReloadFailed {
 				rep.Carry(k, lv)
 				rep.Find(k)
 			}
 		}
+	}
+	if sw.Skipped() {
+		if sw.CircuitOpen && sw.Err != nil {
+			rep.InfraErr(sw.Err)
+		}
+		carryReload()
+		return
+	}
+	q := sw.At(0)
+	if q.Err != nil {
+		carryReload()
 		return
 	}
 

@@ -110,3 +110,41 @@ func TestParsePEMCertBundlePrefersLeafAndEarliestNotAfter(t *testing.T) {
 		t.Fatalf("garbage err=%v, want ErrNoPEMCert", err)
 	}
 }
+
+func TestPinnedFileCacheClearsPriorEntryOnOversizeOrReadError(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "cfg.yaml")
+	if err := os.WriteFile(p, []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var cache PinnedFileCache[string]
+	v, err := cache.Get(p, nil, func(b []byte) (string, bool, error) {
+		return string(b), true, nil
+	})
+	if err != nil || v != "ok\n" {
+		t.Fatalf("initial Get = (%q, %v)", v, err)
+	}
+
+	// Truncating past maxPinnedFileBytes triggers a stat/size error and clears cached state.
+	f, err := os.OpenFile(p, os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxPinnedFileBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if _, err := cache.Get(p, nil, func(b []byte) (string, bool, error) {
+		return string(b), true, nil
+	}); err == nil {
+		t.Fatal("expected oversize Get error, got nil")
+	}
+	cache.mu.Lock()
+	_, cached := cache.m[p]
+	cache.mu.Unlock()
+	if cached {
+		t.Fatal("stale entry remained cached after oversize error")
+	}
+}

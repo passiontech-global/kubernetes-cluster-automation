@@ -7,14 +7,20 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -144,5 +150,55 @@ func TestGatewayCrossNamespaceHTTPRouteConflict(t *testing.T) {
 	evs, err := cs.EventsV1().Events("team-a").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected Warning Event in team-a, got err=%v count=%d", err, len(evs.Items))
+	}
+}
+
+func TestGatewayTLSSecretGet403CarriesActiveGauge(t *testing.T) {
+	now := time.Now()
+	testutil.CleanupMetric(t, gatewayRouteUnhealthyGauge, "Gateway", "edge", "gw-403-sec", gwReasonTLSCertMissing)
+
+	gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller",
+		gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
+	gwMissing := gatewayFixture("edge", "gw-403-sec", "cilium", now.Add(-20*time.Minute),
+		gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)),
+		gwCondAt("Programmed", "True", "", now.Add(-30*time.Minute)))
+	_ = unstructured.SetNestedSlice(gwMissing.Object, []any{map[string]any{
+		"name": "https",
+		"tls": map[string]any{
+			"certificateRefs": []any{map[string]any{"kind": "Secret", "name": "absent-tls"}},
+		},
+	}}, "spec", "listeners")
+
+	var denySec atomic.Bool
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denySec.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "absent-tls", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, gwOpDyn(t, gc, gwMissing))
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected tls_cert_missing failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_gateway_route_unhealthy", map[string]string{
+		"kind": "Gateway", "namespace": "edge", "name": "gw-403-sec", "reason": gwReasonTLSCertMissing,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("sweep 1 expected tls_cert_missing gauge=1, got %v", m)
+	}
+
+	denySec.Store(true)
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("403 secret get must carry active tls_cert_missing without Infra error, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_gateway_route_unhealthy", map[string]string{
+		"kind": "Gateway", "namespace": "edge", "name": "gw-403-sec", "reason": gwReasonTLSCertMissing,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 secret get must carry tls_cert_missing gauge=1, got %v", m)
 	}
 }

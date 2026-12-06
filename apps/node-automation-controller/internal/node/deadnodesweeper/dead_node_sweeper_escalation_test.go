@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestDeadNodeSweeperBranchBEscalatesCritical(t *testing.T) {
@@ -53,12 +54,13 @@ func TestDeadNodeSweeperBranchBEscalatesCritical(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckStateful,
 		pvWithModes("pv-rwo", corev1.ReadWriteOnce),
 		pvc,
 	)
-	s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(context.Context, string) (bool, error) {
-		return false, nil
+	s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
+		return node == "w-canary", nil
 	})
 	s.queue = "dead-node-sweeper"
 

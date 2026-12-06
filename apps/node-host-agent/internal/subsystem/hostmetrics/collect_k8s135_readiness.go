@@ -194,16 +194,11 @@ func (c *Collector) auditKubeletConfig(add func(reason, key string)) {
 			add("unreadable", "kubelet-config")
 			return
 		}
-		data, err := k0sconfig.ReadConfigBounded(resolved, k0sconfig.MaxConfigBytes)
+		parsed, err := c.readKubeletConfigYAML(resolved)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
-			add("unreadable", "kubelet-config")
-			return
-		}
-		var parsed map[string]any
-		if err := yaml.Unmarshal(data, &parsed); err != nil {
 			add("unreadable", "kubelet-config")
 			return
 		}

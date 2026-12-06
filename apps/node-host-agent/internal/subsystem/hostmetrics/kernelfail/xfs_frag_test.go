@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,5 +249,100 @@ func TestXFSFragmentationTwoSampleHysteresisDedupAndRecovery(t *testing.T) {
 	f.r.updateXFSFragmentation(context.Background())
 	if f.deps.Store.Exists(latchdefs.LatchXFSFragmentationPressure) {
 		t.Fatal("must not latch when tiny-extent ratio < 85%")
+	}
+}
+
+func TestXFSFragmentationBlockingStatfsTimeoutAndSingleflight(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.r.deps.Clock.Set(func() time.Time { return now })
+	f.r.deps.StatfsTimeout = 40 * time.Millisecond
+	f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+	testutil.WriteFile(t, f.r.deps.MountinfoFile, strings.Join([]string{
+		"41 1 8:16 / /var/lib/containerd/wedged rw - xfs /dev/sdb1 rw",
+		"42 1 259:1 / /var/lib/k0s rw - xfs /dev/nvme0n1p1 rw",
+	}, "\n")+"\n")
+
+	unblockWedged := make(chan struct{})
+	var unblockOnce sync.Once
+	defer unblockOnce.Do(func() { close(unblockWedged) })
+
+	var wedgedCalls atomic.Int32
+	f.r.deps.StatfsFn = func(p string, st *unix.Statfs_t) error {
+		if strings.HasSuffix(p, "/var/lib/containerd/wedged") {
+			callNum := wedgedCalls.Add(1)
+			if callNum == 1 {
+				<-unblockWedged
+			}
+			st.Bsize = 4096
+			st.Blocks = 1000
+			st.Bavail = 600
+			return nil
+		}
+		st.Bsize = 4096
+		st.Blocks = 1000
+		st.Bavail = 200
+		return nil
+	}
+	f.r.deps.RunHostCmd = func(ctx context.Context, argv ...string) (string, error) {
+		return realisticFragmentedXFSFreesp, nil
+	}
+
+	// Sample 1: /mnt/wedged blocks until StatfsTimeout expires; /var/lib/k0s
+	// still finishes and records streak=1 without wedging the latch runner.
+	start := time.Now()
+	f.r.updateXFSFragmentation(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("updateXFSFragmentation blocked for %v; want bounded StatfsTimeout", elapsed)
+	}
+	if got := wedgedCalls.Load(); got != 1 {
+		t.Fatalf("wedgedCalls after sample 1 = %d, want 1", got)
+	}
+	if f.deps.Store.Exists(latchdefs.LatchXFSFragmentationPressure) {
+		t.Fatal("must not latch after only 1 sample")
+	}
+
+	// Sample 2 (+30m) while /mnt/wedged is STILL wedged: singleflight joins
+	// the existing blocked flight (no extra wedged statfs call) and times out,
+	// while /var/lib/k0s hits its 2nd consecutive breach and arms the latch.
+	now = now.Add(30 * time.Minute)
+	start = time.Now()
+	f.r.updateXFSFragmentation(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("sample 2 updateXFSFragmentation blocked for %v; want bounded StatfsTimeout", elapsed)
+	}
+	if got := wedgedCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to reuse in-flight wedged call; got wedgedCalls=%d, want 1", got)
+	}
+	if !f.deps.Store.Exists(latchdefs.LatchXFSFragmentationPressure) {
+		t.Fatal("expected /var/lib/k0s 2nd sample to latch even while /mnt/wedged is stuck")
+	}
+	confirmed := f.r.LatestXFSFragmentation()
+	if len(confirmed) != 1 || confirmed[0].Mount != "/var/lib/k0s" {
+		t.Fatalf("LatestXFSFragmentation = %+v, want [/var/lib/k0s]", confirmed)
+	}
+
+	// Unblock the wedged mount, wait for singleflight cleanup, and confirm recovery probe runs.
+	unblockOnce.Do(func() { close(unblockWedged) })
+	deadline := time.Now().Add(2 * time.Second)
+	cleared := false
+	for time.Now().Before(deadline) {
+		f.r.xfsFrag.mu.Lock()
+		n := len(f.r.xfsFrag.inflight)
+		f.r.xfsFrag.mu.Unlock()
+		if n == 0 {
+			cleared = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !cleared {
+		t.Fatal("timed out waiting for singleflight inflight entry to clear after unblock")
+	}
+
+	now = now.Add(30 * time.Minute)
+	f.r.updateXFSFragmentation(context.Background())
+	if got := wedgedCalls.Load(); got != 2 {
+		t.Fatalf("wedgedCalls after recovery = %d, want 2", got)
 	}
 }

@@ -8,17 +8,25 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -490,4 +498,214 @@ func TestCiliumPolicyBGPGuardPreExistingTimestampsAndRecovery(t *testing.T) {
 			t.Fatalf("stale BGP series not deleted for %v", tc)
 		}
 	}
+}
+
+func makeCiliumAgentDSPod(node string, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "cilium-" + node,
+			UID:       types.UID("uid-cilium-" + node),
+			Labels:    map[string]string{"k8s-app": "cilium"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "DaemonSet",
+				Name:       "cilium",
+				UID:        "ds-cilium",
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: status,
+			}},
+		},
+	}
+}
+
+func TestCiliumBGPHealSingleNodeStuckAndMultiNodeAbort(t *testing.T) {
+	ciliumBGPPeerDownGauge.Reset()
+	t.Cleanup(ciliumBGPPeerDownGauge.Reset)
+
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	tsStale := now.Add(-15 * time.Minute).UTC().Format(time.RFC3339)
+	tsRecent := now.Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+
+	t.Run(">=2 nodes lose BGP peer simultaneously aborts immediately", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "connect", "lastTransitionTime": tsStale},
+			}},
+		})
+		bgpW2 := makeBGPNodeConfig("cilium.io/v2", "w2", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "active", "lastTransitionTime": tsRecent},
+			}},
+		})
+		cs := fake.NewSimpleClientset(makeCiliumAgentDSPod("w1", true), makeCiliumAgentDSPod("w2", true), makeCiliumAgentDSPod("w3", true))
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1, bgpW2))
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, NewCiliumPolicyBGPGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf(">=2 nodes down BGP must abort eviction, got %d evictions", evictions.Load())
+		}
+	})
+
+	t.Run("no ready siblings blocks eviction", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Connect", "lastTransitionTime": tsStale},
+			}},
+		})
+		cs := fake.NewSimpleClientset(makeCiliumAgentDSPod("w1", true), makeCiliumAgentDSPod("w2", false))
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1))
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, NewCiliumPolicyBGPGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf("0 Ready siblings must block BGP cilium-agent eviction, got %d", evictions.Load())
+		}
+	})
+
+	t.Run("maintenance holds block eviction", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Active", "lastTransitionTime": tsStale},
+			}},
+		})
+		cs := fake.NewSimpleClientset(
+			makeCiliumAgentDSPod("w1", true),
+			makeCiliumAgentDSPod("w2", true),
+			&appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   "kube-system",
+					Name:        "kured",
+					Annotations: map[string]string{"weave.works/kured-node-lock": `{"nodeID":"w2"}`},
+				},
+			},
+		)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1))
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, NewCiliumPolicyBGPGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf("maintenance hold must block eviction, got %d", evictions.Load())
+		}
+	})
+
+	t.Run("1 node Connect/Active >10m evicts single cilium-agent pod with cooldown and TargetBreaker", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Connect", "lastTransitionTime": tsStale},
+			}},
+		})
+		bgpW2OK := makeBGPNodeConfig("cilium.io/v2", "w2", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Established"},
+			}},
+		})
+		podW1 := makeCiliumAgentDSPod("w1", true)
+		podW2 := makeCiliumAgentDSPod("w2", true)
+		cs := fake.NewSimpleClientset(podW1, podW2)
+		var evictedPods []string
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				ev := a.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evictedPods = append(evictedPods, ev.Namespace+"/"+ev.Name)
+			}
+			return false, nil, nil
+		})
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, 24*time.Hour)
+		pol.ConfigureTargetBreaker(1, 24*time.Hour)
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1, bgpW2OK))
+		d.Policy = pol
+		chk := NewCiliumPolicyBGPGuardCheck(d)
+
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if len(evictedPods) != 1 || evictedPods[0] != "kube-system/cilium-w1" {
+			t.Fatalf("expected 1 eviction of kube-system/cilium-w1, got %v", evictedPods)
+		}
+
+		// Recreate pod within 30m cooldown -> cooldown blocks.
+		_, _ = cs.CoreV1().Pods("kube-system").Create(t.Context(), makeCiliumAgentDSPod("w1", true), metav1.CreateOptions{})
+		probetest.FreezeNow(d, now.Add(15*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if len(evictedPods) != 1 {
+			t.Fatalf("cooldown must block 2nd eviction at +15m, got %v", evictedPods)
+		}
+
+		// Past 30m cooldown (+40m) -> TargetBreaker limit=1 blocks repeat eviction!
+		probetest.FreezeNow(d, now.Add(40*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if len(evictedPods) != 1 {
+			t.Fatalf("TargetBreaker limit=1 must block repeat eviction at +40m, got %v", evictedPods)
+		}
+	})
+
+	t.Run("2nd node BGPPeerDown=True with missing status.bgpInstances still triggers multi-node abort", func(t *testing.T) {
+		ciliumBGPPeerDownGauge.Reset()
+		bgpW1 := makeBGPNodeConfig("cilium.io/v2", "w1", []any{
+			map[string]any{"localASN": int64(65001), "peers": []any{
+				map[string]any{"peerAddress": "10.0.0.1", "sessionState": "Connect", "lastTransitionTime": tsStale},
+			}},
+		})
+		bgpW2CondOnly := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumBGPNodeConfig",
+			"metadata":   map[string]any{"name": "w2"},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "BGPPeerDown", "status": "True", "lastTransitionTime": tsStale},
+				},
+			},
+		}}
+		podW1 := makeCiliumAgentDSPod("w1", true)
+		podW2 := makeCiliumAgentDSPod("w2", true)
+		cs := fake.NewSimpleClientset(podW1, podW2)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(bgpW1, bgpW2CondOnly))
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, NewCiliumPolicyBGPGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf("multi-node BGP down (w2 via condition only) must abort GoBGP bounce, got %d evictions", evictions.Load())
+		}
+	})
 }

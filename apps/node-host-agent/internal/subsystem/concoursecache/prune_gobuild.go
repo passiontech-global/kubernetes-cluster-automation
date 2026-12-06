@@ -6,12 +6,14 @@ package concoursecache
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -24,11 +26,58 @@ import (
 // (entrySize = 175). Anything else is a miss to the go command too.
 const goBuildIndexLen = 175
 
+// gocacheMaxAcBytes bounds gocacheprog L1 ac/<hex> JSON metadata reads
+// (matches max_ac_bytes in ci-tool's gocacheprog_get_pool.zig).
+const gocacheMaxAcBytes = 64 * 1024
+
+const (
+	goBuildKindPlain uint8 = iota
+	goBuildKindIndex       // standard go-build *-a
+	goBuildKindData        // standard go-build *-d
+	goBuildKindAC          // gocacheprog L1 ac/<hex> or ac/<xx>/<hex>
+	goBuildKindCAS         // gocacheprog L1 cas/<hex> or cas/<xx>/<hex>
+)
+
+// goBuildBatchDirLimit holds "." plus all 256 hex shards ("00".."ff") open
+// during a single go-build prune pass so repeated openat/unlinkat calls avoid
+// re-walking dirRoot per file.
+const goBuildBatchDirLimit = 260
+
+type gocacheAcEntry struct {
+	path    string
+	cf      cacheFile
+	inGrace bool
+}
+
+type goBuildDirState struct {
+	bucket         string
+	root           *os.Root
+	batch          *dirFDBatch
+	sz             uint64
+	graceBytes     int64
+	protectedBytes int64
+	hasExpiredData bool
+	dataFiles      []cacheFile
+	indexFiles     []string
+	acFiles        []gocacheAcEntry
+	casFiles       []cacheFile
+	casPresent     map[string]struct{}
+	ageDeleted     int
+	ageFailed      int
+	ageFreed       int64
+	ageErr         error
+}
+
+type goBuildCandidate struct {
+	dirIdx int
+	cf     cacheFile
+}
+
 // pruneGoBuild bounds every Go build cache under shared-cache: the
 // shared "go-build" bucket plus per-job siblings ("go-build-<tag>" —
 // ci-tool points phase-isolated GOCACHEs at siblings like
-// "go-build-lint-<job>", same layout, same hazards, previously never
-// pruned). Each dir gets the same age+size-cap pass.
+// "go-build-lint-<job>", or gocacheprog L1 caches). All dirs in one
+// partition share an aggregate size cap (GoBuildHighMark -> GoBuildLowMark).
 func (p *Pruner) pruneGoBuild(ctx context.Context, sc string, cfg Config, log *slog.Logger) {
 	scRoot, err := openDirRootNoSymlink(sc)
 	if err != nil {
@@ -38,60 +87,61 @@ func (p *Pruner) pruneGoBuild(ctx context.Context, sc string, cfg Config, log *s
 	p.pruneGoBuildRoot(ctx, scRoot, cfg, nil, log)
 }
 
-func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Config, walked map[string]uint64, log *slog.Logger) {
-	entries, err := fs.ReadDir(scRoot.FS(), ".")
-	if err != nil {
-		return
+func isValidLowerHex(s string) bool {
+	if len(s) < 2 || len(s) > 128 || len(s)%2 != 0 {
+		return false
 	}
-	for _, e := range entries {
-		if cerr := ctx.Err(); cerr != nil {
-			return
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
 		}
-		name := e.Name()
-		if name != "go-build" && !strings.HasPrefix(name, "go-build-") {
-			continue
-		}
-		// DirEntry.IsDir is type-bit only — verify via openSubRootNoSymlink
-		// so neither an escaping nor an intra-root symlink is followed.
-		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
-			continue
-		}
-		dirRoot, err := openSubRootNoSymlink(scRoot, name)
-		if err != nil {
-			continue
-		}
-		sz, ok := p.pruneGoBuildDirRoot(ctx, dirRoot, name, cfg, log)
-		_ = dirRoot.Close()
-		if ok && walked != nil {
-			walked[name] = sz
-		}
-		p.reclaimSlab()
 	}
+	return true
 }
 
-// goBuildEntryKind classifies a cache file by suffix: "-a" action
-// index entries and "-d" output files are the only records whose
-// deletion can corrupt a live lookup; everything else (trim.txt,
-// README, strays) prunes like an ordinary file.
-func goBuildEntryKind(name string) byte {
+func classifyGoBuildRel(rel, name string) uint8 {
+	if strings.HasPrefix(rel, "ac/") {
+		if isGocacheShardedOrFlat("ac", rel, name) {
+			return goBuildKindAC
+		}
+		return goBuildKindPlain
+	}
+	if strings.HasPrefix(rel, "cas/") {
+		if isGocacheShardedOrFlat("cas", rel, name) {
+			return goBuildKindCAS
+		}
+		return goBuildKindPlain
+	}
 	if strings.HasSuffix(name, "-a") {
-		return 'a'
+		return goBuildKindIndex
 	}
 	if strings.HasSuffix(name, "-d") {
-		return 'd'
+		return goBuildKindData
 	}
-	return 0
+	return goBuildKindPlain
 }
 
-// goBuildBatchDirLimit holds "." plus all 256 hex shards ("00".."ff") open
-// during a single go-build prune pass so repeated openat/unlinkat calls avoid
-// re-walking dirRoot per file.
-const goBuildBatchDirLimit = 260
+func isGocacheShardedOrFlat(prefix, rel, base string) bool {
+	if !isValidLowerHex(base) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(rel, prefix+"/")
+	if !ok {
+		return false
+	}
+	// Flat: <prefix>/<hex>
+	if rest == base {
+		return true
+	}
+	// 2-hex sharded: <prefix>/<xx>/<hex>
+	shard, tail, hasSlash := strings.Cut(rest, "/")
+	return hasSlash && tail == base && len(shard) == 2 && shard == base[:2]
+}
 
 // goBuildReferencedOutputBatch parses a "-a" index record opened with
 // O_RDONLY|O_NOFOLLOW|O_NONBLOCK + Fstat S_IFREG check via batch,
 // and returns the root-relative "-d" output path it references.
-// ok=false for symlinks, FIFOs, directories, or malformed records.
 func goBuildReferencedOutputBatch(batch *dirFDBatch, indexRel string) (string, bool) {
 	var dpath string
 	var ok bool
@@ -102,6 +152,29 @@ func goBuildReferencedOutputBatch(batch *dirFDBatch, indexRel string) (string, b
 		return "", false
 	}
 	return dpath, ok
+}
+
+func readBoundedFD(fd int, maxBytes int) ([]byte, bool) {
+	buf := make([]byte, 0, min(maxBytes, 512))
+	var tmp [4096]byte
+	for len(buf) <= maxBytes {
+		r, rerr := unix.Read(fd, tmp[:])
+		if r > 0 {
+			buf = append(buf, tmp[:r]...)
+			if len(buf) > maxBytes {
+				return nil, false
+			}
+			continue
+		}
+		if rerr == unix.EINTR {
+			continue
+		}
+		if rerr != nil {
+			return nil, false
+		}
+		break
+	}
+	return buf, true
 }
 
 func parseGoBuildIndexFD(fd int, st *unix.Stat_t) (string, bool) {
@@ -143,26 +216,50 @@ func parseGoBuildIndexFD(fd int, st *unix.Stat_t) (string, bool) {
 	return path.Join(string(oid[0:2]), string(oid)+"-d"), true
 }
 
-// pruneGoBuildDirRoot runs one pass over a single Go build cache dir:
-// files older than GoBuildMaxAge are deleted while surviving entries
-// accumulate block disk usage (including directories) and size-trim
-// candidates; then if total usage exceeds GoBuildHighMark, oldest
-// files are trimmed until <= GoBuildLowMark. Returns surviving
-// allocated block bytes and ok=true when the walk finished uncancelled.
-func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, bucket string, cfg Config, log *slog.Logger) (uint64, bool) {
-	now := p.cfg.Clock.Now()
-	batch := newDirFDBatch(dirRoot, goBuildBatchDirLimit)
-	defer batch.close()
+func gocacheAcCasIDBatch(batch *dirFDBatch, acRel string) (string, bool) {
+	var casHex string
+	var ok bool
+	if err := batch.openNoFollowFile(acRel, func(fd int, st *unix.Stat_t) error {
+		casHex, ok = parseGocacheAcCasIDFD(fd, st)
+		return nil
+	}); err != nil {
+		return "", false
+	}
+	return casHex, ok
+}
 
-	var ageDeleted, ageFailed int
-	var ageFreed int64
-	var ageErr error
-	var sz uint64
-	var graceBytes int64
-	var hasExpiredData bool
-	var candidates []cacheFile
-	var dataFiles []cacheFile // "-d" outputs — deferred until index refs are known
-	var indexFiles []string   // "-a" indexes that survived the age prune
+func parseGocacheAcCasIDFD(fd int, st *unix.Stat_t) (string, bool) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", false
+	}
+	defer hostexec.DropPageCacheFD(fd)
+	raw, ok := readBoundedFD(fd, gocacheMaxAcBytes)
+	if !ok || len(raw) == 0 {
+		return "", false
+	}
+	var meta struct {
+		OutputID string `json:"output_id"`
+		CasID    string `json:"cas_id"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", false
+	}
+	id := meta.CasID
+	if id == "" {
+		id = meta.OutputID
+	}
+	if !isValidLowerHex(id) {
+		return "", false
+	}
+	return id, true
+}
+
+func (p *Pruner) walkGoBuildDir(ctx context.Context, dirRoot *os.Root, bucket string, cfg Config, now time.Time, globalCandidates *[]goBuildCandidate, dirIdx int, log *slog.Logger) (*goBuildDirState, bool) {
+	ds := &goBuildDirState{
+		bucket: bucket,
+		root:   dirRoot,
+		batch:  newDirFDBatch(dirRoot, goBuildBatchDirLimit),
+	}
 
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -181,177 +278,298 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		}
 		blocks := entryBlocks(info)
 		if !d.IsDir() && d.Type().IsRegular() {
+			kind := classifyGoBuildRel(rel, d.Name())
 			if now.Sub(info.ModTime()) < ccGoBuildGraceAge {
-				graceBytes += int64(blocks)
-				sz += blocks
+				switch kind {
+				case goBuildKindIndex:
+					ds.indexFiles = append(ds.indexFiles, rel)
+				case goBuildKindAC:
+					ds.acFiles = append(ds.acFiles, gocacheAcEntry{path: rel, inGrace: true})
+				case goBuildKindCAS:
+					if ds.casPresent == nil {
+						ds.casPresent = make(map[string]struct{})
+					}
+					ds.casPresent[d.Name()] = struct{}{}
+				}
+				ds.graceBytes += int64(blocks)
+				ds.sz += blocks
 				return nil
 			}
+
 			cf := cacheFile{path: rel, size: int64(blocks), modTime: info.ModTime()}
-			switch goBuildEntryKind(d.Name()) {
-			case 'a':
-				// Index entries prune like any other file — but only
-				// survivors may shield their "-d" outputs this pass.
+			switch kind {
+			case goBuildKindIndex:
 				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
-					if rerr := batch.unlink(rel, 0); rerr == nil {
-						ageDeleted++
-						ageFreed += int64(blocks)
+					if rerr := ds.batch.unlink(rel, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += int64(blocks)
 						return nil
 					} else {
-						ageFailed++
-						ageErr = rerr
+						ds.ageFailed++
+						ds.ageErr = rerr
 					}
 				}
-				indexFiles = append(indexFiles, rel)
-				candidates = append(candidates, cf)
-			case 'd':
+				ds.indexFiles = append(ds.indexFiles, rel)
+				*globalCandidates = append(*globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: cf})
+			case goBuildKindData:
 				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
-					hasExpiredData = true
+					ds.hasExpiredData = true
 				}
-				// Defer: protection depends on surviving index
-				// entries, known only after the walk + parse.
-				dataFiles = append(dataFiles, cf)
+				ds.dataFiles = append(ds.dataFiles, cf)
+			case goBuildKindAC:
+				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
+					if rerr := ds.batch.unlink(rel, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += int64(blocks)
+						return nil
+					} else {
+						ds.ageFailed++
+						ds.ageErr = rerr
+					}
+				}
+				ds.acFiles = append(ds.acFiles, gocacheAcEntry{path: rel, cf: cf, inGrace: false})
+			case goBuildKindCAS:
+				if ds.casPresent == nil {
+					ds.casPresent = make(map[string]struct{})
+				}
+				ds.casPresent[d.Name()] = struct{}{}
+				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
+					ds.hasExpiredData = true
+				}
+				ds.casFiles = append(ds.casFiles, cf)
 			default:
 				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
-					if rerr := batch.unlink(rel, 0); rerr == nil {
-						ageDeleted++
-						ageFreed += int64(blocks)
+					if rerr := ds.batch.unlink(rel, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += int64(blocks)
 						return nil
 					} else {
-						ageFailed++
-						ageErr = rerr
+						ds.ageFailed++
+						ds.ageErr = rerr
 					}
 				}
-				candidates = append(candidates, cf)
+				*globalCandidates = append(*globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: cf})
 			}
 		}
-		sz += blocks
+		ds.sz += blocks
 		return nil
 	})
 
 	if ctx.Err() != nil {
-		return 0, false
+		return ds, false
 	}
-	// Fast path: when no "-d" output exceeds GoBuildMaxAge AND total
-	// usage is within GoBuildHighMark, no "-d" entry can be age-pruned
-	// or size-trimmed this pass, so skip reading all "-a" index files
-	// (avoids pulling thousands of small files into page cache).
-	if !hasExpiredData && int64(sz) <= cfg.GoBuildHighMark {
-		if ageDeleted > 0 {
-			p.filesDeleted.WithLabelValues(bucket).Add(float64(ageDeleted))
-			p.bytesFreed.Add(float64(ageFreed))
-			log.Info("age prune", "bucket", bucket,
-				"files", ageDeleted, "freedGiB", float64(ageFreed)/(1<<30))
-		}
-		if ageFailed > 0 {
-			log.Warn("age prune removals failed",
-				"bucket", bucket, "files", ageFailed, "error", ageErr)
-		}
-		return sz, true
+	return ds, true
+}
+
+func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Config, walked map[string]uint64, log *slog.Logger) {
+	entries, err := fs.ReadDir(scRoot.FS(), ".")
+	if err != nil {
+		return
 	}
 
-	// Parse surviving index entries -> the set of "-d" outputs still
-	// referenced. Only "-a" files that survived the inline age prune
-	// protect: a doomed index is already gone, so its outputs are
-	// orphans this same pass.
-	protected := make(map[string]struct{}, len(indexFiles))
-	for _, ip := range indexFiles {
-		if cerr := ctx.Err(); cerr != nil {
-			return 0, false
-		}
-		if dpath, ok := goBuildReferencedOutputBatch(batch, ip); ok {
-			protected[dpath] = struct{}{}
-		}
-	}
-
-	var protectedBytes, lateAgeFreed int64
-	for _, df := range dataFiles {
-		if cerr := ctx.Err(); cerr != nil {
-			return 0, false
-		}
-		if _, ok := protected[df.path]; ok {
-			protectedBytes += df.size
-			continue
-		}
-		if now.Sub(df.modTime) > cfg.GoBuildMaxAge {
-			if rerr := batch.unlink(df.path, 0); rerr == nil {
-				ageDeleted++
-				ageFreed += df.size
-				lateAgeFreed += df.size
-			} else {
-				ageFailed++
-				ageErr = rerr
+	now := p.cfg.Clock.Now()
+	var dirs []*goBuildDirState
+	defer func() {
+		for _, ds := range dirs {
+			if ds.batch != nil {
+				ds.batch.close()
 			}
+			if ds.root != nil {
+				_ = ds.root.Close()
+			}
+		}
+	}()
+
+	var globalCandidates []goBuildCandidate
+	var totalSz uint64
+
+	for _, e := range entries {
+		if cerr := ctx.Err(); cerr != nil {
+			return
+		}
+		name := e.Name()
+		if name != "go-build" && !strings.HasPrefix(name, "go-build-") {
 			continue
 		}
-		candidates = append(candidates, df)
+		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		dirRoot, err := openSubRootNoSymlink(scRoot, name)
+		if err != nil {
+			continue
+		}
+		ds, ok := p.walkGoBuildDir(ctx, dirRoot, name, cfg, now, &globalCandidates, len(dirs), log)
+		dirs = append(dirs, ds)
+		p.reclaimSlab()
+		if !ok {
+			return
+		}
+		totalSz += ds.sz
+	}
+	if len(dirs) == 0 || ctx.Err() != nil {
+		return
 	}
 
-	if ageDeleted > 0 {
-		p.filesDeleted.WithLabelValues(bucket).Add(float64(ageDeleted))
-		p.bytesFreed.Add(float64(ageFreed))
-		log.Info("age prune", "bucket", bucket,
-			"files", ageDeleted, "freedGiB", float64(ageFreed)/(1<<30))
+	overAggregateCap := int64(totalSz) > cfg.GoBuildHighMark
+	for dirIdx, ds := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
+		// Standard -a/-d ref-aware pruning: fast-path skips reading -a
+		// when this dir has no expired -d AND aggregate size is within cap.
+		if (ds.hasExpiredData || overAggregateCap) && len(ds.dataFiles) > 0 {
+			protected := make(map[string]struct{}, len(ds.indexFiles))
+			for _, ip := range ds.indexFiles {
+				if ctx.Err() != nil {
+					return
+				}
+				if dpath, ok := goBuildReferencedOutputBatch(ds.batch, ip); ok {
+					protected[dpath] = struct{}{}
+				}
+			}
+			for _, df := range ds.dataFiles {
+				if ctx.Err() != nil {
+					return
+				}
+				if _, ok := protected[df.path]; ok {
+					ds.protectedBytes += df.size
+					continue
+				}
+				if now.Sub(df.modTime) > cfg.GoBuildMaxAge {
+					if rerr := ds.batch.unlink(df.path, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += df.size
+						ds.sz -= min(ds.sz, uint64(df.size))
+						totalSz -= min(totalSz, uint64(df.size))
+					} else {
+						ds.ageFailed++
+						ds.ageErr = rerr
+					}
+					continue
+				}
+				globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: df})
+			}
+		}
+
+		// gocacheprog L1 ref-aware pruning (ac/ <-> cas/).
+		if len(ds.acFiles) > 0 || (len(ds.casFiles) > 0 && (ds.hasExpiredData || overAggregateCap)) {
+			protectedCas := make(map[string]struct{}, len(ds.acFiles))
+			for _, ac := range ds.acFiles {
+				if ctx.Err() != nil {
+					return
+				}
+				casHex, ok := gocacheAcCasIDBatch(ds.batch, ac.path)
+				_, casExists := ds.casPresent[casHex]
+				if ok && casExists {
+					protectedCas[casHex] = struct{}{}
+					if !ac.inGrace {
+						globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: ac.cf})
+					}
+					continue
+				}
+				if ac.inGrace {
+					continue
+				}
+				// Orphan ac/ entry whose CAS blob is missing (or malformed JSON).
+				if rerr := ds.batch.unlink(ac.path, 0); rerr == nil {
+					ds.ageDeleted++
+					ds.ageFreed += ac.cf.size
+					ds.sz -= min(ds.sz, uint64(ac.cf.size))
+					totalSz -= min(totalSz, uint64(ac.cf.size))
+				} else {
+					ds.ageFailed++
+					ds.ageErr = rerr
+				}
+			}
+			for _, cf := range ds.casFiles {
+				if ctx.Err() != nil {
+					return
+				}
+				if _, ok := protectedCas[path.Base(cf.path)]; ok {
+					ds.protectedBytes += cf.size
+					continue
+				}
+				if now.Sub(cf.modTime) > cfg.GoBuildMaxAge {
+					if rerr := ds.batch.unlink(cf.path, 0); rerr == nil {
+						ds.ageDeleted++
+						ds.ageFreed += cf.size
+						ds.sz -= min(ds.sz, uint64(cf.size))
+						totalSz -= min(totalSz, uint64(cf.size))
+					} else {
+						ds.ageFailed++
+						ds.ageErr = rerr
+					}
+					continue
+				}
+				globalCandidates = append(globalCandidates, goBuildCandidate{dirIdx: dirIdx, cf: cf})
+			}
+		}
+
+		if ds.ageDeleted > 0 {
+			p.filesDeleted.WithLabelValues(ds.bucket).Add(float64(ds.ageDeleted))
+			p.bytesFreed.Add(float64(ds.ageFreed))
+			log.Info("age prune", "bucket", ds.bucket,
+				"files", ds.ageDeleted, "freedGiB", float64(ds.ageFreed)/(1<<30))
+		}
+		if ds.ageFailed > 0 {
+			log.Warn("age prune removals failed",
+				"bucket", ds.bucket, "files", ds.ageFailed, "error", ds.ageErr)
+		}
 	}
-	if ageFailed > 0 {
-		log.Warn("age prune removals failed",
-			"bucket", bucket, "files", ageFailed, "error", ageErr)
-	}
+
 	if ctx.Err() != nil {
-		return 0, false
+		return
 	}
-	if lateAgeFreed >= int64(sz) {
-		sz = 0
-	} else if lateAgeFreed > 0 {
-		sz -= uint64(lateAgeFreed)
-	}
-	if int64(sz) <= cfg.GoBuildHighMark {
-		return sz, true
-	}
-	slices.SortFunc(candidates, func(a, b cacheFile) int {
-		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
-	})
-	need := int64(sz) - cfg.GoBuildLowMark
-	var acc int64
-	var freed int64
-	var failed int
-	var lastErr error
-	for _, f := range candidates {
-		if ctx.Err() != nil || acc >= need {
-			break
+
+	if int64(totalSz) > cfg.GoBuildHighMark {
+		slices.SortFunc(globalCandidates, func(a, b goBuildCandidate) int {
+			return cmp.Compare(a.cf.modTime.UnixNano(), b.cf.modTime.UnixNano())
+		})
+		need := int64(totalSz) - cfg.GoBuildLowMark
+		var acc, freed int64
+		var failed int
+		var lastErr error
+		for _, cand := range globalCandidates {
+			if ctx.Err() != nil || acc >= need {
+				break
+			}
+			ds := dirs[cand.dirIdx]
+			acc += cand.cf.size
+			if err := ds.batch.unlink(cand.cf.path, 0); err == nil {
+				freed += cand.cf.size
+				ds.sz -= min(ds.sz, uint64(cand.cf.size))
+				p.filesDeleted.WithLabelValues(ds.bucket).Inc()
+				p.bytesFreed.Add(float64(cand.cf.size))
+			} else {
+				failed++
+				lastErr = err
+			}
 		}
-		// Selected on allocated blocks (entryBlocks) in the same du-style
-		// units as the high/low marks and the `sz` above — removal
-		// failure does not re-run.
-		acc += f.size
-		if err := batch.unlink(f.path, 0); err == nil {
-			freed += f.size
-			p.filesDeleted.WithLabelValues(bucket).Inc()
-			p.bytesFreed.Add(float64(f.size))
-		} else {
-			failed++
-			lastErr = err
+		if failed > 0 {
+			log.Warn("go-build trim removals failed",
+				"files", failed, "error", lastErr)
+		}
+		var totalProtected, totalGrace int64
+		for _, ds := range dirs {
+			totalProtected += ds.protectedBytes
+			totalGrace += ds.graceBytes
+		}
+		if acc < need && totalProtected+totalGrace > 0 {
+			log.Warn("go-build size cap unsatisfiable — referenced outputs and in-flight entries retained",
+				"protectedGiB", float64(totalProtected)/(1<<30),
+				"graceGiB", float64(totalGrace)/(1<<30))
+		}
+		log.Info("go-build trimmed",
+			"dirs", len(dirs),
+			"beforeGiB", float64(totalSz)/(1<<30),
+			"freedGiB", float64(freed)/(1<<30))
+	}
+
+	if walked != nil {
+		for _, ds := range dirs {
+			walked[ds.bucket] = ds.sz
 		}
 	}
-	if failed > 0 {
-		log.Warn("go-build trim removals failed",
-			"files", failed, "error", lastErr)
-	}
-	if acc < need && protectedBytes+graceBytes > 0 {
-		log.Warn("go-build size cap unsatisfiable — referenced outputs and in-flight entries retained",
-			"bucket", bucket,
-			"protectedGiB", float64(protectedBytes)/(1<<30),
-			"graceGiB", float64(graceBytes)/(1<<30))
-	}
-	// freed is the successful-remove total — logging it avoids a
-	// second full-tree du just for the "after" number.
-	log.Info("go-build trimmed",
-		"bucket", bucket,
-		"beforeGiB", float64(sz)/(1<<30),
-		"freedGiB", float64(freed)/(1<<30))
-	if uint64(freed) >= sz {
-		return 0, true
-	}
-	return sz - uint64(freed), true
 }
 
 // pruneGoModRoot runs bounded GC on go-mod when total usage exceeds

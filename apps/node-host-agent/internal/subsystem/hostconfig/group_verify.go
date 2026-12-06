@@ -29,6 +29,7 @@ func (c *cyc) groupVerify() {
 	} else {
 		logger().Warn("hostconfig verify: cc/qdisc unreadable", "error", err)
 	}
+	c.auditNodePortOverlap()
 }
 
 // resolveHostAHosts replicates `getent ahosts <name>` in Go: IP literals

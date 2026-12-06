@@ -25,6 +25,7 @@ package pvc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -35,34 +36,47 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
 	// CheckNameVolSyncDRRPOGuard is the registry check name for 12B.6a.
 	CheckNameVolSyncDRRPOGuard = "volsync-dr-rpo-guard"
 
-	volsyncDefaultInterval  = 1 * time.Hour
-	volsyncMinRPOThreshold  = 30 * time.Minute
-	volsyncSyncFailMinAge   = 30 * time.Minute
-	volsyncMoverStuckMinAge = 2 * time.Hour
-	volsyncEventCooldown    = 30 * time.Minute
-	volsyncReasonRPOBreach  = "rpo_breach"
-	volsyncReasonSyncFailed = "sync_failed"
-	volsyncReasonMoverStuck = "mover_stuck"
-	volsyncEventRPOBreach   = "VolSyncRPOBreach"
-	volsyncEventMoverStuck  = "VolSyncMoverStuck"
-	volsyncKindRepSource    = "ReplicationSource"
-	volsyncKindRepDest      = "ReplicationDestination"
+	// EnvVolSyncUnlockEnabled toggles automatic stale Restic repository
+	// unlock patching on ReplicationSource resources (O2H-1). Default ON.
+	EnvVolSyncUnlockEnabled = "NODE_AUTOMATION_VOLSYNC_UNLOCK_ENABLED"
+
+	volsyncDefaultInterval     = 1 * time.Hour
+	volsyncMinRPOThreshold     = 30 * time.Minute
+	volsyncSyncFailMinAge      = 30 * time.Minute
+	volsyncMoverStuckMinAge    = 2 * time.Hour
+	volsyncEventCooldown       = 30 * time.Minute
+	volsyncUnlockCooldown      = 6 * time.Hour
+	volsyncUnlockBreakerLimit  = 2
+	volsyncUnlockBreakerWindow = 24 * time.Hour
+	volsyncReasonRPOBreach     = "rpo_breach"
+	volsyncReasonSyncFailed    = "sync_failed"
+	volsyncReasonMoverStuck    = "mover_stuck"
+	volsyncEventRPOBreach      = "VolSyncRPOBreach"
+	volsyncEventMoverStuck     = "VolSyncMoverStuck"
+	volsyncEventUnlocked       = "VolSyncResticUnlocked"
+	volsyncKindRepSource       = "ReplicationSource"
+	volsyncKindRepDest         = "ReplicationDestination"
 )
 
 var (
@@ -90,20 +104,28 @@ func init() {
 type volsyncDRRPOGuardCheck struct {
 	*probefw.Deps
 
-	syncFailSeen  state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	unlockEnabled   bool
+	unlockBreaker   *heal.TargetBreaker
+	syncFailSeen    state.FirstSeenLedger
+	emitted         state.GaugeLedger[string]
+	eventCooldown   state.CooldownSet
+	escalateCooling state.CooldownSet
 }
 
 // NewVolSyncDRRPOGuardCheck constructs the volsync-dr-rpo-guard check.
 func NewVolSyncDRRPOGuardCheck(d *probefw.Deps) probefw.Check {
-	return &volsyncDRRPOGuardCheck{Deps: d}
+	return &volsyncDRRPOGuardCheck{
+		Deps:          d,
+		unlockEnabled: envx.Gate(EnvVolSyncUnlockEnabled, true),
+		unlockBreaker: heal.NewTargetBreaker(volsyncUnlockBreakerLimit, volsyncUnlockBreakerWindow),
+	}
 }
 
 func (c *volsyncDRRPOGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, volsyncEventCooldown)
+	c.escalateCooling.PruneExpired(now, volsyncUnlockCooldown)
 
 	if r := c.RequireDyn("volsync dr rpo guard"); r != nil {
 		return *r
@@ -236,7 +258,204 @@ func (c *volsyncDRRPOGuardCheck) auditVolSyncObjects(
 			rep.Emit(volsyncDRIssueGauge, gk,
 				[]string{ns, kind, name, volsyncReasonSyncFailed}, failDetail)
 			c.emitVolSyncWarning(ctx, log, now, obj, kind, volsyncEventRPOBreach, failDetail)
+
+			if c.unlockEnabled && kind == volsyncKindRepSource && volsyncSyncRepoLocked(obj) {
+				c.maybeUnlockResticRepo(ctx, log, now, obj)
+			}
+		} else if c.unlockBreaker != nil && kind == volsyncKindRepSource && volsyncSyncSucceeded(obj) {
+			c.unlockBreaker.RecordTargetHealthy(CheckNameVolSyncDRRPOGuard, ns+"/"+name)
 		}
+	}
+}
+
+func volsyncSyncRepoLocked(obj *unstructured.Unstructured) bool {
+	for _, cond := range k8smeta.Conditions(obj.Object, "status", "conditions") {
+		if cond.Type != "Synchronizing" || cond.Status != "False" {
+			continue
+		}
+		msg := strings.ToLower(cond.Message)
+		if strings.Contains(msg, "repo already locked") || strings.Contains(msg, "repository is already locked") {
+			return true
+		}
+	}
+	return false
+}
+
+func volsyncSyncSucceeded(obj *unstructured.Unstructured) bool {
+	latestRes, _ := k8smeta.NestedString(obj.Object, "status", "latestMoverStatus", "result")
+	if volsyncIsFailedMoverResult(latestRes) {
+		return false
+	}
+	for _, cond := range k8smeta.Conditions(obj.Object, "status", "conditions") {
+		if cond.Type == "Synchronizing" {
+			return cond.Status == "False" && volsyncIsHealthyIdleReason(cond.Reason)
+		}
+	}
+	return false
+}
+
+func volsyncHasActiveMoverPod(ctx context.Context, cs kubernetes.Interface, ns, srcName string) (bool, error) {
+	pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	prefix := "volsync-src-" + srcName
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		// Only skip definitively terminated pods; Running, Pending, Unknown, or empty
+		// Phase can still hold or be acquiring a repository lock.
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if strings.HasPrefix(p.Name, prefix) ||
+			strings.HasPrefix(p.Labels["job-name"], prefix) ||
+			p.Labels["app.kubernetes.io/instance"] == prefix ||
+			p.Labels["volsync.backube/source"] == srcName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	obj *unstructured.Unstructured,
+) {
+	if c.CS == nil || c.Dyn == nil {
+		return
+	}
+	if resticCfg, hasRestic, _ := unstructured.NestedMap(obj.Object, "spec", "restic"); !hasRestic || resticCfg == nil {
+		return
+	}
+	if c.unlockBreaker == nil {
+		c.unlockBreaker = heal.NewTargetBreaker(volsyncUnlockBreakerLimit, volsyncUnlockBreakerWindow)
+	}
+	ns, name := obj.GetNamespace(), obj.GetName()
+	targetKey := ns + "/" + name
+	healsKey := probefw.SelfHealKey(CheckNameVolSyncDRRPOGuard, "unlock/"+targetKey)
+	if c.Heals.CooledDown(healsKey, volsyncUnlockCooldown, now) {
+		return
+	}
+
+	active, podErr := volsyncHasActiveMoverPod(ctx, c.CS, ns, name)
+	if podErr != nil {
+		log.V(1).Info("skip volsync restic auto-unlock: live mover pod verification failed",
+			"source", targetKey, "error", podErr)
+		return
+	}
+	if active {
+		log.Info("skip volsync restic auto-unlock: active mover pod present",
+			"source", targetKey)
+		return
+	}
+
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+		Scope:    heal.ScopeAny,
+		Obj:      obj,
+		Heals:    &c.Heals,
+		Key:      healsKey,
+		Cooldown: volsyncUnlockCooldown,
+		CS:       c.CS,
+		Dyn:      c.Dyn,
+		Now:      now,
+		Policy:   c.Policy,
+	})
+	if unverifiable {
+		c.IncError(ctx)
+		return
+	}
+	if !proceed {
+		return
+	}
+
+	pol := heal.ResolvePolicy(ctx, c.Policy)
+	allowed, breakReason := c.unlockBreaker.TryAcquireTarget(CheckNameVolSyncDRRPOGuard, targetKey, now)
+	if !allowed {
+		pol.RefundGrant(now)
+		escKey := "unlock-breaker/" + targetKey
+		if !c.escalateCooling.CooledDown(escKey, volsyncUnlockCooldown, now) {
+			c.escalateCooling.Stamp(escKey, now)
+			pol.Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameVolSyncDRRPOGuard,
+				Severity:          "error",
+				GuardrailReason:   breakReason,
+				TargetKind:        volsyncKindRepSource,
+				TargetNamespace:   ns,
+				TargetName:        name,
+				EvidenceSummary:   fmt.Sprintf("VolSync ReplicationSource %s kept reporting 'repo already locked' after %d unlock attempts in 24h", targetKey, volsyncUnlockBreakerLimit),
+				ManualRunbookHint: fmt.Sprintf("Inspect restic repository locks and backup storage backend for ReplicationSource %s; auto-unlock circuit breaker tripped (%s)", targetKey, breakReason),
+			})
+		}
+		return
+	}
+
+	nonce := "unlock-" + now.UTC().Format(time.RFC3339)
+	patchBytes, merr := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"restic": map[string]any{
+				"unlock": nonce,
+			},
+		},
+	})
+	if merr != nil {
+		pol.RefundGrant(now)
+		c.unlockBreaker.Refund(CheckNameVolSyncDRRPOGuard, targetKey, now)
+		return
+	}
+
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           obj,
+		Action:        "volsync_restic_unlock",
+		Now:           now,
+		BudgetGranted: true,
+		FluxKind:      "replicationsource",
+		FluxKey:       targetKey,
+		Policy:        c.Policy,
+	}, func(patchCtx context.Context) error {
+		_, err := c.Dyn.Resource(volsyncReplicationSourceGVR).Namespace(ns).Patch(
+			patchCtx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
+		c.unlockBreaker.Refund(CheckNameVolSyncDRRPOGuard, targetKey, now)
+		if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
+			log.Info("WARN: volsync restic auto-unlock patch skipped", "source", targetKey, "error", perr)
+			return
+		}
+		c.IncError(ctx)
+		log.Error(perr, "patch volsync ReplicationSource spec.restic.unlock", "source", targetKey)
+		return
+	}
+	if !executed {
+		c.unlockBreaker.Refund(CheckNameVolSyncDRRPOGuard, targetKey, now)
+		return
+	}
+
+	c.Heals.Stamp(healsKey, now)
+	apiVer := obj.GetAPIVersion()
+	if apiVer == "" {
+		apiVer = volsyncReplicationSourceGVR.Group + "/" + volsyncReplicationSourceGVR.Version
+	}
+	if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("volsync-restic-unlocked", ns+"/"+name, now),
+		Namespace: ns,
+		Reason:    volsyncEventUnlocked,
+		Note:      fmt.Sprintf("Patched ReplicationSource %s spec.restic.unlock=%q after >=30m stale repo lock with 0 active mover pods", targetKey, nonce),
+		Regarding: corev1.ObjectReference{
+			APIVersion: apiVer,
+			Kind:       volsyncKindRepSource,
+			Namespace:  ns,
+			Name:       name,
+			UID:        obj.GetUID(),
+		},
+		ReportingInstance: c.Name,
+		Now:               now,
+	}); evErr != nil {
+		log.Info("WARN: volsync restic unlock normal event failed (RBAC?)",
+			"source", targetKey, "error", evErr)
 	}
 }
 

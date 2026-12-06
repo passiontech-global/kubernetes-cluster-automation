@@ -29,7 +29,6 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sort: %w", err)
 	}
-	elems := append([]any{}, rawItems...)
 	// Schwartzian transform — decorate once, sort, undecorate.
 	// The old comparator re-resolved attribute paths and
 	// re-stringified operands on EVERY comparison, O(n log n)
@@ -38,8 +37,8 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 		skey sortKey // precomputed rank/num/str — compare is O(1)
 		elem any
 	}
-	pairs := make([]keyed, len(elems))
-	for i, el := range elems {
+	pairs := make([]keyed, len(rawItems))
+	for i, el := range rawItems {
 		k, err := sortKeyOf(el, attribute, caseSensitive)
 		if err != nil {
 			return nil, err

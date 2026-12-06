@@ -370,9 +370,10 @@ func seqStrAllEqual(sv seqView) (string, any, bool) {
 }
 
 func seqInt64AllEqual(items []any) (int64, bool) {
-	first := items[0].(int64)
+	first, _ := asPlainInt64(items[0])
 	for _, it := range items[1:] {
-		if it.(int64) != first {
+		v, _ := asPlainInt64(it)
+		if v != first {
 			return 0, false
 		}
 	}
@@ -425,7 +426,8 @@ func newInMatcher(target any, itemCount int, filterName string, b *renderBudget)
 		}
 		set := make(map[int64]struct{}, sv.len())
 		for _, it := range sv.anyVal {
-			set[it.(int64)] = struct{}{}
+			v, _ := asPlainInt64(it)
+			set[v] = struct{}{}
 		}
 		return inMatcher{intSet: set, target: target, ops: ops}, true, nil
 	}

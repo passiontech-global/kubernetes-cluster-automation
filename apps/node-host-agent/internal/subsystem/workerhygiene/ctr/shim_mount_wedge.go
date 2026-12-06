@@ -189,6 +189,10 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	}
 
 	inconclusive := false
+	var (
+		fdSnap       wdeps.ProcFDSnapshot
+		fdSnapLoaded bool
+	)
 	var incidents []shimWedgeIncident
 	for _, pid := range pids {
 		if pid <= 1 {
@@ -217,27 +221,19 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 
 		var matched deadPodMount
 		pinned := false
-		fdDir := c.d.Proc.File(pid, "fd")
-		fds, fdErr := os.ReadDir(fdDir)
-		if fdErr != nil {
-			if !procfs.IsGone(fdErr) {
+		if !fdSnapLoaded {
+			fdSnap = c.d.CycleProcFDs(e)
+			fdSnapLoaded = true
+			if !fdSnap.OK || fdSnap.NonGone {
 				inconclusive = true
 			}
-		} else {
-			for _, fd := range fds {
-				target, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
-				if lerr != nil {
-					if !procfs.IsGone(lerr) {
-						inconclusive = true
-					}
-					continue
-				}
-				cleanTarget := filepath.Clean(strings.TrimSuffix(target, " (deleted)"))
-				if dm, ok := matchDeadPodMount(cleanTarget, deadMounts); ok {
-					matched = dm
-					pinned = true
-					break
-				}
+		}
+		for _, fd := range fdSnap.ByPID[pid] {
+			cleanTarget := filepath.Clean(strings.TrimSuffix(fd.Target, " (deleted)"))
+			if dm, ok := matchDeadPodMount(cleanTarget, deadMounts); ok {
+				matched = dm
+				pinned = true
+				break
 			}
 		}
 
@@ -469,6 +465,24 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			}
 		}
 		if !unmounted && c.d.Cfg.HostExec != nil && runtimeKillComm(inc.comm) && c.d.Cfg.Seams.Host.KillFn != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			present, miOK := mountPresentInMountinfo(c.d.Cfg.MountinfoFile, inc.mount)
+			if !miOK {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: mountinfo-hygiene EBUSY mountinfo re-read failed before shim pid=%d kill — skipped",
+					inc.pid))
+				inconclusive = true
+				continue
+			}
+			if !present {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"mountinfo-hygiene: EBUSY dead-pod mount %s cleared before shim pid=%d kill — skipped",
+					inc.mount, inc.pid))
+				c.d.State.RateSpend(cdKey)
+				continue
+			}
 			if !c.reverifyShimBeforeKill(inc) {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: mountinfo-hygiene EBUSY shim pid=%d identity changed before kill — skipped",
@@ -491,6 +505,32 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	}
 
 	return !inconclusive
+}
+
+func mountPresentInMountinfo(mountinfoFile, mount string) (present, ok bool) {
+	if mountinfoFile == "" {
+		return false, false
+	}
+	miBytes, err := os.ReadFile(mountinfoFile)
+	if err != nil {
+		return false, false
+	}
+	cleanTarget := filepath.Clean(mount)
+	entries, _ := wdeps.ParseMountinfo(miBytes)
+	hasAnyMount := false
+	for _, ent := range entries {
+		if !ent.HasMount {
+			continue
+		}
+		hasAnyMount = true
+		if filepath.Clean(ent.Mountpoint) == cleanTarget {
+			return true, true
+		}
+	}
+	if !hasAnyMount {
+		return false, false
+	}
+	return false, true
 }
 
 func shimWedgeCooldownKey(mount string, pid int) string {

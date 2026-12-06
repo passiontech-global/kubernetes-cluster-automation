@@ -233,3 +233,43 @@ func TestAnalyzeCorefilePostureSingleLineAndOpeningBraceBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestCoreDNSCorefile403CarriesActiveGauge(t *testing.T) {
+	coreDNSConfigRiskGauge.Reset()
+	t.Cleanup(coreDNSConfigRiskGauge.Reset)
+
+	badCM := corefileCM(`.:53 {
+    autopath @kubernetes
+    forward . 1.1.1.1
+}`)
+	deny := false
+	p := ndotsDeps(t, 0, nil, nil, badCM)
+	p.CS.(*fake.Clientset).PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		if deny {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "coredns", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	chk := NewCoreDNSForwardSaturationCheck(p)
+	probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected FAIL on corefile risk")
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+		"namespace": coreDNSConfigMapNS, "name": coreDNSConfigMapName, "reason": corefileReasonAutopath,
+	}); !ok {
+		t.Fatal("sweep 1 expected autopath gauge=1")
+	}
+
+	deny = true
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 expected carried fail without Infra error, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+		"namespace": coreDNSConfigMapNS, "name": coreDNSConfigMapName, "reason": corefileReasonAutopath,
+	}); !ok || v != 1 {
+		t.Fatalf("403 ConfigMap get must carry active corefile gauge=1, got (%v, %v)", v, ok)
+	}
+}

@@ -112,7 +112,12 @@ func (c *CiliumLRPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// a kube-dns entry with apiserver-Ready endpoints but zero
 	// programmed backends explains every :53 failure — deleting the
 	// nld pod then punishes the wrong component.
-	if c.serviceDesync(ctx, e, agentTasks) {
+	handled, aborted := c.serviceDesyncChecked(ctx, e, agentTasks)
+	if aborted {
+		c.d.CycleResult(wdeps.CheckCiliumLRP, "abort")
+		return
+	}
+	if handled {
 		c.d.CycleResult(wdeps.CheckCiliumLRP, "ok")
 		return
 	}
@@ -139,11 +144,19 @@ func (c *CiliumLRPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// still blackholes real queries.
 	udpOK := c.d.Cfg.Seams.Probe.DNSProbe(ctx, c.d.Cfg.Net.LocalDNSProbeAddr,
 		c.d.Cfg.Net.LocalDNSProbeName, ciliumProbeTime)
+	if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumLRP, "abort")
+		return
+	}
 	tcpOK := c.d.Cfg.Seams.Probe.DNSProbeTCP(ctx, c.d.Cfg.Net.LocalDNSProbeAddr,
 		c.d.Cfg.Net.LocalDNSProbeName, ciliumProbeTime)
 	if udpOK && tcpOK {
 		c.Fails = 0
 		c.d.CycleResult(wdeps.CheckCiliumLRP, "ok")
+		return
+	}
+	if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumLRP, "abort")
 		return
 	}
 	if c.d.StreakPending(&c.Fails, fmt.Sprintf(
@@ -156,10 +169,14 @@ func (c *CiliumLRPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Hold BEFORE the budget spend (same rule the spegel/calico
 	// remedies carry): a maintenance-held delete must not consume
 	// the restart cooldown for an action that never ran.
-	if c.d.HoldEmergencyHeal(ctx) {
+	if c.d.CycleHoldEmergencyHeal(ctx, e) {
 		c.d.State.AppendLog("suspect: cilium-lrp-dns pod delete held — " +
 			"maintenance window in progress")
 		c.d.CycleResult(wdeps.CheckCiliumLRP, "ok")
+		return
+	}
+	if ctx.Err() != nil {
+		c.d.CycleResult(wdeps.CheckCiliumLRP, "abort")
 		return
 	}
 	if !c.d.State.RateTrySpend("last-nld-restart", c.d.Cfg.MinRestartInterval) {
@@ -214,16 +231,28 @@ var desyncServices = []struct{ ns, name string }{
 // wrong component.
 func (c *CiliumLRPCheck) serviceDesync(ctx context.Context,
 	e *wdeps.CycleEnv, agentTasks []wdeps.CtrTask) bool {
-	backends, err := c.d.Cfg.Seams.Cilium.ServiceBackends(ctx, c.d.Cfg.Cilium.Socket)
+	handled, _ := c.serviceDesyncChecked(ctx, e, agentTasks)
+	return handled
+}
+
+func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
+	e *wdeps.CycleEnv, agentTasks []wdeps.CtrTask) (handled, aborted bool) {
+	backends, err := c.d.CiliumServiceBackends(ctx, e)
+	if ctx.Err() != nil {
+		return false, true
+	}
 	if err != nil {
 		// Inconclusive — the agent API hiccuped; the healthz check
 		// owns the agent verdict.
-		return false
+		return false, false
 	}
 	var desynced []string
 	readable := 0
 	for _, sv := range desyncServices {
 		ready, ok := c.serviceReadyEndpoints(ctx, sv.ns, sv.name)
+		if ctx.Err() != nil {
+			return false, true
+		}
 		if !ok {
 			continue // apiserver verdict unreadable — keep, don't count
 		}
@@ -236,24 +265,31 @@ func (c *CiliumLRPCheck) serviceDesync(ctx context.Context,
 		if readable == len(desyncServices) {
 			c.svcFails = 0
 		}
-		return false
+		return false, false
 	}
 	if c.d.StreakPending(&c.svcFails, fmt.Sprintf(
 		"suspect: cilium-lrp-dns BPF service-map desync %s (ready endpoints but 0 backends)",
 		strings.Join(desynced, " "))) {
-		return true
+		return true, false
 	}
-	if c.d.HoldEmergencyHeal(ctx) {
+	if ctx.Err() != nil {
+		return false, true
+	}
+	held := c.d.CycleHoldEmergencyHeal(ctx, e)
+	if ctx.Err() != nil {
+		return false, true
+	}
+	if held {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) — emergency restart held by maintenance window, skip",
 			strings.Join(desynced, " "), c.svcFails))
-		return true
+		return true, false
 	}
 	if !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) but agent restart in cooldown (<30m), skip",
 			strings.Join(desynced, " "), c.svcFails))
-		return true
+		return true, false
 	}
 	c.d.StampLocalRemediation(ctx)
 	// Budget spent atomically BEFORE acting (rate_spend parity).
@@ -273,7 +309,7 @@ func (c *CiliumLRPCheck) serviceDesync(ctx context.Context,
 			"suspect: cilium-lrp-dns BPF service-map desync %s but no live agent task to kill (kubelet retries itself)",
 			strings.Join(desynced, " ")))
 	}
-	return true
+	return true, false
 }
 
 // serviceReadyEndpoints counts a Service's Ready backends through

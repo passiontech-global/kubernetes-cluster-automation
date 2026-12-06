@@ -497,13 +497,14 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 
 	t.Run("CR list before /status prune uses empty ResourceVersion (consistent read)", func(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", "true")
-		var crdRV, crRV string
+		var crdRV, crdLimit, crRV string
 		var gotCRList, gotStatusPatch bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions":
 				crdRV = r.URL.Query().Get("resourceVersion")
+				crdLimit = r.URL.Query().Get("limit")
 				_, _ = w.Write([]byte(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","items":[{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"foos.example.com"},"spec":{"group":"example.com","names":{"plural":"foos","kind":"Foo"},"versions":[{"name":"v1alpha1","served":true,"storage":false},{"name":"v1","served":true,"storage":true}]},"status":{"storedVersions":["v1alpha1","v1"]}}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/example.com/v1/foos":
 				gotCRList = true
@@ -530,8 +531,11 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 		if !gotCRList || !gotStatusPatch {
 			t.Fatalf("expected CR list (%v) and CRD status patch (%v)", gotCRList, gotStatusPatch)
 		}
-		if crdRV != "0" {
-			t.Fatalf("CRD list resourceVersion = %q, want \"0\"", crdRV)
+		if crdLimit != "25" {
+			t.Fatalf("CRD list limit = %q, want \"25\" (paginated OpenAPI schema stripping fallback)", crdLimit)
+		}
+		if crdRV != "" {
+			t.Fatalf("CRD list resourceVersion = %q, want empty when paginated with limit=25", crdRV)
 		}
 		if crRV != "" {
 			t.Fatalf("CR list before /status prune resourceVersion = %q, want \"\" (quorum read)", crRV)

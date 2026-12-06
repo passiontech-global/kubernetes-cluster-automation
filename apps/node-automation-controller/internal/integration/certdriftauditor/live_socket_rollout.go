@@ -59,7 +59,6 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 
 	var obj metav1.Object
 	var tplLabels map[string]string
-	var fluxKind string
 
 	switch kind {
 	case "Deployment":
@@ -73,7 +72,6 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		}
 		obj = dep
 		tplLabels = dep.Spec.Template.Labels
-		fluxKind = "deployment"
 	case "DaemonSet":
 		ds, err := a.cs.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
@@ -85,7 +83,6 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		}
 		obj = ds
 		tplLabels = ds.Spec.Template.Labels
-		fluxKind = "daemonset"
 	case "StatefulSet":
 		sts, err := a.cs.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
@@ -97,7 +94,6 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		}
 		obj = sts
 		tplLabels = sts.Spec.Template.Labels
-		fluxKind = "statefulset"
 	default:
 		return
 	}
@@ -114,79 +110,76 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		}
 		return
 	}
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
-		return
-	}
-	restartData := kube.RestartTemplatePatch(now)
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	res := heal.WorkloadPatchAndStamp(ctx, heal.WorkloadPatchOpts{
 		CS:            a.cs,
 		Obj:           obj,
+		Kind:          kind,
 		Action:        "restart-live-tls-drift-workload",
 		Now:           now,
+		WorkloadKey:   wKey,
+		FluxGateKey:   "live-socket-audit:" + wKey,
 		BudgetGranted: true,
-		FluxKind:      fluxKind,
-		FluxKey:       "live-socket-audit:" + wKey,
-	}, func(c context.Context) error {
-		switch kind {
-		case "Deployment":
-			_, perr := a.cs.AppsV1().Deployments(ns).Patch(c, name, types.StrategicMergePatchType, restartData, metav1.PatchOptions{})
-			return perr
-		case "DaemonSet":
-			_, perr := a.cs.AppsV1().DaemonSets(ns).Patch(c, name, types.StrategicMergePatchType, restartData, metav1.PatchOptions{})
-			return perr
-		case "StatefulSet":
-			_, perr := a.cs.AppsV1().StatefulSets(ns).Patch(c, name, types.StrategicMergePatchType, restartData, metav1.PatchOptions{})
-			return perr
-		default:
-			return nil
-		}
+		PatchFn: func(c context.Context) error {
+			switch kind {
+			case "Deployment":
+				_, perr := a.cs.AppsV1().Deployments(ns).Patch(c, name, types.StrategicMergePatchType, kube.RestartTemplatePatch(now), metav1.PatchOptions{})
+				return perr
+			case "DaemonSet":
+				_, perr := a.cs.AppsV1().DaemonSets(ns).Patch(c, name, types.StrategicMergePatchType, kube.RestartTemplatePatch(now), metav1.PatchOptions{})
+				return perr
+			case "StatefulSet":
+				_, perr := a.cs.AppsV1().StatefulSets(ns).Patch(c, name, types.StrategicMergePatchType, kube.RestartTemplatePatch(now), metav1.PatchOptions{})
+				return perr
+			default:
+				return nil
+			}
+		},
+		Heals:     &a.liveDriftRolloutHeals,
+		HealKey:   wKey,
+		StampAnno: kube.AnnoLastCertDriftRollout,
+		StampFn: func(c context.Context, data []byte) error {
+			_, serr := heal.PatchObject(c, heal.MutationOpts{
+				CS:     a.cs,
+				Obj:    obj,
+				Action: "stamp-annotation",
+				Now:    now,
+			}, func(c context.Context) error {
+				switch kind {
+				case "Deployment":
+					_, perr := a.cs.AppsV1().Deployments(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
+					return perr
+				case "DaemonSet":
+					_, perr := a.cs.AppsV1().DaemonSets(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
+					return perr
+				case "StatefulSet":
+					_, perr := a.cs.AppsV1().StatefulSets(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
+					return perr
+				default:
+					return nil
+				}
+			})
+			return serr
+		},
 	})
-	if err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		if apierrors.IsNotFound(err) {
+	if res.Err != nil {
+		if apierrors.IsNotFound(res.Err) {
 			log.Info("skip tls live-socket drift rollout: workload vanished mid-patch — grant refunded",
 				"workload", wKey, "secret", t.secret.name)
 			return
 		}
 		metrics.IncError(a.queue)
-		log.Error(err, "tls live-socket drift rollout failed", "workload", wKey, "secret", t.secret.name)
+		log.Error(res.Err, "tls live-socket drift rollout failed", "workload", wKey, "secret", t.secret.name)
 		return
 	}
-	if !executed {
-		kube.ReleaseWorkloadKey(ctx, wKey)
+	if !res.Patched {
 		return
 	}
 	rolled[wKey] = true
-	a.liveDriftRolloutHeals.Stamp(wKey, now)
 	log.Info("ACTION: restarted workload due to stale live TLS certificate near expiry",
 		"workload", wKey, "service", t.svc.Namespace+"/"+t.svc.Name, "secret", t.secret.name)
-	if err := heal.StampPersisted(ctx, obj, func(c context.Context, data []byte) error {
-		_, serr := heal.PatchObject(c, heal.MutationOpts{
-			CS:     a.cs,
-			Obj:    obj,
-			Action: "stamp-annotation",
-			Now:    now,
-		}, func(c context.Context) error {
-			switch kind {
-			case "Deployment":
-				_, perr := a.cs.AppsV1().Deployments(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
-				return perr
-			case "DaemonSet":
-				_, perr := a.cs.AppsV1().DaemonSets(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
-				return perr
-			case "StatefulSet":
-				_, perr := a.cs.AppsV1().StatefulSets(ns).Patch(c, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
-				return perr
-			default:
-				return nil
-			}
-		})
-		return serr
-	}, kube.AnnoLastCertDriftRollout,
-		&a.liveDriftRolloutHeals, wKey, now); err != nil {
+	if res.StampErr != nil {
 		metrics.IncError(a.queue)
-		log.Error(err, "tls live-socket drift persisted cooldown stamp failed", "workload", wKey)
+		log.Error(res.StampErr, "tls live-socket drift persisted cooldown stamp failed", "workload", wKey)
 	}
 }
 

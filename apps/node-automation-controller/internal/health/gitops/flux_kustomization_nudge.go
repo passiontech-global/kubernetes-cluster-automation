@@ -101,6 +101,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 				Obj:    kust,
 				Action: "kustomization-requested-at",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(fluxKustomizationGVR).
 					Namespace(kust.GetNamespace()).
@@ -178,6 +179,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 				Obj:    src,
 				Action: "flux-source-requested-at",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, perr := p.Dyn.Resource(gvr).Namespace(ns).
 					Patch(pctx, name, types.MergePatchType,

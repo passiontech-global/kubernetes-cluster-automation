@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -126,6 +127,13 @@ func ConntrackDeleteFilters(pid int, family netlink.InetFamily, filters ...netli
 // attributes for status-aware tuple filtering and exact ID-scoped deletion.
 // Retries once if a dump is interrupted by table churn (ErrDumpInterrupted).
 func ConntrackList(pid int) ([]ConntrackFlow, error) {
+	return ConntrackListFiltered(pid, ConntrackFilter{})
+}
+
+// ConntrackListFiltered dumps IPv4 and IPv6 nf_conntrack entries inside pid's
+// network namespace and filters each ctnetlink message by filter BEFORE
+// cloning Raw payloads or net.IP slices.
+func ConntrackListFiltered(pid int, filter ConntrackFilter) ([]ConntrackFlow, error) {
 	s, err := conntrackSocket(pid)
 	if err != nil {
 		return nil, err
@@ -143,11 +151,13 @@ func ConntrackList(pid int) ([]ConntrackFlow, error) {
 			return nil, derr
 		}
 		for _, raw := range msgs {
-			flow, perr := ParseConntrackNetlinkMsg(raw)
+			flow, matched, perr := ParseConntrackNetlinkMsgFiltered(raw, filter)
 			if perr != nil {
 				return nil, perr
 			}
-			out = append(out, flow)
+			if matched {
+				out = append(out, flow)
+			}
 		}
 	}
 	return out, nil
@@ -268,153 +278,315 @@ func encodeConntrackDeleteAttrs(f *ConntrackFlow) ([]nl.NetlinkRequestData, erro
 // ParseConntrackNetlinkMsg decodes one serialized ctnetlink message
 // (nfgenmsg header followed by nfattr TLVs) into ConntrackFlow.
 func ParseConntrackNetlinkMsg(data []byte) (ConntrackFlow, error) {
+	flow, _, err := ParseConntrackNetlinkMsgFiltered(data, ConntrackFilter{})
+	return flow, err
+}
+
+// ParseConntrackNetlinkMsgFiltered decodes one serialized ctnetlink message
+// when it satisfies filter. Protocol, UNREPLIED status, and DNAT (Forward.DstIP
+// != Reverse.SrcIP) checks execute on raw TLV slices with zero heap allocations
+// before cloning Raw or net.IP slices.
+func ParseConntrackNetlinkMsgFiltered(data []byte, filter ConntrackFilter) (ConntrackFlow, bool, error) {
 	if len(data) < nl.SizeofNfgenmsg {
-		return ConntrackFlow{}, fmt.Errorf("conntrack netlink msg too short (%d bytes)", len(data))
+		return ConntrackFlow{}, false, fmt.Errorf("conntrack netlink msg too short (%d bytes)", len(data))
+	}
+	body := data[nl.SizeofNfgenmsg:]
+	if filter != (ConntrackFilter{}) {
+		matched, err := matchConntrackFilter(body, filter)
+		if err != nil {
+			return ConntrackFlow{}, false, fmt.Errorf("conntrack parse attrs: %w", err)
+		}
+		if !matched {
+			return ConntrackFlow{}, false, nil
+		}
 	}
 	flow := ConntrackFlow{
 		FamilyType: data[0],
 		Raw:        slices.Clone(data),
 	}
-	attrs, err := nl.ParseRouteAttr(data[nl.SizeofNfgenmsg:])
-	if err != nil {
-		return ConntrackFlow{}, fmt.Errorf("conntrack parse attrs: %w", err)
-	}
-	for _, a := range attrs {
-		attrType := a.Attr.Type & nl.NLA_TYPE_MASK
+	if err := walkNLAttrs(body, func(attrType uint16, val []byte) error {
 		switch attrType {
 		case nl.CTA_TUPLE_ORIG:
-			if err := parseConntrackTuple(a.Value, &flow.Forward); err != nil {
-				return ConntrackFlow{}, err
-			}
+			return parseConntrackTuple(val, &flow.Forward)
 		case nl.CTA_TUPLE_REPLY:
-			if err := parseConntrackTuple(a.Value, &flow.Reverse); err != nil {
-				return ConntrackFlow{}, err
-			}
+			return parseConntrackTuple(val, &flow.Reverse)
 		case nl.CTA_STATUS:
-			if len(a.Value) >= 4 {
-				flow.Status = binary.BigEndian.Uint32(a.Value[:4])
+			if len(val) >= 4 {
+				flow.Status = binary.BigEndian.Uint32(val[:4])
 			}
 		case nl.CTA_MARK:
-			if len(a.Value) >= 4 {
-				flow.Mark = binary.BigEndian.Uint32(a.Value[:4])
+			if len(val) >= 4 {
+				flow.Mark = binary.BigEndian.Uint32(val[:4])
 			}
 		case nl.CTA_ID:
-			if len(a.Value) >= 4 {
-				flow.ID = binary.BigEndian.Uint32(a.Value[:4])
+			if len(val) >= 4 {
+				flow.ID = binary.BigEndian.Uint32(val[:4])
 			}
 		case nl.CTA_TIMEOUT:
-			if len(a.Value) >= 4 {
-				flow.TimeOut = binary.BigEndian.Uint32(a.Value[:4])
+			if len(val) >= 4 {
+				flow.TimeOut = binary.BigEndian.Uint32(val[:4])
 			}
 		case nl.CTA_ZONE:
-			if len(a.Value) >= 2 {
-				flow.Zone = binary.BigEndian.Uint16(a.Value[:2])
+			if len(val) >= 2 {
+				flow.Zone = binary.BigEndian.Uint16(val[:2])
 			}
 		case nl.CTA_COUNTERS_ORIG:
-			parseConntrackCounters(a.Value, &flow.Forward)
+			parseConntrackCounters(val, &flow.Forward)
 		case nl.CTA_COUNTERS_REPLY:
-			parseConntrackCounters(a.Value, &flow.Reverse)
+			parseConntrackCounters(val, &flow.Reverse)
 		case nl.CTA_PROTOINFO:
-			flow.TCPState = parseConntrackProtoInfoTCPState(a.Value)
+			flow.TCPState = parseConntrackProtoInfoTCPState(val)
 		}
+		return nil
+	}); err != nil {
+		return ConntrackFlow{}, false, fmt.Errorf("conntrack parse attrs: %w", err)
 	}
-	return flow, nil
+	return flow, true, nil
 }
 
-func parseConntrackTuple(b []byte, tpl *ConntrackTuple) error {
-	attrs, err := nl.ParseRouteAttr(b)
-	if err != nil {
-		return fmt.Errorf("conntrack tuple attrs: %w", err)
-	}
-	for _, a := range attrs {
-		switch a.Attr.Type & nl.NLA_TYPE_MASK {
-		case nl.CTA_TUPLE_IP:
-			ipAttrs, ierr := nl.ParseRouteAttr(a.Value)
-			if ierr != nil {
-				return fmt.Errorf("conntrack tuple ip attrs: %w", ierr)
-			}
-			for _, ia := range ipAttrs {
-				switch ia.Attr.Type & nl.NLA_TYPE_MASK {
-				case nl.CTA_IP_V4_SRC:
-					if len(ia.Value) >= 4 {
-						tpl.SrcIP = net.IP(slices.Clone(ia.Value[:4]))
-					}
-				case nl.CTA_IP_V6_SRC:
-					if len(ia.Value) >= 16 {
-						tpl.SrcIP = net.IP(slices.Clone(ia.Value[:16]))
-					}
-				case nl.CTA_IP_V4_DST:
-					if len(ia.Value) >= 4 {
-						tpl.DstIP = net.IP(slices.Clone(ia.Value[:4]))
-					}
-				case nl.CTA_IP_V6_DST:
-					if len(ia.Value) >= 16 {
-						tpl.DstIP = net.IP(slices.Clone(ia.Value[:16]))
-					}
-				}
-			}
-		case nl.CTA_TUPLE_PROTO:
-			protoAttrs, perr := nl.ParseRouteAttr(a.Value)
-			if perr != nil {
-				return fmt.Errorf("conntrack tuple proto attrs: %w", perr)
-			}
-			for _, pa := range protoAttrs {
-				switch pa.Attr.Type & nl.NLA_TYPE_MASK {
-				case nl.CTA_PROTO_NUM:
-					if len(pa.Value) >= 1 {
-						tpl.Protocol = pa.Value[0]
-					}
-				case nl.CTA_PROTO_SRC_PORT:
-					if len(pa.Value) >= 2 {
-						tpl.SrcPort = binary.BigEndian.Uint16(pa.Value[:2])
-					}
-				case nl.CTA_PROTO_DST_PORT:
-					if len(pa.Value) >= 2 {
-						tpl.DstPort = binary.BigEndian.Uint16(pa.Value[:2])
-					}
-				}
-			}
+func walkNLAttrs(b []byte, fn func(attrType uint16, val []byte) error) error {
+	for len(b) >= unix.SizeofRtAttr {
+		attrLen := int(binary.NativeEndian.Uint16(b[0:2]))
+		attrType := binary.NativeEndian.Uint16(b[2:4])
+		if attrLen < unix.SizeofRtAttr || attrLen > len(b) {
+			return unix.EINVAL
 		}
+		if err := fn(attrType&nl.NLA_TYPE_MASK, b[unix.SizeofRtAttr:attrLen]); err != nil {
+			return err
+		}
+		alen := (attrLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
+		if alen >= len(b) {
+			break
+		}
+		b = b[alen:]
 	}
 	return nil
 }
 
+func matchConntrackFilter(b []byte, filter ConntrackFilter) (bool, error) {
+	var (
+		proto      uint8
+		haveProto  bool
+		origDst    netip.Addr
+		okOrigDst  bool
+		replySrc   netip.Addr
+		okReplySrc bool
+	)
+	for len(b) >= unix.SizeofRtAttr {
+		attrLen := int(binary.NativeEndian.Uint16(b[0:2]))
+		attrType := binary.NativeEndian.Uint16(b[2:4]) & nl.NLA_TYPE_MASK
+		if attrLen < unix.SizeofRtAttr || attrLen > len(b) {
+			return false, unix.EINVAL
+		}
+		val := b[unix.SizeofRtAttr:attrLen]
+		switch attrType {
+		case nl.CTA_TUPLE_ORIG:
+			p, okP, dst, okD, err := scanConntrackTupleFilter(val, filter.Proto != 0, filter.DNATOnly, true)
+			if err != nil {
+				return false, err
+			}
+			if okP {
+				proto = p
+				haveProto = true
+				if filter.Proto != 0 && proto != filter.Proto {
+					return false, nil
+				}
+			}
+			if okD {
+				origDst = dst
+				okOrigDst = true
+			}
+		case nl.CTA_TUPLE_REPLY:
+			if filter.DNATOnly {
+				_, _, src, okS, err := scanConntrackTupleFilter(val, false, true, false)
+				if err != nil {
+					return false, err
+				}
+				if okS {
+					replySrc = src
+					okReplySrc = true
+				}
+			}
+		case nl.CTA_STATUS:
+			if filter.UnrepliedOnly && len(val) >= 4 {
+				status := binary.BigEndian.Uint32(val[:4])
+				if status&(IPSSeenReply|IPSAssured) != 0 {
+					return false, nil
+				}
+			}
+		}
+		alen := (attrLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
+		if alen >= len(b) {
+			break
+		}
+		b = b[alen:]
+	}
+	if filter.Proto != 0 && (!haveProto || proto != filter.Proto) {
+		return false, nil
+	}
+	if filter.DNATOnly && (!okOrigDst || !okReplySrc || origDst.Unmap() == replySrc.Unmap()) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func scanConntrackTupleFilter(b []byte, wantProto, wantIP, wantDst bool) (proto uint8, okProto bool, ip netip.Addr, okIP bool, err error) {
+	for len(b) >= unix.SizeofRtAttr {
+		attrLen := int(binary.NativeEndian.Uint16(b[0:2]))
+		attrType := binary.NativeEndian.Uint16(b[2:4]) & nl.NLA_TYPE_MASK
+		if attrLen < unix.SizeofRtAttr || attrLen > len(b) {
+			return 0, false, netip.Addr{}, false, unix.EINVAL
+		}
+		val := b[unix.SizeofRtAttr:attrLen]
+		switch attrType {
+		case nl.CTA_TUPLE_IP:
+			if wantIP {
+				for ib := val; len(ib) >= unix.SizeofRtAttr; {
+					iLen := int(binary.NativeEndian.Uint16(ib[0:2]))
+					iType := binary.NativeEndian.Uint16(ib[2:4]) & nl.NLA_TYPE_MASK
+					if iLen < unix.SizeofRtAttr || iLen > len(ib) {
+						return 0, false, netip.Addr{}, false, unix.EINVAL
+					}
+					iv := ib[unix.SizeofRtAttr:iLen]
+					if wantDst {
+						switch iType {
+						case nl.CTA_IP_V4_DST:
+							if len(iv) >= 4 {
+								ip, okIP = netip.AddrFromSlice(iv[:4])
+							}
+						case nl.CTA_IP_V6_DST:
+							if len(iv) >= 16 {
+								ip, okIP = netip.AddrFromSlice(iv[:16])
+							}
+						}
+					} else {
+						switch iType {
+						case nl.CTA_IP_V4_SRC:
+							if len(iv) >= 4 {
+								ip, okIP = netip.AddrFromSlice(iv[:4])
+							}
+						case nl.CTA_IP_V6_SRC:
+							if len(iv) >= 16 {
+								ip, okIP = netip.AddrFromSlice(iv[:16])
+							}
+						}
+					}
+					ialen := (iLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
+					if ialen >= len(ib) {
+						break
+					}
+					ib = ib[ialen:]
+				}
+			}
+		case nl.CTA_TUPLE_PROTO:
+			if wantProto {
+				for pb := val; len(pb) >= unix.SizeofRtAttr; {
+					pLen := int(binary.NativeEndian.Uint16(pb[0:2]))
+					pType := binary.NativeEndian.Uint16(pb[2:4]) & nl.NLA_TYPE_MASK
+					if pLen < unix.SizeofRtAttr || pLen > len(pb) {
+						return 0, false, netip.Addr{}, false, unix.EINVAL
+					}
+					if pType == nl.CTA_PROTO_NUM && pLen-unix.SizeofRtAttr >= 1 {
+						proto = pb[unix.SizeofRtAttr]
+						okProto = true
+					}
+					palen := (pLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
+					if palen >= len(pb) {
+						break
+					}
+					pb = pb[palen:]
+				}
+			}
+		}
+		alen := (attrLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
+		if alen >= len(b) {
+			break
+		}
+		b = b[alen:]
+	}
+	return proto, okProto, ip, okIP, nil
+}
+
+func parseConntrackTuple(b []byte, tpl *ConntrackTuple) error {
+	return walkNLAttrs(b, func(attrType uint16, val []byte) error {
+		switch attrType {
+		case nl.CTA_TUPLE_IP:
+			if err := walkNLAttrs(val, func(iType uint16, iv []byte) error {
+				switch iType {
+				case nl.CTA_IP_V4_SRC:
+					if len(iv) >= 4 {
+						tpl.SrcIP = net.IP(slices.Clone(iv[:4]))
+					}
+				case nl.CTA_IP_V6_SRC:
+					if len(iv) >= 16 {
+						tpl.SrcIP = net.IP(slices.Clone(iv[:16]))
+					}
+				case nl.CTA_IP_V4_DST:
+					if len(iv) >= 4 {
+						tpl.DstIP = net.IP(slices.Clone(iv[:4]))
+					}
+				case nl.CTA_IP_V6_DST:
+					if len(iv) >= 16 {
+						tpl.DstIP = net.IP(slices.Clone(iv[:16]))
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("conntrack tuple ip attrs: %w", err)
+			}
+		case nl.CTA_TUPLE_PROTO:
+			if err := walkNLAttrs(val, func(pType uint16, pv []byte) error {
+				switch pType {
+				case nl.CTA_PROTO_NUM:
+					if len(pv) >= 1 {
+						tpl.Protocol = pv[0]
+					}
+				case nl.CTA_PROTO_SRC_PORT:
+					if len(pv) >= 2 {
+						tpl.SrcPort = binary.BigEndian.Uint16(pv[:2])
+					}
+				case nl.CTA_PROTO_DST_PORT:
+					if len(pv) >= 2 {
+						tpl.DstPort = binary.BigEndian.Uint16(pv[:2])
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("conntrack tuple proto attrs: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
 func parseConntrackCounters(b []byte, tpl *ConntrackTuple) {
-	attrs, err := nl.ParseRouteAttr(b)
-	if err != nil {
-		return
-	}
-	for _, a := range attrs {
-		if len(a.Value) < 8 {
-			continue
+	_ = walkNLAttrs(b, func(attrType uint16, val []byte) error {
+		if len(val) < 8 {
+			return nil
 		}
-		switch a.Attr.Type & nl.NLA_TYPE_MASK {
+		switch attrType {
 		case nl.CTA_COUNTERS_PACKETS:
-			tpl.Packets = binary.BigEndian.Uint64(a.Value[:8])
+			tpl.Packets = binary.BigEndian.Uint64(val[:8])
 		case nl.CTA_COUNTERS_BYTES:
-			tpl.Bytes = binary.BigEndian.Uint64(a.Value[:8])
+			tpl.Bytes = binary.BigEndian.Uint64(val[:8])
 		}
-	}
+		return nil
+	})
 }
 
 func parseConntrackProtoInfoTCPState(b []byte) uint8 {
-	attrs, err := nl.ParseRouteAttr(b)
-	if err != nil {
-		return 0
-	}
-	for _, a := range attrs {
-		if a.Attr.Type&nl.NLA_TYPE_MASK != nl.CTA_PROTOINFO_TCP {
-			continue
+	var state uint8
+	_ = walkNLAttrs(b, func(attrType uint16, val []byte) error {
+		if attrType != nl.CTA_PROTOINFO_TCP {
+			return nil
 		}
-		inner, ierr := nl.ParseRouteAttr(a.Value)
-		if ierr != nil {
-			return 0
-		}
-		for _, ia := range inner {
-			if ia.Attr.Type&nl.NLA_TYPE_MASK == nl.CTA_PROTOINFO_TCP_STATE && len(ia.Value) >= 1 {
-				return ia.Value[0]
+		_ = walkNLAttrs(val, func(iType uint16, iv []byte) error {
+			if iType == nl.CTA_PROTOINFO_TCP_STATE && len(iv) >= 1 {
+				state = iv[0]
 			}
-		}
-	}
-	return 0
+			return nil
+		})
+		return nil
+	})
+	return state
 }

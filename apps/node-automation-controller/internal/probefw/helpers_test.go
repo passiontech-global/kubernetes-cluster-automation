@@ -773,8 +773,13 @@ func TestSharedMedianAndClassifiers(t *testing.T) {
 	if !IsCoreSystemNamespace("kube-system") || !IsCoreSystemNamespace("k0s-system") || IsCoreSystemNamespace("apps") {
 		t.Fatal("IsCoreSystemNamespace returned unexpected result")
 	}
-	if !IsProtectedSystemNamespace("flux-system") || !IsProtectedSystemNamespace("cilium") || IsProtectedSystemNamespace("apps") {
+	if !IsProtectedSystemNamespace("flux-system") || !IsProtectedSystemNamespace("cilium") ||
+		!IsProtectedSystemNamespace("k0smotron") || !IsProtectedSystemNamespace("capi-system") ||
+		IsProtectedSystemNamespace("apps") {
 		t.Fatal("IsProtectedSystemNamespace returned unexpected result")
+	}
+	if !IsK0smotronHostedCPNamespace("kmc-nonprod") || IsK0smotronHostedCPNamespace("default") {
+		t.Fatal("IsK0smotronHostedCPNamespace returned unexpected result")
 	}
 	if !IsDBQuorumWorkload(map[string]string{"cnpg.io/cluster": "pg"}) ||
 		!IsDBQuorumWorkload(map[string]string{"postgresql.cnpg.io/cluster": "pg"}) ||

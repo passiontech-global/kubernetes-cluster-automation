@@ -114,8 +114,9 @@ func init() {
 type gpuFleetStragglerGuardCheck struct {
 	*probefw.Deps
 
-	taintEnabled       bool
-	zombieEvictEnabled bool
+	taintEnabled        bool
+	zombieEvictEnabled  bool
+	xidRemediateEnabled bool
 
 	throttleFirstSeen state.FirstSeenLedger
 	zombieFirstSeen   state.FirstSeenLedger
@@ -123,16 +124,22 @@ type gpuFleetStragglerGuardCheck struct {
 	stragglerEmitted  state.GaugeLedger[string]
 	zombieEmitted     state.GaugeLedger[string]
 	eventCooldown     state.CooldownSet
+	xidEvictCooldown  state.CooldownSet
+	xidPodCooldown    state.CooldownSet
+	xidCordonCooldown state.CooldownSet
+	xidRMACooldown    state.CooldownSet
 }
 
 // NewGPUFleetStragglerGuardCheck constructs the gpu-fleet-straggler-guard check,
-// resolving NODE_AUTOMATION_GPU_STRAGGLER_TAINT_ENABLED (default true) and
-// NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED (default false) once at construction.
+// resolving NODE_AUTOMATION_GPU_STRAGGLER_TAINT_ENABLED (default true),
+// NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED (default false), and
+// NODE_AUTOMATION_GPU_XID_REMEDIATE_ENABLED (default false) once at construction.
 func NewGPUFleetStragglerGuardCheck(d *probefw.Deps) probefw.Check {
 	return &gpuFleetStragglerGuardCheck{
-		Deps:               d,
-		taintEnabled:       envx.Gate(gpuStragglerTaintEnv, true),
-		zombieEvictEnabled: envx.Gate(gpuStragglerZombieEvictEnv, false),
+		Deps:                d,
+		taintEnabled:        envx.Gate(gpuStragglerTaintEnv, true),
+		zombieEvictEnabled:  envx.Gate(gpuStragglerZombieEvictEnv, false),
+		xidRemediateEnabled: envx.Gate(gpuXidRemediateEnv, false),
 	}
 }
 
@@ -358,6 +365,9 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 		&zombieRep, &summaryRep, em,
 	)
 
+	// 4) Fatal Xid (GPUHardwareError) fast-evict + Xid 63 (GPURowRemapPending) cordon/reboot/RMA escalation.
+	c.reconcileGPUXidRemediations(ctx, log, now, nodes, gpuPodsByNode, &stragglerRep, &summaryRep, em)
+
 	stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
 	zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
 	return summaryRep.Verdict("gpu fleet straggler issues: ", ", ")
@@ -381,8 +391,14 @@ func gpuStragglerIsGPUNode(n *corev1.Node) bool {
 	if hasFabricRes(n.Status.Capacity) || hasFabricRes(n.Status.Allocatable) {
 		return true
 	}
-	for _, ct := range []string{nodecond.GPUPCIeDegraded, nodecond.RDMAFabricDegraded, nodecond.GPUFabricDegraded} {
-		if kube.NodeCondition(n, corev1.NodeConditionType(ct)) != nil {
+	for _, ct := range []string{
+		nodecond.GPUPCIeDegraded,
+		nodecond.RDMAFabricDegraded,
+		nodecond.GPUFabricDegraded,
+		nodecond.GPURowRemapPending,
+		nodecond.GPUHardwareError,
+	} {
+		if cond := kube.NodeCondition(n, corev1.NodeConditionType(ct)); cond != nil && cond.Status == corev1.ConditionTrue {
 			return true
 		}
 	}

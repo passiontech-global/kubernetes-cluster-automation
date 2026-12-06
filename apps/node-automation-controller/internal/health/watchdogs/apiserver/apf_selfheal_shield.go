@@ -281,6 +281,7 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 			Obj:    want,
 			Action: "create-apf-plc",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(cctx context.Context) error {
 			_, cerr := plcs.Create(cctx, want, metav1.CreateOptions{})
 			return cerr
@@ -363,6 +364,7 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 			Obj:    want,
 			Action: "create-apf-flowschema",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(cctx context.Context) error {
 			_, cerr := fss.Create(cctx, want, metav1.CreateOptions{})
 			return cerr

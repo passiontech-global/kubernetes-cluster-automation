@@ -280,6 +280,7 @@ func (p *operatorWorkqueueCheck) opCRPatch(gvr schema.GroupVersionResource,
 			Obj:    o,
 			Action: "stamp-operator-workqueue",
 			Now:    p.Now(),
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).
 				Patch(pctx, o.GetName(), types.MergePatchType, data,

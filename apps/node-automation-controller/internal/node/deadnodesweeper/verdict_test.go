@@ -524,3 +524,39 @@ func TestRemediationItemsNilDynFailsClosed(t *testing.T) {
 		t.Fatalf("wiring error must not latch the cache as fetched: %v", retryErr)
 	}
 }
+
+func TestConfirmedDeadNonOK200RequiresCanary(t *testing.T) {
+	n := unknownNode("w1", 45*time.Minute)
+	cs := fake.NewSimpleClientset(n, stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute))
+
+	t.Run("missing canary withholds fence on HTTP 200 non-ok healthz", func(t *testing.T) {
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(context.Context, string) (bool, error) {
+			return false, nil
+		})
+		dead, _, _, err := s.confirmedDead(ctx, n, &remediationCache{}, map[string]bool{"w1": true})
+		if err != nil || dead {
+			t.Fatalf("confirmedDead without canary = (%v, %v), want (false, nil)", dead, err)
+		}
+	})
+
+	t.Run("failing canary withholds fence on HTTP 200 non-ok healthz", func(t *testing.T) {
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(context.Context, string) (bool, error) {
+			return false, nil
+		})
+		dead, _, _, err := s.confirmedDead(ctx, n, &remediationCache{}, map[string]bool{"w1": true}, "canary")
+		if err != nil || dead {
+			t.Fatalf("confirmedDead with failing canary = (%v, %v), want (false, nil)", dead, err)
+		}
+	})
+
+	t.Run("healthy canary certifies HTTP 200 non-ok healthz fence", func(t *testing.T) {
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), func(_ context.Context, node string) (bool, error) {
+			return node == "canary", nil
+		})
+		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, &remediationCache{}, map[string]bool{"w1": true}, "canary")
+		if err != nil || !dead || viaSNR || reason == "" {
+			t.Fatalf("confirmedDead with healthy canary = (%v, %v, %q, %v), want (true, false, non-empty, nil)",
+				dead, viaSNR, reason, err)
+		}
+	})
+}

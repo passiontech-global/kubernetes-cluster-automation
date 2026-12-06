@@ -78,9 +78,14 @@ func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
 		},
 	}
 	rbdPlugin := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid"},
-		Spec:       corev1.PodSpec{NodeName: "w-new"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", UID: "ds-csi", Controller: ptr.To(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "w-new"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	ev := &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
@@ -154,9 +159,14 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 		},
 	}
 	rbdPlugin := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid"},
-		Spec:       corev1.PodSpec{NodeName: "w-new"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", UID: "ds-csi", Controller: ptr.To(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "w-new"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	ev := &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
@@ -600,9 +610,14 @@ func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testin
 		},
 	}
 	pluginPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-xyz", UID: "plug-uid"},
-		Spec:       corev1.PodSpec{NodeName: "w-new"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "rook-ceph", Name: "csi-rbdplugin-xyz", UID: "plug-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", UID: "ds-csi", Controller: ptr.To(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "w-new"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	ev := &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
@@ -633,4 +648,152 @@ func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testin
 	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: t2}); !proceed {
 		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
 	}
+}
+
+func TestDistributedCSILockGuardDaemonSetScopingAndLonghorn403Carry(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("ignores spoofed csi-rbdplugin in untrusted namespace or without DaemonSet controller ref and uses ScopeNode", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
+		fencedOldNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w-old"},
+			Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: kube.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}}},
+		}
+		unrelatedCordoned := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w-unrelated"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		newNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w-new"},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		}
+		pvcObj := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-pg-0"},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
+		}
+		va := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-old"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				NodeName: "w-old",
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-1")},
+			},
+		}
+		stuckPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "pg-0", UID: "pg-uid",
+				CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "w-new",
+				Volumes: []corev1.Volume{{
+					Name:         "data",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pg-0"}},
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "postgres", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}},
+			},
+		}
+		ev := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
+			Type:           corev1.EventTypeWarning,
+			Reason:         "FailedMount",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-0"},
+			Message:        "rbd: image csi-vol-123 is locked by other client",
+			LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+		}
+
+		// Untrusted ns + unowned pod must be skipped.
+		spoofUntrusted := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "app-ns", Name: "csi-rbdplugin-spoof", UID: "spoof-1",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", Controller: ptr.To(true)}},
+			},
+			Spec:   corev1.PodSpec{NodeName: "w-new"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		spoofUnowned := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-unowned", UID: "spoof-2"},
+			Spec:       corev1.PodSpec{NodeName: "w-new"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		realPlugin := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "rook-ceph", Name: "csi-rbdplugin-real", UID: "real-uid",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", UID: "ds-csi", Controller: ptr.To(true)}},
+			},
+			Spec:   corev1.PodSpec{NodeName: "w-new"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		cs := fake.NewSimpleClientset(fencedOldNode, unrelatedCordoned, newNode, pvcObj, va, stuckPod, ev, spoofUntrusted, spoofUnowned, realPlugin)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+
+		if _, err := cs.CoreV1().Pods("app-ns").Get(t.Context(), "csi-rbdplugin-spoof", metav1.GetOptions{}); err != nil {
+			t.Fatalf("spoofed untrusted-namespace pod must NOT be deleted: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-unowned", metav1.GetOptions{}); err != nil {
+			t.Fatalf("unowned pod must NOT be deleted: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-real", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("real DaemonSet csi-rbdplugin must bounce on w-new despite unrelated node w-unrelated cordoned, err=%v", err)
+		}
+	})
+
+	t.Run("403 forbidden on Longhorn Volume list carries active Volume gauge", func(t *testing.T) {
+		distCSILockWedgedGauge.Reset()
+		t.Cleanup(distCSILockWedgedGauge.Reset)
+
+		fencedOldNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w-old"},
+			Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: kube.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}}},
+		}
+		lhVol := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "longhorn.io/v1beta2",
+			"kind":       "Volume",
+			"metadata":   map[string]any{"namespace": "longhorn-system", "name": "pvc-lh-403", "uid": "lh-403"},
+			"status":     map[string]any{"robustness": "faulted", "currentNodeID": "w-old"},
+		}}
+		dyn := probetest.OpDyn(lhVol)
+		var denyVol atomic.Bool
+		dyn.PrependReactor("list", "volumes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyVol.Load() {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "longhorn.io", Resource: "volumes"}, "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		cs := fake.NewSimpleClientset(fencedOldNode)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(6*time.Minute))
+		res1 := probetest.Drive(t, t.Context(), p, chk)
+		if res1.Pass {
+			t.Fatal("expected Longhorn volume faulted failure")
+		}
+		if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged", map[string]string{
+			"namespace": "longhorn-system", "kind": "Volume", "name": "pvc-lh-403", "reason": distCSIReasonLonghornFaulted,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected Volume gauge=1 before 403, got %v", g)
+		}
+
+		// Sweep 3 returns 403 Forbidden for Longhorn Volume list -> active gauge must stay 1 (carried!).
+		denyVol.Store(true)
+		probetest.FreezeNow(p, base.Add(8*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
+		if res2.Pass || res2.Infra != nil {
+			t.Fatalf("expected carried failure without Infra error on 403, got %+v", res2)
+		}
+		if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged", map[string]string{
+			"namespace": "longhorn-system", "kind": "Volume", "name": "pvc-lh-403", "reason": distCSIReasonLonghornFaulted,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("403 on Longhorn Volumes must carry active Volume gauge=1, got %v", g)
+		}
+	})
 }

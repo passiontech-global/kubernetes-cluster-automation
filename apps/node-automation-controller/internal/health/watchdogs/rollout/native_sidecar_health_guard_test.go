@@ -354,11 +354,19 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 	}
 
-	// 2) Controller-owned wedged pod -> should be bounced via DeletePodHeal.
+	// 2) Controller-owned wedged pod -> should be evicted via EvictPodHeal when >=1 Ready sibling exists.
 	bouncePod := nativeSidecarMakePod("apps", "checkout-6f7b9c8d4-b1", "checkout-6f7b9c8d4", "proxy", 15*time.Minute, now)
 	bouncePod.Status.Phase = corev1.PodPending
 	bouncePod.Status.InitContainerStatuses = []corev1.ContainerStatus{
 		{Name: "proxy", Started: ptr.To(false), Ready: false, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+	bounceSibling := nativeSidecarMakePod("apps", "checkout-6f7b9c8d4-b2", "checkout-6f7b9c8d4", "proxy", 30*time.Minute, now)
+	bounceSibling.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	bounceSibling.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	bounceSibling.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 	}
 
 	// 3) Standalone wedged pod -> NEVER deleted.
@@ -383,13 +391,22 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 	dryPod.Status.InitContainerStatuses = resizePod.Status.InitContainerStatuses
 	dryPod.Status.ContainerStatuses = resizePod.Status.ContainerStatuses
 
-	cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod, bouncePod, standalonePod, dbPod, dryPod)
+	cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod, bouncePod, bounceSibling, standalonePod, dbPod, dryPod)
 	var resizePatches [][]byte
+	var evictedNames []string
 	cs.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		pa := action.(k8stesting.PatchAction)
 		if pa.GetSubresource() == "resize" {
 			resizePatches = append(resizePatches, pa.GetPatch())
 			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			ca := action.(k8stesting.CreateAction)
+			evictedNames = append(evictedNames, ca.GetObject().(metav1.Object).GetName())
+			return true, ca.GetObject(), nil
 		}
 		return false, nil, nil
 	})
@@ -419,9 +436,9 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		t.Fatalf("expected +25%% resize to 160Mi, got %v", resMap["memory"])
 	}
 
-	// Verify bouncePod was deleted, while standalonePod, dbPod, dryPod remain.
-	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), bouncePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected bouncePod to be deleted, err=%v", err)
+	// Verify bouncePod was evicted, while standalonePod, dbPod, dryPod were neither deleted nor evicted.
+	if len(evictedNames) != 1 || evictedNames[0] != bouncePod.Name {
+		t.Fatalf("expected only %s evicted, got %v", bouncePod.Name, evictedNames)
 	}
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), standalonePod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("standalonePod must NEVER be deleted: %v", err)
@@ -433,8 +450,17 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		t.Fatalf("dry-run pod must NEVER be deleted: %v", err)
 	}
 
-	// Test /resize unsupported (422) -> falls back to DeletePodHeal on controller-owned pod.
-	cs2 := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod)
+	// Test /resize unsupported (422) -> falls back to EvictPodHeal on controller-owned pod with Ready sibling.
+	resizeSibling := nativeSidecarMakePod("apps", "billing-6f7b9c8d4-r2", "billing-6f7b9c8d4", "proxy", 30*time.Minute, now)
+	resizeSibling.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	resizeSibling.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	resizeSibling.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	cs2 := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod, resizeSibling)
+	var fallbackEvicted []string
 	cs2.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		pa := action.(k8stesting.PatchAction)
 		if pa.GetSubresource() == "resize" {
@@ -447,12 +473,20 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		}
 		return false, nil, nil
 	})
+	cs2.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			ca := action.(k8stesting.CreateAction)
+			fallbackEvicted = append(fallbackEvicted, ca.GetObject().(metav1.Object).GetName())
+			return true, ca.GetObject(), nil
+		}
+		return false, nil, nil
+	})
 	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	chkP2 := NewNativeSidecarHealthGuardCheck(p2)
 	probetest.FreezeNow(p2, now)
 	_ = probetest.Drive(t, t.Context(), p2, chkP2)
-	if _, err := cs2.CoreV1().Pods("apps").Get(t.Context(), resizePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected fallback DeletePodHeal when /resize returns 422, err=%v", err)
+	if len(fallbackEvicted) != 1 || fallbackEvicted[0] != resizePod.Name {
+		t.Fatalf("expected fallback EvictPodHeal on %s when /resize returns 422, got %v", resizePod.Name, fallbackEvicted)
 	}
 
 	// Verify 2x cap helper directly.
@@ -464,4 +498,151 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 	}
 	_ = schema.GroupVersionResource{}
 	_ = probefw.Result{}
+}
+
+func TestNativeSidecarSystemNSAndSiblingAndDaemonSetScopeGuards(t *testing.T) {
+	t.Setenv(nativeSidecarHealEnv, "true")
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Protected system namespace pods are NEVER resized or evicted even with Ready siblings.
+	sysPod1 := nativeSidecarMakePod("kube-system", "cilium-envoy-1", "cilium-envoy", "proxy", 15*time.Minute, now)
+	sysPod1.OwnerReferences[0].Kind = "DaemonSet"
+	sysPod1.Spec.NodeName = "worker-1"
+	sysPod1.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name: "proxy", RestartCount: 2, Started: ptr.To(true), Ready: true,
+			State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", FinishedAt: metav1.NewTime(now.Add(-1 * time.Minute))}},
+		},
+	}
+	sysPod1.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	sysPod2 := sysPod1.DeepCopy()
+	sysPod2.Name = "cilium-envoy-2"
+	sysPod2.UID = "uid-cilium-envoy-2"
+	sysPod2.Spec.NodeName = "worker-2"
+	sysPod2.Status.InitContainerStatuses[0].RestartCount = 0
+	sysPod2.Status.InitContainerStatuses[0].LastTerminationState = corev1.ContainerState{}
+
+	// 2. Sole-replica Deployment/ReplicaSet pod (0 Ready siblings) is NEVER evicted.
+	solePod := nativeSidecarMakePod("apps", "sole-rs-1", "sole-rs", "proxy", 15*time.Minute, now)
+	solePod.Status.Phase = corev1.PodPending
+	solePod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(false), Ready: false, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+
+	// 3. DaemonSet pod in non-system ns uses ScopeForPodOwner -> ScopeNode:
+	// cordoning an unrelated node (worker-9) blocks Deployment eviction (ScopeAny)
+	// while still allowing DaemonSet eviction on worker-1 (when >=1 Ready sibling exists).
+	unrelatedCordoned := nativeSidecarReadyNode("worker-9")
+	unrelatedCordoned.Spec.Unschedulable = true
+	dsReady := nativeSidecarMakePod("apps", "ds-agent-ready", "ds-agent", "proxy", 30*time.Minute, now)
+	dsReady.OwnerReferences[0].Kind = "DaemonSet"
+	dsReady.Spec.NodeName = "worker-0"
+	dsReady.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	dsReady.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	dsReady.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	dsBad := nativeSidecarMakePod("apps", "ds-agent-n1", "ds-agent", "proxy", 15*time.Minute, now)
+	dsBad.OwnerReferences[0].Kind = "DaemonSet"
+	dsBad.Spec.NodeName = "worker-1"
+	dsBad.Status.Phase = corev1.PodPending
+	dsBad.Status.InitContainerStatuses = solePod.Status.InitContainerStatuses
+
+	depReady := nativeSidecarMakePod("apps", "web-rs-ready", "web-rs", "proxy", 30*time.Minute, now)
+	depReady.Spec.NodeName = "worker-0"
+	depReady.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	depReady.Status.InitContainerStatuses = dsReady.Status.InitContainerStatuses
+	depReady.Status.ContainerStatuses = dsReady.Status.ContainerStatuses
+	depBad := nativeSidecarMakePod("apps", "web-rs-bad", "web-rs", "proxy", 15*time.Minute, now)
+	depBad.Spec.NodeName = "worker-1"
+	depBad.Status.Phase = corev1.PodPending
+	depBad.Status.InitContainerStatuses = solePod.Status.InitContainerStatuses
+
+	cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-0"), nativeSidecarReadyNode("worker-1"), unrelatedCordoned, sysPod1, sysPod2, solePod, dsReady, dsBad, depReady, depBad)
+	var resized []string
+	var evicted []string
+	cs.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		if pa.GetSubresource() == "resize" {
+			resized = append(resized, pa.GetNamespace()+"/"+pa.GetName())
+			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			ca := action.(k8stesting.CreateAction)
+			mo := ca.GetObject().(metav1.Object)
+			evicted = append(evicted, mo.GetNamespace()+"/"+mo.GetName())
+			return true, ca.GetObject(), nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	probetest.FreezeNow(p, now)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	if len(resized) != 0 {
+		t.Fatalf("protected system namespace pod must never be resized, got %v", resized)
+	}
+	if len(evicted) != 1 || evicted[0] != "apps/ds-agent-n1" {
+		t.Fatalf("expected only DaemonSet pod apps/ds-agent-n1 evicted (ScopeNode ignores unrelated cordoned node, solePod/kube-system/Deployment excluded), got %v", evicted)
+	}
+}
+
+func TestNativeSidecarHealthGuardSkipsProtectedAndHostedCPNamespaces(t *testing.T) {
+	now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	t.Setenv("NODE_AUTOMATION_NATIVE_SIDECAR_HEAL_ENABLED", "true")
+
+	var objects []runtime.Object
+	objects = append(objects, nativeSidecarReadyNode("worker-0"))
+	for _, ns := range []string{"k0smotron", "capi-system", "kmc-nonprod"} {
+		for _, suffix := range []string{"0", "1"} {
+			p := nativeSidecarMakePod(ns, "cp-"+suffix, "cp-rs", "envoy", 15*time.Minute, now)
+			p.Spec.NodeName = "worker-0"
+			p.Status.Phase = corev1.PodPending
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Ready: true}}
+			p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+				Name:    "envoy",
+				Ready:   false,
+				Started: ptr.To(true),
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137},
+				},
+			}}
+			objects = append(objects, p)
+		}
+	}
+
+	cs := fake.NewSimpleClientset(objects...)
+	var touched []string
+	cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pa := a.(k8stesting.PatchAction)
+		touched = append(touched, pa.GetNamespace()+"/"+pa.GetName())
+		return true, nil, nil
+	})
+	cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "eviction" {
+			ca := a.(k8stesting.CreateAction)
+			mo := ca.GetObject().(metav1.Object)
+			touched = append(touched, mo.GetNamespace()+"/"+mo.GetName())
+			return true, ca.GetObject(), nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(touched) != 0 {
+		t.Fatalf("k0smotron/capi-system/kmc-* pods must never be restarted or resized, got %v", touched)
+	}
 }

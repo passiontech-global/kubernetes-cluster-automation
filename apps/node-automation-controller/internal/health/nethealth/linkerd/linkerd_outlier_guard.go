@@ -59,6 +59,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -279,7 +280,14 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	if len(pods) == 0 {
+	hasMeshed := false
+	for i := range pods {
+		if kube.PodIsMeshed(&pods[i].Spec) {
+			hasMeshed = true
+			break
+		}
+	}
+	if !hasMeshed {
 		return doneFresh()
 	}
 

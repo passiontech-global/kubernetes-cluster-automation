@@ -502,6 +502,7 @@ func TestAdmissionSecurityGuard403And404GracefulSkip(t *testing.T) {
 
 func TestAdmissionSecurityGuardListsUseRV0(t *testing.T) {
 	gotRVs := map[string]string{}
+	gotLimits := map[string]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		rv := r.URL.Query().Get("resourceVersion")
@@ -512,6 +513,7 @@ func TestAdmissionSecurityGuardListsUseRV0(t *testing.T) {
 			_, _ = w.Write([]byte(`{"apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingWebhookConfigurationList","items":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/customresourcedefinitions"):
 			gotRVs["customresourcedefinitions"] = rv
+			gotLimits["customresourcedefinitions"] = r.URL.Query().Get("limit")
 			_, _ = w.Write([]byte(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","items":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/services"):
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"ServiceList","items":[{"metadata":{"namespace":"ns1","name":"wh-svc"},"spec":{"type":"ClusterIP","selector":{"app":"wh-svc"}}}]}`))
@@ -546,7 +548,13 @@ func TestAdmissionSecurityGuardListsUseRV0(t *testing.T) {
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	for _, resName := range []string{"customresourcedefinitions", "networkpolicies", "clusterrolebindings", "rolebindings"} {
+	if got := gotLimits["customresourcedefinitions"]; got != "25" {
+		t.Fatalf("customresourcedefinitions limit = %q, want \"25\" (paginated OpenAPI schema stripping fallback)", got)
+	}
+	if got := gotRVs["customresourcedefinitions"]; got != "" {
+		t.Fatalf("customresourcedefinitions resourceVersion = %q, want empty when paginated with limit=25", got)
+	}
+	for _, resName := range []string{"networkpolicies", "clusterrolebindings", "rolebindings"} {
 		if got := gotRVs[resName]; got != "0" {
 			t.Fatalf("%s resourceVersion = %q, want \"0\"", resName, got)
 		}
@@ -755,4 +763,40 @@ func TestAdmissionSecurityGuardPriorityClassNamespaceListErrors(t *testing.T) {
 			t.Fatalf("must not false-flag pod when namespace list fails: %v", m)
 		}
 	})
+}
+
+func TestAdmissionSecurityGuardRoleRefKindRequired(t *testing.T) {
+	anonymousRBACBindingGauge.Reset()
+	t.Cleanup(anonymousRBACBindingGauge.Reset)
+
+	// RoleBinding referencing a namespaced Role named "system:discovery" (which matches
+	// an allowlisted ClusterRole name) must STILL be flagged because RoleRef.Kind != "ClusterRole".
+	rbSameNameRole := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "shadow-discovery-role"},
+		RoleRef:    rbacv1.RoleRef{Kind: "Role", Name: "system:discovery"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:anonymous"}},
+	}
+	// RoleBinding explicitly referencing ClusterRole "system:discovery" IS allowlisted.
+	rbClusterRoleAllow := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ok-discovery-clusterrole"},
+		RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "system:discovery"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:anonymous"}},
+	}
+
+	cs := fake.NewSimpleClientset(rbSameNameRole, rbClusterRoleAllow)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+	res := probetest.Drive(t, t.Context(), p, NewAdmissionSecurityGuardCheck(p))
+	if res.Pass {
+		t.Fatal("RoleBinding referencing Role named system:discovery (Kind=Role) must FAIL")
+	}
+	if m := probetest.FindMetric(t, "node_automation_anonymous_rbac_binding", map[string]string{
+		"kind": "RoleBinding", "namespace": "prod", "binding": "shadow-discovery-role", "role": "system:discovery",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected shadow RoleBinding gauge=1, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_anonymous_rbac_binding", map[string]string{
+		"kind": "RoleBinding", "namespace": "prod", "binding": "ok-discovery-clusterrole", "role": "system:discovery",
+	}); m != nil {
+		t.Fatalf("ClusterRole allowlist entry must still allow RoleBinding referencing ClusterRole, got %v", m)
+	}
 }

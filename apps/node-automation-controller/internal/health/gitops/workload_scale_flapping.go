@@ -118,6 +118,7 @@ func init() {
 // reasons — the pair-exclusion key that tells one RollingUpdate's
 // alternating up/down cadence apart from a real tug-of-war.
 type scaleFlapEvent struct {
+	first time.Time
 	t     time.Time
 	up    bool // true = scale up, false = scale down
 	rs    string
@@ -226,7 +227,7 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		}
 		k := flapKey{ns: ns, kind: io.Kind, name: io.Name}
 		perWorkload[k] = append(perWorkload[k],
-			scaleFlapEvent{t: t, up: up, rs: rs, name: e.Name, count: scaleEventInWindowCount(e, t, now)})
+			scaleFlapEvent{first: scaleEventFirstTime(e, t), t: t, up: up, rs: rs, name: e.Name, count: scaleEventInWindowCount(e, t, now)})
 	}
 
 	var rep probefw.SweepReport
@@ -420,42 +421,127 @@ func scaleEventInWindowCount(e *corev1.Event, last, now time.Time) int {
 	return count
 }
 
+func scaleEventFirstTime(e *corev1.Event, last time.Time) time.Time {
+	first := e.FirstTimestamp.Time
+	if first.IsZero() && !e.EventTime.IsZero() {
+		first = e.EventTime.Time
+	}
+	if first.IsZero() {
+		first = e.CreationTimestamp.Time
+	}
+	if first.IsZero() || first.After(last) {
+		return last
+	}
+	return first
+}
+
 // correlatedScaleFlips bounds flips when EventCorrelator folded alternating
 // up/down events on the same ReplicaSet (or untagged RS) into high-Count Events.
-// Cross-ReplicaSet rolling-update pairs stay excluded because each RS only sees
-// one direction.
+// Events are grouped chronologically per RS and only compacted counts whose
+// [first, last] intervals overlap interleave into multiple flips; disjoint
+// monotonic scale-up then scale-down bursts yield at most 1 flip across bursts.
+// A single up->down lifecycle (1 flip) on an RS is normal rollout retirement,
+// so only RS groups exhibiting >=2 flips contribute to the total.
 func correlatedScaleFlips(evs []scaleFlapEvent) int {
-	type dirCounts struct {
-		up, down int
-	}
-	byRS := map[string]*dirCounts{}
+	byRS := map[string][]scaleFlapEvent{}
 	for _, ev := range evs {
-		c := max(ev.count, 1)
-		dc := byRS[ev.rs]
-		if dc == nil {
-			dc = &dirCounts{}
-			byRS[ev.rs] = dc
-		}
-		if ev.up {
-			dc.up += c
-		} else {
-			dc.down += c
-		}
+		byRS[ev.rs] = append(byRS[ev.rs], ev)
 	}
 	total := 0
-	for _, dc := range byRS {
-		if dc.up == 0 || dc.down == 0 {
-			continue
+	for _, group := range byRS {
+		if rsFlips := correlatedRSFlips(group); rsFlips >= 2 {
+			total += rsFlips
 		}
-		if dc.up == 1 && dc.down == 1 {
-			continue
-		}
-		m := min(dc.up, dc.down)
-		flips := 2*m - 1
-		if dc.up != dc.down {
-			flips = 2 * m
-		}
-		total += flips
 	}
 	return total
+}
+
+func correlatedRSFlips(group []scaleFlapEvent) int {
+	if len(group) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(group)
+	slices.SortFunc(sorted, func(a, b scaleFlapEvent) int {
+		if d := a.first.Compare(b.first); d != 0 {
+			return d
+		}
+		if d := a.t.Compare(b.t); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+
+	type intervalCluster struct {
+		start, end time.Time
+		up, down   int
+	}
+	overlaps := func(aStart, aEnd, bStart, bEnd time.Time) bool {
+		if aStart.Before(bEnd) && bStart.Before(aEnd) {
+			return true
+		}
+		return aStart.Equal(aEnd) && bStart.Equal(bEnd) && aStart.Equal(bStart)
+	}
+
+	var clusters []intervalCluster
+	for _, ev := range sorted {
+		c := max(ev.count, 1)
+		n := len(clusters)
+		if n > 0 && overlaps(clusters[n-1].start, clusters[n-1].end, ev.first, ev.t) {
+			if ev.t.After(clusters[n-1].end) {
+				clusters[n-1].end = ev.t
+			}
+			if ev.up {
+				clusters[n-1].up += c
+			} else {
+				clusters[n-1].down += c
+			}
+			continue
+		}
+		cl := intervalCluster{start: ev.first, end: ev.t}
+		if ev.up {
+			cl.up = c
+		} else {
+			cl.down = c
+		}
+		clusters = append(clusters, cl)
+	}
+
+	flips := 0
+	lastDir := 0 // 1 = up, -1 = down, 0 = unknown
+	for _, cl := range clusters {
+		switch {
+		case cl.up > 0 && cl.down == 0:
+			if lastDir == -1 {
+				flips++
+			}
+			lastDir = 1
+		case cl.down > 0 && cl.up == 0:
+			if lastDir == 1 {
+				flips++
+			}
+			lastDir = -1
+		case cl.up > 0 && cl.down > 0:
+			m := min(cl.up, cl.down)
+			if cl.up == cl.down {
+				if lastDir != 0 {
+					flips++
+				}
+				flips += 2*m - 1
+				// Starting opposite lastDir ends on lastDir when cl.up == cl.down.
+			} else if cl.up > cl.down {
+				if lastDir == -1 {
+					flips++
+				}
+				flips += 2 * m
+				lastDir = 1
+			} else {
+				if lastDir == 1 {
+					flips++
+				}
+				flips += 2 * m
+				lastDir = -1
+			}
+		}
+	}
+	return flips
 }

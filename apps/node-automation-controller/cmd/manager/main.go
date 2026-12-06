@@ -393,13 +393,25 @@ func run(sigCtx context.Context, args []string) error {
 	census.BaseCtx = workCtx
 	defer census.Close()
 
+	nodeReader := kube.CachedNodeReader(mgr.GetClient())
+	topology := kube.NewTopologyDetector(kube.TopologyOpts{
+		CS:         probeCS,
+		Dyn:        probeDyn,
+		NodeReader: nodeReader,
+		Mode:       kube.TopologyModeFromEnv(),
+		OnObserve: func(t kube.ClusterTopology) {
+			metrics.ObserveClusterTopology(t.CPHosting, t.IsK0smotronManagement)
+		},
+	})
+
 	deps := shared.Deps{Mgr: mgr, CS: cs, Dyn: dyn, Meta: meta,
 		ProbeCS: probeCS, ProbeDyn: probeDyn, ProbeMeta: probeMeta,
 		Maintenance: &maintenance.Verdict{
-			NodeReader: kube.CachedNodeReader(mgr.GetClient()),
+			NodeReader: nodeReader,
 		},
 		CRDSize:  crdSize,
 		Census:   census,
+		Topology: topology,
 		ReadFile: os.ReadFile,
 		Log:      ctrl.Log}
 	if err := registry.SetupModules(deps, mods); err != nil {

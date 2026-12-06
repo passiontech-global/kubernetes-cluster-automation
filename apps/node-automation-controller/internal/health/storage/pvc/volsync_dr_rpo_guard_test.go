@@ -1,7 +1,14 @@
 package pvc
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +25,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -239,4 +247,333 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 	}); ok {
 		t.Fatal("expected gauge pruned after recovery")
 	}
+}
+
+func volsyncLockedSource(ns, name string, transAt time.Time, msg string) *unstructured.Unstructured {
+	lastSync := transAt.Add(-5 * time.Minute)
+	cr := volsyncTestCR(volsyncKindRepSource, ns, name, "0 * * * *", &lastSync, transAt.Add(-24*time.Hour), false)
+	_ = unstructured.SetNestedField(cr.Object, map[string]any{"repository": "restic-secret"}, "spec", "restic")
+	_ = unstructured.SetNestedSlice(cr.Object, []any{
+		map[string]any{
+			"type":               "Synchronizing",
+			"status":             "False",
+			"reason":             "SyncFailed",
+			"message":            msg,
+			"lastTransitionTime": transAt.UTC().Format(time.RFC3339),
+		},
+	}, "status", "conditions")
+	return cr
+}
+
+func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing.T) {
+	t.Cleanup(func() { volsyncDRIssueGauge.Reset() })
+
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	t.Run("<30m observe-only and active mover pod blocks unlock", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		rsYoung := volsyncLockedSource("apps", "db-lock", base.Add(-15*time.Minute), "Fatal: Repo Already Locked by pid 1")
+		dyn := volsyncTestFakeDyn(rsYoung)
+		cs := k8sfake.NewSimpleClientset()
+		var patches atomic.Int32
+		dyn.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches.Add(1)
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, dyn)
+		chk := NewVolSyncDRRPOGuardCheck(d)
+
+		// <30m -> observe-only, 0 patches.
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patches.Load() != 0 {
+			t.Fatalf("<30m lock must not patch, got %d patches", patches.Load())
+		}
+
+		// >=30m (at base+20m -> 35m total) WITH active Running mover pod -> blocked!
+		activePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "volsync-src-db-lock-abc"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), activePod, metav1.CreateOptions{})
+		probetest.FreezeNow(d, base.Add(20*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patches.Load() != 0 {
+			t.Fatalf("active mover pod must block auto-unlock, got %d patches", patches.Load())
+		}
+
+		// Pending, Unknown, or empty-Phase mover pod must also block unlock!
+		for _, ph := range []corev1.PodPhase{corev1.PodPending, corev1.PodUnknown, ""} {
+			activePod.Status.Phase = ph
+			_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), activePod, metav1.UpdateOptions{})
+			probetest.FreezeNow(d, base.Add(25*time.Minute))
+			_ = probetest.Drive(t, t.Context(), d, chk)
+			if patches.Load() != 0 {
+				t.Fatalf("%q phase mover pod must block auto-unlock, got %d patches", ph, patches.Load())
+			}
+		}
+	})
+
+	t.Run("non-restic source untouched and Synchronizing=True never resets TargetBreaker until completed success", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		// 1. Non-restic ReplicationSource (rsync only, no spec.restic) -> 0 patches.
+		rsRsync := volsyncLockedSource("apps", "rsync-src", base.Add(-45*time.Minute), "repo already locked")
+		unstructured.RemoveNestedField(rsRsync.Object, "spec", "restic")
+		_ = unstructured.SetNestedField(rsRsync.Object, map[string]any{"address": "rsync://dest"}, "spec", "rsync")
+		dynRsync := volsyncTestFakeDyn(rsRsync)
+		var rsyncPatches atomic.Int32
+		dynRsync.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			rsyncPatches.Add(1)
+			return false, nil, nil
+		})
+		dRsync := probetest.NewDeps(k8sfake.NewSimpleClientset(), dynRsync)
+		probetest.FreezeNow(dRsync, base)
+		_ = probetest.Drive(t, t.Context(), dRsync, NewVolSyncDRRPOGuardCheck(dRsync))
+		if rsyncPatches.Load() != 0 {
+			t.Fatalf("non-restic source must not be patched, got %d patches", rsyncPatches.Load())
+		}
+
+		// 2. Trip unlockBreaker (2/24h), verify Synchronizing=True does NOT reset it,
+		// then verify Synchronizing=False + SyncSuccessful + non-failed mover resets it!
+		rs := volsyncLockedSource("apps", "db-reset", base.Add(-45*time.Minute), "repo already locked")
+		dyn := volsyncTestFakeDyn(rs)
+		var patchCount atomic.Int32
+		dyn.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			patchCount.Add(1)
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(k8sfake.NewSimpleClientset(), dyn)
+		chk := NewVolSyncDRRPOGuardCheck(d)
+
+		// Burn both 24h unlock tokens at T0 and T+6h05m.
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		probetest.FreezeNow(d, base.Add(6*time.Hour+5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 2 {
+			t.Fatalf("expected 2 unlock patches before breaker trips, got %d", patchCount.Load())
+		}
+
+		// Mid-sync Synchronizing=True must NOT reset TargetBreaker!
+		inProg, _ := dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Get(t.Context(), "db-reset", metav1.GetOptions{})
+		_ = unstructured.SetNestedSlice(inProg.Object, []any{
+			map[string]any{
+				"type": "Synchronizing", "status": "True",
+				"reason": "SyncInProgress", "lastTransitionTime": base.Add(7 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}, "status", "conditions")
+		_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").UpdateStatus(t.Context(), inProg, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(7*time.Hour))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		// Lock again at +12h15m -> still broken!
+		relock, _ := dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Get(t.Context(), "db-reset", metav1.GetOptions{})
+		_ = unstructured.SetNestedSlice(relock.Object, []any{
+			map[string]any{
+				"type": "Synchronizing", "status": "False", "reason": "SyncFailed",
+				"message": "repo already locked", "lastTransitionTime": base.Add(11 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}, "status", "conditions")
+		_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").UpdateStatus(t.Context(), relock, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(12*time.Hour+15*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 2 {
+			t.Fatalf("Synchronizing=True must NOT reset TargetBreaker, got %d patches", patchCount.Load())
+		}
+
+		// Actual completed success resets TargetBreaker!
+		doneCR, _ := dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Get(t.Context(), "db-reset", metav1.GetOptions{})
+		_ = unstructured.SetNestedField(doneCR.Object, base.Add(13*time.Hour).UTC().Format(time.RFC3339), "status", "lastSyncTime")
+		_ = unstructured.SetNestedField(doneCR.Object, "Successful", "status", "latestMoverStatus", "result")
+		_ = unstructured.SetNestedSlice(doneCR.Object, []any{
+			map[string]any{
+				"type": "Synchronizing", "status": "False", "reason": "SyncSuccessful",
+				"lastTransitionTime": base.Add(13 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}, "status", "conditions")
+		_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").UpdateStatus(t.Context(), doneCR, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(13*time.Hour+5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		// New lock >30m after completion can unlock again!
+		relock2, _ := dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Get(t.Context(), "db-reset", metav1.GetOptions{})
+		_ = unstructured.SetNestedSlice(relock2.Object, []any{
+			map[string]any{
+				"type": "Synchronizing", "status": "False", "reason": "SyncFailed",
+				"message": "repo already locked", "lastTransitionTime": base.Add(14 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}, "status", "conditions")
+		_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").UpdateStatus(t.Context(), relock2, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(19*time.Hour))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 3 {
+			t.Fatalf("completed SyncSuccessful must reset TargetBreaker allowing post-recovery unlock, got %d patches", patchCount.Load())
+		}
+	})
+
+	t.Run(">=30m 0 active mover pods patches unlock, honors 6h cooldown and TargetBreaker 2/24h -> escalate", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		var nowMu sync.Mutex
+		curNow := base
+		clock := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+
+		var escMu sync.Mutex
+		var escEvts []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escEvts = append(escEvts, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, 48*time.Hour)
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: clock}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		rs := volsyncLockedSource("apps", "db-unlock", base.Add(-40*time.Minute), "Fatal: unable to create lock in backend: Repo Already Locked")
+		// Completed pod must NOT block unlock (0 Running/Pending pods).
+		oldPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "volsync-src-db-unlock-old"},
+			Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+		dyn := volsyncTestFakeDyn(rs)
+		var patchCount atomic.Int32
+		dyn.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			patchCount.Add(1)
+			return false, nil, nil
+		})
+		cs := k8sfake.NewSimpleClientset(oldPod)
+		d := probetest.NewDeps(cs, dyn)
+		d.Policy = pol
+		chk := NewVolSyncDRRPOGuardCheck(d)
+
+		// Attempt 1 at T0 -> patches spec.restic.unlock!
+		nowMu.Lock()
+		curNow = base
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 1 {
+			t.Fatalf("expected 1st unlock patch at T0, got %d", patchCount.Load())
+		}
+		gotRS, err := dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Get(t.Context(), "db-unlock", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get unlocked RS: %v", err)
+		}
+		nonce1, ok, _ := unstructured.NestedString(gotRS.Object, "spec", "restic", "unlock")
+		if !ok || nonce1 == "" {
+			t.Fatalf("expected non-empty spec.restic.unlock, got %v", gotRS.Object)
+		}
+
+		// Within 6h cooldown (T+2h) -> must NOT patch!
+		nowMu.Lock()
+		curNow = base.Add(2 * time.Hour)
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 1 {
+			t.Fatalf("6h cooldown must block patch at T+2h, got %d", patchCount.Load())
+		}
+
+		// After 6h cooldown (T+6h05m) -> 2nd unlock succeeds!
+		nowMu.Lock()
+		curNow = base.Add(6*time.Hour + 5*time.Minute)
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 2 {
+			t.Fatalf("expected 2nd unlock patch at T+6h05m, got %d", patchCount.Load())
+		}
+
+		// After another 6h (T+12h10m) -> TargetBreaker (2/24h) trips & escalates, 0 more patches!
+		nowMu.Lock()
+		curNow = base.Add(12*time.Hour + 10*time.Minute)
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if patchCount.Load() != 2 {
+			t.Fatalf("TargetBreaker 2/24h must block 3rd unlock patch, got %d", patchCount.Load())
+		}
+
+		pol.ShutdownEscalation(context.Background())
+		escMu.Lock()
+		defer escMu.Unlock()
+		if len(escEvts) != 1 || escEvts[0].TargetName != "db-unlock" {
+			t.Fatalf("expected 1 TargetBreaker escalation for db-unlock, got %+v", escEvts)
+		}
+	})
+
+	t.Run("403 RBAC fail-graceful and dry-run respected", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		rs := volsyncLockedSource("apps", "db-rbac", base.Add(-45*time.Minute), "repo already locked")
+
+		// 403 RBAC on patch -> fail-graceful (Infra == nil).
+		dyn403 := volsyncTestFakeDyn(rs.DeepCopy())
+		dyn403.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "volsync.backube", Resource: "replicationsources"},
+				"db-rbac", apierrors.NewBadRequest("rbac denied"))
+		})
+		d403 := probetest.NewDeps(k8sfake.NewSimpleClientset(), dyn403)
+		probetest.FreezeNow(d403, base)
+		res403 := probetest.Drive(t, t.Context(), d403, NewVolSyncDRRPOGuardCheck(d403))
+		if res403.Infra != nil {
+			t.Fatalf("403 RBAC patch must fail gracefully without Infra error, got %+v", res403)
+		}
+
+		// Dry-run enabled -> 0 patches.
+		dynDry := volsyncTestFakeDyn(rs.DeepCopy())
+		var dryPatches atomic.Int32
+		dynDry.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			dryPatches.Add(1)
+			return false, nil, nil
+		})
+		polDry := heal.NewPolicy()
+		polDry.ConfigureDryRun(true, nil)
+		dDry := probetest.NewDeps(k8sfake.NewSimpleClientset(), dynDry)
+		dDry.Policy = polDry
+		probetest.FreezeNow(dDry, base)
+		_ = probetest.Drive(t, t.Context(), dDry, NewVolSyncDRRPOGuardCheck(dDry))
+		if dryPatches.Load() != 0 {
+			t.Fatalf("dry-run must execute 0 patches, got %d", dryPatches.Load())
+		}
+
+		// Unverifiable maintenance gate (list nodes error) -> IncError incremented.
+		csUnv := k8sfake.NewSimpleClientset()
+		csUnv.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("nodes apiserver unavailable")
+		})
+		dUnv := probetest.NewDeps(csUnv, volsyncTestFakeDyn(rs.DeepCopy()))
+		dUnv.Name = "volsync-unv-err-q"
+		probetest.FreezeNow(dUnv, base)
+		beforeUnv := testutil.QueueErrorCount(t, dUnv.Name)
+		_ = probetest.Drive(t, t.Context(), dUnv, NewVolSyncDRRPOGuardCheck(dUnv))
+		if got := testutil.QueueErrorCount(t, dUnv.Name) - beforeUnv; got != 1 {
+			t.Fatalf("expected IncError delta=1 on unverifiable maintenance gate, got %v", got)
+		}
+
+		// Non-403/404/409 patch error (500 InternalError) -> IncError incremented.
+		dyn500 := volsyncTestFakeDyn(rs.DeepCopy())
+		dyn500.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd write timeout"))
+		})
+		d500 := probetest.NewDeps(k8sfake.NewSimpleClientset(), dyn500)
+		d500.Name = "volsync-500-err-q"
+		probetest.FreezeNow(d500, base)
+		before500 := testutil.QueueErrorCount(t, d500.Name)
+		_ = probetest.Drive(t, t.Context(), d500, NewVolSyncDRRPOGuardCheck(d500))
+		if got := testutil.QueueErrorCount(t, d500.Name) - before500; got != 1 {
+			t.Fatalf("expected IncError delta=1 on 500 patch error, got %v", got)
+		}
+	})
 }

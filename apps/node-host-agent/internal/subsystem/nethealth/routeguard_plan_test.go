@@ -413,7 +413,7 @@ node-b:
 	e.n.cfg.VarsDir = varsDir
 	e.n.cfg.NodeName = "node-a"
 	// Kernel currently has no Nebula table-100 route and no pref-1500 -> 195.201.10.9 rule.
-	e.nlRules = []netlink.Rule{{Priority: 0, Table: 255}, {Priority: 32766, Table: 254}}
+	e.nlRules = []netlink.Rule{{Family: unix.AF_INET, Priority: 0, Table: 255}, {Family: unix.AF_INET, Priority: 32766, Table: 254}}
 	e.n.cfg.routesFn = func(int) ([]netlink.Route, error) { return nil, nil }
 
 	e.n.restoreRouteGuard(context.Background())
@@ -569,3 +569,136 @@ func TestRouteGuardMonitor_NetlinkRestoreZeroSelfRetriggerLoop(t *testing.T) {
 		t.Fatalf("expected exactly 1 rule add across full monitor session, got %d", len(e.nlAdded))
 	}
 }
+
+func TestResolveFromTopologyBoolStringsFalseNoZero(t *testing.T) {
+	for _, falsy := range []string{"false", "no", "0"} {
+		t.Run("enabled_"+falsy, func(t *testing.T) {
+			varsDir := t.TempDir()
+			testutil.WriteFile(t, filepath.Join(varsDir, "defaults.yaml"),
+				"interdc_nebula_enabled: \""+falsy+"\"\ninterdc_marker_base: \"172.29.0\"\n")
+			testutil.WriteFile(t, filepath.Join(varsDir, "cluster.yaml"), "{}\n")
+			testutil.WriteFile(t, filepath.Join(varsDir, "interdc_nodes.yaml"), "node-a:\n  ip: 195.201.10.5\n  site: dc1\n")
+
+			e := fixture(t, nil)
+			e.n.cfg.VarsDir = varsDir
+			e.n.cfg.NodeName = "node-a"
+			if _, ok, err := e.n.resolveFromTopology(&watchdogconf.Config{}); err != nil || ok {
+				t.Fatalf("interdc_nebula_enabled=%q got ok=%v err=%v, want ok=false err=nil", falsy, ok, err)
+			}
+		})
+
+		t.Run("hub_"+falsy, func(t *testing.T) {
+			varsDir := t.TempDir()
+			testutil.WriteFile(t, filepath.Join(varsDir, "defaults.yaml"),
+				"interdc_nebula_enabled: \"true\"\ninterdc_marker_base: \"172.29.0\"\n")
+			testutil.WriteFile(t, filepath.Join(varsDir, "cluster.yaml"), "{}\n")
+			testutil.WriteFile(t, filepath.Join(varsDir, "interdc_nodes.yaml"),
+				"node-a:\n  ip: 195.201.10.5\n  site: dc1\n  hub: \""+falsy+"\"\n")
+
+			e := fixture(t, nil)
+			e.n.cfg.VarsDir = varsDir
+			e.n.cfg.NodeName = "node-a"
+			spec, ok, err := e.n.resolveFromTopology(&watchdogconf.Config{})
+			if err != nil || !ok {
+				t.Fatalf("resolveFromTopology failed: ok=%v err=%v", ok, err)
+			}
+			if spec.NodeIP != "" {
+				t.Fatalf("hub=%q set NodeIP=%q from hub marker, want empty", falsy, spec.NodeIP)
+			}
+		})
+	}
+}
+
+func TestComputeNebulaRestorePlanMixedIPv4IPv6KernelDump(t *testing.T) {
+	// Realistic mixed IPv4 + IPv6 kernel dump: reserved kernel tables/rules
+	// (0=local:255, 32766=main:254, 32767=default:253) plus IPv6 nebula rules
+	// that MUST NOT mask missing IPv4 rules.
+	v4Mask := netRuleSliceMark(0x1000)
+	dump := []netlink.Rule{
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 1400, Mark: 0x1000, Mask: v4Mask, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 1490, Dst: cidr4("172.29.0.0/24"), Table: 101},
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Family: unix.AF_INET6, Priority: 1500, Dst: ipNetHost("195.201.10.6"), Table: 100},
+		{Family: unix.AF_INET6, Priority: 1500, Dst: ipNetHost("195.201.10.7"), Table: 100},
+		{Family: unix.AF_INET6, Priority: 1500, Dst: cidr4("172.29.0.0/24"), Table: 100},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+
+	spec := baseNebulaSpec()
+	spec.DirectTCPPorts = []int{22}
+	plan := ComputeNebulaRestorePlan(nil, dump, spec)
+
+	var got1400, got1490, got1499, got1500 int
+	for _, ru := range plan.RulesToAdd {
+		if ru.Family != unix.AF_INET {
+			t.Fatalf("planned non-AF_INET rule: %+v", ru)
+		}
+		if netlinkx.IsProtectedKernelRule(ru) {
+			t.Fatalf("planned protected kernel rule: %+v", ru)
+		}
+		switch ru.Priority {
+		case 1400:
+			got1400++
+		case 1490:
+			got1490++
+		case 1499:
+			got1499++
+		case 1500:
+			got1500++
+		}
+	}
+	if got1400 != 1 || got1490 != 1 || got1499 != 2 || got1500 != 4 {
+		t.Fatalf("planned counts=(1400:%d,1490:%d,1499:%d,1500:%d), want (1,1,2,4); rules=%+v",
+			got1400, got1490, got1499, got1500, plan.RulesToAdd)
+	}
+}
+
+func TestRestoreRouteGuard_UsesSingleRouteSessionAndHandlesSessionOpenError(t *testing.T) {
+	e, routeAdds, mu := setupW7NetlinkRouteGuardEnv(t, &watchdogconf.Config{
+		NebulaNet:         "interdc",
+		NebulaDev:         "neb1",
+		NetlinkRouteGuard: "on",
+	}, w7RenderedNebulaUp("100", "101"))
+
+	// Remove 1 rule so restore mutates once.
+	var partial []netlink.Rule
+	for _, r := range e.nlRules {
+		if r.Priority == 1500 && r.Dst != nil && r.Dst.IP.Equal(net.ParseIP("195.201.10.6")) {
+			continue
+		}
+		partial = append(partial, r)
+	}
+	e.nlRules = partial
+
+	var sessionCalls int
+	e.n.cfg.routeSessionFn = func(pid int, fn func(routeSession) error) error {
+		sessionCalls++
+		return fn(cfgRouteSession{cfg: &e.n.cfg})
+	}
+	e.n.restoreRouteGuard(context.Background())
+	if sessionCalls != 1 {
+		t.Fatalf("routeSessionFn calls = %d, want 1", sessionCalls)
+	}
+	mu.Lock()
+	nRoutes := len(*routeAdds)
+	mu.Unlock()
+	if nRoutes != 0 || len(e.nlAdded) != 1 || restoredCount(e) != 1 {
+		t.Fatalf("unexpected restore outcome: routes=%d added=%d restored=%v", nRoutes, len(e.nlAdded), restoredCount(e))
+	}
+
+	// Session open failure logs cleanly and increments restore_error.
+	e.n.cfg.routeSessionFn = func(int, func(routeSession) error) error {
+		return errors.New("setns denied")
+	}
+	e.n.restoreRouteGuard(context.Background())
+	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkRouteGuard, "restore_error")); got != 1 {
+		t.Fatalf("restore_error = %v want 1", got)
+	}
+}
+
+func netRuleSliceMark(v uint32) *uint32 { return &v }

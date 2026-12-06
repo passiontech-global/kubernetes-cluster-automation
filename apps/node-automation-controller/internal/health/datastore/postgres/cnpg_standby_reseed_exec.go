@@ -93,7 +93,8 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 
 	// Delete/reserve Pod BEFORE deleting PVCs so a deferred Pod delete (e.g.
 	// L1 hold or disruption-slot contention) never strands PVCs Terminating (H38b).
-	deleted, perr := heal.DeletePod(ctx, p.CS, nil, "", livePod, now)
+	// Pass &p.Heals + key so the cooldown stamps immediately once pod delete succeeds.
+	deleted, perr := heal.DeletePod(ctx, p.CS, &p.Heals, key, livePod, now)
 	if perr != nil && !apierrors.IsNotFound(perr) {
 		p.RefundGrant(ctx, now)
 		p.IncError(ctx)
@@ -122,6 +123,9 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		})
 		switch {
 		case executed:
+			if !mutated && !deleted {
+				p.Heals.Stamp(key, now)
+			}
 			mutated = true
 			kube.MarkPVCDeleted(ctx, pvc.UID)
 		case apierrors.IsNotFound(rawErr):
@@ -172,7 +176,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			"cluster", ns+"/"+clusterName)
 	}
 	cnpgStandbyReseedsTotal.WithLabelValues(ns, clusterName).Inc()
-	_ = k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
+	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("cnpg-standby-reseed."+clusterName, ns+"/"+clusterName+"/"+livePod.Name, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
@@ -187,7 +191,10 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			livePod.Name, len(cand.pvcs), cand.deadNode, cand.reason),
 		ReportingInstance: p.Name,
 		Now:               now,
-	})
+	}); err != nil {
+		log.Info("WARN: cnpg standby reseed warning event emit failed",
+			"cluster", ns+"/"+clusterName, "error", err)
+	}
 	log.Info("ACTION: cnpg standby LocalPV reseed — deleted stranded standby PVC+Pod",
 		"cluster", ns+"/"+clusterName, "pod", livePod.Name,
 		"deadNode", cand.deadNode, "reason", cand.reason, "pvcs", len(cand.pvcs))

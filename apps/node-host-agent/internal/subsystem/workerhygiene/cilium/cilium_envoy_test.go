@@ -5,11 +5,21 @@ package cilium_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- B1: cilium-envoy ---
@@ -111,4 +121,90 @@ func TestCiliumEnvoyNoLiveTaskKillSkipped(t *testing.T) {
 	if !strings.Contains(e.LogLines(t), "no running task to kill") {
 		t.Fatalf("missing no-kill line:\n%s", e.LogLines(t))
 	}
+}
+
+func TestW019CiliumEnvoyCtxCancelAbortsNoLatchNoKill(t *testing.T) {
+	t.Run("probe_cancelled_ctx_aborts_before_latch", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Cilium.EnvoyAdminURL = ""
+		mkCiliumContainer(t, e, "cilium-envoy", 558)
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Seams.Probe.ProbeHTTPStatus = func(context.Context, string, string, time.Duration) (int, error) {
+			cancel()
+			return 0, context.Canceled
+		}
+
+		chk := wdepstest.Check[*cilium.CiliumEnvoyCheck](e.H, wdeps.CheckCiliumEnvoy)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if e.H.State.Exists(latchdefs.LatchCiliumEnvoyDown) {
+			t.Fatal("cancelled ctx must not latch cilium-envoy-down")
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none on cancelled ctx", e.Kills)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumEnvoy, "abort")); got != 2 {
+			t.Fatalf("abort cycles=%v want 2", got)
+		}
+	})
+
+	t.Run("timeout_during_hold_aborts_before_sigkill", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Cilium.EnvoyAdminURL = ""
+		mkCiliumContainer(t, e, "cilium-envoy", 559)
+		e.Status["http://127.0.0.1:9964/ready"] = 503
+		chk := wdepstest.Check[*cilium.CiliumEnvoyCheck](e.H, wdeps.CheckCiliumEnvoy)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				cancel()
+				return nil, context.Canceled
+			},
+		}
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none when ctx cancelled in HoldEmergencyHeal", e.Kills)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, "last-cilium-envoy-restart")); !os.IsNotExist(err) {
+			t.Fatal("last-cilium-envoy-restart budget must not be spent on aborted ctx")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumEnvoy, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
+	})
+
+	t.Run("agent_killed_cancelled_ctx_with_cached_hold_or_timeout_aborts", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Cilium.EnvoyAdminURL = ""
+		mkCiliumContainer(t, e, "cilium-envoy", 560)
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				return map[string]string{
+					nodecond.AnnoClusterMaintenanceUntil: e.Now.Add(10 * time.Minute).UTC().Format(time.RFC3339),
+				}, nil
+			},
+		}
+		// Warm the cached maintenance window.
+		_ = e.H.Deps.HoldEmergencyHeal(context.Background())
+
+		e.H.Deps.CiliumAgentKilled = true
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		chk := wdepstest.Check[*cilium.CiliumEnvoyCheck](e.H, wdeps.CheckCiliumEnvoy)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none on cancelled ctx", e.Kills)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumEnvoy, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1 (must not return ok on cached maintenance with cancelled ctx)", got)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumEnvoy, "ok")); got != 0 {
+			t.Fatalf("ok cycles=%v want 0", got)
+		}
+	})
 }

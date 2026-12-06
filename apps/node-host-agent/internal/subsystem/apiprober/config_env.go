@@ -133,6 +133,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 	}
 	// The env surface beyond the guard.conf chain, one row per knob
 	// in declaration order.
+	var drainArbitration bool
 	envx.Apply([]envx.Knob{
 		envx.DurationKnob(envnames.EnvApiproberInterval, &cfg.Interval, defaultInterval),
 		envx.Int64Knob(envnames.EnvApiproberGapMin, &cfg.GapMin, defaultGapMin),
@@ -148,7 +149,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// if the cluster doesn't serve leases under core/v1).
 		envx.StringKnob(envnames.EnvApiproberLivePath, &cfg.LivePath, defaultLivePath),
 		envx.StringKnob(envnames.EnvApiproberCachePath, &cfg.CachePath, defaultCachePath),
+		envx.BoolKnob(envnames.EnvHaproxyDrainArbitrationEnabled, &drainArbitration, true),
 	})
+	cfg.DrainArbitrationEnabled = &drainArbitration
 	// Record which conf-overlappable knobs env explicitly carried —
 	// refreshGuard's per-cycle conf overlay must not shadow them
 	// (env > guard.conf > default; the overlay used to shadow env

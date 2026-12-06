@@ -496,9 +496,15 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 		return mountinfoData, mountinfoErr
 	}
 	var (
-		ciliumHealthzOnceGuard sync.Once
-		ciliumHealthzBody      []byte
-		ciliumHealthzErr       error
+		ciliumHealthzOnceGuard  sync.Once
+		ciliumHealthzBody       []byte
+		ciliumHealthzErr        error
+		ciliumEndpointOnceGuard sync.Once
+		ciliumEndpointBody      []byte
+		ciliumEndpointErr       error
+		ciliumServiceOnceGuard  sync.Once
+		ciliumServiceBody       []byte
+		ciliumServiceErr        error
 	)
 	ciliumHealthzOnce := func(c context.Context) ([]byte, error) {
 		ciliumHealthzOnceGuard.Do(func() {
@@ -506,6 +512,20 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 				c, h.Cfg.Cilium.Socket, "/v1/healthz")
 		})
 		return ciliumHealthzBody, ciliumHealthzErr
+	}
+	ciliumEndpointOnce := func(c context.Context) ([]byte, error) {
+		ciliumEndpointOnceGuard.Do(func() {
+			ciliumEndpointBody, ciliumEndpointErr = h.Cfg.Seams.Cilium.UnixGet(
+				c, h.Cfg.Cilium.Socket, "/v1/endpoint")
+		})
+		return ciliumEndpointBody, ciliumEndpointErr
+	}
+	ciliumServiceOnce := func(c context.Context) ([]byte, error) {
+		ciliumServiceOnceGuard.Do(func() {
+			ciliumServiceBody, ciliumServiceErr = h.Cfg.Seams.Cilium.UnixGet(
+				c, h.Cfg.Cilium.Socket, "/v1/service")
+		})
+		return ciliumServiceBody, ciliumServiceErr
 	}
 	var (
 		leasesOnceGuard sync.Once
@@ -519,20 +539,24 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 		return leasesList, leasesErr
 	}
 	*h.envCell = wdeps.CycleEnv{
-		Pods:              pods,
-		APIOK:             apiOK,
-		WorkerActive:      workerActive,
-		SystemdProbeErr:   systemdProbeErr,
-		TasksOnce:         tasksOnce,
-		PidsOnce:          pidsOnce,
-		PidsOK:            pidsOK,
-		JournalOnce:       journalOnce,
-		JournalOK:         journalOK,
-		StatsOnce:         statsOnce,
-		MountinfoOnce:     mountinfoOnce,
-		CiliumHealthzOnce: ciliumHealthzOnce,
-		LeasesOnce:        leasesOnce,
-		MemoPodCgroup:     true,
+		Pods:               pods,
+		APIOK:              apiOK,
+		WorkerActive:       workerActive,
+		SystemdProbeErr:    systemdProbeErr,
+		TasksOnce:          tasksOnce,
+		PidsOnce:           pidsOnce,
+		PidsOK:             pidsOK,
+		JournalOnce:        journalOnce,
+		JournalOK:          journalOK,
+		StatsOnce:          statsOnce,
+		MountinfoOnce:      mountinfoOnce,
+		CiliumHealthzOnce:  ciliumHealthzOnce,
+		CiliumEndpointOnce: ciliumEndpointOnce,
+		CiliumServiceOnce:  ciliumServiceOnce,
+		LeasesOnce:         leasesOnce,
+		MemoPodCgroup:      true,
+		MemoHold:           true,
+		MemoPV:             true,
 	}
 	subframe.Dispatch(ctx, sigOn, h.Cycles, h.groups)
 	// node_agent_* gauges — one textfile per cycle carrying the

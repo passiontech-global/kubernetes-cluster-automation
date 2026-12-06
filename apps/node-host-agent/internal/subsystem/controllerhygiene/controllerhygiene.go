@@ -96,6 +96,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -177,6 +178,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	// cfg.Clock.Set is observed by it
 	// (hoststate.Store.Now contract).
 	d.State = cfg.Store(logger)
+	d.DrainLedger = resolveDrainLedger(cfg)
 	// Declare the journal-unreadable producer id this subsystem can
 	// emit so a post-restart ExitFrom seeds only live owners (on a
 	// controller node workerhygiene is absent — its phantom hold
@@ -294,9 +296,30 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CCMLeaseLoss, d.AuditBlockingMode, d.AuditRotationUnbounded); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
+	if err := subframe.RegisterIfAbsent(reg, hoststate.NewHAProxyDrainCollector(d.DrainLedger)); err != nil {
+		return nil, fmt.Errorf("register haproxy drain collector: %w", err)
+	}
 	h.initChecks()
 	h.feeder = feeder.New(d)
 	return h, nil
+}
+
+func resolveDrainLedger(cfg Config) *hoststate.HAProxyDrainLedger {
+	if cfg.CCMLeaseLoss.DrainLedger != nil {
+		return cfg.CCMLeaseLoss.DrainLedger
+	}
+	if cfg.Base.DrainLedger != nil {
+		return cfg.Base.DrainLedger
+	}
+	if dir := cfg.WatchdogStateDir; dir != "" {
+		if dir != "/host/var/lib/node-watchdog" {
+			return hoststate.SharedHAProxyDrainLedger(dir)
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return hoststate.SharedHAProxyDrainLedger(dir)
+		}
+	}
+	return hoststate.NewHAProxyDrainLedger("")
 }
 
 // Name identifies the subsystem for logging.

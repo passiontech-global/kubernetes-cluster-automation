@@ -14,10 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -74,45 +71,18 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 			"pod", podKey)
 		return
 	}
-	// Gates 3+5 — the controller-scoped 30m cooldown, the
-	// maintenance mutex and the global heal budget ride one
-	// AllowedV call (fail closed: unverifiable counts as held and
-	// IncErrors the queue).
-	ck := probefw.SelfHealKey(CheckNameLinkerdOutlierGuard,
-		kube.PodControllerKey(pod))
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: linkerdOutlierHealCool, Now: now})
-	if unverifiable {
-		p.IncError(ctx)
-		return
+	// Gates 3+5 — the controller-scoped 30m cooldown, maintenance mutex,
+	// global heal budget, and UID-preconditioned policy/v1 Eviction ride
+	// EvictPodHeal (PDB pre-check above already skipped replica-floor targets).
+	if p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:    CheckNameLinkerdOutlierGuard,
+		Pod:      pod,
+		Cooldown: linkerdOutlierHealCool,
+		Now:      now,
+	}) == probefw.EvictApplied {
+		log.Info("EVICT: linkerd outlier pod — gray-failed replica recreated",
+			"pod", podKey, "deployment", s.deploy)
 	}
-	if !proceed {
-		return
-	}
-	// The kill rides heal.EvictPod — the shared UID-preconditioned
-	// policy/v1 Eviction every pod heal uses: the apiserver enforces
-	// the PDB and consumes a disruption slot atomically, the sweep
-	// overlay's local-remediation hold and one-disruption-per-
-	// workload reservation apply, the pod's UID is tombstoned for
-	// the rest of the sweep, and the heals ledger stamps only on a
-	// DELIVERED eviction. The PDB pre-check above stays as the
-	// fast-path skip ahead of the budget gate.
-	evicted, refused, err := heal.EvictPod(ctx, p.CS, &p.Heals, ck, pod, now)
-	switch {
-	case err != nil:
-		p.IncError(ctx)
-		log.Error(err, "linkerd outlier pod eviction failed", "pod", podKey)
-		return
-	case refused:
-		p.RefundGrant(ctx, now)
-		log.Info("DEFER: outlier eviction refused — keeping pod alive",
-			"pod", podKey)
-		return
-	case !evicted:
-		return
-	}
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameLinkerdOutlierGuard).Inc()
-	log.Info("EVICT: linkerd outlier pod — gray-failed replica recreated",
-		"pod", podKey, "deployment", s.deploy)
 }
 
 // pdbAllows reports whether every PodDisruptionBudget in the pod's

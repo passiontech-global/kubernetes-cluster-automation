@@ -4,9 +4,12 @@ package netlinkx
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
+	"slices"
 	"testing"
 
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -173,5 +176,231 @@ func TestConntrackDeleteValidationAndInvalidPid(t *testing.T) {
 	})
 	if err != nil || len(attrs) != 3 {
 		t.Fatalf("encodeConntrackDeleteAttrs = (%d attrs, %v), want (3, nil)", len(attrs), err)
+	}
+}
+
+func buildTestCtTupleAttr(nestedType int, family uint8, srcIP, dstIP net.IP, proto uint8, sport, dport uint16) *nl.RtAttr {
+	outer := nl.NewRtAttr(int(unix.NLA_F_NESTED)|nestedType, nil)
+	ipAttr := nl.NewRtAttr(int(unix.NLA_F_NESTED)|nl.CTA_TUPLE_IP, nil)
+	if family == unix.AF_INET6 {
+		ipAttr.AddChild(nl.NewRtAttr(nl.CTA_IP_V6_SRC, srcIP.To16()))
+		ipAttr.AddChild(nl.NewRtAttr(nl.CTA_IP_V6_DST, dstIP.To16()))
+	} else {
+		ipAttr.AddChild(nl.NewRtAttr(nl.CTA_IP_V4_SRC, srcIP.To4()))
+		ipAttr.AddChild(nl.NewRtAttr(nl.CTA_IP_V4_DST, dstIP.To4()))
+	}
+	outer.AddChild(ipAttr)
+
+	protoAttr := nl.NewRtAttr(int(unix.NLA_F_NESTED)|nl.CTA_TUPLE_PROTO, nil)
+	protoAttr.AddChild(nl.NewRtAttr(nl.CTA_PROTO_NUM, []byte{proto}))
+	protoAttr.AddChild(nl.NewRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(sport)))
+	protoAttr.AddChild(nl.NewRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(dport)))
+	outer.AddChild(protoAttr)
+	return outer
+}
+
+func buildTestCtRawMsg(family, proto uint8, status, id uint32, oSrc, oDst, rSrc, rDst net.IP, sport, dport uint16) []byte {
+	out := []byte{family, 0, 0, 0}
+	out = append(out, buildTestCtTupleAttr(nl.CTA_TUPLE_ORIG, family, oSrc, oDst, proto, sport, dport).Serialize()...)
+	out = append(out, buildTestCtTupleAttr(nl.CTA_TUPLE_REPLY, family, rSrc, rDst, proto, dport, sport).Serialize()...)
+	var st [4]byte
+	binary.BigEndian.PutUint32(st[:], status)
+	out = append(out, nl.NewRtAttr(nl.CTA_STATUS, st[:]).Serialize()...)
+	var idB [4]byte
+	binary.BigEndian.PutUint32(idB[:], id)
+	out = append(out, nl.NewRtAttr(nl.CTA_ID, idB[:]).Serialize()...)
+	if proto == unix.IPPROTO_TCP {
+		pi := nl.NewRtAttr(int(unix.NLA_F_NESTED)|nl.CTA_PROTOINFO, nil)
+		pit := nl.NewRtAttr(int(unix.NLA_F_NESTED)|nl.CTA_PROTOINFO_TCP, nil)
+		pit.AddChild(nl.NewRtAttr(nl.CTA_PROTOINFO_TCP_STATE, []byte{3}))
+		pi.AddChild(pit)
+		out = append(out, pi.Serialize()...)
+	}
+	return out
+}
+
+func realisticCtRawFixtures() [][]byte {
+	assured := IPSConfirmed | IPSSeenReply | IPSAssured
+	unreplied := IPSConfirmed
+	return [][]byte{
+		// 1. TCP ESTABLISHED (must be excluded by UDP filter)
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_TCP, assured, 101,
+			net.IPv4(10, 244, 1, 5), net.IPv4(10, 96, 0, 10),
+			net.IPv4(10, 244, 1, 20), net.IPv4(10, 244, 1, 5), 50001, 443),
+		// 2. TCP SYN_SENT UNREPLIED
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_TCP, unreplied, 102,
+			net.IPv4(10, 244, 1, 5), net.IPv4(10, 96, 0, 11),
+			net.IPv4(10, 96, 0, 11), net.IPv4(10, 244, 1, 5), 50002, 80),
+		// 3. UDP ASSURED non-DNAT
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_UDP, assured, 103,
+			net.IPv4(195, 201, 10, 5), net.IPv4(195, 201, 10, 6),
+			net.IPv4(195, 201, 10, 6), net.IPv4(195, 201, 10, 5), 45670, 45670),
+		// 4. UDP ASSURED DNAT IPv4
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_UDP, assured|IPSDstNAT, 104,
+			net.IPv4(10, 244, 1, 5), net.IPv4(10, 96, 0, 10),
+			net.IPv4(10, 244, 1, 99), net.IPv4(10, 244, 1, 5), 40001, 53),
+		// 5. UDP UNREPLIED non-DNAT
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_UDP, unreplied, 105,
+			net.IPv4(10, 244, 1, 5), net.IPv4(1, 1, 1, 1),
+			net.IPv4(1, 1, 1, 1), net.IPv4(10, 244, 1, 5), 40002, 53),
+		// 6. UDP UNREPLIED DNAT IPv6
+		buildTestCtRawMsg(unix.AF_INET6, unix.IPPROTO_UDP, unreplied|IPSDstNAT, 106,
+			net.ParseIP("fd00:10:244::5"), net.ParseIP("fd00:96::10"),
+			net.ParseIP("fd00:10:244::99"), net.ParseIP("fd00:10:244::5"), 40003, 8443),
+		// 7. UDP pure SNAT (origDst == replySrc -> NOT DNAT)
+		buildTestCtRawMsg(unix.AF_INET, unix.IPPROTO_UDP, assured|IPSSrcNAT, 107,
+			net.IPv4(10, 244, 1, 99), net.IPv4(8, 8, 8, 8),
+			net.IPv4(8, 8, 8, 8), net.IPv4(195, 201, 10, 5), 40004, 53),
+	}
+}
+
+func TestParseConntrackNetlinkMsgFiltered_ParityAndZeroAllocsOnReject(t *testing.T) {
+	raws := realisticCtRawFixtures()
+	filters := []ConntrackFilter{
+		{},
+		{Proto: unix.IPPROTO_UDP},
+		{Proto: unix.IPPROTO_UDP, UnrepliedOnly: true},
+		{Proto: unix.IPPROTO_UDP, DNATOnly: true},
+		{Proto: unix.IPPROTO_UDP, UnrepliedOnly: true, DNATOnly: true},
+	}
+
+	var unfiltered []ConntrackFlow
+	for _, raw := range raws {
+		fl, err := ParseConntrackNetlinkMsg(raw)
+		if err != nil {
+			t.Fatalf("ParseConntrackNetlinkMsg: %v", err)
+		}
+		unfiltered = append(unfiltered, fl)
+	}
+
+	matchesFull := func(fl ConntrackFlow, f ConntrackFilter) bool {
+		if f.Proto != 0 && fl.Forward.Protocol != f.Proto {
+			return false
+		}
+		if f.UnrepliedOnly && !fl.IsUnreplied() {
+			return false
+		}
+		if f.DNATOnly && fl.Forward.DstIP.Equal(fl.Reverse.SrcIP) {
+			return false
+		}
+		return true
+	}
+
+	for _, f := range filters {
+		var gotIDs, wantIDs []uint32
+		for i, raw := range raws {
+			fl, ok, err := ParseConntrackNetlinkMsgFiltered(raw, f)
+			if err != nil {
+				t.Fatalf("ParseConntrackNetlinkMsgFiltered(%+v): %v", f, err)
+			}
+			wantOK := matchesFull(unfiltered[i], f)
+			if ok != wantOK {
+				t.Fatalf("filter %+v flow %d: ok=%v, want %v", f, unfiltered[i].ID, ok, wantOK)
+			}
+			if ok {
+				gotIDs = append(gotIDs, fl.ID)
+				if !bytes.Equal(fl.Raw, unfiltered[i].Raw) ||
+					!fl.Forward.SrcIP.Equal(unfiltered[i].Forward.SrcIP) ||
+					!fl.Forward.DstIP.Equal(unfiltered[i].Forward.DstIP) ||
+					!fl.Reverse.SrcIP.Equal(unfiltered[i].Reverse.SrcIP) ||
+					fl.Status != unfiltered[i].Status {
+					t.Fatalf("filtered flow %d mismatch: got=%+v want=%+v", fl.ID, fl, unfiltered[i])
+				}
+			}
+		}
+		for _, fl := range unfiltered {
+			if matchesFull(fl, f) {
+				wantIDs = append(wantIDs, fl.ID)
+			}
+		}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("filter %+v IDs = %v, want %v", f, gotIDs, wantIDs)
+		}
+	}
+
+	// Verify rejected non-matching flows allocate 0 bytes (no Raw/net.IP clone).
+	tcpRaw := raws[0]
+	udpAssuredRaw := raws[2]
+	allocTCP := testing.AllocsPerRun(100, func() {
+		_, ok, err := ParseConntrackNetlinkMsgFiltered(tcpRaw, ConntrackFilter{Proto: unix.IPPROTO_UDP})
+		if err != nil || ok {
+			t.Fatalf("unexpected match/err: ok=%v err=%v", ok, err)
+		}
+	})
+	if allocTCP != 0 {
+		t.Fatalf("rejected TCP flow allocs = %v, want 0", allocTCP)
+	}
+	allocNonDNAT := testing.AllocsPerRun(100, func() {
+		_, ok, err := ParseConntrackNetlinkMsgFiltered(udpAssuredRaw, ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true})
+		if err != nil || ok {
+			t.Fatalf("unexpected match/err: ok=%v err=%v", ok, err)
+		}
+	})
+	if allocNonDNAT != 0 {
+		t.Fatalf("rejected non-DNAT UDP flow allocs = %v, want 0", allocNonDNAT)
+	}
+	allocAssured := testing.AllocsPerRun(100, func() {
+		_, ok, err := ParseConntrackNetlinkMsgFiltered(udpAssuredRaw, ConntrackFilter{Proto: unix.IPPROTO_UDP, UnrepliedOnly: true})
+		if err != nil || ok {
+			t.Fatalf("unexpected match/err: ok=%v err=%v", ok, err)
+		}
+	})
+	if allocAssured != 0 {
+		t.Fatalf("rejected ASSURED UDP flow allocs = %v, want 0", allocAssured)
+	}
+}
+
+func benchMixedCtDump(n int) [][]byte {
+	base := realisticCtRawFixtures()
+	out := make([][]byte, 0, n)
+	for i := range n {
+		// 90% TCP, 10% UDP (mirroring typical cluster nodes).
+		if i%10 != 0 {
+			out = append(out, base[i%2])
+		} else {
+			out = append(out, base[2+(i/10)%5])
+		}
+	}
+	return out
+}
+
+func BenchmarkConntrackParseMixedTableUnfiltered(b *testing.B) {
+	dump := benchMixedCtDump(1000)
+	b.ReportAllocs()
+	for b.Loop() {
+		var matched int
+		for _, raw := range dump {
+			fl, err := ParseConntrackNetlinkMsg(raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if fl.Forward.Protocol == unix.IPPROTO_UDP && !fl.Forward.DstIP.Equal(fl.Reverse.SrcIP) {
+				matched++
+			}
+		}
+		if matched == 0 {
+			b.Fatal("expected matches")
+		}
+	}
+}
+
+func BenchmarkConntrackParseMixedTableFiltered(b *testing.B) {
+	dump := benchMixedCtDump(1000)
+	filter := ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		var matched int
+		for _, raw := range dump {
+			_, ok, err := ParseConntrackNetlinkMsgFiltered(raw, filter)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if ok {
+				matched++
+			}
+		}
+		if matched == 0 {
+			b.Fatal("expected matches")
+		}
 	}
 }

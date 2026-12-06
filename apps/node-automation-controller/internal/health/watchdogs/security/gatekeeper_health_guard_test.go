@@ -243,3 +243,193 @@ func TestGatekeeperHealthGuardEvictOnlyWithTwoReadyAndEnvOptOut(t *testing.T) {
 		t.Fatalf("expected 1 eviction of oldest controller pod gatekeeper-controller-manager-1, got count=%d name=%q", evictCount, evictedName)
 	}
 }
+
+func TestGatekeeperHealthGuardOOMRecencyAndReadyGate(t *testing.T) {
+	gatekeeperUnhealthyGauge.Reset()
+	t.Cleanup(gatekeeperUnhealthyGauge.Reset)
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("healthy Ready pod with historical or recent OOM is never evicted", func(t *testing.T) {
+		ctrl1 := gatekeeperPod("gatekeeper-controller-manager-1", true, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        true,
+				RestartCount: 2,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Minute)),
+					},
+				},
+			})
+		ctrl2 := gatekeeperPod("gatekeeper-controller-manager-2", true, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        true,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+
+		cs := fake.NewSimpleClientset(ctrl1, ctrl2)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if !res.Pass {
+			t.Fatalf("healthy Running pods with past OOMs must pass, got %+v", res)
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "create" && act.GetSubresource() == "eviction" {
+				t.Fatalf("must never evict healthy Ready Gatekeeper pods, saw %+v", act)
+			}
+		}
+	})
+
+	t.Run("unready pod with stale FinishedAt outside OOM window does not trigger OOM loop", func(t *testing.T) {
+		stalePod := gatekeeperPod("gatekeeper-controller-manager-3", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 2,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(stalePod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if !res.Pass {
+			t.Fatalf("stale OOMKilled outside 30m window (< threshold restarts, not CrashLoopBackOff) must pass, got %+v", res)
+		}
+	})
+
+	t.Run("unready pod with recent OOMKilled triggers controller_oom_loop", func(t *testing.T) {
+		recentPod := gatekeeperPod("gatekeeper-controller-manager-4", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-5 * time.Minute)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(recentPod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if res.Pass {
+			t.Fatal("unready pod with recent OOMKilled inside 30m window must FAIL")
+		}
+		if m := probetest.FindMetric(t, "node_automation_gatekeeper_unhealthy", map[string]string{
+			"kind": "Pod", "namespace": "gatekeeper-system",
+			"name": "gatekeeper-controller-manager-4", "reason": gatekeeperReasonCtrlOOMLoop,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected controller_oom_loop metric=1, got %v", m)
+		}
+	})
+
+	t.Run("early match on container 0 preserves sibling container OOM baselines", func(t *testing.T) {
+		pod := gatekeeperPod("gatekeeper-controller-manager-5", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-3 * time.Minute)),
+					},
+				},
+			})
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses,
+			corev1.ContainerStatus{
+				Name:         "istio-proxy",
+				Ready:        true,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(pod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		chk := NewGatekeeperHealthGuardCheck(d).(*gatekeeperHealthCheck)
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected manager OOM loop failure")
+		}
+		if _, ok := chk.oomBaselines[string(pod.UID)+"/manager"]; !ok {
+			t.Fatalf("missing manager baseline in %+v", chk.oomBaselines)
+		}
+		if _, ok := chk.oomBaselines[string(pod.UID)+"/istio-proxy"]; !ok {
+			t.Fatalf("sibling container OOM baseline was prematurely pruned: %+v", chk.oomBaselines)
+		}
+	})
+
+	t.Run("constraint audit skips dynamic lists inside HeavyCadence while preserving stale gauge", func(t *testing.T) {
+		gatekeeperUnhealthyGauge.Reset()
+		ct := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "templates.gatekeeper.sh/v1",
+			"kind":       "ConstraintTemplate",
+			"metadata":   map[string]any{"name": "k8suniqueingresshost"},
+			"spec": map[string]any{
+				"crd": map[string]any{"spec": map[string]any{"names": map[string]any{"kind": "K8sUniqueIngressHost"}}},
+			},
+			"status": map[string]any{"created": true},
+		}}
+		constraintStale := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "constraints.gatekeeper.sh/v1beta1",
+			"kind":       "K8sUniqueIngressHost",
+			"metadata":   map[string]any{"name": "must-have-owner", "uid": "c-stale-uid"},
+			"status": map[string]any{
+				"auditTimestamp": base.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		}}
+		auditPod := gatekeeperPod("gatekeeper-audit-0", true, base.Add(-1*time.Hour),
+			corev1.ContainerStatus{Name: "audit", Ready: true})
+		var constraintLists int
+		dyn := gatekeeperTestDyn(ct, constraintStale)
+		dyn.PrependReactor("list", "k8suniqueingresshosts", func(ktesting.Action) (bool, runtime.Object, error) {
+			constraintLists++
+			return false, nil, nil
+		})
+		cs := fake.NewSimpleClientset(auditPod)
+		d := probetest.NewDeps(cs, dyn)
+		chk := NewGatekeeperHealthGuardCheck(d)
+
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected auditTimestamp stale failure on sweep 1")
+		}
+		if constraintLists != 1 {
+			t.Fatalf("sweep 1 constraint lists = %d, want 1", constraintLists)
+		}
+
+		// Within 30m HeavyCadence: skips Constraint LIST while retaining active audit_timestamp_stale gauge.
+		probetest.FreezeNow(d, base.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected carried auditTimestamp stale failure on skipped HeavyCadence tick")
+		}
+		if constraintLists != 1 {
+			t.Fatalf("skipped HeavyCadence tick must not re-list constraints, got %d", constraintLists)
+		}
+		if m := probetest.FindMetric(t, "node_automation_gatekeeper_unhealthy", map[string]string{
+			"kind": "K8sUniqueIngressHost", "namespace": "", "name": "must-have-owner", "reason": gatekeeperReasonAuditStale,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried audit_timestamp_stale=1 gauge, got %v", m)
+		}
+	})
+}

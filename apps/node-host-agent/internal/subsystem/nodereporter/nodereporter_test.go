@@ -299,6 +299,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      {"CNIDataplaneClean", "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR"},
 		// Wave 6 self-healing latch→condition surface.
 		corev1.NodeConditionType(latchdefs.CondXFSFragmentationPressure): {"XFSFragmentationNormal", "XFS mounts have sufficient contiguous free-space extents"},
+		// Phase 3 self-healing latch→condition surface.
+		nodecond.GPURowRemapPending: {"GPURowRemapHealthy", "no NVIDIA GPU ECC row-remap pending reboot"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {
@@ -1323,7 +1325,7 @@ func TestStateFileSinceDiskAndRegressionEdges(t *testing.T) {
 func TestCSIVolumeReadOnlyLogRuleEmitsWarningEvent(t *testing.T) {
 	e := fixture(t)
 	e.cycle()
-	line := "2026-12-06T00:00:00Z " + latchdefs.LogPrefixCSIVolumeReadOnly +
+	line := e.now.Format(time.RFC3339) + " " + latchdefs.LogPrefixCSIVolumeReadOnly +
 		" pod_uid=pod-123 pv=pvc-456 fstype=ext4 mount=/var/lib/k0s/kubelet/pods/pod-123/volumes/kubernetes.io~csi/pvc-456/mount\n"
 	if err := os.WriteFile(e.log, []byte(line), 0o644); err != nil {
 		t.Fatal(err)

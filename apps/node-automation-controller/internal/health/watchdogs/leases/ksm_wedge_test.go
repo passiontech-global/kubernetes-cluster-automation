@@ -13,9 +13,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -572,5 +574,37 @@ func TestKSMWedgeHigherPriorityAuthBeatsTrailingReflector(t *testing.T) {
 	}
 	if reason != leaseReasonKSMUnauthorized {
 		t.Fatalf("reason = %q, want %q (higher-priority signature must not be overwritten by trailing reflector line, M16)", reason, leaseReasonKSMUnauthorized)
+	}
+}
+
+func TestKSMWedgeBatchesPromQLAcrossMultiplePods(t *testing.T) {
+	t.Cleanup(func() { controllerLeaseUnhealthyGauge.Reset() })
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return []probetest.PromTestSample{
+			{Labels: map[string]string{"pod": "kube-state-metrics-0"}, Value: 25},
+		}
+	})
+	p0 := ksmPod("monitoring", "kube-state-metrics-0")
+	p1 := ksmPod("monitoring", "kube-state-metrics-1")
+	cs := fake.NewSimpleClientset(p0, p1)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("all quiet\n", nil))
+	p, ch := leaseGuardProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	var rep probefw.SweepReport
+	if err := ch.checkKSMWedged(t.Context(), logr.Discard(), p.Now(), &rep); err != nil {
+		t.Fatalf("checkKSMWedged err = %v", err)
+	}
+	if promHits.Load() != 1 {
+		t.Fatalf("expected 1 batched PromQL query across 2 KSM pods, got %d", promHits.Load())
+	}
+	if _, ok := ch.wedgeSeen.Seen("monitoring/kube-state-metrics-0", p.Now()); !ok {
+		t.Fatal("expected kube-state-metrics-0 to record wedge first-seen from batched PromQL")
+	}
+	if _, ok := ch.wedgeSeen.Seen("monitoring/kube-state-metrics-1", p.Now()); ok {
+		t.Fatal("expected healthy kube-state-metrics-1 not to arm wedge first-seen")
 	}
 }

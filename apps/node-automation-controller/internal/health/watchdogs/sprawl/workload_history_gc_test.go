@@ -395,9 +395,10 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 		getCounts := map[string]int{}
 		var rsLists int
 		cs.PrependReactor("get", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
-			ga := action.(ktesting.GetAction)
-			key := ga.GetResource().Resource + "/" + ga.GetNamespace() + "/" + ga.GetName()
-			getCounts[key]++
+			if ga, ok := action.(ktesting.GetAction); ok {
+				key := ga.GetResource().Resource + "/" + ga.GetNamespace() + "/" + ga.GetName()
+				getCounts[key]++
+			}
 			return false, nil, nil
 		})
 		cs.PrependReactor("list", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -638,8 +639,9 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		}
 		getCounts := map[string]int{}
 		cs.PrependReactor("get", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
-			ga := a.(ktesting.GetAction)
-			getCounts[ga.GetResource().Resource+"/"+ga.GetNamespace()+"/"+ga.GetName()]++
+			if ga, ok := a.(ktesting.GetAction); ok {
+				getCounts[ga.GetResource().Resource+"/"+ga.GetNamespace()+"/"+ga.GetName()]++
+			}
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, sprawlDyn())

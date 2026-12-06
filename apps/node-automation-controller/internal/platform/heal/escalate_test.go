@@ -6,10 +6,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestEscalationDisabledIsNoop(t *testing.T) {
@@ -273,5 +279,236 @@ func TestEscalationFailOpenOnErrorAndCrossOriginRedirect(t *testing.T) {
 	}
 	if drops[EscalationDropReasonHTTPStatus] != 1 {
 		t.Fatalf("expected 1 http_status drop for 503, got %v", drops)
+	}
+}
+
+func TestFormatNodeConditionDigestNilAndHealthy(t *testing.T) {
+	t.Parallel()
+
+	if got := FormatNodeConditionDigest(nil, maxEscalationEvidenceBytes); got != "" {
+		t.Fatalf("nil node digest = %q, want empty", got)
+	}
+	empty := &corev1.Node{}
+	if got := FormatNodeConditionDigest(empty, maxEscalationEvidenceBytes); got != "" {
+		t.Fatalf("empty node digest = %q, want empty", got)
+	}
+	healthy := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "kubelet is posting ready status"},
+				{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "kubelet has sufficient memory available"},
+				{Type: corev1.NodeConditionType(nodecond.KernelDeadlock), Status: corev1.ConditionFalse, Message: "no hung task"},
+			},
+		},
+	}
+	if got := FormatNodeConditionDigest(healthy, maxEscalationEvidenceBytes); got != "" {
+		t.Fatalf("healthy node digest = %q, want empty", got)
+	}
+	if got := FormatNodeConditionDigest(healthy, 0); got != "" {
+		t.Fatalf("zero maxBytes digest = %q, want empty", got)
+	}
+}
+
+func TestFormatNodeConditionDigestRedactionAndPrioritization(t *testing.T) {
+	t.Parallel()
+
+	node := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{
+					Type:    corev1.NodeConditionType(nodecond.DiskPreFail),
+					Status:  corev1.ConditionFalse,
+					Message: "smartctl ok",
+				},
+				{
+					Type:    corev1.NodeReady,
+					Status:  corev1.ConditionUnknown,
+					Message: "Kubelet stopped posting node status.",
+				},
+				{
+					Type:    corev1.NodeMemoryPressure,
+					Status:  corev1.ConditionTrue,
+					Message: "oom kill token=ghp_1234567890abcdef12345678",
+				},
+				{
+					Type:    corev1.NodeConditionType(nodecond.KernelDeadlock),
+					Status:  corev1.ConditionTrue,
+					Message: "hung task calling https://admin:s3cr3tpass@10.0.0.5:8443/hook?token=abc123&auth=BearerSecret",
+				},
+				{
+					Type:    corev1.NodeConditionType(nodecond.GPURowRemapPending),
+					Status:  corev1.ConditionTrue,
+					Message: "Bearer supersecrettoken123456 on https://hooks.slack.com/services/T111/B222/secretpath",
+				},
+			},
+		},
+	}
+
+	got := FormatNodeConditionDigest(node, maxEscalationEvidenceBytes)
+	if got == "" {
+		t.Fatal("expected non-empty digest for faulty node")
+	}
+	if strings.Contains(got, "DiskPreFail") || strings.Contains(got, "smartctl ok") {
+		t.Fatalf("healthy False condition leaked into digest: %q", got)
+	}
+	for _, secret := range []string{
+		"ghp_1234567890abcdef12345678",
+		"s3cr3tpass",
+		"abc123",
+		"BearerSecret",
+		"supersecrettoken123456",
+		"secretpath",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret %q leaked in digest: %q", secret, got)
+		}
+	}
+
+	memIdx := strings.Index(got, "MemoryPressure=True")
+	gpuIdx := strings.Index(got, "GPURowRemapPending=True")
+	readyIdx := strings.Index(got, "Ready=Unknown")
+	if memIdx < 0 || gpuIdx < 0 || readyIdx < 0 {
+		t.Fatalf("missing expected conditions in digest: %q", got)
+	}
+	if readyIdx < memIdx || readyIdx < gpuIdx {
+		t.Fatalf("expected active True faults prioritized before Ready=Unknown: %q", got)
+	}
+}
+
+func TestFormatNodeConditionDigestUTF8SafeCap(t *testing.T) {
+	t.Parallel()
+
+	multiByte := strings.Repeat("🔥故障データ", 200)
+	node := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{
+					Type:    corev1.NodeReady,
+					Status:  corev1.ConditionUnknown,
+					Message: "generic heartbeat loss",
+				},
+				{
+					Type:    corev1.NodeConditionType(nodecond.HardwareCorrupted),
+					Status:  corev1.ConditionTrue,
+					Message: multiByte,
+				},
+			},
+		},
+	}
+
+	for _, limit := range []int{1024, 127, 41, 3} {
+		got := FormatNodeConditionDigest(node, limit)
+		if len(got) > limit {
+			t.Fatalf("limit=%d: digest byte len %d > limit", limit, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("limit=%d: invalid UTF-8 in digest: %q", limit, got)
+		}
+	}
+
+	full := FormatNodeConditionDigest(node, maxEscalationEvidenceBytes)
+	if !strings.HasPrefix(full, "node_conditions: HardwareCorrupted=True(") {
+		t.Fatalf("expected active HardwareCorrupted fault first: %q", full)
+	}
+}
+
+func TestEscalationEnrichesEvidenceFromNodeAndReader(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		received []EscalationEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev EscalationEvent
+		_ = json.Unmarshal(body, &ev)
+		mu.Lock()
+		received = append(received, ev)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	node2 := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue, Message: "disk full"},
+			},
+		},
+	}
+	node2.Name = "worker-2"
+
+	pol := NewPolicy()
+	if err := pol.ConfigureEscalation(EscalationConfig{
+		WebhookURL: srv.URL,
+		NodeReader: func(_ context.Context, name string) (*corev1.Node, error) {
+			if name == "worker-2" {
+				return node2, nil
+			}
+			return nil, nil
+		},
+	}); err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+
+	node1 := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeConditionType(nodecond.KernelDeadlock), Status: corev1.ConditionTrue, Message: strings.Repeat("🔥", 400) + " password=secretpw"},
+			},
+		},
+	}
+	node1.Name = "worker-1"
+
+	// 1. Caller provides Node directly (plus secrets inside ManualRunbookHint).
+	pol.Escalate(context.Background(), EscalationEvent{
+		SourceModule:      "dead-node-sweeper",
+		Severity:          "critical",
+		GuardrailReason:   "power_on",
+		TargetKind:        "Node",
+		TargetName:        "worker-1",
+		EvidenceSummary:   "dead node check url https://bot:topsecret@api.example/cb?token=secret123",
+		ManualRunbookHint: "Check https://admin:hintpw@bmc.internal/login?api_key=hinttok123",
+		Node:              node1,
+	})
+	// 2. Caller omits Node, worker enriches via NodeReader.
+	pol.Escalate(context.Background(), EscalationEvent{
+		SourceModule:    "kubelet-watchdog",
+		Severity:        "warning",
+		GuardrailReason: "wedge",
+		TargetKind:      "Node",
+		TargetName:      "worker-2",
+		EvidenceSummary: "kubelet stale",
+	})
+	pol.ShutdownEscalation(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 {
+		t.Fatalf("received %d events, want 2", len(received))
+	}
+	ev1 := received[0]
+	if len(ev1.EvidenceSummary) > maxEscalationEvidenceBytes {
+		t.Fatalf("ev1 evidence len %d > %d", len(ev1.EvidenceSummary), maxEscalationEvidenceBytes)
+	}
+	if !utf8.ValidString(ev1.EvidenceSummary) {
+		t.Fatalf("ev1 evidence invalid UTF-8: %q", ev1.EvidenceSummary)
+	}
+	for _, secret := range []string{"topsecret", "secret123", "secretpw"} {
+		if strings.Contains(ev1.EvidenceSummary, secret) {
+			t.Fatalf("ev1 leaked %q in %q", secret, ev1.EvidenceSummary)
+		}
+	}
+	if !strings.Contains(ev1.EvidenceSummary, "KernelDeadlock=True") {
+		t.Fatalf("ev1 missing node condition digest: %q", ev1.EvidenceSummary)
+	}
+	if strings.Contains(ev1.ManualRunbookHint, "hintpw") || strings.Contains(ev1.ManualRunbookHint, "hinttok123") {
+		t.Fatalf("ev1 leaked secret in ManualRunbookHint: %q", ev1.ManualRunbookHint)
+	}
+
+	ev2 := received[1]
+	if !strings.Contains(ev2.EvidenceSummary, "DiskPressure=True(disk full)") {
+		t.Fatalf("ev2 missing NodeReader condition digest: %q", ev2.EvidenceSummary)
 	}
 }

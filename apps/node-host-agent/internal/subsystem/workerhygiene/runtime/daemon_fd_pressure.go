@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -85,7 +86,7 @@ type fdCategoryCount struct {
 // Run executes one daemon-fd-pressure evaluation round.
 func (c *DaemonFDPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Cfg.Runtime.DaemonFDPressureMode == envx.ModeOff {
-		c.d.CycleResult(wdeps.CheckDaemonFDPressure, "disabled")
+		c.d.CycleResult(wdeps.CheckDaemonFDPressure, subframe.ResultDisabled)
 		return
 	}
 	if c.d.Gated(e, wdeps.CheckDaemonFDPressure) {

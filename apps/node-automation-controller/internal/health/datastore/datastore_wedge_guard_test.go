@@ -156,6 +156,141 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	}
 }
 
+func TestDatastoreWedgeGuardPromEndpointErrorCarriesLedger(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+
+	esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"logs-2026":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+	}))
+	t.Cleanup(esSrv.Close)
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(q, "kubelet_volume_stats_available_bytes"):
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"logging","persistentvolumeclaim":"elasticsearch-data-0"},"value":[1700000000,"0.35"]}]}}`)
+		case strings.Contains(q, "underreplicatedpartitions"):
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"kafka","cluster":"events"},"value":[1700000000,"4"]}]}}`)
+		case strings.Contains(q, "slots_pfail"):
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"cache","cluster":"valkey-main"},"value":[1700000000,"2"]}]}}`)
+		case strings.Contains(q, "redis_rdb_last_bgsave_status"):
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"redis_rdb_last_bgsave_status","namespace":"cache","cluster":"valkey-main"},"value":[1700000000,"0"]}]}}`)
+		case strings.Contains(q, "ClickHouseMetrics_ReadonlyReplica"):
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"ClickHouseMetrics_ReadonlyReplica","namespace":"analytics","cluster":"ch-main"},"value":[1700000000,"1"]}]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}
+	}))
+	t.Cleanup(promSrv.Close)
+
+	kafkaPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kafka", Name: "events-kafka-0"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	valkeyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "valkey-main-0"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	chPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "analytics",
+			Name:      "ch-0",
+			Labels:    map[string]string{"clickhouse.altinity.com/chi": "ch-main"},
+		},
+	}
+	esPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "logging",
+			Name:      "elasticsearch-data-0",
+			Labels:    map[string]string{"app": "elasticsearch"},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "elasticsearch-data-0"},
+				},
+			}},
+		},
+	}
+	esSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "elasticsearch-http"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.50",
+			Selector:  map[string]string{"app": "elasticsearch"},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(kafkaPod, valkeyPod, chPod, esPod, esSvc)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = promSrv.URL
+	p.Cfg.HTTPContent.URLExplicit = true
+	p.HTTPClient = promSrv.Client()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p, base)
+
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+	chk.esEndpoints = []dsWedgeESEndpoint{{
+		ns:      "logging",
+		svcName: "elasticsearch-http",
+		baseURL: esSrv.URL,
+		svc:     esSvc,
+	}}
+
+	// Sweep 1 + Sweep 2 establish all 5 gauges + kafkaFirstSeen + esStreaks.
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || chk.kafkaFirstSeen.Len() != 1 || chk.esStreaks["logging/elasticsearch-http"] != 2 {
+		t.Fatalf("sweep 2 setup unexpected: res=%+v kafkaFirstSeen=%d esStreaks=%v", res2, chk.kafkaFirstSeen.Len(), chk.esStreaks)
+	}
+
+	wantLabels := []map[string]string{
+		{"datastore": "elasticsearch", "namespace": "logging", "target": "elasticsearch-http", "reason": "read_only_allow_delete"},
+		{"datastore": "kafka", "namespace": "kafka", "target": "events", "reason": "under_replicated_partitions"},
+		{"datastore": "valkey", "namespace": "cache", "target": "valkey-main", "reason": "slot_pfail_fail"},
+		{"datastore": "valkey", "namespace": "cache", "target": "valkey-main", "reason": "bgsave_misconf"},
+		{"datastore": "clickhouse", "namespace": "analytics", "target": "ch-main", "reason": "readonly_replica"},
+	}
+	for _, lbl := range wantLabels {
+		g := probetest.FindMetric(t, "node_automation_datastore_wedge", lbl)
+		if g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 2 missing gauge=1 for %v, got %v", lbl, g)
+		}
+	}
+
+	// Sweep 3: invalid URL simulates PromEndpoint error (sw.Err != nil && !sw.Unconfigured).
+	p.Cfg.HTTPContent.URL = "http://[::1]:badport"
+	probetest.FreezeNow(p, base.Add(21*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Infra == nil {
+		t.Fatalf("expected res.Infra != nil on PromEndpoint error, got %+v", res3)
+	}
+	if chk.kafkaFirstSeen.Len() != 1 {
+		t.Fatalf("expected kafkaFirstSeen preserved on PromEndpoint error, got Len()=%d", chk.kafkaFirstSeen.Len())
+	}
+	if chk.esStreaks["logging/elasticsearch-http"] != 2 {
+		t.Fatalf("expected esStreaks preserved=2 on PromEndpoint error, got %v", chk.esStreaks)
+	}
+	if strings.Count(res3.Why, "valkey/cache/valkey-main/bgsave_misconf") != 1 {
+		t.Fatalf("expected bgsave_misconf finding exactly once, got Why=%q", res3.Why)
+	}
+	for _, lbl := range wantLabels {
+		g := probetest.FindMetric(t, "node_automation_datastore_wedge", lbl)
+		if g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 3 must carry gauge=1 on PromEndpoint error for %v, got %v", lbl, g)
+		}
+	}
+}
+
 func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_ES_UNBLOCK_ENABLED", "true")
 

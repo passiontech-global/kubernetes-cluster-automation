@@ -94,11 +94,24 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 		log.Error(err, "certificaterequest list failed", "cert", key)
 		return false
 	}
+	certRev, hasCertRev := k8smeta.NestedNumber(cert.Object, "status", "revision")
 	var stuck *unstructured.Unstructured
 	for i := range crs.Items {
 		cr := &crs.Items[i]
 		if cn, ok := certNameForCR(cr); !ok || cn != name {
 			continue
+		}
+		revAnn := strings.TrimSpace(cr.GetAnnotations()["cert-manager.io/certificate-revision"])
+		if hasCertRev {
+			crRev, err := strconv.ParseInt(revAnn, 10, 64)
+			if certRev < 0 || err != nil || crRev != certRev+1 {
+				continue
+			}
+		} else if revAnn != "" {
+			crRev, err := strconv.ParseInt(revAnn, 10, 64)
+			if err != nil || crRev != 1 {
+				continue
+			}
 		}
 		st, _ := k8smeta.ConditionOf(cr.Object, "Ready")
 		if st.Status == "True" {

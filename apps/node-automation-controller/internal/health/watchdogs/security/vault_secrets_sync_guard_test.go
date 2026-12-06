@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -317,4 +318,71 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 			t.Fatalf("expected ZERO nudge patches when opted out via false, got %d", patches.Load())
 		}
 	})
+}
+
+func TestVaultSecretsSyncGuardExcludesTerminalAndJobPodsFromServerPods(t *testing.T) {
+	vaultSyncDegradedGauge.Reset()
+	t.Cleanup(vaultSyncDegradedGauge.Reset)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	readyServer := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "vault",
+			Name:      "vault-0",
+			UID:       types.UID("vault-0"),
+			Labels:    map[string]string{"app.kubernetes.io/name": "vault"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	succeededJob := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "vault",
+			Name:      "vault-init-abc",
+			UID:       types.UID("vault-init"),
+			Labels:    map[string]string{"app.kubernetes.io/name": "vault", "batch.kubernetes.io/job-name": "vault-init"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: "vault-init", Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	failedStandalone := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "vault",
+			Name:      "vault-snapshot-old",
+			UID:       types.UID("vault-snap"),
+			Labels:    map[string]string{"app.kubernetes.io/name": "vault"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	runningJob := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "vault",
+			Name:      "vault-backup-run",
+			UID:       types.UID("vault-backup"),
+			Labels:    map[string]string{"app.kubernetes.io/name": "vault", "job-name": "vault-backup"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: "vault-backup", Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	cs := fake.NewSimpleClientset(readyServer, succeededJob, failedStandalone, runningJob)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(vaultSyncListKinds()))
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), p, NewVaultSecretsSyncGuardCheck(p))
+	if !res.Pass {
+		t.Fatalf("terminal and Job-owned Vault pods must not trigger vault_sealed, got %+v", res)
+	}
+	for _, excluded := range []string{"vault-init-abc", "vault-snapshot-old", "vault-backup-run"} {
+		if m := probetest.FindMetric(t, "node_automation_vault_secrets_degraded", map[string]string{
+			"kind": "Vault", "namespace": "vault", "name": excluded, "reason": vaultSyncReasonSealed,
+		}); m != nil {
+			t.Fatalf("terminal/Job pod %s unexpectedly flagged as sealed Vault server: %v", excluded, m)
+		}
+	}
 }

@@ -89,3 +89,63 @@ func TestServerActionDisablesAndShutsDownAllLanes(t *testing.T) {
 		t.Fatalf("cmds=%v want %v", got, want)
 	}
 }
+
+func TestServerActionAppliedReturnsOnlyAcceptedBackends(t *testing.T) {
+	c := Client{
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				buf := make([]byte, 256)
+				n, _ := c2.Read(buf)
+				if strings.Contains(string(buf[:n]), "k0sjoin_local_back") {
+					_, _ = io.WriteString(c2, "No such server\n")
+				}
+			}()
+			return c1, nil
+		},
+		Timeout: time.Second,
+	}
+	applied, err := c.ServerActionApplied(context.Background(),
+		"api_local_back",
+		[]string{"konnectivity_local_back", "k0sjoin_local_back"},
+		"disable", "api_ctrl_1", false)
+	if err != nil {
+		t.Fatalf("ServerActionApplied err=%v", err)
+	}
+	want := "api_local_back,konnectivity_local_back"
+	if got := strings.Join(applied, ","); got != want {
+		t.Fatalf("applied=%q want %q", got, want)
+	}
+}
+
+func TestServerActionBackendToleratesNoSuchBackend(t *testing.T) {
+	c := Client{
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				buf := make([]byte, 256)
+				_, _ = c2.Read(buf)
+				_, _ = io.WriteString(c2, "No such backend.\n")
+			}()
+			return c1, nil
+		},
+		Timeout: time.Second,
+	}
+	ok, err := c.ServerActionBackend(context.Background(), "konnectivity_local_back", "enable", "ctl-01", true)
+	if err != nil {
+		t.Fatalf("ServerActionBackend(tolerateMissing=true) unexpected err=%v", err)
+	}
+	if ok {
+		t.Fatal("expected accepted=false on 'No such backend.'")
+	}
+
+	ok, err = c.ServerActionBackend(context.Background(), "api_local_back", "enable", "ctl-01", false)
+	if err == nil || !strings.Contains(err.Error(), "No such backend") {
+		t.Fatalf("ServerActionBackend(tolerateMissing=false) err=%v want 'No such backend'", err)
+	}
+	if ok {
+		t.Fatal("expected accepted=false on rejected primary")
+	}
+}

@@ -50,6 +50,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	hosthttpx "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -125,6 +126,10 @@ type coreDNSWatchdog struct {
 	// (udp, tcp) — a listener wedged on one protocol is the same
 	// stale signature. nil → dnsExchange (real net.Resolver dial).
 	dnsExchangeFn          func(ctx context.Context, network, podIP, fqdn string) ([]string, error)
+	dnsNXDOMAINFn          func(ctx context.Context, podIP, fqdn string) (bool, error)
+	nxdomainProbeDisabled  bool
+	clusterDomain          string
+	nxdomainHeals          state.CooldownSet
 	panicsFn               func(ctx context.Context, podIP string) (float64, bool)
 	metricsFn              func(ctx context.Context, podIP string) (podMetrics, bool)
 	reloadFailedPrev       map[string]float64
@@ -204,21 +209,30 @@ func newCoreDNSWatchdog(d shared.Deps) *coreDNSWatchdog {
 	w.logHitFn = w.logHit
 	w.prevLogFn = w.previousLogLoopHit
 	w.dnsFn = w.dnsProbe
+	w.dnsNXDOMAINFn = w.dnsWireCheckNXDOMAIN
 	w.panicsFn = w.panics
 	w.metricsFn = w.scrapeMetrics
 	return w
 }
 
+type coreDNSWatchdogConfig struct {
+	NXDOMAINProbeEnabled bool
+}
+
+// Setup registers the 1-minute CoreDNS staleness sweep.
 func Setup(d shared.Deps) error {
-	// No env knobs to parse — SetupNoConfig IS the Deps.Disabled gate,
-	// structural rather than comment-enforced: the module has no
-	// GateEnv row today (always enabled), but a future gate resolves
-	// through setupModules into Disabled and this Setup needs no
-	// change.
-	return shared.SetupNoConfig(d, func() error {
-		w := newCoreDNSWatchdog(d)
-		return shared.AddPeriodic(d.Mgr, w.queue, time.Minute, w.run)
-	})
+	return shared.SetupWithConfig(d,
+		func() coreDNSWatchdogConfig {
+			return coreDNSWatchdogConfig{
+				NXDOMAINProbeEnabled: envx.Gate("COREDNS_NXDOMAIN_PROBE_ENABLED", true),
+			}
+		},
+		func(cfg coreDNSWatchdogConfig) error {
+			w := newCoreDNSWatchdog(d)
+			w.nxdomainProbeDisabled = !cfg.NXDOMAINProbeEnabled
+			return shared.AddPeriodic(d.Mgr, w.queue, time.Minute, w.run)
+		},
+	)
 }
 
 func (w *coreDNSWatchdog) run(ctx context.Context) error {
@@ -357,6 +371,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// podHeals entries older than the cooldown can never gate a
 	// delete again — prune them so the map only tracks live keys.
 	w.podHeals.PruneExpired(w.nowTime(), corednsCooldownS*time.Second)
+	w.nxdomainHeals.PruneExpired(w.nowTime(), corednsCooldownS*time.Second)
 	w.reloadFailedEvents.PruneExpired(w.nowTime(), corednsReloadFailedEventCooldown)
 	for name := range w.reloadFailedPrev {
 		if _, ok := podIP[name]; !ok {
@@ -515,6 +530,10 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	w.reconcileReloadFailedMetrics(ctx)
 
 	if len(stale) == 0 {
+		nxErr := w.sweepNXDOMAINStale(ctx, podIP, podUID, podNode, podMap)
+		if nxErr != nil {
+			return errors.Join(loopErr, nxErr)
+		}
 		log.Info("sweep done: coredns fresh", "replicas", len(podIP))
 		return loopErr
 	}

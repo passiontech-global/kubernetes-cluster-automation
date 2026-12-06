@@ -27,13 +27,22 @@ import (
 func cnpgCluster(ns, name string, age time.Duration) *unstructured.Unstructured {
 	obj := testutil.Unstructured(
 		k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
-		map[string]any{"status": map[string]any{
-			"conditions": []any{map[string]any{
-				"type":   "ContinuousArchiving",
-				"status": "False",
-				"lastTransitionTime": time.Now().
-					Add(-age).UTC().Format(time.RFC3339)}},
-		}})
+		map[string]any{
+			"spec": map[string]any{
+				"postgresql": map[string]any{
+					"parameters": map[string]any{
+						"max_slot_wal_keep_size": "10GB",
+					},
+				},
+			},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{
+					"type":   "ContinuousArchiving",
+					"status": "False",
+					"lastTransitionTime": time.Now().
+						Add(-age).UTC().Format(time.RFC3339)}},
+			},
+		})
 	obj.SetUID(types.UID("uid-" + ns + "-" + name))
 	return obj
 }
@@ -198,7 +207,16 @@ func cnpgClusterHealth(ns, name, phase string, phaseAge time.Duration,
 	}
 	return testutil.Unstructured(
 		k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, name,
-		map[string]any{"status": status})
+		map[string]any{
+			"spec": map[string]any{
+				"postgresql": map[string]any{
+					"parameters": map[string]any{
+						"max_slot_wal_keep_size": "10GB",
+					},
+				},
+			},
+			"status": status,
+		})
 }
 
 // cnpgSeries reads the cnpg_cluster_unhealthy gauge without

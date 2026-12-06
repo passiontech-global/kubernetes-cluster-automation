@@ -298,6 +298,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			Action:        "delete-stale-resourceslice",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			return c.Dyn.Resource(k8smeta.GVRResourceSlice).Delete(dctx, sliceObj.Name, delOpts)
 		})

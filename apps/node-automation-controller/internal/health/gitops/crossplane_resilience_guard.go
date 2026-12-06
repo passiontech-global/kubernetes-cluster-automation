@@ -122,7 +122,8 @@ type crossplaneCascadeFinding struct {
 type crossplaneResilienceGuardCheck struct {
 	*probefw.Deps
 
-	pauseEnabled bool
+	pauseEnabled          bool
+	crdBudgetPauseEnabled bool
 
 	// managedGVRsFn is an optional test seam overriding CRD-based discovery of
 	// Managed CR GVRs.
@@ -135,17 +136,19 @@ type crossplaneResilienceGuardCheck struct {
 	firstSeen      state.FirstSeenLedger
 	massDeleteEmit state.GaugeLedger[string]
 	providerEmit   state.GaugeLedger[string]
+	crdBudgetEmit  state.GaugeLedger[string]
 	pauseCooldown  state.CooldownSet
 	eventCooldown  state.CooldownSet
 }
 
 // NewCrossplaneResilienceGuardCheck constructs the crossplane-resilience-guard
-// check, resolving NODE_AUTOMATION_CROSSPLANE_PAUSE_ENABLED (default true) once
-// at construction.
+// check, resolving NODE_AUTOMATION_CROSSPLANE_PAUSE_ENABLED (default true) and
+// NODE_AUTOMATION_CROSSPLANE_CRD_BUDGET_PAUSE_ENABLED (default false) once at construction.
 func NewCrossplaneResilienceGuardCheck(d *probefw.Deps) probefw.Check {
 	return &crossplaneResilienceGuardCheck{
-		Deps:         d,
-		pauseEnabled: envx.Gate(crossplanePauseEnv, true),
+		Deps:                  d,
+		pauseEnabled:          envx.Gate(crossplanePauseEnv, true),
+		crdBudgetPauseEnabled: envx.Gate(crossplaneCRDBudgetPauseEnv, false),
 		managedCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameCrossplaneResilienceGuard,
@@ -163,7 +166,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
-	var massRep, provRep, summaryRep probefw.SweepReport
+	var massRep, provRep, crdRep, summaryRep probefw.SweepReport
 	providers, err := c.SafeAllUnstructured(ctx, crossplaneGVRProvider)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -173,19 +176,24 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 		c.lastMRAuthStorms = nil
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return probefw.Result{Pass: true}
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: crossplane providers list skipped (403)", "error", err)
 		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list forbidden (403)", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list forbidden (403)", &summaryRep, nil)
+		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list forbidden (403)", &summaryRep, nil)
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 	case err != nil:
 		massRep.CarryLedgerTo(&c.massDeleteEmit, "provider list error", &summaryRep, nil)
 		provRep.CarryLedgerTo(&c.providerEmit, "provider list error", &summaryRep, nil)
+		crdRep.CarryLedgerTo(&c.crdBudgetEmit, "provider list error", &summaryRep, nil)
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
+		crdRep.Close(&c.crdBudgetEmit, crossplaneCRDBudgetExceededGauge.DeleteLabelValues)
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providers: %w", err))
 		return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
 	}
@@ -289,6 +297,9 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	// Default-ON safe heal: bounce at most 1 wedged controller-owned provider pod.
 	c.reconcileProviderPods(ctx, log, now, providerNames, degradedProviders, holdBreakerProviders, mrAllFailed, revToProvider)
+
+	// Opt-in G5 CRD/OpenAPI pre-OOM budget check & Crossplane rollout pause.
+	c.reconcileCrossplaneCRDBudget(ctx, log, now, providers, &summaryRep, em)
 
 	massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 	provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)

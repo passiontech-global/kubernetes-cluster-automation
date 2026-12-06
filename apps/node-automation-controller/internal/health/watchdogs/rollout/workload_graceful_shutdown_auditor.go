@@ -169,16 +169,17 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 
 	if c.Dyn != nil {
 		for _, gvr := range []schema.GroupVersionResource{k8smeta.GVRHTTPRoute, k8smeta.GVRGRPCRoute} {
-			routes, rErr := c.AllUnstructured(ctx, gvr)
-			switch {
-			case rErr == nil:
+			routes, avail, blocked := c.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
+				SummaryRep: &rep,
+			})
+			if blocked {
+				exposureBlocked = true
+				continue
+			}
+			if avail {
 				for i := range routes {
 					gracefulShutdownCollectRouteServices(&routes[i], exposedSvcKeys)
 				}
-			case kube.IsCRDAbsent(rErr) || apierrors.IsForbidden(rErr):
-			default:
-				exposureBlocked = true
-				rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, rErr))
 			}
 		}
 	}

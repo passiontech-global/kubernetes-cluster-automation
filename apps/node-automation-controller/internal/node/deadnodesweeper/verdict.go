@@ -176,6 +176,18 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 		s.now.Now().Sub(c.LastTransitionTime.Time) <= deadNodeUnknownAge {
 		return false, false, "", nil
 	}
+	// Heuristic branch (b) must defer during active maintenance targeting
+	// this node (or cluster-wide, e.g. autopilot Plan / kured drain / fresh
+	// cordon); confirmed medik8s SNR/FAR CRs in Path (a) already ran above.
+	scope, scopeErr := s.verdict.Scope(ctx, s.cs, s.dyn, s.now.Now())
+	if scopeErr != nil {
+		return false, false, "", fmt.Errorf("maintenance verdict: %w", scopeErr)
+	}
+	if scope.ClusterWide || scope.Nodes[n.Name] {
+		log.Info("DEFER: active maintenance holds node — skipping heuristic fencing",
+			"node", n.Name, "why", scope.Why)
+		return false, false, "", nil
+	}
 	ok, err := s.probeFn(ctx, n.Name)
 	if err != nil {
 		// The apiserver's tunnel demonstrably failed while asking
@@ -200,6 +212,11 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 		return false, false, "", nil
 	}
 	if !ok {
+		if !s.canaryCertifies(ctx, canaries...) {
+			log.Info("kubelet /healthz unhealthy without Ready canary certification — node skipped this sweep",
+				"node", n.Name)
+			return false, false, "", nil
+		}
 		log.Info("fencing evidence: Ready=Unknown>30m + kubelet probe failed", "node", n.Name)
 		return true, false, "Ready=Unknown>30m + kubelet probe failed", nil
 	}

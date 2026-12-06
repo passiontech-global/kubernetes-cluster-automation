@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/puddle/v2"
 
@@ -361,10 +362,18 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("PsqlScript(unlocked) = (%q, %v)", sout, serr)
 		}
 
-		// Non-tx query (ROLLBACK PREPARED) runs outside BEGIN/COMMIT.
+		// Non-tx query (ROLLBACK PREPARED) must NEVER route through PgBouncer WireAddr
+		// when DirectWireAddr is unset — it falls back to exec psql instead.
+		fr.On("-d postgres -tA -v ON_ERROR_STOP=1 -f -", "ROLLBACK PREPARED\n")
 		if _, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "ROLLBACK PREPARED 'gid1'"); err != nil {
-			t.Fatalf("PsqlQuery(ROLLBACK PREPARED) = %v", err)
+			t.Fatalf("PsqlQuery(ROLLBACK PREPARED fallback) = %v", err)
 		}
+		if fr.Count() != 1 || !strings.Contains(fr.LastStdin(), "ROLLBACK PREPARED 'gid1'") {
+			t.Fatalf("expected non-tx query to skip WireAddr and fall back to CLI, calls=%d stdin=%q",
+				fr.Count(), fr.LastStdin())
+		}
+		fr.ClearLog()
+		fr.Reset()
 
 		// Non-tx unlocked script (VACUUM) runs outside BEGIN/COMMIT.
 		if _, err := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine;"); err != nil {
@@ -405,8 +414,8 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		if !slices.Contains(srv.queries, "VACUUM kine") {
 			t.Fatalf("VACUUM statement missing from queries: %v", srv.queries)
 		}
-		if !slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
-			t.Fatalf("ROLLBACK PREPARED missing from queries: %v", srv.queries)
+		if slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
+			t.Fatalf("non-tx ROLLBACK PREPARED unexpectedly routed over PgBouncer WireAddr: %v", srv.queries)
 		}
 	})
 
@@ -619,8 +628,8 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("cancelled parent ctx fell back or succeeded: err=%v calls=%v", err, fr.Cmds())
 		}
 
-		// M23: Once a statement (e.g. VACUUM) has been transmitted on the wire,
-		// a slow execution exceeding budget/2 MUST NOT fall back to CLI psql.
+		// M23: Once a statement (e.g. VACUUM over DirectWireAddr) has been transmitted
+		// on the wire, a slow execution exceeding budget/2 MUST NOT fall back to CLI psql.
 		slowSrv := startFakePG(t, func(_, sql string) fakePGReply {
 			if strings.Contains(sql, "VACUUM") {
 				return fakePGReply{delay: 180 * time.Millisecond, tag: "VACUUM"}
@@ -629,6 +638,7 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		})
 		fr2 := testutil.NewFakeExec()
 		d2 := wireDepsFixture(t, slowSrv.lis.Addr().String(), fr2)
+		d2.Cfg.DirectWireAddr = slowSrv.lis.Addr().String()
 		d2.Cfg.CmdTimeout = 300 * time.Millisecond
 		if _, err := d2.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine"); err != nil {
 			t.Fatalf("slow VACUUM > CmdTimeout/2 failed instead of completing without fallback: %v", err)
@@ -646,6 +656,78 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		}
 		if !wireShouldFallbackConn(ctx, true, errors.New("dial tcp: connection refused")) {
 			t.Fatal("expected dial error to allow fallback on direct path")
+		}
+		noSuchDB := &pgconn.PgError{Message: "FATAL: no such database: postgres"}
+		if !isPGBouncerPoolerErr(noSuchDB) {
+			t.Fatal("expected 'no such database' to be classified as PgBouncer pooler error")
+		}
+		if !wireShouldFallbackConn(ctx, false, noSuchDB) {
+			t.Fatal("expected 'no such database' via WireAddr to fall back to CLI")
+		}
+		if wireShouldFallbackConn(ctx, true, noSuchDB) {
+			t.Fatal("expected 'no such database' via DirectWireAddr NOT to fall back")
+		}
+	})
+
+	t.Run("nonTx_never_uses_WireAddr_and_enforces_statement_timeout_on_direct", func(t *testing.T) {
+		pgbSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			t.Errorf("PgBouncer WireAddr unexpectedly received query: %q", sql)
+			return fakePGReply{errMsg: "unexpected wire query"}
+		})
+		directSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			return fakePGReply{tag: "VACUUM"}
+		})
+
+		// Case 1: Only WireAddr set -> nonTx falls back to CLI, never touches WireAddr.
+		frOnly := testutil.NewFakeExec(testutil.ExecRule{Substr: "-d kine", Out: "ROLLBACK PREPARED\n"})
+		dOnly := wireDepsFixture(t, pgbSrv.lis.Addr().String(), frOnly)
+		if _, err := dOnly.PsqlQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "VACUUM kine"); err != nil {
+			t.Fatalf("PsqlQueryDB(VACUUM) fallback = %v", err)
+		}
+		if frOnly.Count() != 1 {
+			t.Fatalf("expected 1 CLI fallback when DirectWireAddr unset, got %d", frOnly.Count())
+		}
+		// PsqlDirectQueryDB also bypasses WireAddr and targets requested db.
+		if _, err := dOnly.PsqlDirectQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "ROLLBACK PREPARED 'g1'"); err != nil {
+			t.Fatalf("PsqlDirectQueryDB fallback = %v", err)
+		}
+		if frOnly.Count() != 2 ||
+			!strings.Contains(frOnly.Joined(), "-d kine -tA -v ON_ERROR_STOP=1 -f -") ||
+			!strings.Contains(frOnly.LastStdin(), "ROLLBACK PREPARED 'g1'") {
+			t.Fatalf("expected PsqlDirectQueryDB to run -d kine via CLI, argv=%s stdin=%q", frOnly.Joined(), frOnly.LastStdin())
+		}
+
+		// Case 2: DirectWireAddr set -> nonTx routes to DirectWireAddr and explicitly
+		// sends SET statement_timeout = '<ms>' before the non-tx query.
+		frDirect := testutil.NewFakeExec()
+		dDirect := wireDepsFixture(t, pgbSrv.lis.Addr().String(), frDirect)
+		dDirect.Cfg.DirectWireAddr = directSrv.lis.Addr().String()
+		dDirect.Cfg.CmdTimeout = 30 * time.Second // queryTimeoutMS = 15000
+
+		if _, err := dDirect.PsqlDirectQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "ROLLBACK PREPARED 'g2'"); err != nil {
+			t.Fatalf("PsqlDirectQueryDB(direct) = %v", err)
+		}
+		// Change CmdTimeout on the already-warmed direct pool to verify per-call SET statement_timeout.
+		dDirect.Cfg.CmdTimeout = 40 * time.Second // queryTimeoutMS = 25000
+		if _, err := dDirect.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "VACUUM kine"); err != nil {
+			t.Fatalf("PsqlQuery(VACUUM direct) = %v", err)
+		}
+		if frDirect.Count() != 0 {
+			t.Fatalf("unexpected CLI fallback when DirectWireAddr succeeded: %v", frDirect.Cmds())
+		}
+		directSrv.mu.Lock()
+		defer directSrv.mu.Unlock()
+		if !slices.Contains(directSrv.queries, "SET statement_timeout = '15000'") {
+			t.Fatalf("expected SET statement_timeout = '15000' on nonTx direct query, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "SET statement_timeout = '25000'") {
+			t.Fatalf("expected updated SET statement_timeout = '25000' on nonTx direct query, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "ROLLBACK PREPARED 'g2'") {
+			t.Fatalf("expected ROLLBACK PREPARED on DirectWireAddr, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "VACUUM kine") {
+			t.Fatalf("expected VACUUM kine on DirectWireAddr, got: %v", directSrv.queries)
 		}
 	})
 }
@@ -962,5 +1044,387 @@ func TestPGWireTLSNegotiationAndPlaintextFallback(t *testing.T) {
 	out, err = dPlain.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
 	if err != nil || out != "cli-fallback\n" || frPlain.Count() != 1 {
 		t.Fatalf("require mode over plaintext server should reject wire and fallback: out=%q err=%v cli=%d", out, err, frPlain.Count())
+	}
+}
+
+func TestWirePoolQueryPGbouncerNoPingAndStaleConnRetry(t *testing.T) {
+	ctx := context.Background()
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var accepts atomic.Int32
+	var mu sync.Mutex
+	var queries []string
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			connIdx := accepts.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn, idx int32) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				var hello []byte
+				hello = appendPGMsg(hello, 'R', []byte{0, 0, 0, 0})
+				hello = appendPGMsg(hello, 'Z', []byte{'I'})
+				if _, werr := conn.Write(hello); werr != nil {
+					return
+				}
+				qNum := 0
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if n > 0 {
+						if _, rerr := io.ReadFull(r, pay); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt != 'Q' {
+						continue
+					}
+					qNum++
+					sql := strings.TrimRight(string(pay), "\x00")
+					mu.Lock()
+					queries = append(queries, sql)
+					mu.Unlock()
+					// Simulate PgBouncer closing an idle pooled conn right when conn 1 receives query 2.
+					if idx == 1 && qNum == 2 {
+						return
+					}
+					var resp []byte
+					resp = appendRowDesc(resp, []string{"database", "cl_active"})
+					resp = appendDataRow(resp, []string{"postgres", "1"})
+					resp = appendPGMsg(resp, 'C', []byte("SHOW\x00"))
+					resp = appendPGMsg(resp, 'Z', []byte{'I'})
+					if _, werr := conn.Write(resp); werr != nil {
+						return
+					}
+				}
+			}(c, connIdx)
+		}
+	}()
+
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, lis.Addr().String(), fr)
+	t.Cleanup(func() {
+		d.Close()
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	out, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "database|cl_active\npostgres|1\n") {
+		t.Fatalf("call 1 WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+
+	// Exceed pgxpool's 1s default ShouldPing idle threshold; pgbouncer DB must skip "-- ping".
+	time.Sleep(1100 * time.Millisecond)
+
+	// Call 2 hits EOF on idle conn 1 and must retry once on fresh conn 2 without psql fallback.
+	out, used, qerr = d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres|1\n") {
+		t.Fatalf("call 2 stale-conn retry WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+	// Call 3 reuses conn 2 without dialing a 3rd connection.
+	out, used, qerr = d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres|1\n") {
+		t.Fatalf("call 3 reuse WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("unexpected CLI fallback calls: %v", fr.Cmds())
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("accepts = %d, want 2 (1 initial + 1 retry/reused)", got)
+	}
+	mu.Lock()
+	gotQ := slices.Clone(queries)
+	mu.Unlock()
+	for _, q := range gotQ {
+		if strings.Contains(q, "-- ping") {
+			t.Fatalf("pgbouncer admin pool sent forbidden ping query: %v", gotQ)
+		}
+	}
+}
+
+type stallingTerminateConn struct {
+	net.Conn
+	claimStall       func() bool
+	stallTerminate   atomic.Bool
+	sawQuery         atomic.Bool
+	once             sync.Once
+	unblock          chan struct{}
+	deadlineCanceled atomic.Bool
+}
+
+func newStallingTerminateConn(raw net.Conn, claimStall func() bool) *stallingTerminateConn {
+	return &stallingTerminateConn{
+		Conn:       raw,
+		claimStall: claimStall,
+		unblock:    make(chan struct{}),
+	}
+}
+
+func (c *stallingTerminateConn) release() {
+	c.once.Do(func() { close(c.unblock) })
+}
+
+func (c *stallingTerminateConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == 'Q' && c.sawQuery.CompareAndSwap(false, true) {
+		if c.claimStall != nil && c.claimStall() {
+			c.stallTerminate.Store(true)
+		}
+	}
+	if c.stallTerminate.Load() && len(p) > 0 && p[0] == 'X' {
+		<-c.unblock
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stallingTerminateConn) SetWriteDeadline(t time.Time) error {
+	if c.stallTerminate.Load() && !t.IsZero() {
+		c.deadlineCanceled.Store(true)
+		c.release()
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallingTerminateConn) SetDeadline(t time.Time) error {
+	if c.stallTerminate.Load() && !t.IsZero() {
+		c.deadlineCanceled.Store(true)
+		c.release()
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stallingTerminateConn) Close() error {
+	c.release()
+	return c.Conn.Close()
+}
+
+func TestWirePoolQueryStaleConnRetryBoundsCloseDeadline(t *testing.T) {
+	prevTimeout := wireStaleCloseTimeout
+	wireStaleCloseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { wireStaleCloseTimeout = prevTimeout })
+
+	ctx := context.Background()
+	var qConns atomic.Int32
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				var hello []byte
+				hello = appendPGMsg(hello, 'R', []byte{0, 0, 0, 0})
+				hello = appendPGMsg(hello, 'Z', []byte{'I'})
+				if _, werr := conn.Write(hello); werr != nil {
+					return
+				}
+				var myQConn int32
+				qNum := 0
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if n > 0 {
+						if _, rerr := io.ReadFull(r, pay); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt != 'Q' {
+						continue
+					}
+					if myQConn == 0 {
+						myQConn = qConns.Add(1)
+					}
+					qNum++
+					if myQConn == 1 && qNum == 2 {
+						// Emit an unexpected DataRow + ReadyForQuery so Exec().ReadAll()
+						// returns a non-PgError while the connection stays open, forcing
+						// WirePoolQuery's stale-conn retry path to invoke conn.Close(closeCtx).
+						var badResp []byte
+						badResp = appendDataRow(badResp, []string{"unexpected"})
+						badResp = appendPGMsg(badResp, 'Z', []byte{'I'})
+						if _, werr := conn.Write(badResp); werr != nil {
+							return
+						}
+						continue
+					}
+					var resp []byte
+					resp = appendRowDesc(resp, []string{"database"})
+					resp = appendDataRow(resp, []string{"postgres"})
+					resp = appendPGMsg(resp, 'C', []byte("SHOW\x00"))
+					resp = appendPGMsg(resp, 'Z', []byte{'I'})
+					if _, werr := conn.Write(resp); werr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, lis.Addr().String(), fr)
+	t.Cleanup(func() {
+		d.Close()
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	poolCfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connCfg, err := d.buildConnConfigDB(lis.Addr().String(), "pgbouncer", "postgres", "pw", AppNameProbe, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stalledFirst atomic.Bool
+	var mu sync.Mutex
+	var conns []*stallingTerminateConn
+	dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+		raw, derr := (&net.Dialer{}).DialContext(dctx, network, addr)
+		if derr != nil {
+			return nil, derr
+		}
+		sc := newStallingTerminateConn(raw, func() bool {
+			return stalledFirst.CompareAndSwap(false, true)
+		})
+		mu.Lock()
+		conns = append(conns, sc)
+		mu.Unlock()
+		return sc, nil
+	}
+	connCfg.DialFunc = dialFn
+	poolCfg.ConnConfig = connCfg
+	poolCfg.MaxConns = pgWireMaxConns
+	poolCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pgPoolKey{
+		addr:     lis.Addr().String(),
+		user:     "postgres",
+		db:       "pgbouncer",
+		appName:  AppNameProbe,
+		isMaint:  false,
+		isDirect: false,
+	}
+	d.pgMu.Lock()
+	if d.pgPools == nil {
+		d.pgPools = make(map[pgPoolKey]pgPoolEntry)
+	}
+	d.pgPools[key] = pgPoolEntry{pass: "pw", sslMode: d.sslMode(false), pool: pool}
+	d.pgMu.Unlock()
+
+	if _, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true); qerr != nil || !used {
+		t.Fatalf("call 1 WirePoolQuery=(%v,%v)", used, qerr)
+	}
+
+	out, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres\n") {
+		t.Fatalf("call 2 WirePoolQuery=(%q,%v,%v)", out, used, qerr)
+	}
+	mu.Lock()
+	snapshot := slices.Clone(conns)
+	mu.Unlock()
+	var canceled bool
+	for _, sc := range snapshot {
+		if sc.deadlineCanceled.Load() {
+			canceled = true
+			break
+		}
+	}
+	if !canceled {
+		t.Fatalf("expected closeCtx timeout to cancel stalled Close(Terminate) write (conns=%d)", len(snapshot))
 	}
 }

@@ -181,6 +181,8 @@ var conditionOrder = []string{
 	latchdefs.LatchCNIDataplaneConflict,
 	// Wave 6 self-healing guards — appended at the tail.
 	latchdefs.LatchXFSFragmentationPressure,
+	// Phase 3 self-healing guards — appended at the tail.
+	latchdefs.LatchGPURowRemapPending,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

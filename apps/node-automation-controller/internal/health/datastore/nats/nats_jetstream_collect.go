@@ -31,7 +31,8 @@ type natsCensus struct {
 	// arbitrary cluster's member (the heal would bounce the wrong
 	// StatefulSet's pod).
 	ambiguousShort map[string]bool
-	readyBySTS     map[string]int // "ns/stsName" -> Running+Ready members
+	readyBySTS     map[string]int                 // "ns/stsName" -> Running+Ready controller-owned members
+	stsByKey       map[string]*appsv1.StatefulSet // "ns/stsName" -> owning StatefulSet
 }
 
 // resolvePod maps a Prometheus series' (namespace, pod) labels back
@@ -77,6 +78,10 @@ func collectNATS(ctx context.Context, d *probefw.Deps) (*natsCensus, error) {
 		memberByShort:  map[string]*corev1.Pod{},
 		ambiguousShort: map[string]bool{},
 		readyBySTS:     map[string]int{},
+		stsByKey:       map[string]*appsv1.StatefulSet{},
+	}
+	for i := range allSTS {
+		c.stsByKey[allSTS[i].Namespace+"/"+allSTS[i].Name] = &allSTS[i]
 	}
 	for i := range stss {
 		c.namespaces[stss[i].Namespace] = true
@@ -103,7 +108,13 @@ func collectNATS(ctx context.Context, d *probefw.Deps) (*natsCensus, error) {
 			c.memberByShort[pod.Name] = pod
 		}
 		if probefw.PodRunningReady(pod) {
-			c.readyBySTS[natsSTSKey(pod)]++
+			if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "StatefulSet" {
+				stsKey := pod.Namespace + "/" + ctrl.Name
+				if sts := c.stsByKey[stsKey]; sts != nil &&
+					(sts.UID == "" || ctrl.UID == "" || sts.UID == ctrl.UID) {
+					c.readyBySTS[stsKey]++
+				}
+			}
 		}
 	}
 	return c, nil

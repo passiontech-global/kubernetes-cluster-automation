@@ -168,6 +168,7 @@ func isPGBouncerPoolerErr(err error) bool {
 		"server_connect_timeout",
 		"server conn crashed",
 		"closing because:",
+		"no such database",
 	} {
 		if strings.Contains(msg, needle) {
 			return true
@@ -318,6 +319,10 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	poolCfg.ConnConfig = connCfg
 	poolCfg.MaxConns = pgWireMaxConns
 	poolCfg.MinConns = 0
+	if db == "pgbouncer" {
+		// PgBouncer's admin console rejects pgxpool's default "-- ping" health check.
+		poolCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	}
 	// Never run session-level SET in AfterConnect on PgBouncer transaction-mode
 	// pools (isDirect=false): it poisons pooled backends for other clients.
 	if isDirect {
@@ -406,8 +411,25 @@ func isWireQueryServerErr(err error) bool {
 }
 
 func formatPGResults(results []*pgconn.Result) string {
+	return formatPGResultsOpts(results, false)
+}
+
+func formatPGResultsWithHeaders(results []*pgconn.Result) string {
+	return formatPGResultsOpts(results, true)
+}
+
+func formatPGResultsOpts(results []*pgconn.Result, includeHeaders bool) string {
 	var sb strings.Builder
 	for _, res := range results {
+		if includeHeaders && len(res.FieldDescriptions) > 0 {
+			for i, fd := range res.FieldDescriptions {
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				sb.WriteString(fd.Name)
+			}
+			sb.WriteByte('\n')
+		}
 		for _, row := range res.Rows {
 			for i, col := range row {
 				if i > 0 {

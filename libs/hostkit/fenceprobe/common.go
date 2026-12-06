@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -33,7 +34,7 @@ const (
 	maxDrainBytes       int64 = 64 << 10
 )
 
-// PowerState represents an instance's observed power state ("on" or "off").
+// PowerState represents an instance's observed power state ("on", "off", or "unknown").
 type PowerState string
 
 const (
@@ -41,6 +42,8 @@ const (
 	PowerOn PowerState = "on"
 	// PowerOff indicates the instance is powered off / stopped.
 	PowerOff PowerState = "off"
+	// PowerUnknown indicates the instance's power state could not be determined.
+	PowerUnknown PowerState = "unknown"
 )
 
 // Instance describes one fenceable provider instance returned by read-only
@@ -129,13 +132,10 @@ func SliceContains(sl []string, target string) bool {
 }
 
 // ParseTimeout parses a floating-point second string, falling back to def when
-// raw is empty or non-positive/unparseable.
+// raw is empty or non-positive/unparseable/non-finite/overflowing.
 func ParseTimeout(raw string, def time.Duration) time.Duration {
-	if raw == "" {
-		return def
-	}
-	if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 {
-		return time.Duration(f * float64(time.Second))
+	if d, err := envx.ParseFloatSeconds(raw); err == nil && d > 0 {
+		return d
 	}
 	return def
 }
@@ -267,18 +267,6 @@ func parseHTTPURL(raw, fieldName string) (*url.URL, string, error) {
 	return u, trimmed, nil
 }
 
-func ensureSameOriginClient(hc *http.Client, base *url.URL, timeout time.Duration) *http.Client {
-	if hc == nil {
-		return httpx.NewSameOriginClient(base, timeout, 4)
-	}
-	if hc.CheckRedirect == nil {
-		cloned := *hc
-		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(base)
-		return &cloned
-	}
-	return hc
-}
-
 func appendUniqueNonEmpty(dst []string, vals ...string) []string {
 	for _, v := range vals {
 		if v == "" || SliceContains(dst, v) {
@@ -287,4 +275,19 @@ func appendUniqueNonEmpty(dst []string, vals ...string) []string {
 		dst = append(dst, v)
 	}
 	return dst
+}
+
+func ambiguousInstanceError(plug string, matches []Instance) error {
+	ids := make([]string, 0, len(matches))
+	for _, m := range matches {
+		switch {
+		case m.ID != "":
+			ids = append(ids, m.ID)
+		case m.Alias != "":
+			ids = append(ids, m.Alias)
+		default:
+			ids = append(ids, "<unknown>")
+		}
+	}
+	return fmt.Errorf("ambiguous plug %q matched %d instances: candidate IDs [%s]", plug, len(matches), strings.Join(ids, ", "))
 }

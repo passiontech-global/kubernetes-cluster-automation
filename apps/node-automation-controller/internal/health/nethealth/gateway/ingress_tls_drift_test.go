@@ -37,6 +37,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -671,5 +672,65 @@ func TestIngressTLSServingDriftMixedClusterGatewayBlockedPreservesGatewayAndUpda
 		}); !ok || v != 1 {
 			t.Fatalf("sweep 4 (!due): expected %s gauge=1, got (%v, %v)", want.name, v, ok)
 		}
+	}
+}
+
+func TestIngressTLSDriftContextCanceledCarriesActiveGauge(t *testing.T) {
+	ingressTLSServingDriftGauge.Reset()
+	t.Cleanup(ingressTLSServingDriftGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	_, secPEM, secKey := makeTestCertWithSerial(t, 100, "cancel.example.com", []string{"cancel.example.com"}, base.Add(-24*time.Hour), base.Add(30*24*time.Hour))
+	fakeCert, _, _ := makeTestCertWithSerial(t, 999, "Kubernetes Ingress Controller Fake Certificate", []string{"ingress.local"}, base.Add(-24*time.Hour), base.Add(30*24*time.Hour))
+	ic, ctrlSvc, ctrlPod := ingressNginxControllerFixtures(base)
+	ing := makeTestIngress("apps", "ing-cancel", "tls-sec", "svc-ext")
+	ing.Spec.IngressClassName = ptr.To("nginx")
+	ing.Spec.TLS[0].Hosts = []string{"cancel.example.com"}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-sec", UID: "s1", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"tls.crt": secPEM, "tls.key": secKey},
+	}
+	svcExt := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ext"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "svc.local"},
+	}
+
+	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ing, sec, svcExt)
+	p := probetest.NewDeps(cs, gwOpDyn(t))
+	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+
+	scanCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelOnDial := false
+	chk.tlsDialFn = func(context.Context, string, string) (*x509.Certificate, error) {
+		if cancelOnDial {
+			cancel()
+			return nil, context.Canceled
+		}
+		return fakeCert, nil
+	}
+
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected TLS drift failure")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "ing-cancel", "host": "cancel.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("sweep 1 expected drift gauge=1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 2 at +16m (due): dial cancels ctx -> ctx.Err() != nil carries active gauge instead of wiping!
+	cancelOnDial = true
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := chk.Run(probefw.WithSweepSnapshot(scanCtx, p))
+	if res2.Pass {
+		t.Fatalf("canceled due TLS probe must carry active failure, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_tls_serving_drift", map[string]string{
+		"namespace": "apps", "ingress": "ing-cancel", "host": "cancel.example.com", "reason": ingressTLSReasonFakeCert,
+	}); !ok || v != 1 {
+		t.Fatalf("canceled due TLS probe must carry drift gauge=1, got (%v, %v)", v, ok)
 	}
 }

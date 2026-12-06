@@ -152,7 +152,7 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog(latchdefs.LatchKubeletCheckpointMismatch+"-hold",
 			"suspect: kubelet-checkpoint heal held by maintenance window",
 			kubeletCheckpointSuspectTTL)
@@ -208,7 +208,6 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	c.d.State.RateSpend(kubeletCheckpointResetBudget)
-	c.d.StampLocalRemediation(ctx)
 	c.d.Actions.WithLabelValues(wdeps.CheckKubeletCheckpoint, "reset").Inc()
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: reset kubelet checkpoint (%s) and restarting k0sworker.service — %s",

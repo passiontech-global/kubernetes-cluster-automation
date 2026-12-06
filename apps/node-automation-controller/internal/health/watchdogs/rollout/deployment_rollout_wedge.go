@@ -161,7 +161,7 @@ func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 			creationTime: rs.CreationTimestamp.Time,
 		}
 		if rev, err := strconv.ParseInt(
-			kube.EffectiveAnnos(ctx, rs)["deployment.kubernetes.io/revision"],
+			kube.EffectiveAnno(ctx, rs, "deployment.kubernetes.io/revision"),
 			10, 64); err == nil {
 			row.revision = rev
 		}

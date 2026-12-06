@@ -246,7 +246,7 @@ var healthRows = []shared.Module{
 	{Name: "ingress-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INGRESS_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gateway.CheckNameIngressHealthGuard, New: gateway.NewIngressHealthGuardCheck}},
 	// Phase 0 k0smotron + CNPG Kine standalone checks — appended at end so
 	// existing check execution ordering stays byte-identical.
-	{Name: "k0smotron-hcp-guardian", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: k0smotron.CheckNameHCPGuardian, New: k0smotron.NewHCPGuardianCheck}},
+	{Name: "k0smotron-hcp-guardian", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K0SMOTRON_HCP_GUARDIAN_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: k0smotron.CheckNameHCPGuardian, New: k0smotron.NewHCPGuardianCheck}},
 	{Name: "kine-cnpg-maint", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KINE_CNPG_MAINT_ENABLED", DefaultOn: false, CheckReg: &shared.CheckReg{Name: kinecnpg.CheckNameKineCNPGMaint, New: kinecnpg.NewKineCNPGMaintCheck}},
 	// P0-1 & P0-2 standalone checks — appended at end so existing check
 	// execution ordering stays byte-identical.

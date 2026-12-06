@@ -466,3 +466,30 @@ func TestUnlinkedOpenFilesProcFDUnreadablePreservesGauges(t *testing.T) {
 		t.Fatalf("recovered gauges=%d/%d want 0/0", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount)
 	}
 }
+
+func TestW09UnlinkedOpenFilesProcIdentityFailClosed(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	// Seed /proc/4499/comm ("fluent-bit") + deleted log fd, WITHOUT /proc/4499/stat
+	// so Proc.Identity(4499) returns !ok. Must meter bytes, refuse KillPIDVerified.
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4499", "comm"), "fluent-bit\n")
+	e.mkDeletedFD(t, 4499, 3, "/var/log/app.log")
+	e.stubDeletedFDStats(map[string]deletedStat{"4499:3": {dev: 1, ino: 77, size: mib(600)}})
+
+	wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles).Run(
+		context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+
+	if e.H.UnlinkedOpenFileBytes != mib(600) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("gauges=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(600))
+	}
+	if len(e.Kills) != 0 {
+		t.Fatalf("SIGHUP fired despite !ok Proc.Identity: %+v", e.Kills)
+	}
+	logs := e.LogLines(t)
+	if !strings.Contains(logs, "stat identity unreadable") {
+		t.Fatalf("expected stat identity unreadable log:\n%s", logs)
+	}
+	if strings.Contains(logs, "failed: procfs:") {
+		t.Fatalf("KillPIDVerified must not be invoked when Proc.Identity returns !ok:\n%s", logs)
+	}
+}

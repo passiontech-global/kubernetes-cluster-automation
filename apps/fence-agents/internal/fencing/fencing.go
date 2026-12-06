@@ -12,10 +12,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // Exit codes matching ClusterLabs fence-agents fencing.py.
@@ -25,12 +25,13 @@ const (
 	ExitStatusOff = 2
 )
 
-// PowerState is "on" or "off".
+// PowerState is "on", "off", or "unknown".
 type PowerState string
 
 const (
-	PowerOn  PowerState = "on"
-	PowerOff PowerState = "off"
+	PowerOn      PowerState = "on"
+	PowerOff     PowerState = "off"
+	PowerUnknown PowerState = "unknown"
 )
 
 // Outlet represents one fenceable target returned by List().
@@ -229,11 +230,11 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		if raw == "" {
 			return time.Duration(def) * time.Second, nil
 		}
-		f, err := strconv.ParseFloat(raw, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f*float64(time.Second) > float64(math.MaxInt64) {
+		d, err := envx.ParseFloatSeconds(raw)
+		if err != nil {
 			return 0, fmt.Errorf("invalid duration for --%s: %q", key, raw)
 		}
-		return time.Duration(f * float64(time.Second)), nil
+		return d, nil
 	}
 	shellTimeout, err := parseSec("shell-timeout", 20)
 	if err != nil {
@@ -457,16 +458,21 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 			_, _ = fmt.Fprintf(stderr, "%s: status failed: %v\n", spec.Name, err)
 			return ExitError
 		}
-		if st == PowerOff {
+		switch st {
+		case PowerOff:
 			if !opts.Quiet {
 				_, _ = fmt.Fprintln(stdout, "Status: OFF")
 			}
 			return ExitStatusOff
+		case PowerOn:
+			if !opts.Quiet {
+				_, _ = fmt.Fprintln(stdout, "Status: ON")
+			}
+			return ExitOK
+		default:
+			_, _ = fmt.Fprintf(stderr, "%s: status failed: unknown power state %q\n", spec.Name, st)
+			return ExitError
 		}
-		if !opts.Quiet {
-			_, _ = fmt.Fprintln(stdout, "Status: ON")
-		}
-		return ExitOK
 	}
 
 	waitAndPoll := func(target PowerState) error {

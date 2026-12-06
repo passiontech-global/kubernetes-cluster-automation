@@ -78,6 +78,8 @@ func TestBootScopedLatches(t *testing.T) {
 		LatchFSReadonly,
 		LatchFilesystemReadonly,
 		LatchHostNetworkProblems,
+		LatchGPUHardwareError,
+		LatchGPURowRemapPending,
 	}
 	for _, name := range wantBootScoped {
 		if !got[name] {
@@ -87,7 +89,6 @@ func TestBootScopedLatches(t *testing.T) {
 	wantPersistent := []string{
 		LatchDiskPreFail,
 		LatchHardwareCorrupted,
-		LatchGPUHardwareError,
 		LatchNebulaCertExpiring,
 		LatchDiskBloat,
 	}

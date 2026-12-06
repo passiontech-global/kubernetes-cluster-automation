@@ -21,7 +21,6 @@ import (
 	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -122,7 +121,7 @@ func (c *k8sVersionSkewAPIGuardCheck) resolveHelmReleaseGVKs(ctx context.Context
 	}
 	raw := sec.Data["release"]
 	if len(raw) == 0 {
-		full, err := c.CS.CoreV1().Secrets(sec.Namespace).Get(ctx, sec.Name, metav1.GetOptions{})
+		full, err := c.GetSecret(ctx, sec.Namespace, sec.Name)
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Info("WARN: failed to fetch helm release secret — skipping",

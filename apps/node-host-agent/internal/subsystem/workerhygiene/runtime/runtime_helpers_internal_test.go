@@ -258,12 +258,12 @@ func TestSessionState(t *testing.T) {
 
 // --- coredump_gc.go / orphan_hostpath.go / unlinked_open_files.go ---
 
-func TestPodDeclaresEphemeralStorage(t *testing.T) {
-	if podDeclaresEphemeralStorage(nil) {
+func TestPodRegularContainerDeclaresEphemeralStorage(t *testing.T) {
+	if podRegularContainerDeclaresEphemeralStorage(nil) {
 		t.Fatal("nil pod must report false")
 	}
 	bare := &corev1.Pod{}
-	if podDeclaresEphemeralStorage(bare) {
+	if podRegularContainerDeclaresEphemeralStorage(bare) {
 		t.Fatal("no limits must report false")
 	}
 	limited := &corev1.Pod{Spec: corev1.PodSpec{
@@ -275,7 +275,7 @@ func TestPodDeclaresEphemeralStorage(t *testing.T) {
 			},
 		}},
 	}}
-	if !podDeclaresEphemeralStorage(limited) {
+	if !podRegularContainerDeclaresEphemeralStorage(limited) {
 		t.Fatal("container ephemeral-storage limit must report true")
 	}
 	initLimited := &corev1.Pod{Spec: corev1.PodSpec{
@@ -287,8 +287,8 @@ func TestPodDeclaresEphemeralStorage(t *testing.T) {
 			},
 		}},
 	}}
-	if !podDeclaresEphemeralStorage(initLimited) {
-		t.Fatal("init-container limit must report true")
+	if podRegularContainerDeclaresEphemeralStorage(initLimited) {
+		t.Fatal("init-container limit alone must report false")
 	}
 }
 

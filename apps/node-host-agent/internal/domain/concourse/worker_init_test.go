@@ -910,3 +910,23 @@ func TestWorkerInitReplacesNonDirPRAndDirMarkerAndDeletedExe(t *testing.T) {
 		t.Fatalf("resolveWrapperSource(deleted) = (%q, %v), want (/proc/self/exe, nil)", got, err)
 	}
 }
+
+func TestWorkerInitCacheDirContract(t *testing.T) {
+	if !slices.Contains(PersistentCacheDirs, "cas-pkgs") {
+		t.Fatal("cas-pkgs must be in PersistentCacheDirs")
+	}
+	if !slices.Contains(ScaffoldCacheDirs, "cas-pkgs") {
+		t.Fatal("cas-pkgs must be in ScaffoldCacheDirs")
+	}
+	for _, d := range []string{"build-app", "sarif", "ctrf"} {
+		if !slices.Contains(ScaffoldCacheDirs, d) {
+			t.Fatalf("%s must be in ScaffoldCacheDirs", d)
+		}
+		if slices.Contains(PersistentCacheDirs, d) {
+			t.Fatalf("%s must NOT be in PersistentCacheDirs (wiped on rotation)", d)
+		}
+	}
+	if slices.Contains(ScaffoldCacheDirs, "ytt") || slices.Contains(PersistentCacheDirs, "ytt") {
+		t.Fatal("dead ytt dir must be removed from ScaffoldCacheDirs and PersistentCacheDirs")
+	}
+}

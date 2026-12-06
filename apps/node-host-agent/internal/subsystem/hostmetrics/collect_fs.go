@@ -327,8 +327,18 @@ func (c *Collector) collectFilesystem(ch chan<- prometheus.Metric, sc scrapeCtx)
 func (c *Collector) updateFSReadonlyLatch(anyRO, probed bool) {
 	switch {
 	case anyRO:
-		c.state.Enter(latchdefs.LatchFilesystemReadonly,
-			"a probed mount reports ST_RDONLY")
+		wasActive := c.state.Exists(latchdefs.LatchFilesystemReadonly)
+		const msg = "a probed mount reports ST_RDONLY"
+		c.state.Enter(latchdefs.LatchFilesystemReadonly, msg)
+		if !wasActive && c.cfg.Escalate != nil {
+			c.cfg.Escalate.ReportLatch(
+				"hostmetrics",
+				"FilesystemReadOnly",
+				c.cfg.NodeName,
+				msg,
+				"Inspect dmesg/ext4/xfs I/O errors and remount or drain/replace affected storage.",
+			)
+		}
 	case probed:
 		c.state.Exit(latchdefs.LatchFilesystemReadonly, nil)
 	}

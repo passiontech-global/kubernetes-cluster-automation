@@ -597,3 +597,49 @@ func TestBugH9VeleroRestoreWarningEventNameTruncatedRFC1123(t *testing.T) {
 		}
 	}
 }
+
+func TestVeleroRestoreTargetHealthyOnlyWhenStuckCountZero(t *testing.T) {
+	testutil.CleanupMetric(t, metrics.VeleroRestoreStuck, "velero", "r-stuck")
+	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	r := veleroRestore("velero", "r-stuck", "InProgress", base.Add(-7*time.Hour), base.Add(-7*time.Hour))
+	srvOld := veleroServerPod("velero", "velero-old", base.Add(-24*time.Hour), true, true)
+	cs := kfake.NewSimpleClientset(srvOld)
+	testutil.EmulateEviction(cs)
+	dyn := newDynFake(r)
+	a := newVeleroAuditor(dyn, base)
+	a.cs = cs
+	a.queue = "velero-backup-auditor"
+
+	// Run 1: r-stuck is stuck -> bounces velero-old and records restoreTargetKey.
+	if err := a.auditRestores(ctx); err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if a.restoreTargetKey == "" {
+		t.Fatal("expected restoreTargetKey recorded after velero-server bounce")
+	}
+
+	// Replace with a young velero-server pod (pickWedgedVeleroServerPod returns nil),
+	// while r-stuck is STILL stuck (stuckCount == 1): MUST NOT call RecordTargetHealthy!
+	srvYoung := veleroServerPod("velero", "velero-young", base.Add(-time.Minute), true, true)
+	if _, err := cs.CoreV1().Pods("velero").Create(ctx, srvYoung, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.now = func() time.Time { return base.Add(time.Minute) }
+	if err := a.auditRestores(ctx); err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if a.restoreTargetKey == "" {
+		t.Fatal("restoreTargetKey cleared while stuckCount > 0 (target breaker would prematurely reset healthy)")
+	}
+
+	// Restore completes -> stuckCount == 0 clears restoreTargetKey and calls RecordTargetHealthy.
+	_ = unstructured.SetNestedField(r.Object, "Completed", "status", "phase")
+	_ = dyn.Tracker().Update(veleroRestoreGVR, r, "velero")
+	if err := a.auditRestores(ctx); err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if a.restoreTargetKey != "" {
+		t.Fatalf("restoreTargetKey = %q after stuckCount == 0, want empty", a.restoreTargetKey)
+	}
+}

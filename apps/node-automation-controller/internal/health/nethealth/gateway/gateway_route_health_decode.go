@@ -56,10 +56,11 @@ type gatewayRouteCensus struct {
 	// census-level inconclusive, so later backend refs in the same
 	// sweep share it instead of re-listing (and re-IncError'ing)
 	// per ref.
-	esTried   bool
-	esErr     bool
-	workloads map[string][]routeWorkload
-	wlLoaded  map[string]bool
+	esTried      bool
+	esErr        bool
+	workloads    map[string][]routeWorkload
+	wlLoaded     map[string]bool
+	wlAllIndexed bool
 	// grants/grantsTried/grantsErr lazily load the ReferenceGrant
 	// census on the first cross-namespace backendRef — decoded
 	// from/to entries, a load attempted flag so one error does not

@@ -49,11 +49,12 @@ type postgresWALArchiveGuardCheck struct {
 	// emittedCNPG is the cnpg-health cnpg_cluster_unhealthy ledger —
 	// a cluster that recovers its phase/quorum/archiving loses the
 	// series via DeleteLabelValues.
-	emitted       state.GaugeLedger[string]
-	emittedSlot   state.GaugeLedger[string]
-	emittedCNPG   state.GaugeLedger[string]
-	emittedXID    state.GaugeLedger[string]
-	emittedIdleTx state.GaugeLedger[string]
+	emitted            state.GaugeLedger[string]
+	emittedSlot        state.GaugeLedger[string]
+	emittedCNPG        state.GaugeLedger[string]
+	emittedCNPGPosture state.GaugeLedger[string]
+	emittedXID         state.GaugeLedger[string]
+	emittedIdleTx      state.GaugeLedger[string]
 
 	eventCooldown state.CooldownSet
 
@@ -191,6 +192,12 @@ var (
 		Help: "1 while a CloudNativePG cluster is stuck mid-failover, under-replicated, or has continuous archiving disabled.",
 	}, []string{"namespace", "name", "reason"})
 
+	// G1 — CNPG Cluster missing/unbounded max_slot_wal_keep_size posture risk.
+	cnpgMaxSlotWALKeepSizePostureGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_cnpg_max_slot_wal_keep_size_risk",
+		Help: "1 while a CloudNativePG Cluster lacks spec.postgresql.parameters.max_slot_wal_keep_size or sets -1.",
+	}, []string{"namespace", "name", "reason"})
+
 	// W10-10 — Postgres XID wraparound pressure (warning >1.2e9, critical >1.5e9).
 	postgresXIDPressureGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_postgres_xid_pressure",
@@ -209,6 +216,7 @@ func init() {
 		postgresWALUnhealthyGauge,
 		postgresInactiveSlotWALGauge,
 		cnpgClusterUnhealthyGauge,
+		cnpgMaxSlotWALKeepSizePostureGauge,
 		postgresXIDPressureGauge,
 		postgresIdleInTxLongGauge)
 }
@@ -380,7 +388,7 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 	// phase, a ready<count shortfall or disabled continuous archiving
 	// ride their own gauge — the WAL signatures above say the
 	// archiver is sick, these say the cluster underneath is.
-	p.checkCNPGClusterHealth(ctx, log, &rep, cnpgClusters, now)
+	p.checkCNPGClusterHealth(ctx, log, &rep, cnpgClusters, s.cnpgForbidden, now)
 
 	for k, f := range s.findings {
 		rep.Emit(postgresWALUnhealthyGauge, k,

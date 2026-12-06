@@ -8,13 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/feeder"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // --- Guard d: feeder + remediate ---
@@ -688,4 +691,99 @@ func TestRemediateG4AndG4bUseHubPeerAPIWithoutPeerFile(t *testing.T) {
 			t.Fatalf("G4b hold did not engage without peer file:\n%s", e.LogLines())
 		}
 	})
+
+	t.Run("G4b_recheck_uses_HubPeerAPI_when_peer_file_absent", func(t *testing.T) {
+		e := fixture(t)
+		_ = os.Remove(e.H.Cfg.Feeder.RemediatePeerFile)
+		e.H.Cfg.Hub.SelfAPI = "https://10.0.0.9:6443"
+		e.H.Cfg.Hub.PeerAPI = "10.0.0.2:6443"
+		var peerMu sync.Mutex
+		peerAlive := false
+		e.H.Cfg.ProbeFn = func(_ context.Context, url string) bool {
+			peerMu.Lock()
+			defer peerMu.Unlock()
+			if url == "https://10.0.0.2:6443/readyz" {
+				return peerAlive
+			}
+			return false
+		}
+		e.H.Cfg.SleepFn = func(d time.Duration) {
+			if d >= 30*time.Second {
+				peerMu.Lock()
+				peerAlive = true
+				peerMu.Unlock()
+			}
+		}
+		e.SetActive("k0scontroller.service", "active")
+		e.SetUnitStart("k0scontroller.service", time.Hour)
+
+		e.H.Feeder().RunRemediate(context.Background())
+		if e.RstN() != 1 {
+			t.Fatalf("restarts=%d want 1", e.RstN())
+		}
+		if e.CountLogLines("G4b recheck: peer https://10.0.0.2:6443/readyz recovered during the hold") == 0 {
+			t.Fatalf("G4b recheck Hub.PeerAPI fallback not logged:\n%s", e.LogLines())
+		}
+	})
+}
+
+func TestRefreshWatchdogConfAndRunRemediateConcurrent(t *testing.T) {
+	e := fixture(t)
+	_ = os.Remove(e.H.Cfg.Feeder.RemediatePeerFile)
+	confPath := filepath.Join(t.TempDir(), "node-watchdog.conf")
+	if err := fsx.WriteFileAtomic(confPath, "API_SELF=10.0.0.9:6443\nAPI_PEER=10.0.0.2:6443\n"); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.WatchdogSrc = watchdogconf.NewReloader(confPath, nil)
+	e.H.RefreshWatchdogConf()
+	e.H.Cfg.SleepFn = func(time.Duration) {}
+	var mu sync.Mutex
+	seenURLs := map[string]bool{}
+	e.H.Cfg.ProbeFn = func(_ context.Context, url string) bool {
+		mu.Lock()
+		seenURLs[url] = true
+		mu.Unlock()
+		return false
+	}
+	e.H.Cfg.PgWireFn = func(context.Context, string) bool { return true }
+	e.SetActive("k0scontroller.service", "active")
+	e.SetUnitStart("k0scontroller.service", time.Hour)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			peer := "10.0.0.2:6443"
+			if i%2 == 1 {
+				peer = "10.0.0.3:6443"
+			}
+			_ = fsx.WriteFileAtomic(confPath, "API_SELF=10.0.0.9:6443\nAPI_PEER="+peer+"\n")
+			e.H.RefreshWatchdogConf()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 500 {
+			e.H.Feeder().RunRemediate(context.Background())
+			mu.Lock()
+			both := seenURLs["https://10.0.0.2:6443/readyz"] && seenURLs["https://10.0.0.3:6443/readyz"]
+			mu.Unlock()
+			if both {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(stop)
+	}()
+	wg.Wait()
+	if !seenURLs["https://10.0.0.2:6443/readyz"] || !seenURLs["https://10.0.0.3:6443/readyz"] {
+		t.Fatalf("RunRemediate did not observe both peer URLs concurrently: %v", seenURLs)
+	}
 }

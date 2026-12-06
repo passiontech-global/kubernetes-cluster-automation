@@ -111,6 +111,7 @@ type NetHealth struct {
 	ctStatSeen   bool
 	ctInsertPrev uint64
 	ctInsertSeen bool
+	ctCycle      *conntrackCycleCache
 
 	// Wave-9 #1B: dead-pod UDP conntrack DNAT consecutive-cycle streaks
 	// and remembered pod IPs (for pods already deleted from apiserver).

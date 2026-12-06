@@ -6,13 +6,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdepstest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/storelocal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- kine-storage: checkKineStorageHealth ---
@@ -39,29 +46,24 @@ func setupKineStore(t *testing.T, e *env, dbSize, walSize int64) *int {
 	}
 	e.H.Cfg.K0sDir = k0s
 
-	oldMin := storelocal.WALCheckpointMinBytes
-	storelocal.WALCheckpointMinBytes = 100
-	t.Cleanup(func() { storelocal.WALCheckpointMinBytes = oldMin })
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.WALCheckpointMinBytes = 100
 	e.H.Cfg.TextfileDir = filepath.Join(root, "textfile")
 
 	calls := new(int)
-	oldFn := storelocal.CheckpointFn
-	storelocal.CheckpointFn = func(_ context.Context, dbPath string) error {
+	sc.CheckpointFn = func(_ context.Context, dbPath string) error {
 		*calls++
 		if dbPath != filepath.Join(dbDir, "state.db") {
 			t.Errorf("checkpoint db path %q", dbPath)
 		}
 		return nil
 	}
-	t.Cleanup(func() { storelocal.CheckpointFn = oldFn })
 	// Hermetic by default: the real sqlite3 CLI recovers (and can
 	// zero) a bogus state.db-wal, which would corrupt the fixture
 	// sizes across runs. Tests that exercise the scan override it.
-	oldLO := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
+	sc.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
 		return nil, nil
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldLO })
 	return calls
 }
 
@@ -114,12 +116,11 @@ func TestKineStorageHealthSmallWALNoCheckpoint(t *testing.T) {
 func TestKineStorageHealthNoSQLite3KeepsCooldown(t *testing.T) {
 	e := fixture(t)
 	calls := setupKineStore(t, e, 50, 200)
-	oldFn := storelocal.CheckpointFn
-	storelocal.CheckpointFn = func(context.Context, string) error {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.CheckpointFn = func(context.Context, string) error {
 		*calls++
 		return storelocal.ErrNoSQLite3
 	}
-	defer func() { storelocal.CheckpointFn = oldFn }()
 
 	cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage).Run(context.Background())
 	cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage).Run(context.Background())
@@ -180,8 +181,8 @@ func TestKineStorageLargeObjectScan(t *testing.T) {
 	e := fixture(t)
 	setupKineStore(t, e, 50, 50) // small WAL — only the object scan runs
 	calls := new(int)
-	oldFn := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(_ context.Context, dbPath string) ([]storelocal.KineLargeObject, error) {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.LargeObjectsFn = func(_ context.Context, dbPath string) ([]storelocal.KineLargeObject, error) {
 		*calls++
 		if want := filepath.Join(e.H.Cfg.K0sDir, "db", "state.db"); dbPath != want {
 			t.Errorf("large-object db path %q want %q", dbPath, want)
@@ -191,7 +192,6 @@ func TestKineStorageLargeObjectScan(t *testing.T) {
 			{Name: "/registry/configmaps/default/small", Bytes: 100},
 		}, nil
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldFn })
 
 	runStorage(t, e)
 	if *calls != 1 {
@@ -235,12 +235,11 @@ func TestKineStorageLargeObjectScanNoSQLite3KeepsCooldown(t *testing.T) {
 	e := fixture(t)
 	setupKineStore(t, e, 50, 50)
 	calls := new(int)
-	oldFn := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
 		*calls++
 		return nil, storelocal.ErrNoSQLite3
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldFn })
 
 	runStorage(t, e)
 	runStorage(t, e)
@@ -255,12 +254,11 @@ func TestKineStorageLargeObjectScanFailureSpendsCooldown(t *testing.T) {
 	e := fixture(t)
 	setupKineStore(t, e, 50, 50)
 	calls := new(int)
-	oldFn := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
 		*calls++
 		return nil, errors.New("disk I/O error")
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldFn })
 
 	runStorage(t, e)
 	if !strings.Contains(readWatchdogLog(t, e), "kine large-object scan failed") {
@@ -277,11 +275,10 @@ func TestKineStorageLargeObjectScanFailureSpendsCooldown(t *testing.T) {
 func TestKineStorageLargeObjectGaugeAbsentUntilScanned(t *testing.T) {
 	e := fixture(t)
 	setupKineStore(t, e, 50, 50)
-	oldFn := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
 		return nil, storelocal.ErrNoSQLite3
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldFn })
 
 	runStorage(t, e)
 	prom := readProm(t, e)
@@ -298,12 +295,11 @@ func TestKineStorageLargeObjectGaugeAbsentUntilScanned(t *testing.T) {
 func TestKineStorageCheckpointFailureSpendsCooldown(t *testing.T) {
 	e := fixture(t)
 	calls := setupKineStore(t, e, 50, 200) // wal 200 > 100 threshold
-	oldFn := storelocal.CheckpointFn
-	storelocal.CheckpointFn = func(context.Context, string) error {
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
+	sc.CheckpointFn = func(context.Context, string) error {
 		*calls++
 		return errors.New("disk full")
 	}
-	t.Cleanup(func() { storelocal.CheckpointFn = oldFn })
 
 	runStorage(t, e)
 	if *calls != 1 {
@@ -335,20 +331,17 @@ func TestKineStorageNonSQLiteStoreDir(t *testing.T) {
 
 	e.H.Cfg.TextfileDir = filepath.Join(root, "textfile")
 
+	sc := cdepstest.Check[*storelocal.StorageCheck](e.H, cdeps.CheckKineStorage)
 	cpCalls := new(int)
-	oldCP := storelocal.CheckpointFn
-	storelocal.CheckpointFn = func(context.Context, string) error {
+	sc.CheckpointFn = func(context.Context, string) error {
 		*cpCalls++
 		return nil
 	}
-	t.Cleanup(func() { storelocal.CheckpointFn = oldCP })
 	loCalls := new(int)
-	oldLO := storelocal.LargeObjectsFn
-	storelocal.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
+	sc.LargeObjectsFn = func(context.Context, string) ([]storelocal.KineLargeObject, error) {
 		*loCalls++
 		return nil, nil
 	}
-	t.Cleanup(func() { storelocal.LargeObjectsFn = oldLO })
 
 	runStorage(t, e)
 	prom := readProm(t, e)
@@ -374,5 +367,80 @@ func writeTreeFile(t *testing.T, path string, n int) {
 	}
 	if err := os.WriteFile(path, make([]byte, n), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKineStorageHealthHoldLocalAction(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		annos    map[string]string
+		taints   []string
+		getErr   error
+		wantHold bool
+	}{
+		{
+			name:     "maintenance_anno_holds_without_spending_cooldown",
+			annos:    map[string]string{nodecond.AnnoClusterMaintenanceUntil: "2099-01-01T00:00:00Z"},
+			wantHold: true,
+		},
+		{
+			name:     "kured_taint_holds",
+			taints:   []string{nodecond.KuredRebootTaintKey},
+			wantHold: true,
+		},
+		{
+			name:     "coord_error_fails_closed",
+			getErr:   errors.New("apiserver unreachable"),
+			wantHold: true,
+		},
+		{
+			name:     "not_found_standalone_fails_open",
+			getErr:   apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "ctrl-1"),
+			wantHold: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			calls := setupKineStore(t, e, 50, 200)
+			var cleared atomic.Bool
+			e.H.Cfg.Coord = &nodecoord.Coord{
+				Now: func() time.Time { return e.Now },
+				GetNode: func(context.Context) (map[string]string, []string, error) {
+					if cleared.Load() {
+						return nil, nil, nil
+					}
+					return tc.annos, tc.taints, tc.getErr
+				},
+			}
+
+			runStorage(t, e)
+			// Textfile metrics must still be emitted even while held.
+			prom := readProm(t, e)
+			if !strings.Contains(prom, "node_agent_kine_wal_bytes 200") {
+				t.Fatalf("textfile missing wal bytes while held:\n%s", prom)
+			}
+			if tc.wantHold {
+				if *calls != 0 {
+					t.Fatalf("wal_checkpoint ran under HoldLocalAction: calls=%d", *calls)
+				}
+				if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateKineCheckpoint)); got != 0 {
+					t.Fatalf("FileRateKineCheckpoint spent while held: %d", got)
+				}
+				if got := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckKineStorage, "maint_hold")); got != 1 {
+					t.Fatalf("actions{maint_hold}=%v want 1", got)
+				}
+				if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckKineStorage, "maint_hold")); got != 1 {
+					t.Fatalf("cycles{maint_hold}=%v want 1", got)
+				}
+				cleared.Store(true)
+				e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
+				runStorage(t, e)
+				if *calls != 1 {
+					t.Fatalf("wal_checkpoint did not run after hold cleared: calls=%d", *calls)
+				}
+			} else if *calls != 1 {
+				t.Fatalf("wal_checkpoint should fail open on 404, calls=%d", *calls)
+			}
+		})
 	}
 }

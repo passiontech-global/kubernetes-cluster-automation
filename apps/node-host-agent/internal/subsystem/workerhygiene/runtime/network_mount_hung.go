@@ -121,8 +121,20 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	outcomes := make([]mountProbeOutcome, len(targets))
 	anyInconclusive := false
+	var prePIDs map[int]leakedPID
+	getPrePIDs := func() map[int]leakedPID {
+		if prePIDs == nil {
+			prePIDs = snapshotProbePIDs(c.d.Proc)
+		}
+		return prePIDs
+	}
 	for i, target := range targets {
-		outcomes[i] = c.probeMount(ctx, target.Mountpoint)
+		outcomes[i] = c.probeMount(ctx, target.Mountpoint, getPrePIDs)
+		if outcomes[i] == mountProbeHung {
+			// Force a fresh /proc baseline for subsequent mounts so any child PID
+			// leaked by this hung mount cannot be attributed to later targets.
+			prePIDs = nil
+		}
 		if outcomes[i] == mountProbeInconclusive {
 			anyInconclusive = true
 		}
@@ -283,7 +295,7 @@ func findNewProbePIDs(fs procfs.FS, pre map[int]leakedPID) []leakedPID {
 	return leaked
 }
 
-func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mountProbeOutcome {
+func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string, getPrePIDs func() map[int]leakedPID) mountProbeOutcome {
 	c.mu.Lock()
 	if c.inflight == nil {
 		c.inflight = make(map[string]*mountProbeFlight)
@@ -303,7 +315,12 @@ func (c *NetworkMountHungCheck) probeMount(ctx context.Context, mp string) mount
 	c.inflight[mp] = f
 	c.mu.Unlock()
 
-	prePIDs := snapshotProbePIDs(c.d.Proc)
+	var prePIDs map[int]leakedPID
+	if getPrePIDs != nil {
+		prePIDs = getPrePIDs()
+	} else {
+		prePIDs = snapshotProbePIDs(c.d.Proc)
+	}
 	timeout := c.ProbeTimeout
 	if timeout <= 0 {
 		timeout = defaultMountProbeTimeout

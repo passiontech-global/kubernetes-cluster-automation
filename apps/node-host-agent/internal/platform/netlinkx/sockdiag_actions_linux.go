@@ -122,14 +122,17 @@ func destroyByState(pid int, state uint8, minRetrans uint8,
 
 	var matches []sockMatch
 	stateMask := uint32(1) << state
+	seq := uint32(0)
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		if err := unix.Sendto(fd, diagRequest(1, family, stateMask, nil,
+		seq++
+		dumpSeq := seq
+		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return 0, fmt.Errorf("sock_diag send %d: %w", family, err)
 		}
 		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return collectStateSockets(b, family, state, &matches)
+			return collectStateSocketsWithSeq(b, dumpSeq, family, state, &matches)
 		}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue
@@ -142,13 +145,14 @@ func destroyByState(pid int, state uint8, minRetrans uint8,
 	// at maxKills per call so one cycle cannot storm the kernel.
 	killed := 0
 	for i, m := range wedgedSynSent(matches, minRetrans, maxKills) {
-		req := diagRequest(uint32(100+i), m.family, 0xFFF, &m.id,
+		seq := uint32(100 + i)
+		req := diagRequest(seq, m.family, 0xFFF, &m.id,
 			unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
 		if err := unix.Sendto(fd, req, 0, sa); err != nil {
 			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
 		}
 		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStep(&destroyed)); err != nil {
+		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStepWithSeq(seq, &destroyed)); err != nil {
 			return killed, err
 		}
 		if destroyed {
@@ -180,7 +184,12 @@ func wedgedSynSent(matches []sockMatch, minRetrans uint8,
 // belt-and-suspenders recheck). done=true on NLMSG_DONE.
 func collectStateSockets(buf []byte, family uint8, state uint8,
 	matches *[]sockMatch) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+	return collectStateSocketsWithSeq(buf, 0, family, state, matches)
+}
+
+func collectStateSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, state uint8,
+	matches *[]sockMatch) (bool, error) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		if len(payload) < 4+sockidLen {
 			return
 		}
@@ -201,18 +210,18 @@ func collectStateSockets(buf []byte, family uint8, state uint8,
 // destroyListeners runs the dump+destroy sequence inside the
 // caller's (already-scoped) netns.
 func destroyListeners(port uint16) (int, error) {
-	return destroyPortSockets(1<<tcpStateListen, func(b []byte, family uint8, matches *[]sockMatch) (bool, error) {
-		return collectPortListeners(b, family, port, matches)
+	return destroyPortSockets(1<<tcpStateListen, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
+		return collectPortSocketsWithSeq(b, expectedSeq, family, 1<<tcpStateListen, port, matches)
 	})
 }
 
 func destroyConnectedBySport(sport uint16) (int, error) {
-	return destroyPortSockets(connectedTCPStateMask, func(b []byte, family uint8, matches *[]sockMatch) (bool, error) {
-		return collectPortConnected(b, family, sport, matches)
+	return destroyPortSockets(connectedTCPStateMask, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
+		return collectPortSocketsWithSeq(b, expectedSeq, family, connectedTCPStateMask, sport, matches)
 	})
 }
 
-func destroyPortSockets(stateMask uint32, collect func([]byte, uint8, *[]sockMatch) (bool, error)) (int, error) {
+func destroyPortSockets(stateMask uint32, collect func([]byte, uint32, uint8, *[]sockMatch) (bool, error)) (int, error) {
 	fd, err := diagSock()
 	if err != nil {
 		return 0, err
@@ -225,14 +234,17 @@ func destroyPortSockets(stateMask uint32, collect func([]byte, uint8, *[]sockMat
 	buf := *bufp
 
 	var matches []sockMatch
+	seq := uint32(0)
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		if err := unix.Sendto(fd, diagRequest(1, family, stateMask, nil,
+		seq++
+		dumpSeq := seq
+		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return 0, fmt.Errorf("sock_diag send %d: %w", family, err)
 		}
 		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return collect(b, family, &matches)
+			return collect(b, dumpSeq, family, &matches)
 		}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — nothing v6 to kill
@@ -243,13 +255,14 @@ func destroyPortSockets(stateMask uint32, collect func([]byte, uint8, *[]sockMat
 
 	killed := 0
 	for i, m := range matches {
-		req := diagRequest(uint32(100+i), m.family, 0xFFF, &m.id,
+		seq := uint32(100 + i)
+		req := diagRequest(seq, m.family, 0xFFF, &m.id,
 			unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
 		if err := unix.Sendto(fd, req, 0, sa); err != nil {
 			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
 		}
 		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStep(&destroyed)); err != nil {
+		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStepWithSeq(seq, &destroyed)); err != nil {
 			return killed, err
 		}
 		if destroyed {
@@ -262,7 +275,11 @@ func destroyPortSockets(stateMask uint32, collect func([]byte, uint8, *[]sockMat
 // collectPortSockets folds one recv batch of the dump into matches
 // for sockets whose idiag_state passes stateMask and idiag_sport equals port.
 func collectPortSockets(buf []byte, family uint8, stateMask uint32, port uint16, matches *[]sockMatch) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+	return collectPortSocketsWithSeq(buf, 0, family, stateMask, port, matches)
+}
+
+func collectPortSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, stateMask uint32, port uint16, matches *[]sockMatch) (bool, error) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		if len(payload) < 4+sockidLen {
 			return
 		}
@@ -291,11 +308,16 @@ func collectPortConnected(buf []byte, family uint8, sport uint16, matches *[]soc
 	return collectPortSockets(buf, family, connectedTCPStateMask, sport, matches)
 }
 
-// diagAckStep builds a diagRecvLoop callback that continues until an
-// actual NLMSG_ERROR (including ENOENT) or NLMSG_DONE ACK is parsed.
+// diagAckStep keeps seq-wildcard behavior for unit tests over raw byte fixtures.
 func diagAckStep(destroyed *bool) func([]byte) (bool, error) {
+	return diagAckStepWithSeq(0, destroyed)
+}
+
+// diagAckStepWithSeq builds a diagRecvLoop callback that verifies msgSeq == expectedSeq
+// when expectedSeq != 0 and continues until NLMSG_ERROR (including ENOENT) or NLMSG_DONE.
+func diagAckStepWithSeq(expectedSeq uint32, destroyed *bool) func([]byte) (bool, error) {
 	return func(b []byte) (bool, error) {
-		d, done, derr := parseDiagAckDone(b)
+		d, done, derr := parseDiagAckDoneWithSeq(b, expectedSeq)
 		if derr != nil {
 			return true, derr
 		}
@@ -314,12 +336,12 @@ func diagAckStep(destroyed *bool) func([]byte) (bool, error) {
 // already-vanished socket in killed++. Anything else (ACK, DONE)
 // reports destroyed=done, err=nil.
 func parseDiagAck(buf []byte) (destroyed bool, err error) {
-	destroyed, _, err = parseDiagAckDone(buf)
+	destroyed, _, err = parseDiagAckDoneWithSeq(buf, 0)
 	return destroyed, err
 }
 
-func parseDiagAckDone(buf []byte) (destroyed bool, done bool, err error) {
-	_, done, err = walkNLMsgs(buf, true, nil)
+func parseDiagAckDoneWithSeq(buf []byte, expectedSeq uint32) (destroyed bool, done bool, err error) {
+	_, done, err = walkNLMsgs(buf, expectedSeq, true, nil)
 	if errors.Is(err, unix.ENOENT) {
 		return false, true, nil
 	}
@@ -373,10 +395,11 @@ func listenAddrsDump(out map[string]struct{}) error {
 			return fmt.Errorf("sock_diag send %d/%d: %w",
 				spec.family, spec.proto, err)
 		}
+		dumpSeq := seq
 		if err := diagRecvLoop(fd, buf,
 			fmt.Sprintf("sock_diag recv %d/%d", spec.family, spec.proto),
 			func(b []byte) (bool, error) {
-				return parseListenAddrs(b, spec.proto, out)
+				return parseListenAddrs(b, dumpSeq, spec.proto, out)
 			}); err != nil {
 			if spec.family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — not an error
@@ -390,9 +413,9 @@ func listenAddrsDump(out map[string]struct{}) error {
 // parseListenAddrs folds one dump batch into out — TCP rows only
 // in TCP_LISTEN, UDP rows any state with a bound local port —
 // and returns the terminating dump seq like parseDiagCensus.
-func parseListenAddrs(buf []byte, proto uint8,
+func parseListenAddrs(buf []byte, expectedSeq uint32, proto uint8,
 	out map[string]struct{}) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		if len(payload) < diagMsg {
 			return
 		}

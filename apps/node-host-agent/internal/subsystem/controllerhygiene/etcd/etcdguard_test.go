@@ -18,17 +18,21 @@ import (
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/etcdmaint"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/eventpurge"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/etcd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- Guard e: etcdguard (embedded-etcd quota self-defence) ---
@@ -1896,6 +1900,251 @@ func TestEtcdGuardHADefragLeaseRenewalOwnershipLossAndCleanStop(t *testing.T) {
 		}
 		if !released.Load() {
 			t.Fatal("releaseDefragLease update never ran")
+		}
+	})
+
+	t.Run("renewal_failure_past_ttl_margin_cancels_gctx_with_fake_clock", func(t *testing.T) {
+		e := fixture(t)
+		cs := fake.NewClientset()
+		var clockMu sync.Mutex
+		now := e.Now
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advanceClock := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		g := &etcdGuardFake{
+			status:  haStatusJSON(202, 101, 824<<20, 197<<20),
+			members: ha3MembersJSON,
+			health:  ha3HealthyJSON,
+		}
+		e.wireEtcdGuard(t, g)
+		e.H.Cfg.Clock.Set(getNow)
+		e.H.Cfg.NodeName = "ctrl-2"
+		e.H.Cfg.KubeClient = cs
+		e.H.Cfg.EtcdGuard.DefragLeaseRenewInterval = 5 * time.Millisecond
+
+		var failRenew atomic.Bool
+		renewAttemptCh := make(chan bool, 64)
+		cs.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ua := action.(k8stesting.UpdateAction)
+			l := ua.GetObject().(*coordinationv1.Lease)
+			if ptr.Deref(l.Spec.HolderIdentity, "") == "ctrl-2" &&
+				l.Annotations["node-host-agent/defrag-state"] == "active" {
+				if failRenew.Load() {
+					select {
+					case renewAttemptCh <- false:
+					default:
+					}
+					return true, nil, errors.New("apiserver unreachable")
+				}
+				select {
+				case renewAttemptCh <- true:
+				default:
+				}
+			}
+			return false, nil, nil
+		})
+
+		waitAttempt := func(wantOK bool) error {
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ok := <-renewAttemptCh:
+					if ok == wantOK {
+						return nil
+					}
+				case <-deadline:
+					return fmt.Errorf("timed out waiting for renew attempt ok=%v", wantOK)
+				}
+			}
+		}
+
+		var rescueCtxErr error
+		e.H.Cfg.EtcdRescueFn = func(ctx context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+			g.rescues = append(g.rescues, cfg)
+			// 1. Transient failure within TTL margin (+2m) must NOT cancel gctx.
+			failRenew.Store(true)
+			advanceClock(2 * time.Minute)
+			if err := waitAttempt(false); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("cancelled prematurely on transient failure at +2m: %w", ctx.Err())
+			}
+
+			// 2. Successful renewal at +3m resets lastRenewOK.
+			advanceClock(time.Minute)
+			failRenew.Store(false)
+			if err := waitAttempt(true); err != nil {
+				return err
+			}
+
+			// 3. Subsequent failure at +6m (3m since +3m OK) still within margin -> keep running.
+			failRenew.Store(true)
+			advanceClock(3 * time.Minute)
+			if err := waitAttempt(false); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("cancelled prematurely at +6m (3m since +3m OK): %w", ctx.Err())
+			}
+
+			// 4. Advance +2m (5m since +3m OK >= TTL - interval) and fail -> gcancel() fires.
+			advanceClock(2 * time.Minute)
+			select {
+			case <-ctx.Done():
+				rescueCtxErr = ctx.Err()
+				return rescueCtxErr
+			case <-time.After(2 * time.Second):
+				return errors.New("timed out waiting for gcancel after renewal failure exceeded TTL margin")
+			}
+		}
+
+		e.H.Cycle(context.Background())
+		if !errors.Is(rescueCtxErr, context.Canceled) {
+			t.Fatalf("rescueCtxErr=%v want context.Canceled", rescueCtxErr)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "remediate_error")); got != 1 {
+			t.Fatalf("cycles{remediate_error}=%v want 1", got)
+		}
+	})
+}
+
+func TestEtcdGuardMaintenanceHold(t *testing.T) {
+	t.Run("emergency_rescue_held_by_HoldEmergencyHeal_and_fails_open_on_coord_err", func(t *testing.T) {
+		e := fixture(t)
+		var mode atomic.Int32 // 0 = active maint, 1 = coord error, 2 = cleared
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				switch mode.Load() {
+				case 0:
+					return map[string]string{nodecond.AnnoClusterMaintenanceUntil: "2099-01-01T00:00:00Z"}, nil, nil
+				case 1:
+					return nil, nil, errors.New("apiserver down")
+				default:
+					return nil, nil, nil
+				}
+			},
+		}
+		g := &etcdGuardFake{
+			status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			alarms: "memberID:1 alarm:NOSPACE\n",
+		}
+		e.wireEtcdGuard(t, g)
+
+		// Active maintenance holds emergency rescue without spending cooldown.
+		e.H.Cycle(context.Background())
+		if g.purges != 0 || len(g.rescues) != 0 {
+			t.Fatalf("emergency rescue ran during maintenance: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+		if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); got != 0 {
+			t.Fatalf("FileRateEtcdGuard spent while held: %d", got)
+		}
+		if got := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckEtcd, "maint_hold")); got != 1 {
+			t.Fatalf("actions{maint_hold}=%v want 1", got)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "maint_hold")); got != 1 {
+			t.Fatalf("cycles{maint_hold}=%v want 1", got)
+		}
+
+		// Maintenance cleared -> advance past Coord CacheTTL -> emergency rescue proceeds.
+		mode.Store(2)
+		e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
+		e.H.Cycle(context.Background())
+		if g.purges != 1 || len(g.rescues) != 1 {
+			t.Fatalf("emergency rescue did not run after maintenance cleared: purges=%d rescues=%d", g.purges, len(g.rescues))
+		}
+
+		// Transient Coord error with no cached window -> HoldEmergencyHeal fails OPEN.
+		e2 := fixture(t)
+		e2.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e2.Now },
+			GetNode: func(context.Context) (map[string]string, []string, error) {
+				return nil, nil, errors.New("apiserver unreachable")
+			},
+		}
+		g2 := &etcdGuardFake{
+			status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+			alarms: "memberID:1 alarm:NOSPACE\n",
+		}
+		e2.wireEtcdGuard(t, g2)
+		e2.H.Cycle(context.Background())
+		if g2.purges != 1 || len(g2.rescues) != 1 {
+			t.Fatalf("HoldEmergencyHeal failed closed on Coord error: purges=%d rescues=%d", g2.purges, len(g2.rescues))
+		}
+	})
+
+	t.Run("proactive_frag_defrag_gated_by_HoldLocalAction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			getErr   error
+			annos    map[string]string
+			wantHold bool
+		}{
+			{
+				name:     "active_maintenance_holds",
+				annos:    map[string]string{nodecond.AnnoClusterMaintenanceUntil: "2099-01-01T00:00:00Z"},
+				wantHold: true,
+			},
+			{
+				name:     "transient_coord_error_fails_closed",
+				getErr:   errors.New("apiserver unreachable"),
+				wantHold: true,
+			},
+			{
+				name:     "not_found_standalone_fails_open",
+				getErr:   apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "ctrl-1"),
+				wantHold: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := fixture(t)
+				var cleared atomic.Bool
+				e.H.Cfg.Coord = &nodecoord.Coord{
+					Now: func() time.Time { return e.Now },
+					GetNode: func(context.Context) (map[string]string, []string, error) {
+						if cleared.Load() {
+							return nil, nil, nil
+						}
+						return tc.annos, nil, tc.getErr
+					},
+				}
+				g := &etcdGuardFake{
+					status: etcdStatusJSON(824<<20, 197<<20), // 824 MiB, ~76% unused -> triggers proactive frag defrag
+				}
+				e.wireEtcdGuard(t, g)
+				e.H.Cycle(context.Background())
+				if tc.wantHold {
+					if len(g.rescues) != 0 {
+						t.Fatalf("proactive frag defrag ran while held: rescues=%d", len(g.rescues))
+					}
+					if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdFragDefrag)); got != 0 {
+						t.Fatalf("FileRateEtcdFragDefrag spent while held: %d", got)
+					}
+					if got := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckEtcd, "frag_maint_hold")); got != 1 {
+						t.Fatalf("actions{frag_maint_hold}=%v want 1", got)
+					}
+					if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "maint_hold")); got != 1 {
+						t.Fatalf("cycles{maint_hold}=%v want 1", got)
+					}
+					cleared.Store(true)
+					e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
+					e.H.Cycle(context.Background())
+					if len(g.rescues) != 1 {
+						t.Fatalf("proactive frag defrag did not run after hold cleared: rescues=%d", len(g.rescues))
+					}
+				} else if len(g.rescues) != 1 {
+					t.Fatalf("expected proactive frag defrag to fail open on 404, rescues=%d", len(g.rescues))
+				}
+			})
 		}
 	})
 }

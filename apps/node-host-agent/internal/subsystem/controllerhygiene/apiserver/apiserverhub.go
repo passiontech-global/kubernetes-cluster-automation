@@ -361,8 +361,16 @@ func (c *HubCheck) deadFallback(ctx context.Context) {
 		c.d.Cfg.SleepFn(3 * time.Second)
 		if !c.d.Cfg.PgWireFn(ctx, c.d.Cfg.Hub.KineDBProbe) {
 			c.d.State.ResetCounter(cdeps.FileCtrDead)
-			c.d.State.Enter(cdeps.StateKineUnreachable,
-				c.d.Cfg.Hub.KineDBProbe+" pg-wire fail")
+			wasUnreachable := c.d.State.Exists(cdeps.StateKineUnreachable)
+			reason := c.d.Cfg.Hub.KineDBProbe + " pg-wire fail"
+			c.d.State.Enter(cdeps.StateKineUnreachable, reason)
+			if !wasUnreachable {
+				c.d.EscalateLatch(
+					"KineDBUnhealthy",
+					"kine-backend-unreachable: "+reason,
+					"Check PgBouncer and PostgreSQL health on the Kine datastore VM.",
+				)
+			}
 			c.d.State.SuspectLog(cdeps.StateKineUnreachable, fmt.Sprintf(
 				"suspect: kine-backend-unreachable %s — apiserver fail is a consequence of DB/pgbouncer, restarting the controller is useless",
 				c.d.Cfg.Hub.KineDBProbe), c.d.Cfg.SuspectLogCadence)

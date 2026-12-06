@@ -14,6 +14,7 @@ package apiserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -78,6 +79,20 @@ type admissionTokenFinding struct {
 }
 
 func runAPIServerAdmissionTokenGuard(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	runProm, gateErr := sc.Deps.ShouldRunAPIServerPromQL(ctx)
+	if !runProm {
+		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
+			sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unconfigured")
+			return sc.CarryFinish("prometheus unconfigured")
+		}
+		if gateErr != nil {
+			sc.Log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", gateErr)
+			return sc.CarryInfraFinish("prometheus unavailable", gateErr)
+		}
+		sc.Log.V(1).Info("apiserver-admission-token-guard skipped: hosted control plane without apiserver metrics")
+		return sc.Finish()
+	}
+
 	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "webhook_p99", Query: admissionWebhookP99Query},

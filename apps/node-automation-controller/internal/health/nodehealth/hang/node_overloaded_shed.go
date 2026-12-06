@@ -59,10 +59,14 @@ var nodeOverloadedExcludedNamespaces = map[string]bool{
 	"external-secrets": true,
 	"operators":        true,
 	"node-ops":         true,
+	"k0smotron":        true,
+	"capi-system":      true,
 }
 
 func isNodeOverloadedExcludedNamespace(ns string) bool {
-	return nodeOverloadedExcludedNamespaces[ns] || strings.HasPrefix(ns, "cilium")
+	return nodeOverloadedExcludedNamespaces[ns] ||
+		strings.HasPrefix(ns, "cilium") ||
+		probefw.IsK0smotronHostedCPNamespace(ns)
 }
 
 func nodeSustainedOverloaded(n *corev1.Node, now time.Time) bool {

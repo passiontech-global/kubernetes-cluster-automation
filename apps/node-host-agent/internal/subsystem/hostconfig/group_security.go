@@ -86,6 +86,8 @@ ClientAliveCountMax 2
 			}
 		}
 	}
+
+	c.convergeBuildkitAppArmor()
 }
 
 func (c *cyc) convergeFail2ban() {

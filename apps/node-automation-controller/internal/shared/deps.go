@@ -4,6 +4,8 @@
 package shared
 
 import (
+	"context"
+
 	"github.com/go-logr/logr"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -11,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 )
@@ -85,12 +88,35 @@ type Deps struct {
 	// Services, and EndpointSlices across periodic sweep modules. Nil in
 	// literally-constructed test Deps falls back to direct ListAll reads.
 	Census *kube.SharedCensus
+	// Topology is the 15m TTL 2D k0smotron topology detector shared across
+	// core modules and cluster-health-probes.
+	Topology *kube.TopologyDetector
 	// ReadFile reads controller-mounted files (e.g. ServiceAccount ca.crt)
 	// without importing os inside internal packages.
 	ReadFile  func(string) ([]byte, error)
 	Log       logr.Logger
 	Disabled  bool
 	CheckRegs []CheckReg
+}
+
+// ClusterTopology returns the cached 2D cluster control-plane topology
+// (CPHosting x IsK0smotronManagement), updating node_automation_cluster_topology_info.
+func (d Deps) ClusterTopology(ctx context.Context) kube.ClusterTopology {
+	observe := func(t kube.ClusterTopology) {
+		metrics.ObserveClusterTopology(t.CPHosting, t.IsK0smotronManagement)
+	}
+	opts := kube.TopologyOpts{
+		CS:         d.CS,
+		Dyn:        d.Dyn,
+		NodeReader: d.CachedClient(),
+		OnObserve:  observe,
+	}
+	if d.Topology != nil {
+		return d.Topology.TopologyWithOpts(ctx, opts)
+	}
+	res, _ := kube.DetectClusterTopology(ctx, opts)
+	observe(res)
+	return res
 }
 
 // CachedClient returns the manager's informer-backed read client —

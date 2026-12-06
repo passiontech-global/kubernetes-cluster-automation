@@ -5,10 +5,13 @@
 package etcd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 )
 
 // The retention/verify code keys on premaintSnapshots order — the
@@ -44,5 +47,27 @@ func TestPremaintSnapshotsBadGlobPattern(t *testing.T) {
 	}
 	if got := premaintSnapshots(dir); got != nil {
 		t.Fatalf("premaintSnapshots=%v want nil on a malformed glob pattern", got)
+	}
+}
+
+func TestMaybeRemoveDeadLearnerRespectsCorruptBlocked(t *testing.T) {
+	called := false
+	chk := &GuardCheck{
+		d: &cdeps.Deps{
+			Cfg: cdeps.Config{
+				EtcdGuard: cdeps.EtcdGuardConfig{
+					DeadLearnerRemoveEnabled: true,
+				},
+				EtcdctlFn: func(context.Context, ...string) ([]byte, error) {
+					called = true
+					return nil, nil
+				},
+			},
+		},
+	}
+	chk.qt.corruptArmed = true
+	chk.maybeRemoveDeadLearner(context.Background(), etcdStatusInfo{leader: 1})
+	if called {
+		t.Fatal("maybeRemoveDeadLearner must fail closed when corruptBlocked() is true")
 	}
 }

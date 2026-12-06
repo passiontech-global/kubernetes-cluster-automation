@@ -103,8 +103,8 @@ func (c *crdStoredVerCheck) auditTerminatingCRDs(
 					Version:  servedVer,
 					Resource: crd.Spec.Names.Plural,
 				}
-				children, cerr := k8smeta.ListPartialOrFallback(ctx, c.Meta, c.CS, c.Dyn, gvr,
-					metav1.NamespaceAll, metav1.ListOptions{Limit: crdTermChildListLimit})
+				children, cerr := k8smeta.ListPartialSinglePageOrFallback(ctx, c.Meta, c.CS, c.Dyn, gvr,
+					metav1.NamespaceAll, metav1.ListOptions{ResourceVersion: "0", Limit: crdTermChildListLimit})
 				if cerr != nil {
 					listNote = fmt.Sprintf("childListErr=%v", cerr)
 				} else {

@@ -191,7 +191,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 		slice                  *discoveryv1.EndpointSlice
 	}
 	var targets []target
-	var podSlices []*discoveryv1.EndpointSlice
+	var podSlices []ghostPodSlice
 	for i := range slices {
 		s := &slices[i]
 		if s.DeletionTimestamp != nil {
@@ -207,8 +207,8 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			continue // control-plane Service — never touched
 		}
 		if services[s.Namespace+"/"+svcName] {
-			if sliceHasPodTargetRef(s) {
-				podSlices = append(podSlices, s)
+			if gs, ok := extractGhostPodSlice(s); ok {
+				podSlices = append(podSlices, gs)
 			}
 			continue // parent Service alive
 		}

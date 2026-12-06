@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,9 +33,13 @@ const (
 // confirmed dead pod IP across >= 2 consecutive cycles. Runs `conntrack -D -p
 // udp --reply-src <dead-ip>` with per-cycle cap, per-IP cooldown, and
 // holdEmergencyHeal(ctx); never flushes the whole table.
+func (n *NetHealth) deadPodConntrackActive() bool {
+	return n.cfg.ConntrackDeadPodUDPFlush && (n.cfg.Client != nil || n.cfg.Census != nil)
+}
+
 func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 	n.state.PruneExpiredBudgets("last-conntrack-dead-pod-", 2*conntrackFlushCooldown)
-	if !n.cfg.ConntrackDeadPodUDPFlush || (n.cfg.Client == nil && n.cfg.Census == nil) {
+	if !n.deadPodConntrackActive() {
 		return
 	}
 	var (
@@ -44,7 +49,10 @@ func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 	)
 	useNetlink := n.netlinkConntrackEnabled()
 	if useNetlink {
-		flows, err := n.cfg.conntrackListFn(1)
+		flows, err := n.listConntrack(1, netlinkx.ConntrackFilter{
+			Proto:    unix.IPPROTO_UDP,
+			DNATOnly: true,
+		})
 		if err != nil {
 			n.state.SuspectLog(checkCT+"-dead-pod-netlink",
 				fmt.Sprintf("suspect: netlink conntrack dump failed: %v", err), suspectLogCadence)

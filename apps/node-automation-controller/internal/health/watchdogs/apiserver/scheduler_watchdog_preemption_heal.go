@@ -114,6 +114,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 		FluxKey:       "job/" + job.Namespace + "/" + job.Name,
 		TargetModule:  CheckNameSchedulerWatchdog,
 		TargetKey:     targetKey,
+		Policy:        p.Policy,
 	}, func(pctx context.Context) error {
 		_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
 			pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -216,6 +217,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 		FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
 		TargetModule:  CheckNameSchedulerWatchdog,
 		TargetKey:     targetKey,
+		Policy:        p.Policy,
 	}, func(pctx context.Context) error {
 		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
 			pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -278,6 +280,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				Obj:    job,
 				Action: "clear-preemption-job-anno",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
 					pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -342,6 +345,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			FluxKey:       "job/" + job.Namespace + "/" + job.Name,
 			TargetModule:  CheckNameSchedulerWatchdog,
 			TargetKey:     targetKey,
+			Policy:        p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
 				pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -404,6 +408,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				Obj:    dep,
 				Action: "clear-preemption-deploy-anno",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(pctx context.Context) error {
 				_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
 					pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -472,6 +477,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
 			TargetModule:  CheckNameSchedulerWatchdog,
 			TargetKey:     targetKey,
+			Policy:        p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
 				pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},

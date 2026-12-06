@@ -56,10 +56,12 @@ type circuitSweep struct {
 func (s *circuitSweep) loadInputs() error {
 	ready, err := s.snap.ReadyCounts()
 	if err != nil {
+		_ = s.snap.CountReadyErrOnce()
 		return err
 	}
 	s.ready = ready
 	if s.snap.MWCErr != nil {
+		_ = s.snap.CountMWCErrOnce()
 		return fmt.Errorf("list mutatingwebhookconfigurations — circuit breaker skipped: %w", s.snap.MWCErr)
 	}
 	if s.snap.VWCErr != nil {

@@ -380,3 +380,86 @@ func TestReapStuckCRAnnotationWriteError(t *testing.T) {
 		t.Fatalf("annotation write failure did not IncError once, delta %v", got)
 	}
 }
+
+func TestReapStuckCRRevisionMatching(t *testing.T) {
+	withRev := func(cr *unstructured.Unstructured, rev string) *unstructured.Unstructured {
+		annos := cr.GetAnnotations()
+		if annos == nil {
+			annos = map[string]string{}
+		}
+		annos["cert-manager.io/certificate-revision"] = rev
+		cr.SetAnnotations(annos)
+		return cr
+	}
+
+	t.Run("skips historical, current-issued, future, and unannotated CR revisions when cert status.revision is set", func(t *testing.T) {
+		cert := cmrCert("app", "tls-rev", "False", "")
+		_ = unstructured.SetNestedField(cert.Object, int64(3), "status", "revision")
+		dyn := testutil.NewDynamicClient(cert,
+			withRev(cmrCertRequestStuck("app", "cr-rev1", "tls-rev", 2*time.Hour), "1"),
+			withRev(cmrCertRequestStuck("app", "cr-rev3", "tls-rev", 2*time.Hour), "3"),
+			withRev(cmrCertRequestStuck("app", "cr-rev5", "tls-rev", 2*time.Hour), "5"),
+			cmrCertRequestStuck("app", "cr-no-rev", "tls-rev", 2*time.Hour),
+		)
+		r := newStuckCRReaper(dyn)
+		if r.reapStuckCR(ctx, cert, time.Now()) {
+			t.Fatal("reaped CR whose cert-manager.io/certificate-revision != cert.status.revision+1")
+		}
+		for _, name := range []string{"cr-rev1", "cr-rev3", "cr-rev5", "cr-no-rev"} {
+			if !cmrCRExists(t, dyn, "app", name) {
+				t.Fatalf("mismatched CR %s should not have been deleted", name)
+			}
+		}
+	})
+
+	t.Run("reaps only next-revision renewal CR (status.revision + 1)", func(t *testing.T) {
+		cert := cmrCert("app", "tls-rev", "False", "")
+		_ = unstructured.SetNestedField(cert.Object, int64(3), "status", "revision")
+		dyn := testutil.NewDynamicClient(cert,
+			withRev(cmrCertRequestStuck("app", "cr-rev1", "tls-rev", 2*time.Hour), "1"),
+			withRev(cmrCertRequestStuck("app", "cr-rev3", "tls-rev", 2*time.Hour), "3"),
+			withRev(cmrCertRequestStuck("app", "cr-rev4", "tls-rev", time.Hour), "4"),
+		)
+		r := newStuckCRReaper(dyn)
+		if !r.reapStuckCR(ctx, cert, time.Now()) {
+			t.Fatal("next-revision CR (4) was not reaped")
+		}
+		if cmrCRExists(t, dyn, "app", "cr-rev4") {
+			t.Fatal("next-revision CR cr-rev4 not deleted")
+		}
+		for _, kept := range []string{"cr-rev1", "cr-rev3"} {
+			if !cmrCRExists(t, dyn, "app", kept) {
+				t.Fatalf("historical/issued CR %s should stay untouched", kept)
+			}
+		}
+	})
+
+	t.Run("initial issuance without status.revision reaps revision 1 and skips revision 2", func(t *testing.T) {
+		cert := cmrCert("app", "tls-init", "False", "")
+		dyn := testutil.NewDynamicClient(cert,
+			withRev(cmrCertRequestStuck("app", "cr-rev2", "tls-init", 2*time.Hour), "2"),
+		)
+		r := newStuckCRReaper(dyn)
+		if r.reapStuckCR(ctx, cert, time.Now()) {
+			t.Fatal("reaped CR revision 2 when cert.status.revision was unset")
+		}
+		if !cmrCRExists(t, dyn, "app", "cr-rev2") {
+			t.Fatal("cr-rev2 should stay untouched")
+		}
+
+		dyn2 := testutil.NewDynamicClient(cert,
+			withRev(cmrCertRequestStuck("app", "cr-rev2", "tls-init", 2*time.Hour), "2"),
+			withRev(cmrCertRequestStuck("app", "cr-rev1", "tls-init", time.Hour), "1"),
+		)
+		r2 := newStuckCRReaper(dyn2)
+		if !r2.reapStuckCR(ctx, cert, time.Now()) {
+			t.Fatal("initial-issuance CR revision 1 was not reaped")
+		}
+		if cmrCRExists(t, dyn2, "app", "cr-rev1") {
+			t.Fatal("cr-rev1 not deleted")
+		}
+		if !cmrCRExists(t, dyn2, "app", "cr-rev2") {
+			t.Fatal("cr-rev2 should stay untouched")
+		}
+	})
+}

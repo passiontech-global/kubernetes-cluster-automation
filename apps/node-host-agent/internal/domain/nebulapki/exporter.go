@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 // ExporterConfig configures the nebula-cert-metrics HTTP server.
@@ -32,29 +30,12 @@ type ExporterConfig struct {
 
 // ExporterConfigFromEnv reads exporter settings from standard env vars.
 func ExporterConfigFromEnv() ExporterConfig {
-	port := strings.TrimSpace(os.Getenv("METRICS_PORT"))
-	if port == "" {
-		port = "9120"
-	}
-	ns := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
-	if ns == "" {
-		ns = defaultRotateNamespace
-	}
-	cm := strings.TrimSpace(os.Getenv("STATUS_CONFIGMAP"))
-	if cm == "" {
-		cm = defaultStatusConfigMap
-	}
-	refresh := 30 * time.Second
-	if raw := strings.TrimSpace(os.Getenv("REFRESH_INTERVAL_SECONDS")); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-			refresh = time.Duration(secs) * time.Second
-		}
-	}
+	env := kubeutil.CMExporterConfigFromEnv("9120", defaultRotateNamespace, defaultStatusConfigMap)
 	return ExporterConfig{
-		ListenAddr:      "0.0.0.0:" + port,
-		Namespace:       ns,
-		StatusConfigMap: cm,
-		RefreshInterval: refresh,
+		ListenAddr:      env.ListenAddr,
+		Namespace:       env.Namespace,
+		StatusConfigMap: env.StatusConfigMap,
+		RefreshInterval: env.RefreshInterval,
 	}
 }
 
@@ -108,42 +89,37 @@ func RenderRotateMetrics(statusData map[string]string, now time.Time) string {
 
 // MetricsHandler serves /healthz, /readyz, and /metrics for nebula-rotate.
 type MetricsHandler struct {
-	cfg  ExporterConfig
+	now  func() time.Time
 	mu   sync.RWMutex
 	data map[string]string
+	base *kubeutil.CMExporter
 }
 
 // NewMetricsHandler constructs a MetricsHandler.
 func NewMetricsHandler(cfg ExporterConfig) *MetricsHandler {
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
-	return &MetricsHandler{cfg: cfg}
+	h := &MetricsHandler{now: nowFn}
+	h.base = kubeutil.NewCMExporter(kubeutil.CMExporterConfig{
+		Name:              "nebula-rotate exporter",
+		DefaultListenAddr: "0.0.0.0:9120",
+		ListenAddr:        cfg.ListenAddr,
+		Namespace:         cfg.Namespace,
+		StatusConfigMap:   cfg.StatusConfigMap,
+		RefreshInterval:   cfg.RefreshInterval,
+		Kube:              cfg.Kube,
+		OnData:            h.Update,
+		OnAbsent:          func() { h.Update(nil) },
+		Render:            h.render,
+	})
+	return h
 }
 
 // RefreshOnce fetches the rotator status ConfigMap.
 func (h *MetricsHandler) RefreshOnce(ctx context.Context) error {
-	cs := h.cfg.Kube
-	if cs == nil {
-		var err error
-		cs, err = kubeutil.InClusterOrKubeconfigClient(5 * time.Second)
-		if err != nil {
-			return err
-		}
-		h.cfg.Kube = cs
-	}
-	cm, err := kubeutil.GetConfigMap(ctx, cs, h.cfg.Namespace, h.cfg.StatusConfigMap)
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if cm == nil {
-		h.data = nil
-	} else {
-		h.data = cm.Data
-	}
-	return nil
+	return h.base.RefreshOnce(ctx)
 }
 
 // Update sets the cached ConfigMap data directly (useful in tests).
@@ -153,60 +129,17 @@ func (h *MetricsHandler) Update(data map[string]string) {
 	h.data = data
 }
 
-// ServeMux returns the HTTP mux for /healthz, /readyz, and /metrics.
-func (h *MetricsHandler) ServeMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	okFn := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("ok\n"))
-	}
-	mux.HandleFunc("/healthz", okFn)
-	mux.HandleFunc("/readyz", okFn)
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		h.mu.RLock()
-		data := h.data
-		h.mu.RUnlock()
-		body := RenderRotateMetrics(data, h.cfg.Now().UTC())
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		_, _ = w.Write([]byte(body))
-	})
-	return mux
+func (h *MetricsHandler) render() string {
+	h.mu.RLock()
+	data := h.data
+	h.mu.RUnlock()
+	return RenderRotateMetrics(data, h.now().UTC())
 }
+
+// ServeMux returns the HTTP mux for /healthz, /readyz, and /metrics.
+func (h *MetricsHandler) ServeMux() *http.ServeMux { return h.base.ServeMux() }
 
 // RunExporter starts the nebula-cert-metrics server and refreshes until ctx is cancelled.
 func RunExporter(ctx context.Context, cfg ExporterConfig) error {
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = "0.0.0.0:9120"
-	}
-	if cfg.RefreshInterval <= 0 {
-		cfg.RefreshInterval = 30 * time.Second
-	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
-	h := NewMetricsHandler(cfg)
-	_ = h.RefreshOnce(ctx)
-
-	srv, err := httpx.New(cfg.ListenAddr, h.ServeMux(), httpx.Opts{})
-	if err != nil {
-		return fmt.Errorf("nebula-rotate exporter listen %s: %w", cfg.ListenAddr, err)
-	}
-	serveCh := srv.Serve()
-
-	ticker := time.NewTicker(cfg.RefreshInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			sctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-			return nil
-		case err := <-serveCh:
-			return err
-		case <-ticker.C:
-			_ = h.RefreshOnce(ctx)
-		}
-	}
+	return NewMetricsHandler(cfg).base.Run(ctx)
 }

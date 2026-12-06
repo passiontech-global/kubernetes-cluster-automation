@@ -92,6 +92,17 @@ func (m *memo[T]) getLive(ctx context.Context, load func() (T, error)) (T, error
 	})
 }
 
+// peek returns the already-loaded memoized items without triggering an I/O fill.
+func (m *memo[T]) peek() (T, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.set || m.err != nil {
+		var zero T
+		return zero, false
+	}
+	return m.items, true
+}
+
 func (m *memo[T]) doGet(ctx context.Context, memoizeErr bool, load func(forceCS bool) (T, error)) (T, error) {
 	if ctx == nil {
 		ctx = context.Background()

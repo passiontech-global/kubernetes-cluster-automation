@@ -421,6 +421,9 @@ type cjFakeProm struct {
 	bcBytes int64
 	bcOK    bool
 	bcErr   error
+	scBytes int64
+	scOK    bool
+	scErr   error
 	trBytes int64
 	trOK    bool
 	trErr   error
@@ -428,6 +431,10 @@ type cjFakeProm struct {
 
 func (f *cjFakeProm) BaggageclaimBytes(context.Context, string) (int64, bool, error) {
 	return f.bcBytes, f.bcOK, f.bcErr
+}
+
+func (f *cjFakeProm) SharedCacheBytes(context.Context, string) (int64, bool, error) {
+	return f.scBytes, f.scOK, f.scErr
 }
 
 func (f *cjFakeProm) TrashBytes(context.Context, string) (int64, bool, error) {
@@ -858,4 +865,133 @@ func TestConcourseJanitorBug10GateBeforeDrainAndLandedSiblings(t *testing.T) {
 			t.Fatal("worker-0 not deleted when flyOK=false and K8s sibling is Ready")
 		}
 	})
+
+	t.Run("readyWorkerSiblings counts only empty or running ATC states", func(t *testing.T) {
+		sib := cjReadySibling()
+		sibPods := []corev1.Pod{
+			*cjSettledWorkerPod("concourse-worker-0", "u0", "n0", nil),
+			*sib,
+		}
+		for _, tc := range []struct {
+			state string
+			want  int
+		}{
+			{"", 1},
+			{"running", 1},
+			{"stalled", 0},
+			{"landing", 0},
+			{"retiring", 0},
+			{"retired", 0},
+			{"landed", 0},
+		} {
+			got := readyWorkerSiblings(sibPods, "concourse-worker-0", map[string]string{sib.Name: tc.state})
+			if got != tc.want {
+				t.Fatalf("readyWorkerSiblings(state=%q) = %d, want %d", tc.state, got, tc.want)
+			}
+		}
+		if got := readyWorkerSiblings(sibPods, "concourse-worker-0", nil); got != 1 {
+			t.Fatalf("readyWorkerSiblings(atcStates=nil) = %d, want 1", got)
+		}
+	})
 }
+
+// Lowered default cap (65 GiB), env override, and shared_cache isolation:
+// - 70 GiB baggageclaim wipes under default 65 GiB cap (at low nodefs 50%)
+// - 70 GiB baggageclaim keeps under maxWorkdirGiB=80 override
+// - 80 GiB shared_cache + 10 GiB baggageclaim NEVER wipes pod, yet logs WARN (>85 GiB combined)
+func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
+	t.Run("70GiB baggageclaim wipes under default 65GiB cap", func(t *testing.T) {
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, call int) (int64, int64, int64, error) {
+				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.prom = &cjFakeProm{bcBytes: 70 * gib, bcOK: true}
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID == "uid-0" {
+			t.Fatal("70GiB baggageclaim was not wiped under default 65GiB cap")
+		}
+	})
+
+	t.Run("CONCOURSE_JANITOR_MAX_WORKDIR_GIB override keeps 70GiB", func(t *testing.T) {
+		t.Setenv(cjMaxWorkdirGiBEnv, "80")
+		sc := loadCJSetupConfig()
+		if sc.maxWorkdirGiB != 80 {
+			t.Fatalf("loadCJSetupConfig maxWorkdirGiB=%d, want 80", sc.maxWorkdirGiB)
+		}
+
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 100 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.cfg.maxWorkdirGiB = sc.maxWorkdirGiB
+		j.prom = &cjFakeProm{bcBytes: 70 * gib, bcOK: true}
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("70GiB baggageclaim was wiped despite 80GiB override")
+		}
+	})
+
+	t.Run("invalid env falls back to default 65GiB", func(t *testing.T) {
+		for _, bad := range []string{"0", "-5", "not-a-number"} {
+			t.Setenv(cjMaxWorkdirGiBEnv, bad)
+			if got := loadCJSetupConfig().maxWorkdirGiB; got != 65 {
+				t.Fatalf("env=%q maxWorkdirGiB=%d, want 65", bad, got)
+			}
+		}
+	})
+
+	t.Run("high shared_cache never triggers pod delete and logs combined >85GiB warning", func(t *testing.T) {
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.prom = &cjFakeProm{
+			bcBytes: 10 * gib, bcOK: true,
+			scBytes: 80 * gib, scOK: true, // combined = 90GiB > 85GiB
+		}
+
+		var logs []string
+		log := logr.New(&cjSliceSink{lines: &logs})
+		runCtx := logr.NewContext(ctx, log)
+		if err := j.run(runCtx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("pod must NEVER be deleted due to high shared_cache_bytes")
+		}
+		joined := strings.Join(logs, "\n")
+		if !strings.Contains(joined, "WARN: total concourse workdir (shared+baggageclaim) exceeds 85GiB") {
+			t.Fatalf("expected combined >85GiB warning log, got:\n%s", joined)
+		}
+	})
+}
+
+type cjSliceSink struct {
+	lines *[]string
+}
+
+func (s *cjSliceSink) Init(logr.RuntimeInfo)            {}
+func (s *cjSliceSink) Enabled(int) bool                 { return true }
+func (s *cjSliceSink) Info(_ int, msg string, _ ...any) { *s.lines = append(*s.lines, msg) }
+func (s *cjSliceSink) Error(_ error, msg string, _ ...any) {
+	*s.lines = append(*s.lines, msg)
+}
+func (s *cjSliceSink) WithValues(...any) logr.LogSink { return s }
+func (s *cjSliceSink) WithName(string) logr.LogSink   { return s }

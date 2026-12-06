@@ -36,6 +36,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -407,6 +408,15 @@ func kubevirtVMINotLiveMigratable(vmi *unstructured.Unstructured) bool {
 }
 
 func kubevirtIsVirtHandlerPod(p *corev1.Pod) bool {
+	switch p.Namespace {
+	case "kubevirt", "openshift-cnv", "cnv":
+	default:
+		return false
+	}
+	ctrl := metav1.GetControllerOf(p)
+	if ctrl == nil || ctrl.Kind != "DaemonSet" {
+		return false
+	}
 	if p.Labels["kubevirt.io"] == "virt-handler" ||
 		p.Labels["app"] == "virt-handler" ||
 		p.Labels["app.kubernetes.io/name"] == "virt-handler" {
@@ -522,6 +532,7 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 		BudgetGranted: true,
 		TargetModule:  CheckNameKubeVirtVMIMigrationGuard,
 		TargetKey:     targetKey,
+		Policy:        c.Policy,
 	}, func(dctx context.Context) error {
 		return c.Dyn.Resource(kubevirtGVRVMIMigration).Namespace(mig.GetNamespace()).Delete(
 			dctx, mig.GetName(), kube.UIDDeleteOptions(mig.GetUID(), ""))
@@ -560,7 +571,6 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 		Cooldown:         kubevirtHealCooldown,
 		Now:              now,
 		Scope:            heal.ScopeNode,
-		AllowUnowned:     true,
 		UseTargetBreaker: true,
 	})
 	return outcome == probefw.EvictApplied

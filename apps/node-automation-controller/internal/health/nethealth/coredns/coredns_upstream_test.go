@@ -4,14 +4,20 @@
 package coredns
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -20,6 +26,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -464,5 +471,125 @@ func TestCoreDNSUpstreamCircuitOpenPreservesInfraErr(t *testing.T) {
 	res := chk.Run(sctx)
 	if res.Infra == nil {
 		t.Fatal("expected Prometheus circuit-open error to be preserved on res.Infra")
+	}
+}
+
+func TestCoreDNSUpstreamG9HeadlessServiceFanoutObserveOnly(t *testing.T) {
+	t.Cleanup(func() {
+		coreDNSUpstreamFailingGauge.Reset()
+		coreDNSHeadlessFanoutGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC)
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	makeSliceWithN := func(ns, name, svcName string, n int) *discoveryv1.EndpointSlice {
+		eps := make([]discoveryv1.Endpoint, n)
+		for i := range n {
+			eps[i] = discoveryv1.Endpoint{
+				Addresses:  []string{fmt.Sprintf("10.2.%d.%d", i/250, i%250+1)},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}
+		}
+		return &discoveryv1.EndpointSlice{
+			ObjectMeta:  metav1.ObjectMeta{Namespace: ns, Name: name, Labels: map[string]string{discoveryv1.LabelServiceName: svcName}},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   eps,
+		}
+	}
+
+	svcBigHeadless := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "mesh", Name: "big-headless"},
+		Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
+	}
+	esBig := makeSliceWithN("mesh", "big-headless-1", "big-headless", 500)
+
+	// 499 Ready headless service -> below 500 threshold, clean.
+	svc499Headless := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "mesh", Name: "under-500"},
+		Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
+	}
+	es499 := makeSliceWithN("mesh", "under-500-1", "under-500", 499)
+
+	// Normal ClusterIP service with 500 endpoints -> NOT headless, clean.
+	svcClusterIP := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "mesh", Name: "cluster-500"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.55"},
+	}
+	esCluster := makeSliceWithN("mesh", "cluster-500-1", "cluster-500", 500)
+
+	cs := fake.NewSimpleClientset(svcBigHeadless, esBig, svc499Headless, es499, svcClusterIP, esCluster)
+	var mutations atomic.Int32
+	for _, verb := range []string{"create", "update", "patch", "delete"} {
+		for _, res := range []string{"services", "endpointslices", "pods"} {
+			cs.PrependReactor(verb, res, func(ktesting.Action) (bool, runtime.Object, error) {
+				mutations.Add(1)
+				return false, nil, nil
+			})
+		}
+	}
+
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+
+	res := probetest.Drive(t, t.Context(), d, NewCoreDNSUpstreamCheck(d))
+	if res.Pass || !strings.Contains(res.Why, "mesh/big-headless") {
+		t.Fatalf("expected FAIL mentioning mesh/big-headless, got %+v", res)
+	}
+	if mutations.Load() != 0 {
+		t.Fatalf("headless fan-out audit must be strict observe-only (0 mutations), got %d", mutations.Load())
+	}
+	if got := ptestutil.ToFloat64(coreDNSHeadlessFanoutGauge.WithLabelValues("mesh", "big-headless")); got != 500 {
+		t.Fatalf("headless fan-out gauge = %v, want 500", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_headless_service_endpoint_fanout_risk", map[string]string{"namespace": "mesh", "service": "under-500"}); m != nil {
+		t.Fatalf("499-endpoint headless service must not trigger, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_headless_service_endpoint_fanout_risk", map[string]string{"namespace": "mesh", "service": "cluster-500"}); m != nil {
+		t.Fatalf("non-headless ClusterIP service must not trigger, got %v", m)
+	}
+
+	pol.ShutdownEscalation(context.Background())
+	escMu.Lock()
+	if len(escEvts) != 1 || escEvts[0].TargetName != "big-headless" {
+		escMu.Unlock()
+		t.Fatalf("expected 1 headless escalation for big-headless, got %+v", escEvts)
+	}
+	escMu.Unlock()
+
+	// Next sweep with 403 Forbidden on services list: CarryLedgerTo preserves Pass=false, Infra=nil, and gauge=500!
+	cs403 := fake.NewSimpleClientset()
+	cs403.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(corev1.Resource("services"), "", fmt.Errorf("rbac denied"))
+	})
+	chk := NewCoreDNSUpstreamCheck(d)
+	// First drive chk cleanly so chk.headlessEmitted holds the 500-endpoint tuple.
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	chk.(*coreDNSUpstreamCheck).Deps.CS = cs403
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	res403 := probetest.Drive(t, t.Context(), d, chk)
+	if res403.Pass || res403.Infra != nil {
+		t.Fatalf("403 with held headless fan-out tuple must return Pass=false Infra=nil, got %+v", res403)
+	}
+	if got := ptestutil.ToFloat64(coreDNSHeadlessFanoutGauge.WithLabelValues("mesh", "big-headless")); got != 500 {
+		t.Fatalf("403 carry headless fan-out gauge = %v, want 500", got)
 	}
 }

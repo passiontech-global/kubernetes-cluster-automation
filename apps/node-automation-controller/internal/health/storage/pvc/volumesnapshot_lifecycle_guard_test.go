@@ -3,7 +3,14 @@
 package pvc
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -707,3 +714,144 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestVolumeSnapshotLifecycleG9OrphanRetainObserveOnly(t *testing.T) {
+	t.Cleanup(func() {
+		volumeSnapshotStuckGauge.Reset()
+		volumeSnapshotFailedGauge.Reset()
+		volumeSnapshotOrphanRetainGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	makeRetainVSC := func(name, policy, refNS, refName string) *unstructured.Unstructured {
+		vsc := makeVSCObj(name, ptrTime(base.Add(-48*time.Hour)), nil, nil, true, nil)
+		_ = unstructured.SetNestedField(vsc.Object, policy, "spec", "deletionPolicy")
+		_ = unstructured.SetNestedField(vsc.Object, refNS, "spec", "volumeSnapshotRef", "namespace")
+		_ = unstructured.SetNestedField(vsc.Object, refName, "spec", "volumeSnapshotRef", "name")
+		return vsc
+	}
+
+	vscOrphanRetain := makeRetainVSC("vsc-orphan-retain", "Retain", "apps", "deleted-snap")
+	vscLiveRetain := makeRetainVSC("vsc-live-retain", "Retain", "apps", "live-snap")
+	vscDeletePolicy := makeRetainVSC("vsc-delete-policy", "Delete", "apps", "deleted-snap-2")
+	vsLive := makeVSObj("apps", "live-snap", ptrTime(base.Add(-48*time.Hour)), nil, nil, true, nil)
+
+	dyn := probetest.OpDyn(vscOrphanRetain, vscLiveRetain, vscDeletePolicy, vsLive)
+	var mutatingCalls atomic.Int32
+	for _, verb := range []string{"create", "update", "patch", "delete"} {
+		v := verb
+		dyn.PrependReactor(v, "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+			mutatingCalls.Add(1)
+			return false, nil, nil
+		})
+	}
+	ctrlPod := makeSnapCtrlPod("kube-system", "snapshot-controller-0", "uid-ctrl-g9", true, time.Hour, base,
+		map[string]string{"app": "snapshot-controller"}, "registry.k8s.io/sig-storage/snapshot-controller:v8.0.0")
+	cs := fake.NewSimpleClientset(ctrlPod)
+	for _, verb := range []string{"create", "update", "patch", "delete"} {
+		v := verb
+		cs.PrependReactor(v, "*", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			if act.GetResource().Resource == "events" {
+				return false, nil, nil
+			}
+			mutatingCalls.Add(1)
+			return false, nil, nil
+		})
+	}
+
+	d := probetest.NewDeps(cs, dyn)
+	d.Policy = pol
+	chk := NewVolumeSnapshotLifecycleGuardCheck(d)
+
+	// Sweep 1 at base: arms >24h orphan Retain clock without firing yet.
+	probetest.FreezeNow(d, base)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
+	if !res1.Pass {
+		t.Fatalf("orphan Retain <=24h must pass while arming, got %+v", res1)
+	}
+
+	// Sweep 2 at +25h (>24h): emits posture gauge + finding + escalation with ZERO mutations or controller evictions!
+	probetest.FreezeNow(d, base.Add(25*time.Hour))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "vsc-orphan-retain") {
+		t.Fatalf("expected FAIL mentioning vsc-orphan-retain >24h, got %+v", res2)
+	}
+	if mutatingCalls.Load() != 0 {
+		t.Fatalf("orphan Retain audit must perform 0 mutations/evictions, got mutations=%d", mutatingCalls.Load())
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-orphan-retain", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap",
+	}); !ok || v != 1 {
+		t.Fatalf("orphan Retain gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-live-retain", "snapshot_namespace": "apps", "snapshot_name": "live-snap",
+	}); ok {
+		t.Fatal("vsc-live-retain with existing VolumeSnapshot must not fire")
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-delete-policy", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap-2",
+	}); ok {
+		t.Fatal("vsc-delete-policy must not trigger Retain-only orphan audit")
+	}
+
+	pol.ShutdownEscalation(context.Background())
+	escMu.Lock()
+	if len(escEvts) != 1 || escEvts[0].TargetName != "vsc-orphan-retain" {
+		escMu.Unlock()
+		t.Fatalf("expected 1 escalation for vsc-orphan-retain, got %+v", escEvts)
+	}
+	escMu.Unlock()
+
+	// Sweep 3 at +26h with 403 on volumesnapshotcontents: carries gauge=1 AND Pass=false, Infra=nil!
+	dyn403 := probetest.OpDyn()
+	dyn403.PrependReactor("list", "volumesnapshotcontents", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshotcontents"}, "", context.DeadlineExceeded)
+	})
+	chk.(*volumeSnapshotLifecycleGuardCheck).Deps.Dyn = dyn403
+	probetest.FreezeNow(d, base.Add(26*time.Hour))
+	res403 := probetest.Drive(t, t.Context(), d, chk)
+	if res403.Pass || res403.Infra != nil {
+		t.Fatalf("403 with held orphan Retain VSC must return Pass=false Infra=nil, got %+v", res403)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-orphan-retain", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap",
+	}); !ok || v != 1 {
+		t.Fatalf("403 carry orphan Retain gauge = (%v, %v), want (1, true)", v, ok)
+	}
+
+	// Sweep 4 at +27h with 404 CRD-absent: prunes orphanRetainSeen & deletes stale gauge (Pass=true)!
+	dyn404 := probetest.OpDyn()
+	dyn404.PrependReactor("list", "volumesnapshotcontents", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshotcontents"}, "")
+	})
+	chk.(*volumeSnapshotLifecycleGuardCheck).Deps.Dyn = dyn404
+	probetest.FreezeNow(d, base.Add(27*time.Hour))
+	res404 := probetest.Drive(t, t.Context(), d, chk)
+	if !res404.Pass || res404.Infra != nil {
+		t.Fatalf("404 CRD-absent must pass cleanly and prune orphan Retain gauge, got %+v", res404)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_content_orphan_retain_risk", map[string]string{
+		"content": "vsc-orphan-retain", "snapshot_namespace": "apps", "snapshot_name": "deleted-snap",
+	}); ok {
+		t.Fatal("404 CRD-absent must prune stale orphan Retain gauge")
+	}
+}

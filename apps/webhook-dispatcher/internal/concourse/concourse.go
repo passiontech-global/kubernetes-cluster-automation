@@ -186,16 +186,7 @@ func NewClient(cfg Config) (*Client, error) {
 	safe := stripBaseURLUserinfo(base)
 	baseURL := *u
 	baseURL.User = nil
-	var hc *http.Client
-	if cfg.HTTP == nil {
-		hc = httpx.NewSameOriginClient(&baseURL, 15*time.Second, 32)
-	} else if cfg.HTTP.CheckRedirect == nil {
-		cloned := *cfg.HTTP
-		cloned.CheckRedirect = httpx.SameOriginRedirectPolicy(&baseURL)
-		hc = &cloned
-	} else {
-		hc = cfg.HTTP
-	}
+	hc := httpx.EnsureSameOriginClient(cfg.HTTP, &baseURL, 15*time.Second, 32)
 	return &Client{
 		cfg:               cfg,
 		http:              hc,

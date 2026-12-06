@@ -190,7 +190,7 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 	} else {
 		for i := range rbs {
 			rb := &rbs[i]
-			if !hasAnonymousSubject(rb.Subjects) || c.allowAnonRoles[rb.RoleRef.Name] {
+			if !hasAnonymousSubject(rb.Subjects) || (rb.RoleRef.Kind == "ClusterRole" && c.allowAnonRoles[rb.RoleRef.Name]) {
 				continue
 			}
 			key := "RoleBinding/" + rb.Namespace + "/" + rb.Name + "/" + rb.RoleRef.Name

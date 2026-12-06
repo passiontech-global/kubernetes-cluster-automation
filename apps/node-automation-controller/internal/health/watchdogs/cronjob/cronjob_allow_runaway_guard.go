@@ -199,6 +199,7 @@ targetLoop:
 				Obj:    job,
 				Action: "delete-runaway-job",
 				Now:    now,
+				Policy: p.Policy,
 			}, func(dctx context.Context) error {
 				return p.CS.BatchV1().Jobs(job.Namespace).Delete(dctx, job.Name,
 					kube.UIDDeleteOptions(job.UID, prop))

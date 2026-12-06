@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -586,5 +587,113 @@ func TestCiliumLRPNilClientDoesNotPanic(t *testing.T) {
 		WorkerActive: true,
 		APIOK:        true,
 		Pods:         []corev1.Pod{*nldPod("node-local-dns-abc12", wdepstest.UIDA)},
+	})
+}
+
+func TestW019CiliumLRPCtxCancelAbortsNoDelete(t *testing.T) {
+	t.Run("probe_cancelled_ctx_aborts_before_streak_and_delete", func(t *testing.T) {
+		pod := nldPod("node-local-dns-ctx1", wdepstest.UIDA)
+		e := lrpFixture(t, kubeDNSEndpoints(), pod)
+		noDesync(e)
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Seams.Probe.DNSProbe = func(context.Context, string, string, time.Duration) bool {
+			cancel()
+			return false
+		}
+
+		chk := wdepstest.Check[*cilium.CiliumLRPCheck](e.H, wdeps.CheckCiliumLRP)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		chk.Run(ctx, ce)
+		if chk.Fails != 0 {
+			t.Fatalf("Fails=%d want 0 on cancelled probe ctx", chk.Fails)
+		}
+		if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+			t.Fatalf("unexpected pod delete on cancelled ctx: %+v", dels)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumLRP, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
+	})
+
+	t.Run("timeout_during_hold_aborts_before_pod_delete", func(t *testing.T) {
+		pod := nldPod("node-local-dns-ctx2", wdepstest.UIDA)
+		e := lrpFixture(t, kubeDNSEndpoints(), pod)
+		noDesync(e)
+		e.H.Cfg.Seams.Probe.DNSProbe = func(context.Context, string, string, time.Duration) bool { return false }
+		e.DNSTCP = false
+
+		chk := wdepstest.Check[*cilium.CiliumLRPCheck](e.H, wdeps.CheckCiliumLRP)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		chk.Run(context.Background(), ce) // streak = 1
+
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				cancel()
+				return nil, context.Canceled
+			},
+		}
+		chk.Run(ctx, ce)
+		if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+			t.Fatalf("unexpected pod delete when ctx cancelled in HoldEmergencyHeal: %+v", dels)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, "last-nld-restart")); !os.IsNotExist(err) {
+			t.Fatal("last-nld-restart budget must not be spent on aborted ctx")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumLRP, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
+	})
+
+	t.Run("service_desync_timeout_during_hold_aborts_before_agent_kill", func(t *testing.T) {
+		pod := nldPod("node-local-dns-ctx3", wdepstest.UIDA)
+		e := lrpFixture(t, kubeDNSEndpoints(), pod)
+		e.SvcBackends = map[string]int{"kube-system/kube-dns": 0, "default/kubernetes": 1}
+		chk := wdepstest.Check[*cilium.CiliumLRPCheck](e.H, wdeps.CheckCiliumLRP)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		chk.Run(context.Background(), ce) // svcFails = 1
+
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				cancel()
+				return nil, context.Canceled
+			},
+		}
+		chk.Run(ctx, ce)
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none when ctx cancelled in serviceDesync HoldEmergencyHeal", e.Kills)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, "last-cilium-restart")); !os.IsNotExist(err) {
+			t.Fatal("last-cilium-restart budget must not be spent on aborted ctx")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumLRP, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
+	})
+
+	t.Run("service_desync_cancelled_in_ServiceBackends_aborts_without_dns_probe", func(t *testing.T) {
+		pod := nldPod("node-local-dns-ctx4", wdepstest.UIDA)
+		e := lrpFixture(t, kubeDNSEndpoints(), pod)
+		ctx, cancel := context.WithCancel(context.Background())
+		e.H.Cfg.Seams.Cilium.UnixGet = func(context.Context, string, string) ([]byte, error) {
+			cancel()
+			return nil, context.Canceled
+		}
+		dnsCalled := false
+		e.H.Cfg.Seams.Probe.DNSProbe = func(context.Context, string, string, time.Duration) bool {
+			dnsCalled = true
+			return false
+		}
+		chk := wdepstest.Check[*cilium.CiliumLRPCheck](e.H, wdeps.CheckCiliumLRP)
+		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}})
+		if dnsCalled {
+			t.Fatal("DNSProbe must not run after cancelled ServiceBackends")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumLRP, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
 	})
 }

@@ -19,6 +19,7 @@ const (
 	SliceReplicaSets
 	SliceSecretMeta
 	SliceUnstructReads
+	SliceCRDs
 )
 
 // SweepReleasePlan maps each ordered sweep check index to the heavy snapshot
@@ -87,6 +88,8 @@ func (s *sweepSnapshot) releaseSlice(kind SweepSliceKind) {
 		s.helmSecretMeta.verifyAndReset()
 	case SliceUnstructReads:
 		s.verifyAndResetUnstructs()
+	case SliceCRDs:
+		s.crds.verifyAndReset()
 	}
 }
 

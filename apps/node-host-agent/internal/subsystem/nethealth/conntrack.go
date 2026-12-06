@@ -85,12 +85,102 @@ func (n *NetHealth) checkConntrack(ctx context.Context) {
 	// the orphaned UNREPLIED udp entries immediately (surgical:
 	// ASSURED tunnels and established flows survive), budgeted so
 	// sustained pressure can't re-run conntrack -D every cycle.
+	n.ctCycle = &conntrackCycleCache{
+		needAllUDP: n.deadPodConntrackActive(),
+	}
+	defer func() { n.ctCycle = nil }()
 	if ratio > conntrackEnterRatio {
 		n.flushUnrepliedUDPConntrack(ctx, checkCT)
 	}
 	n.checkConntrackDropSpike(ctx)
 	n.checkDeadPodUDPConntrackDNAT(ctx)
 	n.cycles.WithLabelValues(checkCT, "ok").Inc()
+}
+
+type conntrackCycleCache struct {
+	loaded     bool
+	filter     netlinkx.ConntrackFilter
+	flows      []netlinkx.ConntrackFlow
+	needAllUDP bool
+}
+
+func filterCovers(have, want netlinkx.ConntrackFilter) bool {
+	if have.Proto != 0 && have.Proto != want.Proto {
+		return false
+	}
+	if have.UnrepliedOnly && !want.UnrepliedOnly {
+		return false
+	}
+	if have.DNATOnly && !want.DNATOnly {
+		return false
+	}
+	return true
+}
+
+func (n *NetHealth) listConntrack(pid int, want netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
+	if pid == 1 && n.ctCycle != nil {
+		if n.ctCycle.loaded && filterCovers(n.ctCycle.filter, want) {
+			return n.ctCycle.flows, nil
+		}
+		fetchFilter := want
+		if n.ctCycle.needAllUDP && want.UnrepliedOnly && want.Proto == unix.IPPROTO_UDP {
+			fetchFilter = netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP}
+		}
+		flows, err := n.cfg.conntrackListFn(pid, fetchFilter)
+		if err != nil {
+			return nil, err
+		}
+		n.ctCycle.loaded = true
+		n.ctCycle.filter = fetchFilter
+		n.ctCycle.flows = flows
+		return flows, nil
+	}
+	return n.cfg.conntrackListFn(pid, want)
+}
+
+func (n *NetHealth) evictCachedConntrackFlows(pid int, deletedBatch []netlinkx.ConntrackFlow) {
+	if pid != 1 || n.ctCycle == nil || !n.ctCycle.loaded || len(deletedBatch) == 0 || len(n.ctCycle.flows) == 0 {
+		return
+	}
+	deletedIDs := make(map[uint32]struct{}, len(deletedBatch))
+	hasZeroID := false
+	for i := range deletedBatch {
+		if deletedBatch[i].ID != 0 {
+			deletedIDs[deletedBatch[i].ID] = struct{}{}
+		} else {
+			hasZeroID = true
+		}
+	}
+	kept := make([]netlinkx.ConntrackFlow, 0, len(n.ctCycle.flows))
+	for i := range n.ctCycle.flows {
+		f := &n.ctCycle.flows[i]
+		if f.ID != 0 {
+			if _, ok := deletedIDs[f.ID]; ok {
+				continue
+			}
+		} else if hasZeroID && flowInSlice(f, deletedBatch) {
+			continue
+		}
+		kept = append(kept, *f)
+	}
+	n.ctCycle.flows = kept
+}
+
+func flowInSlice(f *netlinkx.ConntrackFlow, batch []netlinkx.ConntrackFlow) bool {
+	for i := range batch {
+		b := &batch[i]
+		if b.ID == 0 &&
+			f.FamilyType == b.FamilyType &&
+			f.Forward.Protocol == b.Forward.Protocol &&
+			f.Forward.SrcPort == b.Forward.SrcPort &&
+			f.Forward.DstPort == b.Forward.DstPort &&
+			f.Forward.SrcIP.Equal(b.Forward.SrcIP) &&
+			f.Forward.DstIP.Equal(b.Forward.DstIP) &&
+			f.Reverse.SrcIP.Equal(b.Reverse.SrcIP) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- conntrack-port-pressure: conntrack insert_failed/drop spike → stale-UDP flush ---
@@ -115,6 +205,17 @@ func (n *NetHealth) checkConntrackDropSpike(ctx context.Context) {
 		n.ctInsertSeen = false
 		return
 	}
+	// The pressure columns the header carried sum into the combined
+	// delta (missing columns contribute nothing — same as the
+	// per-key sum it replaced).
+	sum := st.InsertFailed + st.Drop + st.EarlyDrop
+	prev, seen := n.ctStatPrev, n.ctStatSeen
+	n.ctStatPrev, n.ctStatSeen = sum, true
+	willAllUDP := seen && sum > prev && sum-prev > conntrackDropSpike
+	if willAllUDP && n.ctCycle != nil {
+		n.ctCycle.needAllUDP = true
+	}
+
 	// insert_failed alone — the surgical UNREPLIED flush triggers on
 	// a much smaller per-cycle delta (>5) than the blunt all-UDP
 	// flush (>50): refused inserts are the earliest pressure signal,
@@ -132,13 +233,7 @@ func (n *NetHealth) checkConntrackDropSpike(ctx context.Context) {
 	} else {
 		n.ctInsertSeen = false
 	}
-	// The pressure columns the header carried sum into the combined
-	// delta (missing columns contribute nothing — same as the
-	// per-key sum it replaced).
-	sum := st.InsertFailed + st.Drop + st.EarlyDrop
-	prev, seen := n.ctStatPrev, n.ctStatSeen
-	n.ctStatPrev, n.ctStatSeen = sum, true
-	if !seen || sum <= prev || sum-prev <= conntrackDropSpike {
+	if !willAllUDP {
 		return
 	}
 	n.state.SuspectLog(checkCT, fmt.Sprintf(
@@ -169,11 +264,25 @@ func (n *NetHealth) deleteSelectedConntrack(pid int, flows []netlinkx.ConntrackF
 	if len(flows) == 0 {
 		return 0, nil
 	}
-	return n.cfg.conntrackDeleteFn(pid, flows)
+	deleted, err := n.cfg.conntrackDeleteFn(pid, flows)
+	if err == nil {
+		n.evictCachedConntrackFlows(pid, flows)
+	} else if deleted > 0 && pid == 1 && n.ctCycle != nil {
+		n.ctCycle.loaded = false
+		n.ctCycle.flows = nil
+	}
+	return deleted, err
 }
 
 func (n *NetHealth) flushConntrackFilter(pid int, filter PressureFlowFilter) (int, error) {
-	flows, err := n.cfg.conntrackListFn(pid)
+	proto := filter.Proto
+	if proto == 0 {
+		proto = unix.IPPROTO_UDP
+	}
+	flows, err := n.listConntrack(pid, netlinkx.ConntrackFilter{
+		Proto:         proto,
+		UnrepliedOnly: filter.UnrepliedOnly,
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -272,7 +381,7 @@ func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, 
 				continue
 			}
 			if !flowsLoaded {
-				flows, err := n.cfg.conntrackListFn(1)
+				flows, err := n.listConntrack(1, netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP})
 				if err != nil {
 					n.state.AppendLog(fmt.Sprintf("conntrack nebula-peer flush %s skipped: %v (netlink)", p, err))
 					return
@@ -387,7 +496,10 @@ func (n *NetHealth) flushUnrepliedUDPConntrack(ctx context.Context, check string
 		return
 	}
 	if n.netlinkConntrackEnabled() {
-		flows, err := n.cfg.conntrackListFn(1)
+		flows, err := n.listConntrack(1, netlinkx.ConntrackFilter{
+			Proto:         unix.IPPROTO_UDP,
+			UnrepliedOnly: true,
+		})
 		if err != nil {
 			n.state.AppendLog(fmt.Sprintf("conntrack unreplied udp flush skipped: %v (netlink)", err))
 			return

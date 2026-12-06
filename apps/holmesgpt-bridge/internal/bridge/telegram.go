@@ -612,23 +612,28 @@ func (b *Bridge) paceTelegram(ctx context.Context) error {
 	if interval <= 0 {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		b.tgMu.Lock()
+		if err := ctx.Err(); err != nil {
+			b.tgMu.Unlock()
+			return err
+		}
+		now := b.now()
+		if b.lastTelegramSent.IsZero() || !b.lastTelegramSent.Add(interval).After(now) {
+			b.lastTelegramSent = now
+			b.tgMu.Unlock()
+			return nil
+		}
+		wait := b.lastTelegramSent.Add(interval).Sub(now)
+		b.tgMu.Unlock()
 
-	b.tgMu.Lock()
-	now := b.now()
-	var wait time.Duration
-	if b.lastTelegramSent.IsZero() || !b.lastTelegramSent.Add(interval).After(now) {
-		b.lastTelegramSent = now
-	} else {
-		nextSlot := b.lastTelegramSent.Add(interval)
-		wait = nextSlot.Sub(now)
-		b.lastTelegramSent = nextSlot
+		if err := sleepWithContext(ctx, wait); err != nil {
+			return err
+		}
 	}
-	b.tgMu.Unlock()
-
-	return sleepWithContext(ctx, wait)
 }
 
 func (b *Bridge) extractTelegramRetryAfter(hdr http.Header, body []byte) time.Duration {
@@ -687,13 +692,13 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 		if tgClient == nil {
 			tgClient = b.client
 		}
-		resp, err := tgClient.Do(req)
+		resp, err := tgClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 		if err != nil {
 			cancel()
 			return httpx.StripURLError(err)
 		}
-		body, _, _ := httpx.ReadBounded(resp.Body, 4096)
-		_ = resp.Body.Close()
+		body, truncated, readErr := httpx.ReadBounded(resp.Body, 64<<10)
+		httpx.DrainAndClose(resp.Body, 64<<10)
 		cancel()
 
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -704,10 +709,30 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 				}
 				continue
 			}
-			return &RateLimitError{Msg: "telegram HTTP 429: " + truncateRunes(string(body), 200), RetryAfter: ra}
+			return &RateLimitError{Msg: "telegram HTTP 429: " + truncateRunes(RedactSensitiveText(string(body)), 200), RetryAfter: ra}
 		}
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateRunes(string(body), 200))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(string(body)), 200))
+		}
+		if readErr != nil {
+			return fmt.Errorf("telegram response read: %w", readErr)
+		}
+		if truncated {
+			return fmt.Errorf("telegram response exceeds max size (%d bytes)", 64<<10)
+		}
+		var tgResp struct {
+			OK          bool   `json:"ok"`
+			Description string `json:"description"`
+		}
+		if err := json.Unmarshal(body, &tgResp); err != nil {
+			return fmt.Errorf("telegram invalid JSON response: %w", err)
+		}
+		if !tgResp.OK {
+			desc := RedactSensitiveText(strings.TrimSpace(tgResp.Description))
+			if desc == "" {
+				desc = truncateRunes(RedactSensitiveText(string(body)), 200)
+			}
+			return fmt.Errorf("telegram API returned ok=false: %s", desc)
 		}
 		return nil
 	}

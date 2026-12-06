@@ -1068,12 +1068,129 @@ func TestHostCPUIdleRatioBaselineAndFirstEightColumns(t *testing.T) {
 	}
 }
 
-// Count maps lines including an unterminated final line (bytes.Count path).
+// Count maps lines including an unterminated final line and large >32KiB streaming reads.
 func TestCountProcMapsLines(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "maps")
-	wdepstest.WriteFile(t, p, "a\nb\nc") // no trailing newline
-	got, err := countProcMapsLines(p)
-	if err != nil || got != 3 {
-		t.Fatalf("countProcMapsLines=%d,%v want 3,nil", got, err)
-	}
+	t.Run("unterminated_final_line", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "maps")
+		wdepstest.WriteFile(t, p, "a\nb\nc") // no trailing newline
+		got, err := countProcMapsLines(p)
+		if err != nil || got != 3 {
+			t.Fatalf("countProcMapsLines=%d,%v want 3,nil", got, err)
+		}
+	})
+
+	t.Run("streams_across_32KiB_chunks_and_long_lines", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "maps")
+		var b strings.Builder
+		const lineCount = 1500
+		line := "7f0000000000-7f0000001000 r-xp 00000000 08:01 123 /usr/lib/foo.so\n"
+		for range lineCount {
+			b.WriteString(line)
+		}
+		// Add an 80 KiB single mapping path line without trailing newline.
+		b.WriteString("7f0000002000-7f0000003000 r--p 00000000 08:01 124 /" + strings.Repeat("a", 80*1024))
+		wdepstest.WriteFile(t, p, b.String())
+		got, err := countProcMapsLines(p)
+		if err != nil || got != lineCount+1 {
+			t.Fatalf("countProcMapsLines=%d,%v want %d,nil", got, err, lineCount+1)
+		}
+	})
+}
+
+func TestW09OrphanHostPathDaemonSetHostRootAndBoundedRemove(t *testing.T) {
+	t.Run("daemonset_HostRoot_normalizes_against_mountinfo", func(t *testing.T) {
+		d, _ := rtDeps(t)
+		d.Cfg.HostRoot = "/host"
+		wdepstest.WriteFile(t, d.Cfg.MountinfoFile, strings.Join([]string{
+			"20 1 0:10 / /var/openebs/local/pvc-mounted rw - ext4 /dev/sdb rw",
+			"21 1 0:11 / /var/openebs/local/pvc-sub/mnt rw - ext4 /dev/sdc rw",
+		}, "\n")+"\n")
+		chk := NewOrphanHP(d)
+		if chk.dirUnmountedUncached("/host/var/openebs/local/pvc-mounted") {
+			t.Fatal("mounted dir under HostRoot=/host reported unmounted")
+		}
+		if chk.dirUnmountedUncached("/host/var/openebs/local/pvc-sub") {
+			t.Fatal("dir with submount under HostRoot=/host reported unmounted")
+		}
+		if !chk.dirUnmountedUncached("/host/var/openebs/local/pvc-free") {
+			t.Fatal("unmounted dir under HostRoot=/host reported mounted")
+		}
+		if chk.dirUnmountedUncached("/host") {
+			t.Fatal("/host normalizing to / must fail closed")
+		}
+	})
+
+	t.Run("bounded_remove_handles_deleted_marker_and_refuses_symlink_or_data", func(t *testing.T) {
+		root := t.TempDir()
+		emptyDir := filepath.Join(root, "pvc-empty")
+		if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeOrphanHPDir(emptyDir); err != nil {
+			t.Fatalf("removeOrphanHPDir(empty)=%v", err)
+		}
+		if _, err := os.Stat(emptyDir); !os.IsNotExist(err) {
+			t.Fatalf("empty dir still exists: %v", err)
+		}
+
+		delDir := filepath.Join(root, "pvc-deleted")
+		wdepstest.WriteFile(t, filepath.Join(delDir, ".deleted"), "")
+		if err := removeOrphanHPDir(delDir); err != nil {
+			t.Fatalf("removeOrphanHPDir(.deleted)=%v", err)
+		}
+		if _, err := os.Stat(delDir); !os.IsNotExist(err) {
+			t.Fatalf(".deleted-only dir still exists: %v", err)
+		}
+
+		symDir := filepath.Join(root, "pvc-sym")
+		target := filepath.Join(root, "important.txt")
+		wdepstest.WriteFile(t, target, "keep")
+		if err := os.MkdirAll(symDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(symDir, ".deleted")); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeOrphanHPDir(symDir); err == nil {
+			t.Fatal("removeOrphanHPDir removed dir with symlink .deleted")
+		}
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("symlink target harmed: %v", err)
+		}
+
+		dataDir := filepath.Join(root, "pvc-data")
+		wdepstest.WriteFile(t, filepath.Join(dataDir, "nested", "data.bin"), "keep")
+		if err := removeOrphanHPDir(dataDir); err == nil {
+			t.Fatal("removeOrphanHPDir removed non-empty dir")
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "nested", "data.bin")); err != nil {
+			t.Fatalf("nested data missing: %v", err)
+		}
+
+		// Symlinked dirPath holding a real .deleted marker inside the symlink target
+		// must fail Lstat dir check and leave target/.deleted untouched.
+		realTarget := filepath.Join(root, "real-target")
+		wdepstest.WriteFile(t, filepath.Join(realTarget, ".deleted"), "")
+		symRoot := filepath.Join(root, "pvc-symdir")
+		if err := os.Symlink(realTarget, symRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeOrphanHPDir(symRoot); err == nil {
+			t.Fatal("removeOrphanHPDir followed symlinked dirPath")
+		}
+		if _, err := os.Stat(filepath.Join(realTarget, ".deleted")); err != nil {
+			t.Fatalf("target .deleted unlinked through symlinked dirPath: %v", err)
+		}
+	})
+
+	t.Run("empty_and_unparseable_mountinfo_fail_closed", func(t *testing.T) {
+		d, _ := rtDeps(t)
+		chk := NewOrphanHP(d)
+		for _, body := range []string{"", "not-a-valid-mountinfo-line\n"} {
+			wdepstest.WriteFile(t, d.Cfg.MountinfoFile, body)
+			if chk.dirUnmountedUncached("/var/openebs/local/pvc-x") {
+				t.Fatalf("mountinfo body %q treated as cleanly unmounted", body)
+			}
+		}
+	})
 }

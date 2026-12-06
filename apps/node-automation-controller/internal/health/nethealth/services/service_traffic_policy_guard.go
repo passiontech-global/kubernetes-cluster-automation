@@ -19,8 +19,10 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,21 +33,33 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
 	// CheckNameServiceTrafficPolicyGuard is the registry check name for #6/#71.
 	CheckNameServiceTrafficPolicyGuard = "service-traffic-policy-guard"
 
+	// EnvServiceTrafficLocalHealEnabled controls automatic eviction of 1 wedged
+	// local pod causing an externalTrafficPolicy=Local Service to lose its local
+	// node endpoint (O2H-2). Never mutates Service externalTrafficPolicy. Default ON.
+	EnvServiceTrafficLocalHealEnabled = "NODE_AUTOMATION_SERVICE_TRAFFIC_LOCAL_HEAL_ENABLED"
+
 	serviceTrafficPolicyMinAge    = 10 * time.Minute
+	serviceLocalHealCooldown      = 30 * time.Minute
+	serviceLocalHealPodMinAge     = 2 * time.Minute
+	serviceLocalHealEventReason   = "ServiceLocalEndpointPodHealed"
 	stuckTerminatingMinWindow     = 5 * time.Minute
 	stuckTerminatingGracePad      = 60 * time.Second
 	stuckTerminatingMissingMinAge = 2 * time.Minute
@@ -80,8 +94,11 @@ func init() {
 type serviceTrafficPolicyGuardCheck struct {
 	*probefw.Deps
 
+	localHealEnabled bool
+
 	policySeen       state.FirstSeenLedger
 	stuckMissingSeen state.FirstSeenLedger
+	unreadySeen      state.FirstSeenLedger
 
 	policyEmitted  state.GaugeLedger[string]
 	stuckEmitted   state.GaugeLedger[string]
@@ -90,7 +107,10 @@ type serviceTrafficPolicyGuardCheck struct {
 
 // NewServiceTrafficPolicyGuardCheck builds the service-traffic-policy-guard check.
 func NewServiceTrafficPolicyGuardCheck(d *probefw.Deps) probefw.Check {
-	return &serviceTrafficPolicyGuardCheck{Deps: d}
+	return &serviceTrafficPolicyGuardCheck{
+		Deps:             d,
+		localHealEnabled: envx.Gate(EnvServiceTrafficLocalHealEnabled, true),
+	}
 }
 
 func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result {
@@ -153,6 +173,7 @@ func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(
 	summaryRep *probefw.SweepReport,
 ) {
 	policySeenKeep := map[string]bool{}
+	unreadySeenKeep := map[string]bool{}
 
 	for i := range svcs {
 		svc := &svcs[i]
@@ -236,9 +257,162 @@ func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(
 			policyRep.Flag(serviceTrafficPolicyDegradedGauge, key, []string{svc.Namespace, svc.Name, reason})
 			summaryRep.Find(fmt.Sprintf("%s (%s)", svcKey, reason))
 		}
+
+		if c.localHealEnabled && !podErr && len(readyBackends) >= 1 &&
+			!probefw.IsProtectedSystemNamespace(svc.Namespace) &&
+			!probefw.IsK0smotronHostedCPNamespace(svc.Namespace) {
+			c.maybeHealWedgedLocalEndpointPod(ctx, log, now, svc, slicesBySvc[svcKey], readyNodes, len(readyBackends), unreadySeenKeep)
+		}
 	}
 
 	c.policySeen.Prune(func(k string) bool { return policySeenKeep[k] })
+	c.unreadySeen.Prune(func(k string) bool { return unreadySeenKeep[k] })
+}
+
+func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	svc *corev1.Service,
+	svcSlices []*discoveryv1.EndpointSlice,
+	readyNodes map[string]bool,
+	readyBackendCount int,
+	unreadySeenKeep map[string]bool,
+) {
+	if c.CS == nil || readyBackendCount < 1 {
+		return
+	}
+
+	type nonReadyPodRef struct {
+		nodeName string
+		pod      *corev1.Pod
+	}
+	nonReadyByNode := make(map[string][]*corev1.Pod)
+	seenPod := make(map[string]bool)
+
+	for _, s := range svcSlices {
+		for j := range s.Endpoints {
+			ep := &s.Endpoints[j]
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				continue
+			}
+			if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
+				continue
+			}
+			if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" || ep.TargetRef.Name == "" {
+				continue
+			}
+			refNS := ep.TargetRef.Namespace
+			if refNS == "" {
+				refNS = svc.Namespace
+			}
+			if probefw.IsProtectedSystemNamespace(refNS) || probefw.IsK0smotronHostedCPNamespace(refNS) {
+				continue
+			}
+			podKey := refNS + "/" + ep.TargetRef.Name
+			if seenPod[podKey] {
+				continue
+			}
+			seenPod[podKey] = true
+
+			pod, err := c.Pod(ctx, refNS, ep.TargetRef.Name)
+			if err != nil || pod == nil {
+				continue
+			}
+			nodeName := pod.Spec.NodeName
+			if nodeName == "" && ep.NodeName != nil {
+				nodeName = *ep.NodeName
+			}
+			if nodeName == "" || readyNodes[nodeName] {
+				continue
+			}
+			nonReadyByNode[nodeName] = append(nonReadyByNode[nodeName], pod)
+		}
+	}
+	if len(nonReadyByNode) == 0 {
+		return
+	}
+
+	var nodeNames []string
+	for nodeName := range nonReadyByNode {
+		nodeNames = append(nodeNames, nodeName)
+	}
+	slices.Sort(nodeNames)
+
+	var evictCandidates []nonReadyPodRef
+	for _, nodeName := range nodeNames {
+		nodePods := nonReadyByNode[nodeName]
+		// Only bounce when exactly 1 local pod on that node is wedged.
+		if len(nodePods) != 1 {
+			continue
+		}
+		pod := nodePods[0]
+		ctrl := metav1.GetControllerOf(pod)
+		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) ||
+			pod.Status.Phase != corev1.PodRunning ||
+			pod.Annotations["kubernetes.io/config.mirror"] != "" ||
+			ctrl == nil || ctrl.Kind == "Job" ||
+			probefw.IsDBQuorumWorkload(pod.Labels) {
+			continue
+		}
+		unreadySince, unready := probefw.PodUnreadySince(pod)
+		if !unready {
+			continue
+		}
+		if !unreadySince.IsZero() {
+			if now.Sub(unreadySince) < serviceLocalHealPodMinAge {
+				continue
+			}
+		} else {
+			uk := svc.Namespace + "/" + svc.Name + "/" + kube.PodControllerKey(pod) + "/" + nodeName + "/" + string(pod.UID)
+			unreadySeenKeep[uk] = true
+			if !probefw.Persisted(&c.unreadySeen, uk, now, serviceLocalHealPodMinAge, log) {
+				continue
+			}
+		}
+		evictCandidates = append(evictCandidates, nonReadyPodRef{nodeName: nodeName, pod: pod})
+	}
+	slices.SortFunc(evictCandidates, func(a, b nonReadyPodRef) int {
+		return cmp.Compare(a.pod.Namespace+"/"+a.pod.Name, b.pod.Namespace+"/"+b.pod.Name)
+	})
+
+	svcKey := svc.Namespace + "/" + svc.Name
+	for _, cand := range evictCandidates {
+		pod := cand.pod
+		stableKey := svcKey + "/" + kube.PodControllerKey(pod) + "/" + cand.nodeName
+		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameServiceTrafficPolicyGuard,
+			HealKey:          probefw.SelfHealKey(CheckNameServiceTrafficPolicyGuard, stableKey),
+			TargetKey:        stableKey,
+			Pod:              pod,
+			Heals:            &c.Heals,
+			Cooldown:         serviceLocalHealCooldown,
+			Now:              now,
+			Scope:            heal.ScopeNode,
+			UseTargetBreaker: true,
+		}) == probefw.EvictApplied {
+			if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("service-traffic-local-heal", pod.Namespace+"/"+pod.Name, now),
+				Namespace: pod.Namespace,
+				Reason:    serviceLocalHealEventReason,
+				Note: fmt.Sprintf("Evicted wedged non-Ready pod %s/%s on node %s restoring local endpoint for externalTrafficPolicy=Local Service %s (%d Ready sibling endpoints active)",
+					pod.Namespace, pod.Name, cand.nodeName, svcKey, readyBackendCount),
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Namespace:  pod.Namespace,
+					Name:       pod.Name,
+					UID:        pod.UID,
+				},
+				ReportingInstance: c.Name,
+				Now:               now,
+			}); evErr != nil {
+				log.Info("WARN: service local endpoint heal normal event failed (RBAC?)",
+					"pod", pod.Namespace+"/"+pod.Name, "error", evErr)
+			}
+			return
+		}
+	}
 }
 
 func readyEndpointBackendKey(sliceName string, idx int, defaultNS string, ep *discoveryv1.Endpoint) string {

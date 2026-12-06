@@ -28,6 +28,15 @@ var tmcStatusOff = map[string]bool{
 	"terminated": true,
 }
 
+var tmcStatusOn = map[string]bool{
+	"running": true,
+	"started": true,
+	"start":   true,
+	"on":      true,
+	"active":  true,
+	"online":  true,
+}
+
 // DatahubConfig configures a read-only DatahubClient.
 type DatahubConfig struct {
 	APIURL     string
@@ -62,7 +71,7 @@ func NewDatahubClient(cfg DatahubConfig) (*DatahubClient, error) {
 	return &DatahubClient{
 		baseURL: apiURL,
 		token:   cfg.APIKey,
-		client:  ensureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout),
+		client:  httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
 	}, nil
 }
 
@@ -215,48 +224,88 @@ func tmcServiceIPs(svc map[string]any) []string {
 	for _, key := range []string{"ip", "ip_address", "main_ip", "ipv4", "ipv6", "ips"} {
 		collect(svc[key])
 	}
+	slices.Sort(ips)
 	return ips
 }
 
-// TMCIsOff interprets TMC service status fields across power_state, powerStatus,
-// status, state, power_status, and powerState, falling through empty values.
-func TMCIsOff(svc map[string]any) bool {
+func classifyTMCStatusStr(s string) PowerState {
+	switch {
+	case tmcStatusOff[s]:
+		return PowerOff
+	case tmcStatusOn[s]:
+		return PowerOn
+	default:
+		return PowerUnknown
+	}
+}
+
+func tmcPowerState(svc map[string]any) PowerState {
 	for _, key := range []string{"power_state", "powerStatus"} {
 		if v := svc[key]; v != nil {
 			if s := strings.ToLower(strings.TrimSpace(AnyToString(v))); s != "" {
-				return tmcStatusOff[s]
+				return classifyTMCStatusStr(s)
 			}
 		}
 	}
 	if st, exists := svc["status"]; exists && st != nil {
 		switch t := st.(type) {
 		case bool:
-			return !t
+			if t {
+				return PowerOn
+			}
+			return PowerOff
 		case float64:
-			return int(t) == 0
+			switch t {
+			case 0:
+				return PowerOff
+			case 1:
+				return PowerOn
+			default:
+				return PowerUnknown
+			}
 		case int:
-			return t == 0
+			switch t {
+			case 0:
+				return PowerOff
+			case 1:
+				return PowerOn
+			default:
+				return PowerUnknown
+			}
+		case int64:
+			switch t {
+			case 0:
+				return PowerOff
+			case 1:
+				return PowerOn
+			default:
+				return PowerUnknown
+			}
 		default:
 			if s := strings.ToLower(strings.TrimSpace(AnyToString(t))); s != "" {
-				return tmcStatusOff[s]
+				return classifyTMCStatusStr(s)
 			}
 		}
 	}
 	for _, key := range []string{"state", "power_status", "powerState"} {
 		if v := svc[key]; v != nil {
 			if s := strings.ToLower(strings.TrimSpace(AnyToString(v))); s != "" {
-				return tmcStatusOff[s]
+				return classifyTMCStatusStr(s)
 			}
 		}
 	}
-	return false
+	return PowerUnknown
+}
+
+// TMCIsOff reports whether TMC service status fields explicitly indicate an OFF
+// state across power_state, powerStatus, status, state, power_status, and
+// powerState, falling through empty values and returning false for ON or
+// unknown/transitional states.
+func TMCIsOff(svc map[string]any) bool {
+	return tmcPowerState(svc) == PowerOff
 }
 
 func tmcToInstance(svc map[string]any) Instance {
-	st := PowerOn
-	if TMCIsOff(svc) {
-		st = PowerOff
-	}
 	hostname := AnyToString(svc["hostname"])
 	vpsName := AnyToString(svc["vps_name"])
 	name := AnyToString(svc["name"])
@@ -271,7 +320,7 @@ func tmcToInstance(svc map[string]any) Instance {
 		Alias:  alias,
 		Names:  appendUniqueNonEmpty(nil, hostname, vpsName, name, label, domain),
 		IPs:    tmcServiceIPs(svc),
-		Status: st,
+		Status: tmcPowerState(svc),
 	}
 }
 
@@ -295,7 +344,8 @@ func (c *DatahubClient) ListInstances(ctx context.Context) ([]Instance, error) {
 }
 
 // ResolveInstance resolves plug (numeric service ID, IP address first, then
-// hostname/name/label/domain) to a single Datahub Instance.
+// hostname/name/label/domain) to a single Datahub Instance, failing closed on
+// ambiguity.
 func (c *DatahubClient) ResolveInstance(ctx context.Context, plug string) (Instance, error) {
 	if plug == "" {
 		return Instance{}, errors.New("service \"\" not found")
@@ -316,24 +366,42 @@ func (c *DatahubClient) ResolveInstance(ctx context.Context, plug string) (Insta
 		return Instance{}, err
 	}
 	// IP match first (panel hostnames can be non-unique).
+	var ipMatches []Instance
 	for _, inst := range list {
 		if SliceContains(inst.IPs, plug) {
-			return inst, nil
+			ipMatches = append(ipMatches, inst)
 		}
 	}
+	if len(ipMatches) == 1 {
+		return ipMatches[0], nil
+	}
+	if len(ipMatches) > 1 {
+		return Instance{}, ambiguousInstanceError(plug, ipMatches)
+	}
+	var nameMatches []Instance
 	for _, inst := range list {
 		if plug == inst.ID || SliceContains(inst.Names, plug) {
-			return inst, nil
+			nameMatches = append(nameMatches, inst)
 		}
+	}
+	if len(nameMatches) == 1 {
+		return nameMatches[0], nil
+	}
+	if len(nameMatches) > 1 {
+		return Instance{}, ambiguousInstanceError(plug, nameMatches)
 	}
 	return Instance{}, fmt.Errorf("service %q not found", plug)
 }
 
-// GetPowerStatus returns the current power state of the service identified by plug.
+// GetPowerStatus returns the current power state of the service identified by plug,
+// failing closed if the provider reports an unknown or transitional state.
 func (c *DatahubClient) GetPowerStatus(ctx context.Context, plug string) (PowerState, error) {
 	inst, err := c.ResolveInstance(ctx, plug)
 	if err != nil {
 		return "", err
+	}
+	if inst.Status != PowerOn && inst.Status != PowerOff {
+		return PowerUnknown, fmt.Errorf("datahub service %q power state is %s", plug, inst.Status)
 	}
 	return inst.Status, nil
 }

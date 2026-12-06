@@ -397,7 +397,8 @@ func preemptionRegardingRef(
 }
 
 func isSystemPreemptionTarget(ns string, nsByName map[string]*corev1.Namespace, labels map[string]string) bool {
-	if probefw.IsProtectedSystemNamespace(ns) {
+	if probefw.IsProtectedSystemNamespace(ns) ||
+		probefw.IsK0smotronHostedCPNamespace(ns) {
 		return true
 	}
 	if nsObj := nsByName[ns]; nsObj != nil && nsObj.Labels[labelPlatformTier] == platformTierSystem {

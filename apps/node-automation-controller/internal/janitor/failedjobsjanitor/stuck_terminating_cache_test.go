@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -64,4 +65,105 @@ func TestAuditStuckTerminatingBatchesFreshPodClaimRequeryPerNamespace(t *testing
 			t.Fatalf("expected pvc-protection finalizer stripped on %s, got %v", name, got.Finalizers)
 		}
 	}
+}
+
+func TestDestructiveLiveConfirmGatesBypassWarmSharedCensus(t *testing.T) {
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	oldDel := metav1.NewTime(now.Add(-3 * time.Hour))
+
+	t.Run("workspace PVC Confirm blocks deletion when newly created pod misses warm census", func(t *testing.T) {
+		pvc := fjjWorkspacePVC("cicd", "pvc-orphan-live", 8*time.Hour,
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
+		cs := fake.NewSimpleClientset(pvc)
+
+		census := kube.NewSharedCensus(time.Minute)
+		census.Now = func() time.Time { return now }
+		if _, err := census.Pods(t.Context(), cs); err != nil {
+			t.Fatalf("warm census: %v", err)
+		}
+		if err := cs.Tracker().Add(fjjPodClaiming("cicd", "late-runner", "pvc-orphan-live", corev1.PodRunning)); err != nil {
+			t.Fatalf("add late pod: %v", err)
+		}
+
+		j := &failedJobsJanitor{
+			cs: cs, dyn: fjjDynFake(), census: census, now: func() time.Time { return now },
+			queue: "failed-jobs-janitor", stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+		}
+		if err := j.sweepOrphanWorkspacePVCs(t.Context(), nil); err != nil {
+			t.Fatalf("sweepOrphanWorkspacePVCs: %v", err)
+		}
+		if !fjjPVCExists(t, cs, "cicd", "pvc-orphan-live") {
+			t.Fatal("orphan PVC deleted despite live pod missing from warm SharedCensus")
+		}
+	})
+
+	for _, batch := range []bool{false, true} {
+		name := "unstick PVC finalizer strip blocks when newly created pod misses warm census (batch=false)"
+		if batch {
+			name = "unstick PVC finalizer strip blocks when newly created pod misses warm census (batch=true)"
+		}
+		t.Run(name, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "apps", Name: "pvc-stuck-live",
+					DeletionTimestamp: &oldDel, Finalizers: []string{pvcProtectionFinalizer}, ResourceVersion: "1",
+				},
+			}
+			cs := fake.NewSimpleClientset(pvc)
+
+			census := kube.NewSharedCensus(time.Minute)
+			census.Now = func() time.Time { return now }
+			if _, err := census.Pods(t.Context(), cs); err != nil {
+				t.Fatalf("warm census: %v", err)
+			}
+			if err := cs.Tracker().Add(fjjPodClaiming("apps", "late-mount", "pvc-stuck-live", corev1.PodPending)); err != nil {
+				t.Fatalf("add late pod: %v", err)
+			}
+
+			j := &failedJobsJanitor{
+				cs: cs, dyn: fjjDynFake(), census: census, now: func() time.Time { return now },
+				queue: "failed-jobs-janitor", stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+			}
+			localCensus := &pvcCensus{batchUnstickFresh: batch}
+			metaPVC := &metav1.PartialObjectMetadata{ObjectMeta: pvc.ObjectMeta}
+			if stripped := j.unstickPVCProtectionWithCensus(t.Context(), metaPVC, localCensus); stripped {
+				t.Fatal("pvc-protection finalizer stripped despite live pod missing from warm SharedCensus")
+			}
+			got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-stuck-live", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get pvc: %v", err)
+			}
+			if len(got.Finalizers) != 1 || got.Finalizers[0] != pvcProtectionFinalizer {
+				t.Fatalf("expected pvc-protection preserved, got %v", got.Finalizers)
+			}
+		})
+	}
+
+	t.Run("terminal pod reap blocks when newly created live pod misses warm census", func(t *testing.T) {
+		readyNode := stReadyNode("n-ready", corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue})
+		pvc := stTerminatingPVC("apps", "pvc-term-live", "", now.Add(-20*time.Minute))
+		termPod := stFinishedTerminalPod("apps", "term-pod", "n-ready", corev1.PodSucceeded, now.Add(-30*time.Minute), "pvc-term-live")
+		cs := fake.NewSimpleClientset(readyNode, pvc, termPod)
+
+		census := kube.NewSharedCensus(time.Minute)
+		census.Now = func() time.Time { return now }
+		if _, err := census.Pods(t.Context(), cs); err != nil {
+			t.Fatalf("warm census: %v", err)
+		}
+		if err := cs.Tracker().Add(fjjPodClaiming("apps", "late-live-pod", "pvc-term-live", corev1.PodRunning)); err != nil {
+			t.Fatalf("add late pod: %v", err)
+		}
+
+		j := &failedJobsJanitor{
+			cs: cs, dyn: fjjDynFake(), census: census, now: func() time.Time { return now },
+			queue: "failed-jobs-janitor", stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
+		}
+		metaPVC := &metav1.PartialObjectMetadata{ObjectMeta: pvc.ObjectMeta}
+		if reaped := j.reapBlockingTerminalPVCPodsWithCensus(t.Context(), metaPVC, &pvcCensus{}, now, 10); reaped != 0 {
+			t.Fatalf("reaped = %d, want 0 when live pod created after warm census", reaped)
+		}
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "term-pod", metav1.GetOptions{}); err != nil {
+			t.Fatalf("terminal pod must survive when live pod missing from warm SharedCensus: %v", err)
+		}
+	})
 }

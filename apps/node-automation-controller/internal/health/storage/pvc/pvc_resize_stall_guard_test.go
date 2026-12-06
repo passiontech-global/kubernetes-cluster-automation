@@ -6,6 +6,7 @@ package pvc
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -472,4 +475,294 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 			t.Fatalf("expected refunded target breaker to allow apps/web-0 on sweep 2, got %v", *evicted)
 		}
 	})
+
+	t.Run("k0smotron, capi-system, and kmc-* pods/PVCs are never evicted", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_PVC_RESIZE_BOUNCE_ENABLED", "true")
+
+		var objs []runtime.Object
+		for _, ns := range []string{"k0smotron", "capi-system", "kmc-prod"} {
+			pvc := pvcWithCondition(ns, "data-0", corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+			pvc.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+			pod := makePVCStallPod(ns, "cp-0", "data-0", stsOwner, nil)
+			objs = append(objs, pvc, pod)
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		evicted := capturePVCStallEvictions(cs, nil)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewPVCResizeStallGuardCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(*evicted) != 0 {
+			t.Fatalf("k0smotron/capi-system/kmc-* pods must never be evicted, got %v", *evicted)
+		}
+	})
 }
+
+func makeCNPGResizeRecycleFixture(ns, cluster, podName string, readyInstances int64, curPrimary string, base time.Time, crashMsg string) (*unstructured.Unstructured, *corev1.PersistentVolumeClaim, *corev1.Pod) {
+	cr := testutil.Unstructured(
+		k8smeta.GVRCNPGCluster.GroupVersion().WithKind("Cluster"), ns, cluster,
+		map[string]any{
+			"status": map[string]any{
+				"phase":          "Healthy",
+				"instances":      readyInstances,
+				"readyInstances": readyInstances,
+				"currentPrimary": curPrimary,
+				"targetPrimary":  curPrimary,
+			},
+		},
+	)
+	pvc := pvcWithCondition(ns, podName, corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+	pvc.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      podName,
+			UID:       types.UID("uid-" + ns + "-" + podName),
+			Labels: map[string]string{
+				"cnpg.io/cluster": cluster,
+				"role":            "primary",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name: "pgdata",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: podName},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "postgres"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "postgres",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CrashLoopBackOff",
+						Message: crashMsg,
+					},
+				},
+			}},
+		},
+	}
+	return cr, pvc, pod
+}
+
+func TestPVCResizeStallCNPGPrimaryRecycleGatesAndBreaker(t *testing.T) {
+	base := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+
+	t.Run("opt-in default false does not recycle CNPG primary", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+
+		cr, pvc, pod := makeCNPGResizeRecycleFixture("db", "pg", "pg-1", 2, "pg-1", base, "ENOSPC: no space left on device")
+		cs := fake.NewSimpleClientset(pvc, pod)
+		var podDeletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podDeletes.Add(1)
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(cr))
+		probetest.FreezeNow(d, base)
+
+		_ = probetest.Drive(t, t.Context(), d, NewPVCResizeStallGuardCheck(d))
+		if podDeletes.Load() != 0 {
+			t.Fatalf("default opt-in false must not delete CNPG primary, got %d deletes", podDeletes.Load())
+		}
+	})
+
+	t.Run("enabled + readyInstances==1 is blocked", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+		t.Setenv(EnvCNPGPrimaryResizeRecycleEnabled, "true")
+
+		cr, pvc, pod := makeCNPGResizeRecycleFixture("db", "pg-single", "pg-single-1", 1, "pg-single-1", base, "no space left on device")
+		cs := fake.NewSimpleClientset(pvc, pod)
+		var podDeletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podDeletes.Add(1)
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn(cr))
+		probetest.FreezeNow(d, base)
+
+		_ = probetest.Drive(t, t.Context(), d, NewPVCResizeStallGuardCheck(d))
+		if podDeletes.Load() != 0 {
+			t.Fatalf("readyInstances==1 must block CNPG primary recycle, got %d deletes", podDeletes.Load())
+		}
+	})
+
+	t.Run("enabled + readyInstances>=2 recycles once with UIDDeleteOptions (including kmc-*) and TargetBreaker blocks 2nd", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+		t.Setenv(EnvCNPGPrimaryResizeRecycleEnabled, "true")
+
+		crApp, pvcApp, podApp := makeCNPGResizeRecycleFixture("db", "pg-ha", "pg-ha-1", 2, "pg-ha-1", base, "ENOSPC")
+		crKMC, pvcKMC, podKMC := makeCNPGResizeRecycleFixture("kmc-prod", "kine-pg", "kine-pg-1", 2, "kine-pg-1", base, "CrashLoopBackOff")
+
+		cs := fake.NewSimpleClientset(pvcApp, podApp, pvcKMC, podKMC)
+		var uidPrecondOK atomic.Int32
+		var pvcDeletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			da := act.(ktesting.DeleteAction)
+			if opts := da.GetDeleteOptions(); opts.Preconditions != nil && opts.Preconditions.UID != nil && *opts.Preconditions.UID != "" {
+				uidPrecondOK.Add(1)
+			}
+			return false, nil, nil
+		})
+		cs.PrependReactor("delete", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			pvcDeletes.Add(1)
+			return false, nil, nil
+		})
+
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, 48*time.Hour)
+		d := probetest.NewDeps(cs, probetest.OpDyn(crApp, crKMC))
+		d.Policy = pol
+		chk := NewPVCResizeStallGuardCheck(d)
+
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-ha-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected db/pg-ha-1 recycled, get err=%v", err)
+		}
+		if _, err := cs.CoreV1().Pods("kmc-prod").Get(t.Context(), "kine-pg-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected kmc-prod/kine-pg-1 recycled, get err=%v", err)
+		}
+		if uidPrecondOK.Load() != 2 {
+			t.Fatalf("expected 2 UIDDeleteOptions pod deletes, got %d", uidPrecondOK.Load())
+		}
+		if pvcDeletes.Load() != 0 {
+			t.Fatalf("must NEVER delete PVCs/WAL files, got %d pvc deletes", pvcDeletes.Load())
+		}
+
+		// Recreate podApp past 30m cooldown (at +1h, still inside 24h breaker window): TargetBreaker max 1 stops 2nd recycle!
+		podApp2 := podApp.DeepCopy()
+		podApp2.UID = "uid-db-pg-ha-1-recreated"
+		_, _ = cs.CoreV1().Pods("db").Create(t.Context(), podApp2, metav1.CreateOptions{})
+		probetest.FreezeNow(d, base.Add(time.Hour))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-ha-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("TargetBreaker max 1 must block 2nd recycle within 24h, got err=%v", err)
+		}
+	})
+
+	t.Run("dry-run and maintenance block primary recycle", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+		t.Setenv(EnvCNPGPrimaryResizeRecycleEnabled, "true")
+
+		cr, pvc, pod := makeCNPGResizeRecycleFixture("db", "pg-dry", "pg-dry-1", 2, "pg-dry-1", base, "ENOSPC")
+		cs := fake.NewSimpleClientset(pvc, pod)
+		polDry := heal.NewPolicy()
+		polDry.ConfigureDryRun(true, nil)
+		d := probetest.NewDeps(cs, probetest.OpDyn(cr))
+		d.Policy = polDry
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewPVCResizeStallGuardCheck(d))
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("dry-run must preserve CNPG primary pod, got err=%v", err)
+		}
+
+		// Cordon node worker-1 -> ScopeNode maintenance hold blocks recycle.
+		nodeCordoned := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+			Spec: corev1.NodeSpec{
+				Unschedulable: true,
+				Taints: []corev1.Taint{{
+					Key:       corev1.TaintNodeUnschedulable,
+					Effect:    corev1.TaintEffectNoSchedule,
+					TimeAdded: ptrMetaTime(metav1.NewTime(base.Add(-5 * time.Minute))),
+				}},
+			},
+		}
+		csMaint := fake.NewSimpleClientset(nodeCordoned, pvc, pod)
+		dMaint := probetest.NewDeps(csMaint, probetest.OpDyn(cr))
+		probetest.FreezeNow(dMaint, base)
+		_ = probetest.Drive(t, t.Context(), dMaint, NewPVCResizeStallGuardCheck(dMaint))
+		if _, err := csMaint.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("maintenance hold must preserve CNPG primary pod, got err=%v", err)
+		}
+
+		// ScopeAny: cordoned standby node (different from primary pod's node) also blocks primary recycle!
+		nodeStandbyCordoned := nodeCordoned.DeepCopy()
+		nodeStandbyCordoned.Name = "standby-node"
+		podOnW1 := pod.DeepCopy()
+		podOnW1.Spec.NodeName = "worker-uncordoned"
+		csScopeAny := fake.NewSimpleClientset(nodeStandbyCordoned, pvc, podOnW1)
+		dScopeAny := probetest.NewDeps(csScopeAny, probetest.OpDyn(cr))
+		probetest.FreezeNow(dScopeAny, base)
+		_ = probetest.Drive(t, t.Context(), dScopeAny, NewPVCResizeStallGuardCheck(dScopeAny))
+		if _, err := csScopeAny.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("ScopeAny must block CNPG primary recycle when another node is cordoned, got err=%v", err)
+		}
+
+		// Non-empty cnpg.io/fencedInstances OR Cluster self-heal="false" also block recycle!
+		crFenced := cr.DeepCopy()
+		crFenced.SetAnnotations(map[string]string{"cnpg.io/fencedInstances": `["pg-dry-2"]`})
+		csFenced := fake.NewSimpleClientset(pvc, pod)
+		dFenced := probetest.NewDeps(csFenced, probetest.OpDyn(crFenced))
+		probetest.FreezeNow(dFenced, base)
+		_ = probetest.Drive(t, t.Context(), dFenced, NewPVCResizeStallGuardCheck(dFenced))
+		if _, err := csFenced.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("non-empty fencedInstances must block CNPG primary recycle, got err=%v", err)
+		}
+
+		crSelfHealFalse := cr.DeepCopy()
+		crSelfHealFalse.SetAnnotations(map[string]string{"passiontech.dev/self-heal": "false"})
+		csOptOut := fake.NewSimpleClientset(pvc, pod)
+		dOptOut := probetest.NewDeps(csOptOut, probetest.OpDyn(crSelfHealFalse))
+		probetest.FreezeNow(dOptOut, base)
+		_ = probetest.Drive(t, t.Context(), dOptOut, NewPVCResizeStallGuardCheck(dOptOut))
+		if _, err := csOptOut.CoreV1().Pods("db").Get(t.Context(), "pg-dry-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("passiontech.dev/self-heal=false on CNPG Cluster must block primary recycle, got err=%v", err)
+		}
+	})
+
+	t.Run("currentPrimary empty with targetPrimary set blocks recycle despite primary pod label", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Cleanup(pvcResizeStalledGauge.Reset)
+		t.Setenv(EnvCNPGPrimaryResizeRecycleEnabled, "true")
+
+		for _, tc := range []struct {
+			name       string
+			tgtPrimary string
+		}{
+			{name: "targetPrimary set during failover", tgtPrimary: "pg-failover-2"},
+			{name: "targetPrimary empty (no elected primary)", tgtPrimary: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cr, pvc, pod := makeCNPGResizeRecycleFixture("db", "pg-failover", "pg-failover-1", 2, "", base, "ENOSPC")
+				_ = unstructured.SetNestedField(cr.Object, tc.tgtPrimary, "status", "targetPrimary")
+				pod.Labels["role"] = "primary"
+				pod.Labels["cnpg.io/instanceRole"] = "primary"
+
+				cs := fake.NewSimpleClientset(pvc, pod)
+				var deletes atomic.Int32
+				cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					deletes.Add(1)
+					return false, nil, nil
+				})
+				d := probetest.NewDeps(cs, probetest.OpDyn(cr))
+				pol := heal.NewPolicy()
+				pol.ConfigureBudget(10, 48*time.Hour)
+				d.Policy = pol
+				probetest.FreezeNow(d, base)
+
+				_ = probetest.Drive(t, t.Context(), d, NewPVCResizeStallGuardCheck(d))
+				if deletes.Load() != 0 {
+					t.Fatalf("empty currentPrimary (%s) must block recycle even with primary pod label, got %d deletes", tc.name, deletes.Load())
+				}
+				if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-failover-1", metav1.GetOptions{}); err != nil {
+					t.Fatalf("pod must survive when currentPrimary is empty: %v", err)
+				}
+			})
+		}
+	})
+}
+
+func ptrMetaTime(t metav1.Time) *metav1.Time { return &t }

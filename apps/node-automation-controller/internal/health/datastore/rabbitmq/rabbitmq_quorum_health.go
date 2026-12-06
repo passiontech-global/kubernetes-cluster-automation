@@ -14,7 +14,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -119,17 +118,15 @@ func rabbitHealableFindings(reasons map[string]bool) bool {
 // the gray-failure guard: a member under a Prometheus alarm keeps
 // reporting Ready, and counting it would let a 3-node cluster at
 // 2/3 Ready approve a delete that drops it to 1/3 — Raft quorum
-// loss (rabbitmq-quorum-heal). An unlabeled pod resolves through its
-// controller owner; unlabeled AND unowned reads 0 — no provable
-// siblings, fail closed.
-func rabbitReadySiblings(readyByCluster map[string]int,
-	readyByOwner map[types.UID]int, pod *corev1.Pod) int {
-	var ready int
-	if key := rabbitClusterKey(pod); key != "" {
-		ready = readyByCluster[key]
-	} else if ref := metav1.GetControllerOf(pod); ref != nil {
-		ready = readyByOwner[ref.UID]
+// loss (rabbitmq-quorum-heal). An unowned pod ALWAYS reads 0 — even
+// when carrying app.kubernetes.io/name — so bare/unowned pods
+// never pass quorum gates.
+func rabbitReadySiblings(readyBySTS map[string]int, pod *corev1.Pod) int {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Kind != "StatefulSet" {
+		return 0
 	}
+	ready := readyBySTS[pod.Namespace+"/"+ref.Name]
 	// The target may itself still report Ready under an alarm —
 	// discount self so the guard requires GENUINELY other members.
 	if ready > 0 && probefw.PodRunningReady(pod) {

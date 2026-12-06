@@ -33,7 +33,7 @@ func (d *Deps) AllPVCs(ctx context.Context) ([]corev1.PersistentVolumeClaim, err
 	if err != nil {
 		return nil, err
 	}
-	return kube.FilterPVCTombstones(ctx, pvcs), nil
+	return s.pvcCensusView(ctx, pvcs), nil
 }
 
 // AllPersistentVolumes is the PV census twin — cluster-scoped, so

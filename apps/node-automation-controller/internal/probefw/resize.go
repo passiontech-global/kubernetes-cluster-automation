@@ -417,6 +417,7 @@ func (d *Deps) recordOrigLimit(ctx context.Context, pod *corev1.Pod, container s
 		Obj:    pod,
 		Action: recordAct,
 		Now:    now,
+		Policy: d.Policy,
 	}, func(pctx context.Context) error {
 		_, err := d.CS.CoreV1().Pods(pod.Namespace).Patch(
 			pctx, pod.Name, types.MergePatchType, annoPatch, metav1.PatchOptions{},

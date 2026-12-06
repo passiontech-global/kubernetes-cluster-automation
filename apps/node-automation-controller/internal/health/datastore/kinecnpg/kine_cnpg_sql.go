@@ -16,7 +16,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -104,14 +103,16 @@ func buildPGXConfig(cfg dbConnConfig) (*pgx.ConnConfig, error) {
 	if sslMode == "" {
 		sslMode = "require"
 	}
-	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s",
-		url.QueryEscape(cfg.User),
-		url.QueryEscape(cfg.Password),
-		net.JoinHostPort(cfg.Host, port),
-		url.PathEscape(cfg.Database),
-		url.QueryEscape(sslMode),
-	)
-	pcfg, err := pgx.ParseConfig(dsn)
+	q := url.Values{}
+	q.Set("sslmode", sslMode)
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.User, cfg.Password),
+		Host:     net.JoinHostPort(cfg.Host, port),
+		Path:     "/" + cfg.Database,
+		RawQuery: q.Encode(),
+	}
+	pcfg, err := pgx.ParseConfig(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("parse pgx config for %s: %w", cfg.Host, err)
 	}
@@ -349,7 +350,7 @@ func (c *KineCNPGMaintCheck) buildConnConfig(ctx context.Context, tgt targetConf
 	if isPoolerHost(host) {
 		return dbConnConfig{}, fmt.Errorf("target %s configured with pooler host %q — refusing indirect connection", tgt.clusterKey(), host)
 	}
-	sec, err := c.CS.CoreV1().Secrets(tgt.namespace).Get(ctx, tgt.secretName, metav1.GetOptions{})
+	sec, err := c.GetSecret(ctx, tgt.namespace, tgt.secretName)
 	if err != nil {
 		return dbConnConfig{}, fmt.Errorf("get credentials secret %s/%s: %w", tgt.namespace, tgt.secretName, err)
 	}

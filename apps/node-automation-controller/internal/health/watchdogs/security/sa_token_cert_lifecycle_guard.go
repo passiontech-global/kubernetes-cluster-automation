@@ -19,6 +19,7 @@ package security
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -117,40 +118,63 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	pcrOK := true
 	if c.Dyn != nil {
-		var pcrErr error
-		var pcrFindings []saTokenCertFinding
-		pcrFindings, pcrErr = c.scanPodCertificateRequests(ctx, log, now, liveFirstSeen)
-		if pcrErr != nil {
+		pcrFindings, pcrForbidden, pcrErr := c.scanPodCertificateRequests(ctx, log, now, liveFirstSeen)
+		if pcrErr != nil || pcrForbidden {
 			pcrOK = false
-			rep.CarryLedgerWhere(&c.emitted, "podcertificaterequest scan error", func(_ string, lv []string) bool {
+			why := "podcertificaterequest scan error"
+			if pcrForbidden {
+				why = "podcertificaterequest list forbidden (403)"
+			}
+			rep.CarryLedgerWhere(&c.emitted, why, func(_ string, lv []string) bool {
 				return len(lv) > 2 && (lv[2] == saTokenCertReasonPCRPending || lv[2] == saTokenCertReasonPCRDenied)
 			})
-			rep.InfraErr(pcrErr)
+			if pcrErr != nil {
+				rep.InfraErr(pcrErr)
+			}
 		} else {
 			findings = append(findings, pcrFindings...)
 		}
 	}
 
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "sa_401", Query: saTokenCert401PromQueryString}},
-		Report:  &rep,
-		Ledger:  &c.emitted,
-		CarryPred: func(_ string, lv []string) bool {
-			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
-		},
-		UnconfiguredReason: "prometheus unconfigured",
-		QueryErrorReason:   "prometheus unavailable",
-	})
-	promOK := sw.OK()
+	var promOK bool
 	var affectedSAs []types.NamespacedName
-	if promOK {
-		var saFindings []saTokenCertFinding
-		saFindings, affectedSAs = c.scanSA401Traps(log, now, sw.At(0).Samples, liveFirstSeen)
-		findings = append(findings, saFindings...)
-	} else if sw.Unconfigured {
+	runSA401, gateErr := c.ShouldRunAPIServerPromQL(ctx)
+	switch {
+	case !runSA401 && errors.Is(gateErr, probefw.ErrNoPromEndpoint):
+		rep.CarryLedgerWhere(&c.emitted, "prometheus unconfigured", func(_ string, lv []string) bool {
+			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
+		})
 		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query")
-	} else {
-		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", sw.Err)
+	case !runSA401 && gateErr != nil:
+		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
+		})
+		rep.InfraErr(gateErr)
+		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", gateErr)
+	case !runSA401:
+		promOK = true
+		log.V(1).Info("sa-token-cert-lifecycle-guard: hosted control plane without apiserver metrics — skipping 401 query")
+	default:
+		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+			Queries: []probefw.PromSweepQuery{{Name: "sa_401", Query: saTokenCert401PromQueryString}},
+			Report:  &rep,
+			Ledger:  &c.emitted,
+			CarryPred: func(_ string, lv []string) bool {
+				return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
+			},
+			UnconfiguredReason: "prometheus unconfigured",
+			QueryErrorReason:   "prometheus unavailable",
+		})
+		promOK = sw.OK()
+		if promOK {
+			var saFindings []saTokenCertFinding
+			saFindings, affectedSAs = c.scanSA401Traps(log, now, sw.At(0).Samples, liveFirstSeen)
+			findings = append(findings, saFindings...)
+		} else if sw.Unconfigured {
+			log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query")
+		} else {
+			log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", sw.Err)
+		}
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -197,17 +221,17 @@ func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 	log logr.Logger,
 	now time.Time,
 	liveFirstSeen map[string]bool,
-) ([]saTokenCertFinding, error) {
+) ([]saTokenCertFinding, bool, error) {
 	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
-			return nil, nil
+			return nil, false, nil
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("PodCertificateRequest list skipped (403)", "error", err)
-			return nil, nil
+			return nil, true, nil
 		}
-		return nil, fmt.Errorf("list podcertificaterequests: %w", err)
+		return nil, false, fmt.Errorf("list podcertificaterequests: %w", err)
 	}
 
 	var out []saTokenCertFinding
@@ -254,7 +278,7 @@ func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 			regarding:  ref,
 		})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 type saTokenCertPCRStatus struct {
@@ -381,7 +405,9 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 			continue
 		}
-		if probefw.IsProtectedSystemNamespace(p.Namespace) || probefw.IsDBQuorumWorkload(p.Labels) {
+		if probefw.IsProtectedSystemNamespace(p.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(p.Namespace) ||
+			probefw.IsDBQuorumWorkload(p.Labels) {
 			continue
 		}
 		ctrl := metav1.GetControllerOf(p)

@@ -4,11 +4,14 @@
 package netlinkx
 
 import (
+	"errors"
+	"io"
 	"net"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -269,4 +272,365 @@ func TestRoutesAndLinkIndexSelf(t *testing.T) {
 	if !foundLocal {
 		t.Fatalf("Routes(%d) missing RT_TABLE_LOCAL (255) entries; got %d routes", pid, len(routes))
 	}
+}
+
+func TestFilterIPv4RulesMixedKernelDumpAndReservedProtection(t *testing.T) {
+	_, overlayV4, _ := net.ParseCIDR("172.29.0.0/16")
+	_, overlayV6, _ := net.ParseCIDR("fd00:29::/48")
+
+	// Realistic mixed IPv4 + IPv6 kernel-dump fixture matching `ip rule show`
+	// on dual-stack nodes, including kernel reserved rules/tables.
+	dump := []Rule{
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET, Priority: 1400, Mark: 0x1000, Mask: func() *uint32 { v := uint32(0x1000); return &v }(), Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 1400, Mark: 0x2000, Table: 100},
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Dport: NewRulePortRange(6443, 6443), Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 1500, Dst: overlayV4, Table: 100},
+		{Family: unix.AF_INET6, Priority: 1500, Dst: overlayV6, Table: 100},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+
+	got := FilterIPv4Rules(dump)
+	if len(got) != 5 {
+		t.Fatalf("FilterIPv4Rules len = %d, want 5 IPv4 rules; got=%+v", len(got), got)
+	}
+	for _, r := range got {
+		if r.Family != unix.AF_INET {
+			t.Fatalf("FilterIPv4Rules leaked non-AF_INET rule: %+v", r)
+		}
+		if r.Priority == 1499 {
+			t.Fatalf("FilterIPv4Rules leaked IPv6 pref 1499 rule: %+v", r)
+		}
+	}
+	// Reserved kernel rules/tables remain protected in filtered output.
+	if !IsProtectedKernelRule(got[0]) || !IsProtectedKernelRule(got[3]) || !IsProtectedKernelRule(got[4]) {
+		t.Fatalf("protected kernel rules failed guard after filtering: %+v", got)
+	}
+	if !IsReservedRouteTable(unix.RT_TABLE_DEFAULT) || !IsReservedRouteTable(unix.RT_TABLE_MAIN) || !IsReservedRouteTable(unix.RT_TABLE_LOCAL) {
+		t.Fatal("reserved route tables must stay protected")
+	}
+}
+
+func TestRulesV4SelfAndRouteHandleTimeout(t *testing.T) {
+	pid := os.Getpid()
+	rules, err := RulesV4(pid)
+	if err != nil {
+		t.Fatalf("RulesV4(%d): %v", pid, err)
+	}
+	for _, r := range rules {
+		if r.Family != unix.AF_INET {
+			t.Fatalf("RulesV4 returned non-AF_INET rule: %+v", r)
+		}
+	}
+	var sawLocal bool
+	for _, r := range rules {
+		if r.Priority == 0 && r.Table == unix.RT_TABLE_LOCAL {
+			sawLocal = true
+			break
+		}
+	}
+	if !sawLocal {
+		t.Fatalf("RulesV4(%d) missing pref 0 local rule; got %d rules", pid, len(rules))
+	}
+}
+
+type fakeRouteLink struct {
+	attrs netlink.LinkAttrs
+}
+
+func (l fakeRouteLink) Attrs() *netlink.LinkAttrs { return &l.attrs }
+func (l fakeRouteLink) Type() string              { return "dummy" }
+
+type fakeRouteHandle struct {
+	links      map[string]netlink.Link
+	routes     []netlink.Route
+	rules      []netlink.Rule
+	timeout    time.Duration
+	timeoutErr error
+	closed     int
+	mutCalls   int
+	addedRules []netlink.Rule
+	delRoutes  []netlink.Route
+	replRoutes []netlink.Route
+}
+
+func (f *fakeRouteHandle) LinkByName(name string) (netlink.Link, error) {
+	if l, ok := f.links[name]; ok {
+		return l, nil
+	}
+	return nil, netlink.LinkNotFoundError{}
+}
+func (f *fakeRouteHandle) LinkDel(netlink.Link) error                         { f.mutCalls++; return nil }
+func (f *fakeRouteHandle) LinkSetTxQLen(netlink.Link, int) error              { f.mutCalls++; return nil }
+func (f *fakeRouteHandle) AddrList(netlink.Link, int) ([]netlink.Addr, error) { return nil, nil }
+func (f *fakeRouteHandle) RouteListFiltered(_ int, filter *netlink.Route, mask uint64) ([]netlink.Route, error) {
+	var out []netlink.Route
+	for _, r := range f.routes {
+		if mask&netlink.RT_FILTER_TABLE != 0 && filter.Table != unix.RT_TABLE_UNSPEC && r.Table != filter.Table {
+			continue
+		}
+		if mask&netlink.RT_FILTER_OIF != 0 && r.LinkIndex != filter.LinkIndex {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+func (f *fakeRouteHandle) RouteDel(r *netlink.Route) error {
+	f.mutCalls++
+	f.delRoutes = append(f.delRoutes, *r)
+	return nil
+}
+func (f *fakeRouteHandle) RouteReplace(r *netlink.Route) error {
+	f.mutCalls++
+	f.replRoutes = append(f.replRoutes, *r)
+	return nil
+}
+func (f *fakeRouteHandle) RouteGetWithOptions(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
+	return nil, nil
+}
+func (f *fakeRouteHandle) RuleList(family int) ([]netlink.Rule, error) {
+	if family == netlink.FAMILY_ALL {
+		return slices.Clone(f.rules), nil
+	}
+	var out []netlink.Rule
+	for _, r := range f.rules {
+		if family == netlink.FAMILY_V4 && r.Family == unix.AF_INET {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+func (f *fakeRouteHandle) RuleAdd(r *netlink.Rule) error {
+	f.mutCalls++
+	f.addedRules = append(f.addedRules, *r)
+	return nil
+}
+func (f *fakeRouteHandle) RuleDel(*netlink.Rule) error                 { f.mutCalls++; return nil }
+func (f *fakeRouteHandle) NeighList(int, int) ([]netlink.Neigh, error) { return nil, nil }
+func (f *fakeRouteHandle) NeighDel(*netlink.Neigh) error               { f.mutCalls++; return nil }
+func (f *fakeRouteHandle) SetSocketTimeout(to time.Duration) error {
+	f.timeout = to
+	return f.timeoutErr
+}
+func (f *fakeRouteHandle) Close() { f.closed++ }
+
+type fakeCloser struct{ closed *int }
+
+func (c fakeCloser) Close() error { *c.closed++; return nil }
+
+func TestRouteSession_RealisticDumpGuardsAndLifecycle(t *testing.T) {
+	_, ov4, _ := net.ParseCIDR("172.29.0.0/16")
+	_, ov6, _ := net.ParseCIDR("fd00:29::/48")
+	fh := &fakeRouteHandle{
+		links: map[string]netlink.Link{
+			"neb1": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 9, Name: "neb1"}},
+			"lo":   fakeRouteLink{attrs: netlink.LinkAttrs{Index: 1, Name: "lo"}},
+		},
+		routes: []netlink.Route{
+			{Table: unix.RT_TABLE_MAIN, LinkIndex: 9},
+			{Table: unix.RT_TABLE_LOCAL, LinkIndex: 9},
+			{Table: unix.RT_TABLE_DEFAULT, LinkIndex: 9},
+			{Table: 100, LinkIndex: 9},
+			{Table: 188, LinkIndex: 9},
+		},
+		rules: []netlink.Rule{
+			{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+			{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+			{Family: unix.AF_INET, Priority: 1500, Dst: ov4, Table: 100},
+			{Family: unix.AF_INET6, Priority: 1500, Dst: ov6, Table: 100},
+			{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		},
+	}
+
+	var openCalls int
+	sess, err := openRouteSessionWith(1, netnsOps{
+		sameNetNS: func(int) (bool, error) { return true, nil },
+	}, func() (routeHandleOps, error) {
+		openCalls++
+		return fh, nil
+	})
+	if err != nil {
+		t.Fatalf("openRouteSessionWith: %v", err)
+	}
+	if openCalls != 1 || fh.timeout != defaultRouteHandleTimeout {
+		t.Fatalf("openCalls=%d timeout=%v, want (1, %v)", openCalls, fh.timeout, defaultRouteHandleTimeout)
+	}
+
+	// Read paths share the single handle.
+	idx, err := sess.LinkIndex("neb1")
+	if err != nil || idx != 9 {
+		t.Fatalf("sess.LinkIndex(neb1) = (%d, %v)", idx, err)
+	}
+	tables, err := sess.RouteTablesForDev("neb1")
+	if err != nil || !slices.Equal(tables, []int{100, 188}) {
+		t.Fatalf("sess.RouteTablesForDev = (%v, %v), want [100 188]", tables, err)
+	}
+	v4Rules, err := sess.RulesV4()
+	if err != nil || len(v4Rules) != 3 {
+		t.Fatalf("sess.RulesV4 = (%d rules, %v), want 3", len(v4Rules), err)
+	}
+
+	// Guard rejections must refuse BEFORE touching the underlying netlink handle.
+	mutBefore := fh.mutCalls
+	if err := sess.RouteFlushTable(unix.RT_TABLE_MAIN); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RouteFlushTable(main) = %v", err)
+	}
+	if err := sess.RouteFlushTable(unix.RT_TABLE_LOCAL); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RouteFlushTable(local) = %v", err)
+	}
+	if err := sess.RouteReplaceDefault("lo", net.IPv4(10, 0, 0, 1), 100); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RouteReplaceDefault(lo) = %v", err)
+	}
+	if err := sess.RuleDel(Rule{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RuleDel(32766) = %v", err)
+	}
+	if err := sess.RuleAdd(Rule{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RuleAdd(0) = %v", err)
+	}
+	if err := sess.RouteDelHost(net.IPv4(127, 0, 0, 1), unix.RT_TABLE_MAIN); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("RouteDelHost(loopback) = %v", err)
+	}
+	if err := sess.LinkDel("lo"); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("LinkDel(lo) = %v", err)
+	}
+	if fh.mutCalls != mutBefore {
+		t.Fatalf("guard rejections mutated handle: mutCalls=%d -> %d", mutBefore, fh.mutCalls)
+	}
+
+	// Allowed mutations use the open handle; Close is idempotent and subsequent ops fail closed.
+	if err := sess.RouteReplaceDefault("neb1", net.IPv4(10, 0, 0, 1), 100); err != nil {
+		t.Fatalf("RouteReplaceDefault(neb1, 100): %v", err)
+	}
+	if err := sess.RouteFlushTable(188); err != nil {
+		t.Fatalf("RouteFlushTable(188): %v", err)
+	}
+	if len(fh.replRoutes) != 1 || len(fh.delRoutes) != 1 {
+		t.Fatalf("replRoutes=%d delRoutes=%d, want (1, 1)", len(fh.replRoutes), len(fh.delRoutes))
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = sess.Close()
+	if fh.closed != 1 {
+		t.Fatalf("Close count = %d, want 1", fh.closed)
+	}
+	if _, err := sess.Routes(); !errors.Is(err, errClosedRouteSession) {
+		t.Fatalf("closed session Routes err = %v, want errClosedRouteSession", err)
+	}
+}
+
+func TestRouteSession_NetnsRestoreAndCleanupOnError(t *testing.T) {
+	t.Run("setns enter error unlocks thread and closes fds without opening handle", func(t *testing.T) {
+		var locks, unlocks, closedFds, handleOpens int
+		ops := netnsOps{
+			sameNetNS:  func(int) (bool, error) { return false, nil },
+			openSelf:   func() (io.Closer, int, error) { return fakeCloser{&closedFds}, 11, nil },
+			openTarget: func(int) (io.Closer, int, error) { return fakeCloser{&closedFds}, 22, nil },
+			setns: func(fd, _ int) error {
+				if fd == 22 {
+					return unix.EPERM
+				}
+				return nil
+			},
+			lockThread:   func() { locks++ },
+			unlockThread: func() { unlocks++ },
+		}
+		_, err := openRouteSessionWith(42, ops, func() (routeHandleOps, error) {
+			handleOpens++
+			return &fakeRouteHandle{}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "setns pid 42") {
+			t.Fatalf("expected setns error, got %v", err)
+		}
+		if locks != 1 || unlocks != 1 || closedFds != 2 || handleOpens != 0 {
+			t.Fatalf("locks=%d unlocks=%d closedFds=%d handleOpens=%d", locks, unlocks, closedFds, handleOpens)
+		}
+	})
+
+	t.Run("handle open error still restores self netns and unlocks thread", func(t *testing.T) {
+		var locks, unlocks, closedFds int
+		var setnsSeq []int
+		ops := netnsOps{
+			sameNetNS:  func(int) (bool, error) { return false, nil },
+			openSelf:   func() (io.Closer, int, error) { return fakeCloser{&closedFds}, 11, nil },
+			openTarget: func(int) (io.Closer, int, error) { return fakeCloser{&closedFds}, 22, nil },
+			setns: func(fd, _ int) error {
+				setnsSeq = append(setnsSeq, fd)
+				return nil
+			},
+			lockThread:   func() { locks++ },
+			unlockThread: func() { unlocks++ },
+		}
+		_, err := openRouteSessionWith(42, ops, func() (routeHandleOps, error) {
+			return nil, errors.New("socket boom")
+		})
+		if err == nil || !strings.Contains(err.Error(), "socket boom") {
+			t.Fatalf("expected socket boom, got %v", err)
+		}
+		if !slices.Equal(setnsSeq, []int{22, 11}) || locks != 1 || unlocks != 1 || closedFds != 2 {
+			t.Fatalf("setnsSeq=%v locks=%d unlocks=%d closedFds=%d", setnsSeq, locks, unlocks, closedFds)
+		}
+	})
+
+	t.Run("restore netns error quarantines dirty thread and closes handle", func(t *testing.T) {
+		var locks, unlocks, closedFds int
+		fh := &fakeRouteHandle{}
+		ops := netnsOps{
+			sameNetNS:  func(int) (bool, error) { return false, nil },
+			openSelf:   func() (io.Closer, int, error) { return fakeCloser{&closedFds}, 11, nil },
+			openTarget: func(int) (io.Closer, int, error) { return fakeCloser{&closedFds}, 22, nil },
+			setns: func(fd, _ int) error {
+				if fd == 11 {
+					return unix.EIO
+				}
+				return nil
+			},
+			lockThread:   func() { locks++ },
+			unlockThread: func() { unlocks++ },
+		}
+		_, err := openRouteSessionWith(42, ops, func() (routeHandleOps, error) {
+			return fh, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "restore netns") {
+			t.Fatalf("expected restore netns error, got %v", err)
+		}
+		if locks != 1 || unlocks != 0 || fh.closed != 1 || closedFds != 2 {
+			t.Fatalf("locks=%d unlocks=%d fh.closed=%d closedFds=%d", locks, unlocks, fh.closed, closedFds)
+		}
+	})
+
+	t.Run("SetSocketTimeout failure closes handle", func(t *testing.T) {
+		fh := &fakeRouteHandle{timeoutErr: errors.New("setsockopt fail")}
+		ops := netnsOps{
+			sameNetNS: func(int) (bool, error) { return true, nil },
+		}
+		_, err := openRouteSessionWith(42, ops, func() (routeHandleOps, error) {
+			return fh, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "socket timeout") || fh.closed != 1 {
+			t.Fatalf("err=%v fh.closed=%d", err, fh.closed)
+		}
+	})
+
+	t.Run("live WithRouteSession on self netns", func(t *testing.T) {
+		pid := os.Getpid()
+		err := WithRouteSession(pid, func(s *RouteSession) error {
+			idx, err := s.LinkIndex("lo")
+			if err != nil || idx <= 0 {
+				return errors.New("lo missing")
+			}
+			rules, err := s.RulesV4()
+			if err != nil || len(rules) == 0 {
+				return errors.New("rules missing")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithRouteSession(%d): %v", pid, err)
+		}
+	})
 }

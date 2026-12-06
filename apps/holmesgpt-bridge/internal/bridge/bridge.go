@@ -9,18 +9,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
 	defaultShutdownDrainBudget     = 3 * time.Second
 	defaultSelfHealFastPathTimeout = 10 * time.Second
+	defaultTelegramDeliveryGrace   = 5 * time.Second
+	defaultFastPathMaxConcurrency  = 8
+	defaultFastPathQueueSize       = 32
 )
 
 // Job is one queued HolmesGPT investigation.
@@ -31,6 +34,7 @@ type Job struct {
 	Severity        string
 	FallbackSummary string
 	DedupKeys       []string
+	ReservedAt      time.Time
 }
 
 // RateLimitError carries an optional Retry-After duration.
@@ -59,27 +63,19 @@ type Bridge struct {
 
 	queue               chan Job
 	workerAlive         atomic.Bool
+	fastPathMu          sync.Mutex
+	fastPathQueue       []SelfHealPayload
+	fastPathWorkers     int
 	fastPathWG          sync.WaitGroup
 	shutdownDrainBudget time.Duration
 }
 
-func sameOriginClient(base *http.Client, rawBaseURL string, timeout time.Duration, sharedTransport http.RoundTripper) *http.Client {
-	parsedBase, err := url.Parse(strings.TrimSpace(rawBaseURL))
+func parseBaseURL(raw string) *url.URL {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		parsedBase = nil
+		return nil
 	}
-	if base == nil {
-		return &http.Client{
-			Timeout:       timeout,
-			Transport:     sharedTransport,
-			CheckRedirect: httpx.SameOriginRedirectPolicy(parsedBase),
-		}
-	}
-	c := *base
-	if c.CheckRedirect == nil {
-		c.CheckRedirect = httpx.SameOriginRedirectPolicy(parsedBase)
-	}
-	return &c
+	return u
 }
 
 // New constructs a Bridge with its queue and HTTP client.
@@ -99,13 +95,16 @@ func New(cfg Config, client *http.Client) *Bridge {
 	if cfg.IgnoredAlertnames == nil {
 		cfg.IgnoredAlertnames = map[string]bool{"Watchdog": true, "InfoInhibitor": true}
 	}
-	var sharedTransport http.RoundTripper
-	if client == nil {
-		sharedTransport = httpx.PooledTransport(8, nil)
-	}
 	timeout := cfg.HolmesTimeout + 10*time.Second
-	holmesClient := sameOriginClient(client, cfg.HolmesURL, timeout, sharedTransport)
-	tgClient := sameOriginClient(client, cfg.TelegramAPIBase, timeout, sharedTransport)
+	baseClient := client
+	if baseClient == nil {
+		baseClient = &http.Client{
+			Timeout:   timeout,
+			Transport: httpx.PooledTransport(8, nil),
+		}
+	}
+	holmesClient := httpx.EnsureSameOriginClient(baseClient, parseBaseURL(cfg.HolmesURL), timeout, 8)
+	tgClient := httpx.EnsureSameOriginClient(baseClient, parseBaseURL(cfg.TelegramAPIBase), timeout, 8)
 	b := &Bridge{
 		cfg:                 cfg,
 		client:              holmesClient,
@@ -142,8 +141,8 @@ func parseRetryAfterHeader(hdr http.Header, now time.Time) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	if f, err := strconv.ParseFloat(raw, 64); err == nil && f >= 0 {
-		return time.Duration(f * float64(time.Second))
+	if d, err := envx.ParseFloatSeconds(raw); err == nil {
+		return d
 	}
 	if t, err := http.ParseTime(raw); err == nil {
 		if d := t.Sub(now); d > 0 {
@@ -169,6 +168,15 @@ func strOr(v any, def string) string {
 		return def
 	}
 	return s
+}
+
+func (b *Bridge) closeIdleConnections() {
+	if b.client != nil {
+		b.client.CloseIdleConnections()
+	}
+	if b.tgClient != nil && b.tgClient != b.client {
+		b.tgClient.CloseIdleConnections()
+	}
 }
 
 func truncateRunes(s string, maxChars int) string {

@@ -20,6 +20,9 @@
 package envx
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -205,6 +208,26 @@ func durationValue(key, v string, def time.Duration) time.Duration {
 // subsystem and crash-loop the daemon.
 func Duration(key string, def time.Duration) time.Duration {
 	return durationValue(key, os.Getenv(key), def)
+}
+
+// ParseFloatSeconds parses raw (trimmed) as a finite, non-negative
+// floating-point number of seconds and converts it to time.Duration.
+// Empty strings, unparseable inputs, NaN, ±Inf, negative values, and
+// values whose nanosecond conversion overflows time.Duration are rejected.
+func ParseFloatSeconds(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, fmt.Errorf("invalid float seconds %q", raw)
+	}
+	ns := f * float64(time.Second)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("float seconds overflow %q", raw)
+	}
+	return time.Duration(ns), nil
 }
 
 // SplitCommaList splits a comma-separated string, trimming spaces and

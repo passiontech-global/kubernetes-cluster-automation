@@ -733,7 +733,7 @@ func TestForceDeletePodWithPVCDoesNotReserveDisruption(t *testing.T) {
 }
 
 // DeletePod and ForceDeletePod release the workload disruption slot on
-// 404/409/429 (non-disruptive API rejections), while 500 keeps it held.
+// all non-executed API errors (403, 404, 409, 429, 5xx).
 func TestDeleteAndForceDeleteReleaseDisruptionOnAPIRefusals(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
@@ -743,6 +743,12 @@ func TestDeleteAndForceDeleteReleaseDisruptionOnAPIRefusals(t *testing.T) {
 		wantErr     bool
 		wantSibling bool
 	}{
+		{
+			name:        "DeletePod 403 releases slot",
+			reactorErr:  apierrors.NewForbidden(corev1.Resource("pods"), "x", errors.New("rbac")),
+			wantErr:     true,
+			wantSibling: true,
+		},
 		{
 			name:        "DeletePod 404 releases slot",
 			reactorErr:  apierrors.NewNotFound(corev1.Resource("pods"), "x"),
@@ -760,10 +766,17 @@ func TestDeleteAndForceDeleteReleaseDisruptionOnAPIRefusals(t *testing.T) {
 			wantSibling: true,
 		},
 		{
-			name:        "DeletePod 500 keeps slot held",
+			name:        "DeletePod 500 releases slot",
 			reactorErr:  apierrors.NewInternalError(errors.New("boom")),
 			wantErr:     true,
-			wantSibling: false,
+			wantSibling: true,
+		},
+		{
+			name:        "ForceDeletePod 403 releases slot",
+			force:       true,
+			reactorErr:  apierrors.NewForbidden(corev1.Resource("pods"), "x", errors.New("rbac")),
+			wantErr:     true,
+			wantSibling: true,
 		},
 		{
 			name:        "ForceDeletePod 404 releases slot",
@@ -781,6 +794,13 @@ func TestDeleteAndForceDeleteReleaseDisruptionOnAPIRefusals(t *testing.T) {
 			name:        "ForceDeletePod 429 releases slot",
 			force:       true,
 			reactorErr:  apierrors.NewTooManyRequests("apf busy", 1),
+			wantErr:     true,
+			wantSibling: true,
+		},
+		{
+			name:        "ForceDeletePod 500 releases slot",
+			force:       true,
+			reactorErr:  apierrors.NewInternalError(errors.New("boom")),
 			wantErr:     true,
 			wantSibling: true,
 		},
@@ -865,6 +885,42 @@ func TestEvictPodReleasesDisruptionOnAPIRefusalsAndPreservesDeferred(t *testing.
 			}
 
 			// Sibling pod must acquire the released slot and succeed.
+			sibEvicted, sibRefused, sibErr := EvictPod(sctx, cs, nil, "k2", p2, now)
+			if sibErr != nil || !sibEvicted || sibRefused {
+				t.Fatalf("sibling EvictPod = (%v,%v,%v), want (true,false,nil)",
+					sibEvicted, sibRefused, sibErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		reactorErr error
+	}{
+		{"403", apierrors.NewForbidden(corev1.Resource("pods"), "x", errors.New("rbac"))},
+		{"500", apierrors.NewInternalError(errors.New("boom"))},
+	} {
+		t.Run("EvictPod/"+tc.name+" releases slot", func(t *testing.T) {
+			p1, p2 := ownedPodPair("rs-evict-err")
+			cs := fake.NewSimpleClientset(p1, p2)
+			cs.PrependReactor("create", "pods",
+				func(a ktesting.Action) (bool, runtime.Object, error) {
+					if a.GetSubresource() != "eviction" {
+						return false, nil, nil
+					}
+					ca := a.(ktesting.CreateAction)
+					ev := ca.GetObject().(*policyv1.Eviction)
+					if ev.Name == p1.Name {
+						return true, nil, tc.reactorErr
+					}
+					return false, nil, nil
+				})
+			sctx := kube.WithSweepOverlay(ctx)
+
+			evicted, refused, err := EvictPod(sctx, cs, nil, "k1", p1, now)
+			if evicted || refused || err == nil {
+				t.Fatalf("EvictPod = (%v,%v,%v), want (false,false,non-nil)", evicted, refused, err)
+			}
 			sibEvicted, sibRefused, sibErr := EvictPod(sctx, cs, nil, "k2", p2, now)
 			if sibErr != nil || !sibEvicted || sibRefused {
 				t.Fatalf("sibling EvictPod = (%v,%v,%v), want (true,false,nil)",

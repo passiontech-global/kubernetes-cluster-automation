@@ -375,6 +375,7 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 			BudgetGranted: true,
 			TargetModule:  CheckNameWorkflowComputeGuard,
 			TargetKey:     targetKey,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			return c.CS.CoreV1().Pods(pod.Namespace).
 				Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))

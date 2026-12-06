@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -40,7 +41,10 @@ type ephemeralOffender struct {
 // EphemeralBloatCheck detects runaway container log / overlayfs upperdir bloat
 // when disk usage crosses EphemeralBloatWatermark.
 type EphemeralBloatCheck struct {
-	d *wdeps.Deps
+	d             *wdeps.Deps
+	lastScan      time.Time
+	lastScanLogs  bool
+	lastScanSnaps bool
 }
 
 // NewEphemeralBloat builds the 12A.2 container-ephemeral-bloat check.
@@ -64,12 +68,26 @@ func (c *EphemeralBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	scanSnaps := snapsStatOK && snapsRatio > wm
 
 	if !scanLogs && !scanSnaps {
-		c.resetGauges()
 		if logsStatOK && snapsStatOK {
+			c.lastScan = time.Time{}
+			c.lastScanLogs = false
+			c.lastScanSnaps = false
+			c.resetGauges()
 			c.d.State.Exit(latchdefs.LatchContainerEphemeralBloat, nil)
+		} else {
+			c.resetGauges()
 		}
 		c.d.CycleResult(wdeps.CheckEphemeralBloat, "ok")
 		return
+	}
+	now := c.d.Cfg.Seams.Host.Clock.Now()
+	if !c.lastScan.IsZero() && c.d.Cfg.Disk.BloatScanInterval > 0 {
+		if age := now.Sub(c.lastScan); age >= 0 && age < c.d.Cfg.Disk.BloatScanInterval &&
+			(!scanLogs || c.lastScanLogs) &&
+			(!scanSnaps || c.lastScanSnaps) {
+			c.d.CycleResult(wdeps.CheckEphemeralBloat, "ok")
+			return
+		}
 	}
 
 	var podByUID map[string]*corev1.Pod
@@ -110,6 +128,11 @@ func (c *EphemeralBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return cmp.Compare(a.container, b.container)
 	})
 
+	if !scanErr {
+		c.lastScan = now
+		c.lastScanLogs = scanLogs
+		c.lastScanSnaps = scanSnaps
+	}
 	c.resetGauges()
 	if len(offenders) == 0 {
 		if scanErr {
@@ -187,20 +210,32 @@ func (c *EphemeralBloatCheck) scanUpperdirContainers(e *wdeps.CycleEnv, podByUID
 		return false
 	}
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
-	snaps, readErr := readDirNamesChecked(snapRoot)
-	if len(snaps) == 0 {
-		return readErr
+	if _, err := os.Stat(snapRoot); err != nil {
+		return !os.IsNotExist(err)
 	}
+	// Walk only active mounted overlayfs upperdirs keyed in mountIDs instead
+	// of ReadDir-ing every immutable committed image layer under snapRoot.
+	ids := make([]string, 0, len(mountIDs))
+	for id := range mountIDs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
 	taskInfo := c.cycleTaskIdentityMap(e)
+	readErr := false
 
-	for _, snap := range snaps {
-		id := filepath.Base(snap)
-		if mountIDs[id] == "" {
-			// Only active container upperdir= mounts are ephemeral container
-			// writes; unmounted entries are immutable committed image layers.
+	for _, id := range ids {
+		fsDir := filepath.Join(snapRoot, id, "fs")
+		info, serr := os.Stat(fsDir)
+		if serr != nil {
+			if !os.IsNotExist(serr) {
+				readErr = true
+			}
 			continue
 		}
-		size, truncated := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+		if !info.IsDir() {
+			continue
+		}
+		size, truncated := c.d.WalkBudgeted(e, fsDir)
 		if truncated {
 			readErr = true
 		}

@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
@@ -235,4 +239,135 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 		map[string]string{"datastore": "clickhouse", "namespace": "analytics", "target": "events-ch", "reason": "readonly_replica"}); g != nil {
 		t.Fatalf("expected stale ClickHouse readonly_replica gauge pruned, got %v", g)
 	}
+}
+
+func TestDatastoreWedgeGuard_PartialListErrorCarryAndESDryRunPolicy(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+	base := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case q == dsWedgeRedisMisconfQuery:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"redis_rdb_last_bgsave_status","namespace":"cache","pod":"redis-master-0"},"value":[1700000000,"0"]}]}}`)
+		case q == dsWedgeClickHouseQuery:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"ClickHouseMetrics_ReadonlyReplica","namespace":"analytics","chi":"events-ch"},"value":[1700000000,"1"]}]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}
+	}))
+	t.Cleanup(promSrv.Close)
+
+	redisPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "redis-master-0"}}
+	chSvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "analytics", Name: "clickhouse-events"}}
+
+	t.Run("partial Service list error preserves active ClickHouse gauge while Redis stays live", func(t *testing.T) {
+		dsWedgeGauge.Reset()
+		cs := fake.NewSimpleClientset(redisPod, chSvc)
+		var svcFail atomic.Bool
+		cs.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+			if svcFail.Load() {
+				return true, nil, errors.New("services 403/500")
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		probetest.FreezeNow(p, base)
+		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+
+		if res1 := probetest.Drive(t, t.Context(), p, chk); res1.Pass {
+			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
+		}
+
+		svcFail.Store(true)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+			map[string]string{"datastore": "clickhouse", "namespace": "analytics", "target": "events-ch", "reason": "readonly_replica"}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("ClickHouse gauge wiped on partial Service list error: got %v", g)
+		}
+		if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+			map[string]string{"datastore": "valkey", "namespace": "cache", "target": "redis-master-0", "reason": "bgsave_misconf"}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("Redis gauge missing during partial Service list error: got %v", g)
+		}
+	})
+
+	t.Run("partial Pod list error preserves active Redis gauge", func(t *testing.T) {
+		dsWedgeGauge.Reset()
+		cs := fake.NewSimpleClientset(redisPod, chSvc)
+		var podFail atomic.Bool
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if podFail.Load() {
+				return true, nil, errors.New("pods 403/500")
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		probetest.FreezeNow(p, base)
+		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		podFail.Store(true)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+			map[string]string{"datastore": "valkey", "namespace": "cache", "target": "redis-master-0", "reason": "bgsave_misconf"}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("Redis gauge wiped on partial Pod list error: got %v", g)
+		}
+	})
+
+	t.Run("unblockESReadOnly honors c.Policy dry-run", func(t *testing.T) {
+		dsWedgeGauge.Reset()
+		var putCalls atomic.Int32
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				putCalls.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"logs":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+		}))
+		t.Cleanup(esSrv.Close)
+
+		esProm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "kubelet_volume_stats_available_bytes") {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"logging","persistentvolumeclaim":"es-data-0"},"value":[1700000000,"0.35"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(esProm.Close)
+
+		esPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "es-data-0", Labels: map[string]string{"app": "es"}},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+				Name:         "data",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "es-data-0"}},
+			}}},
+		}
+		esSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "es-http"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "es"}, Ports: []corev1.ServicePort{{Port: 9200}}},
+		}
+		cs := fake.NewSimpleClientset(esPod, esSvc)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = esProm.URL
+		p.HTTPClient = esProm.Client()
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		p.Policy = pol
+		probetest.FreezeNow(p, base)
+		chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "es-http", baseURL: esSrv.URL, svc: esSvc}}
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if putCalls.Load() != 0 {
+			t.Fatalf("expected 0 ES unblock PUT requests under c.Policy dry-run, got %d", putCalls.Load())
+		}
+	})
 }

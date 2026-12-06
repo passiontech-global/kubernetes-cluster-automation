@@ -50,7 +50,7 @@ func (p *Prober) reapplyDrains(ctx context.Context, stale map[string]bool,
 
 func (p *Prober) reapplyDisable(ctx context.Context, name, svname string, inPrimary bool) {
 	log := logger()
-	if err := p.haproxyServer(ctx, "disable", svname, !inPrimary); err != nil {
+	if err := p.arbitratedDisable(ctx, svname, !inPrimary); err != nil {
 		log.Error("re-apply disable failed",
 			"backend", name, "server", svname, "error", err)
 		return
@@ -111,8 +111,7 @@ func (p *Prober) drainStale(ctx context.Context, stale map[string]bool,
 			continue
 		}
 		if p.eff.mode == ModeEnforce {
-			if err := p.haproxyServer(ctx, "disable",
-				svname, !inPrimary); err != nil {
+			if err := p.arbitratedDisable(ctx, svname, !inPrimary); err != nil {
 				log.Error("disable via HAProxy socket failed",
 					"backend", name, "server", svname, "error", err)
 				continue

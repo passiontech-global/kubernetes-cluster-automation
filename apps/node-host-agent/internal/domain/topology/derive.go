@@ -64,7 +64,7 @@ var deriveStages = []deriveStage{
 // derive ports interdc_derive.yaml + interdc_nebula_derive.yaml.
 func (t *Topology) derive() {
 	v := t.Vars
-	enabled := v.Bool("interdc_nebula_enabled")
+	enabled := v.BoolDef("interdc_nebula_enabled", false)
 
 	// interdc_node = registry[hostname] | default({})
 	node := jinja.NewOMap()
@@ -98,7 +98,7 @@ func (t *Topology) derive() {
 	c := &deriveCtx{
 		site:     node.Str("site"),
 		self:     t.MeshName,
-		hub:      node.Bool("hub"),
+		hub:      node.BoolDef("hub", false),
 		farSites: v.StrList("interdc_far_sites"),
 	}
 	c.markerOf = func(nv *jinja.OMap) string {

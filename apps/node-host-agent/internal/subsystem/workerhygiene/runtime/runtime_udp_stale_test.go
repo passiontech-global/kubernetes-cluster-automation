@@ -207,6 +207,7 @@ func TestUDPStaleCheckNoClusterWidePodsOrServices(t *testing.T) {
 	e := fixture(t, node,
 		udpEndpointSlice("dns-svc-abc", 53, "10.244.1.1"),
 		udpEndpointSlice("dead-backend-seed", 53, "10.244.9.99"))
+	setupPodNetnsProc(t, e.Fixture, 1, "40001")
 	setupPodNetnsProc(t, e.Fixture, 200, "40002")
 	for _, res := range []string{"pods", "services"} {
 		e.CS.PrependReactor("list", res, func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -295,6 +296,7 @@ func TestUDPStaleSkipsCiliumHealthIP(t *testing.T) {
 		Spec: corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
 	}
 	e := fixture(t, node)
+	setupPodNetnsProc(t, e.Fixture, 1, "40001")
 	setupPodNetnsProc(t, e.Fixture, 200, "40002")
 	var sockHealth [48]byte
 	sockHealth[0] = 0xEE
@@ -332,6 +334,7 @@ func TestUDPStaleENOENTIsNotAKill(t *testing.T) {
 	e := fixture(t, node,
 		udpEndpointSlice("dns-svc-abc", 53, "10.244.1.1"),
 		udpEndpointSlice("dead-backend-seed", 53, "10.244.9.99"))
+	setupPodNetnsProc(t, e.Fixture, 1, "40001")
 	setupPodNetnsProc(t, e.Fixture, 200, "40002")
 	var sockID [48]byte
 	sockID[0] = 0x11
@@ -371,6 +374,7 @@ func TestUDPStaleHeldUsesOkLabel(t *testing.T) {
 	e := fixture(t, node,
 		udpEndpointSlice("dns-svc-abc", 53, "10.244.1.1"),
 		udpEndpointSlice("dead-backend-seed", 53, "10.244.9.99"))
+	setupPodNetnsProc(t, e.Fixture, 1, "40001")
 	setupPodNetnsProc(t, e.Fixture, 200, "40002")
 
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -1226,5 +1230,40 @@ func TestUDPStaleBackfillsLocalPodUDPPortsEvenWithZeroCandidates(t *testing.T) {
 	chk.Run(context.Background(), ce2)
 	if len(destroyed) != 1 || destroyed[0] != sock200 {
 		t.Fatalf("expected stale socket to dead local UDP pod destroyed after idle backfill, got %v", destroyed)
+	}
+}
+
+func TestW09UDPStaleHostNetnsReadlinkFailsClosed(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
+	}
+	e := fixture(t, node, udpEndpointSlice("dns-svc-abc", 53, "10.244.1.1"))
+	// Deliberately omit /proc/1/ns/net while seeding /proc/200/ns/net.
+	setupPodNetnsProc(t, e.Fixture, 200, "40001")
+
+	dumpCalls := 0
+	destroyCalls := 0
+	var sockID [48]byte
+	sockID[0] = 0xAA
+	e.H.Cfg.Seams.Host.DumpConnectedUDPFn = func(int) ([]netlinkx.ConnectedUDPSocket, error) {
+		dumpCalls++
+		return []netlinkx.ConnectedUDPSocket{
+			{Family: 2, DstIP: net.ParseIP("10.244.9.99"), DstPort: 53, ID: sockID},
+		}, nil
+	}
+	e.H.Cfg.Seams.Host.DestroyUDPSocketFn = func(int, uint8, [48]byte) (bool, error) {
+		destroyCalls++
+		return true, nil
+	}
+
+	chk := e.H.Check(wdeps.CheckUDPStale)
+	chk.Run(context.Background(), udpCycleEnv(200))
+	if dumpCalls != 0 || destroyCalls != 0 {
+		t.Fatalf("must fail closed when /proc/1/ns/net unreadable: dumpCalls=%d destroyCalls=%d",
+			dumpCalls, destroyCalls)
+	}
+	if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckUDPStale, "abort")); got != 1 {
+		t.Fatalf("abort cycles=%v want 1", got)
 	}
 }

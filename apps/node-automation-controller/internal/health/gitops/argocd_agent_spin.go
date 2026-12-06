@@ -195,29 +195,33 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 		} else if spin {
 			reason = "logs"
 		}
-		if !cpuOK && !logOK {
-			// Both channels unevaluable this sweep — inconclusive,
-			// not clean. Carry the key through the keep-set so the
-			// Prune below cannot wipe the first-seen clock the sweep
-			// could not re-evaluate (a flaky-evidence spin would
-			// otherwise never reach argocdAgentWindow), and carry the
-			// pod's held gauge series so the sweep-end reconcile does
-			// not read "can't tell" as "resolved" (same contract the
-			// ksm-wedge scan runs).
-			log.Info("WARN: argocd-agent spin — cpu + log channels both unavailable, spin unverifiable",
-				"pod", key)
-			live[key] = true
-			for k, lv := range p.emitted.Last() {
-				if strings.HasPrefix(k, key+"/") {
+		if reason == "" && (!cpuOK || !logOK) {
+			// Carry any held series whose backing channel could not be evaluated
+			// this sweep so transient Prom/log failures never wipe active gauges
+			// or reset the first-seen persistence window.
+			carried := false
+			for _, ch := range []struct {
+				failed  bool
+				channel string
+			}{{!cpuOK, "cpu"}, {!logOK, "logs"}} {
+				if !ch.failed {
+					continue
+				}
+				k := key + "/" + ch.channel
+				if lv, ok := p.emitted.Last()[k]; ok {
 					rep.Carry(k, lv)
-					// A carried series IS an active warning — record
-					// the finding too, or Result.Pass reports true
-					// while a spin alert stays live.
-					rep.Find("argocd-agent spin " + key +
-						" (carried — evidence channels unavailable)")
+					rep.Find("argocd-agent spin " + key + " (carried — " + ch.channel + " channel unavailable)")
+					carried = true
 				}
 			}
-			continue
+			if carried || (!cpuOK && !logOK) {
+				if !cpuOK && !logOK {
+					log.Info("WARN: argocd-agent spin — cpu + log channels both unavailable, spin unverifiable",
+						"pod", key)
+				}
+				live[key] = true
+				continue
+			}
 		}
 		if reason == "" {
 			continue

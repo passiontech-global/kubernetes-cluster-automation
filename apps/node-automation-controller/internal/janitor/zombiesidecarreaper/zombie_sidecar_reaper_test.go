@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -102,6 +104,52 @@ func zsrReaper(cs *fake.Clientset, probe *zsrShutdownProbe) *zombieSidecarReaper
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+func TestZombieSidecarReaperMetaFollowupBounded(t *testing.T) {
+	runCase := func(t *testing.T, count int) (csLists, csGets int32, shutdownCalls int) {
+		t.Helper()
+		objs := make([]runtime.Object, 0, count)
+		metaObjs := make([]runtime.Object, 0, count)
+		for i := range count {
+			p := zsrPod("jobs", fmt.Sprintf("job-x-%d", i), 10*time.Minute, 0)
+			p.Status.PodIP = fmt.Sprintf("10.0.1.%d", i+1)
+			objs = append(objs, p)
+			metaObjs = append(metaObjs, testhelp.MetaObj("v1", "Pod", p.ObjectMeta))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		var lists, gets atomic.Int32
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			lists.Add(1)
+			return false, nil, nil
+		})
+		cs.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			gets.Add(1)
+			return false, nil, nil
+		})
+		probe := &zsrShutdownProbe{}
+		r := zsrReaper(cs, probe)
+		r.queue = "zsr-meta-bounded"
+		r.meta = testhelp.NewMetaClient(metaObjs...)
+		if err := r.run(t.Context()); err != nil {
+			t.Fatalf("r.run: %v", err)
+		}
+		return lists.Load(), gets.Load(), len(probe.calls)
+	}
+
+	t.Run("at_or_below_cap_uses_bounded_gets_no_full_list", func(t *testing.T) {
+		lists, gets, calls := runCase(t, 2)
+		if lists != 0 || gets != 2 || calls != 2 {
+			t.Fatalf("got lists=%d gets=%d shutdownCalls=%d, want lists=0 gets=2 shutdownCalls=2", lists, gets, calls)
+		}
+	})
+
+	t.Run("above_cap_falls_back_to_single_list_no_n_plus_1_gets", func(t *testing.T) {
+		lists, gets, calls := runCase(t, 6)
+		if lists != 1 || gets != 0 || calls == 0 {
+			t.Fatalf("got lists=%d gets=%d shutdownCalls=%d, want lists=1 gets=0 shutdownCalls>0", lists, gets, calls)
+		}
+	})
+}
 
 // The two-step reap: cycle 1 POSTs /shutdown and keeps the pod;
 // a pod still qualifying next cycle is deleted and counted.

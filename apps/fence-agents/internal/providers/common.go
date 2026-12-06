@@ -60,16 +60,24 @@ func (c *plugCache) getPowerStatus(ctx context.Context, client fenceprobe.Status
 	if id, ok := c.lookup(plug); ok {
 		st, err := client.GetPowerStatus(ctx, id)
 		if err != nil {
-			return "", err
+			return toFencingPowerState(st), err
 		}
-		return toFencingPowerState(st), nil
+		fst := toFencingPowerState(st)
+		if fst != fencing.PowerOn && fst != fencing.PowerOff {
+			return fencing.PowerUnknown, fmt.Errorf("instance %q power state is %s", plug, fst)
+		}
+		return fst, nil
 	}
 	inst, err := resolver(ctx, plug)
 	if err != nil {
 		return "", err
 	}
 	c.store(plug, inst.ID)
-	return toFencingPowerState(inst.Status), nil
+	fst := toFencingPowerState(inst.Status)
+	if fst != fencing.PowerOn && fst != fencing.PowerOff {
+		return fencing.PowerUnknown, fmt.Errorf("instance %q power state is %s", plug, fst)
+	}
+	return fst, nil
 }
 
 func powerActionName(action, onName, offName string) (string, error) {
@@ -84,10 +92,14 @@ func powerActionName(action, onName, offName string) (string, error) {
 }
 
 func toFencingPowerState(st fenceprobe.PowerState) fencing.PowerState {
-	if st == fenceprobe.PowerOff {
+	switch st {
+	case fenceprobe.PowerOff:
 		return fencing.PowerOff
+	case fenceprobe.PowerOn:
+		return fencing.PowerOn
+	default:
+		return fencing.PowerUnknown
 	}
-	return fencing.PowerOn
 }
 
 func toOutlets(instances []fenceprobe.Instance) []fencing.Outlet {

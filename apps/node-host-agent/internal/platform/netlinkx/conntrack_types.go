@@ -42,6 +42,14 @@ type ConntrackFlow struct {
 	Raw        []byte
 }
 
+// ConntrackFilter restricts ctnetlink table parsing so non-matching
+// flows are rejected before cloning Raw byte slices or net.IP slices.
+type ConntrackFilter struct {
+	Proto         uint8 // if != 0, require Forward.Protocol == Proto
+	UnrepliedOnly bool  // if true, require !(IPSSeenReply|IPSAssured)
+	DNATOnly      bool  // if true, require canonical Forward.DstIP != Reverse.SrcIP
+}
+
 // IsUnreplied reports whether no reply packet has ever been seen for this flow
 // and the kernel has not marked it ASSURED.
 func (f ConntrackFlow) IsUnreplied() bool {

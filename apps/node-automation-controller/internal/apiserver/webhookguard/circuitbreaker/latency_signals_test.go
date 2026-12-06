@@ -584,3 +584,55 @@ func TestLatencyQueryErrorPreservesDegradedSince(t *testing.T) {
 			*gotMWC.Webhooks[0].FailurePolicy)
 	}
 }
+
+func TestLatencyQueryErrorHoldsBrokenWebhookWhenPromUnreachable(t *testing.T) {
+	metrics.WebhookAdmissionDegraded.Reset()
+	metrics.WebhookCircuitBroken.Reset()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "backend"}}
+	pod := wgPod("backend", "wh-pod-0", 30*time.Minute)
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "hold-mwc",
+			Annotations: map[string]string{kube.AnnoCircuitBrokenWebhooks: "slow.example.com"},
+		},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:          "slow.example.com",
+			FailurePolicy: new(admissionv1.Ignore),
+			ClientConfig:  admissionv1.WebhookClientConfig{Service: wgSvcRef("backend", "wh-svc")},
+		}},
+	}
+	cs := fake.NewSimpleClientset(ns, mwc, readySliceWithPod("backend", "wh-svc", "wh-pod-0"), pod)
+
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	g, b := wgBreakerGuard(cs, &now)
+	g.Queue = "admission-webhook-guard"
+	g.PromEndpoint = ""
+	g.PromUnreachable = true
+
+	// Even with empty degradedEmitted (e.g. fresh restart) and healthy Ready endpoints,
+	// PromUnreachable must hold the broken webhook at Ignore across RecoverConfirmSweeps.
+	for i := range 3 {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+		gotMWC, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "hold-mwc", metav1.GetOptions{})
+		if *gotMWC.Webhooks[0].FailurePolicy != admissionv1.Ignore {
+			t.Fatalf("sweep %d restored Ignore->Fail while PromUnreachable=true", i+1)
+		}
+	}
+
+	// Clearing PromUnreachable allows two clean sweeps to restore Fail.
+	g.PromUnreachable = false
+	for range 2 {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+			t.Fatalf("recovery sweep: %v", err)
+		}
+	}
+	gotMWC, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "hold-mwc", metav1.GetOptions{})
+	if *gotMWC.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected Fail after PromUnreachable cleared, got %v", *gotMWC.Webhooks[0].FailurePolicy)
+	}
+}

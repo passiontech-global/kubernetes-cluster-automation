@@ -43,6 +43,7 @@ const (
 
 	xfsFragCheckInterval  = 30 * time.Minute
 	xfsFragProbeTimeout   = 10 * time.Second
+	xfsStatfsProbeTimeout = 2 * time.Second
 	xfsFragConfirmSamples = 2
 	xfsFragTinyMaxBlocks  = 8
 )
@@ -55,12 +56,20 @@ type XFSFragStat struct {
 	FreeRatio       float64
 }
 
+type xfsStatfsFlight struct {
+	start time.Time
+	done  chan struct{}
+	st    unix.Statfs_t
+	err   error
+}
+
 type xfsFragState struct {
 	mu         sync.Mutex
 	lastCheck  time.Time
 	hasChecked bool
 	streak     map[string]int
 	confirmed  []XFSFragStat
+	inflight   map[string]*xfsStatfsFlight
 }
 
 // LatestXFSFragmentation returns a snapshot of currently confirmed XFS
@@ -133,7 +142,7 @@ func (r *Runner) updateXFSFragmentation(ctx context.Context) {
 	for _, t := range targets {
 		activeMounts[t.mount] = true
 
-		usage, statOK := r.statfsHostMount(t.mount)
+		usage, statOK := r.statfsHostMount(ctx, t.mount)
 		if !statOK {
 			anyInconclusive = true
 			if prev, wasConfirmed := prevConfirmed[t.mount]; wasConfirmed {
@@ -325,7 +334,17 @@ func isXFSTargetMount(mp string, localPVRoots []string) bool {
 	return false
 }
 
-func (r *Runner) statfsHostMount(mp string) (procfs.StatfsMetrics, bool) {
+func (r *Runner) statfsTimeout() time.Duration {
+	if r.deps.StatfsTimeout > 0 {
+		return r.deps.StatfsTimeout
+	}
+	return xfsStatfsProbeTimeout
+}
+
+func (r *Runner) statfsHostMount(ctx context.Context, mp string) (procfs.StatfsMetrics, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return procfs.StatfsMetrics{}, false
+	}
 	fn := r.deps.StatfsFn
 	if fn == nil {
 		fn = unix.Statfs
@@ -334,15 +353,75 @@ func (r *Runner) statfsHostMount(mp string) (procfs.StatfsMetrics, bool) {
 	if r.deps.HostRoot != "" && r.deps.HostRoot != "/" {
 		cpath = filepath.Join(r.deps.HostRoot, mp)
 	}
-	var st unix.Statfs_t
-	err := fn(cpath, &st)
-	if err != nil && cpath != mp {
-		err = fn(mp, &st)
+	timeout := r.statfsTimeout()
+
+	r.xfsFrag.mu.Lock()
+	if r.xfsFrag.inflight == nil {
+		r.xfsFrag.inflight = make(map[string]*xfsStatfsFlight)
 	}
-	if err != nil {
+	flight, joined := r.xfsFrag.inflight[mp]
+	if !joined {
+		flight = &xfsStatfsFlight{
+			start: r.deps.Clock.Now(),
+			done:  make(chan struct{}),
+		}
+		r.xfsFrag.inflight[mp] = flight
+	}
+	r.xfsFrag.mu.Unlock()
+
+	if !joined {
+		go func() {
+			var st unix.Statfs_t
+			err := fn(cpath, &st)
+			if err != nil && cpath != mp {
+				err = fn(mp, &st)
+			}
+			flight.st = st
+			flight.err = err
+
+			r.xfsFrag.mu.Lock()
+			if r.xfsFrag.inflight[mp] == flight {
+				delete(r.xfsFrag.inflight, mp)
+			}
+			r.xfsFrag.mu.Unlock()
+			close(flight.done)
+		}()
+	}
+
+	wait := flight.start.Add(timeout).Sub(r.deps.Clock.Now())
+	if wait > timeout {
+		wait = timeout
+	}
+	if wait <= 0 {
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return procfs.StatfsMetrics{}, false
+			}
+			return procfs.StatfsUsage(flight.st)
+		default:
+			return procfs.StatfsMetrics{}, false
+		}
+	}
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return procfs.StatfsMetrics{}, false
+		}
+		return procfs.StatfsUsage(flight.st)
+	case <-timer.C:
+		return procfs.StatfsMetrics{}, false
+	case <-ctxDone:
 		return procfs.StatfsMetrics{}, false
 	}
-	return procfs.StatfsUsage(st)
 }
 
 func isXFSDBBinaryAbsent(out string, err error) bool {

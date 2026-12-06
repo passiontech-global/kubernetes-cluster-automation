@@ -1916,3 +1916,57 @@ func TestCELPolicyCircuitBreakerSkipsPartitionGuardOnTripAndRestore(t *testing.T
 		t.Fatalf("expected recovery CEL restore Ignore->Fail to bypass PartitionGuard, got %v", gotRestore.Spec.FailurePolicy)
 	}
 }
+
+func TestHasCostBudgetOrEvalErrorIgnoresPodDisruptionBudget(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"type checking failed on PodDisruptionBudget.spec.minAvailable", false},
+		{"Denied operation matching poddisruptionbudgets", false},
+		{"pod disruption budget blocks eviction", false},
+		{"pod-disruption-budget blocks eviction", false},
+		{"disruption-budget check failed", false},
+		{"service exceeds error budget threshold", false},
+		{"missing budget label on namespace", false},
+		{"estimated cost limit exceeded budget", true},
+		{"CEL evaluation error: runtime cost budget exceeded", true},
+		{"runtime cost limit reached", true},
+		{"expression cost-budget exceeded", true},
+		{"evaluation ran out of budget", true},
+		{"policy evaluation error on field", true},
+	} {
+		if got := hasCostBudgetOrEvalError(tc.text); got != tc.want {
+			t.Fatalf("hasCostBudgetOrEvalError(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+
+	metrics.CELPolicyExpressionError.Reset()
+	t.Cleanup(metrics.CELPolicyExpressionError.Reset)
+	vap := testVAP("vap-pdb-msg", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+	vap.Status.TypeChecking = &admissionv1.TypeChecking{
+		ExpressionWarnings: []admissionv1.ExpressionWarning{{
+			FieldRef: "spec.validations[0].expression",
+			Warning:  "field minAvailable checked on PodDisruptionBudget",
+		}},
+	}
+	vap.Status.Conditions = []metav1.Condition{{
+		Type:    "TypeChecked",
+		Status:  metav1.ConditionFalse,
+		Reason:  "Warning",
+		Message: "PodDisruptionBudget reference validated",
+	}}
+	cs := fake.NewSimpleClientset(vap)
+	s, g, now := newTestSweeperAndGuard(t, cs)
+	s.tripWindow = time.Minute
+	for i := range 2 {
+		*now = now.Add(2 * time.Minute)
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("sweep %d: %v", i+1, err)
+		}
+	}
+	got, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-pdb-msg", metav1.GetOptions{})
+	if *got.Spec.FailurePolicy != admissionv1.Fail {
+		t.Fatalf("PodDisruptionBudget warning false-tripped VAP FailurePolicy to %v", *got.Spec.FailurePolicy)
+	}
+}

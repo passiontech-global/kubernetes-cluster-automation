@@ -6,11 +6,15 @@
 package pvc
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -998,5 +1003,156 @@ func TestScanOrphanSTSPVCsPagedAndMemoizedPerNamespace(t *testing.T) {
 	if dbPodPages != 2 || dbSTSPages != 2 {
 		t.Fatalf("expected 1 memoized 2-page ListAll per resource in ns db across 2 PVCs, got pods=%d sts=%d",
 			dbPodPages, dbSTSPages)
+	}
+}
+
+func TestPVCLifecycleG9ScaledDownSTSAndRuntimeFSGroupObserveOnly(t *testing.T) {
+	t.Cleanup(func() {
+		pvcScaledDownSTSPostureGauge.Reset()
+		pvcRuntimeFSGroupStallPostureGauge.Reset()
+		orphanSTSPVCGauge.Reset()
+		podFSGroupStallGauge.Reset()
+		pvcFSGroupPostureRiskGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 19, 0, 0, 0, time.UTC)
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "web"},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(2)),
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
+				{ObjectMeta: metav1.ObjectMeta{Name: "data"}},
+			},
+		},
+	}
+	pvcScaled := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-web-2", UID: "pvc-web-2"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("60Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvcLarge := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "big-data", UID: "pvc-big"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("60Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	podFSGroup := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "worker-0", UID: "pod-w0"},
+		Spec: corev1.PodSpec{
+			SecurityContext: &corev1.PodSecurityContext{
+				FSGroup: ptr.To(int64(1000)),
+			},
+			Volumes: []corev1.Volume{{
+				Name:         "v",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "big-data"}},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodScheduled,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(base.Add(-4 * time.Minute)),
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "app",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+
+	promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "volume_operation_total_seconds") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"operation_name": "volume_stage"},
+				Value:  195.4,
+			}}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(sts, pvcScaled, pvcLarge, podFSGroup)
+	var mutations atomic.Int32
+	for _, verb := range []string{"create", "update", "patch", "delete"} {
+		for _, res := range []string{"persistentvolumeclaims", "pods", "statefulsets"} {
+			v, r := verb, res
+			cs.PrependReactor(v, r, func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if r == "pods" && act.GetSubresource() == "eviction" {
+					mutations.Add(1)
+					return false, nil, nil
+				}
+				mutations.Add(1)
+				return false, nil, nil
+			})
+		}
+	}
+
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = promSrv.URL
+	d.HTTPClient = promSrv.Client()
+	chk := NewPVCLifecycleGuardCheck(d)
+
+	// Sweep 1 at base: runtime fsGroup stall >3m (4m) triggers immediately + correlates volume_operation_total_seconds;
+	// scaled-down STS ordinal PVC is armed at base (<=24h).
+	probetest.FreezeNow(d, base)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
+	if res1.Pass || !strings.Contains(res1.Why, "runtime_fsgroup_chown_stall") || !strings.Contains(res1.Why, "volume_operation_total_seconds[volume_stage]=195.4s") {
+		t.Fatalf("expected runtime fsGroup stall >3m with Prom correlation, got %+v", res1)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_runtime_fsgroup_chown_stall_risk", map[string]string{
+		"namespace": "apps", "pod": "worker-0",
+	}); !ok || v != 1 {
+		t.Fatalf("runtime fsGroup gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_scaled_down_sts_posture_risk", map[string]string{
+		"namespace": "db", "pvc": "data-web-2", "statefulset": "web",
+	}); ok {
+		t.Fatal("scaled-down STS PVC must not fire at <=24h")
+	}
+
+	// Sweep 2 at +25h (>24h): emits scaled_down_sts_posture_risk + finding + escalation with ZERO mutations!
+	probetest.FreezeNow(d, base.Add(25*time.Hour))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "scaled_down_sts_pvc") {
+		t.Fatalf("expected scaled_down_sts_pvc finding >24h, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_scaled_down_sts_posture_risk", map[string]string{
+		"namespace": "db", "pvc": "data-web-2", "statefulset": "web",
+	}); !ok || v != 1 {
+		t.Fatalf("scaled-down STS posture gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if mutations.Load() != 0 {
+		t.Fatalf("G9 posture checks must be strict observe-only (0 mutations), got %d", mutations.Load())
+	}
+
+	pol.ShutdownEscalation(context.Background())
+	escMu.Lock()
+	defer escMu.Unlock()
+	if len(escEvts) != 1 || escEvts[0].GuardrailReason != "pvc_scaled_down_sts_posture" {
+		t.Fatalf("expected 1 scaled-down STS escalation, got %+v", escEvts)
 	}
 }

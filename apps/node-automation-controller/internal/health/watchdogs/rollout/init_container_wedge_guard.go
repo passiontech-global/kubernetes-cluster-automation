@@ -74,8 +74,10 @@ type initWedgeGuardCheck struct {
 	*probefw.Deps
 
 	minAge        time.Duration
+	evictEnabled  bool
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
+	evictCooldown state.CooldownSet
 }
 
 // NewInitContainerWedgeGuardCheck constructs the init-container-wedge-guard check.
@@ -85,8 +87,9 @@ func NewInitContainerWedgeGuardCheck(d *probefw.Deps) probefw.Check {
 		minAge = initWedgeDefaultMinAge
 	}
 	return &initWedgeGuardCheck{
-		Deps:   d,
-		minAge: minAge,
+		Deps:         d,
+		minAge:       minAge,
+		evictEnabled: envx.Gate(initWedgeEvictEnv, true),
 	}
 }
 
@@ -153,6 +156,8 @@ func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 			Note:   note,
 		})
 	}
+
+	c.reconcileInitWedgeAutoHeal(ctx, log, pods, now, em)
 
 	return rep.Result(&c.emitted, initWedgeWedgedGauge.DeleteLabelValues,
 		"init container wedged: ", ", ")

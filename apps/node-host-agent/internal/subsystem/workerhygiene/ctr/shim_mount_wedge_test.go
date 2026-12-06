@@ -612,4 +612,109 @@ func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
 			t.Fatalf("mount B not confirmed on cycle 2 of its own sighting; sd=%v", e.SDCmds)
 		}
 	})
+
+	t.Run("mount_cleared_before_fallback_sigkill_skips_kill", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-raced-umount", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 42040, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		// Simulate kubelet concurrently unmounting deadMount while umount -l is called
+		// (so umount fails without SDReply, and fresh mountinfo no longer lists deadMount).
+		e.SDHook = func(joined string) {
+			if strings.Contains(joined, "umount -l") {
+				writeMountinfo(t, e, []string{"1 1 0:1 / / rw - ext4 /dev/vda1 rw\n"})
+			}
+		}
+
+		runMountinfoCycle(e, true)
+		if len(e.Kills) != 0 {
+			t.Fatalf("SIGKILLed shim after mount disappeared from refreshed mountinfo: %+v", e.Kills)
+		}
+		if !strings.Contains(e.LogLines(t), "cleared before shim pid=42040 kill") {
+			t.Fatalf("expected refreshed-mountinfo skip log:\n%s", e.LogLines(t))
+		}
+	})
+
+	t.Run("ctx_cancelled_before_fallback_sigkill_skips_kill", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-ctx-cancel", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 42041, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		ctx, cancel := context.WithCancel(context.Background())
+		e.SDHook = func(joined string) {
+			if strings.Contains(joined, "umount -l") {
+				cancel()
+			}
+		}
+
+		e.H.Check(wdeps.CheckMountinfo).Run(ctx, &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{}, true
+			},
+		})
+		if len(e.Kills) != 0 {
+			t.Fatalf("SIGKILLed shim after ctx cancellation: %+v", e.Kills)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1 on ctx cancellation", got)
+		}
+	})
+
+	t.Run("empty_mountinfo_reread_fails_closed_without_spending_cooldown", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-empty-mi", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 42042, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n",
+			deadMount, miLine(deadMount))
+		e.SDHook = func(joined string) {
+			if strings.Contains(joined, "umount -l") {
+				wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+			}
+		}
+
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{}, true
+			},
+		})
+		if len(e.Kills) != 0 {
+			t.Fatalf("SIGKILLed shim after empty mountinfo re-read: %+v", e.Kills)
+		}
+		if !strings.Contains(e.LogLines(t), "mountinfo re-read failed") {
+			t.Fatalf("expected fail-closed mountinfo re-read log:\n%s", e.LogLines(t))
+		}
+		if strings.Contains(e.LogLines(t), "cleared before shim") {
+			t.Fatalf("empty mountinfo must not report mount cleared:\n%s", e.LogLines(t))
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1 on empty mountinfo re-read", got)
+		}
+
+		// Cooldown must NOT have been burned: restoring valid mountinfo on the next cycle
+		// still finds the dead mount and remediates with SIGKILL immediately.
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		e.SDHook = nil
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{}, true
+			},
+		})
+		if len(e.Kills) != 1 || e.Kills[0].PID != 42042 {
+			t.Fatalf("expected fallback SIGKILL on next cycle after unspent cooldown, got %+v", e.Kills)
+		}
+	})
 }

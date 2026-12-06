@@ -35,6 +35,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -83,17 +84,24 @@ func init() {
 type autoscalerPostureCheck struct {
 	*probefw.Deps
 
+	vpaConflictDisableEnabled bool
+
 	conflictEmitted      state.GaugeLedger[string]
 	quotaEmitted         state.GaugeLedger[string]
 	gitopsEmitted        state.GaugeLedger[string]
 	vpaUnschedEmitted    state.GaugeLedger[string]
+	flapConflictEmitted  state.GaugeLedger[string]
+	vpaDisableCooldown   state.CooldownSet
 	gitopsClampFirstSeen state.FirstSeenLedger
 	eventCooldown        state.CooldownSet
 }
 
 // NewAutoscalerQuotaPostureGuardCheck constructs the autoscaler-quota-posture-guard check.
 func NewAutoscalerQuotaPostureGuardCheck(d *probefw.Deps) probefw.Check {
-	return &autoscalerPostureCheck{Deps: d}
+	return &autoscalerPostureCheck{
+		Deps:                      d,
+		vpaConflictDisableEnabled: envx.Gate(autoscalerVPAConflictDisableEnv, false),
+	}
 }
 
 type autoscalerPostureTargetKey struct {
@@ -123,17 +131,19 @@ func (c *autoscalerPostureCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, autoscalerPostureEventCooldown)
 
-	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, summaryRep probefw.SweepReport
+	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, flapConflictRep, summaryRep probefw.SweepReport
 
 	c.autoscalerPostureAuditConflicts(ctx, log, now, &conflictRep, &summaryRep)
 	c.autoscalerPostureAuditQuotas(ctx, log, now, &quotaRep, &summaryRep)
 	c.autoscalerPostureAuditGitOpsConflicts(ctx, log, now, &gitopsRep, &summaryRep)
 	c.autoscalerPostureAuditVPAUnschedulable(ctx, log, now, &vpaUnschedRep, &summaryRep)
+	c.autoscalerPostureHealFlappingConflicts(ctx, log, now, &flapConflictRep, &summaryRep)
 
 	conflictRep.Close(&c.conflictEmitted, autoscalerPostureConflictGauge.DeleteLabelValues)
 	quotaRep.Close(&c.quotaEmitted, autoscalerPostureQuotaNoLimitRangeGauge.DeleteLabelValues)
 	gitopsRep.Close(&c.gitopsEmitted, autoscalerPostureGitOpsConflictGauge.DeleteLabelValues)
 	vpaUnschedRep.Close(&c.vpaUnschedEmitted, autoscalerPostureVPAUnschedGauge.DeleteLabelValues)
+	flapConflictRep.Close(&c.flapConflictEmitted, autoscalerPostureFlapConflictGauge.DeleteLabelValues)
 	return summaryRep.Verdict("autoscaler/quota posture issues: ", ", ")
 }
 
@@ -148,18 +158,13 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		return
 	}
 
-	vpas, err := c.AllUnstructured(ctx, autoscalerPostureVPAGVR)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info("VerticalPodAutoscaler list skipped (403)", "error", err)
-			conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list forbidden (403)", summaryRep, nil)
-			return
-		}
-		summaryRep.InfraErr(fmt.Errorf("list vpas: %w", err))
-		conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list error", summaryRep, nil)
+	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+		Kind:       "VerticalPodAutoscaler",
+		Rep:        conflictRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.conflictEmitted,
+	})
+	if !avail || blocked {
 		return
 	}
 
@@ -243,21 +248,16 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		so        *unstructured.Unstructured
 		resources autoscalerPostureResourceMask
 	}{}
-	kedaBlocked := false
-	sos, err := c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			// KEDA not installed on cluster.
-		} else if apierrors.IsForbidden(err) {
-			log.V(1).Info("ScaledObject list skipped (403)", "error", err)
-			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
-		} else {
-			summaryRep.InfraErr(fmt.Errorf("list scaledobjects: %w", err))
-			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
-		}
-	} else {
+	sos, soAvail, kedaBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
+		Kind:       "ScaledObject",
+		Rep:        conflictRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.conflictEmitted,
+		CarryPred: func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == "ScaledObject"
+		},
+	})
+	if soAvail && !kedaBlocked {
 		for i := range sos {
 			so := &sos[i]
 			if so.GetDeletionTimestamp() != nil {

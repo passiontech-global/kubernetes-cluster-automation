@@ -475,6 +475,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 			Action:        "gc-orphan-nodeclaim",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        c.Policy,
 		}, func(dctx context.Context) error {
 			return c.Dyn.Resource(cand.gvr).Delete(dctx, liveNC.GetName(), delOpts)
 		})

@@ -24,6 +24,7 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 	now time.Time,
 	pendingRep *probefw.SweepReport,
 	fsgroupRep *probefw.SweepReport,
+	runtimeFSGroupRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
 	pvcs, err := c.AllPVCs(ctx)
@@ -35,11 +36,12 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 		}
 		pendingRep.CarryLedgerTo(&c.pendingEmitted, "pvc list skipped", summaryRep, nil)
 		fsgroupRep.CarryLedgerTo(&c.fsgroupEmitted, "pvc list skipped", summaryRep, nil)
+		runtimeFSGroupRep.CarryLedgerTo(&c.runtimeFSGroupEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}
 
 	var pendingPVCs []*corev1.PersistentVolumeClaim
-	boundPVCs := map[string]bool{}
+	boundPVCs := map[string]*corev1.PersistentVolumeClaim{}
 	pendingSeenKeep := map[string]bool{}
 
 	for i := range pvcs {
@@ -49,7 +51,7 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 		}
 		switch pvc.Status.Phase {
 		case corev1.ClaimBound:
-			boundPVCs[pvc.Namespace+"/"+pvc.Name] = true
+			boundPVCs[pvc.Namespace+"/"+pvc.Name] = pvc
 		case corev1.ClaimPending:
 			key := pvc.Namespace + "/" + pvc.Name
 			if probefw.ConditionAgeOrPersisted(&c.pendingSeen, key, pvc.CreationTimestamp.Time, now, pvcPendingDeadlockMinAge, pendingSeenKeep, log) {
@@ -61,6 +63,7 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 
 	if len(pendingPVCs) == 0 && len(boundPVCs) == 0 {
 		c.fsgroupSeen.Prune(func(string) bool { return false })
+		c.runtimeFSGroupSeen.Prune(func(string) bool { return false })
 		return
 	}
 
@@ -146,13 +149,21 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 
 	if len(boundPVCs) == 0 {
 		c.fsgroupSeen.Prune(func(string) bool { return false })
+		c.runtimeFSGroupSeen.Prune(func(string) bool { return false })
 		return
 	}
 	if podsErr != nil || eventsErr != nil {
 		fsgroupRep.CarryLedgerTo(&c.fsgroupEmitted, "pods/events list skipped", summaryRep, nil)
+		runtimeFSGroupRep.CarryLedgerTo(&c.runtimeFSGroupEmitted, "pods/events list skipped", summaryRep, nil)
 		return
 	}
 
+	type runtimeFSGroupHit struct {
+		pod  *corev1.Pod
+		pvcs []string
+	}
+	var runtimeHits []runtimeFSGroupHit
+	runtimeSeenKeep := map[string]bool{}
 	fsgroupSeenKeep := map[string]bool{}
 	for i := range pods {
 		pod := &pods[i]
@@ -174,10 +185,15 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 			continue
 		}
 		allBound := true
+		var largeOrRWXPVCs []string
 		for _, claim := range claims {
-			if !boundPVCs[pod.Namespace+"/"+claim] {
+			boundPVC := boundPVCs[pod.Namespace+"/"+claim]
+			if boundPVC == nil {
 				allBound = false
 				break
+			}
+			if isLargeOrRWXBoundPVC(boundPVC) {
+				largeOrRWXPVCs = append(largeOrRWXPVCs, claim)
 			}
 		}
 		if !allBound {
@@ -188,7 +204,23 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 			continue
 		}
 
-		scheduledSince, _ := podScheduledSince(pod)
+		scheduledSince, hasSched := podScheduledSince(pod)
+		// G9 runtime fsGroup recursive chown stall (>3m) on large (>=50GiB) or RWX PVCs.
+		if len(largeOrRWXPVCs) > 0 {
+			runtimeExceeded := false
+			if hasSched && !scheduledSince.IsZero() {
+				runtimeExceeded = now.Sub(scheduledSince) > pvcRuntimeFSGroupStallMinAge
+			} else {
+				runtimeSeenKeep[podKey] = true
+				if first, _ := c.runtimeFSGroupSeen.Observe(podKey, now); now.Sub(first) > pvcRuntimeFSGroupStallMinAge {
+					runtimeExceeded = true
+				}
+			}
+			if runtimeExceeded {
+				runtimeHits = append(runtimeHits, runtimeFSGroupHit{pod: pod, pvcs: largeOrRWXPVCs})
+			}
+		}
+
 		if !probefw.ConditionAgeOrPersisted(&c.fsgroupSeen, podKey, scheduledSince, now, podFSGroupStallMinAge, fsgroupSeenKeep, log) {
 			continue
 		}
@@ -196,6 +228,56 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 		summaryRep.Find(fmt.Sprintf("pod/%s (fsgroup_chown_stall)", podKey))
 	}
 	c.fsgroupSeen.Prune(func(k string) bool { return fsgroupSeenKeep[k] })
+	c.runtimeFSGroupSeen.Prune(func(k string) bool { return runtimeSeenKeep[k] })
+
+	if len(runtimeHits) > 0 {
+		volOpSummary := c.queryVolumeOpCorrelation(ctx)
+		for _, h := range runtimeHits {
+			pod := h.pod
+			podKey := pod.Namespace + "/" + pod.Name
+			detail := fmt.Sprintf("pod/%s (runtime_fsgroup_chown_stall >%s pvcs=[%s]%s)",
+				podKey, pvcRuntimeFSGroupStallMinAge, strings.Join(h.pvcs, ","), volOpSummary)
+			runtimeFSGroupRep.Flag(pvcRuntimeFSGroupStallPostureGauge, podKey, []string{pod.Namespace, pod.Name})
+			summaryRep.Find(detail)
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "runtime-fsgroup-stall/"+podKey,
+				pvcExtEventCooldown, now, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("fsgroup-stall."+pod.Name, podKey, now),
+					Namespace: pod.Namespace,
+					Reason:    pvcRuntimeFSGroupEventReason,
+					Note:      detail,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Pod",
+						Namespace:  pod.Namespace,
+						Name:       pod.Name,
+						UID:        pod.UID,
+					},
+					ReportingInstance: c.Name,
+				})
+		}
+	}
+}
+
+func (c *pvcLifecycleGuardCheck) queryVolumeOpCorrelation(ctx context.Context) string {
+	samples, err := c.PromQuery(ctx, `max by (operation_name) (volume_operation_total_seconds_sum or volume_operation_total_seconds) > 0`)
+	if err != nil || len(samples) == 0 {
+		return ""
+	}
+	bestVal := 0.0
+	bestOp := ""
+	for _, s := range samples {
+		if s.Value > bestVal {
+			bestVal = s.Value
+			bestOp = s.Label("operation_name")
+		}
+	}
+	if bestVal <= 0 {
+		return ""
+	}
+	if bestOp == "" {
+		bestOp = "volume_op"
+	}
+	return fmt.Sprintf(" volume_operation_total_seconds[%s]=%.1fs", bestOp, bestVal)
 }
 
 func classifyPendingPVC(

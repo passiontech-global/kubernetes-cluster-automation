@@ -273,57 +273,25 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	// pod-delete check from double-booking linkerd-identity this sweep —
 	// either denial refunds the heal grant (no mutation executed).
 	wKey := kube.LinkerdNS + "/Deployment/" + kube.LinkerdIdentityName
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
-		return
-	}
-	// The rollout stamp rides the shared kube.RestartTemplatePatch
-	// builder — the same spec.template.metadata.annotations restartedAt
-	// document every restart-by-annotation module patches with
-	// (Strategy merge; containers merge by name, the template
-	// annotation triggers the rollout). FluxPatchGate runs inside
-	// PatchObject after CheckDryRunAt so suppressed sweeps never poison it.
-	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+	res := heal.WorkloadPatchAndStamp(ctx, heal.WorkloadPatchOpts{
 		CS:            a.cs,
 		Obj:           deploy,
+		Kind:          "Deployment",
 		Action:        "rollout-linkerd-identity",
 		Now:           now,
+		WorkloadKey:   wKey,
+		FluxGateKey:   "tls-secret-audit:" + wKey,
 		BudgetGranted: true,
-		FluxKind:      "deployment",
-		FluxKey:       "tls-secret-audit:" + wKey,
-	}, func(ctx context.Context) error {
-		_, perr := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx, kube.LinkerdIdentityName,
-			types.StrategicMergePatchType, kube.RestartTemplatePatch(now),
-			metav1.PatchOptions{})
-		return perr
-	})
-	if err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		if apierrors.IsNotFound(err) {
-			log.Info("skip issuer rollout: linkerd-identity vanished mid-patch — grant refunded",
-				"namespace", kube.LinkerdNS, "name", kube.LinkerdIdentityName)
-			return
-		}
-		metrics.IncError(a.queue)
-		log.Error(err, "linkerd-identity rollout stamp failed")
-		return
-	}
-	if !executed {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		return
-	}
-	// The rollout is delivered — latch the new fingerprint and the
-	// in-RAM half of the cooldown NOW (a failed persisted stamp must
-	// not let the next 15m sweep re-roll the Deployment), then stamp
-	// the persisted annotation so the window survives an operator
-	// restart. StampPersisted only stamps the ledger when its patch
-	// lands, so a failed stamp leaves the RAM clock as the sole guard.
-	a.linkerdIssuerSerial = serial
-	a.linkerdIssuerHeals.Stamp(kube.LinkerdIdentityName, now)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(kube.LinkerdIdentityName).Inc()
-	log.Info("ACTION: issuer cert rotated (serial changed) — stamped rollout annotation on linkerd-identity")
-	if err := heal.StampPersisted(ctx, deploy,
-		func(ctx context.Context, data []byte) error {
+		PatchFn: func(ctx context.Context) error {
+			_, perr := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx, kube.LinkerdIdentityName,
+				types.StrategicMergePatchType, kube.RestartTemplatePatch(now),
+				metav1.PatchOptions{})
+			return perr
+		},
+		Heals:     &a.linkerdIssuerHeals,
+		HealKey:   kube.LinkerdIdentityName,
+		StampAnno: kube.AnnoLastLinkerdIssuerRollout,
+		StampFn: func(ctx context.Context, data []byte) error {
 			_, serr := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     a.cs,
 				Obj:    deploy,
@@ -337,9 +305,27 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 			})
 			return serr
 		},
-		kube.AnnoLastLinkerdIssuerRollout, &a.linkerdIssuerHeals,
-		kube.LinkerdIdentityName, now); err != nil {
+	})
+	if res.Err != nil {
+		if apierrors.IsNotFound(res.Err) {
+			log.Info("skip issuer rollout: linkerd-identity vanished mid-patch — grant refunded",
+				"namespace", kube.LinkerdNS, "name", kube.LinkerdIdentityName)
+			return
+		}
 		metrics.IncError(a.queue)
-		log.Error(err, "linkerd-identity persisted cooldown stamp failed")
+		log.Error(res.Err, "linkerd-identity rollout stamp failed")
+		return
+	}
+	if !res.Patched {
+		return
+	}
+	// The rollout is delivered — latch the new fingerprint and count the heal
+	// (a failed persisted stamp leaves the in-RAM ledger armed).
+	a.linkerdIssuerSerial = serial
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(kube.LinkerdIdentityName).Inc()
+	log.Info("ACTION: issuer cert rotated (serial changed) — stamped rollout annotation on linkerd-identity")
+	if res.StampErr != nil {
+		metrics.IncError(a.queue)
+		log.Error(res.StampErr, "linkerd-identity persisted cooldown stamp failed")
 	}
 }

@@ -418,6 +418,9 @@ func TestClassifyTransport(t *testing.T) {
 		err  error
 		want failClass
 	}{
+		{"context canceled", context.Canceled, failCanceled},
+		{"wrapped canceled",
+			fmt.Errorf("Get: %w", context.Canceled), failCanceled},
 		{"context deadline", context.DeadlineExceeded, failTimeout},
 		{"wrapped deadline",
 			fmt.Errorf("Get: %w", context.DeadlineExceeded), failTimeout},
@@ -445,6 +448,17 @@ func TestClassifyTransport(t *testing.T) {
 		if got := classifyTransport(tc.err); got != tc.want {
 			t.Fatalf("classifyTransport(%s) = %v want %v", tc.name, got, tc.want)
 		}
+	}
+
+	// Pre-canceled context short-circuits listRV without sending HTTP requests.
+	p, err := New(Config{HTTPClient: newAPIStub(t).srv.Client()}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, fc, lerr := p.listRV(cctx, "127.0.0.1:6443", "/api/v1/nodes?limit=1"); fc != failCanceled || !errors.Is(lerr, context.Canceled) {
+		t.Fatalf("listRV(canceled) = (%v, %v), want (failCanceled, context.Canceled)", fc, lerr)
 	}
 }
 

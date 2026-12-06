@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	fwprobetest "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw/probetest"
@@ -79,6 +80,9 @@ func NewDeps(cs kubernetes.Interface, dyn dynamic.Interface) *probefw.Deps {
 	// Prometheus client shares the HTTPClient seam tests swap
 	// post-construction and bounds each query by the check timeout.
 	d.Prom = promq.Client{HTTP: d.HTTPClient, Timeout: d.Cfg.Timeouts.Check}
+	d.Topology = kube.NewTopologyDetector(kube.TopologyOpts{
+		OnObserve: probefw.ObserveTopologyMetric,
+	})
 	return d
 }
 

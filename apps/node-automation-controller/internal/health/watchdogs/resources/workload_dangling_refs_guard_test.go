@@ -3,6 +3,7 @@ package resources
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,5 +170,67 @@ func TestWorkloadDanglingRefsGuardForbidden403Skip(t *testing.T) {
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 secrets list, got %+v", res)
+	}
+}
+
+func TestWorkloadDanglingRefsGuard403CarriesActiveGauge(t *testing.T) {
+	workloadDanglingRefGauge.Reset()
+	t.Cleanup(workloadDanglingRefGauge.Reset)
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-403"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: new(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "app",
+						EnvFrom: []corev1.EnvFromSource{
+							{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "missing-sec"}}},
+						},
+					}},
+				},
+			},
+		},
+	}
+	var denySecrets atomic.Bool
+	cs := fake.NewSimpleClientset(dep)
+	cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denySecrets.Load() {
+			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status: metav1.StatusFailure,
+				Code:   http.StatusForbidden,
+				Reason: metav1.StatusReasonForbidden,
+			}}
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p, now)
+	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+
+	// Sweep 1 detects missing Secret and sets active gauge=1.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatal("sweep 1 must FAIL on missing Secret")
+	}
+	if m := probetest.FindMetric(t, "node_automation_workload_dangling_ref", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "name": "api-403", "ref_kind": "Secret",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("sweep 1 expected dangling ref gauge=1, got %v", m)
+	}
+
+	// Sweep 2 hits 403 Forbidden on Secrets list -> must carry active Secret gauge=1.
+	denySecrets.Store(true)
+	probetest.FreezeNow(p, now.Add(6*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 expected carried fail without Infra error, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_workload_dangling_ref", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "name": "api-403", "ref_kind": "Secret",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 secrets list must carry active Secret gauge=1, got %v", m)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,21 +27,35 @@ import (
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	discoveryfake "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
+
+func newHCPMgmtDeps(cs *fake.Clientset, dyn dynamic.Interface) *probefw.Deps {
+	fd := cs.Discovery().(*discoveryfake.FakeDiscovery)
+	fd.Resources = append(fd.Resources, &metav1.APIResourceList{
+		GroupVersion: "controlplane.cluster.x-k8s.io/v1beta2",
+		APIResources: []metav1.APIResource{{Name: "k0smotroncontrolplanes", Kind: "K0smotronControlPlane"}},
+	})
+	return probetest.NewDeps(cs, dyn)
+}
 
 func makeKCP(ns, name, clusterName string, ready bool, certSecret string) *unstructured.Unstructured {
 	obj := map[string]any{
@@ -190,13 +206,13 @@ users:
 }
 
 func TestHCPGuardianAbsentCRDAndEmptyClusterPass(t *testing.T) {
-	d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+	d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("absent CRD must pass cleanly, got %+v", res)
 	}
 
-	d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClientWithCRDs())
+	d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClientWithCRDs())
 	chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 	if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty CRD list must pass cleanly, got %+v", res)
@@ -219,7 +235,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
 
@@ -274,7 +290,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -313,7 +329,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, pod1, kc)
 		dyn := testutil.NewDynWithCRDs(kcp)
-		d := probetest.NewDeps(cs, dyn)
+		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 30, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -373,7 +389,7 @@ func TestHCPGuardianLiveTLSHTTPKubeconfigProbe(t *testing.T) {
 	pod := makeHCPPod(ns, "kmc-prod-0", cluster, "127.0.0.1", int32(portNum), true)
 	kc := buildTestKubeconfigSecret(ns, cluster, caPEM, "secret-token-xyz")
 	cs := fake.NewSimpleClientset(pod, kc)
-	d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -411,7 +427,7 @@ func TestHCPGuardianOOMAndLogTailSignatures(t *testing.T) {
 		},
 	}}
 	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
-	d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -459,7 +475,7 @@ func TestHCPGuardianPKICertExpiryAndStallAudit(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(caSec)
 	dyn := testutil.NewDynWithCRDs(kcp, rm)
-	d := probetest.NewDeps(cs, dyn)
+	d := newHCPMgmtDeps(cs, dyn)
 	probetest.FreezeNow(d, base)
 
 	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -512,7 +528,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 				},
 			},
 		}}
-		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
 		base := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -532,7 +548,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 				map[string]any{"type": "Available", "status": "False"},
 			},
 		}
-		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
+		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
 		probetest.FreezeNow(d2, base)
 		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 		_ = probetest.Drive(t, t.Context(), d2, chk2)
@@ -554,7 +570,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		pod0 := makeHCPPod(ns, "kmc-kcfail-0", cluster, "10.244.1.20", 6443, true)
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod0, kc)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		base := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -626,7 +642,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		}
 		kcp := makeKCP(ns, cluster, cluster, true, "pkifail-ca")
 		cs := fake.NewSimpleClientset(caSec)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
@@ -667,7 +683,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		pod := makeHCPPod(ns, "kmc-logpair-0", cluster, "10.244.4.10", 6443, true)
 		kc := buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok")
 		cs := fake.NewSimpleClientset(pod, kc)
-		d := probetest.NewDeps(cs, testutil.NewDynWithCRDs(kcp))
+		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
 
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
@@ -753,7 +769,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		rmUnpaused := makeRemoteMachine(ns, "rm-unpaused", cluster, false)
 		rmUnpaused.SetAnnotations(map[string]string{kube.CAPIPausedAnno: "false"})
 
-		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
 		probetest.FreezeNow(d, base)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
@@ -771,7 +787,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		}
 
 		// Adding an unpaused unready RemoteMachine in the same cluster still alerts past stallMinAge.
-		d2 := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
+		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
 		probetest.FreezeNow(d2, base)
 		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
 		if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass {
@@ -809,7 +825,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		kcpActive := makeKCP(ns, activeCluster, activeCluster, true, "")
 		rmActive := makeRemoteMachine(ns, "rm-active", activeCluster, false)
 
-		d := probetest.NewDeps(
+		d := newHCPMgmtDeps(
 			fake.NewSimpleClientset(),
 			testutil.NewDynWithCRDs(
 				clSpecPaused, clAnnoPaused, clActive,
@@ -844,7 +860,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		kcp := makeKCP(ns, cluster, cluster, true, "")
 		rm := makeRemoteMachine(ns, "rm-toggle", cluster, false)
 		dyn := testutil.NewDynWithCRDs(kcp, rm)
-		d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		d := newHCPMgmtDeps(fake.NewSimpleClientset(), dyn)
 		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
 
 		probetest.FreezeNow(d, base)
@@ -898,7 +914,7 @@ func TestBug16HCPProbeClosesIdleConnectionsOnSecretRotationAndPrune(t *testing.T
 	oldTR := &idleCloseTrackTransport{}
 	oldClient := &http.Client{Transport: oldTR}
 	c := &HCPGuardianCheck{
-		Deps: probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs()),
+		Deps: newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs()),
 		clusterClient: map[string]cachedClusterClient{
 			key: {secretRV: "100", client: oldClient},
 		},
@@ -935,5 +951,478 @@ func TestBug16HCPProbeClosesIdleConnectionsOnSecretRotationAndPrune(t *testing.T
 	}
 	if trPrune.closed.Load() != 1 {
 		t.Fatalf("pruneClients CloseIdleConnections count = %d, want 1", trPrune.closed.Load())
+	}
+}
+
+func TestHCPGuardianRemoteMachineForbiddenContinuesKCPAudit(t *testing.T) {
+	const ns = "kmc-rm403"
+	const cluster = "cl-rm403"
+	clusterKey := ns + "/" + cluster
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "rm-1", reasonRemoteMachineStall)
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, cluster, reasonKCPNotReady)
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-"+cluster+"-0", reasonOOMKilled)
+
+	base := time.Date(2026, 12, 5, 6, 0, 0, 0, time.UTC)
+	kcp := makeKCP(ns, cluster, cluster, false, "")
+	rm := makeRemoteMachine(ns, "rm-1", cluster, false)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "kmc-" + cluster + "-0",
+			Labels:    map[string]string{"cluster.x-k8s.io/cluster-name": cluster},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+
+	dyn := testutil.NewDynWithCRDs(kcp, rm)
+	var denyRM atomic.Bool
+	dyn.PrependReactor("list", "remotemachines", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyRM.Load() {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "remotemachines"},
+				"", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
+	d := newHCPMgmtDeps(cs, dyn)
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	// Sweep 1 + 2: KCP and RemoteMachine stall past stallMinAge and emit their respective gauges.
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	probetest.FreezeNow(d, base.Add(20*time.Minute))
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatalf("expected initial failure on stalled KCP + stalled RM, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "rm-1", "reason": reasonRemoteMachineStall,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected RemoteMachine stalled gauge=1 before 403, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": cluster, "reason": reasonKCPNotReady,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected KCP kcp_not_ready gauge=1 before 403, got %v", m)
+	}
+
+	// Sweep 3: RemoteMachine returns 403 while KCP recovers -> RM gauge is carried ONLY
+	// for reasonRemoteMachineStall, while KCP audit still ran and pruned kcp_not_ready!
+	denyRM.Store(true)
+	kcpReadyObj := makeKCP(ns, cluster, cluster, true, "")
+	if _, err := dyn.Resource(k8smeta.GVRK0smotronControlPlane).Namespace(ns).Update(t.Context(), kcpReadyObj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(25*time.Minute))
+	res = probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("carried RemoteMachine stall should stay failing without Infra error, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "rm-1", "reason": reasonRemoteMachineStall,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected RemoteMachine stalled gauge carried during 403, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": cluster, "reason": reasonKCPNotReady,
+	}); m != nil {
+		t.Fatalf("recovered KCP kcp_not_ready gauge must be pruned even when RemoteMachine returns 403, got %v", m)
+	}
+
+	// Sweep 4: KCP pod suffers OOMKilled while RemoteMachine still returns 403 -> pod/OOM audit STILL detects it!
+	podOOM := pod.DeepCopy()
+	podOOM.Status.Conditions[0].Status = corev1.ConditionFalse
+	podOOM.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "apiserver",
+		Ready: false,
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{
+				Reason:     "OOMKilled",
+				FinishedAt: metav1.NewTime(base.Add(28 * time.Minute)),
+			},
+		},
+	}}
+	if _, err := cs.CoreV1().Pods(ns).UpdateStatus(t.Context(), podOOM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(30*time.Minute))
+	res = probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatal("expected KCP pod OOM failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "kmc-" + cluster + "-0", "reason": reasonOOMKilled,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected KCP pod oom_killed=1 emitted even when RemoteMachine returns 403, got %v", m)
+	}
+}
+
+func TestHCPGuardianNoOpOnNonManagementCluster(t *testing.T) {
+	var dynCalls atomic.Int32
+	dyn := testutil.NewDynWithCRDs(makeKCP("kmc-child", "child", "child", false, ""))
+	dyn.PrependReactor("list", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		dynCalls.Add(1)
+		return false, nil, nil
+	})
+	cs := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cp-1",
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+	})
+	d := probetest.NewDeps(cs, dyn)
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("non-management cluster must no-op cleanly, got %+v", res)
+	}
+	if got := dynCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 dynamic list calls on non-management cluster, got %d", got)
+	}
+}
+
+func TestHCPGuardianEscalateCriticalPathsAndCooldown(t *testing.T) {
+	const ns = "kmc-esc"
+	const cluster = "cl-esc"
+	clusterKey := ns + "/" + cluster
+	hcpUnhealthyGauge.Reset()
+	t.Cleanup(hcpUnhealthyGauge.Reset)
+
+	base := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	curNow := base
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: clock}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	expiredPEM, _ := makeTestCertPEM(t, []string{"kubernetes.default.svc"}, nil, base.Add(-2*time.Hour))
+	certSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "apiserver-cert", UID: "sec-uid"},
+		Data:       map[string][]byte{"tls.crt": expiredPEM},
+	}
+
+	// Single HCP pod wedged -> hard fence forbids delete -> escalates watch_cache_wedged.
+	// Same pod also has OOMKilled LastTerminationState -> escalates oom_killed.
+	podWedgedOOM := makeHCPPod(ns, "kmc-"+cluster+"-0", cluster, "10.0.0.1", 6443, true)
+	podWedgedOOM.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "kube-apiserver",
+		Ready: true,
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{
+				Reason:     "OOMKilled",
+				FinishedAt: metav1.NewTime(base.Add(-5 * time.Minute)),
+			},
+		},
+	}}
+
+	kcp := makeKCP(ns, cluster, cluster, false, "apiserver-cert")
+	dyn := testutil.NewDynWithCRDs(kcp)
+	cs := fake.NewSimpleClientset(podWedgedOOM, certSec, buildTestKubeconfigSecret(ns, cluster, []byte("ca"), "tok"))
+	d := newHCPMgmtDeps(cs, dyn)
+	d.Policy = pol
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	var rvStep atomic.Int64
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100 + rvStep.Add(1)*50, cacheRV: 100}
+	}
+
+	// Drive 4 sweeps to trigger watch_cache_wedged (baseline + 3 frozen cycles) and >15m for kcp_not_ready.
+	steps := []time.Duration{0, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute}
+	for _, off := range steps {
+		nowMu.Lock()
+		curNow = base.Add(off)
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+	}
+	// Sweep 5 inside 1h cooldown -> must not duplicate escalations.
+	nowMu.Lock()
+	curNow = base.Add(25 * time.Minute)
+	nowMu.Unlock()
+	probetest.FreezeNow(d, curNow)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	pol.ShutdownEscalation(context.Background())
+
+	escMu.Lock()
+	gotReasons := make(map[string]int)
+	for _, ev := range escEvts {
+		if ev.TargetNamespace == ns || strings.Contains(ev.TargetName, cluster) || ev.TargetName == "apiserver-cert" {
+			gotReasons[ev.GuardrailReason]++
+		}
+	}
+	escMu.Unlock()
+
+	for _, want := range []string{reasonWatchCacheWedged, reasonOOMKilled, reasonPKICertExpired, reasonKCPNotReady} {
+		if gotReasons[want] != 1 {
+			t.Fatalf("expected 1 escalation for %q within cooldown window, got counts=%v (events=%+v)", want, gotReasons, escEvts)
+		}
+	}
+	_ = clusterKey
+}
+
+func TestHCPGuardianKMCMemoryPressurePromCarryAndNonManagement(t *testing.T) {
+	const ns = "kmc-mem"
+	const cluster = "cl-mem"
+	clusterKey := ns + "/" + cluster
+	hcpUnhealthyGauge.Reset()
+	hcpPodMemoryRatioGauge.Reset()
+	t.Cleanup(func() {
+		hcpUnhealthyGauge.Reset()
+		hcpPodMemoryRatioGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	kcp := makeKCP(ns, cluster, cluster, true, "")
+	podHigh := makeHCPPod(ns, "kmc-"+cluster+"-apiserver-0", cluster, "10.0.0.10", 6443, true)
+	podHigh.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("1Gi"),
+	}
+	podLow := makeHCPPod(ns, "kmc-"+cluster+"-kine-0", cluster, "10.0.0.11", 6443, true)
+	podLow.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("512Mi"),
+	}
+
+	promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "container_memory_working_set_bytes") {
+			return []probetest.PromTestSample{
+				{
+					Labels: map[string]string{"namespace": ns, "pod": podHigh.Name, "container": "controller"},
+					Value:  float64(900 << 20), // 900Mi / 1Gi = 87.89% >= 80%
+				},
+				{
+					Labels: map[string]string{"namespace": ns, "pod": podLow.Name, "container": "controller"},
+					Value:  float64(256 << 20), // 256Mi / 512Mi = 50% < 80%
+				},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(podHigh, podLow, buildTestKubeconfigSecret(ns, cluster, []byte("ca"), "tok"))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = promSrv.URL
+	d.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL when kmc pod memory ratio >= 80%")
+	}
+	if !strings.Contains(res.Why, podHigh.Name) {
+		t.Fatalf("expected failure Why to mention %q, got %q", podHigh.Name, res.Why)
+	}
+	if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, podHigh.Name, reasonMemoryPressure)); got != 1 {
+		t.Fatalf("memory_pressure gauge for %s = %v, want 1", podHigh.Name, got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": podLow.Name, "reason": reasonMemoryPressure,
+	}); m != nil {
+		t.Fatalf("podLow (<80%%) must not emit memory_pressure gauge, got %v", m)
+	}
+	if got := ptestutil.ToFloat64(hcpPodMemoryRatioGauge.WithLabelValues(clusterKey, podHigh.Name)); got < 0.87 || got > 0.89 {
+		t.Fatalf("podHigh memory ratio = %v, want ~0.879", got)
+	}
+	if got := ptestutil.ToFloat64(hcpPodMemoryRatioGauge.WithLabelValues(clusterKey, podLow.Name)); got < 0.49 || got > 0.51 {
+		t.Fatalf("podLow memory ratio = %v, want ~0.50", got)
+	}
+
+	// Prometheus outage must carry held memory_pressure gauges cleanly without Infra error.
+	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	d.HTTPClient = &http.Client{Timeout: time.Second}
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	resPromErr := probetest.Drive(t, t.Context(), d, chk)
+	if resPromErr.Pass || resPromErr.Infra != nil {
+		t.Fatalf("Prom outage should carry held memory_pressure without Infra error, got %+v", resPromErr)
+	}
+	if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, podHigh.Name, reasonMemoryPressure)); got != 1 {
+		t.Fatalf("expected memory_pressure gauge carried during Prom outage, got %v", got)
+	}
+
+	pol.ShutdownEscalation(context.Background())
+	escMu.Lock()
+	memEsc := 0
+	for _, ev := range escEvts {
+		if ev.GuardrailReason == reasonMemoryPressure && ev.TargetName == podHigh.Name {
+			memEsc++
+		}
+	}
+	escMu.Unlock()
+	if memEsc != 1 {
+		t.Fatalf("expected 1 memory_pressure escalation, got %d (%+v)", memEsc, escEvts)
+	}
+
+	// Non-management cluster -> 0 Prom queries, clean Pass no-op.
+	var nonMgmtProm atomic.Int32
+	promCountSrv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		nonMgmtProm.Add(1)
+		return nil
+	})
+	dNon := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp))
+	dNon.Cfg.HTTPContent.URL = promCountSrv.URL
+	dNon.HTTPClient = promCountSrv.Client()
+	chkNon := NewHCPGuardianCheck(dNon)
+	if resNon := probetest.Drive(t, t.Context(), dNon, chkNon); !resNon.Pass || resNon.Infra != nil {
+		t.Fatalf("non-management cluster must cleanly no-op, got %+v", resNon)
+	}
+	if nonMgmtProm.Load() != 0 {
+		t.Fatalf("non-management cluster made %d Prom queries, want 0", nonMgmtProm.Load())
+	}
+}
+
+func TestHCPGuardianKMCMemoryPressureExcludesPausedCNPGAndNaNInf(t *testing.T) {
+	const ns = "kmc-filter"
+	hcpUnhealthyGauge.Reset()
+	hcpPodMemoryRatioGauge.Reset()
+	t.Cleanup(func() {
+		hcpUnhealthyGauge.Reset()
+		hcpPodMemoryRatioGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+
+	// Active cluster + healthy HCP pod + CNPG Kine DB pod + non-HCP debug pod.
+	clActive := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, "cl-active", false, "")
+	kcpActive := makeKCP(ns, "cl-active", "cl-active", true, "")
+	podHCP := makeHCPPod(ns, "kmc-cl-active-apiserver-0", "cl-active", "10.0.0.10", 6443, true)
+	podHCP.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	podCNPG := makeHCPPod(ns, "kine-db-1", "cl-active", "10.0.0.11", 5432, true)
+	podCNPG.Labels["cnpg.io/cluster"] = "kine-db"
+	podCNPG.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	podDebug := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "debug-shell", UID: "uid-debug"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "debug",
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Paused CAPI cluster + paused cluster HCP pod.
+	clPaused := makeCAPICluster("cluster.x-k8s.io/v1beta2", ns, "cl-paused", true, "")
+	kcpPaused := makeKCP(ns, "cl-paused", "cl-paused", true, "")
+	podPaused := makeHCPPod(ns, "kmc-cl-paused-apiserver-0", "cl-paused", "10.0.0.12", 6443, true)
+	podPaused.Labels["cluster.x-k8s.io/cluster-name"] = "cl-paused"
+	podPaused.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+
+	// Raw HTTP PromQL server so we can emit NaN / +Inf alongside high ratios for paused/CNPG/non-HCP pods.
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(q, "container_memory_working_set_bytes") {
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"debug"},"value":[1700000000,"%d"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"NaN"]},`+
+				`{"metric":{"namespace":%q,"pod":%q,"container":"controller"},"value":[1700000000,"+Inf"]}]}}`,
+				ns, podPaused.Name, 950<<20,
+				ns, podCNPG.Name, 950<<20,
+				ns, podDebug.Name, 950<<20,
+				ns, podHCP.Name,
+				ns, podHCP.Name,
+			)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(promSrv.Close)
+
+	cs := fake.NewSimpleClientset(
+		podHCP, podCNPG, podDebug, podPaused,
+		buildTestKubeconfigSecret(ns, "cl-active", []byte("ca"), "tok"),
+	)
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(clActive, kcpActive, clPaused, kcpPaused))
+	d.Cfg.HTTPContent.URL = promSrv.URL
+	d.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass {
+		t.Fatalf("paused cluster, CNPG pod, non-HCP pod, and NaN/Inf samples must NOT fail check: %+v", res)
+	}
+	for _, tc := range []struct{ cluster, pod string }{
+		{ns + "/cl-paused", podPaused.Name},
+		{ns + "/cl-active", podCNPG.Name},
+		{ns + "/cl-active", podDebug.Name},
+		{ns + "/cl-active", podHCP.Name},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+			"cluster": tc.cluster, "pod": tc.pod, "reason": reasonMemoryPressure,
+		}); m != nil {
+			t.Fatalf("unexpected memory_pressure alert for %s/%s: %v", tc.cluster, tc.pod, m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_memory_ratio", map[string]string{
+			"cluster": tc.cluster, "pod": tc.pod,
+		}); m != nil {
+			t.Fatalf("unexpected hcp_memory_ratio metric for %s/%s: %v", tc.cluster, tc.pod, m)
+		}
 	}
 }

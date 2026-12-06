@@ -1,5 +1,5 @@
 // native_sidecar_health_guard_heal.go — opt-in /resize memory bump and
-// controller-owned DeletePodHeal fallback for native-sidecar-health-guard.
+// controller-owned EvictPodHeal fallback for native-sidecar-health-guard.
 // Split from native_sidecar_health_guard.go.
 package rollout
 
@@ -29,10 +29,17 @@ func (c *nativeSidecarHealthGuardCheck) healFindings(
 		nodeUsedMem map[string]int64
 	)
 	healedPod := map[types.UID]bool{}
+	readyByOwner := probefw.ReadyByOwner(allPods)
 
 	for _, f := range findings {
 		pod := f.pod
 		if healedPod[pod.UID] || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
+			log.V(1).Info("skip native-sidecar heal: protected system namespace",
+				"pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
 		if pod.Annotations["kubernetes.io/config.mirror"] != "" {
@@ -64,12 +71,12 @@ func (c *nativeSidecarHealthGuardCheck) healFindings(
 			case nativeSidecarResizeApplied, nativeSidecarResizeDryRun:
 				healedPod[pod.UID] = true
 			case nativeSidecarResizeFallback:
-				if c.tryBounceControllerPod(ctx, log, pod, now) {
+				if c.tryBounceControllerPod(ctx, log, pod, readyByOwner, now) {
 					healedPod[pod.UID] = true
 				}
 			}
 		case nativeSidecarReasonStartupWedge:
-			if c.tryBounceControllerPod(ctx, log, pod, now) {
+			if c.tryBounceControllerPod(ctx, log, pod, readyByOwner, now) {
 				healedPod[pod.UID] = true
 			}
 		}
@@ -151,10 +158,36 @@ func (c *nativeSidecarHealthGuardCheck) tryBounceControllerPod(
 	ctx context.Context,
 	log logr.Logger,
 	pod *corev1.Pod,
+	readyByOwner map[types.UID]int,
 	now time.Time,
 ) bool {
-	if metav1.GetControllerOf(pod) == nil {
+	if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+		probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 		return false
 	}
-	return c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameNativeSidecarHealthGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: nativeSidecarCooldown, Now: now})
+	ctrl := metav1.GetControllerOf(pod)
+	if ctrl == nil {
+		return false
+	}
+	siblings := probefw.ReadySiblings(readyByOwner, pod)
+	if siblings < 1 {
+		log.V(1).Info("skip native-sidecar bounce: requires >=1 Ready sibling to preserve availability",
+			"pod", pod.Namespace+"/"+pod.Name, "readySiblings", siblings)
+		return false
+	}
+	outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:     CheckNameNativeSidecarHealthGuard,
+		TargetKey: kube.PodControllerKey(pod),
+		Pod:       pod,
+		Cooldown:  nativeSidecarCooldown,
+		Now:       now,
+		Scope:     probefw.ScopeForPodOwner(pod),
+	})
+	if outcome == probefw.EvictApplied {
+		if probefw.PodRunningReady(pod) && readyByOwner[ctrl.UID] > 0 {
+			readyByOwner[ctrl.UID]--
+		}
+		return true
+	}
+	return false
 }

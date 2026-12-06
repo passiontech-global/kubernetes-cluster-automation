@@ -82,7 +82,36 @@ func parseIdentityIDValue(v any) (string, bool) {
 }
 
 // reservedIdentity exempts Cilium's reserved identity range from
-// orphan accounting: a numeric name <= ciliumReservedIDMax (upstream
+// visitSecurityLabels invokes fn for every key/value pair stored under
+// top-level .security-labels or fallback .spec.security-labels without
+// copying the underlying map.
+func visitSecurityLabels(id *unstructured.Unstructured, fn func(k, v string) bool) {
+	raw, found, _ := unstructured.NestedFieldNoCopy(id.Object, "security-labels")
+	if !found {
+		raw, found, _ = unstructured.NestedFieldNoCopy(id.Object, "spec", "security-labels")
+	}
+	if !found || raw == nil {
+		return
+	}
+	switch m := raw.(type) {
+	case map[string]any:
+		for k, v := range m {
+			sv, _ := v.(string)
+			if !fn(k, sv) {
+				return
+			}
+		}
+	case map[string]string:
+		for k, v := range m {
+			if !fn(k, v) {
+				return
+			}
+		}
+	}
+}
+
+// reservedIdentity determines whether id is exempt from orphan
+// accounting: a numeric name <= ciliumReservedIDMax (upstream
 // GC never reaps 1–255) or a security label carrying the `reserved:`
 // prefix (reserved:host, reserved:world, ... — checked in metadata.labels,
 // top-level security-labels, and .spec.security-labels for shape tolerance).
@@ -96,14 +125,13 @@ func reservedIdentity(id *unstructured.Unstructured) bool {
 			return true
 		}
 	}
-	secLabels, found := k8smeta.NestedStringMap(id.Object, "security-labels")
-	if !found {
-		secLabels, _ = k8smeta.NestedStringMap(id.Object, "spec", "security-labels")
-	}
-	for k := range secLabels {
+	reserved := false
+	visitSecurityLabels(id, func(k, _ string) bool {
 		if strings.HasPrefix(k, "reserved:") {
-			return true
+			reserved = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return reserved
 }

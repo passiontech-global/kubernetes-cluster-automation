@@ -25,12 +25,16 @@ func (c *schedPreemptGuardCheck) reconcileBatchResumes(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
 	jobs, jobsErr := c.AllJobs(ctx)
 	cronJobs, cjErr := c.AllCronJobs(ctx)
+	stillHeld := false
 	if jobsErr == nil {
 		dirty := false
 		for i := range jobs {
 			j := &jobs[i]
-			if c.resumeBatchObject(ctx, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now) {
+			resumed := c.resumeBatchObject(ctx, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now)
+			if resumed {
 				dirty = true
+			} else if j.Spec.Suspend != nil && *j.Spec.Suspend && kube.EffectiveAnno(ctx, j, schedPreemptAnnoPauseUntil) != "" {
+				stillHeld = true
 			}
 		}
 		if dirty {
@@ -41,14 +45,18 @@ func (c *schedPreemptGuardCheck) reconcileBatchResumes(
 		dirty := false
 		for i := range cronJobs {
 			cj := &cronJobs[i]
-			if c.resumeBatchObject(ctx, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now) {
+			resumed := c.resumeBatchObject(ctx, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now)
+			if resumed {
 				dirty = true
+			} else if cj.Spec.Suspend != nil && *cj.Spec.Suspend && kube.EffectiveAnno(ctx, cj, schedPreemptAnnoPauseUntil) != "" {
+				stillHeld = true
 			}
 		}
 		if dirty {
 			c.InvalidateCronJobs(ctx)
 		}
 	}
+	c.resumeClean = jobsErr == nil && cjErr == nil && !stillHeld
 }
 
 func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
@@ -90,7 +98,9 @@ func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
 	}
 	for _, k := range keys {
 		tgt := pauseTargets[k]
-		if probefw.IsProtectedSystemNamespace(tgt.ns) || probefw.IsCoreSystemNamespace(tgt.ns) {
+		if probefw.IsProtectedSystemNamespace(tgt.ns) ||
+			probefw.IsCoreSystemNamespace(tgt.ns) ||
+			probefw.IsK0smotronHostedCPNamespace(tgt.ns) {
 			continue
 		}
 		switch tgt.kind {
@@ -106,9 +116,11 @@ func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
 		}
 	}
 	if jobsDirty {
+		c.resumeClean = false
 		c.InvalidateJobs(ctx)
 	}
 	if cjDirty {
+		c.resumeClean = false
 		c.InvalidateCronJobs(ctx)
 	}
 }

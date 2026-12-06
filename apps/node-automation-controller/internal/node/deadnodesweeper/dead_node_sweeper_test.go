@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -206,13 +207,14 @@ func TestDeadNodeSweeperFailClosedNoEvidence(t *testing.T) {
 }
 
 func TestDeadNodeSweeperProbePath(t *testing.T) {
-	t.Run("Unknown>30m + probe fails -> tainted", func(t *testing.T) {
+	t.Run("Unknown>30m + probe fails + healthy canary -> tainted", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(
 			unknownNode("w1", 45*time.Minute),
+			testutil.Node("w-canary", corev1.ConditionTrue, nil),
 			stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute))
 		dyn := deadNodeDynFake()
 		s := deadNodeSweeperFor(cs, dyn,
-			func(context.Context, string) (bool, error) { return false, nil })
+			func(_ context.Context, node string) (bool, error) { return node == "w-canary", nil })
 
 		if err := s.run(ctx); err != nil {
 			t.Fatal(err)
@@ -632,6 +634,7 @@ func TestDeadNodeSweeperVolumeAttachments(t *testing.T) {
 func TestDeadNodeSweeperVolumeAttachmentListReused(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
 		// Non-RWO holders: the split-brain gate passes so the fence —
 		// and its forensics log — actually run.
@@ -662,6 +665,7 @@ func TestDeadNodeSweeperVolumeAttachmentListReused(t *testing.T) {
 func TestDeadNodeSweeperVAListErrorFailsClosed(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute))
 	cs.PrependReactor("list", "volumeattachments",
 		func(ktesting.Action) (bool, runtime.Object, error) {
@@ -922,9 +926,11 @@ func pvWithModes(name string, modes ...corev1.PersistentVolumeAccessMode) *corev
 	}
 }
 
-// deadProbe is the kubelet /healthz stub for branch (b): kubelet does
-// not answer.
-func deadProbe(context.Context, string) (bool, error) { return false, nil }
+// deadProbe is the kubelet /healthz stub for branch (b): suspect nodes
+// do not answer, while healthy Ready worker canaries ("w-canary"/"w-rec") do.
+func deadProbe(_ context.Context, nodeName string) (bool, error) {
+	return nodeName == "w-canary" || nodeName == "w-rec", nil
+}
 
 // A confirmed-dead branch-(b) node (no SNR CR) holding a StatefulSet
 // pod is refused: no taint, the skip gauge fires, the fence counter
@@ -936,6 +942,7 @@ func TestDeadNodeSweeperUnfencedStatefulSkipsSTS(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stsOwnedTerminatingPod("db", "pg-0", "w1", 20*time.Minute))
 	s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
 
@@ -963,6 +970,7 @@ func TestDeadNodeSweeperUnfencedStatefulSkipsRWOAttachment(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
 		pvWithModes("pv-rwo", corev1.ReadWriteOnce),
 		rwoVolumeAttachment("va-rwo", "w1", "pv-rwo"))
@@ -988,6 +996,7 @@ func TestDeadNodeSweeperStatelessBranchBFences(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
 		// ReadWriteMany does not hold the gate — multi-writer safe.
 		pvWithModes("pv-rox", corev1.ReadWriteMany),
@@ -1029,7 +1038,8 @@ func TestDeadNodeSweeperEphemeralRWOClaimHoldsGate(t *testing.T) {
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-rwo"},
 	}
 	cs := fake.NewSimpleClientset(
-		unknownNode("w1", 45*time.Minute), ephemeral,
+		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil), ephemeral,
 		pvWithModes("pv-rwo", corev1.ReadWriteOnce), implicitPVC)
 	s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
 
@@ -1073,7 +1083,8 @@ func TestDeadNodeSweeperTerminalPodsAreNotHolders(t *testing.T) {
 			// candidate; the terminal pod alone would never enter
 			// the census in the first place.
 			cs := fake.NewSimpleClientset(
-				unknownNode("w1", 45*time.Minute), completed,
+				unknownNode("w1", 45*time.Minute),
+				testutil.Node("w-canary", corev1.ConditionTrue, nil), completed,
 				stuckTerminatingPod("web", "web-stuck", "w1", 20*time.Minute),
 				pvWithModes("pv-rwo", corev1.ReadWriteOnce), pvc)
 			s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
@@ -1103,6 +1114,7 @@ func TestDeadNodeSweeperOverrideForcesStatefulFence(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stsOwnedTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
 		pvWithModes("pv-rwo", corev1.ReadWriteOnce),
 		rwoVolumeAttachment("va-rwo", "w1", "pv-rwo"))
@@ -1165,6 +1177,7 @@ func TestDeadNodeSweeperViaSNRIgnoresStatefulGate(t *testing.T) {
 func TestDeadNodeSweeperHolderListErrorFailsClosed(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute))
 	cs.PrependReactor("list", "persistentvolumes",
 		func(ktesting.Action) (bool, runtime.Object, error) {
@@ -1189,6 +1202,7 @@ func TestDeadNodeSweeperSkipGaugeClearedOnRecovery(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stsOwnedTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
 		pvWithModes("pv-rwo", corev1.ReadWriteOnce),
 		rwoVolumeAttachment("va-rwo", "w1", "pv-rwo"))
@@ -1239,6 +1253,7 @@ func TestDeadNodeSweeperFencedWithoutSNRSeriesPrunedOnNodeGone(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute))
 	s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
 
@@ -1383,6 +1398,7 @@ func TestDeadNodeSweeperMultiNotReadyPodListErrorAborts(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
 		unknownNode("w2", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stsOwnedTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
 	)
 	testutil.EmulatePodNodeNameSelector(cs)
@@ -1425,6 +1441,7 @@ func TestDeadNodeSweeperStatefulHoldersFieldSelector(t *testing.T) {
 	testutil.CleanupMetric(t, metrics.DeadNodeFencedWithoutSNRTotal, "w1", "false")
 	cs := fake.NewSimpleClientset(
 		unknownNode("w1", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
 	)
 	var selectors []string
@@ -1515,6 +1532,7 @@ func TestDeadNodeSweeperBoundPVMissingOrEmptyModesFailsClosed(t *testing.T) {
 			}
 			objs := []runtime.Object{
 				unknownNode("w1", 45*time.Minute),
+				testutil.Node("w-canary", corev1.ConditionTrue, nil),
 				pvcPod("apps", "worker-0", "w1", "claim-x"),
 				boundPVC.DeepCopy(),
 			}
@@ -1661,6 +1679,7 @@ func TestDeadNodeSweeperDryRunAndSelfHealDisabled(t *testing.T) {
 		dead.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
 		cs := fake.NewSimpleClientset(
 			dead,
+			testutil.Node("w-canary", corev1.ConditionTrue, nil),
 			stuckTerminatingPod("apps", "p-dead", "w-disabled", 30*time.Minute),
 		)
 		var patches atomic.Int32
@@ -1790,6 +1809,7 @@ func TestDeadNodeSweeperSkipGaugePreservedOnCapAndErrorM31(t *testing.T) {
 	// On sweep 2, w1 hits deadNodeCap=1 ahead of w2; w2's skip gauge must stay 1.
 	cs := fake.NewSimpleClientset(
 		unknownNode("w2", 45*time.Minute),
+		testutil.Node("w-canary", corev1.ConditionTrue, nil),
 		stsOwnedTerminatingPod("db", "pg-0", "w2", 20*time.Minute),
 	)
 	s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
@@ -1847,4 +1867,95 @@ func TestDeadNodeSweeperAbortsFenceDuringPartitionFreeze(t *testing.T) {
 	if kube.HasTaint(got.Spec.Taints, kube.TaintNodeOutOfService) {
 		t.Fatal("deadnodesweeper.fenceNode must abort out-of-service taint while PartitionGuard is frozen")
 	}
+}
+
+func TestDeadNodeSweeperMaintenanceGatesOnlyHeuristicBranchB(t *testing.T) {
+	now := time.Now()
+	fresh := metav1.NewTime(now.Add(-5 * time.Minute))
+
+	t.Run("active maintenance on target node defers branch (b) heuristic fence", func(t *testing.T) {
+		n := unknownNode("w1", 45*time.Minute)
+		n.Spec.Unschedulable = true
+		n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: kube.UnschedulableTaintKey, TimeAdded: &fresh})
+		cs := fake.NewSimpleClientset(
+			n,
+			testutil.Node("w-canary", corev1.ConditionTrue, nil),
+			stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
+		)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		s.verdict = &maintenance.Verdict{}
+
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("heuristic branch (b) fenced node during active maintenance on w1")
+		}
+	})
+
+	t.Run("active maintenance on unrelated node does not block branch (b) on w1", func(t *testing.T) {
+		other := testutil.Node("w-canary", corev1.ConditionTrue, nil)
+		other.Spec.Unschedulable = true
+		other.Spec.Taints = append(other.Spec.Taints, corev1.Taint{Key: kube.UnschedulableTaintKey, TimeAdded: &fresh})
+		cs := fake.NewSimpleClientset(
+			unknownNode("w1", 45*time.Minute),
+			other,
+			stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
+		)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		s.verdict = &maintenance.Verdict{}
+
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("unrelated node maintenance must not block branch (b) fence of w1")
+		}
+	})
+
+	t.Run("confirmed medik8s SNR CR in branch (a) still fences during active maintenance", func(t *testing.T) {
+		n := testutil.Node("w1", corev1.ConditionFalse, nil)
+		n.Spec.Unschedulable = true
+		n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: kube.UnschedulableTaintKey, TimeAdded: &fresh})
+		cs := fake.NewSimpleClientset(
+			n,
+			stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+		)
+		dyn := deadNodeDynFake(selfNodeRemediation("medik8s", "w1"))
+		s := deadNodeSweeperFor(cs, dyn, nil)
+		s.verdict = &maintenance.Verdict{}
+
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("confirmed medik8s SNR CR must still fence even during active maintenance")
+		}
+	})
+
+	t.Run("unverifiable maintenance verdict fails closed and increments error metric", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(
+			unknownNode("w1", 45*time.Minute),
+			testutil.Node("w-canary", corev1.ConditionTrue, nil),
+			stuckTerminatingPod("web", "web-abc", "w1", 20*time.Minute),
+		)
+		dyn := deadNodeDynFake()
+		dyn.PrependReactor("list", "plans", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("plan list failed")
+		})
+		s := deadNodeSweeperFor(cs, dyn, deadProbe)
+		s.queue = "dead-node-sweeper-maint-err"
+		s.verdict = &maintenance.Verdict{}
+		before := testutil.QueueErrorCount(t, s.queue)
+
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("branch (b) fenced node despite unverifiable maintenance verdict")
+		}
+		if got := testutil.QueueErrorCount(t, s.queue) - before; got != 1 {
+			t.Fatalf("error metric delta = %v, want 1", got)
+		}
+	})
 }

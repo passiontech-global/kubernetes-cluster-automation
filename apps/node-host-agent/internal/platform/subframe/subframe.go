@@ -19,6 +19,7 @@
 package subframe
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
@@ -65,6 +67,10 @@ type Base struct {
 	// Clock supplies the current time — the shared settable
 	// timex.Cell seam (one cell per process via hostctx.Deps).
 	Clock *timex.Cell
+	// Escalate is the optional S4 standalone/controller webhook escalation client.
+	Escalate *escalate.Client
+	// DrainLedger is the shared S1 HAProxy multi-owner drain ledger.
+	DrainLedger *hoststate.HAProxyDrainLedger
 }
 
 // FromDeps splices the shared hostctx bundle into the Base — the
@@ -82,6 +88,8 @@ func FromDeps(d hostctx.Deps) Base {
 		Watchdog:         d.Watchdog,
 		WatchdogSrc:      d.WatchdogSrc,
 		Clock:            d.Clock,
+		Escalate:         d.Escalate,
+		DrainLedger:      d.DrainLedger,
 	}
 }
 
@@ -149,6 +157,28 @@ func RegisterAll(reg prometheus.Registerer,
 			return err
 		}
 		done = append(done, c)
+	}
+	return nil
+}
+
+// RegisterIfAbsent registers each collector on reg, treating a
+// duplicate registration (prometheus.AlreadyRegisteredError) as a
+// no-op so shared cross-subsystem collectors can register safely from
+// multiple subsystems without panicking or failing startup.
+func RegisterIfAbsent(reg prometheus.Registerer,
+	collectors ...prometheus.Collector) error {
+
+	if reg == nil {
+		return nil
+	}
+	for _, c := range collectors {
+		if err := reg.Register(c); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				continue
+			}
+			return err
+		}
 	}
 	return nil
 }

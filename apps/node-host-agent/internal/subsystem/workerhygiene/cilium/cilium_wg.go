@@ -329,7 +329,7 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but node overloaded — skip kill",
 			actual, expected, c.Fails))
-	case c.d.HoldEmergencyHeal(ctx):
+	case c.d.CycleHoldEmergencyHeal(ctx, e):
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx — emergency restart held by maintenance window, skip",
 			actual, expected, c.Fails))

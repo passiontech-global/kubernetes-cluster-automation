@@ -804,4 +804,53 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 			t.Fatalf("expected fleet heal grant refunded after all-403 finalizer strip (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
+
+	t.Run("condition GVR filter narrows lists and empty-scan cooldown avoids repeated 5m rescans", func(t *testing.T) {
+		base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+		ns := nsWedged("wedged-cond", 25*time.Minute)
+		ns.DeletionTimestamp = &metav1.Time{Time: base.Add(-25 * time.Minute)}
+		ns.Status.Conditions = []corev1.NamespaceCondition{{
+			Type:    corev1.NamespaceContentRemaining,
+			Status:  corev1.ConditionTrue,
+			Message: "Some resources are remaining: foos.example.com has 1 resource instances",
+		}}
+		cs := fake.NewSimpleClientset(ns)
+		scs := sweepClientset{Interface: cs, disc: sweepDiscovery{lists: nsSweepLists()}}
+		kinds := testutil.DynListKinds()
+		kinds[fooGVR] = "FooList"
+		kinds[bazGVR] = "BazList"
+		dyn := testutil.NewFakeDyn(kinds)
+		var listed []string
+		dyn.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetNamespace() == "wedged-cond" {
+				listed = append(listed, a.GetResource().Resource)
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewDeps(scs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewNamespaceTerminatingWedgedCheck(p)
+
+		// Sweep 1 lists only condition-matched "foos", skipping "bazs", and stamps emptyScanCooldown.
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(listed) != 1 || listed[0] != "foos" {
+			t.Fatalf("expected condition filter to list only [foos], got %v", listed)
+		}
+
+		// Sweep 2 (+5m) is within emptyScanCooldown (15m) -> 0 GVR lists.
+		listed = nil
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(listed) != 0 {
+			t.Fatalf("expected 0 GVR lists inside empty-scan cooldown, got %v", listed)
+		}
+
+		// Sweep 3 (+16m) past emptyScanCooldown -> re-scans [foos].
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(listed) != 1 || listed[0] != "foos" {
+			t.Fatalf("expected re-scan [foos] after empty-scan cooldown, got %v", listed)
+		}
+	})
 }

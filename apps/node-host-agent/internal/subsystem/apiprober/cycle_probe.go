@@ -5,6 +5,7 @@ package apiprober
 
 import (
 	"context"
+	"sync"
 )
 
 // probeVerdict is one backend's probe-round outcome — the two
@@ -17,23 +18,31 @@ type probeVerdict struct {
 	fresh bool
 }
 
-// probeBackends runs the per-backend probe loop and returns the
-// cycle's aggregate: the total fresh count, primaryFresh (strictly
-// discovered non-VIP backends that are fresh), the stale set, the
-// status snapshot every later phase reads, the VIP entries held out
-// of probing, and aborted — true when ctx died mid-loop (the caller
-// returns early, same as the old inline ctx.Err() check).
+type backendProbeOutcome struct {
+	updated backend
+	verdict probeVerdict
+}
+
+// probeBackends runs the per-backend probe loop across non-VIP backends in
+// parallel (preserving sequential cache-before-live order inside each backend)
+// and returns the cycle's aggregate in deterministic backend order: the total
+// fresh count, primaryFresh (strictly discovered non-VIP backends that are
+// fresh), the stale set, the status snapshot every later phase reads, the VIP
+// entries held out of probing, and aborted — true when ctx died mid-loop (the
+// caller returns early, same as the old inline ctx.Err() check).
 func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh int,
 	stale map[string]bool, statusByName map[string]backend,
 	aborted bool) {
 
+	if ctx.Err() != nil {
+		return 0, 0, nil, nil, true
+	}
 	stale = map[string]bool{}
 	statusByName = make(map[string]backend, len(backends))
+	states := make([]*backendState, len(backends))
+	probeIdxs := make([]int, 0, len(backends))
 	for i := range backends {
-		if ctx.Err() != nil {
-			return 0, 0, nil, nil, true
-		}
 		b := &backends[i]
 		statusByName[b.Name] = *b
 		st := p.stateFor(b.Name)
@@ -44,17 +53,51 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 			// restores too.
 			p.loadState(wdir, b.Name, st)
 		}
-		if b.vip() {
-			continue
+		states[i] = st
+		if !b.vip() {
+			probeIdxs = append(probeIdxs, i)
 		}
-		v := p.probeOne(ctx, b, st, wdir, svnameByAddr)
-		statusByName[b.Name] = *b
-		if v.stale {
-			stale[b.Name] = true
+	}
+
+	outcomes := make([]backendProbeOutcome, len(backends))
+	if len(probeIdxs) == 1 {
+		idx := probeIdxs[0]
+		bCopy := backends[idx]
+		st := states[idx]
+		st.mu.Lock()
+		v := p.probeOne(ctx, &bCopy, st, wdir, svnameByAddr)
+		st.mu.Unlock()
+		outcomes[idx] = backendProbeOutcome{updated: bCopy, verdict: v}
+	} else if len(probeIdxs) > 1 {
+		var wg sync.WaitGroup
+		wg.Add(len(probeIdxs))
+		for _, idx := range probeIdxs {
+			go func(idx int) {
+				defer wg.Done()
+				bCopy := backends[idx]
+				st := states[idx]
+				st.mu.Lock()
+				v := p.probeOne(ctx, &bCopy, st, wdir, svnameByAddr)
+				st.mu.Unlock()
+				outcomes[idx] = backendProbeOutcome{updated: bCopy, verdict: v}
+			}(idx)
 		}
-		if v.fresh {
+		wg.Wait()
+	}
+	if ctx.Err() != nil {
+		return 0, 0, nil, nil, true
+	}
+
+	for _, idx := range probeIdxs {
+		res := outcomes[idx]
+		backends[idx] = res.updated
+		statusByName[res.updated.Name] = res.updated
+		if res.verdict.stale {
+			stale[res.updated.Name] = true
+		}
+		if res.verdict.fresh {
 			fresh++
-			if b.discovered && !b.vip() {
+			if res.updated.discovered && !res.updated.vip() {
 				primaryFresh++
 			}
 		}
@@ -73,18 +116,33 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 
 	log := logger()
 	var v probeVerdict
+	if ctx.Err() != nil {
+		return v
+	}
 
 	// TCP preflight: unreachable → HAProxy tcp-check owns the
 	// verdict; we neither count it fresh nor stale.
 	if err := p.tcpPreflight(ctx, b.Addr); err != nil {
+		if ctx.Err() != nil {
+			return v
+		}
 		log.Info("probe: unreachable — skip (haproxy health-check owns it)",
 			"backend", b.Name, "addr", b.Addr, "error", err)
 		p.probeFailures.WithLabelValues(b.Name, "tcp").Inc()
 		return v
 	}
+	if ctx.Err() != nil {
+		return v
+	}
 
 	rvCache, fcC, errC := p.listRV(ctx, b.Addr, p.cfg.CachePath)
+	if ctx.Err() != nil || fcC == failCanceled {
+		return v
+	}
 	rvNow, fcN, errN := p.listRV(ctx, b.Addr, p.cfg.LivePath)
+	if ctx.Err() != nil || fcN == failCanceled {
+		return v
+	}
 	okC, okN := fcC == failNone, fcN == failNone
 	if !okC || !okN {
 		// Split the verdict: a probe-side fault (credential
@@ -240,15 +298,19 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		if st.drained || b.maint() {
 			// Re-enable only after RecoverCycles consecutive
 			// fresh cycles (drained by us, or admin-disabled
-			// externally — reconciled the same way).
+			// externally — reconciled the same way). Under S1 drain
+			// arbitration, release apiprober's ownership first and only
+			// issue `enable server` (HAProxy MAINT->ready) when zero
+			// other drain owners remain.
 			if st.ok >= p.eff.recoverC {
 				if p.eff.mode == ModeEnforce {
 					svname, inPrimary := actionTarget(*b, svnameByAddr)
-					if err := p.haproxyServer(ctx, "enable",
-						svname, !inPrimary); err != nil {
+					enabled, heldByOwners, err := p.tryArbitratedEnable(ctx, svname, !inPrimary)
+					switch {
+					case err != nil:
 						log.Error("enable via HAProxy socket failed",
 							"backend", b.Name, "server", svname, "error", err)
-					} else {
+					case enabled:
 						st.drained = false
 						st.ok = 0
 						b.Status = "UP"
@@ -259,6 +321,12 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 						log.Info("ACTION: enabled backend — fresh again",
 							"backend", b.Name, "haproxyBackend", p.eff.backend,
 							"ok", p.eff.recoverC, "gap", gap)
+					default:
+						// Another owner (e.g. ccm_lease_loss) still holds MAINT.
+						st.drained = false
+						log.Info("drain arbitration: holding HAProxy server in MAINT — other owners remain",
+							"backend", b.Name, "haproxyBackend", p.eff.backend,
+							"server", svname, "owners", heldByOwners)
 					}
 				} else {
 					log.Info("DRY-RUN: would enable backend",
@@ -267,6 +335,8 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 				}
 			}
 		} else if b.up() {
+			svname, _ := actionTarget(*b, svnameByAddr)
+			p.retryOwnedCompanionEnables(ctx, svname)
 			v.fresh = true
 		}
 	}

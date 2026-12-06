@@ -292,7 +292,18 @@ func hasCostBudgetOrEvalError(text string) bool {
 		return false
 	}
 	lower := strings.ToLower(text)
-	return strings.Contains(lower, "cost limit") ||
-		strings.Contains(lower, "budget") ||
-		strings.Contains(lower, "evaluation error")
+	for _, marker := range []string{
+		"cost limit",
+		"cost budget",
+		"cost-budget",
+		"budget exceeded",
+		"exceeded budget",
+		"out of budget",
+		"evaluation error",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }

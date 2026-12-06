@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var wireStaleCloseTimeout = pgWireDialTimeout
+
 func (d *Deps) wireDirectQuery(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
 	if !d.directWireEnabled() {
 		return "", false, nil
@@ -20,19 +22,99 @@ func (d *Deps) wireDirectQuery(ctx context.Context, db, user, pass, appName, sql
 	return d.wireQueryTo(ctx, d.Cfg.DirectWireAddr, db, true, user, pass, appName, sql)
 }
 
-func (d *Deps) wireQueryDB(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
-	nonTx := hasNonTxSQL(sql)
-	addr, isDirect := d.Cfg.WireAddr, false
-	if nonTx && d.directWireEnabled() {
-		addr, isDirect = d.Cfg.DirectWireAddr, true
-	} else if !d.wireEnabled() {
+// WirePoolQuery runs a read-only statement over pgwire against WireAddr
+// (PgBouncer pooler) on db without wrapping in BEGIN/SET LOCAL, so both
+// standard reads ("select 1") and PgBouncer admin commands ("SHOW POOLS" on
+// db "pgbouncer") execute directly. Returns (output, used=true, err) when
+// pgwire handled the attempt, or ("", false, nil) when WireAddr is disabled or
+// a connection/pooler error warrants `exec psql` fallback.
+func (d *Deps) WirePoolQuery(ctx context.Context, db, user, pass, appName, sql string, includeHeaders bool) (string, bool, error) {
+	if !d.wireEnabled() {
 		return "", false, nil
 	}
-	return d.wireQueryTo(ctx, addr, db, isDirect, user, pass, appName, sql)
+	if db == "" {
+		db = pgWireDatabase
+	}
+	maxAttempts := 1
+	if db == "pgbouncer" {
+		// ShouldPing is disabled on the pgbouncer admin DB; retry once on a
+		// fresh pooled conn if an idle conn died with a non-server error.
+		maxAttempts = 2
+	}
+	for attempt := range maxAttempts {
+		out, used, retry, err := d.wirePoolQueryOnce(ctx, db, user, pass, appName, sql, includeHeaders, attempt < maxAttempts-1)
+		if retry {
+			continue
+		}
+		return out, used, err
+	}
+	return "", false, nil
+}
+
+func (d *Deps) wirePoolQueryOnce(ctx context.Context, db, user, pass, appName, sql string, includeHeaders, allowStaleRetry bool) (string, bool, bool, error) {
+	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
+	defer acqCancel()
+
+	conn, err := d.pgAcquireDB(acqCtx, d.Cfg.WireAddr, db, user, pass, appName, false, false)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", true, false, ctx.Err()
+		}
+		if wireShouldFallbackConn(ctx, false, err) {
+			d.warnWireFallback(err)
+			return "", false, false, nil
+		}
+		return "", true, false, err
+	}
+
+	qctx, qcancel := context.WithTimeout(ctx, d.Cfg.CmdTimeout)
+	results, qerr := conn.Conn().PgConn().Exec(qctx, sql).ReadAll()
+	if qerr != nil {
+		if allowStaleRetry && !isWireQueryServerErr(qerr) && ctx.Err() == nil && qctx.Err() == nil {
+			qcancel()
+			closeCtx, cancel := context.WithTimeout(context.Background(), wireStaleCloseTimeout)
+			defer cancel()
+			_ = conn.Conn().Close(closeCtx)
+			conn.Release()
+			return "", false, true, nil
+		}
+		cancelAndCloseTimedOutConn(qctx, conn)
+		qcancel()
+		conn.Release()
+		if wireShouldFallbackConn(ctx, false, qerr) {
+			d.warnWireFallback(qerr)
+			return "", false, false, nil
+		}
+		out, used, herr := d.wireHandleErr(ctx, qerr)
+		return out, used, false, herr
+	}
+	qcancel()
+	conn.Release()
+	if includeHeaders {
+		return formatPGResultsWithHeaders(results), true, false, nil
+	}
+	return formatPGResults(results), true, false, nil
+}
+
+func (d *Deps) wireQueryDB(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
+	nonTx := hasNonTxSQL(sql)
+	if nonTx {
+		if !d.directWireEnabled() {
+			return "", false, nil
+		}
+		return d.wireQueryTo(ctx, d.Cfg.DirectWireAddr, db, true, user, pass, appName, sql)
+	}
+	if !d.wireEnabled() {
+		return "", false, nil
+	}
+	return d.wireQueryTo(ctx, d.Cfg.WireAddr, db, false, user, pass, appName, sql)
 }
 
 func (d *Deps) wireQueryTo(ctx context.Context, addr, db string, isDirect bool, user, pass, appName, sql string) (string, bool, error) {
 	nonTx := hasNonTxSQL(sql)
+	if nonTx && !isDirect {
+		return "", false, nil
+	}
 	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer acqCancel()
 
@@ -53,6 +135,11 @@ func (d *Deps) wireQueryTo(ctx context.Context, addr, db string, isDirect bool, 
 	defer qcancel()
 
 	if nonTx {
+		setSQL := fmt.Sprintf("SET statement_timeout = '%d'", d.queryTimeoutMS())
+		if _, serr := conn.Conn().PgConn().Exec(qctx, setSQL).ReadAll(); serr != nil {
+			cancelAndCloseTimedOutConn(qctx, conn)
+			return d.wireHandleErr(ctx, serr)
+		}
 		results, qerr := conn.Conn().PgConn().Exec(qctx, sql).ReadAll()
 		if qerr != nil {
 			cancelAndCloseTimedOutConn(qctx, conn)

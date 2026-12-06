@@ -69,6 +69,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) ||
 			pod.Status.Phase == corev1.PodSucceeded ||
 			probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) ||
 			metav1.GetControllerOf(pod) == nil {
 			continue
 		}
@@ -422,6 +423,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		BudgetGranted: true,
 		FluxKind:      "deployment",
 		FluxKey:       fluxKey,
+		Policy:        p.Policy,
 	}, func(ctx context.Context) error {
 		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
 			ctx, dep.Name, types.MergePatchType, payload, metav1.PatchOptions{})

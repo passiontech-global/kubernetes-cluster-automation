@@ -19,7 +19,6 @@ package coredns
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -160,14 +159,15 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	promRegInc, promSrcInc, promSyncStale, promErr := c.queryPromSignals(ctx)
-	if promErr != nil {
-		log.V(1).Info("externaldns-health-guard promql unavailable, using pod log audit", "error", promErr)
+	promRegInc, promSrcInc, promSyncStale, promFailed := c.queryPromSignals(ctx)
+	if len(promFailed) > 0 {
+		log.V(1).Info("externaldns-health-guard promql partially/fully unavailable, carrying Prom-backed gauges and running log audit")
 	}
 
 	var bounceTargets []*extDNSFinding
 	liveTransportStreaks := map[string]bool{}
 	liveSyncStalled := map[string]bool{}
+	emittedSubjects := map[string]bool{}
 
 	for _, pod := range extPods {
 		workload := pod.Name
@@ -233,6 +233,7 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		tupleKey := pod.Namespace + "/" + workload + "/" + reason
+		emittedSubjects[pod.Namespace+"/"+workload] = true
 		rep.Emit(extDNSUnhealthyGauge, tupleKey,
 			[]string{pod.Namespace, workload, reason},
 			fmt.Sprintf("%s/%s (%s: %s)", pod.Namespace, workload, reason, detail))
@@ -251,8 +252,17 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	if len(promFailed) > 0 {
+		for k, lv := range c.emitted.Last() {
+			if len(lv) >= 3 && promFailed[lv[2]] && !emittedSubjects[lv[0]+"/"+lv[1]] {
+				rep.Carry(k, lv)
+				rep.Find(fmt.Sprintf("%s/%s (%s - carried)", lv[0], lv[1], lv[2]))
+			}
+		}
+	}
+
 	c.transportStreaks.Prune(func(k string) bool { return liveTransportStreaks[k] })
-	c.syncStalledSeen.Prune(func(k string) bool { return liveSyncStalled[k] })
+	c.syncStalledSeen.Prune(func(k string) bool { return liveSyncStalled[k] || promFailed[extDNSReasonSyncStalled] })
 
 	if c.healEnabled && len(bounceTargets) > 0 {
 		for _, f := range bounceTargets {
@@ -279,10 +289,11 @@ func extDNSIsExternalDNSPod(p *corev1.Pod) bool {
 	return false
 }
 
-func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc, syncStale map[string]bool, err error) {
+func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc, syncStale, failedReasons map[string]bool) {
 	regInc = map[string]bool{}
 	srcInc = map[string]bool{}
 	syncStale = map[string]bool{}
+	failedReasons = map[string]bool{}
 
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -292,31 +303,26 @@ func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc
 		},
 	})
 	if sw.Skipped() {
-		if sw.Err != nil {
-			return regInc, srcInc, syncStale, sw.Err
-		}
-		return regInc, srcInc, syncStale, errors.New("prometheus unconfigured")
+		failedReasons[extDNSReasonRegistryErrors] = true
+		failedReasons[extDNSReasonSourceErrors] = true
+		failedReasons[extDNSReasonSyncStalled] = true
+		return regInc, srcInc, syncStale, failedReasons
 	}
 
-	var firstErr error
 	if r := sw.At(0); r.Err != nil {
-		firstErr = r.Err
+		failedReasons[extDNSReasonRegistryErrors] = true
 	} else {
 		extDNSDetectCounterIncrease(r.Samples, c.prevRegistryErrs, regInc)
 	}
 
 	if r := sw.At(1); r.Err != nil {
-		if firstErr == nil {
-			firstErr = r.Err
-		}
+		failedReasons[extDNSReasonSourceErrors] = true
 	} else {
 		extDNSDetectCounterIncrease(r.Samples, c.prevSourceErrs, srcInc)
 	}
 
 	if r := sw.At(2); r.Err != nil {
-		if firstErr == nil {
-			firstErr = r.Err
-		}
+		failedReasons[extDNSReasonSyncStalled] = true
 	} else {
 		for _, s := range r.Samples {
 			if math.IsNaN(s.Value) || s.Value <= 0 {
@@ -328,7 +334,7 @@ func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc
 		}
 	}
 
-	return regInc, srcInc, syncStale, firstErr
+	return regInc, srcInc, syncStale, failedReasons
 }
 
 func extDNSSampleKey(s promq.Sample) string {

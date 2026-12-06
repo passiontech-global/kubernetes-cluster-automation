@@ -140,6 +140,16 @@ var protectedSystemNamespaces = map[string]bool{
 	"cilium":           true,
 	"medik8s":          true,
 	"external-secrets": true,
+	"k0smotron":        true,
+	"capi-system":      true,
+}
+
+// IsK0smotronHostedCPNamespace reports whether ns is a k0smotron
+// hosted control-plane tenant namespace (`kmc-*`), which generic
+// pod-bouncers must skip so child control-plane pods are managed solely
+// by k0smotron-hcp-guardian (and CNPG Kine DBs by pvc-auto-expand).
+func IsK0smotronHostedCPNamespace(ns string) bool {
+	return strings.HasPrefix(ns, "kmc-")
 }
 
 // IsCoreSystemNamespace reports whether ns is one of the Kubernetes core

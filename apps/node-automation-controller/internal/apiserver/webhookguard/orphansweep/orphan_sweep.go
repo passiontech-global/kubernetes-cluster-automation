@@ -72,6 +72,7 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	if snap.MWCErr != nil {
+		_ = snap.CountMWCErrOnce()
 		return fmt.Errorf("list mutatingwebhookconfigurations (API flap) — abort: %w", snap.MWCErr)
 	}
 	if snap.VWCErr != nil {

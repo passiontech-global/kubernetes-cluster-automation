@@ -474,6 +474,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 			Obj:    w,
 			Action: "taint-zone-gray-failure",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(pctx context.Context) error {
 			return kube.TaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
 				corev1.TaintEffectPreferNoSchedule)
@@ -544,6 +545,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 			Obj:    w,
 			Action: "untaint-zone-gray-failure",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(pctx context.Context) error {
 			return kube.UntaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey)
 		})

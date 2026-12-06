@@ -62,7 +62,8 @@ func TestSqlite3WALCheckpoint(t *testing.T) {
 
 	t.Run("binary absent", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir()) // empty dir: no sqlite3
-		err := sqlite3WALCheckpoint(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		err := sc.sqlite3WALCheckpoint(ctx, "/db/state.db")
 		if !errors.Is(err, ErrNoSQLite3) {
 			t.Fatalf("err=%v want ErrNoSQLite3", err)
 		}
@@ -71,7 +72,8 @@ func TestSqlite3WALCheckpoint(t *testing.T) {
 	t.Run("failure wraps stderr", func(t *testing.T) {
 		bin := fakeSqlite3(t, `echo "database is locked" >&2; echo partial; exit 1`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		err := sqlite3WALCheckpoint(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		err := sc.sqlite3WALCheckpoint(ctx, "/db/state.db")
 		if err == nil || errors.Is(err, ErrNoSQLite3) {
 			t.Fatalf("err=%v want a wrapped failure", err)
 		}
@@ -96,7 +98,8 @@ printf 'WP:%s\n' "${WATCHDOG_PID:+set}"
 printf 'KEEP:%s\n' "${KEEP_ME:+set}"
 exit 1`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		err := sqlite3WALCheckpoint(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		err := sc.sqlite3WALCheckpoint(ctx, "/db/state.db")
 		if err == nil {
 			t.Fatal("expected the failing fake to error")
 		}
@@ -125,7 +128,8 @@ exit 1`)
 		// clean — busy=0 is the only success shape.
 		bin := fakeSqlite3(t, `printf '5000\n0|10|10\n'; exit 0`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		if err := sqlite3WALCheckpoint(ctx, "/db/state.db"); err != nil {
+		sc := &StorageCheck{}
+		if err := sc.sqlite3WALCheckpoint(ctx, "/db/state.db"); err != nil {
 			t.Fatalf("err=%v want nil", err)
 		}
 	})
@@ -134,7 +138,8 @@ exit 1`)
 		// no-op checkpoint as success while the WAL keeps growing.
 		bin := fakeSqlite3(t, `printf '1|10|3\n'; exit 0`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		err := sqlite3WALCheckpoint(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		err := sc.sqlite3WALCheckpoint(ctx, "/db/state.db")
 		if err == nil || !strings.Contains(err.Error(), "busy") {
 			t.Fatalf("err=%v want the busy-checkpoint failure", err)
 		}
@@ -144,6 +149,7 @@ exit 1`)
 		// the host mount namespace the same file is /var/lib/k0s/...
 		// — sqlite3Host owns that translation (a real nsenter exec
 		// is not unit-testable).
+		sc := &StorageCheck{}
 		for _, tc := range []struct{ hr, in, want string }{
 			{"", "/host/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
 			{"/host", "/host/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
@@ -153,12 +159,12 @@ exit 1`)
 			{"/host", "/host/db/state.db", "/db/state.db"},
 			{"/host2", "/host/db/state.db", "/host/db/state.db"}, // mismatched hostRoot stays untouched
 		} {
-			if _, host := sqlite3Host(tc.hr, tc.in); host != tc.want {
+			if _, host := sc.sqlite3Host(tc.hr, tc.in); host != tc.want {
 				t.Fatalf("sqlite3Host(%q, %q) host=%q want %q", tc.hr, tc.in, host, tc.want)
 			}
 		}
-		r1, _ := sqlite3Host("/host2", "/host2/var/lib/k0s/db/state.db")
-		r2, _ := sqlite3Host("/host2/", "/host2/db/state.db")
+		r1, _ := sc.sqlite3Host("/host2", "/host2/var/lib/k0s/db/state.db")
+		r2, _ := sc.sqlite3Host("/host2/", "/host2/db/state.db")
 		if r1 != r2 {
 			t.Fatal("sqlite3Host allocated a fresh hostexec.Runner across identical cleaned HostRoot calls")
 		}
@@ -170,7 +176,8 @@ func TestSqlite3KineLargeObjects(t *testing.T) {
 
 	t.Run("binary absent", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		rows, err := sqlite3KineLargeObjects(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		rows, err := sc.sqlite3KineLargeObjects(ctx, "/db/state.db")
 		if !errors.Is(err, ErrNoSQLite3) || rows != nil {
 			t.Fatalf("rows=%v err=%v want ErrNoSQLite3", rows, err)
 		}
@@ -185,7 +192,8 @@ printf 'before-blank\n\n33|/registry/pods/default/x\n'
 printf '\n'
 exit 0`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		rows, err := sqlite3KineLargeObjects(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		rows, err := sc.sqlite3KineLargeObjects(ctx, "/db/state.db")
 		if err != nil {
 			t.Fatalf("err=%v", err)
 		}
@@ -207,14 +215,15 @@ exit 0`)
 	t.Run("failure wraps stderr and carries the query", func(t *testing.T) {
 		bin := fakeSqlite3(t, `printf 'Q:%s\n' "$3"; echo "disk I/O error" >&2; exit 1`)
 		t.Setenv("PATH", filepath.Dir(bin))
-		_, err := sqlite3KineLargeObjects(ctx, "/db/state.db")
+		sc := &StorageCheck{}
+		_, err := sc.sqlite3KineLargeObjects(ctx, "/db/state.db")
 		if err == nil || errors.Is(err, ErrNoSQLite3) ||
 			!strings.Contains(err.Error(), "kine large objects") ||
 			!strings.Contains(err.Error(), "disk I/O error") ||
 			!strings.Contains(err.Error(),
 				"Q:PRAGMA busy_timeout=5000; "+
-					"WITH latest AS (SELECT name, value, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
-					"SELECT length(value), name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY length(value) DESC LIMIT 10;") {
+					"WITH latest AS (SELECT name, length(value) AS val_len, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
+					"SELECT val_len, name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY val_len DESC LIMIT 10;") {
 			t.Fatalf("err=%v want the wrapped scan failure with its query", err)
 		}
 	})

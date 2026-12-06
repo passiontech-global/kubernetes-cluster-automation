@@ -419,6 +419,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		Obj:    live,
 		Action: "clear-ghost-active-ref",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, uerr := p.CS.BatchV1().CronJobs(cj.Namespace).UpdateStatus(
 			pctx, live, metav1.UpdateOptions{})
@@ -489,6 +490,7 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 		Action:        "delete-stalled-job",
 		Now:           now,
 		BudgetGranted: true,
+		Policy:        p.Policy,
 	}, func(dctx context.Context) error {
 		return p.CS.BatchV1().Jobs(job.Namespace).Delete(dctx, job.Name,
 			kube.UIDDeleteOptions(job.UID, prop))

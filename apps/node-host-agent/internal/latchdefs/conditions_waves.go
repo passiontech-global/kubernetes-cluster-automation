@@ -287,4 +287,13 @@ var waveCondDefs = map[string]CondDef{
 		AutoEnterEvent: true,
 		AutoExitEvent:  true,
 	},
+	// --- Phase 3 self-healing guards ---
+	LatchGPURowRemapPending: {
+		Type:           nodecond.GPURowRemapPending,
+		DefaultReason:  "GPURowRemapHealthy",
+		DefaultMessage: "no NVIDIA GPU ECC row-remap pending reboot",
+		ProblemReason:  "GPURowRemapPendingDetected",
+		AutoEnterEvent: true,
+		AutoExitEvent:  true,
+	},
 }

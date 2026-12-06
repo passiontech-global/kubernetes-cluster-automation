@@ -827,3 +827,62 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		}
 	})
 }
+
+func TestPVCAutoExpandPostgresWAL80PercentIncludingKMC(t *testing.T) {
+	pvcLowFreeSpaceGauge.Reset()
+	t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+
+	sc := makeExpandableSC("fast-csi", true)
+	appWAL := makeBoundPVC("apps", "pg-main-1-wal", "fast-csi", "10Gi", "10Gi", nil)
+	appWAL.Labels = map[string]string{"cnpg.io/cluster": "pg-main", "cnpg.io/pvcRole": "PG_WAL"}
+	kmcWAL := makeBoundPVC("kmc-prod", "kine-pg-1-wal", "fast-csi", "10Gi", "10Gi", nil)
+	kmcWAL.Labels = map[string]string{"cnpg.io/cluster": "kine-pg"}
+	regularPVC := makeBoundPVC("apps", "web-data", "fast-csi", "10Gi", "10Gi", nil)
+	walletPVC := makeBoundPVC("apps", "wallet-1", "fast-csi", "10Gi", "10Gi", nil)
+	walletPVC.Labels = map[string]string{"cnpg.io/cluster": "wallet"}
+
+	cs := fake.NewSimpleClientset(sc, appWAL, kmcWAL, regularPVC, walletPVC)
+	// 0.18 free ratio = 82% utilization (>=80% pg_wal threshold, <85% regular PVC threshold).
+	srv := mockPromLowFreeServer(t,
+		[3]string{"apps", "pg-main-1-wal", "0.18"},
+		[3]string{"kmc-prod", "kine-pg-1-wal", "0.18"},
+		[3]string{"apps", "web-data", "0.18"},
+		[3]string{"apps", "wallet-1", "0.18"},
+	)
+	p := pvcAutoExpandProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(10, time.Hour)
+	p.Policy = pol
+
+	chk := NewPVCAutoExpandCheck(p)
+	base := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL at 82% pg_wal utilization")
+	}
+
+	gotAppWAL, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pg-main-1-wal", metav1.GetOptions{})
+	if gotAppWAL.Spec.Resources.Requests.Storage().Value() <= 10*pvcAutoExpandOneGiB {
+		t.Fatalf("expected app pg_wal PVC auto-expanded at 82%%, got %s", gotAppWAL.Spec.Resources.Requests.Storage().String())
+	}
+	gotKMCWAL, _ := cs.CoreV1().PersistentVolumeClaims("kmc-prod").Get(t.Context(), "kine-pg-1-wal", metav1.GetOptions{})
+	if gotKMCWAL.Spec.Resources.Requests.Storage().Value() <= 10*pvcAutoExpandOneGiB {
+		t.Fatalf("expected kmc-* pg_wal PVC auto-expanded at 82%%, got %s", gotKMCWAL.Spec.Resources.Requests.Storage().String())
+	}
+	gotRegular, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "web-data", metav1.GetOptions{})
+	if gotRegular.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
+		t.Fatalf("non-WAL PVC at 82%% (<85%% threshold) must NOT expand, got %s", gotRegular.Spec.Resources.Requests.Storage().String())
+	}
+	gotWallet, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "wallet-1", metav1.GetOptions{})
+	if gotWallet.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
+		t.Fatalf("CNPG data PVC named wallet-1 must NOT be mistaken for pg_wal at 82%%, got %s", gotWallet.Spec.Resources.Requests.Storage().String())
+	}
+}

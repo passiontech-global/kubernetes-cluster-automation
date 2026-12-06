@@ -207,25 +207,25 @@ var errEndpointCensusInconclusive = errors.New("endpointslice census failed earl
 func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	log logr.Logger, c *gatewayRouteCensus, ns string) {
 
-	if c.wlLoaded[ns] {
+	if c.wlLoaded[ns] || c.wlAllIndexed {
 		return
 	}
-	c.wlLoaded[ns] = true
+	c.wlAllIndexed = true
 	// The Deployments/StatefulSets ride the per-sweep snapshot LISTs,
-	// filtered client-side to ns (a failed census is the same
+	// indexed once across every namespace (a failed census is the same
 	// tolerated sub-failure the per-namespace lists were).
 	deps, err := p.AllDeployments(ctx)
 	if err != nil {
 		p.IncError(ctx)
 		log.Info("WARN: gateway route health — deployment census failed, downscaler verdict off",
-			"namespace", ns, "error", err)
+			"error", err)
 	} else {
 		for i := range deps {
 			d := &deps[i]
-			if d.Namespace != ns {
+			if c.wlLoaded[d.Namespace] {
 				continue
 			}
-			c.workloads[ns] = append(c.workloads[ns], routeWorkload{
+			c.workloads[d.Namespace] = append(c.workloads[d.Namespace], routeWorkload{
 				templateLabels: d.Spec.Template.Labels,
 				replicas:       d.Spec.Replicas})
 		}
@@ -234,14 +234,14 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	if err != nil {
 		p.IncError(ctx)
 		log.Info("WARN: gateway route health — statefulset census failed, downscaler verdict off",
-			"namespace", ns, "error", err)
+			"error", err)
 	} else {
 		for i := range stss {
 			s := &stss[i]
-			if s.Namespace != ns {
+			if c.wlLoaded[s.Namespace] {
 				continue
 			}
-			c.workloads[ns] = append(c.workloads[ns], routeWorkload{
+			c.workloads[s.Namespace] = append(c.workloads[s.Namespace], routeWorkload{
 				templateLabels: s.Spec.Template.Labels,
 				replicas:       s.Spec.Replicas})
 		}
@@ -265,13 +265,14 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 			c.rolloutErrLogged = true
 			p.IncError(ctx)
 			log.Info("WARN: gateway route health — rollout census failed, downscaler verdict off",
-				"namespace", ns, "error", err)
+				"error", err)
 		}
 		return
 	}
 	for i := range ros {
 		r := &ros[i]
-		if r.GetNamespace() != ns {
+		rns := r.GetNamespace()
+		if c.wlLoaded[rns] {
 			continue
 		}
 		tl, _ := k8smeta.NestedStringMap(r.Object,
@@ -281,7 +282,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 			v := int32(reps)
 			replicas = &v
 		}
-		c.workloads[ns] = append(c.workloads[ns], routeWorkload{
+		c.workloads[rns] = append(c.workloads[rns], routeWorkload{
 			templateLabels: tl,
 			replicas:       replicas})
 	}

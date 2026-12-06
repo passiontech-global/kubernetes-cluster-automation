@@ -91,14 +91,14 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	// against live apiserver state before deleting from an RV="0" census.
 	livePod, err := w.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		if w.census != nil {
 			w.census.MarkPodDeleted(pod.UID)
 		}
 		return
 	}
 	if err != nil {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB relief live pod confirm failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
@@ -108,20 +108,20 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	if livePod.UID != pod.UID || livePod.DeletionTimestamp != nil ||
 		metav1.GetControllerOf(livePod) == nil || podHasDBQuorumLabel(livePod) ||
 		livePod.Spec.NodeName == "" || !podInReliefErrorState(livePod) {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return
 	}
 	if unreadyFor, ok := kube.PodUnreadyFor(livePod, now); !ok || unreadyFor < pdbReliefDeleteMinAge {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return
 	}
 	liveNode, err := w.cs.CoreV1().Nodes().Get(ctx, livePod.Spec.NodeName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return
 	}
 	if err != nil {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB relief live node confirm failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
@@ -129,7 +129,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	if !liveNode.Spec.Unschedulable {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		log.Info("PDB relief: node no longer cordoned live — skipping pod delete",
 			"pdb", pdb.Namespace+"/"+pdb.Name,
 			"node", liveNode.Name)
@@ -145,7 +145,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	if !deleted {
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, nil).RefundGrant(now)
 		return
 	}
 	if w.census != nil {

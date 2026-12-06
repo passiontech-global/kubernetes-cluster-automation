@@ -227,7 +227,10 @@ func TestParseCiliumIPAMShapes(t *testing.T) {
 		{"object missing available", `{"ipam":{"ipv4":{"used":4}}}`, 4, -1, true},
 		{"array", `{"ipam":{"ipv4":["10.0.0.1","10.0.0.2"]}}`, 2, -1, true},
 		{"array real allocations", `{"ipam":{"ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a","10.0.0.9":""}}}`, 1, 1, true},
-		{"array all-owned allocations", `{"ipam":{"ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a"}}}`, 1, -1, true},
+		{"array all-owned allocations without mode", `{"ipam":{"ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a"}}}`, 1, -1, true},
+		{"array all-owned allocations in cluster-pool mode", `{"ipam":{"mode":"cluster-pool","ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a"}}}`, 1, 0, true},
+		{"array all-owned allocations in multi-pool mode", `{"ipam":{"mode":"multi-pool","ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a"}}}`, 1, 0, true},
+		{"array all-owned allocations in kubernetes non-pool mode", `{"ipam":{"mode":"kubernetes","ipv4":["10.0.0.1"],"allocations":{"10.0.0.1":"pod-a"}}}`, 1, -1, true},
 		{"bare number", `{"ipam":{"ipv4":7}}`, 7, -1, true},
 		{"no ipam", `{"cilium":{"state":"Ok"}}`, 0, -1, false},
 		{"garbage", `not json`, 0, -1, false},
@@ -349,4 +352,116 @@ func TestCiliumIPAMEmptyIPV4ObjectAbortsPreservesLatch(t *testing.T) {
 	if e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
 		t.Fatal("LatchCiliumIPAMExhausted did not exit on healthy payload")
 	}
+}
+
+func TestW019CiliumIPAMPeakZeroFreePreservesLatchWithoutFalseNonPool(t *testing.T) {
+	mkPoolHealthz := func(mode string, usedCount, freeCount int) []byte {
+		var b strings.Builder
+		b.WriteString(`{"ipam":{`)
+		if mode != "" {
+			fmt.Fprintf(&b, `"mode":%q,`, mode)
+		}
+		b.WriteString(`"ipv4":[`)
+		for i := range usedCount {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `"10.0.0.%d"`, i+1)
+		}
+		b.WriteString(`],"allocations":{`)
+		first := true
+		for i := range usedCount {
+			if !first {
+				b.WriteString(",")
+			}
+			first = false
+			fmt.Fprintf(&b, `"10.0.0.%d":"pod-%d"`, i+1, i+1)
+		}
+		for i := range freeCount {
+			if !first {
+				b.WriteString(",")
+			}
+			first = false
+			fmt.Fprintf(&b, `"10.0.1.%d":""`, i+1)
+		}
+		b.WriteString(`}}}`)
+		return []byte(b.String())
+	}
+	mkRunningPods := func(n int) []corev1.Pod {
+		pods := make([]corev1.Pod, n)
+		for i := range n {
+			pods[i] = corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("p-%d", i), Namespace: "default"},
+				Spec:       corev1.PodSpec{NodeName: "node-a"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: fmt.Sprintf("10.0.0.%d", i+1)},
+			}
+		}
+		return pods
+	}
+
+	t.Run("omitted_mode_remembers_pool_after_empty_owner_so_peak_0_free_keeps_latch", func(t *testing.T) {
+		e := fixture(t)
+		chk := wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM)
+		pods := mkRunningPods(40)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: pods}
+
+		// Cycles 1-2: leaked=0, 1 free IP left -> arms exhaustion latch and records pool mode.
+		e.UnixBody = mkPoolHealthz("", 40, 1)
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+			t.Fatal("setup: LatchCiliumIPAMExhausted not armed at available=1")
+		}
+
+		// Cycle 3: peak exhaustion — remaining IP allocated (0 empty owners in allocations, leaked=0).
+		// Must NOT clear the latch!
+		pods41 := mkRunningPods(41)
+		ce41 := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: pods41}
+		e.UnixBody = mkPoolHealthz("", 41, 0)
+		chk.Run(context.Background(), ce41)
+		if !e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+			t.Fatal("LatchCiliumIPAMExhausted cleared at peak 0 free IPs!")
+		}
+		if chk.Fails < 3 {
+			t.Fatalf("Fails=%d want >=3 across peak exhaustion", chk.Fails)
+		}
+
+		// Cycle 4: pool recovers free IPs -> exits latch cleanly.
+		e.UnixBody = mkPoolHealthz("", 35, 6)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: mkRunningPods(35)})
+		if e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+			t.Fatal("LatchCiliumIPAMExhausted did not exit when pool freed IPs")
+		}
+	})
+
+	t.Run("cluster_pool_mode_latches_at_0_free_from_first_cycle", func(t *testing.T) {
+		e := fixture(t)
+		chk := wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: mkRunningPods(10)}
+		e.UnixBody = mkPoolHealthz("cluster-pool", 10, 0)
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+			t.Fatal("cluster-pool with 0 free IPs failed to latch exhaustion")
+		}
+	})
+
+	t.Run("non_pool_mode_never_false_latches_on_all_owned_allocations", func(t *testing.T) {
+		for _, mode := range []string{"", "kubernetes"} {
+			t.Run("mode_"+mode, func(t *testing.T) {
+				e := fixture(t)
+				chk := wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM)
+				ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: mkRunningPods(10)}
+				e.UnixBody = mkPoolHealthz(mode, 10, 0)
+				chk.Run(context.Background(), ce)
+				chk.Run(context.Background(), ce)
+				if e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+					t.Fatalf("non-pool mode %q false-latched exhaustion on all-owned dump", mode)
+				}
+				if chk.Fails != 0 {
+					t.Fatalf("Fails=%d want 0 for non-pool mode %q", chk.Fails, mode)
+				}
+			})
+		}
+	})
 }

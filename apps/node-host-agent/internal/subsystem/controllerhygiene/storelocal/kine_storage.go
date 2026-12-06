@@ -26,26 +26,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
-// Kine store health knobs — package vars rather than Config fields
-// (Config lives in controllerhygiene.go, outside this file); tests
-// shrink them freely. Defaults mirror the plan.
-var (
-	WALCheckpointMinBytes = int64(512 << 20) // 512 MiB WAL → checkpoint
-	WALCheckpointCooldown = 30 * time.Minute // last-kine-wal-checkpoint budget
-	// CheckpointFn runs `PRAGMA wal_checkpoint(TRUNCATE)` —
-	// package seam (same role Config.xxxFn seams play elsewhere).
-	CheckpointFn = sqlite3WALCheckpoint
-	// LargeObjectsCooldown throttles the kine-table size scan —
-	// length(value) over live rows is a full-ish table read, keep it
-	// off the hot cycle path (last-kine-large-objects budget).
-	LargeObjectsCooldown = 15 * time.Minute
-	// LargeObjectWarnBytes is the per-key warn threshold: a single
-	// object above this is usually a ConfigMap/Secret sprawl accident
-	// and drags every watch that decodes it.
-	LargeObjectWarnBytes = int64(512 << 10) // 512 KiB
-	// LargeObjectsFn runs the top-N value-size query against the
-	// kine SQLite DB — package seam (same role CheckpointFn plays).
-	LargeObjectsFn = sqlite3KineLargeObjects
+// Kine store health default knobs; tests override fields on StorageCheck.
+const (
+	defaultWALCheckpointMinBytes = int64(512 << 20) // 512 MiB WAL → checkpoint
+	defaultWALCheckpointCooldown = 30 * time.Minute // last-kine-wal-checkpoint budget
+	defaultLargeObjectsCooldown  = 15 * time.Minute // last-kine-large-objects budget
+	defaultLargeObjectWarnBytes  = int64(512 << 10) // 512 KiB per-key warn threshold
 )
 
 // ErrNoSQLite3 marks "host has no sqlite3 binary" — distinct
@@ -80,16 +66,66 @@ type KineLargeObject struct {
 }
 
 // StorageCheck is the kine-storage Kine store health check as a Check
-// — stateless: the checkpoint cadence lives in the
-// last-kine-wal-checkpoint budget. It is not its own dispatch-table
-// entry: it rides cpFreezeCheck's ungated slot (check.go).
+// — stateless except injected knobs/seams and the cached large-object gauge.
+// It is not its own dispatch-table entry: it rides cpFreezeCheck's ungated slot (check.go).
 type StorageCheck struct {
 	d *cdeps.Deps
+	// Injected seams and thresholds (initialized to defaults by NewStorage;
+	// overridable per instance in tests without package-level globals).
+	WALCheckpointMinBytes int64
+	WALCheckpointCooldown time.Duration
+	CheckpointFn          func(context.Context, string) error
+	LargeObjectsCooldown  time.Duration
+	LargeObjectWarnBytes  int64
+	LargeObjectsFn        func(context.Context, string) ([]KineLargeObject, error)
+	runners               sync.Map // clean HostRoot -> *hostexec.Runner
 	// maxObjBytes/maxObjSeen cache the last successful large-object
 	// scan so the gauge persists in the textfile across the 15m
 	// cooldown windows (the textfile is rewritten every cycle).
 	maxObjBytes float64
 	maxObjSeen  bool
+}
+
+func (c *StorageCheck) walCheckpointMinBytes() int64 {
+	if c.WALCheckpointMinBytes > 0 {
+		return c.WALCheckpointMinBytes
+	}
+	return defaultWALCheckpointMinBytes
+}
+
+func (c *StorageCheck) walCheckpointCooldown() time.Duration {
+	if c.WALCheckpointCooldown > 0 {
+		return c.WALCheckpointCooldown
+	}
+	return defaultWALCheckpointCooldown
+}
+
+func (c *StorageCheck) checkpointFn() func(context.Context, string) error {
+	if c.CheckpointFn != nil {
+		return c.CheckpointFn
+	}
+	return c.sqlite3WALCheckpoint
+}
+
+func (c *StorageCheck) largeObjectsCooldown() time.Duration {
+	if c.LargeObjectsCooldown > 0 {
+		return c.LargeObjectsCooldown
+	}
+	return defaultLargeObjectsCooldown
+}
+
+func (c *StorageCheck) largeObjectWarnBytes() int64 {
+	if c.LargeObjectWarnBytes > 0 {
+		return c.LargeObjectWarnBytes
+	}
+	return defaultLargeObjectWarnBytes
+}
+
+func (c *StorageCheck) largeObjectsFn() func(context.Context, string) ([]KineLargeObject, error) {
+	if c.LargeObjectsFn != nil {
+		return c.LargeObjectsFn
+	}
+	return c.sqlite3KineLargeObjects
 }
 
 // Name returns the check label / log context.
@@ -121,16 +157,26 @@ func (c *StorageCheck) Run(ctx context.Context) {
 		c.runLargeObjectScan(ctx)
 	}
 	c.emitKineStorageTextfile(dbBytes, walBytes, true)
-	if walBytes <= WALCheckpointMinBytes {
+	walMin := c.walCheckpointMinBytes()
+	if walBytes <= walMin {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "ok").Inc()
 		return
 	}
 	if !c.d.State.RateOK(cdeps.FileRateKineCheckpoint,
-		WALCheckpointCooldown) {
+		c.walCheckpointCooldown()) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "checkpoint_cooldown").Inc()
 		return
 	}
-	err := CheckpointFn(withHostRoot(ctx, c.d.Cfg.HostRoot), c.kineDBPath())
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.SuspectLog(cdeps.CheckKineStorage+"-hold", fmt.Sprintf(
+			"suspect: kine wal=%.0fMiB > %dMiB — cluster maintenance in progress — holding wal_checkpoint",
+			float64(walBytes)/(1<<20), walMin>>20),
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckKineStorage, "maint_hold").Inc()
+		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "maint_hold").Inc()
+		return
+	}
+	err := c.checkpointFn()(ctx, c.kineDBPath())
 	switch {
 	case errors.Is(err, ErrNoSQLite3):
 		// No sqlite3 on the host — skip WITHOUT spending the
@@ -141,13 +187,13 @@ func (c *StorageCheck) Run(ctx context.Context) {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
 			"suspect: kine wal=%.0fMiB > %dMiB but wal_checkpoint failed: %v",
 			float64(walBytes)/(1<<20),
-			WALCheckpointMinBytes>>20, err))
+			walMin>>20, err))
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "checkpoint_fail").Inc()
 	default:
 		c.d.State.RateSpend(cdeps.FileRateKineCheckpoint)
 		c.d.State.AppendLog(fmt.Sprintf(
 			"ACTION: kine wal_checkpoint(TRUNCATE) — state.db-wal %.0fMiB > %dMiB",
-			float64(walBytes)/(1<<20), WALCheckpointMinBytes>>20))
+			float64(walBytes)/(1<<20), walMin>>20))
 		c.d.Actions.WithLabelValues(cdeps.CheckKineStorage, "wal_checkpoint").Inc()
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "ok").Inc()
 	}
@@ -197,27 +243,8 @@ func dirSizeBounded(root string, maxEntries int) (int64, error) {
 	return total, err
 }
 
-type hostRootCtxKey struct{}
-
-func withHostRoot(ctx context.Context, hostRoot string) context.Context {
-	if hostRoot == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, hostRootCtxKey{}, hostRoot)
-}
-
-func hostRootFromCtx(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	v, _ := ctx.Value(hostRootCtxKey{}).(string)
-	return v
-}
-
-var sqlite3Runners sync.Map // clean HostRoot -> *hostexec.Runner
-
-func cachedSQLiteRunner(hr string) *hostexec.Runner {
-	if v, ok := sqlite3Runners.Load(hr); ok {
+func (c *StorageCheck) cachedSQLiteRunner(hr string) *hostexec.Runner {
+	if v, ok := c.runners.Load(hr); ok {
 		return v.(*hostexec.Runner)
 	}
 	r := hostexec.New(hostexec.Config{
@@ -225,7 +252,7 @@ func cachedSQLiteRunner(hr string) *hostexec.Runner {
 		Timeout:         kineCheckpointBudget,
 		ScrubSystemdEnv: true,
 	})
-	actual, _ := sqlite3Runners.LoadOrStore(hr, r)
+	actual, _ := c.runners.LoadOrStore(hr, r)
 	return actual.(*hostexec.Runner)
 }
 
@@ -233,7 +260,7 @@ func cachedSQLiteRunner(hr string) *hostexec.Runner {
 // host-side path the nsenter wrap needs using the configured hostRoot
 // (falling back to hostexec.DefaultHostRoot when hostRoot is empty).
 // Standalone hostRoot "/" runs unwrapped so container-side IS host-side.
-func sqlite3Host(hostRoot, dbPath string) (*hostexec.Runner, string) {
+func (c *StorageCheck) sqlite3Host(hostRoot, dbPath string) (*hostexec.Runner, string) {
 	hr, host := "/", dbPath
 	if hostRoot == "" {
 		hostRoot = hostexec.DefaultHostRoot
@@ -245,7 +272,7 @@ func sqlite3Host(hostRoot, dbPath string) (*hostexec.Runner, string) {
 			hr, host = cleanHR, "/"+rest
 		}
 	}
-	return cachedSQLiteRunner(hr), host
+	return c.cachedSQLiteRunner(hr), host
 }
 
 // sqlite3Missing reports whether an exec failure means "no sqlite3
@@ -295,8 +322,12 @@ func walCheckpointBusy(out string) bool {
 // the cooldown. No NOTIFY_SOCKET/WATCHDOG_* scrub: sqlite3
 // implements no sd_notify protocol — the scrub guarded the
 // systemctl/journalctl paths only.
-func sqlite3WALCheckpoint(ctx context.Context, dbPath string) error {
-	r, hostDB := sqlite3Host(hostRootFromCtx(ctx), dbPath)
+func (c *StorageCheck) sqlite3WALCheckpoint(ctx context.Context, dbPath string) error {
+	hostRoot := ""
+	if c.d != nil {
+		hostRoot = c.d.Cfg.HostRoot
+	}
+	r, hostDB := c.sqlite3Host(hostRoot, dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
 		kineCheckpointBudget, "sqlite3", hostDB,
 		"PRAGMA busy_timeout=5000; PRAGMA wal_checkpoint(TRUNCATE);")
@@ -320,10 +351,10 @@ func sqlite3WALCheckpoint(ctx context.Context, dbPath string) error {
 // the cooldown unspent so a later install still gets the scan. Every
 // key above LargeObjectWarnBytes is named in a warning log.
 func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
-	if !c.d.State.RateOK(KineLargeObjectsRateFile, LargeObjectsCooldown) {
+	if !c.d.State.RateOK(KineLargeObjectsRateFile, c.largeObjectsCooldown()) {
 		return
 	}
-	rows, err := LargeObjectsFn(withHostRoot(ctx, c.d.Cfg.HostRoot), c.kineDBPath())
+	rows, err := c.largeObjectsFn()(ctx, c.kineDBPath())
 	switch {
 	case errors.Is(err, ErrNoSQLite3):
 		return // cooldown unspent — retry once sqlite3 exists
@@ -340,12 +371,13 @@ func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
 		c.maxObjBytes = 0
 	}
 	c.maxObjSeen = true
+	warnBytes := c.largeObjectWarnBytes()
 	for _, row := range rows {
-		if row.Bytes > LargeObjectWarnBytes {
+		if row.Bytes > warnBytes {
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"kine large object %.0fKiB > %dKiB: %s",
 				float64(row.Bytes)/(1<<10),
-				LargeObjectWarnBytes>>10, row.Name))
+				warnBytes>>10, row.Name))
 		}
 	}
 }
@@ -359,13 +391,17 @@ func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
 // deadline — this is a read-only diagnostic, not a maintenance op.
 // ErrNoSQLite3 when the host has no sqlite3 so the caller skips
 // without spending the cooldown.
-func sqlite3KineLargeObjects(ctx context.Context, dbPath string) ([]KineLargeObject, error) {
-	r, hostDB := sqlite3Host(hostRootFromCtx(ctx), dbPath)
+func (c *StorageCheck) sqlite3KineLargeObjects(ctx context.Context, dbPath string) ([]KineLargeObject, error) {
+	hostRoot := ""
+	if c.d != nil {
+		hostRoot = c.d.Cfg.HostRoot
+	}
+	r, hostDB := c.sqlite3Host(hostRoot, dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
 		kineLargeObjectsBudget, "sqlite3", "-readonly", hostDB,
 		"PRAGMA busy_timeout=5000; "+
-			"WITH latest AS (SELECT name, value, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
-			"SELECT length(value), name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY length(value) DESC LIMIT 10;")
+			"WITH latest AS (SELECT name, length(value) AS val_len, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
+			"SELECT val_len, name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY val_len DESC LIMIT 10;")
 	if err != nil {
 		if sqlite3Missing(err, out) {
 			return nil, ErrNoSQLite3

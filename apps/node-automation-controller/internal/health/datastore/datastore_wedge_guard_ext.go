@@ -14,6 +14,7 @@ package datastore
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -39,12 +40,10 @@ const (
 	dsWedgeEventClickHouseReadonly = "DatastoreClickHouseReadonly"
 )
 
-func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
+func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
 	rep *probefw.SweepReport,
-) {
+) (bool, bool) {
 	svcs, svcErr := c.AllServices(ctx)
 	pods, podErr := c.AllPods(ctx)
 
@@ -86,39 +85,52 @@ func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
 		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
 	}
 
-	if svcErr != nil && podErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
-			return len(lv) > 3 && ((lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) || lv[0] == "clickhouse")
-		})
-		return
+	if svcErr != nil || podErr != nil {
+		carryRedis := !hasRedis
+		carryCH := !hasClickHouse
+		if carryRedis || carryCH {
+			rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
+				return len(lv) > 3 && ((carryRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
+					(carryCH && lv[0] == "clickhouse"))
+			})
+		}
 	}
 
-	if !hasRedis && !hasClickHouse {
-		return
-	}
+	return hasRedis, hasClickHouse
+}
 
-	var queries []probefw.PromSweepQuery
-	if hasRedis {
-		queries = append(queries, probefw.PromSweepQuery{Name: "redis", Query: dsWedgeRedisMisconfQuery, Optional: true})
-	}
-	if hasClickHouse {
-		queries = append(queries, probefw.PromSweepQuery{Name: "clickhouse", Query: dsWedgeClickHouseQuery, Optional: true})
-	}
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
-	if sw.Skipped() {
+func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	hasRedis bool,
+	hasClickHouse bool,
+	sw probefw.PromSweepResult,
+) {
+	if sw.Skipped() || sw.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
 				(hasClickHouse && lv[0] == "clickhouse"))
 		})
+		if sw.Err != nil && !sw.Unconfigured {
+			rep.InfraErr(sw.Err)
+		}
 		return
 	}
 
 	if hasRedis {
-		res, _ := sw.ByName("redis")
+		res, ok := sw.ByName("redis")
+		if !ok && res.Err == nil {
+			res.Err = errors.New("missing prometheus result redis")
+		}
 		c.recordRedisBgsaveMisconf(ctx, log, now, res, rep)
 	}
 	if hasClickHouse {
-		res, _ := sw.ByName("clickhouse")
+		res, ok := sw.ByName("clickhouse")
+		if !ok && res.Err == nil {
+			res.Err = errors.New("missing prometheus result clickhouse")
+		}
 		c.recordClickHouseReadonly(ctx, log, now, res, rep)
 	}
 }
@@ -313,7 +325,8 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 			},
 			Reason:            dsWedgeEventValkeyWedged,
 			Note:              fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
-			ReportingInstance: c.Name,
+			ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+			Now:               now,
 		})
 	}
 }

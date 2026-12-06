@@ -168,10 +168,12 @@ type Config struct {
 // nebula overlay routing and teardown so tests can swap an in-memory
 // implementation.
 type NebulaNetlink struct {
+	WithSession         func(fn func(*NebulaNetlink) error) error
 	LinkExists          func(name string) (bool, error)
 	Rules               func() ([]netlinkx.Rule, error)
 	RuleAdd             func(rule netlinkx.Rule) error
 	RuleDel             func(rule netlinkx.Rule) error
+	RouteGetVia         func(dst net.IP, mark uint32) (net.IP, error)
 	RouteDelHost        func(dst net.IP, table int) error
 	RouteReplaceDefault func(dev string, src net.IP, table int) error
 	RouteFlushTable     func(table int) error
@@ -245,6 +247,7 @@ func (c *Config) applyDefaults() {
 	if c.ListenAddrsFn == nil {
 		c.ListenAddrsFn = netlinkx.ListenAddrs
 	}
+	customRouteGetVia := c.RouteGetViaFn != nil
 	if c.RouteGetViaFn == nil {
 		switch c.Runner.(type) {
 		case NsenterRunner, DirectRunner:
@@ -257,11 +260,29 @@ func (c *Config) applyDefaults() {
 		switch c.Runner.(type) {
 		case NsenterRunner, DirectRunner:
 			c.NebulaNetlink = &NebulaNetlink{
+				WithSession: func(fn func(*NebulaNetlink) error) error {
+					return netlinkx.WithRouteSession(1, func(s *netlinkx.RouteSession) error {
+						snl := &NebulaNetlink{
+							LinkExists:          s.LinkExists,
+							Rules:               s.RulesV4,
+							RuleAdd:             s.RuleAdd,
+							RuleDel:             s.RuleDel,
+							RouteDelHost:        s.RouteDelHost,
+							RouteReplaceDefault: s.RouteReplaceDefault,
+							RouteFlushTable:     s.RouteFlushTable,
+							RouteTablesForDev:   s.RouteTablesForDev,
+						}
+						if !customRouteGetVia {
+							snl.RouteGetVia = s.RouteGetVia
+						}
+						return fn(snl)
+					})
+				},
 				LinkExists: func(name string) (bool, error) {
 					return netlinkx.LinkExists(1, name)
 				},
 				Rules: func() ([]netlinkx.Rule, error) {
-					return netlinkx.Rules(1)
+					return netlinkx.RulesV4(1)
 				},
 				RuleAdd: func(rule netlinkx.Rule) error {
 					return netlinkx.RuleAdd(1, rule)
@@ -333,10 +354,11 @@ type Reconciler struct {
 	// the shared timex.Cell, so a post-New Clock.Set lands here.
 	state *hoststate.Store
 
-	cycles  *prometheus.CounterVec // group, result
-	writes  *prometheus.CounterVec // file
-	actions *prometheus.CounterVec // action
-	lastOK  prometheus.Gauge
+	cycles      *prometheus.CounterVec // group, result
+	writes      *prometheus.CounterVec // file
+	actions     *prometheus.CounterVec // action
+	lastOK      prometheus.Gauge
+	portOverlap prometheus.Gauge
 
 	// cur is the cycle currently running (nil between cycles) — the
 	// managed-op helpers below attribute their failures to it so a
@@ -406,8 +428,12 @@ func New(cfg Config, reg prometheus.Registerer) (*Reconciler, error) {
 		Name: "node_host_agent_hostconfig_last_success_seconds",
 		Help: "Unix time of the last fully-successful cycle.",
 	})
+	r.portOverlap = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_hostconfig_nodeport_overlap",
+		Help: "1 when non-default --service-node-port-range overlaps unreserved ip_local_port_range or Cilium BPF SNAT ports (observe-only).",
+	})
 	if err := subframe.RegisterAll(reg,
-		r.cycles, r.writes, r.actions, r.lastOK); err != nil {
+		r.cycles, r.writes, r.actions, r.lastOK, r.portOverlap); err != nil {
 		return nil, fmt.Errorf("register hostconfig metrics: %w", err)
 	}
 	return r, nil

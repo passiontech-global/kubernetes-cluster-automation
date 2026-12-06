@@ -157,27 +157,25 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	if c.Dyn != nil {
 		for _, sp := range vaultSyncSpecs {
-			items, err := c.SafeAllUnstructured(ctx, sp.gvr)
-			switch {
-			case err == nil:
+			kind := sp.kind
+			items, avail, blocked := c.ListOptionalCRD(ctx, log, sp.gvr, probefw.OptionalCRDOpts{
+				Kind:   kind,
+				Rep:    &rep,
+				Ledger: &c.emitted,
+				CarryPred: func(_ string, lv []string) bool {
+					return len(lv) > 0 && lv[0] == kind
+				},
+			})
+			if blocked {
+				failedKinds[kind] = true
+				continue
+			}
+			if avail {
 				for i := range items {
 					if items[i].GetDeletionTimestamp() == nil {
-						crs = append(crs, vaultSyncCR{gvr: sp.gvr, kind: sp.kind, obj: &items[i]})
+						crs = append(crs, vaultSyncCR{gvr: sp.gvr, kind: kind, obj: &items[i]})
 					}
 				}
-			case kube.IsCRDAbsent(err):
-			case apierrors.IsForbidden(err):
-				failedKinds[sp.kind] = true
-				log.V(1).Info("Vault CR list skipped (403)", "kind", sp.kind, "error", err)
-				rep.CarryLedgerWhere(&c.emitted, sp.kind+" list forbidden (403)", func(_ string, lv []string) bool {
-					return len(lv) > 0 && lv[0] == sp.kind
-				})
-			default:
-				failedKinds[sp.kind] = true
-				rep.InfraErr(fmt.Errorf("list %s: %w", sp.gvr.Resource, err))
-				rep.CarryLedgerWhere(&c.emitted, sp.kind+" list error", func(_ string, lv []string) bool {
-					return len(lv) > 0 && lv[0] == sp.kind
-				})
 			}
 		}
 	}
@@ -333,7 +331,25 @@ func vaultSyncIsVaultOrInjectorPod(p *corev1.Pod) bool {
 	return name == "vault" || strings.HasPrefix(name, "vault-")
 }
 
+func vaultIsJobOwnedPod(p *corev1.Pod) bool {
+	if ctrl := metav1.GetControllerOf(p); ctrl != nil && ctrl.Kind == "Job" {
+		return true
+	}
+	for i := range p.OwnerReferences {
+		if p.OwnerReferences[i].Kind == "Job" {
+			return true
+		}
+	}
+	return p.Labels["batch.kubernetes.io/job-name"] != "" || p.Labels["job-name"] != ""
+}
+
 func vaultSyncIsServerPod(p *corev1.Pod) bool {
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if vaultIsJobOwnedPod(p) {
+		return false
+	}
 	if p.Labels["vault-sealed"] != "" {
 		return true
 	}
@@ -538,6 +554,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			Now:          now,
 			TargetModule: CheckNameVaultSecretsSyncGuard,
 			TargetKey:    targetKey,
+			Policy:       c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.Dyn.Resource(cr.gvr).Namespace(u.GetNamespace()).Patch(
 				pctx, u.GetName(), types.MergePatchType, patchBytes, metav1.PatchOptions{})

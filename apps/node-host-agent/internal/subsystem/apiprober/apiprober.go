@@ -66,11 +66,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -207,6 +209,13 @@ type Config struct {
 	// TCPCheck overrides the TCP preflight — the test seam for
 	// reachability control per backend.
 	TCPCheck func(ctx context.Context, addr string) error
+	// DrainLedger shares multi-owner HAProxy drain claims across subsystems
+	// (apiprober + ccm_lease_loss). Nil defaults to SharedHAProxyDrainLedger
+	// over WatchdogStateDir when on disk, or an isolated in-memory ledger.
+	DrainLedger *hoststate.HAProxyDrainLedger
+	// DrainArbitrationEnabled toggles S1 multi-owner HAProxy drain arbitration
+	// (nil defaults to true).
+	DrainArbitrationEnabled *bool
 }
 
 func (c *Config) applyDefaults() {
@@ -265,9 +274,12 @@ func (c *Config) applyDefaults() {
 
 // Prober runs the wedge-detection loop.
 type Prober struct {
-	cfg    Config
-	client *http.Client
-	caKey  string // cache key of the CA bundle p.client was built with
+	cfg Config
+	// clientMu guards client/caKey/caStat/tlsServerName across concurrent
+	// probeClient() calls during parallel probeBackends execution.
+	clientMu sync.Mutex
+	client   *http.Client
+	caKey    string // cache key of the CA bundle p.client was built with
 	// caStat is the fsx.FileStatKey of the CA file p.client was
 	// built with — refreshClient stats before paying caClient's
 	// read+PEM-parse+sha256, which used to run every cycle even when
@@ -283,6 +295,8 @@ type Prober struct {
 	cycleTokenErr    error
 	cycleTokenLoaded bool
 	states           map[string]*backendState
+	drainLedger      *hoststate.HAProxyDrainLedger
+	gapDiskMu        sync.Mutex
 	gapDisk          map[string]diskFileState // cached last-written apibe-gap-* value per path
 	// eff is the per-cycle effective view of the knobs the guard
 	// conf may carry — refreshGuard() re-derives it from GuardSrc
@@ -366,7 +380,11 @@ func New(cfg Config, reg prometheus.Registerer) (*Prober, error) {
 			cfg.watchdogTLSServerName = ""
 		}
 	}
-	p := &Prober{cfg: cfg, states: map[string]*backendState{}}
+	p := &Prober{
+		cfg:         cfg,
+		states:      map[string]*backendState{},
+		drainLedger: resolveDrainLedger(cfg),
+	}
 
 	if cfg.HTTPClient != nil {
 		p.client = cfg.HTTPClient
@@ -411,7 +429,32 @@ func New(cfg Config, reg prometheus.Registerer) (*Prober, error) {
 		p.backendCount, p.duration); err != nil {
 		return nil, fmt.Errorf("register apiprober metrics: %w", err)
 	}
+	if err := subframe.RegisterIfAbsent(reg, hoststate.NewHAProxyDrainCollector(p.drainLedger)); err != nil {
+		return nil, fmt.Errorf("register haproxy drain collector: %w", err)
+	}
 	return p, nil
+}
+
+func resolveDrainLedger(cfg Config) *hoststate.HAProxyDrainLedger {
+	if cfg.DrainLedger != nil {
+		return cfg.DrainLedger
+	}
+	if cfg.Base.DrainLedger != nil {
+		return cfg.Base.DrainLedger
+	}
+	if dir := cfg.WatchdogStateDir; dir != "" {
+		if dir != defaultWatchdogStateDir {
+			return hoststate.SharedHAProxyDrainLedger(dir)
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return hoststate.SharedHAProxyDrainLedger(dir)
+		}
+	}
+	return hoststate.NewHAProxyDrainLedger("")
+}
+
+func (p *Prober) drainArbitrationEnabled() bool {
+	return p.cfg.DrainArbitrationEnabled == nil || *p.cfg.DrainArbitrationEnabled
 }
 
 // Name identifies the subsystem for logging.

@@ -116,6 +116,7 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 					p.emitGatewayWarning(ctx, log, now, gw, "GatewayTLSCertMissing",
 						fmt.Sprintf("Gateway %s/%s tls.certificateRef Secret %s/%s does not exist", ns, name, ref.ns, ref.name))
 				case apierrors.IsForbidden(err):
+					fallthrough
 				default:
 					for _, r := range []string{gwReasonTLSCertMissing, gwReasonTLSCertExpiring} {
 						k := "Gateway/" + ns + "/" + name + "/" + r

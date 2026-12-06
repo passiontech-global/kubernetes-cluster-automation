@@ -10,7 +10,9 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -218,16 +220,36 @@ func (c *CgroupThrottleCheck) checkVMAPressure(ctx context.Context, e *wdeps.Cyc
 	return true
 }
 
+const procMapsChunkSize = 32 * 1024
+
 func countProcMapsLines(path string) (int64, error) {
-	// /proc/<pid>/maps is line-oriented and bounded in practice; one read
-	// plus bytes.Count is both faster and simpler than a buffered scanner
-	// that had to handle ErrBufferFull on long mapping lines.
-	data, err := os.ReadFile(path)
+	// Stream /proc/<pid>/maps in fixed 32 KiB chunks instead of os.ReadFile so
+	// processes with millions of VMAs never spike agent RSS into self-OOM.
+	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
 	}
-	count := int64(bytes.Count(data, []byte{'\n'}))
-	if len(data) > 0 && data[len(data)-1] != '\n' {
+	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, procMapsChunkSize)
+	var count int64
+	var lastByte byte
+	hasBytes := false
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			hasBytes = true
+			lastByte = buf[n-1]
+			count += int64(bytes.Count(buf[:n], []byte{'\n'}))
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return 0, err
+		}
+	}
+	if hasBytes && lastByte != '\n' {
 		count++ // unterminated final line
 	}
 	return count, nil

@@ -320,7 +320,7 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			aborted = true
 			continue
 		}
-		if ok3 && freshLive[ino3] {
+		if !ok3 || freshLive[ino3] {
 			continue
 		}
 		if reaped >= cniNetnsMaxReapPerCycle {
@@ -329,7 +329,7 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				cniNetnsMaxReapPerCycle))
 			break
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("cleanup: cni-netns-gc reap held — cluster maintenance in progress")
 			break
 		}

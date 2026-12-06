@@ -263,21 +263,29 @@ func (p *Probe) checkPGBWedge(ctx context.Context, pg, pgb, user, pass string,
 		return
 	}
 
+	prevFail, prevFailErr := kdeps.ReadIntFile(failPath)
 	fails := 0
 	if authWedge {
-		prev, _ := kdeps.ReadIntFile(failPath)
-		fails = int(prev) + 1
+		if prevFailErr == nil {
+			fails = int(prevFail) + 1
+		} else {
+			fails = 1
+		}
 		kdeps.WriteIntFile(failPath, int64(fails))
-	} else {
+	} else if prevFailErr != nil || prevFail != 0 {
 		kdeps.WriteIntFile(failPath, 0)
 	}
 	starvePath := filepath.Join(dir, pgbStarveFile)
+	prevStarve, prevStarveErr := kdeps.ReadIntFile(starvePath)
 	streaks := 0
 	if starved {
-		prev, _ := kdeps.ReadIntFile(starvePath)
-		streaks = int(prev) + 1
+		if prevStarveErr == nil {
+			streaks = int(prevStarve) + 1
+		} else {
+			streaks = 1
+		}
 		kdeps.WriteIntFile(starvePath, int64(streaks))
-	} else {
+	} else if prevStarveErr != nil || prevStarve != 0 {
 		kdeps.WriteIntFile(starvePath, 0)
 	}
 

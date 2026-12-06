@@ -772,3 +772,30 @@ func TestMountPressureInconclusiveMountMaxPreservesLatch(t *testing.T) {
 		}
 	})
 }
+
+func TestMountinfoDinDNestedRootfsUntouched(t *testing.T) {
+	e := fixture(t)
+	outerID := strings.Repeat("a", 64)
+	nestedID := strings.Repeat("b", 64)
+	// Outer task exists; nested DinD/BuildKit rootfs lives inside outer's rootfs
+	// and has a 64-hex basename that does NOT exist in host CtrTaskRoot.
+	if err := os.MkdirAll(filepath.Join(e.CtrDir, outerID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedMount := filepath.Join(e.CtrDir, outerID, "rootfs",
+		"var", "lib", "docker", "containerd", "io.containerd.runtime.v2.task", "k8s.io", nestedID, "rootfs")
+	nonHexMount := filepath.Join(e.CtrDir, "not-a-hex-id", "rootfs")
+	writeMountinfo(t, e, []string{miLine(nestedMount), miLine(nonHexMount)})
+	e.SDReply.Set("umount", "")
+
+	miCycle(e)
+	e.Now = e.Now.Add(45 * time.Minute)
+	miCycle(e)
+
+	if e.SDRan("umount") {
+		t.Fatalf("nested DinD/non-hex /rootfs mount was unmounted: %v", e.SDCmds)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-task-seen-"+nestedID)); !os.IsNotExist(err) {
+		t.Fatalf("mi-task-seen marker stamped for nested DinD rootfs: %v", err)
+	}
+}

@@ -9,11 +9,30 @@ package corednswatchdog
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
 )
+
+// ErrNXDOMAIN indicates a CoreDNS replica explicitly answered RCODE=3
+// (NXDOMAIN) for a verified live Service FQDN.
+var ErrNXDOMAIN = errors.New("dns: NXDOMAIN")
+
+func isNXDOMAINErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNXDOMAIN) {
+		return true
+	}
+	var de *net.DNSError
+	return errors.As(err, &de) && de.IsNotFound
+}
 
 // dnsAnswerFresh reports whether a coredns pod's answer proves its
 // watch is alive: at least one A record, and — when the caller knows
@@ -101,4 +120,114 @@ func (w *coreDNSWatchdog) dnsProbe(ctx context.Context, podIP, fqdn string) ([]s
 		}
 	}
 	return out, nil
+}
+
+// dnsWireCheckNXDOMAIN sends a raw RFC 1035 IN A query to addr and inspects the
+// DNS header RCODE directly so RCODE=3 (NXDOMAIN) is distinguished from
+// RCODE=0 NODATA responses. Falls back to TCP when TC=1 truncation is set.
+func dnsWireCheckNXDOMAINOnAddr(ctx context.Context, addr, fqdn string) (bool, error) {
+	pkt, id, err := buildDNSAQuery(fqdn)
+	if err != nil {
+		return false, err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	d := net.Dialer{Timeout: 3 * time.Second}
+	conn, err := d.DialContext(qCtx, "udp", addr)
+	if err != nil {
+		return false, err
+	}
+	if dl, ok := qCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	_, werr := conn.Write(pkt)
+	resp := make([]byte, 512)
+	var n int
+	var rerr error
+	if werr == nil {
+		n, rerr = conn.Read(resp)
+	}
+	_ = conn.Close()
+
+	if werr != nil || rerr != nil || n < 12 || (resp[2]&0x02) != 0 {
+		// Retry over TCP if UDP failed or TC=1 truncated.
+		tConn, terr := d.DialContext(qCtx, "tcp", addr)
+		if terr != nil {
+			if werr != nil {
+				return false, werr
+			}
+			if rerr != nil {
+				return false, rerr
+			}
+			return false, terr
+		}
+		defer func() { _ = tConn.Close() }()
+		if dl, ok := qCtx.Deadline(); ok {
+			_ = tConn.SetDeadline(dl)
+		}
+		lenBuf := make([]byte, 2+len(pkt))
+		binary.BigEndian.PutUint16(lenBuf[:2], uint16(len(pkt)))
+		copy(lenBuf[2:], pkt)
+		if _, err := tConn.Write(lenBuf); err != nil {
+			return false, err
+		}
+		var sz [2]byte
+		if _, err := io.ReadFull(tConn, sz[:]); err != nil {
+			return false, err
+		}
+		msgLen := int(binary.BigEndian.Uint16(sz[:]))
+		if msgLen < 12 || msgLen > 65535 {
+			return false, fmt.Errorf("invalid tcp dns response length %d", msgLen)
+		}
+		resp = make([]byte, msgLen)
+		if _, err := io.ReadFull(tConn, resp); err != nil {
+			return false, err
+		}
+		n = msgLen
+	}
+
+	if n < 12 || binary.BigEndian.Uint16(resp[:2]) != id || (resp[2]&0x80) == 0 {
+		return false, errors.New("malformed dns wire response")
+	}
+	rcode := resp[3] & 0x0F
+	switch rcode {
+	case 3:
+		return true, nil
+	case 0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("dns rcode=%d", rcode)
+	}
+}
+
+func buildDNSAQuery(fqdn string) ([]byte, uint16, error) {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(fqdn), ".")
+	if trimmed == "" {
+		return nil, 0, errors.New("empty fqdn")
+	}
+	var idBytes [2]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		binary.BigEndian.PutUint16(idBytes[:], uint16(time.Now().UnixNano()))
+	}
+	id := binary.BigEndian.Uint16(idBytes[:])
+
+	// 12-byte DNS header + encoded QNAME + 4-byte QTYPE/QCLASS.
+	buf := make([]byte, 12, 64)
+	copy(buf[:2], idBytes[:])
+	buf[2] = 0x01 // RD=1
+	binary.BigEndian.PutUint16(buf[4:6], 1)
+	for label := range strings.SplitSeq(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return nil, 0, fmt.Errorf("invalid dns label %q in %q", label, fqdn)
+		}
+		buf = append(buf, byte(len(label)))
+		buf = append(buf, label...)
+	}
+	buf = append(buf, 0x00, 0x00, 0x01, 0x00, 0x01) // terminator, QTYPE=A, QCLASS=IN
+	return buf, id, nil
+}
+
+func (w *coreDNSWatchdog) dnsWireCheckNXDOMAIN(ctx context.Context, podIP, fqdn string) (bool, error) {
+	return dnsWireCheckNXDOMAINOnAddr(ctx, net.JoinHostPort(podIP, "53"), fqdn)
 }

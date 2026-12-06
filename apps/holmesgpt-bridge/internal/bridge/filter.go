@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
 var severityRank = map[string]int{
@@ -14,6 +16,45 @@ var severityRank = map[string]int{
 	"warning":  1,
 	"error":    2,
 	"critical": 3,
+}
+
+func meetsMinSeverity(source, item, rawSeverity, minSeverity string, dropInfoByDefault bool) bool {
+	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
+	sev := strings.ToLower(strings.TrimSpace(rawSeverity))
+	if minSev == "" {
+		if dropInfoByDefault && sev == "info" {
+			return false
+		}
+		if sev != "" {
+			if _, known := severityRank[sev]; !known {
+				logx.For("holmesgpt-bridge").Warn("unknown severity; failing open",
+					"source", source,
+					"item", RedactSensitiveText(item),
+					"severity", RedactSensitiveText(sev),
+				)
+			}
+		}
+		return true
+	}
+	minRank, hasMin := severityRank[minSev]
+	if !hasMin {
+		logx.For("holmesgpt-bridge").Warn("unknown MIN_SEVERITY; failing open",
+			"source", source,
+			"min_severity", RedactSensitiveText(minSev),
+		)
+		return true
+	}
+	sevRank, known := severityRank[sev]
+	if !known {
+		logx.For("holmesgpt-bridge").Warn("unknown severity; failing open",
+			"source", source,
+			"item", RedactSensitiveText(item),
+			"severity", RedactSensitiveText(sev),
+			"min_severity", RedactSensitiveText(minSev),
+		)
+		return true
+	}
+	return sevRank >= minRank
 }
 
 // FilterAlertmanagerPayload keeps firing non-ignored alerts meeting MIN_SEVERITY.
@@ -25,6 +66,14 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 	topStatus, _ := payload["status"].(string)
 	if topStatus == "" {
 		topStatus = "firing"
+	}
+	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
+	minRank, hasMin := severityRank[minSev]
+	if minSev != "" && !hasMin {
+		logx.For("holmesgpt-bridge").Warn("unknown MIN_SEVERITY; failing open",
+			"source", "alertmanager",
+			"min_severity", RedactSensitiveText(minSev),
+		)
 	}
 	var kept []map[string]any
 	for _, item := range rawAlerts {
@@ -39,50 +88,77 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 		if strings.EqualFold(status, "resolved") {
 			continue
 		}
-		minSev := strings.ToLower(strings.TrimSpace(minSeverity))
 		labels, _ := alert["labels"].(map[string]any)
 		alertname := strings.TrimSpace(strVal(labels["alertname"]))
 		severity := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
 		if alertname == "" || ignored[alertname] {
 			continue
 		}
-		if minSev == "" && severity == "info" {
-			continue
-		}
-		if minRank, hasMin := severityRank[minSev]; hasMin {
-			if severityRank[severity] < minRank {
+		if minSev == "" {
+			if severity == "info" {
 				continue
 			}
+			if severity != "" {
+				if _, known := severityRank[severity]; !known {
+					logx.For("holmesgpt-bridge").Warn("unknown alert severity; failing open",
+						"source", "alertmanager",
+						"item", RedactSensitiveText(alertname),
+						"severity", RedactSensitiveText(severity),
+					)
+				}
+			}
+			kept = append(kept, alert)
+			continue
+		}
+		if !hasMin {
+			kept = append(kept, alert)
+			continue
+		}
+		sevRank, known := severityRank[severity]
+		if !known {
+			logx.For("holmesgpt-bridge").Warn("unknown alert severity; failing open",
+				"source", "alertmanager",
+				"item", RedactSensitiveText(alertname),
+				"severity", RedactSensitiveText(severity),
+				"min_severity", minSev,
+			)
+			kept = append(kept, alert)
+			continue
+		}
+		if sevRank < minRank {
+			continue
 		}
 		kept = append(kept, alert)
 	}
 	return kept
 }
 
-// FilterFluxPayload drops severity=info or empty Flux Notification events.
-func FilterFluxPayload(payload map[string]any) bool {
+// FilterFluxPayload drops empty Flux Notification events and events below MIN_SEVERITY.
+func FilterFluxPayload(payload map[string]any, minSeverity string) bool {
 	if payload == nil {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(strVal(payload["severity"])), "info") {
 		return false
 	}
 	involved, _ := payload["involvedObject"].(map[string]any)
 	kind := strings.TrimSpace(strVal(involved["kind"]))
 	name := strings.TrimSpace(strVal(involved["name"]))
 	msg := strings.TrimSpace(strVal(payload["message"]))
-	return kind != "" || name != "" || msg != ""
+	if kind == "" && name == "" && msg == "" {
+		return false
+	}
+	return meetsMinSeverity("flux", kind+"/"+name, strVal(payload["severity"]), minSeverity, true)
 }
 
 var (
-	privKeyRE  = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	authHdrRE  = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	dsnPassRE  = regexp.MustCompile(`(?i)(postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://([^:\s/@]+):([^@\s/]+)@`)
-	jwtRE      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	awsKeyRE   = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	kvDoubleRE = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)"[^"\s,;}{]{4,}"`)
-	kvSingleRE = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)'[^'\s,;}{]{4,}'`)
-	kvBareRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+	privKeyRE    = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	authHdrRE    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	dsnPassRE    = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
+	tgBotURLRE   = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
+	tgBotTokenRE = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
+	jwtRE        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	awsKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	kvDoubleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
+	kvSingleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
+	kvBareRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
 )
 
 // RedactSensitiveText scrubs credentials, tokens, private keys, and DSN passwords.
@@ -90,11 +166,13 @@ func RedactSensitiveText(text string) string {
 	s := privKeyRE.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
 	s = authHdrRE.ReplaceAllString(s, "$1 [REDACTED]")
 	s = dsnPassRE.ReplaceAllString(s, "$1://$2:[REDACTED]@")
+	s = tgBotURLRE.ReplaceAllString(s, "/bot[REDACTED]")
 	s = jwtRE.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = awsKeyRE.ReplaceAllString(s, "[REDACTED_AWS_KEY]")
 	s = kvDoubleRE.ReplaceAllString(s, `$1$2"[REDACTED]"`)
 	s = kvSingleRE.ReplaceAllString(s, `$1$2'[REDACTED]'`)
 	s = kvBareRE.ReplaceAllString(s, `$1$2[REDACTED]`)
+	s = tgBotTokenRE.ReplaceAllString(s, "[REDACTED_TELEGRAM_TOKEN]")
 	return s
 }
 
@@ -266,15 +344,7 @@ func normalizedSelfHealSeverity(raw string) string {
 
 // FilterSelfHealPayload returns true if the self-heal escalation meets MIN_SEVERITY.
 func FilterSelfHealPayload(p SelfHealPayload, minSeverity string) bool {
-	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
-	if minSev == "" {
-		return true
-	}
-	minRank, hasMin := severityRank[minSev]
-	if !hasMin {
-		return true
-	}
-	return severityRank[normalizedSelfHealSeverity(p.Severity)] >= minRank
+	return meetsMinSeverity("selfheal", p.SourceModule, normalizedSelfHealSeverity(p.Severity), minSeverity, false)
 }
 
 func formatSelfHealTarget(p SelfHealPayload) string {

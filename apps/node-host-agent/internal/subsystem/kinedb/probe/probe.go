@@ -313,6 +313,19 @@ func (p *Probe) Cycle(ctx context.Context) *Result {
 	} else {
 		logger().Warn("kine-db-probe FAIL: "+sum, "notes", strings.Join(res.notes, " "))
 		p.d.M.Cycles.WithLabelValues("probe", "fail").Inc()
+		if !p.d.Cfg.ReadOnly && p.d.Cfg.Escalate != nil {
+			summary := sum
+			if len(res.notes) > 0 {
+				summary = sum + "; notes=" + strings.Join(res.notes, "; ")
+			}
+			p.d.Cfg.Escalate.ReportLatch(
+				"kinedb",
+				"KineDBUnhealthy",
+				p.d.Cfg.NodeName,
+				summary,
+				"Check kine-postgres/kine-pgbouncer container status, wire probe, and pg_stat logs on the Kine DB VM.",
+			)
+		}
 	}
 	return res
 }

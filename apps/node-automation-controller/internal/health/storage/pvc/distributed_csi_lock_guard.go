@@ -35,6 +35,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -391,6 +392,9 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			return false
 		}
 		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "longhorn volume list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "Volume"
+			})
 			return true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "longhorn volume list error", func(_ string, lv []string) bool {
@@ -492,7 +496,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameDistributedCSILockGuard, "csi-rbdplugin/"+cand.targetNode)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: distCSIHealCooldown, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: cand.targetNode, Heals: &c.Heals, Key: healKey, Cooldown: distCSIHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return
@@ -528,10 +532,26 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 	}
 }
 
+func distCSITrustedNamespace(ns string) bool {
+	switch ns {
+	case "rook-ceph", "ceph-csi", "kube-system", "storage-system", "csi-system", "rook-ceph-external", "openshift-storage":
+		return true
+	default:
+		return false
+	}
+}
+
 func distCSIFindRBDPluginOnNode(pods []corev1.Pod, nodeName string) *corev1.Pod {
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || p.Spec.NodeName != nodeName {
+			continue
+		}
+		if !distCSITrustedNamespace(p.Namespace) {
+			continue
+		}
+		ctrl := metav1.GetControllerOf(p)
+		if ctrl == nil || ctrl.Kind != "DaemonSet" {
 			continue
 		}
 		if strings.HasPrefix(p.Name, "csi-rbdplugin") && !strings.Contains(p.Name, "provisioner") {

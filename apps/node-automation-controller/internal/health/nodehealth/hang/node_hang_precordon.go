@@ -40,6 +40,13 @@ type nodeHangCheck struct {
 	overloadEvictEnabled bool
 	// overloadShedCooldown enforces the 10m per-node shedding cooldown.
 	overloadShedCooldown state.CooldownSet
+
+	// numaTaintEnabled gates opt-in short-lived PreferNoSchedule tainting
+	// for NUMA TopologyAffinityError bursts (NODE_AUTOMATION_NUMA_TOPOLOGY_TAINT_ENABLED).
+	numaTaintEnabled  bool
+	numaTaintCooldown state.CooldownSet
+	numaEventCooldown state.CooldownSet
+	numaEmitted       state.GaugeLedger[string]
 }
 
 // NewNodeHangCheck builds the node-hang-precordon watchdog — resolves
@@ -49,6 +56,7 @@ func NewNodeHangCheck(d *probefw.Deps) probefw.Check {
 	return &nodeHangCheck{
 		Deps:                 d,
 		overloadEvictEnabled: envx.Gate("NODE_OVERLOADED_EVICT_ENABLED", true),
+		numaTaintEnabled:     envx.Gate(numaTopologyTaintEnv, false),
 	}
 }
 
@@ -494,13 +502,23 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	p.clearStaleStamps(ctx, log, staleStamp, nodes)
 	p.cordonLatched(ctx, log, &rep, nodes, workers, cordoned, now)
 	p.shedOverloadedNodes(ctx, log, nodes, now)
+	numaWhy := p.reconcileNUMATopologyTaints(ctx, log, nodes, now)
 	// Complete sweep — retire cordon/uncordon series whose node has
 	// now missed two consecutive censuses.
 	p.hangCounters.Reconcile(present, func(lv ...string) bool {
 		nodeHangCordonsTotal.DeleteLabelValues(lv[0])
 		return nodeHangUncordonsTotal.DeleteLabelValues(lv[0])
 	})
-	return rep.Verdict("nodes hanging with a pre-reboot latch: ", ", ")
+	res := rep.Verdict("nodes hanging with a pre-reboot latch: ", ", ")
+	if numaWhy != "" {
+		res.Pass = false
+		if res.Why == "" {
+			res.Why = numaWhy
+		} else {
+			res.Why = res.Why + "; " + numaWhy
+		}
+	}
+	return res
 }
 
 // uncordonCleared lifts the cordon this check stamped on nodes
