@@ -21,14 +21,25 @@ func isNodeDepsStagingDir(name string) bool {
 	return strings.Contains(name, ".tmp-") ||
 		strings.Contains(name, ".oci-") ||
 		strings.Contains(name, ".old.") ||
-		strings.HasPrefix(name, ".oci-work-")
+		strings.HasPrefix(name, ".oci-work-") ||
+		strings.Contains(name, ".cas-work-") ||
+		strings.Contains(name, ".cas-restore-")
 }
 
-// isNodeDepsSnapshotDir excludes dot-dirs and staging dirs from
-// top-level cap eviction (both from being deleted and from counting
-// as the protected newest snapshot).
+// isNodeDepsReservedDir reports whether a depth-1 directory under
+// node-deps is a permanent CAS store (manifests/ or overlays/) whose
+// parent directory must never be deleted as a snapshot or age-pruned dir.
+func isNodeDepsReservedDir(name string) bool {
+	return name == "manifests" || name == "overlays"
+}
+
+// isNodeDepsSnapshotDir excludes dot-dirs, staging dirs, and CAS
+// reserved dirs (manifests, overlays) from top-level cap eviction
+// (both from being deleted and from counting as the protected newest snapshot).
 func isNodeDepsSnapshotDir(name string) bool {
-	return !strings.HasPrefix(name, ".") && !isNodeDepsStagingDir(name)
+	return !strings.HasPrefix(name, ".") &&
+		!isNodeDepsStagingDir(name) &&
+		!isNodeDepsReservedDir(name)
 }
 
 // isNodeDepsLockFile reports whether a depth-1 regular file under
@@ -124,6 +135,9 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
+		if isNodeDepsReservedDir(name) {
+			continue
+		}
 		if now.Sub(info.ModTime()) > cfg.NodeDepsDirMaxAge {
 			if err := removeTreeRoot(dirRoot, name); err == nil {
 				log.Info("node-deps: aged cksum dir removed", "entry", name)
@@ -143,6 +157,14 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 		log.Warn("node-deps: lock/tmp removals failed",
 			"files", lockFailed, "error", lockErr)
 	}
+
+	// Prune individual files inside permanent CAS subdirectories
+	// (manifests: 256->128 MiB, overlays: 1 GiB->512 MiB) without ever
+	// removing the parent directories themselves.
+	_, _ = p.pruneAndCapBucketFilesRoot(ctx, dirRoot, "manifests",
+		cfg.NodeDepsDirMaxAge, cfg.NodeDepsManifestsHighMark, cfg.NodeDepsManifestsLowMark, log)
+	_, _ = p.pruneAndCapBucketFilesRoot(ctx, dirRoot, "overlays",
+		cfg.NodeDepsDirMaxAge, cfg.NodeDepsOverlaysHighMark, cfg.NodeDepsOverlaysLowMark, log)
 
 	if snapshotDirs >= 2 {
 		rem := p.capFilteredTopLevelDirsRoot(ctx, dirRoot, "node-deps",

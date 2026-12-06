@@ -94,13 +94,16 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		}
 	}
 
+	maxWorkdirGiB := j.maxWorkdirGiB()
 	log.Info("=== stats ===",
 		"pod", podName, "node", strOr(s.node, "?"),
 		"nodefsUsedGiB", intOr(s.usedGiB, s.nodefsOK),
 		"nodefsCapGiB", intOr(s.capGiB, s.nodefsOK),
 		"nodefsPct", intOr(s.pct, s.nodefsOK),
 		"workdirGiB", intOr(s.workdirGiB, s.workdirOK),
-		"workdirCapGiB", cjMaxWorkdirGiB)
+		"workdirCapGiB", maxWorkdirGiB)
+
+	j.warnIfCombinedWorkdirHigh(ctx, podName, s, log)
 
 	// Keep the cache only when we KNOW workdir <= cap AND either nodefs
 	// has headroom (< 75%) OR Concourse reclaimable baggageclaim is too
@@ -108,7 +111,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	// nodefs up; over-cap, pressure+reclaimable, or unreadable stats all
 	// wipe (fail-open).
 	if s.workdirOK && s.nodefsOK &&
-		s.workdirGiB <= cjMaxWorkdirGiB &&
+		s.workdirGiB <= maxWorkdirGiB &&
 		(s.pct < cjMinNodefsPct || s.workdirGiB < cjMinReclaimableGiB) {
 		// concourse-worker-stall — a steady-state (Ready >= 15m) worker can still be
 		// dead: the TSA records it `stalled`, or Garden hit
@@ -124,7 +127,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		} else {
 			log.Info("SKIP: under caps — keep cache",
 				"pod", podName, "workdirGiB", s.workdirGiB,
-				"workdirCapGiB", cjMaxWorkdirGiB,
+				"workdirCapGiB", maxWorkdirGiB,
 				"nodefsPct", s.pct, "nodefsMinPct", cjMinNodefsPct,
 				"minReclaimableGiB", cjMinReclaimableGiB)
 			return false, nil
@@ -256,6 +259,36 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			"workdirGiB", wd)
 	}
 	return true, nil
+}
+
+func (j *concourseWorkdirJanitor) warnIfCombinedWorkdirHigh(ctx context.Context, podName string, s cjStats, log logr.Logger) {
+	if j.prom == nil || s.node == "" || !s.workdirOK {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+	defer cancel()
+	scBytes, ok, err := j.prom.SharedCacheBytes(pctx, s.node)
+	if err != nil {
+		log.V(1).Info("concourse shared_cache Prometheus query failed — skipping combined workdir warning",
+			"pod", podName, "node", s.node, "error", err)
+		return
+	}
+	if !ok || scBytes < 0 {
+		return
+	}
+	bcBytes := s.bcBytes
+	if !s.fromProm {
+		bcBytes = s.workdirGiB * gib
+	}
+	if scBytes+bcBytes > cjCombinedWarnGiB*gib {
+		log.Info("WARN: total concourse workdir (shared+baggageclaim) exceeds 85GiB",
+			"pod", podName,
+			"node", s.node,
+			"sharedCacheGiB", scBytes/gib,
+			"baggageclaimGiB", bcBytes/gib,
+			"totalGiB", (scBytes+bcBytes)/gib,
+			"warnThresholdGiB", cjCombinedWarnGiB)
+	}
 }
 
 func (j *concourseWorkdirJanitor) trashDraining(ctx context.Context, node string, log logr.Logger) bool {

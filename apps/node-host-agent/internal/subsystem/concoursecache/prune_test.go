@@ -712,9 +712,11 @@ func TestGoBuildLateAgeFreedSkipsRedundantSizeTrim(t *testing.T) {
 		c.GoBuildHighMark = int64(survivingWant) + 1024
 		c.GoBuildLowMark = 1
 	})
-	gotSz, ok := p.pruneGoBuildDirRoot(context.Background(), dirRoot, "go-build", p.cfg, logger())
+	walked := map[string]uint64{}
+	p.pruneGoBuildRoot(context.Background(), scRoot, p.cfg, walked, logger())
+	gotSz, ok := walked["go-build"]
 	if !ok {
-		t.Fatal("pruneGoBuildDirRoot returned ok=false")
+		t.Fatal("pruneGoBuildRoot did not record go-build size")
 	}
 	ccMissing(t, expired)
 	ccPresent(t, live)

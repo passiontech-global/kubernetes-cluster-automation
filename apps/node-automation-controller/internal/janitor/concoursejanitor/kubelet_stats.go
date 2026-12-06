@@ -36,6 +36,7 @@ type cjStats struct {
 	pct        int64
 	nodefsOK   bool
 	workdirGiB int64
+	bcBytes    int64
 	workdirOK  bool
 	fromProm   bool
 }
@@ -116,6 +117,7 @@ func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *cor
 			if bcBytes < 0 {
 				bcBytes = 0
 			}
+			s.bcBytes = bcBytes
 			s.workdirGiB = bcBytes / gib
 			s.workdirOK = true
 			s.fromProm = true

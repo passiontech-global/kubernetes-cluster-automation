@@ -109,6 +109,7 @@ Parsing rules (`libs/hostkit/envx` — the strict `Getenv*`/`Gate` family):
 | Env var | Module | Default | Notes |
 |---|---|---|---|
 | `CONCOURSE_JANITOR_ENABLED` | concourse-workdir-janitor | opt-in (`"true"`) | Registration gate — cleans Concourse worker work-dir cruft. |
+| `CONCOURSE_JANITOR_MAX_WORKDIR_GIB` | concourse-workdir-janitor | `65` | Baggageclaim work-dir GiB ceiling before replacing a worker pod (`shared_cache_bytes` is never counted toward pod deletion). |
 | `VOLUMEATTACHMENT_CLEANER_ENABLED` | volumeattachment-cleaner | on unless `"false"` | Registration gate — deletes orphaned VolumeAttachments. |
 | `ZOMBIE_SIDECAR_REAPER_ENABLED` | zombie-sidecar-reaper | on unless `"false"` | Registration gate — kills sidecars outliving their main container. |
 | `ORPHAN_ENDPOINTSLICE_CLEANER_ENABLED` | orphan-endpointslice-cleaner | on unless `"false"` | Registration gate — prunes EndpointSlices with no owning Service/endpoints. |
