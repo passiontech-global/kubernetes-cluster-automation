@@ -32,6 +32,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // fluxKustomizationHealthCheck is the flux-stuck Flux Kustomization
@@ -48,6 +49,13 @@ type fluxKustomizationHealthCheck struct {
 	// source-side nudge — keyed per source object, since one source
 	// artifact failure fans out to every consumer Kustomization.
 	sourceNudgeHealed state.CooldownSet
+	// sourceLockHealEnabled gates default-ON rolling bounce of emptyDir-backed
+	// Flux source-controller pods on sustained GitRepository .git/index.lock.
+	sourceLockHealEnabled bool
+	sourceLockFirstSeen   state.FirstSeenLedger
+	sourceLockCooldown    state.CooldownSet
+	sourceLockEmitted     state.GaugeLedger[string]
+	sourceLockEventCool   state.CooldownSet
 	// emitted is the emitted-gauge ledger — a tuple that stops being
 	// reported gets DeleteLabelValues'd rather than leaking a stale 1.
 	emitted state.GaugeLedger[string]
@@ -57,7 +65,10 @@ type fluxKustomizationHealthCheck struct {
 // state is the cooldown/gauge ledgers (zero value usable); the
 // maintenance verdict rides the shared Deps memo.
 func NewFluxKustomizationHealthCheck(d *probefw.Deps) probefw.Check {
-	return &fluxKustomizationHealthCheck{Deps: d}
+	return &fluxKustomizationHealthCheck{
+		Deps:                  d,
+		sourceLockHealEnabled: envx.Gate(fluxSourceLockHealEnv, true),
+	}
 }
 
 const (
@@ -140,12 +151,16 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 	kusts, err := p.AllUnstructured(ctx, fluxKustomizationGVR)
 	switch {
 	case kube.IsCRDAbsent(err):
-		// CRD absent — Flux not installed. The sweep IS complete
-		// (nothing can exist), so the emitted ledger still closes
-		// out: tuples flagged while the CRD existed are dead series
-		// now and must be DeleteLabelValues'd, not leaked.
-		return rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
+		// CRD absent — Flux Kustomizations not installed, though GitRepository
+		// CRD might still exist independently.
+		kustRes := rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
 			"flux kustomizations stuck: ", ", ")
+		lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now)
+		if lockWhy != "" {
+			kustRes.Pass = false
+			kustRes.Why = lockWhy
+		}
+		return kustRes
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list kustomizations: %w", err)}
 	}
@@ -174,6 +189,15 @@ func (p *fluxKustomizationHealthCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("%s/%s(%s)", ns, name, reason))
 		p.maybeNudgeKustomization(ctx, log, kust, reason, now)
 	}
-	return rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
+	res := rep.Result(&p.emitted, fluxKustomizationStuckGauge.DeleteLabelValues,
 		"flux kustomizations stuck: ", ", ")
+	if lockWhy := p.reconcileFluxGitRepoIndexLock(ctx, log, now); lockWhy != "" {
+		res.Pass = false
+		if res.Why == "" {
+			res.Why = lockWhy
+		} else {
+			res.Why = res.Why + "; " + lockWhy
+		}
+	}
+	return res
 }

@@ -122,7 +122,8 @@ type crossplaneCascadeFinding struct {
 type crossplaneResilienceGuardCheck struct {
 	*probefw.Deps
 
-	pauseEnabled bool
+	pauseEnabled          bool
+	crdBudgetPauseEnabled bool
 
 	// managedGVRsFn is an optional test seam overriding CRD-based discovery of
 	// Managed CR GVRs.
@@ -135,17 +136,19 @@ type crossplaneResilienceGuardCheck struct {
 	firstSeen      state.FirstSeenLedger
 	massDeleteEmit state.GaugeLedger[string]
 	providerEmit   state.GaugeLedger[string]
+	crdBudgetEmit  state.GaugeLedger[string]
 	pauseCooldown  state.CooldownSet
 	eventCooldown  state.CooldownSet
 }
 
 // NewCrossplaneResilienceGuardCheck constructs the crossplane-resilience-guard
-// check, resolving NODE_AUTOMATION_CROSSPLANE_PAUSE_ENABLED (default true) once
-// at construction.
+// check, resolving NODE_AUTOMATION_CROSSPLANE_PAUSE_ENABLED (default true) and
+// NODE_AUTOMATION_CROSSPLANE_CRD_BUDGET_PAUSE_ENABLED (default false) once at construction.
 func NewCrossplaneResilienceGuardCheck(d *probefw.Deps) probefw.Check {
 	return &crossplaneResilienceGuardCheck{
-		Deps:         d,
-		pauseEnabled: envx.Gate(crossplanePauseEnv, true),
+		Deps:                  d,
+		pauseEnabled:          envx.Gate(crossplanePauseEnv, true),
+		crdBudgetPauseEnabled: envx.Gate(crossplaneCRDBudgetPauseEnv, false),
 		managedCadence: probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameCrossplaneResilienceGuard,
@@ -289,6 +292,9 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	// Default-ON safe heal: bounce at most 1 wedged controller-owned provider pod.
 	c.reconcileProviderPods(ctx, log, now, providerNames, degradedProviders, holdBreakerProviders, mrAllFailed, revToProvider)
+
+	// Opt-in G5 CRD/OpenAPI pre-OOM budget check & Crossplane rollout pause.
+	c.reconcileCrossplaneCRDBudget(ctx, log, now, providers, &summaryRep, em)
 
 	massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 	provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)

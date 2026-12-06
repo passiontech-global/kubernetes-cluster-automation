@@ -35,6 +35,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -83,17 +84,24 @@ func init() {
 type autoscalerPostureCheck struct {
 	*probefw.Deps
 
+	vpaConflictDisableEnabled bool
+
 	conflictEmitted      state.GaugeLedger[string]
 	quotaEmitted         state.GaugeLedger[string]
 	gitopsEmitted        state.GaugeLedger[string]
 	vpaUnschedEmitted    state.GaugeLedger[string]
+	flapConflictEmitted  state.GaugeLedger[string]
+	vpaDisableCooldown   state.CooldownSet
 	gitopsClampFirstSeen state.FirstSeenLedger
 	eventCooldown        state.CooldownSet
 }
 
 // NewAutoscalerQuotaPostureGuardCheck constructs the autoscaler-quota-posture-guard check.
 func NewAutoscalerQuotaPostureGuardCheck(d *probefw.Deps) probefw.Check {
-	return &autoscalerPostureCheck{Deps: d}
+	return &autoscalerPostureCheck{
+		Deps:                      d,
+		vpaConflictDisableEnabled: envx.Gate(autoscalerVPAConflictDisableEnv, false),
+	}
 }
 
 type autoscalerPostureTargetKey struct {
@@ -123,17 +131,19 @@ func (c *autoscalerPostureCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, autoscalerPostureEventCooldown)
 
-	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, summaryRep probefw.SweepReport
+	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, flapConflictRep, summaryRep probefw.SweepReport
 
 	c.autoscalerPostureAuditConflicts(ctx, log, now, &conflictRep, &summaryRep)
 	c.autoscalerPostureAuditQuotas(ctx, log, now, &quotaRep, &summaryRep)
 	c.autoscalerPostureAuditGitOpsConflicts(ctx, log, now, &gitopsRep, &summaryRep)
 	c.autoscalerPostureAuditVPAUnschedulable(ctx, log, now, &vpaUnschedRep, &summaryRep)
+	c.autoscalerPostureHealFlappingConflicts(ctx, log, now, &flapConflictRep, &summaryRep)
 
 	conflictRep.Close(&c.conflictEmitted, autoscalerPostureConflictGauge.DeleteLabelValues)
 	quotaRep.Close(&c.quotaEmitted, autoscalerPostureQuotaNoLimitRangeGauge.DeleteLabelValues)
 	gitopsRep.Close(&c.gitopsEmitted, autoscalerPostureGitOpsConflictGauge.DeleteLabelValues)
 	vpaUnschedRep.Close(&c.vpaUnschedEmitted, autoscalerPostureVPAUnschedGauge.DeleteLabelValues)
+	flapConflictRep.Close(&c.flapConflictEmitted, autoscalerPostureFlapConflictGauge.DeleteLabelValues)
 	return summaryRep.Verdict("autoscaler/quota posture issues: ", ", ")
 }
 

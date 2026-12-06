@@ -1,0 +1,353 @@
+package gitops
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+func gitRepoWithLock(ns, name, msg string, transAt time.Time) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "source.toolkit.fluxcd.io/v1",
+		"kind":       "GitRepository",
+		"metadata":   map[string]any{"namespace": ns, "name": name, "uid": "uid-gr-" + name},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":               "Ready",
+				"status":             "False",
+				"reason":             "GitOperationFailed",
+				"message":            msg,
+				"lastTransitionTime": transAt.UTC().Format(time.RFC3339),
+			}},
+		},
+	}}
+}
+
+func sourceControllerPod(name string, ready, withPVC bool) *corev1.Pod {
+	ctrl := true
+	condStatus := corev1.ConditionFalse
+	if ready {
+		condStatus = corev1.ConditionTrue
+	}
+	vols := []corev1.Volume{{
+		Name:         "data",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}}
+	if withPVC {
+		vols = []corev1.Volume{{
+			Name: "data",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "source-controller-data"},
+			},
+		}}
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "flux-system",
+			Name:      name,
+			UID:       types.UID("uid-" + name),
+			Labels:    map[string]string{"app": "source-controller"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "source-controller-rs",
+				UID:        "owner-source-ctrl",
+				Controller: &ctrl,
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "w1",
+			Volumes:  vols,
+			Containers: []corev1.Container{{
+				Name:         "manager",
+				VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: condStatus}},
+		},
+	}
+}
+
+func countPodEvictions(cs *fake.Clientset) []string {
+	var out []string
+	for _, a := range cs.Actions() {
+		if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
+			ev := a.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			out = append(out, ev.Namespace+"/"+ev.Name)
+		}
+	}
+	return out
+}
+
+func TestFluxGitRepositoryIndexLockHandling(t *testing.T) {
+	fluxSourceLockStaleGauge.Reset()
+	t.Cleanup(fluxSourceLockStaleGauge.Reset)
+	now := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+
+	t.Run("<10m index.lock is no-op", func(t *testing.T) {
+		fluxSourceLockStaleGauge.Reset()
+		gr := gitRepoWithLock("flux-system", "infra", "failed to acquire .git/index.lock", now.Add(-5*time.Minute))
+		p1 := sourceControllerPod("source-controller-0", true, false)
+		p2 := sourceControllerPod("source-controller-1", true, false)
+		cs := fake.NewSimpleClientset(p1, p2)
+		dyn := probetest.OpDyn(gr)
+		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn)).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected PASS when index.lock <10m, got %+v", res)
+		}
+		if evs := countPodEvictions(cs); len(evs) != 0 {
+			t.Fatalf("expected 0 evictions for <10m index.lock, got %v", evs)
+		}
+	})
+
+	t.Run(">=10m emptyDir bounces 1 pod when ReadySiblings>=1, blocked when 0 siblings", func(t *testing.T) {
+		fluxSourceLockStaleGauge.Reset()
+		gr := gitRepoWithLock("flux-system", "infra", "cannot lock '.git/index.lock': File exists", now.Add(-12*time.Minute))
+		p1 := sourceControllerPod("source-controller-0", true, false)
+		p2 := sourceControllerPod("source-controller-1", true, false)
+		cs := fake.NewSimpleClientset(p1, p2)
+		dyn := probetest.OpDyn(gr)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(5, time.Hour)
+		d.Policy = pol
+		chk := NewFluxKustomizationHealthCheck(d).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL verdict for stale index.lock, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_flux_source_git_lock_stale", map[string]string{
+			"namespace": "flux-system", "name": "infra", "backing": "emptydir",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected stale git lock gauge=1 (emptydir), got %v", m)
+		}
+		if evs := countPodEvictions(cs); len(evs) != 1 || evs[0] != "flux-system/source-controller-0" {
+			t.Fatalf("expected exactly 1 source-controller eviction, got %v", evs)
+		}
+
+		// 0 Ready siblings -> blocked.
+		fluxSourceLockStaleGauge.Reset()
+		sole := sourceControllerPod("source-controller-0", true, false)
+		csSole := fake.NewSimpleClientset(sole)
+		dynSole := probetest.OpDyn(gr)
+		chkSole := NewFluxKustomizationHealthCheck(probetest.NewDeps(csSole, dynSole)).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chkSole.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkSole.Deps, chkSole)
+		if evs := countPodEvictions(csSole); len(evs) != 0 {
+			t.Fatalf("0 Ready siblings must block bounce, got %v", evs)
+		}
+	})
+
+	t.Run(">=10m PVC-backed skips bounce and escalates PVC path to holmesgpt-bridge", func(t *testing.T) {
+		fluxSourceLockStaleGauge.Reset()
+		var mu sync.Mutex
+		var escalations []heal.EscalationEvent
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+			var ev heal.EscalationEvent
+			if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+				mu.Lock()
+				escalations = append(escalations, ev)
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer srv.Close()
+
+		gr := gitRepoWithLock("flux-system", "infra", "stale .git/index.lock", now.Add(-15*time.Minute))
+		p1 := sourceControllerPod("source-controller-0", true, true)
+		p2 := sourceControllerPod("source-controller-1", true, true)
+		cs := fake.NewSimpleClientset(p1, p2)
+		dyn := probetest.OpDyn(gr)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
+		d.Policy = pol
+		chk := NewFluxKustomizationHealthCheck(d).(*fluxKustomizationHealthCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL verdict, got %+v", res)
+		}
+		if evs := countPodEvictions(cs); len(evs) != 0 {
+			t.Fatalf("PVC-backed source-controller must NOT bounce blindly, got %v", evs)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			nEsc := len(escalations)
+			mu.Unlock()
+			if nEsc >= 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(escalations) == 0 || !strings.Contains(escalations[0].EvidenceSummary, "pvc=source-controller-data") || !strings.Contains(escalations[0].EvidenceSummary, "path=/data") {
+			t.Fatalf("expected escalation with exact PVC and mount path, got %+v", escalations)
+		}
+	})
+}
+
+func testArgoStuckApp(ns, name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"namespace": ns, "name": name},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":    "ComparisonError",
+				"message": "rpc error: ephemeral-storage /tmp full",
+			}},
+		},
+	}}
+}
+
+func testArgoRepoPod(name string, phase corev1.PodPhase, ready bool, reason, msg string, age time.Duration, now time.Time) *corev1.Pod {
+	ctrl := true
+	condStatus := corev1.ConditionFalse
+	if ready {
+		condStatus = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "argocd",
+			Name:              name,
+			UID:               types.UID("uid-" + name),
+			CreationTimestamp: metav1.NewTime(now.Add(-age)),
+			Labels:            map[string]string{"app.kubernetes.io/name": "argocd-repo-server"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "argocd-repo-server-rs",
+				UID:        "owner-argo-repo",
+				Controller: &ctrl,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "w1"},
+		Status: corev1.PodStatus{
+			Phase:      phase,
+			Reason:     reason,
+			Message:    msg,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: condStatus}},
+		},
+	}
+}
+
+func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
+	argoCDRepoServerEphemeralGauge.Reset()
+	t.Cleanup(argoCDRepoServerEphemeralGauge.Reset)
+	now := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+
+	t.Run("ReadySiblings >=1 bounces 1 live pod and deletes evicted tombstone", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		app := testArgoStuckApp("argocd", "web")
+		evictedPod := testArgoRepoPod("argocd-repo-server-evicted", corev1.PodFailed, false, "Evicted",
+			"Pod ephemeral local storage usage exceeds the total limit of containers 1Gi", 10*time.Minute, now)
+		liveOld := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+		liveNew := testArgoRepoPod("argocd-repo-server-1", corev1.PodRunning, true, "", "", 30*time.Minute, now)
+
+		cs := fake.NewSimpleClientset(evictedPod, liveOld, liveNew)
+		dyn := probetest.OpDyn(app)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(5, time.Hour)
+		pol.ConfigureTargetBreaker(3, time.Hour)
+		d.Policy = pol
+		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL verdict, got %+v", res)
+		}
+		if evs := countPodEvictions(cs); len(evs) != 1 || evs[0] != "argocd/argocd-repo-server-0" {
+			t.Fatalf("expected rolling bounce of oldest live repo-server pod, got %v", evs)
+		}
+		if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-evicted", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected evicted repo-server tombstone pod to be cleaned up")
+		}
+	})
+
+	t.Run("0 Ready siblings blocks bounce", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		app := testArgoStuckApp("argocd", "web")
+		evictedPod := testArgoRepoPod("argocd-repo-server-evicted", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		soleLive := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+
+		cs := fake.NewSimpleClientset(evictedPod, soleLive)
+		dyn := probetest.OpDyn(app)
+		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn)).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chk.Deps, now)
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if evs := countPodEvictions(cs); len(evs) != 0 {
+			t.Fatalf("0 Ready siblings must block bounce, got %v", evs)
+		}
+	})
+
+	t.Run("respects TargetBreaker and d.Maintenance hold", func(t *testing.T) {
+		argoCDRepoServerEphemeralGauge.Reset()
+		app := testArgoStuckApp("argocd", "web")
+		evictedPod := testArgoRepoPod("argocd-repo-server-evicted", corev1.PodFailed, false, "Evicted", "ephemeral-storage exceeded", 10*time.Minute, now)
+		live0 := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
+		live1 := testArgoRepoPod("argocd-repo-server-1", corev1.PodRunning, true, "", "", 30*time.Minute, now)
+
+		// Maintenance hold via kured lock.
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "kube-system",
+				Name:        "kured",
+				Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":""}`},
+			},
+		}
+		csMaint := fake.NewSimpleClientset(evictedPod, live0, live1, kuredDS)
+		chkMaint := NewArgoCDAppStuckCheck(probetest.NewDeps(csMaint, probetest.OpDyn(app))).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chkMaint.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
+		if evs := countPodEvictions(csMaint); len(evs) != 0 {
+			t.Fatalf("maintenance lock must block bounce, got %v", evs)
+		}
+
+		// TargetBreaker tripped blocks bounce.
+		csBrk := fake.NewSimpleClientset(evictedPod, live0, live1)
+		dBrk := probetest.NewDeps(csBrk, probetest.OpDyn(app))
+		polBrk := heal.NewPolicy()
+		polBrk.ConfigureBudget(10, time.Hour)
+		polBrk.ConfigureTargetBreaker(1, time.Hour)
+		_, _ = polBrk.TryAcquireTarget(CheckNameArgoCDAppStuck, "argocd/argocd-repo-server-rs", now)
+		dBrk.Policy = polBrk
+		chkBrk := NewArgoCDAppStuckCheck(dBrk).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(chkBrk.Deps, now)
+		_ = probetest.Drive(t, t.Context(), chkBrk.Deps, chkBrk)
+		if evs := countPodEvictions(csBrk); len(evs) != 0 {
+			t.Fatalf("open TargetBreaker must block bounce, got %v", evs)
+		}
+	})
+}
