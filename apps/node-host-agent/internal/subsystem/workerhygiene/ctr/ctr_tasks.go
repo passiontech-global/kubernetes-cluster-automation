@@ -273,7 +273,7 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				pid))
 			continue
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"cleanup: ctr-tasks orphan shim kill pid=%d held — cluster maintenance in progress",
 				pid))
@@ -309,7 +309,7 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.Actions.WithLabelValues(wdeps.CheckCtrTasks, "shim_kill").Inc()
 	}
 	taskReadErr := c.cleanupWedgedTasksAndSandboxes(
-		ctx, entries, pids, liveDirs, sbDirs, shimIDs,
+		ctx, e, entries, pids, liveDirs, sbDirs, shimIDs,
 		shimEscalated, killCapHit, shimScanInconclusive,
 	)
 	if shimScanInconclusive || taskReadErr {

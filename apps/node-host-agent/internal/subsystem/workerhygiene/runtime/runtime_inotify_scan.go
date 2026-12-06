@@ -467,7 +467,6 @@ func (c *InotifyPressureCheck) maybeEvictRunaway(ctx context.Context,
 			pod.Namespace, pod.Name, best.share*100, best.axis))
 		return
 	}
-	c.d.StampLocalRemediation(ctx)
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: inotify-pressure-hygiene evicted pod %s/%s - holds %d instances + %d watches (%.0f%% of node %s)",
 		pod.Namespace, pod.Name, best.u.instances, best.u.watches,

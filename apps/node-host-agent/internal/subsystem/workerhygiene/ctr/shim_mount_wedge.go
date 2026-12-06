@@ -189,6 +189,10 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 	}
 
 	inconclusive := false
+	var (
+		fdSnap       wdeps.ProcFDSnapshot
+		fdSnapLoaded bool
+	)
 	var incidents []shimWedgeIncident
 	for _, pid := range pids {
 		if pid <= 1 {
@@ -217,27 +221,19 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 
 		var matched deadPodMount
 		pinned := false
-		fdDir := c.d.Proc.File(pid, "fd")
-		fds, fdErr := os.ReadDir(fdDir)
-		if fdErr != nil {
-			if !procfs.IsGone(fdErr) {
+		if !fdSnapLoaded {
+			fdSnap = c.d.CycleProcFDs(e)
+			fdSnapLoaded = true
+			if !fdSnap.OK || fdSnap.NonGone {
 				inconclusive = true
 			}
-		} else {
-			for _, fd := range fds {
-				target, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
-				if lerr != nil {
-					if !procfs.IsGone(lerr) {
-						inconclusive = true
-					}
-					continue
-				}
-				cleanTarget := filepath.Clean(strings.TrimSuffix(target, " (deleted)"))
-				if dm, ok := matchDeadPodMount(cleanTarget, deadMounts); ok {
-					matched = dm
-					pinned = true
-					break
-				}
+		}
+		for _, fd := range fdSnap.ByPID[pid] {
+			cleanTarget := filepath.Clean(strings.TrimSuffix(fd.Target, " (deleted)"))
+			if dm, ok := matchDeadPodMount(cleanTarget, deadMounts); ok {
+				matched = dm
+				pinned = true
+				break
 			}
 		}
 

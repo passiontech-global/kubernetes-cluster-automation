@@ -66,6 +66,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -265,9 +266,12 @@ func (c *Config) applyDefaults() {
 
 // Prober runs the wedge-detection loop.
 type Prober struct {
-	cfg    Config
-	client *http.Client
-	caKey  string // cache key of the CA bundle p.client was built with
+	cfg Config
+	// clientMu guards client/caKey/caStat/tlsServerName across concurrent
+	// probeClient() calls during parallel probeBackends execution.
+	clientMu sync.Mutex
+	client   *http.Client
+	caKey    string // cache key of the CA bundle p.client was built with
 	// caStat is the fsx.FileStatKey of the CA file p.client was
 	// built with — refreshClient stats before paying caClient's
 	// read+PEM-parse+sha256, which used to run every cycle even when
@@ -283,6 +287,7 @@ type Prober struct {
 	cycleTokenErr    error
 	cycleTokenLoaded bool
 	states           map[string]*backendState
+	gapDiskMu        sync.Mutex
 	gapDisk          map[string]diskFileState // cached last-written apibe-gap-* value per path
 	// eff is the per-cycle effective view of the knobs the guard
 	// conf may carry — refreshGuard() re-derives it from GuardSrc

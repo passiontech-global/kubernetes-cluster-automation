@@ -16,7 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
 // defaultPKIHostPaths are the PKI sources scanned for *.crt/*.pem —
@@ -83,10 +83,10 @@ func (c *Collector) collectSAPubFingerprint(ch chan<- prometheus.Metric) {
 	if _, err := os.Stat(c.cfg.K0sUnitFile); err != nil {
 		return // not a k0s controller → no series
 	}
-	// sa.pub is hashed whole (not parsed): a drifted file must
-	// change the fingerprint even when the drift is a stray byte,
-	// not a different key.
-	sum, err := hostexec.Sha256FileNoCache(filepath.Join(
+	// sa.pub is hashed whole (not parsed), memoized by FD stat key: a
+	// drifted file changes dev/ino/size/mtime_nsec while scrapes skip
+	// repeated reads and hashing.
+	sum, err := procfs.Sha256Cached(&c.pkiHashes, filepath.Join(
 		c.cfg.HostRoot, defaultSAPubHostPath))
 	if err != nil {
 		return
@@ -99,7 +99,7 @@ func (c *Collector) collectFrontProxyCAFingerprint(ch chan<- prometheus.Metric) 
 	if _, err := os.Stat(c.cfg.K0sUnitFile); err != nil {
 		return // not a k0s controller → no series
 	}
-	sum, err := hostexec.Sha256FileNoCache(filepath.Join(
+	sum, err := procfs.Sha256Cached(&c.pkiHashes, filepath.Join(
 		c.cfg.HostRoot, defaultFrontProxyCAHostPath))
 	if err != nil {
 		return

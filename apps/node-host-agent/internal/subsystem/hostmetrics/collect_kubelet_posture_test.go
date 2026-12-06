@@ -120,3 +120,53 @@ func TestKubeletPostureDefaultOnAndEnvDisable(t *testing.T) {
 	}
 	_ = os.ErrNotExist
 }
+
+func TestKubeletConfigYAMLStatCacheHitAndInvalidation(t *testing.T) {
+	cfg, _ := fixture(t)
+	kcfg := filepath.Join(cfg.HostRoot, "run", "k0s", "kubelet", "config.yaml")
+	testutil.WriteFile(t, kcfg, "podPidsLimit: -1\n")
+	info, err := os.Stat(kcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := New(cfg)
+	m1, err := c.readKubeletConfigYAML(kcfg)
+	if err != nil || fmtFloatOrInt(m1["podPidsLimit"]) != -1 {
+		t.Fatalf("initial readKubeletConfigYAML = (%v, %v), want podPidsLimit=-1", m1, err)
+	}
+
+	// Same-inode, same-size, preserved-mtime overwrite -> stat cache hit returns -1.
+	f, err := os.OpenFile(kcfg, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("podPidsLimit: 99\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(kcfg, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := c.readKubeletConfigYAML(kcfg)
+	if err != nil || fmtFloatOrInt(m2["podPidsLimit"]) != -1 {
+		t.Fatalf("expected stat cache hit returning podPidsLimit=-1, got (%v, %v)", m2, err)
+	}
+
+	// Real update changing size & mtime invalidates cache and picks up 4096.
+	testutil.WriteFile(t, kcfg, "podPidsLimit: 4096\n")
+	m3, err := c.readKubeletConfigYAML(kcfg)
+	if err != nil || fmtFloatOrInt(m3["podPidsLimit"]) != 4096 {
+		t.Fatalf("expected cache invalidation returning podPidsLimit=4096, got (%v, %v)", m3, err)
+	}
+}
+
+func fmtFloatOrInt(v any) float64 {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	return 0
+}

@@ -80,7 +80,7 @@ func (c *ScopesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckSysScopes, "ok")
 		return
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"cleanup: systemd-scopes reset-failed held (count=%d) — cluster maintenance in progress", n))
 		c.d.CycleResult(wdeps.CheckSysScopes, "ok")
@@ -211,7 +211,7 @@ func (c *ScopesCheck) reapDeactivating(ctx context.Context,
 		if !c.prevDeact[unit] || containerIDLive(scopeContainerID(unit), live) {
 			continue
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("cleanup: systemd-scopes deactivating reap held — cluster maintenance in progress")
 			return
 		}
@@ -272,7 +272,7 @@ func (c *ScopesCheck) checkAbandoned(ctx context.Context,
 		if containerIDLive(scopeContainerID(unit), live) {
 			continue // still owned by a Running pod — diagnose only
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("cleanup: systemd-scopes abandoned reap held — cluster maintenance in progress")
 			return
 		}

@@ -168,10 +168,12 @@ type Config struct {
 // nebula overlay routing and teardown so tests can swap an in-memory
 // implementation.
 type NebulaNetlink struct {
+	WithSession         func(fn func(*NebulaNetlink) error) error
 	LinkExists          func(name string) (bool, error)
 	Rules               func() ([]netlinkx.Rule, error)
 	RuleAdd             func(rule netlinkx.Rule) error
 	RuleDel             func(rule netlinkx.Rule) error
+	RouteGetVia         func(dst net.IP, mark uint32) (net.IP, error)
 	RouteDelHost        func(dst net.IP, table int) error
 	RouteReplaceDefault func(dev string, src net.IP, table int) error
 	RouteFlushTable     func(table int) error
@@ -245,6 +247,7 @@ func (c *Config) applyDefaults() {
 	if c.ListenAddrsFn == nil {
 		c.ListenAddrsFn = netlinkx.ListenAddrs
 	}
+	customRouteGetVia := c.RouteGetViaFn != nil
 	if c.RouteGetViaFn == nil {
 		switch c.Runner.(type) {
 		case NsenterRunner, DirectRunner:
@@ -257,6 +260,24 @@ func (c *Config) applyDefaults() {
 		switch c.Runner.(type) {
 		case NsenterRunner, DirectRunner:
 			c.NebulaNetlink = &NebulaNetlink{
+				WithSession: func(fn func(*NebulaNetlink) error) error {
+					return netlinkx.WithRouteSession(1, func(s *netlinkx.RouteSession) error {
+						snl := &NebulaNetlink{
+							LinkExists:          s.LinkExists,
+							Rules:               s.RulesV4,
+							RuleAdd:             s.RuleAdd,
+							RuleDel:             s.RuleDel,
+							RouteDelHost:        s.RouteDelHost,
+							RouteReplaceDefault: s.RouteReplaceDefault,
+							RouteFlushTable:     s.RouteFlushTable,
+							RouteTablesForDev:   s.RouteTablesForDev,
+						}
+						if !customRouteGetVia {
+							snl.RouteGetVia = s.RouteGetVia
+						}
+						return fn(snl)
+					})
+				},
 				LinkExists: func(name string) (bool, error) {
 					return netlinkx.LinkExists(1, name)
 				},

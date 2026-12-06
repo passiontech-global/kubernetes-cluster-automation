@@ -6,8 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +13,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -37,45 +34,16 @@ type ExporterConfig struct {
 
 // ExporterConfigFromEnv reads exporter settings from standard env vars.
 func ExporterConfigFromEnv() ExporterConfig {
-	port := strings.TrimSpace(os.Getenv("METRICS_PORT"))
-	if port == "" {
-		port = "9119"
-	}
-	ns := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
-	if ns == "" {
-		ns = defaultNamespace
-	}
-	cm := strings.TrimSpace(os.Getenv("STATUS_CONFIGMAP"))
-	if cm == "" {
-		cm = defaultStatusConfigMap
-	}
-	refresh := 30 * time.Second
-	if raw := strings.TrimSpace(os.Getenv("REFRESH_INTERVAL_SECONDS")); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-			refresh = time.Duration(secs) * time.Second
-		}
-	}
+	env := kubeutil.CMExporterConfigFromEnv("9119", defaultNamespace, defaultStatusConfigMap)
 	return ExporterConfig{
-		ListenAddr:      "0.0.0.0:" + port,
-		Namespace:       ns,
-		StatusConfigMap: cm,
-		RefreshInterval: refresh,
+		ListenAddr:      env.ListenAddr,
+		Namespace:       env.Namespace,
+		StatusConfigMap: env.StatusConfigMap,
+		RefreshInterval: env.RefreshInterval,
 	}
 }
 
-func safeInt64(s string, def int64) int64 {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return def
-	}
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return v
-	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return int64(f)
-	}
-	return def
-}
+func safeInt64(s string, def int64) int64 { return kubeutil.SafeInt64(s, def) }
 
 func parseLabels(lblStr string) map[string]string {
 	out := map[string]string{}
@@ -208,41 +176,35 @@ func FallbackBody(reason string, lastOK map[string]int64) string {
 
 // MetricsHandler maintains a cached ConfigMap snapshot and serves /healthz, /readyz, and /metrics.
 type MetricsHandler struct {
-	cfg    ExporterConfig
 	mu     sync.RWMutex
 	body   string
 	hasCM  bool
 	lastOK map[string]int64
+	base   *kubeutil.CMExporter
 }
 
 // NewMetricsHandler constructs a MetricsHandler.
 func NewMetricsHandler(cfg ExporterConfig) *MetricsHandler {
-	return &MetricsHandler{
-		cfg:    cfg,
+	h := &MetricsHandler{
 		lastOK: map[string]int64{"kine": 0, "etcd": 0, "databasus": 0},
 	}
+	h.base = kubeutil.NewCMExporter(kubeutil.CMExporterConfig{
+		Name:              "dr-verify exporter",
+		DefaultListenAddr: "0.0.0.0:9119",
+		ListenAddr:        cfg.ListenAddr,
+		Namespace:         cfg.Namespace,
+		StatusConfigMap:   cfg.StatusConfigMap,
+		RefreshInterval:   cfg.RefreshInterval,
+		Kube:              cfg.Kube,
+		OnData:            h.Update,
+		Render:            h.render,
+	})
+	return h
 }
 
 // RefreshOnce reads the status ConfigMap and updates the cached body.
 func (h *MetricsHandler) RefreshOnce(ctx context.Context) error {
-	cs := h.cfg.Kube
-	if cs == nil {
-		var err error
-		cs, err = kubeutil.InClusterOrKubeconfigClient(5 * time.Second)
-		if err != nil {
-			return err
-		}
-		h.cfg.Kube = cs
-	}
-	cm, err := kubeutil.GetConfigMap(ctx, cs, h.cfg.Namespace, h.cfg.StatusConfigMap)
-	if err != nil {
-		return err
-	}
-	if cm == nil {
-		return nil
-	}
-	h.Update(cm.Data)
-	return nil
+	return h.base.RefreshOnce(ctx)
 }
 
 // Update renders and caches metrics from data.
@@ -253,65 +215,26 @@ func (h *MetricsHandler) Update(data map[string]string) {
 	h.hasCM = true
 }
 
-// ServeMux returns the HTTP mux for /healthz, /readyz, and /metrics.
-func (h *MetricsHandler) ServeMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	okFn := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("ok\n"))
+func (h *MetricsHandler) render() string {
+	h.mu.RLock()
+	hasCM := h.hasCM
+	body := h.body
+	lastOKCopy := map[string]int64{
+		"kine":      h.lastOK["kine"],
+		"etcd":      h.lastOK["etcd"],
+		"databasus": h.lastOK["databasus"],
 	}
-	mux.HandleFunc("/healthz", okFn)
-	mux.HandleFunc("/readyz", okFn)
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		h.mu.RLock()
-		hasCM := h.hasCM
-		body := h.body
-		lastOKCopy := map[string]int64{
-			"kine":      h.lastOK["kine"],
-			"etcd":      h.lastOK["etcd"],
-			"databasus": h.lastOK["databasus"],
-		}
-		h.mu.RUnlock()
-		if !hasCM {
-			body = FallbackBody("CM chua co / initial refresh pending", lastOKCopy)
-		}
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		_, _ = w.Write([]byte(body))
-	})
-	return mux
+	h.mu.RUnlock()
+	if !hasCM {
+		return FallbackBody("CM chua co / initial refresh pending", lastOKCopy)
+	}
+	return body
 }
+
+// ServeMux returns the HTTP mux for /healthz, /readyz, and /metrics.
+func (h *MetricsHandler) ServeMux() *http.ServeMux { return h.base.ServeMux() }
 
 // RunExporter starts the HTTP metrics server and refreshes until ctx is cancelled.
 func RunExporter(ctx context.Context, cfg ExporterConfig) error {
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = "0.0.0.0:9119"
-	}
-	if cfg.RefreshInterval <= 0 {
-		cfg.RefreshInterval = 30 * time.Second
-	}
-	h := NewMetricsHandler(cfg)
-	_ = h.RefreshOnce(ctx)
-
-	srv, err := httpx.New(cfg.ListenAddr, h.ServeMux(), httpx.Opts{})
-	if err != nil {
-		return fmt.Errorf("dr-verify exporter listen %s: %w", cfg.ListenAddr, err)
-	}
-	serveCh := srv.Serve()
-
-	ticker := time.NewTicker(cfg.RefreshInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			sctx, cancel := context.WithTimeout(context.Background(), httpx.DefaultShutdownBudget)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-			return nil
-		case err := <-serveCh:
-			return err
-		case <-ticker.C:
-			_ = h.RefreshOnce(ctx)
-		}
-	}
+	return NewMetricsHandler(cfg).base.Run(ctx)
 }

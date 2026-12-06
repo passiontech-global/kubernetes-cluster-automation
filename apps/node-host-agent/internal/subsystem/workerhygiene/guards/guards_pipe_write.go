@@ -90,8 +90,8 @@ func (c *PipeWriteCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		// TASK_INTERRUPTIBLE is the frozen writer's state — a
 		// full pipe parks write(2) on an interruptible wait, so
 		// state "D" (the DstateCheck signal) never appears.
-		// Cheap snapshot checks first: the cgroup read below runs
-		// only for pids already parked in pipe_write.
+		// Filter pod cgroups BEFORE reading /proc/<pid>/wchan so
+		// host/system state-S processes never trigger kernel wchan walks.
 		st, ok := statFor(e, c.d, pid)
 		if !ok || !st.HasComm {
 			if statNonENOENT(c.d, pid) {
@@ -102,14 +102,6 @@ func (c *PipeWriteCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if st.Fields[0] != "S" {
 			continue
 		}
-		wchan, wchanErr := procWchanChecked(c.d, pid)
-		if wchanErr {
-			markUnreadable(pid)
-			continue
-		}
-		if wchan != "pipe_write" {
-			continue
-		}
 		uid, cgroupErr := podUIDForPIDChecked(c.d, pid)
 		if cgroupErr {
 			markUnreadable(pid)
@@ -117,6 +109,14 @@ func (c *PipeWriteCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		if uid == "unknown" {
 			continue // host process, shim, kubelet — outside pod cgroups
+		}
+		wchan, wchanErr := procWchanChecked(c.d, pid)
+		if wchanErr {
+			markUnreadable(pid)
+			continue
+		}
+		if wchan != "pipe_write" {
+			continue
 		}
 		key := pipeWriteKey{uid: uid, pid: pid, start: procStartTime(st, ok)}
 		blocked[key] = true

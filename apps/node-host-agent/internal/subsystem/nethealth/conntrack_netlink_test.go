@@ -191,7 +191,7 @@ func TestConntrackNetlink_CanaryFlushModesAndFallback(t *testing.T) {
 
 		table := realisticConntrackTable()
 		var deletedBatches [][]uint32
-		e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return slices.Clone(table), nil
 		}
 		e.n.cfg.conntrackDeleteFn = func(_ int, flows []netlinkx.ConntrackFlow) (int, error) {
@@ -237,7 +237,7 @@ func TestConntrackNetlink_CanaryFlushModesAndFallback(t *testing.T) {
 	t.Run("WD_NETLINK_CONNTRACK=off vetoes env toggle and falls back to conntrack CLI", func(t *testing.T) {
 		e := fixture(t, &watchdogconf.Config{NetlinkConntrack: "off"})
 		e.n.cfg.NetlinkConntrack = true
-		e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return nil, errors.New("netlink must not run when WD_NETLINK_CONNTRACK=off")
 		}
 		e.n.flushStaleUDPConntrack(context.Background(), checkCT)
@@ -248,7 +248,7 @@ func TestConntrackNetlink_CanaryFlushModesAndFallback(t *testing.T) {
 
 	t.Run("unreplied flush skips delete when all flows are ASSURED", func(t *testing.T) {
 		e := fixture(t, &watchdogconf.Config{NetlinkConntrack: "on"})
-		e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return []netlinkx.ConntrackFlow{
 				w7Flow(1, unix.AF_INET, unix.IPPROTO_UDP, netlinkx.IPSConfirmed|netlinkx.IPSSeenReply|netlinkx.IPSAssured,
 					"10.244.1.5", "1.1.1.1", 40001, 53,
@@ -299,7 +299,7 @@ func TestDeadPodUDPConntrackDNAT_NetlinkCanary(t *testing.T) {
 			"10.244.1.30", "10.244.1.5", 5353, 40020),
 	)
 	var deletedIDs []uint32
-	e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+	e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 		return slices.Clone(flows), nil
 	}
 	e.n.cfg.conntrackDeleteFn = func(_ int, batch []netlinkx.ConntrackFlow) (int, error) {
@@ -346,7 +346,7 @@ func TestConntrackNetlink_RatioAndDropSpikeUseNetlinkWhenEnabled(t *testing.T) {
 				"00000000 0        0     0   0       0      0      0           0      0             0    0          0          0          0             0             0\n")
 
 		var deleted []uint32
-		e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return realisticConntrackTable(), nil
 		}
 		e.n.cfg.conntrackDeleteFn = func(_ int, flows []netlinkx.ConntrackFlow) (int, error) {
@@ -382,7 +382,7 @@ func TestConntrackNetlink_RatioAndDropSpikeUseNetlinkWhenEnabled(t *testing.T) {
 		e.n.Cycle(context.Background())
 
 		var deleted []uint32
-		e.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return realisticConntrackTable(), nil
 		}
 		e.n.cfg.conntrackDeleteFn = func(_ int, flows []netlinkx.ConntrackFlow) (int, error) {
@@ -406,7 +406,7 @@ func TestConntrackNetlink_RatioAndDropSpikeUseNetlinkWhenEnabled(t *testing.T) {
 
 		// List failure must skip without metric increment or panic.
 		eErr := fixture(t, &watchdogconf.Config{NetlinkConntrack: "on"})
-		eErr.n.cfg.conntrackListFn = func(int) ([]netlinkx.ConntrackFlow, error) {
+		eErr.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
 			return nil, errors.New("netlink EPERM")
 		}
 		eErr.n.flushStaleUDPConntrackAll(context.Background(), checkCT)
@@ -417,4 +417,82 @@ func TestConntrackNetlink_RatioAndDropSpikeUseNetlinkWhenEnabled(t *testing.T) {
 			t.Fatalf("expected error log on netlink list failure:\n%s", logLines(t, eErr))
 		}
 	})
+}
+
+func TestCheckConntrack_SharesSingleDumpPerCycleAcrossSubChecks(t *testing.T) {
+	e := fixture(t, &watchdogconf.Config{NetlinkConntrack: "on"})
+	e.n.cfg.ConntrackDeadPodUDPFlush = true
+	e.n.cfg.ConntrackStatFile = filepath.Join(filepath.Dir(e.ctcount), "nf_conntrack_stat")
+	e.n.cfg.Client = testutil.FakeKube(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Spec:       corev1.NodeSpec{PodCIDRs: []string{"10.244.0.0/16", "fd00:10:244::/64"}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "live-pod", Namespace: "default"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.10"},
+		},
+	)
+
+	// Cycle 1: baseline stats, ratio=0.95 (high -> unreplied flush + dead-pod DNAT streak=1).
+	testutil.WriteFile(t, e.ctcount, "9500\n")
+	testutil.WriteFile(t, e.ctmax, "10000\n")
+	testutil.WriteFile(t, e.n.cfg.ConntrackStatFile,
+		"entries  searched found new invalid ignore delete delete_list insert insert_failed drop early_drop icmp_error expect_new expect_create expect_delete search_restart\n"+
+			"00000000 0        0     0   0       0      0      0           0      0             0    0          0          0          0             0             0\n")
+
+	var listCalls int
+	var gotFilters []netlinkx.ConntrackFilter
+	var deletedIDs []uint32
+	e.n.cfg.conntrackListFn = func(_ int, filter netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
+		listCalls++
+		gotFilters = append(gotFilters, filter)
+		return realisticConntrackTable(), nil
+	}
+	e.n.cfg.conntrackDeleteFn = func(_ int, flows []netlinkx.ConntrackFlow) (int, error) {
+		for _, f := range flows {
+			deletedIDs = append(deletedIDs, f.ID)
+		}
+		return len(flows), nil
+	}
+
+	e.n.checkConntrack(context.Background())
+	if listCalls != 1 {
+		t.Fatalf("cycle 1 conntrackListFn calls = %d, want 1", listCalls)
+	}
+	if gotFilters[0] != (netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP}) {
+		t.Fatalf("cycle 1 filter = %+v, want {Proto: UDP}", gotFilters[0])
+	}
+	slices.Sort(deletedIDs)
+	if !slices.Equal(deletedIDs, []uint32{2, 5, 6}) {
+		t.Fatalf("cycle 1 deleted = %v, want [2 5 6]", deletedIDs)
+	}
+	// Evicted unreplied flow 2 (fd00:10:244::99) should NOT stay tracked by deadPodDNATStreak,
+	// whereas ASSURED dead-pod flow 1 (10.244.1.99) should have streak=1.
+	if e.n.deadPodDNATStreak["fd00:10:244::99"] != 0 || e.n.deadPodDNATStreak["10.244.1.99"] != 1 {
+		t.Fatalf("deadPodDNATStreak = %v, want 10.244.1.99=1 and fd00:10:244::99 absent", e.n.deadPodDNATStreak)
+	}
+
+	// Cycle 2: ratio drops to 0.50, insert_failed +20 AND drop +80 (triggers drop spike + dead-pod flush).
+	// Unreplied cooldown is active, drop spike runs all-UDP flush, dead-pod reuses the SAME dump!
+	listCalls = 0
+	gotFilters = nil
+	deletedIDs = nil
+	testutil.WriteFile(t, e.ctcount, "5000\n")
+	testutil.WriteFile(t, e.n.cfg.ConntrackStatFile,
+		"entries  searched found new invalid ignore delete delete_list insert insert_failed drop early_drop icmp_error expect_new expect_create expect_delete search_restart\n"+
+			"00000000 0        0     0   0       0      0      0           0      14            50   0          0          0          0             0             0\n")
+
+	e.n.checkConntrack(context.Background())
+	if listCalls != 1 {
+		t.Fatalf("cycle 2 conntrackListFn calls = %d, want 1", listCalls)
+	}
+
+	// Cycle 3: normal cycle (only dead-pod check active) must request {Proto: UDP, DNATOnly: true}.
+	listCalls = 0
+	gotFilters = nil
+	e.n.checkConntrack(context.Background())
+	if listCalls != 1 || gotFilters[0] != (netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true}) {
+		t.Fatalf("cycle 3 calls=%d filters=%+v, want 1 call with Proto=UDP,DNATOnly=true", listCalls, gotFilters)
+	}
 }

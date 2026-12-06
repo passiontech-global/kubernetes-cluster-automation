@@ -56,6 +56,7 @@ func readWedgedInitIdentity(stateDir, id string) (int, string) {
 
 func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 	ctx context.Context,
+	ce *wdeps.CycleEnv,
 	entries []os.DirEntry,
 	pids []int,
 	liveDirs, sbDirs, shimIDs map[string]bool,
@@ -162,7 +163,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 				c.d.Cfg.Ctr.MaxTaskClean))
 			break
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, ce) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"cleanup: ctr-tasks wedged task cleanup %.12s held — cluster maintenance in progress",
 				id))
@@ -293,7 +294,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 					c.d.Cfg.Ctr.MaxTaskClean))
 				break
 			}
-			if c.d.HoldLocalAction(ctx) {
+			if c.d.CycleHoldLocalAction(ctx, ce) {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"cleanup: ctr-tasks orphan sandbox cleanup %.12s held — cluster maintenance in progress",
 					id))

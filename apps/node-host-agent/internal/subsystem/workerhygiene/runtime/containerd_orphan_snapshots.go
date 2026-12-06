@@ -103,7 +103,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	canPruneFollowup := c.d.Cfg.Disk.OrphanSnapshotPruneEnabled &&
 		len(c.prevOrphans) > 0 &&
 		c.d.State.RateOK("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) &&
-		!c.d.HoldLocalAction(ctx)
+		!c.d.CycleHoldLocalAction(ctx, e)
 	if !due && !pressureDue && !canPruneFollowup {
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
@@ -276,7 +276,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			wdeps.CheckOrphanContainerdSnapshots, len(orphans), totalBytes, OrphanSnapshotMinBytes, strings.Join(ids, ",")),
 		orphanSnapshotSuspectGap)
 
-	if c.d.Cfg.Disk.OrphanSnapshotPruneEnabled && len(confirmed) > 0 && !c.d.HoldLocalAction(ctx) {
+	if c.d.Cfg.Disk.OrphanSnapshotPruneEnabled && len(confirmed) > 0 && !c.d.CycleHoldLocalAction(ctx, e) {
 		if c.d.State.RateTrySpend("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) {
 			removed, reclaimed, prunedIDs := c.pruneOrphans(snapRoot, confirmed, mounted, bboltIDs)
 			for _, id := range prunedIDs {

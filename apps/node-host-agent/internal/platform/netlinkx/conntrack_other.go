@@ -20,6 +20,11 @@ func ConntrackList(int) ([]ConntrackFlow, error) {
 	return nil, errNotLinux
 }
 
+// ConntrackListFiltered refuses off Linux.
+func ConntrackListFiltered(int, ConntrackFilter) ([]ConntrackFlow, error) {
+	return nil, errNotLinux
+}
+
 // ConntrackDeleteFlows refuses off Linux.
 func ConntrackDeleteFlows(int, []ConntrackFlow) (int, error) {
 	return 0, errNotLinux

@@ -71,8 +71,8 @@ func (c *CiliumFQDNCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		fqdnCacheOK    bool
 		hasFQDNEntries bool
 	)
-	if c.d.Cfg.Seams.Cilium.UnixGet != nil {
-		if epBody, err := c.d.Cfg.Seams.Cilium.UnixGet(ctx, c.d.Cfg.Cilium.Socket, "/v1/endpoint"); err == nil {
+	if c.d.Cfg.Seams.Cilium.UnixGet != nil || (e != nil && e.CiliumEndpointOnce != nil) {
+		if epBody, err := c.d.CiliumEndpoints(ctx, e); err == nil {
 			if eps, perr := ParseCiliumEndpoints(epBody); perr == nil {
 				epOK = true
 				for i := range eps {

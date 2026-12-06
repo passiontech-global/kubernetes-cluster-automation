@@ -293,6 +293,8 @@ func (c *CSIGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// CSIHealEnabled gates the REMEDY only — detection and the
 	// wedge latch keep running with heals off (detect-only mode).
 	heal := c.d.Cfg.Wave2.CSIHealEnabled
+	holdChecked := false
+	held := false
 	for drv, path := range socks {
 		if drivers[drv] {
 			continue
@@ -303,7 +305,11 @@ func (c *CSIGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.refused[drv] = 0
 		}
 		if heal && c.refused[drv] >= c.d.Cfg.Wave2.CSIGuardECONNRefusedCycle {
-			if c.d.HoldLocalAction(ctx) {
+			if !holdChecked {
+				held = c.d.CycleHoldLocalAction(ctx, e)
+				holdChecked = true
+			}
+			if held {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"cleanup: csi-registration-guard orphan -reg.sock %s remove held - cluster maintenance in progress",
 					path))
@@ -413,7 +419,7 @@ func (c *CSIGuardCheck) bounceStaleCSIPods(ctx context.Context,
 	if len(live) == 0 {
 		return false
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(
 			"cleanup: csi-registration-guard bounce held - cluster maintenance in progress")
 		return false

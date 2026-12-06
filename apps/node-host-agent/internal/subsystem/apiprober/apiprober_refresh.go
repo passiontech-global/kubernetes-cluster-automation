@@ -110,6 +110,8 @@ func (p *Prober) refreshClient() {
 	if p.cfg.HTTPClient != nil {
 		return
 	}
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
 	snChanged := p.eff.tlsServerName != p.tlsServerName
 	if p.cfg.InsecureTLS {
 		if p.client == nil || snChanged {
@@ -179,6 +181,8 @@ func (p *Prober) refreshClient() {
 // failure here classifies probe-side (TLS trust) — it is never
 // apiserver evidence.
 func (p *Prober) probeClient() (*http.Client, error) {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
 	if p.client != nil {
 		return p.client, nil
 	}

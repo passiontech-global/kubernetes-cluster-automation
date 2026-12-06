@@ -80,9 +80,11 @@ func (c *LoopCheck) Run(_ context.Context) {
 			prev, hadBaseline = v, true
 		}
 	}
-	// "<oomNow>\n" via the Store's atomic epoch write — byte-
-	// identical to the old writeState for integer content.
-	c.d.State.WriteEpochFile(seenPath, oomNow)
+	// "<oomNow>\n" via the Store's atomic epoch write — skip unchanged
+	// steady-state baseline to avoid a per-cycle fsync when oom_kill == prev.
+	if !hadBaseline || oomNow != prev {
+		c.d.State.WriteEpochFile(seenPath, oomNow)
+	}
 
 	killsPath := filepath.Join(dir, cdeps.FileOOMKills)
 	// The counter resets to 0 when the cgroup is destroyed (unit

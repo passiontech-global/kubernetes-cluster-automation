@@ -156,6 +156,7 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 		*buf = e.timex
 		return 0, e.adjErr
 	}
+	n.cfg.routeSessionFn = nil
 	n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return e.nlRules, nil
 	}
@@ -454,12 +455,12 @@ func TestApplyDefaultsZeroConfig(t *testing.T) {
 			c.runHostCmd != nil, c.runMountCmd != nil, c.dnsProbe != nil,
 			c.tcpProbe != nil, c.ping != nil, c.probeHTTP != nil, c.unixGet != nil)
 	}
-	if c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
+	if c.routeSessionFn == nil || c.rulesFn == nil || c.ruleAddFn == nil || c.ruleDelFn == nil ||
 		c.linkSetTxQLenFn == nil || c.linkAddrsFn == nil ||
 		c.routesFn == nil || c.routeReplaceDefaultFn == nil || c.linkIndexFn == nil ||
 		c.conntrackListFn == nil || c.conntrackDeleteFn == nil {
-		t.Fatalf("default netlink seam missing: rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
-			c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
+		t.Fatalf("default netlink seam missing: session=%v rules=%v ruleAdd=%v ruleDel=%v linkSetTxQLen=%v linkAddrs=%v routes=%v routeReplace=%v linkIndex=%v ctList=%v ctDel=%v",
+			c.routeSessionFn != nil, c.rulesFn != nil, c.ruleAddFn != nil, c.ruleDelFn != nil,
 			c.linkSetTxQLenFn != nil, c.linkAddrsFn != nil,
 			c.routesFn != nil, c.routeReplaceDefaultFn != nil, c.linkIndexFn != nil,
 			c.conntrackListFn != nil, c.conntrackDeleteFn != nil)

@@ -98,7 +98,7 @@ func (c *CiliumCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.fails))
 	case c.fails >= c.d.Cfg.ConsecNeeded &&
 		!c.d.State.Exists(latchdefs.LatchNodeOverloaded) &&
-		c.d.HoldEmergencyHeal(ctx):
+		c.d.CycleHoldEmergencyHeal(ctx, e):
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-agent-down healthz fail %dx — emergency restart held by maintenance window, skip",
 			c.fails))

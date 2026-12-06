@@ -5,9 +5,9 @@ package hostconfig
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -425,11 +425,11 @@ func (c *cyc) nebulaNeedsRestart(old, new []byte) bool {
 	}
 	ot := strip(sub(oldV, "tun"))
 	nt := strip(sub(newV, "tun"))
-	return fmt.Sprint(ot) != fmt.Sprint(nt)
+	return !reflect.DeepEqual(ot, nt)
 }
 
 func deepEqJ(a, b any) bool {
-	return fmt.Sprintf("%#v", topologyPlain(a)) == fmt.Sprintf("%#v", topologyPlain(b))
+	return reflect.DeepEqual(topologyPlain(a), topologyPlain(b))
 }
 
 func (c *cyc) tablePub() string {

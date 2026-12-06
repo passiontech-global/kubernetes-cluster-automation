@@ -87,12 +87,12 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// Check maintenance hold BEFORE RateTrySpend so an active maintenance
 	// window pauses GC without burning the 1h cooldown budget.
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog("imagefs-preemptive-gc-hold",
 			fmt.Sprintf("suspect: k0s disk %.1f%% >= %.1f%% but cluster maintenance in progress — holding preemptive image GC",
 				used*100, c.d.Cfg.Ctr.ImageGCWatermark*100),
 			time.Hour)
-		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "maint_hold")
+		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "ok")
 		return
 	}
 

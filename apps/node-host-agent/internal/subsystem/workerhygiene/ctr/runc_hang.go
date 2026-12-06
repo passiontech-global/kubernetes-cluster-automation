@@ -436,7 +436,7 @@ func (c *HungRuncCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		} else if !shimOK {
 			continue
 		}
-		if c.d.HoldEmergencyHeal(ctx) {
+		if c.d.CycleHoldEmergencyHeal(ctx, e) {
 			c.d.State.AppendLog(
 				"cleanup: hung-runc-reaper kill held - cluster upgrade in progress")
 			continue

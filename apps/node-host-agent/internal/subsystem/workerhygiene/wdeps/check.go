@@ -178,6 +178,12 @@ type CycleEnv struct {
 	// cilium-wg-peers share one socket probe. Nil in hand-built envs →
 	// Deps.CiliumHealthz falls back to an uncached UnixGet.
 	CiliumHealthzOnce func(context.Context) ([]byte, error)
+	// CiliumEndpointOnce memoizes GET /v1/endpoint across cilium-* checks
+	// in a cycle (cilium-init, cilium-ipam-reap, cilium-fqdn: 3 -> 1).
+	CiliumEndpointOnce func(context.Context) ([]byte, error)
+	// CiliumServiceOnce memoizes GET /v1/service across cilium-* checks
+	// in a cycle (cilium-lrp, cilium-kpr-stale: 2 -> 1).
+	CiliumServiceOnce func(context.Context) ([]byte, error)
 	// LeasesOnce memoizes `k0s ctr -n k8s.io leases ls` per cycle so
 	// ctr-ingest-gc and containerd-orphan-snapshots share one exec.
 	// Nil in hand-built envs → Deps.CycleLeases falls back to Ctr.Leases.
@@ -215,8 +221,22 @@ type CycleEnv struct {
 	// MemoPodCgroupMem (set by Hygiene.Cycle; false in hand-built test
 	// CycleEnvs that reuse one struct across multiple simulated cycles).
 	MemoPodCgroup bool
-	podSliceDirs  map[string]podSliceDirResult
-	podCgroupMem  map[string]PodCgroupMemSample
+	// MemoHold lazily memoizes HoldLocalAction and HoldEmergencyHeal per
+	// cycle so multiple checks and remediation loops avoid repeated Nodes().Get.
+	MemoHold          bool
+	holdLocalDone     bool
+	holdLocalVal      bool
+	holdEmergencyDone bool
+	holdEmergencyVal  bool
+	// MemoPV lazily memoizes cluster-wide PersistentVolumes and
+	// PersistentVolumeClaims lists (RV="0") across checks in a cycle.
+	MemoPV       bool
+	pvListDone   bool
+	pvList       []corev1.PersistentVolume
+	pvcListDone  bool
+	pvcList      []corev1.PersistentVolumeClaim
+	podSliceDirs map[string]podSliceDirResult
+	podCgroupMem map[string]PodCgroupMemSample
 
 	// NetnsDiagCache memoizes UDP sock_diag dumps captured during
 	// EphemeralPortsCheck's combined TCP+UDP InNetNS pass so UDPStaleCheck

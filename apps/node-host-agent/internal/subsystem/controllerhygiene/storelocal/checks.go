@@ -25,4 +25,15 @@ func NewTTL(d *cdeps.Deps) *TTLCheck { return &TTLCheck{d: d} }
 
 // NewStorage returns the kine-storage Kine store health check — it rides
 // the apiserver freeze check's ungated slot, not its own table row.
-func NewStorage(d *cdeps.Deps) *StorageCheck { return &StorageCheck{d: d} }
+func NewStorage(d *cdeps.Deps) *StorageCheck {
+	c := &StorageCheck{
+		d:                     d,
+		WALCheckpointMinBytes: defaultWALCheckpointMinBytes,
+		WALCheckpointCooldown: defaultWALCheckpointCooldown,
+		LargeObjectsCooldown:  defaultLargeObjectsCooldown,
+		LargeObjectWarnBytes:  defaultLargeObjectWarnBytes,
+	}
+	c.CheckpointFn = c.sqlite3WALCheckpoint
+	c.LargeObjectsFn = c.sqlite3KineLargeObjects
+	return c
+}

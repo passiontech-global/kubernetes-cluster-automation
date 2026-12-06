@@ -136,10 +136,11 @@ func (c *CiliumIPAMCheck) reapZombieEndpoints(ctx context.Context, e *wdeps.Cycl
 	if !e.APIOK {
 		return
 	}
-	if c.d.Cfg.Seams.Cilium.UnixGet == nil || c.d.Cfg.Seams.Cilium.UnixDelete == nil {
+	if (c.d.Cfg.Seams.Cilium.UnixGet == nil && (e == nil || e.CiliumEndpointOnce == nil)) ||
+		c.d.Cfg.Seams.Cilium.UnixDelete == nil {
 		return
 	}
-	epBody, err := c.d.Cfg.Seams.Cilium.UnixGet(ctx, c.d.Cfg.Cilium.Socket, "/v1/endpoint")
+	epBody, err := c.d.CiliumEndpoints(ctx, e)
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-ipam endpoint query on %s failed: %v — skip reap",
@@ -217,7 +218,7 @@ func (c *CiliumIPAMCheck) reapZombieEndpoints(ctx context.Context, e *wdeps.Cycl
 		return
 	}
 
-	if c.d.HoldEmergencyHeal(ctx) {
+	if c.d.CycleHoldEmergencyHeal(ctx, e) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-ipam-reap %d confirmed zombie endpoints — held by maintenance window, skip",
 			len(confirmed)))

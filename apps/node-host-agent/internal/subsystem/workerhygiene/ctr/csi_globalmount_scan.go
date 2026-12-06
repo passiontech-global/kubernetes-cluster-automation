@@ -31,6 +31,7 @@ type pvLookupEntry struct {
 
 func collectActiveCSIHandles(
 	ctx context.Context,
+	d *wdeps.Deps,
 	podsDir string,
 	client kubernetes.Interface,
 	e *wdeps.CycleEnv,
@@ -42,6 +43,10 @@ func collectActiveCSIHandles(
 	}
 	pvcCache := map[string]pvcLookupEntry{}
 	pvCache := map[string]pvLookupEntry{}
+	pvcSnapOK := false
+	pvSnapOK := false
+	pvcSnapLoaded := false
+	pvSnapLoaded := false
 	activeUIDs := map[string]bool{}
 	for i := range e.Pods {
 		p := &e.Pods[i]
@@ -64,8 +69,29 @@ func collectActiveCSIHandles(
 				state.handles[claimName] = true
 			}
 			if pendingPod && (v.PersistentVolumeClaim != nil || v.Ephemeral != nil) {
+				if !pvcSnapLoaded && d != nil && e != nil && e.MemoPV {
+					pvcSnapLoaded = true
+					if pvcs, perr := d.CyclePVCs(ctx, e); perr == nil {
+						pvcSnapOK = true
+						for k := range pvcs {
+							pvc := pvcs[k]
+							pvcCache[pvc.Namespace+"/"+pvc.Name] = pvcLookupEntry{pvc: &pvc}
+						}
+					}
+				}
+				if !pvSnapLoaded && d != nil && e != nil && e.MemoPV {
+					pvSnapLoaded = true
+					if pvs, perr := d.CyclePVs(ctx, e); perr == nil {
+						pvSnapOK = true
+						for k := range pvs {
+							pv := pvs[k]
+							pvCache[pv.Name] = pvLookupEntry{pv: &pv}
+						}
+					}
+				}
 				resolved, isCSI := resolvePendingPVCHandle(
-					ctx, client, p.Namespace, claimName, state.handles, pvcCache, pvCache)
+					ctx, client, p.Namespace, claimName, state.handles,
+					pvcCache, pvCache, pvcSnapOK, pvSnapOK)
 				if isCSI {
 					state.hasPendingPVC = true
 				}
@@ -134,6 +160,7 @@ func resolvePendingPVCHandle(
 	handles map[string]bool,
 	pvcCache map[string]pvcLookupEntry,
 	pvCache map[string]pvLookupEntry,
+	pvcSnapOK, pvSnapOK bool,
 ) (resolved, isCSI bool) {
 	if client == nil || namespace == "" || claimName == "" {
 		return false, true
@@ -141,6 +168,9 @@ func resolvePendingPVCHandle(
 	pvcKey := namespace + "/" + claimName
 	pvcEnt, cached := pvcCache[pvcKey]
 	if !cached {
+		if pvcSnapOK {
+			return false, true
+		}
 		pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{ResourceVersion: "0"})
 		pvcEnt = pvcLookupEntry{pvc: pvc, err: err}
 		pvcCache[pvcKey] = pvcEnt
@@ -152,6 +182,9 @@ func resolvePendingPVCHandle(
 	handles[pvName] = true
 	pvEnt, pvCached := pvCache[pvName]
 	if !pvCached {
+		if pvSnapOK {
+			return false, true
+		}
 		pv, pvErr := client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{ResourceVersion: "0"})
 		pvEnt = pvLookupEntry{pv: pv, err: pvErr}
 		pvCache[pvName] = pvEnt
@@ -221,12 +254,16 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 	if !pidsOK {
 		return nil, true
 	}
+	fdSnap := c.d.CycleProcFDs(e)
+	if !fdSnap.OK {
+		return nil, true
+	}
 	var stats map[int]procfs.Stat
 	if e != nil && e.StatsOnce != nil {
 		stats = e.StatsOnce()
 	}
 	pinned := make(map[string]int, len(targets))
-	inconclusive := false
+	inconclusive := fdSnap.NonGone
 	scanBuf := make([]byte, 0, 64*1024)
 	for _, pid := range pids {
 		if len(pinned) == len(targets) {
@@ -245,25 +282,10 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 		if sok && len(st.Fields) > 0 && (st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
 			continue
 		}
-		fdDir := c.d.Proc.File(pid, "fd")
-		fds, err := os.ReadDir(fdDir)
-		if err != nil {
-			if !procfs.IsGone(err) {
-				inconclusive = true
-			}
-		} else {
-			for _, fd := range fds {
-				link, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
-				if lerr != nil {
-					if !procfs.IsGone(lerr) {
-						inconclusive = true
-					}
-					continue
-				}
-				matchGlobalMountPath(link, targets, pid, pinned)
-				if len(pinned) == len(targets) {
-					return pinned, false
-				}
+		for _, fd := range fdSnap.ByPID[pid] {
+			matchGlobalMountPath(fd.Target, targets, pid, pinned)
+			if len(pinned) == len(targets) {
+				return pinned, false
 			}
 		}
 		for _, linkName := range []string{"cwd", "root"} {

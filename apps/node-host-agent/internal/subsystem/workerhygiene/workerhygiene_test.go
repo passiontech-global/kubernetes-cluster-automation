@@ -29,16 +29,19 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // env pairs the shared wdepstest fixture with a real *Hygiene —
@@ -1135,5 +1138,127 @@ func TestR10CtrMetaJournalOnceErrorInHygieneCyclePreservesLatch(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
 		t.Fatal("LatchContainerdCorrupt did not exit on clean quiet journal (ClassEmpty)")
+	}
+}
+
+func TestPhase2CycleMemoizationAndDedup(t *testing.T) {
+	ctx := context.Background()
+	e := fixture(t)
+
+	var epCalls, svcCalls, getAnnosCalls, pvListCalls, pvcListCalls atomic.Int32
+	e.H.Cfg.Seams.Cilium.UnixGet = func(_ context.Context, _, path string) ([]byte, error) {
+		switch path {
+		case "/v1/endpoint":
+			epCalls.Add(1)
+			return []byte(`[]`), nil
+		case "/v1/service":
+			svcCalls.Add(1)
+			return []byte(`[]`), nil
+		case "/v1/healthz":
+			return []byte(`{"cluster":{"nodes":[]}}`), nil
+		default:
+			return []byte(`{}`), nil
+		}
+	}
+
+	// Advancing Coord.Now by >1m on every GetAnnos call defeats nodecoord's own
+	// internal TTL cache, isolating CycleHoldLocalAction/CycleHoldEmergencyHeal memoization.
+	coordNow := e.Now
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time {
+			coordNow = coordNow.Add(2 * time.Minute)
+			return coordNow
+		},
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			getAnnosCalls.Add(1)
+			return map[string]string{
+				nodecond.AnnoClusterMaintenanceUntil: e.Now.Add(time.Hour).UTC().Format(time.RFC3339),
+			}, nil
+		},
+	}
+
+	e.CS.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		pvListCalls.Add(1)
+		return false, nil, nil
+	})
+	e.CS.PrependReactor("list", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		pvcListCalls.Add(1)
+		return false, nil, nil
+	})
+
+	pending := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default", UID: types.UID("uid-p1")},
+		Spec:       corev1.PodSpec{NodeName: e.H.Cfg.NodeName},
+		Status:     corev1.PodStatus{Phase: corev1.PodPhase("Pending")},
+	}
+	if _, err := e.CS.CoreV1().Pods("default").Create(ctx, pending, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.H.Cycle(ctx)
+
+	if epCalls.Load() > 1 {
+		t.Fatalf("/v1/endpoint calls during Cycle = %d, want <= 1", epCalls.Load())
+	}
+	if svcCalls.Load() > 1 {
+		t.Fatalf("/v1/service calls during Cycle = %d, want <= 1", svcCalls.Load())
+	}
+	if getAnnosCalls.Load() > 1 {
+		t.Fatalf("Coord.GetAnnos calls during Cycle = %d, want <= 1", getAnnosCalls.Load())
+	}
+	if pvListCalls.Load() > 1 {
+		t.Fatalf("PV List calls during Cycle = %d, want <= 1", pvListCalls.Load())
+	}
+	if pvcListCalls.Load() > 1 {
+		t.Fatalf("PVC List calls during Cycle = %d, want <= 1", pvcListCalls.Load())
+	}
+
+	// Drive multi-check fan-out against the Cycle-populated envCell and verify
+	// exact single-call memoization within the cycle.
+	epCalls.Store(0)
+	svcCalls.Store(0)
+	pvListCalls.Store(0)
+	pvcListCalls.Store(0)
+	freshEnv := &wdeps.CycleEnv{
+		APIOK:              true,
+		WorkerActive:       true,
+		MemoHold:           true,
+		MemoPV:             true,
+		CiliumEndpointOnce: e.H.envCell.CiliumEndpointOnce,
+		CiliumServiceOnce:  e.H.envCell.CiliumServiceOnce,
+	}
+	// Reset fresh once-closures by verifying 3 endpoint consumers + 2 service consumers
+	// + 3 hold consumers + 3 PV/PVC consumers hit underlying backends at most once.
+	beforeAnnos := getAnnosCalls.Load()
+	for range 3 {
+		if _, err := e.H.Deps.CiliumEndpoints(ctx, e.H.envCell); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.H.Deps.CiliumServiceBackends(ctx, e.H.envCell); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.H.Deps.CiliumServiceBackendIPs(ctx, e.H.envCell); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.H.Deps.CyclePVs(ctx, freshEnv); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.H.Deps.CyclePVCs(ctx, freshEnv); err != nil {
+			t.Fatal(err)
+		}
+		if !e.H.Deps.CycleHoldLocalAction(ctx, freshEnv) {
+			t.Fatal("expected CycleHoldLocalAction=true during maintenance window")
+		}
+	}
+	if epCalls.Load() > 1 || svcCalls.Load() > 1 {
+		t.Fatalf("expected Cilium endpoint/service memoized across repeated calls (ep=%d, svc=%d)",
+			epCalls.Load(), svcCalls.Load())
+	}
+	if pvListCalls.Load() != 1 || pvcListCalls.Load() != 1 {
+		t.Fatalf("expected 1 PV + 1 PVC list under MemoPV, got pv=%d pvc=%d",
+			pvListCalls.Load(), pvcListCalls.Load())
+	}
+	if delta := getAnnosCalls.Load() - beforeAnnos; delta != 1 {
+		t.Fatalf("expected 1 Coord.GetAnnos under MemoHold, got %d", delta)
 	}
 }

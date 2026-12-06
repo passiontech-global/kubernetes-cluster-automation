@@ -40,10 +40,13 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 		}
 		return kdeps.WithPGSSLMode(base, poolerSSL)
 	}
-	out, err := p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-		"-e", "PGPASSWORD", pg,
-		"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-		"-U", user, "-d", "postgres", "-tAc", "select 1"), "")
+	out, used, err := p.d.WirePoolQuery(ctx, "postgres", user, pass, kdeps.AppNameProbe, "select 1", false)
+	if !used {
+		out, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
+			"-e", "PGPASSWORD", pg,
+			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
+			"-U", user, "-d", "postgres", "-tAc", "select 1"), "")
+	}
 	if err != nil || strings.TrimSpace(out) != "1" {
 		// The pgbouncer-container fallback — pgbouncer.go's
 		// Go-native port of the old in-container sh -c pipeline
@@ -54,7 +57,7 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 				execSSLFlags(p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
 					"psql", "-h", "127.0.0.1", "-p", "5432",
 					"-U", u, "postgres", "-tAc", "select 1"), "")
-		} else {
+		} else if !used {
 			err = errPGBCredsUnavailable
 		}
 	}
@@ -66,13 +69,17 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 
 	// (f) SHOW POOLS on the admin console — server conns > 0 means
 	// the backend auth_user can log in; cl_waiting is the queue
-	// depth (client spiral leading indicator). Falls back to
+	// depth (client spiral leading indicator). Prefers pgwire against
+	// WireAddr when enabled, falling back to psql in pg and then to
 	// in-container :5432 with stats_users from pgbouncer.ini when
 	// the direct .env credential/port path is unavailable.
-	pools, err := p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-		"-e", "PGPASSWORD", pg,
-		"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-		"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"), "")
+	pools, poolsUsed, err := p.d.WirePoolQuery(ctx, pgbAdminDB, user, pass, kdeps.AppNameProbe, "SHOW POOLS", true)
+	if !poolsUsed {
+		pools, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
+			"-e", "PGPASSWORD", pg,
+			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
+			"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"), "")
+	}
 	st, ok := parseShowPools(pools, poolDatabase)
 	if err != nil || !ok {
 		// stats_users ONLY here — the shell's second fallback never

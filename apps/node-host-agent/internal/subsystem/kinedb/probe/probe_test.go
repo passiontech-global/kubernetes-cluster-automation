@@ -926,3 +926,208 @@ func TestCheckBackendEnvDirectBypassPgBouncer(t *testing.T) {
 			res.Checks[CheckBackendEnv])
 	}
 }
+
+func writePGField(dst *bytes.Buffer, name string) {
+	dst.WriteString(name)
+	dst.WriteByte(0)
+	var tail [18]byte
+	binary.BigEndian.PutUint32(tail[6:10], 25) // text OID
+	binary.BigEndian.PutUint16(tail[10:12], 0xffff)
+	binary.BigEndian.PutUint32(tail[12:16], 0xffffffff)
+	dst.Write(tail[:])
+}
+
+func writePGRowDesc(conn net.Conn, cols []string) {
+	var body bytes.Buffer
+	_ = binary.Write(&body, binary.BigEndian, int16(len(cols)))
+	for _, c := range cols {
+		writePGField(&body, c)
+	}
+	var hdr [5]byte
+	hdr[0] = 'T'
+	binary.BigEndian.PutUint32(hdr[1:], uint32(body.Len()+4))
+	_, _ = conn.Write(hdr[:])
+	_, _ = conn.Write(body.Bytes())
+}
+
+func writePGDataRow(conn net.Conn, vals []string) {
+	var body bytes.Buffer
+	_ = binary.Write(&body, binary.BigEndian, int16(len(vals)))
+	for _, v := range vals {
+		_ = binary.Write(&body, binary.BigEndian, int32(len(v)))
+		body.WriteString(v)
+	}
+	var hdr [5]byte
+	hdr[0] = 'D'
+	binary.BigEndian.PutUint32(hdr[1:], uint32(body.Len()+4))
+	_, _ = conn.Write(hdr[:])
+	_, _ = conn.Write(body.Bytes())
+}
+
+func writePGSimpleMsg(conn net.Conn, typ byte, body []byte) {
+	var hdr [5]byte
+	hdr[0] = typ
+	binary.BigEndian.PutUint32(hdr[1:], uint32(len(body)+4))
+	_, _ = conn.Write(hdr[:])
+	_, _ = conn.Write(body)
+}
+
+func TestProbeAppChecksWirePoolQuery(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type queryRec struct {
+		db  string
+		sql string
+	}
+	var mu sync.Mutex
+	var queries []queryRec
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				var dbName string
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					kv := strings.Split(string(pay[4:]), "\x00")
+					for i := 0; i+1 < len(kv); i += 2 {
+						if kv[i] == "database" {
+							dbName = kv[i+1]
+						}
+					}
+					break
+				}
+				writePGSimpleMsg(conn, 'R', []byte{0, 0, 0, 0})
+				writePGSimpleMsg(conn, 'Z', []byte{'I'})
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if n > 0 {
+						if _, rerr := io.ReadFull(r, pay); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt != 'Q' {
+						continue
+					}
+					sql := strings.TrimRight(string(pay), "\x00")
+					mu.Lock()
+					queries = append(queries, queryRec{db: dbName, sql: sql})
+					mu.Unlock()
+					switch {
+					case sql == "select 1" && dbName == "postgres":
+						writePGRowDesc(conn, []string{"?column?"})
+						writePGDataRow(conn, []string{"1"})
+						writePGSimpleMsg(conn, 'C', []byte("SELECT 1\x00"))
+					case sql == "SHOW POOLS" && dbName == "pgbouncer":
+						writePGRowDesc(conn, []string{
+							"database", "user", "cl_active", "cl_waiting",
+							"sv_active", "sv_idle", "sv_used", "maxwait", "pool_mode",
+						})
+						writePGDataRow(conn, []string{
+							"postgres", "postgres", "2", "0",
+							"1", "3", "0", "0", "transaction",
+						})
+						writePGSimpleMsg(conn, 'C', []byte("SHOW\x00"))
+					default:
+						writePGSimpleMsg(conn, 'E', []byte("SERROR\x00C42601\x00Munexpected query\x00\x00"))
+					}
+					writePGSimpleMsg(conn, 'Z', []byte{'I'})
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, fr, _ := kdepstest.Config(t, kdepstest.ProbeOKRules)
+	cfg.WireAddr = lis.Addr().String()
+	cfg.UseWire = true
+	d := kdepstest.Deps(t, cfg)
+	t.Cleanup(d.Close)
+	p := New(d)
+
+	res := &Result{Checks: map[string]int64{}}
+	p.probeAppChecks(context.Background(), "pg", "pgb", "postgres", "secret", res, func(string) {})
+	if res.Checks[CheckE2EAuth] != 1 {
+		t.Fatalf("CheckE2EAuth = %d, want 1 via WirePoolQuery", res.Checks[CheckE2EAuth])
+	}
+	if res.Checks[CheckPools] != 1 {
+		t.Fatalf("CheckPools = %d, want 1 via WirePoolQuery", res.Checks[CheckPools])
+	}
+	mu.Lock()
+	gotQueries := append([]queryRec(nil), queries...)
+	mu.Unlock()
+	if len(gotQueries) < 2 ||
+		gotQueries[0] != (queryRec{db: "postgres", sql: "select 1"}) ||
+		gotQueries[1] != (queryRec{db: "pgbouncer", sql: "SHOW POOLS"}) {
+		t.Fatalf("wire queries = %+v, want leading [postgres/select 1, pgbouncer/SHOW POOLS] without BEGIN/SET LOCAL", gotQueries)
+	}
+	if joined := fr.Joined(); strings.Contains(joined, "-tAc select 1") || strings.Contains(joined, "SHOW POOLS") {
+		t.Fatalf("expected pgwire to avoid pooler exec psql for select 1 and SHOW POOLS, got:\n%s", joined)
+	}
+
+	// Fallback: when WireAddr is closed/unreachable, probeAppChecks must fall back to psql ExecEnv.
+	d.Close()
+	_ = lis.Close()
+	wg.Wait()
+	cfg2, fr2, _ := kdepstest.Config(t, kdepstest.ProbeOKRules)
+	cfg2.WireAddr = lis.Addr().String()
+	cfg2.UseWire = true
+	d2 := kdepstest.Deps(t, cfg2)
+	t.Cleanup(d2.Close)
+	p2 := New(d2)
+	res2 := &Result{Checks: map[string]int64{}}
+	p2.probeAppChecks(context.Background(), "pg", "pgb", "postgres", "secret", res2, func(string) {})
+	if res2.Checks[CheckE2EAuth] != 1 || res2.Checks[CheckPools] != 1 {
+		t.Fatalf("psql fallback checks=(e2e=%d, pools=%d), want (1, 1)",
+			res2.Checks[CheckE2EAuth], res2.Checks[CheckPools])
+	}
+	if joined := fr2.Joined(); !strings.Contains(joined, "-tAc select 1") || !strings.Contains(joined, "SHOW POOLS") {
+		t.Fatalf("expected fallback exec psql calls for -tAc select 1 and SHOW POOLS, got:\n%s", joined)
+	}
+}

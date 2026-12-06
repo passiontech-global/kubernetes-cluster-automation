@@ -226,10 +226,11 @@ type Config struct {
 	// Wave-7 host-netns netlink ports (idempotent Nebula route-guard
 	// restore + canary netlink conntrack table list/delete). Tests
 	// inject deterministic fixtures; applyDefaults fills netlinkx seams.
+	routeSessionFn        func(pid int, fn func(routeSession) error) error
 	routesFn              func(pid int) ([]netlink.Route, error)
 	routeReplaceDefaultFn func(pid int, dev string, src net.IP, table int) error
 	linkIndexFn           func(pid int, name string) (int, error)
-	conntrackListFn       func(pid int) ([]netlinkx.ConntrackFlow, error)
+	conntrackListFn       func(pid int, filter netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error)
 	conntrackDeleteFn     func(pid int, flows []netlinkx.ConntrackFlow) (int, error)
 	// adjtimexFn reads the kernel clock discipline — a modes==0
 	// (read-only) adjtimex(2) needs no CAP_SYS_TIME. Tests inject.
@@ -411,6 +412,15 @@ func (c *Config) applyDefaults() {
 	if c.sysClassNet == "" {
 		c.sysClassNet = defaultSysClassNet
 	}
+	if c.routeSessionFn == nil &&
+		c.routesFn == nil && c.rulesFn == nil && c.linkIndexFn == nil &&
+		c.routeReplaceDefaultFn == nil && c.ruleAddFn == nil {
+		c.routeSessionFn = func(pid int, fn func(routeSession) error) error {
+			return netlinkx.WithRouteSession(pid, func(s *netlinkx.RouteSession) error {
+				return fn(s)
+			})
+		}
+	}
 	if c.rulesFn == nil {
 		c.rulesFn = netlinkx.Rules
 	}
@@ -436,7 +446,7 @@ func (c *Config) applyDefaults() {
 		c.linkIndexFn = netlinkx.LinkIndex
 	}
 	if c.conntrackListFn == nil {
-		c.conntrackListFn = netlinkx.ConntrackList
+		c.conntrackListFn = netlinkx.ConntrackListFiltered
 	}
 	if c.conntrackDeleteFn == nil {
 		c.conntrackDeleteFn = netlinkx.ConntrackDeleteFlows

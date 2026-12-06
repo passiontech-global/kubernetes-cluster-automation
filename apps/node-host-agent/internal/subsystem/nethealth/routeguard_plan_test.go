@@ -658,4 +658,47 @@ func TestComputeNebulaRestorePlanMixedIPv4IPv6KernelDump(t *testing.T) {
 	}
 }
 
+func TestRestoreRouteGuard_UsesSingleRouteSessionAndHandlesSessionOpenError(t *testing.T) {
+	e, routeAdds, mu := setupW7NetlinkRouteGuardEnv(t, &watchdogconf.Config{
+		NebulaNet:         "interdc",
+		NebulaDev:         "neb1",
+		NetlinkRouteGuard: "on",
+	}, w7RenderedNebulaUp("100", "101"))
+
+	// Remove 1 rule so restore mutates once.
+	var partial []netlink.Rule
+	for _, r := range e.nlRules {
+		if r.Priority == 1500 && r.Dst != nil && r.Dst.IP.Equal(net.ParseIP("195.201.10.6")) {
+			continue
+		}
+		partial = append(partial, r)
+	}
+	e.nlRules = partial
+
+	var sessionCalls int
+	e.n.cfg.routeSessionFn = func(pid int, fn func(routeSession) error) error {
+		sessionCalls++
+		return fn(cfgRouteSession{cfg: &e.n.cfg})
+	}
+	e.n.restoreRouteGuard(context.Background())
+	if sessionCalls != 1 {
+		t.Fatalf("routeSessionFn calls = %d, want 1", sessionCalls)
+	}
+	mu.Lock()
+	nRoutes := len(*routeAdds)
+	mu.Unlock()
+	if nRoutes != 0 || len(e.nlAdded) != 1 || restoredCount(e) != 1 {
+		t.Fatalf("unexpected restore outcome: routes=%d added=%d restored=%v", nRoutes, len(e.nlAdded), restoredCount(e))
+	}
+
+	// Session open failure logs cleanly and increments restore_error.
+	e.n.cfg.routeSessionFn = func(int, func(routeSession) error) error {
+		return errors.New("setns denied")
+	}
+	e.n.restoreRouteGuard(context.Background())
+	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkRouteGuard, "restore_error")); got != 1 {
+		t.Fatalf("restore_error = %v want 1", got)
+	}
+}
+
 func netRuleSliceMark(v uint32) *uint32 { return &v }

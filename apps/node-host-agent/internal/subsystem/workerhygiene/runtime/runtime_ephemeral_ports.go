@@ -594,7 +594,6 @@ func (c *EphemeralPortsCheck) evictPortLeakers(ctx context.Context,
 			pod.Namespace, pod.Name, topN, total))
 		return true
 	}
-	c.d.StampLocalRemediation(ctx)
 	// PodSocketLeakDetected — the plan's named event for the
 	// confirmed leak verdict, emitted before the delete so the
 	// postmortem survives even if the eviction itself fails.

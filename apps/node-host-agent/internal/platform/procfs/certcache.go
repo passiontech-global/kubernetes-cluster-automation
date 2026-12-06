@@ -5,7 +5,9 @@
 package procfs
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -100,6 +102,16 @@ func ReadPinned(path string) (data []byte, statKey string, err error) {
 	return data, key, nil
 }
 
+// Sha256Cached returns the lowercase hex SHA-256 digest of path, computing it
+// from the open descriptor only when its (dev, ino, size, mtime_nsec) stat key
+// changes. Missing or unstatable files return an error without keeping stale cache.
+func Sha256Cached(cache *PinnedFileCache[string], path string) (string, error) {
+	return cache.Get(path, nil, func(data []byte) (string, bool, error) {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:]), true, nil
+	})
+}
+
 // StatKey opens path without blocking on FIFOs and returns its
 // dev:ino:size:mtime_nsec fingerprint from f.Stat().
 func StatKey(path string) (string, error) {
@@ -124,6 +136,10 @@ func openAndStatPinned(path string) (*os.File, string, error) {
 	if !fi.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, "", fmt.Errorf("stat %s: not a regular file", path)
+	}
+	if fi.Size() > maxPinnedFileBytes {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("read %s: exceeds %d byte limit", path, maxPinnedFileBytes)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {

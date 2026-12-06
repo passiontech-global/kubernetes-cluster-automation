@@ -325,3 +325,77 @@ func TestPKICertDefaultKubeletServerPath(t *testing.T) {
 		t.Fatal("expected no pki_cert_days_left series when default PKI paths are absent")
 	}
 }
+
+func TestPKISha256StatCacheReusesAndInvalidates(t *testing.T) {
+	cfg, _ := fixture(t)
+	testutil.WriteFile(t, cfg.K0sUnitFile, "[Unit]\n")
+	saPath := filepath.Join(cfg.HostRoot, "var/lib/k0s/pki/sa.pub")
+	caPath := filepath.Join(cfg.HostRoot, "var/lib/k0s/pki/front-proxy-ca.crt")
+
+	saInitial := "SA-PUB-ORIGINAL1"
+	caInitial := "FRONT-PROXY-CA-1"
+	testutil.WriteFile(t, saPath, saInitial)
+	testutil.WriteFile(t, caPath, caInitial)
+	saInfo, err := os.Stat(saPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caInfo, err := os.Stat(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := New(cfg)
+	if _, ok := metricValue(t, c, "node_k0s_sa_pub_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(saInitial)}); !ok {
+		t.Fatal("initial sa.pub fingerprint missing")
+	}
+	if _, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(caInitial)}); !ok {
+		t.Fatal("initial front-proxy-ca.crt fingerprint missing")
+	}
+
+	// Overwrite with identical size and original mtime (wait: keep same inode via O_WRONLY|O_TRUNC)
+	// so the stat key (dev, ino, size, mtime_nsec) matches -> cached sha256 must be returned.
+	overwriteInPlace := func(p, content string, mtime time.Time) {
+		f, oerr := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if oerr != nil {
+			t.Fatal(oerr)
+		}
+		if _, werr := f.WriteString(content); werr != nil {
+			_ = f.Close()
+			t.Fatal(werr)
+		}
+		if cerr := f.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if terr := os.Chtimes(p, mtime, mtime); terr != nil {
+			t.Fatal(terr)
+		}
+	}
+	overwriteInPlace(saPath, "SA-PUB-SAMELEN-X", saInfo.ModTime())
+	overwriteInPlace(caPath, "FRONT-PROXY-CA-X", caInfo.ModTime())
+
+	if _, ok := metricValue(t, c, "node_k0s_sa_pub_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(saInitial)}); !ok {
+		t.Fatal("expected sa.pub stat cache hit on matching (dev,ino,size,mtime)")
+	}
+	if _, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(caInitial)}); !ok {
+		t.Fatal("expected front-proxy-ca.crt stat cache hit on matching (dev,ino,size,mtime)")
+	}
+
+	// Now change size & mtime -> cache invalidates and recomputes sha256.
+	saNext := "SA-PUB-ROTATED-NEW"
+	caNext := "FRONT-PROXY-CA-NEW"
+	testutil.WriteFile(t, saPath, saNext)
+	testutil.WriteFile(t, caPath, caNext)
+	if _, ok := metricValue(t, c, "node_k0s_sa_pub_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(saNext)}); !ok {
+		t.Fatal("expected updated sa.pub fingerprint after stat invalidation")
+	}
+	if _, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
+		map[string]string{"node": "node-a", "sha256": saPubHashOf(caNext)}); !ok {
+		t.Fatal("expected updated front-proxy-ca.crt fingerprint after stat invalidation")
+	}
+}

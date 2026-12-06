@@ -137,21 +137,20 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// ResourceVersion "0" = quorum read from cache — a full
 	// etcd-backed LIST on every refresh would re-serialize the
 	// whole PV table per worker per cycle.
-	pvs, err := c.d.Cfg.Client.CoreV1().PersistentVolumes().
-		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	pvs, err := c.d.CyclePVs(ctx, e)
 	if err != nil {
 		apiOK = false
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: orphan-hostpath PV list failed: %v — removal half inconclusive",
 			err))
-	} else if len(pvs.Items) == 0 && len(cands) > 0 {
+	} else if len(pvs) == 0 && len(cands) > 0 {
 		// Fail closed like sweeper: an empty cluster PV list while pvc-* dirs
 		// sit on disk is indistinguishable from a wiped watch cache / API error.
 		c.d.State.AppendLog("suspect: orphan-hostpath PV list empty while pvc-* dirs exist — fail closed")
 		c.d.CycleResult(wdeps.CheckOrphanHP, "abort")
 		return
 	} else {
-		for _, pv := range pvs.Items {
+		for _, pv := range pvs {
 			pvNames[pv.Name] = true
 		}
 		c.orphanPVNames = pvNames
@@ -159,6 +158,8 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	var totalBytes int64
 	orphans := 0
+	holdChecked := false
+	held := false
 	for _, cd := range cands {
 		if orphanHPKnownPV(pvNames, cd.name) {
 			continue
@@ -180,7 +181,11 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue // disk pressure gate — keep the evidence
 		}
 		if ok, why := orphanHPRemovable(cd.path); ok {
-			if c.d.HoldLocalAction(ctx) {
+			if !holdChecked {
+				held = c.d.CycleHoldLocalAction(ctx, e)
+				holdChecked = true
+			}
+			if held {
 				c.d.State.SuspectLog(wdeps.CheckOrphanHP+"-hold",
 					fmt.Sprintf("suspect: orphan hostpath %s removable (%s) — cluster maintenance hold, skip", cd.path, why),
 					time.Hour)

@@ -230,7 +230,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		latency)) {
 		c.d.State.Enter(latchdefs.LatchSystemdUnresponsive,
 			fmt.Sprintf("is-system-running timeout %.0fs", latency))
-		if !c.d.HoldLocalAction(ctx) &&
+		if !c.d.CycleHoldLocalAction(ctx, e) &&
 			c.d.State.RateTrySpend("last-systemd-init-cont", systemdInitContInterval) {
 			if err := c.d.Cfg.Seams.Host.KillFn(1, syscall.SIGCONT); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
@@ -256,7 +256,7 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.State.Enter(latchdefs.LatchSystemdSessionBloat, fmt.Sprintf(
 		"abandoned=%d dbus_latency=%.2fs", len(stale), latency))
 	hx := c.d.Cfg.HostExec
-	if hx == nil || probeTimedOut || c.d.HoldLocalAction(ctx) {
+	if hx == nil || probeTimedOut || c.d.CycleHoldLocalAction(ctx, e) {
 		// No host exec wired, PID1 is frozen, or maintenance hold —
 		// evidence + latch only; skip loginctl/systemctl mutations.
 		c.d.CycleResult(wdeps.CheckSystemdSessions, "ok")

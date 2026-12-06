@@ -131,6 +131,28 @@ func (d *Deps) HoldLocalAction(ctx context.Context) bool {
 	return d.Cfg.Coord != nil && d.Cfg.Coord.HoldLocalAction(ctx)
 }
 
+// CycleHoldLocalAction evaluates HoldLocalAction lazily once per cycle
+// when e != nil && e.MemoHold. Canceled contexts still fail closed (true)
+// without poisoning the cached cycle decision.
+func (d *Deps) CycleHoldLocalAction(ctx context.Context, e *CycleEnv) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if e != nil && e.MemoHold {
+		if e.holdLocalDone {
+			return e.holdLocalVal
+		}
+		v := d.HoldLocalAction(ctx)
+		if ctx.Err() != nil {
+			return true
+		}
+		e.holdLocalDone = true
+		e.holdLocalVal = v
+		return v
+	}
+	return d.HoldLocalAction(ctx)
+}
+
 // KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime
 // immediately before calling KillFn to eliminate PID-reuse TOCTOU.
 func (d *Deps) KillPIDVerified(pid int, sig syscall.Signal, wantComm, wantStartTime string) error {
@@ -143,6 +165,67 @@ func (d *Deps) KillPIDVerified(pid int, sig syscall.Signal, wantComm, wantStartT
 // maintenance. Nil Coord → false.
 func (d *Deps) HoldEmergencyHeal(ctx context.Context) bool {
 	return d.Cfg.Coord != nil && d.Cfg.Coord.HoldEmergencyHeal(ctx)
+}
+
+// CycleHoldEmergencyHeal evaluates HoldEmergencyHeal lazily once per cycle
+// when e != nil && e.MemoHold. When ctx is already cancelled it falls
+// through directly so cancellation semantics match HoldEmergencyHeal.
+func (d *Deps) CycleHoldEmergencyHeal(ctx context.Context, e *CycleEnv) bool {
+	if e != nil && e.MemoHold && ctx.Err() == nil {
+		if e.holdEmergencyDone {
+			return e.holdEmergencyVal
+		}
+		v := d.HoldEmergencyHeal(ctx)
+		if ctx.Err() == nil {
+			e.holdEmergencyDone = true
+			e.holdEmergencyVal = v
+		}
+		return v
+	}
+	return d.HoldEmergencyHeal(ctx)
+}
+
+// CyclePVs returns PersistentVolumes (ResourceVersion="0") memoized
+// lazily once per cycle when e != nil && e.MemoPV.
+func (d *Deps) CyclePVs(ctx context.Context, e *CycleEnv) ([]corev1.PersistentVolume, error) {
+	if d == nil || d.Cfg.Client == nil {
+		return nil, errors.New("node-host-agent: no kubernetes client")
+	}
+	if e != nil && e.MemoPV && e.pvListDone {
+		return e.pvList, nil
+	}
+	pvs, err := d.Cfg.Client.CoreV1().PersistentVolumes().
+		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	if err != nil {
+		return nil, err
+	}
+	if e != nil && e.MemoPV {
+		e.pvList = pvs.Items
+		e.pvListDone = true
+	}
+	return pvs.Items, nil
+}
+
+// CyclePVCs returns PersistentVolumeClaims across all namespaces
+// (ResourceVersion="0") memoized lazily once per cycle when
+// e != nil && e.MemoPV.
+func (d *Deps) CyclePVCs(ctx context.Context, e *CycleEnv) ([]corev1.PersistentVolumeClaim, error) {
+	if d == nil || d.Cfg.Client == nil {
+		return nil, errors.New("node-host-agent: no kubernetes client")
+	}
+	if e != nil && e.MemoPV && e.pvcListDone {
+		return e.pvcList, nil
+	}
+	pvcs, err := d.Cfg.Client.CoreV1().PersistentVolumeClaims("").
+		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	if err != nil {
+		return nil, err
+	}
+	if e != nil && e.MemoPV {
+		e.pvcList = pvcs.Items
+		e.pvcListDone = true
+	}
+	return pvcs.Items, nil
 }
 
 // StampLocalRemediation marks NodeCondition LocalRemediationInProgress

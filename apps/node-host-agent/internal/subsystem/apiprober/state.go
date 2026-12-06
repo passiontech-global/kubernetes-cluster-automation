@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -30,6 +31,7 @@ import (
 // cross-process contract stays state-apiserver-backend-stale-*/
 // apibe-gap-*.
 type backendState struct {
+	mu            sync.Mutex
 	qfail         int   // consecutive query failures (TCP alive)
 	frozen        int   // consecutive identical rv_cache while rv_now grows
 	fail          int   // consecutive gap > GapMin
@@ -147,6 +149,8 @@ func dashedIP(addr string) string { return hoststate.DashedHost(addr) }
 // cycles avoid redundant ReadFile/WriteFile syscalls per backend every 30s.
 func (p *Prober) writeGapFile(dir string, b backend, gap int64) {
 	f := filepath.Join(dir, "apibe-gap-"+dashedIP(b.Addr))
+	p.gapDiskMu.Lock()
+	defer p.gapDiskMu.Unlock()
 	if p.gapDisk == nil {
 		p.gapDisk = map[string]diskFileState{}
 	}
@@ -264,7 +268,9 @@ func (p *Prober) pruneWatchdogFiles(dir string, backends []backend) {
 					"file", name, "dir", dir, "error", err,
 				)
 			} else if strings.HasPrefix(name, "apibe-gap-") {
+				p.gapDiskMu.Lock()
 				delete(p.gapDisk, gapPath)
+				p.gapDiskMu.Unlock()
 			}
 		}
 	}
@@ -371,10 +377,29 @@ func (p *Prober) saveState(dir, name string, st *backendState) {
 		st.diskDrain = diskFileState{}
 	}
 	key := stateFileKey(name)
-	p.syncStateInt(filepath.Join(dir, "apibe-qfail-"+key), st.qfail > 0, int64(st.qfail), &st.diskQfail)
-	p.syncStateInt(filepath.Join(dir, "apibe-frozen-"+key), st.frozen > 0, int64(st.frozen), &st.diskFroz)
-	p.syncStateInt(filepath.Join(dir, "apibe-fail-"+key), st.fail > 0, int64(st.fail), &st.diskFail)
-	p.syncStateInt(filepath.Join(dir, "apibe-ok-"+key), st.ok > 0, int64(st.ok), &st.diskOK)
+	// Cap persisted counter streaks at their effective decision thresholds
+	// so saturated wedged/recovering counters stay idempotent on disk without
+	// rewriting+fsyncing incremented numbers every 30s forever.
+	qfailDisk := st.qfail
+	if capFail := max(p.eff.failCycles, 1); qfailDisk > capFail {
+		qfailDisk = capFail
+	}
+	frozDisk := st.frozen
+	if capFroz := max(p.eff.frozen, 1); frozDisk > capFroz {
+		frozDisk = capFroz
+	}
+	failDisk := st.fail
+	if capFail := max(p.eff.failCycles, 1); failDisk > capFail {
+		failDisk = capFail
+	}
+	okDisk := st.ok
+	if capRec := max(p.eff.recoverC, 1); okDisk > capRec {
+		okDisk = capRec
+	}
+	p.syncStateInt(filepath.Join(dir, "apibe-qfail-"+key), st.qfail > 0, int64(qfailDisk), &st.diskQfail)
+	p.syncStateInt(filepath.Join(dir, "apibe-frozen-"+key), st.frozen > 0, int64(frozDisk), &st.diskFroz)
+	p.syncStateInt(filepath.Join(dir, "apibe-fail-"+key), st.fail > 0, int64(failDisk), &st.diskFail)
+	p.syncStateInt(filepath.Join(dir, "apibe-ok-"+key), st.ok > 0, int64(okDisk), &st.diskOK)
 	prev := filepath.Join(dir, "apibe-prevcache-"+key)
 	// The baseline only earns a restart witness while a verdict is
 	// in flight — it exists to resume a frozen/gap/fail streak or a

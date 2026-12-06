@@ -179,18 +179,20 @@ type Collector struct {
 	// mutex (the domains are independent, so the old single mu
 	// split into one lock per domain). Field docs live on the
 	// domain types.
-	seen   latchSeenBook     // collect_watchdog.go — emit-0 bookkeeping
-	k0s    k0sDriftCache     // collect_k0sdrift.go — mtime+size config cache
-	cpu    cpuDeliveredProbe // collect_psi_cpu.go — busy-loop probe
-	fs     fsProbeState      // collect_fs.go — hung-mount probes
-	ino    inotifyCache      // collect_inotify.go — >80% warn edge flags
-	lpv    localpvCache      // collect_localpv.go — du walk cache
-	fdscan fdLinkCache       // collect_fdlinks.go — shared inotify+ebpf /proc fd sweep (singleflight)
-	ebpf   ebpfJITCache      // collect_ebpf.go — 60s singleflight /proc/vmallocinfo cache
-	proc   procScanCache     // collect_procs_scan.go — shared /proc walk (daemon-fd + zombies)
-	scopes scopesCache       // collect_procs_cgroup.go — systemd scope-count TTL cache
-	k8s135 k8s135Cache       // collect_k8s135_readiness.go — k8s 1.35 readiness cache
-	certs  certNotAfterCache // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
+	seen       latchSeenBook                             // collect_watchdog.go — emit-0 bookkeeping
+	k0s        k0sDriftCache                             // collect_k0sdrift.go — mtime+size config cache
+	cpu        cpuDeliveredProbe                         // collect_psi_cpu.go — busy-loop probe
+	fs         fsProbeState                              // collect_fs.go — hung-mount probes
+	ino        inotifyCache                              // collect_inotify.go — >80% warn edge flags
+	lpv        localpvCache                              // collect_localpv.go — du walk cache
+	fdscan     fdLinkCache                               // collect_fdlinks.go — shared inotify+ebpf /proc fd sweep (singleflight)
+	ebpf       ebpfJITCache                              // collect_ebpf.go — 60s singleflight /proc/vmallocinfo cache
+	proc       procScanCache                             // collect_procs_scan.go — shared /proc walk (daemon-fd + zombies)
+	scopes     scopesCache                               // collect_procs_cgroup.go — systemd scope-count TTL cache
+	k8s135     k8s135Cache                               // collect_k8s135_readiness.go — k8s 1.35 readiness cache
+	certs      certNotAfterCache                         // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
+	kubeletCfg procfs.PinnedFileCache[kubeletYAMLResult] // stat-key memoized kubelet config.yaml (posture + k8s135)
+	pkiHashes  procfs.PinnedFileCache[string]            // stat-key memoized SHA-256 digests (sa.pub, front-proxy-ca.crt)
 	// wr is the host-sysctl write bookkeeping (host_writes.go) —
 	// clocksource restore + aio-max-nr bump run on the latch tick,
 	// never on the scrape path.

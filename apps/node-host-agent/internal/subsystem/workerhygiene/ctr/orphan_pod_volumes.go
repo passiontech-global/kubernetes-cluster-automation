@@ -204,7 +204,7 @@ func (c *OrphanPodVolsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			}
 			continue
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("suspect: orphan-pod-volumes reap held — cluster maintenance in progress")
 			continue
 		}

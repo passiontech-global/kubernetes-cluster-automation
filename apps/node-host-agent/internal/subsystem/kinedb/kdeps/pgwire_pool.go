@@ -407,8 +407,25 @@ func isWireQueryServerErr(err error) bool {
 }
 
 func formatPGResults(results []*pgconn.Result) string {
+	return formatPGResultsOpts(results, false)
+}
+
+func formatPGResultsWithHeaders(results []*pgconn.Result) string {
+	return formatPGResultsOpts(results, true)
+}
+
+func formatPGResultsOpts(results []*pgconn.Result, includeHeaders bool) string {
 	var sb strings.Builder
 	for _, res := range results {
+		if includeHeaders && len(res.FieldDescriptions) > 0 {
+			for i, fd := range res.FieldDescriptions {
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				sb.WriteString(fd.Name)
+			}
+			sb.WriteByte('\n')
+		}
 		for _, row := range res.Rows {
 			for i, col := range row {
 				if i > 0 {

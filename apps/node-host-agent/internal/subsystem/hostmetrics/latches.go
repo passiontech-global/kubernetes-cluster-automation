@@ -180,6 +180,11 @@ var hostmetricsOwnedTouchLatches = []string{
 	// Wave-13A latches — block storage fabric and software RAID.
 	latchdefs.LatchStorageFabricDegraded,
 	latchdefs.LatchRAIDArrayDegraded,
+	// Wave-14A / Wave-6 latches — modules, reboot-required, swap thrash, XFS frag.
+	latchdefs.LatchKernelModulesMissing,
+	latchdefs.LatchNodeRebootRequired,
+	latchdefs.LatchSwapThrashing,
+	latchdefs.LatchXFSFragmentationPressure,
 }
 
 // --- kernel-keys-pressure: /proc/key-users kernel keyring quota ---

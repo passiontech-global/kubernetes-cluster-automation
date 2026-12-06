@@ -45,8 +45,8 @@ import (
 // signatures are compiled into kernelDeadlockRe too) and the
 // KernelHungTasks evidence latches below.
 var (
-	kernelSoftLockupRe = regexp.MustCompile(`watchdog: BUG: soft lockup - CPU#\d+ stuck for \d+s!`)
-	kernelRCUStallRe   = regexp.MustCompile(`INFO: rcu_(?:sched|preempt|bh) (?:self-)?detected stall on CPU`)
+	kernelSoftLockupRe = kmsg.SoftLockupRe
+	kernelRCUStallRe   = kmsg.RCUStallRe
 )
 
 // kernel-monitor.json temporary rules (the upstream set, trimmed to
@@ -56,43 +56,32 @@ var kernelTempRules = []rule{
 	{"OOMKilling", regexp.MustCompile(`Killed process \d+ .* out of memory|Out of memory: Killed process`)},
 	{"TaskHung", regexp.MustCompile(`task [\S ]+:\w+ blocked for more than \w+ seconds`)},
 	{"KernelOops", regexp.MustCompile(`BUG: unable to handle kernel|kernel BUG at|Oops:`)},
-	{"Ext4Error", regexp.MustCompile(`EXT4-fs error`)},
+	{"Ext4Error", kmsg.Ext4ErrorRe},
 	{"Ext4Warning", regexp.MustCompile(`EXT4-fs warning`)},
-	{"ConntrackTableFull", regexp.MustCompile(`nf_conntrack.*table full`)},
-	{"FilesystemIOError", regexp.MustCompile(`Buffer I/O error on dev|XFS.*[Mm]etadata I/O error`)},
+	{"ConntrackTableFull", kmsg.ConntrackTableFullRe},
+	{"FilesystemIOError", kmsg.FilesystemIOErrorRe},
 	{"KernelSoftLockup", kernelSoftLockupRe},
 	{"KernelRCUStall", kernelRCUStallRe},
 	// kernel-pressure additions — the fragmentation/neighbour/NIC/TCP
 	// signatures hostmetrics' kmsg drain also classifies into
 	// state-dir latches; here they are temporary rules (counter +
 	// Event) like the upstream kernel-monitor set.
-	{"PageAllocFailure", regexp.MustCompile(`page allocation failure: order:[1-9]`)},
-	{"NeighborTableOverflow", regexp.MustCompile(`neighbour: (?:arp|ndisc)_cache: neighbor table overflow`)},
-	{"NetdevTxTimeout", regexp.MustCompile(`NETDEV WATCHDOG: .* transmit queue [0-9]+ timed out`)},
+	{"PageAllocFailure", kmsg.PageAllocFailRe},
+	{"NeighborTableOverflow", kmsg.NeighOverflowRe},
+	{"NetdevTxTimeout", kmsg.NetdevTxTimeoutRe},
 	{"TCPMemoryPressure", regexp.MustCompile(`TCP: out of memory -- consider tuning tcp_mem`)},
 	// Self-healing wave: the hardware-error signatures the kernelfail
 	// hardware guard also classifies into state latches — here they
 	// are temporary rules (counter + Event) like the upstream set.
-	{"HardwareMemoryError", regexp.MustCompile(
-		`mce: \[Hardware Error\].*(?:Uncorrected|Fatal|PCC=1)|` +
-			`EDAC MC\d+: [1-9]\d* UE|` +
-			`Memory failure: 0x[0-9a-f]+: (?:Sending SIGBUS|recovery action .* Failed)`)},
-	{"PCIeBusError", regexp.MustCompile(
-		// Kernel >=5.7 spells the severity "Uncorrectable" (was
-		// "Uncorrected"); kernel >=5.18 prints NVMe resets as
-		// "I/O tag <n> ... timeout, reset controller" — both
-		// spellings must match or the rule goes blind upstream.
-		`PCIe Bus Error: severity=Uncorrect(?:ed|able)(?:\s*\(Fatal\)|,\s*type=Fatal)|AER: (?:Uncorrect(?:ed|able)\s*\(Fatal\)|Fatal)|` +
-			`nvme nvme\d+: I/O (?:tag )?\d+.* timeout, reset(?:ting)? controller`)},
-	{"GPUXidError", regexp.MustCompile(
-		`NVRM: Xid \(PCI:[^)]+\): (?:31|43|48|74|79|94|95|119|120),`)},
+	{"HardwareMemoryError", kmsg.HWCorruptRe},
+	{"PCIeBusError", kmsg.PCIeNVMeResetRe},
+	{"GPUXidError", kmsg.GPUXidRe},
 	// Non-fatal Xids 31/43 stay in GPUXidError per the plan's code
 	// set — they surface as warning Events without latching
 	// GPUHardwareError (kernelfail's gpuFatalXidRe keeps the fatal
 	// subset only). The uvm hang is the driver-side signature of the
 	// same condition class.
-	{"GPUUVHang", regexp.MustCompile(
-		`uvm[^\n]*(?:global fatal error|channel error)`)},
+	{"GPUUVHang", kmsg.GPUUVHangRe},
 }
 
 // kernelDeadlockRe is the permanent KernelDeadlock rule — the

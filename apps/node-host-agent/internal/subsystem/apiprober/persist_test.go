@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -320,10 +321,17 @@ func TestPersistFlushCoversCancelledCycle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	// hub1 runs to completion before cancellation (recording its real
-	// HTTP 500 failure). Cancel hits during hub2: hub2's probeOne must
-	// short-circuit without classifying/mutating/persisting failure counters.
+	// HTTP 500 failure). Because backends probe concurrently, wait for
+	// hub1's query-fail verdict to land before hub2's TCPCheck cancels ctx.
 	p.cfg.TCPCheck = func(_ context.Context, addr string) error {
 		if addr == good.addr() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if promtestutil.ToFloat64(p.probeFailures.WithLabelValues("hub1", "query")) >= 1 {
+					break
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
 			cancel()
 		}
 		return nil

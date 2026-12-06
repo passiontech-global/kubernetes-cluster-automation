@@ -107,20 +107,6 @@ func (c *CoredumpGCCheck) coredumpGC() {
 	c.d.Actions.WithLabelValues(wdeps.CheckCoredumpGC, "coredump_rm").Inc()
 }
 
-// podDeclaresEphemeralStorage reports whether ANY container of the
-// pod (init + regular) pins a limits.ephemeral-storage value.
-func podDeclaresEphemeralStorage(pod *corev1.Pod) bool {
-	if pod == nil {
-		return false
-	}
-	for i := range pod.Spec.InitContainers {
-		if _, ok := pod.Spec.InitContainers[i].Resources.Limits[corev1.ResourceEphemeralStorage]; ok {
-			return true
-		}
-	}
-	return podRegularContainerDeclaresEphemeralStorage(pod)
-}
-
 // podRegularContainerDeclaresEphemeralStorage reports whether ANY regular
 // (non-init) container of the pod pins a limits.ephemeral-storage bound —
 // an init container's bound must not exempt unbounded regular containers in

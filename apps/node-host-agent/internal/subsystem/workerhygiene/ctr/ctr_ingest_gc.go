@@ -150,7 +150,7 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				"suspect: ctr-ingest-gc still pending cap=%d", c.d.Cfg.Ctr.MaxTaskClean))
 			break
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.SuspectLog("ctr-ingest-gc-hold",
 				"suspect: ctr-ingest-gc held — cluster maintenance in progress",
 				time.Hour)
@@ -263,7 +263,7 @@ func maybeReapOrphanLeases(d *wdeps.Deps, ctx context.Context, e *wdeps.CycleEnv
 				d.Cfg.Ctr.MaxTaskClean))
 			break
 		}
-		if d.HoldLocalAction(ctx) {
+		if d.CycleHoldLocalAction(ctx, e) {
 			d.State.SuspectLog("ctr-ingest-gc-hold",
 				"suspect: ctr-ingest-gc lease reap held — cluster maintenance in progress",
 				time.Hour)
@@ -286,7 +286,7 @@ func maybePruneContentStore(d *wdeps.Deps, ctx context.Context, e *wdeps.CycleEn
 	// Lease reaper FIRST: an orphan lease pins the blobs the prune
 	// would drop — reaping it lets this GC pass actually reclaim.
 	maybeReapOrphanLeases(d, ctx, e)
-	if d.HoldLocalAction(ctx) {
+	if d.CycleHoldLocalAction(ctx, e) {
 		d.State.SuspectLog("ctr-ingest-gc-hold",
 			"suspect: ctr-ingest-gc content prune held — cluster maintenance in progress",
 			time.Hour)

@@ -18,7 +18,6 @@
 package procfs
 
 import (
-	"encoding/hex"
 	"os"
 	"strconv"
 	"strings"
@@ -160,19 +159,4 @@ func ReadNDISCStats(path string) (NDISCStats, bool) {
 		}
 	}
 	return st, entIdx >= 0 && fullIdx >= 0
-}
-
-// HexDecode is a small helper kept for callers that need raw hex
-// column decoding outside the stats parser (tests, future NUD
-// detail reads).
-func HexDecode(s string) (uint64, error) {
-	b, err := hex.DecodeString(strings.TrimSpace(s))
-	if err != nil {
-		return 0, err
-	}
-	var v uint64
-	for _, c := range b {
-		v = v<<8 | uint64(c)
-	}
-	return v, nil
 }

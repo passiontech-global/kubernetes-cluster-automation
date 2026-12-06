@@ -5,6 +5,7 @@ package apiprober
 
 import (
 	"context"
+	"sync"
 )
 
 // probeVerdict is one backend's probe-round outcome — the two
@@ -17,23 +18,31 @@ type probeVerdict struct {
 	fresh bool
 }
 
-// probeBackends runs the per-backend probe loop and returns the
-// cycle's aggregate: the total fresh count, primaryFresh (strictly
-// discovered non-VIP backends that are fresh), the stale set, the
-// status snapshot every later phase reads, the VIP entries held out
-// of probing, and aborted — true when ctx died mid-loop (the caller
-// returns early, same as the old inline ctx.Err() check).
+type backendProbeOutcome struct {
+	updated backend
+	verdict probeVerdict
+}
+
+// probeBackends runs the per-backend probe loop across non-VIP backends in
+// parallel (preserving sequential cache-before-live order inside each backend)
+// and returns the cycle's aggregate in deterministic backend order: the total
+// fresh count, primaryFresh (strictly discovered non-VIP backends that are
+// fresh), the stale set, the status snapshot every later phase reads, the VIP
+// entries held out of probing, and aborted — true when ctx died mid-loop (the
+// caller returns early, same as the old inline ctx.Err() check).
 func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh int,
 	stale map[string]bool, statusByName map[string]backend,
 	aborted bool) {
 
+	if ctx.Err() != nil {
+		return 0, 0, nil, nil, true
+	}
 	stale = map[string]bool{}
 	statusByName = make(map[string]backend, len(backends))
+	states := make([]*backendState, len(backends))
+	probeIdxs := make([]int, 0, len(backends))
 	for i := range backends {
-		if ctx.Err() != nil {
-			return 0, 0, nil, nil, true
-		}
 		b := &backends[i]
 		statusByName[b.Name] = *b
 		st := p.stateFor(b.Name)
@@ -44,20 +53,51 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 			// restores too.
 			p.loadState(wdir, b.Name, st)
 		}
-		if b.vip() {
-			continue
+		states[i] = st
+		if !b.vip() {
+			probeIdxs = append(probeIdxs, i)
 		}
-		v := p.probeOne(ctx, b, st, wdir, svnameByAddr)
-		if ctx.Err() != nil {
-			return 0, 0, nil, nil, true
+	}
+
+	outcomes := make([]backendProbeOutcome, len(backends))
+	if len(probeIdxs) == 1 {
+		idx := probeIdxs[0]
+		bCopy := backends[idx]
+		st := states[idx]
+		st.mu.Lock()
+		v := p.probeOne(ctx, &bCopy, st, wdir, svnameByAddr)
+		st.mu.Unlock()
+		outcomes[idx] = backendProbeOutcome{updated: bCopy, verdict: v}
+	} else if len(probeIdxs) > 1 {
+		var wg sync.WaitGroup
+		wg.Add(len(probeIdxs))
+		for _, idx := range probeIdxs {
+			go func(idx int) {
+				defer wg.Done()
+				bCopy := backends[idx]
+				st := states[idx]
+				st.mu.Lock()
+				v := p.probeOne(ctx, &bCopy, st, wdir, svnameByAddr)
+				st.mu.Unlock()
+				outcomes[idx] = backendProbeOutcome{updated: bCopy, verdict: v}
+			}(idx)
 		}
-		statusByName[b.Name] = *b
-		if v.stale {
-			stale[b.Name] = true
+		wg.Wait()
+	}
+	if ctx.Err() != nil {
+		return 0, 0, nil, nil, true
+	}
+
+	for _, idx := range probeIdxs {
+		res := outcomes[idx]
+		backends[idx] = res.updated
+		statusByName[res.updated.Name] = res.updated
+		if res.verdict.stale {
+			stale[res.updated.Name] = true
 		}
-		if v.fresh {
+		if res.verdict.fresh {
 			fresh++
-			if b.discovered && !b.vip() {
+			if res.updated.discovered && !res.updated.vip() {
 				primaryFresh++
 			}
 		}

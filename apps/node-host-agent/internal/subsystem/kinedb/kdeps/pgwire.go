@@ -20,6 +20,53 @@ func (d *Deps) wireDirectQuery(ctx context.Context, db, user, pass, appName, sql
 	return d.wireQueryTo(ctx, d.Cfg.DirectWireAddr, db, true, user, pass, appName, sql)
 }
 
+// WirePoolQuery runs a read-only statement over pgwire against WireAddr
+// (PgBouncer pooler) on db without wrapping in BEGIN/SET LOCAL, so both
+// standard reads ("select 1") and PgBouncer admin commands ("SHOW POOLS" on
+// db "pgbouncer") execute directly. Returns (output, used=true, err) when
+// pgwire handled the attempt, or ("", false, nil) when WireAddr is disabled or
+// a connection/pooler error warrants `exec psql` fallback.
+func (d *Deps) WirePoolQuery(ctx context.Context, db, user, pass, appName, sql string, includeHeaders bool) (string, bool, error) {
+	if !d.wireEnabled() {
+		return "", false, nil
+	}
+	if db == "" {
+		db = pgWireDatabase
+	}
+	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
+	defer acqCancel()
+
+	conn, err := d.pgAcquireDB(acqCtx, d.Cfg.WireAddr, db, user, pass, appName, false, false)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
+		if wireShouldFallbackConn(ctx, false, err) {
+			d.warnWireFallback(err)
+			return "", false, nil
+		}
+		return "", true, err
+	}
+	defer conn.Release()
+
+	qctx, qcancel := context.WithTimeout(ctx, d.Cfg.CmdTimeout)
+	defer qcancel()
+
+	results, qerr := conn.Conn().PgConn().Exec(qctx, sql).ReadAll()
+	if qerr != nil {
+		cancelAndCloseTimedOutConn(qctx, conn)
+		if wireShouldFallbackConn(ctx, false, qerr) {
+			d.warnWireFallback(qerr)
+			return "", false, nil
+		}
+		return d.wireHandleErr(ctx, qerr)
+	}
+	if includeHeaders {
+		return formatPGResultsWithHeaders(results), true, nil
+	}
+	return formatPGResults(results), true, nil
+}
+
 func (d *Deps) wireQueryDB(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
 	nonTx := hasNonTxSQL(sql)
 	if nonTx {

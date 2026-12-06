@@ -170,7 +170,7 @@ func (c *MountinfoCheck) reapOrphanLoops(
 		}
 		// Destructive heal gate: an L1/L3 maintenance hold must never be
 		// overridden by this background reaper.
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.SuspectLog("loop-detach-held",
 				"suspect: mountinfo-hygiene loop detach held by maintenance",
 				loopSuspectLogCadence)

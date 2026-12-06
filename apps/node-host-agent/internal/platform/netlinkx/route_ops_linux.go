@@ -22,6 +22,12 @@ func LinkExists(pid int, name string) (bool, error) {
 	return idx > 0, err
 }
 
+// LinkExists reports whether a network interface named name exists in this session's netns.
+func (s *RouteSession) LinkExists(name string) (bool, error) {
+	idx, err := s.LinkIndex(name)
+	return idx > 0, err
+}
+
 // LinkIndex returns the kernel interface index of name in pid's network
 // namespace, or (0, nil) when the link does not exist.
 func LinkIndex(pid int, name string) (int, error) {
@@ -29,32 +35,65 @@ func LinkIndex(pid int, name string) (int, error) {
 		return 0, nil
 	}
 	idx := 0
-	err := withRouteHandle(pid, func(h *netlink.Handle) error {
-		l, lerr := h.LinkByName(name)
-		if lerr != nil {
-			var notFound netlink.LinkNotFoundError
-			if errors.As(lerr, &notFound) {
-				return nil
-			}
-			return lerr
-		}
-		idx = l.Attrs().Index
-		return nil
+	err := WithRouteSession(pid, func(s *RouteSession) error {
+		var ierr error
+		idx, ierr = s.LinkIndex(name)
+		return ierr
 	})
 	return idx, err
+}
+
+// LinkIndex returns the kernel interface index of name in this session's netns,
+// or (0, nil) when the link does not exist.
+func (s *RouteSession) LinkIndex(name string) (int, error) {
+	if name == "" {
+		return 0, nil
+	}
+	h, err := s.handle()
+	if err != nil {
+		return 0, err
+	}
+	l, lerr := h.LinkByName(name)
+	if lerr != nil {
+		var notFound netlink.LinkNotFoundError
+		if errors.As(lerr, &notFound) {
+			return 0, nil
+		}
+		return 0, lerr
+	}
+	return l.Attrs().Index, nil
 }
 
 // Routes returns all IPv4 routes across all routing tables in pid's netns.
 func Routes(pid int) ([]netlink.Route, error) {
 	var out []netlink.Route
-	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+	err := WithRouteSession(pid, func(s *RouteSession) error {
 		var rerr error
-		out, rerr = h.RouteListFiltered(netlink.FAMILY_V4,
-			&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
-			netlink.RT_FILTER_TABLE)
+		out, rerr = s.Routes()
 		return rerr
 	})
 	return out, err
+}
+
+// Routes returns all IPv4 routes across all routing tables in this session's netns.
+func (s *RouteSession) Routes() ([]netlink.Route, error) {
+	h, err := s.handle()
+	if err != nil {
+		return nil, err
+	}
+	return h.RouteListFiltered(netlink.FAMILY_V4,
+		&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
+		netlink.RT_FILTER_TABLE)
+}
+
+func validateRuleAdd(rule netlink.Rule) error {
+	if IsProtectedKernelRule(rule) {
+		return fmt.Errorf("rule add: refusing to add kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
+	}
+	if rule.Table <= 0 || rule.Table == unix.RT_TABLE_COMPAT || rule.Table == unix.RT_TABLE_DEFAULT || rule.Table == unix.RT_TABLE_LOCAL {
+		return fmt.Errorf("rule add: refusing to add rule targeting reserved table %d", rule.Table)
+	}
+	return nil
 }
 
 // RuleAdd installs a policy routing rule in pid's netns (ignoring EEXIST).
@@ -62,132 +101,236 @@ func Routes(pid int) ([]netlink.Route, error) {
 // unqualified catch-all rules targeting reserved tables) and rules targeting
 // reserved tables other than qualified bypasses to main (254).
 func RuleAdd(pid int, rule netlink.Rule) error {
-	if IsProtectedKernelRule(rule) {
-		return fmt.Errorf("rule add: refusing to add kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
-	}
-	if rule.Table <= 0 || rule.Table == unix.RT_TABLE_COMPAT || rule.Table == unix.RT_TABLE_DEFAULT || rule.Table == unix.RT_TABLE_LOCAL {
-		return fmt.Errorf("rule add: refusing to add rule targeting reserved table %d", rule.Table)
-	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		err := h.RuleAdd(&rule)
-		if errors.Is(err, unix.EEXIST) {
-			return nil
-		}
+	if err := validateRuleAdd(rule); err != nil {
 		return err
+	}
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RuleAdd(rule)
 	})
 }
 
-// LinkSetTxQLen sets the transmit queue length on link name in pid's netns.
-// Refuses empty names, the loopback interface ("lo"), and non-positive qlen.
-func LinkSetTxQLen(pid int, name string, qlen int) error {
+// RuleAdd installs a policy routing rule in this session's netns (ignoring EEXIST).
+func (s *RouteSession) RuleAdd(rule netlink.Rule) error {
+	if err := validateRuleAdd(rule); err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	if err := h.RuleAdd(&rule); err != nil && !errors.Is(err, unix.EEXIST) {
+		return err
+	}
+	return nil
+}
+
+func validateLinkSetTxQLen(name string, qlen int) error {
 	if name == "" || name == "lo" {
 		return fmt.Errorf("link set txqueuelen: refusing to modify protected interface %q", name)
 	}
 	if qlen <= 0 {
 		return fmt.Errorf("link set txqueuelen: invalid qlen %d for %q", qlen, name)
 	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		l, err := h.LinkByName(name)
-		if err != nil {
-			return err
-		}
-		return h.LinkSetTxQLen(l, qlen)
+	return nil
+}
+
+// LinkSetTxQLen sets the transmit queue length on link name in pid's netns.
+// Refuses empty names, the loopback interface ("lo"), and non-positive qlen.
+func LinkSetTxQLen(pid int, name string, qlen int) error {
+	if err := validateLinkSetTxQLen(name, qlen); err != nil {
+		return err
+	}
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.LinkSetTxQLen(name, qlen)
 	})
+}
+
+// LinkSetTxQLen sets the transmit queue length on link name in this session's netns.
+func (s *RouteSession) LinkSetTxQLen(name string, qlen int) error {
+	if err := validateLinkSetTxQLen(name, qlen); err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	l, err := h.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	return h.LinkSetTxQLen(l, qlen)
+}
+
+func validateRuleDel(rule netlink.Rule) error {
+	if IsProtectedKernelRule(rule) {
+		return fmt.Errorf("rule del: refusing to delete kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
+	}
+	return nil
 }
 
 // RuleDel deletes a policy routing rule in pid's netns (ignoring ENOENT).
 // Refuses kernel built-in rules (pref 0/32766/32767, table local, or
 // unqualified catch-all rules targeting reserved tables).
 func RuleDel(pid int, rule netlink.Rule) error {
-	if IsProtectedKernelRule(rule) {
-		return fmt.Errorf("rule del: refusing to delete kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
-	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		err := h.RuleDel(&rule)
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
-			return nil
-		}
+	if err := validateRuleDel(rule); err != nil {
 		return err
+	}
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RuleDel(rule)
 	})
+}
+
+// RuleDel deletes a policy routing rule in this session's netns (ignoring ENOENT).
+func (s *RouteSession) RuleDel(rule netlink.Rule) error {
+	if err := validateRuleDel(rule); err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	if err := h.RuleDel(&rule); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+		return err
+	}
+	return nil
+}
+
+func validateRouteDelHost(dst net.IP, table int) (net.IP, error) {
+	if table <= 0 || table == unix.RT_TABLE_LOCAL {
+		return nil, fmt.Errorf("route del host: refusing to delete from protected table %d", table)
+	}
+	ip4 := dst.To4()
+	if ip4 == nil {
+		return nil, fmt.Errorf("route del host: invalid IPv4 %v", dst)
+	}
+	if ip4.Equal(net.IPv4zero) || ip4.IsLoopback() {
+		return nil, fmt.Errorf("route del host: refusing to delete protected IPv4 %s", ip4)
+	}
+	return ip4, nil
 }
 
 // RouteDelHost deletes a /32 host route in table from pid's netns.
 // Refuses RT_TABLE_LOCAL (255), non-positive/unspec tables, 0.0.0.0,
 // and loopback destinations.
 func RouteDelHost(pid int, dst net.IP, table int) error {
-	if table <= 0 || table == unix.RT_TABLE_LOCAL {
-		return fmt.Errorf("route del host: refusing to delete from protected table %d", table)
+	if _, err := validateRouteDelHost(dst, table); err != nil {
+		return err
 	}
-	ip4 := dst.To4()
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RouteDelHost(dst, table)
+	})
+}
+
+// RouteDelHost deletes a /32 host route in table from this session's netns.
+func (s *RouteSession) RouteDelHost(dst net.IP, table int) error {
+	ip4, err := validateRouteDelHost(dst, table)
+	if err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	err = h.RouteDel(&netlink.Route{
+		Dst:   &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)},
+		Table: table,
+	})
+	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
+}
+
+func validateRouteReplaceDefault(dev string, src net.IP, table int) (net.IP, error) {
+	if IsReservedRouteTable(table) {
+		return nil, fmt.Errorf("route replace default: refusing to write kernel reserved table %d", table)
+	}
+	if dev == "" || dev == "lo" {
+		return nil, fmt.Errorf("route replace default: refusing to write protected interface %q", dev)
+	}
+	ip4 := src.To4()
 	if ip4 == nil {
-		return fmt.Errorf("route del host: invalid IPv4 %v", dst)
+		return nil, fmt.Errorf("route replace default: invalid IPv4 src %v", src)
 	}
 	if ip4.Equal(net.IPv4zero) || ip4.IsLoopback() {
-		return fmt.Errorf("route del host: refusing to delete protected IPv4 %s", ip4)
+		return nil, fmt.Errorf("route replace default: refusing protected IPv4 src %s", ip4)
 	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		err := h.RouteDel(&netlink.Route{
-			Dst:   &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)},
-			Table: table,
-		})
-		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return err
-	})
+	return ip4, nil
 }
 
 // RouteReplaceDefault replaces the IPv4 default route in table via dev with src.
 // Refuses reserved tables, empty/loopback interface ("lo"), 0.0.0.0, and loopback IPs.
 func RouteReplaceDefault(pid int, dev string, src net.IP, table int) error {
-	if IsReservedRouteTable(table) {
-		return fmt.Errorf("route replace default: refusing to write kernel reserved table %d", table)
+	if _, err := validateRouteReplaceDefault(dev, src, table); err != nil {
+		return err
 	}
-	if dev == "" || dev == "lo" {
-		return fmt.Errorf("route replace default: refusing to write protected interface %q", dev)
-	}
-	ip4 := src.To4()
-	if ip4 == nil {
-		return fmt.Errorf("route replace default: invalid IPv4 src %v", src)
-	}
-	if ip4.Equal(net.IPv4zero) || ip4.IsLoopback() {
-		return fmt.Errorf("route replace default: refusing protected IPv4 src %s", ip4)
-	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		link, lerr := h.LinkByName(dev)
-		if lerr != nil {
-			return lerr
-		}
-		return h.RouteReplace(&netlink.Route{
-			LinkIndex: link.Attrs().Index,
-			Src:       ip4,
-			Table:     table,
-			Scope:     netlink.SCOPE_LINK,
-		})
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RouteReplaceDefault(dev, src, table)
 	})
+}
+
+// RouteReplaceDefault replaces the IPv4 default route in table via dev with src in this session's netns.
+func (s *RouteSession) RouteReplaceDefault(dev string, src net.IP, table int) error {
+	ip4, err := validateRouteReplaceDefault(dev, src, table)
+	if err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	link, lerr := h.LinkByName(dev)
+	if lerr != nil {
+		return lerr
+	}
+	return h.RouteReplace(&netlink.Route{
+		LinkIndex: link.Attrs().Index,
+		Src:       ip4,
+		Table:     table,
+		Scope:     netlink.SCOPE_LINK,
+	})
+}
+
+func validateRouteFlushTable(table int) error {
+	if IsReservedRouteTable(table) {
+		return fmt.Errorf("route flush table: refusing to flush kernel reserved table %d", table)
+	}
+	return nil
 }
 
 // RouteFlushTable deletes all IPv4 routes in table from pid's netns.
 func RouteFlushTable(pid int, table int) error {
-	if IsReservedRouteTable(table) {
-		return fmt.Errorf("route flush table: refusing to flush kernel reserved table %d", table)
+	if err := validateRouteFlushTable(table); err != nil {
+		return err
 	}
-	return withRouteHandle(pid, func(h *netlink.Handle) error {
-		routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-			&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
-		if rerr != nil {
-			return rerr
-		}
-		var firstErr error
-		for i := range routes {
-			if derr := h.RouteDel(&routes[i]); derr != nil &&
-				!errors.Is(derr, unix.ESRCH) && !errors.Is(derr, unix.ENOENT) &&
-				firstErr == nil {
-				firstErr = derr
-			}
-		}
-		return firstErr
+	return WithRouteSession(pid, func(s *RouteSession) error {
+		return s.RouteFlushTable(table)
 	})
+}
+
+// RouteFlushTable deletes all IPv4 routes in table from this session's netns.
+func (s *RouteSession) RouteFlushTable(table int) error {
+	if err := validateRouteFlushTable(table); err != nil {
+		return err
+	}
+	h, err := s.handle()
+	if err != nil {
+		return err
+	}
+	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
+		&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	if rerr != nil {
+		return rerr
+	}
+	var firstErr error
+	for i := range routes {
+		if derr := h.RouteDel(&routes[i]); derr != nil &&
+			!errors.Is(derr, unix.ESRCH) && !errors.Is(derr, unix.ENOENT) &&
+			firstErr == nil {
+			firstErr = derr
+		}
+	}
+	return firstErr
 }
 
 // RouteTablesForDev returns the sorted unique non-reserved IPv4 routing
@@ -196,28 +339,39 @@ func RouteFlushTable(pid int, table int) error {
 // excluded so foreign-table cleanup never matches main or local.
 func RouteTablesForDev(pid int, dev string) ([]int, error) {
 	var tables []int
-	err := withRouteHandle(pid, func(h *netlink.Handle) error {
-		link, lerr := h.LinkByName(dev)
-		if lerr != nil {
-			var notFound netlink.LinkNotFoundError
-			if errors.As(lerr, &notFound) {
-				return nil
-			}
-			return lerr
-		}
-		routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-			&netlink.Route{
-				Table:     unix.RT_TABLE_UNSPEC,
-				LinkIndex: link.Attrs().Index,
-			},
-			netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
-		if rerr != nil {
-			return rerr
-		}
-		tables = filterCustomDevTables(routes)
-		return nil
+	err := WithRouteSession(pid, func(s *RouteSession) error {
+		var rerr error
+		tables, rerr = s.RouteTablesForDev(dev)
+		return rerr
 	})
 	return tables, err
+}
+
+// RouteTablesForDev returns the sorted unique non-reserved IPv4 routing
+// table IDs containing routes out of dev in this session's netns.
+func (s *RouteSession) RouteTablesForDev(dev string) ([]int, error) {
+	h, err := s.handle()
+	if err != nil {
+		return nil, err
+	}
+	link, lerr := h.LinkByName(dev)
+	if lerr != nil {
+		var notFound netlink.LinkNotFoundError
+		if errors.As(lerr, &notFound) {
+			return nil, nil
+		}
+		return nil, lerr
+	}
+	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
+		&netlink.Route{
+			Table:     unix.RT_TABLE_UNSPEC,
+			LinkIndex: link.Attrs().Index,
+		},
+		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return filterCustomDevTables(routes), nil
 }
 
 // filterCustomDevTables extracts sorted, unique, non-reserved routing

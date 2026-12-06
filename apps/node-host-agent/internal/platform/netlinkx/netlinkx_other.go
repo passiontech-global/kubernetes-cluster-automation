@@ -93,3 +93,63 @@ func RouteFlushTable(int, int) error { return errNotLinux }
 
 // RouteTablesForDev refuses off Linux.
 func RouteTablesForDev(int, string) ([]int, error) { return nil, errNotLinux }
+
+// RouteSession is the non-Linux stub for scoped NETLINK_ROUTE sessions.
+type RouteSession struct{}
+
+// OpenRouteSession refuses off Linux.
+func OpenRouteSession(int) (*RouteSession, error) { return nil, errNotLinux }
+
+// WithRouteSession refuses off Linux.
+func WithRouteSession(int, func(*RouteSession) error) error { return errNotLinux }
+
+// Close is a no-op off Linux.
+func (*RouteSession) Close() error { return nil }
+
+// Rules refuses off Linux.
+func (*RouteSession) Rules() ([]netlink.Rule, error) { return nil, errNotLinux }
+
+// RulesV4 refuses off Linux.
+func (*RouteSession) RulesV4() ([]netlink.Rule, error) { return nil, errNotLinux }
+
+// LinkAddrs refuses off Linux.
+func (*RouteSession) LinkAddrs(string) ([]netlink.Addr, error) { return nil, errNotLinux }
+
+// LinkDel refuses off Linux.
+func (*RouteSession) LinkDel(string) error { return errNotLinux }
+
+// LinkSetTxQLen refuses off Linux.
+func (*RouteSession) LinkSetTxQLen(string, int) error { return errNotLinux }
+
+// RouteGetVia refuses off Linux.
+func (*RouteSession) RouteGetVia(net.IP, uint32) (net.IP, error) { return nil, errNotLinux }
+
+// FlushNeighbors refuses off Linux.
+func (*RouteSession) FlushNeighbors(bool, string) (int, error) { return 0, errNotLinux }
+
+// LinkExists refuses off Linux.
+func (*RouteSession) LinkExists(string) (bool, error) { return false, errNotLinux }
+
+// LinkIndex refuses off Linux.
+func (*RouteSession) LinkIndex(string) (int, error) { return 0, errNotLinux }
+
+// Routes refuses off Linux.
+func (*RouteSession) Routes() ([]netlink.Route, error) { return nil, errNotLinux }
+
+// RuleAdd refuses off Linux.
+func (*RouteSession) RuleAdd(netlink.Rule) error { return errNotLinux }
+
+// RuleDel refuses off Linux.
+func (*RouteSession) RuleDel(netlink.Rule) error { return errNotLinux }
+
+// RouteDelHost refuses off Linux.
+func (*RouteSession) RouteDelHost(net.IP, int) error { return errNotLinux }
+
+// RouteReplaceDefault refuses off Linux.
+func (*RouteSession) RouteReplaceDefault(string, net.IP, int) error { return errNotLinux }
+
+// RouteFlushTable refuses off Linux.
+func (*RouteSession) RouteFlushTable(int) error { return errNotLinux }
+
+// RouteTablesForDev refuses off Linux.
+func (*RouteSession) RouteTablesForDev(string) ([]int, error) { return nil, errNotLinux }

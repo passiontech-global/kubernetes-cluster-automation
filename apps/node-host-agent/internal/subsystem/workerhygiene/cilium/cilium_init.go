@@ -44,7 +44,7 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumInit, "ok")
 		return
 	}
-	body, err := c.d.Cfg.Seams.Cilium.UnixGet(ctx, c.d.Cfg.Cilium.Socket, "/v1/endpoint")
+	body, err := c.d.CiliumEndpoints(ctx, e)
 	if err != nil {
 		// Endpoint list unreadable — inconclusive: don't count, don't
 		// reset (shell: tasks exec fail → exit 0).
@@ -77,7 +77,7 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-init-stuck init_eps=%d %dx but node overloaded — skip kill",
 			initEps, c.Fails))
-	case c.d.HoldEmergencyHeal(ctx):
+	case c.d.CycleHoldEmergencyHeal(ctx, e):
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-init-stuck init_eps=%d %dx — emergency restart held by maintenance window, skip",
 			initEps, c.Fails))

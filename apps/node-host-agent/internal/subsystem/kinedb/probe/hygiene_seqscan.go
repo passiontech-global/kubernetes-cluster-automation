@@ -40,7 +40,9 @@ func (p *Probe) hygieneSeqScan(ctx context.Context, pg, user, pass string,
 		// ANALYZE, or the last-kine-analyze budget spend.
 		return
 	}
-	kdeps.WriteIntFile(prevPath, tupRead)
+	if perr != nil || tupRead != prev {
+		kdeps.WriteIntFile(prevPath, tupRead)
+	}
 	if perr != nil {
 		// First observation (or an unreadable baseline): the
 		// lifetime seq_tup_read is NOT a delta — seed prev with the

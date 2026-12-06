@@ -116,8 +116,36 @@ firewall:
       proto: any
       host: any
 ` + base[:strings.Index(base, "firewall:")], base, false},
+		{"nested non-reloadable key reorder and numeric formatting",
+			`pki:
+  key: /etc/nebula/interdc/host.key
+  cert: /etc/nebula/interdc/host.crt
+  ca: /etc/nebula/interdc/ca.crt
+static_host_map:
+  "172.29.0.10": ["10.0.1.10:4242"]
+lighthouse:
+  hosts: ["172.29.0.10"]
+  am_lighthouse: false
+tun:
+  mtu: 1300
+  dev: neb1
+  unsafe_routes:
+    - via: 172.29.0.10
+      route: 10.99.0.0/24
+listen:
+  port: 45670
+  host: 0.0.0.0
+firewall:
+  outbound:
+    - port: any
+      proto: any
+      host: any
+`, base, false},
 		// Non-reloadable surfaces — full restart.
 		{"tun.mtu change", base, rep("mtu: 1300", "mtu: 1400"), true},
+		{"tun empty vs absent", strings.Replace(base, "  dev: neb1\n  mtu: 1300\n", "", 1),
+			strings.Replace(base, "tun:\n  dev: neb1\n  mtu: 1300\n  unsafe_routes:\n    - route: 10.99.0.0/24\n      via: 172.29.0.10\n", "", 1), false},
+		{"tun non-reloadable key removed", base, strings.Replace(base, "  mtu: 1300\n", "", 1), true},
 		{"tun.dev change", base, rep("dev: neb1", "dev: neb2"), true},
 		{"listen.port change", base, rep("port: 45670", "port: 45671"), true},
 		{"static_host_map change", base, rep("10.0.1.10:4242", "10.0.1.11:4242"), true},
@@ -2201,4 +2229,62 @@ func TestNebulaRoutingIgnoresIPv6RulesOnMixedKernelDump(t *testing.T) {
 			t.Fatalf("sweepDisabledNebulaNetlink deleted IPv6 pref-1500 or reserved rule: %+v", ru)
 		}
 	}
+}
+
+func TestNebulaRouting_UsesSingleRouteSessionAndHandlesOpenError(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	nl, st := newFakeNebulaNetlink()
+	var sessionCalls int
+	nl.WithSession = func(fn func(*NebulaNetlink) error) error {
+		sessionCalls++
+		scoped := *nl
+		scoped.WithSession = nil
+		return fn(&scoped)
+	}
+
+	r, err := New(Config{
+		NodeName:       "node-b",
+		HostRoot:       t.TempDir(),
+		VarsDir:        vars,
+		NebulaCertsDir: t.TempDir(),
+		Runner:         sr,
+		NebulaNetlink:  nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.nebulaRouting()
+	if sessionCalls != 1 {
+		t.Fatalf("nebulaRouting WithSession calls = %d, want 1", sessionCalls)
+	}
+	if len(st.added) == 0 {
+		t.Fatal("expected nebulaRouting to add rules via scoped session")
+	}
+
+	c.sweepDisabledNebulaNetlink("100", "101", "172.29.0")
+	if sessionCalls != 2 {
+		t.Fatalf("sweepDisabledNebulaNetlink WithSession calls = %d, want 2 total", sessionCalls)
+	}
+
+	// Session open failure must still degrade gracefully without panicking or crashing.
+	nlFail := &NebulaNetlink{
+		WithSession: func(func(*NebulaNetlink) error) error {
+			return errors.New("setns failed")
+		},
+	}
+	rFail, err := New(Config{
+		NodeName:       "node-b",
+		HostRoot:       t.TempDir(),
+		VarsDir:        vars,
+		NebulaCertsDir: t.TempDir(),
+		Runner:         newScripted(nil, nil),
+		NebulaNetlink:  nlFail,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, rFail, vars, "node-b").nebulaRouting()
+	loadCyc(t, rFail, vars, "node-b").sweepDisabledNebulaNetlink("100", "101", "172.29.0")
 }

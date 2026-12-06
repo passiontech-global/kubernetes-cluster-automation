@@ -15,6 +15,7 @@ package hostmetrics
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,6 +30,35 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+type kubeletYAMLResult struct {
+	parsed map[string]any
+	err    error
+}
+
+// readKubeletConfigYAML reads and YAML-parses a kubelet config file through
+// Collector.kubeletCfg keyed by FD stat (dev, ino, size, mtime_nsec) so
+// repeated /metrics scrapes skip disk reads and YAML unmarshaling when unchanged.
+func (c *Collector) readKubeletConfigYAML(resolved string) (map[string]any, error) {
+	ent, err := c.kubeletCfg.Get(resolved, nil, func(data []byte) (kubeletYAMLResult, bool, error) {
+		if int64(len(data)) > k0sconfig.MaxConfigBytes {
+			return kubeletYAMLResult{err: fmt.Errorf("file %s exceeds %d bytes", resolved, k0sconfig.MaxConfigBytes)}, true, nil
+		}
+		var parsed map[string]any
+		if uerr := yaml.Unmarshal(data, &parsed); uerr != nil {
+			//nolint:nilerr // cache parse failure per stat key so broken YAML isn't re-parsed on every scrape
+			return kubeletYAMLResult{err: uerr}, true, nil
+		}
+		return kubeletYAMLResult{parsed: parsed}, true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ent.err != nil {
+		return nil, ent.err
+	}
+	return ent.parsed, nil
+}
 
 const (
 	minEvictionMemoryBytes = 100 << 20 // 100 MiB
@@ -76,16 +106,12 @@ func (c *Collector) readFirstKubeletConfig() (map[string]any, bool) {
 		if err != nil {
 			continue
 		}
-		data, err := k0sconfig.ReadConfigBounded(resolved, k0sconfig.MaxConfigBytes)
+		parsed, err := c.readKubeletConfigYAML(resolved)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
-			// Fail open cleanly on unreadable config.
-			return nil, false
-		}
-		var parsed map[string]any
-		if err := yaml.Unmarshal(data, &parsed); err != nil {
+			// Fail open cleanly on unreadable/unparseable config.
 			return nil, false
 		}
 		return parsed, true

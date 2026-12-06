@@ -98,7 +98,7 @@ func (c *CiliumKPRStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	bpfBackends, err := c.d.Cfg.Seams.Cilium.ServiceBackendIPs(ctx, c.d.Cfg.Cilium.Socket)
+	bpfBackends, err := c.d.CiliumServiceBackendIPs(ctx, e)
 	if err != nil {
 		c.d.State.SuspectLog("cilium-kpr-stale-svc",
 			fmt.Sprintf("suspect: cilium-kpr-stale /v1/service read failed: %v", err),

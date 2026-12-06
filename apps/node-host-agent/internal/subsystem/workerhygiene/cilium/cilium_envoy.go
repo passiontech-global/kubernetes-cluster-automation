@@ -113,7 +113,7 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.xdsInit = false
 	}
 	if c.d.CiliumAgentKilled {
-		if c.killCiliumEnvoy(ctx, tasks, "cilium-agent restarted this cycle") {
+		if c.killCiliumEnvoyInCycle(ctx, e, tasks, "cilium-agent restarted this cycle") {
 			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
 			return
 		}
@@ -158,7 +158,7 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				fmt.Sprintf("update_rejected=%d fails=%d",
 					c.xdsLast, c.xdsFails))
 		}
-		if c.killCiliumEnvoy(ctx, tasks,
+		if c.killCiliumEnvoyInCycle(ctx, e, tasks,
 			fmt.Sprintf("xDS update_rejected deltas %d consecutive cycles",
 				c.xdsFails)) {
 			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
@@ -192,7 +192,7 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumEnvoyDown,
 		fmt.Sprintf("ready_probe_fails=%d", c.fails))
-	if c.killCiliumEnvoy(ctx, tasks,
+	if c.killCiliumEnvoyInCycle(ctx, e, tasks,
 		fmt.Sprintf("unready %d consecutive cycles", c.fails)) {
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
 		return
@@ -208,10 +208,14 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // baseline sum and streak must not leak into its first reads.
 // Returns aborted=true if ctx was cancelled/expired before acting.
 func (c *CiliumEnvoyCheck) killCiliumEnvoy(ctx context.Context, tasks []wdeps.CtrTask, why string) bool {
+	return c.killCiliumEnvoyInCycle(ctx, nil, tasks, why)
+}
+
+func (c *CiliumEnvoyCheck) killCiliumEnvoyInCycle(ctx context.Context, e *wdeps.CycleEnv, tasks []wdeps.CtrTask, why string) bool {
 	if ctx.Err() != nil {
 		return true
 	}
-	held := c.d.HoldEmergencyHeal(ctx)
+	held := c.d.CycleHoldEmergencyHeal(ctx, e)
 	if ctx.Err() != nil {
 		return true
 	}

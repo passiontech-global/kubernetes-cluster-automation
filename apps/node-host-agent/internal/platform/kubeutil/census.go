@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -718,12 +717,4 @@ func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSli
 	}
 	c.ensureSlicesStarted()
 	return c.slices.snapshot(ctx, true)
-}
-
-// CopyRetainedNodeAnnotations copies only the Cilium health/host annotations.
-func CopyRetainedNodeAnnotations(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	return maps.Clone(src)
 }

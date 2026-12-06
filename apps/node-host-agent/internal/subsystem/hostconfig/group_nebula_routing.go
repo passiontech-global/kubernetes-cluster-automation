@@ -57,6 +57,17 @@ func (c *cyc) validateNebulaRoutingVars() (string, string, string, string, strin
 	return dev, pub, mark, mb, pubIP, mkIP, nodeIPV, pubID, markID, true
 }
 
+func withNebulaNetlinkSession(nl *NebulaNetlink, fn func(*NebulaNetlink)) error {
+	if nl != nil && nl.WithSession != nil {
+		return nl.WithSession(func(snl *NebulaNetlink) error {
+			fn(snl)
+			return nil
+		})
+	}
+	fn(nl)
+	return nil
+}
+
 // nebulaRouting ports the live ip rule/route/nft converge of T5b
 // (tasks/interdc_nebula.yaml: mangle fwmark, populate overlay tables,
 // flip ip rules to nebula, nebnat SNAT). SNAT/route source is the
@@ -70,43 +81,79 @@ func (c *cyc) nebulaRouting() {
 	}
 	_, _ = pub, mark
 
-	c.pruneHubHairpins()
-
-	nl := r.cfg.NebulaNetlink
-
-	// Transport fwmark for Nebula UDP packets.
-	nebPort := port(c)
-	for _, dir := range []string{"dport", "sport"} {
-		for _, chain := range []string{"OUTPUT", "PREROUTING"} {
-			c.ensureIptablesMangle(chain, "-p", "udp", "--"+dir, nebPort,
-				"-j", "MARK", "--set-mark", "0x1000")
+	hasLiqo := hasLiqoInterface(r.hp("/sys/class/net"))
+	var devExists, wgExists bool
+	applyMangle := func() {
+		// Transport fwmark for Nebula UDP packets.
+		nebPort := port(c)
+		for _, dir := range []string{"dport", "sport"} {
+			for _, chain := range []string{"OUTPUT", "PREROUTING"} {
+				c.ensureIptablesMangle(chain, "-p", "udp", "--"+dir, nebPort,
+					"-j", "MARK", "--set-mark", "0x1000")
+			}
 		}
 	}
 
-	var existingRules []netlinkx.Rule
-	rulesOK := true
-	if nl != nil && nl.Rules != nil {
-		list, err := nl.Rules()
-		if err != nil {
-			rulesOK = false
-			logger().Warn("T5b: netlink rule dump failed — skipping policy rule convergence", "error", err)
-		} else {
-			existingRules = netlinkx.FilterIPv4Rules(list)
+	if err := withNebulaNetlinkSession(r.cfg.NebulaNetlink, func(nl *NebulaNetlink) {
+		c.pruneHubHairpins(nl)
+		applyMangle()
+
+		var existingRules []netlinkx.Rule
+		rulesOK := true
+		if nl != nil && nl.Rules != nil {
+			list, err := nl.Rules()
+			if err != nil {
+				rulesOK = false
+				logger().Warn("T5b: netlink rule dump failed — skipping policy rule convergence", "error", err)
+			} else {
+				existingRules = netlinkx.FilterIPv4Rules(list)
+			}
 		}
-	}
-	if nl != nil && rulesOK {
-		if !hasRuleMatching(existingRules, func(ru netlinkx.Rule) bool { return ru.Mark == 0x1000 }) {
-			ru := newIPv4Rule(1400, unix.RT_TABLE_MAIN)
-			ru.Mark = 0x1000
-			ruleAddBestEffort(nl, ru)
+		if nl != nil && rulesOK {
+			if !hasRuleMatching(existingRules, func(ru netlinkx.Rule) bool { return ru.Mark == 0x1000 }) {
+				ru := newIPv4Rule(1400, unix.RT_TABLE_MAIN)
+				ru.Mark = 0x1000
+				ruleAddBestEffort(nl, ru)
+			}
 		}
+
+		devExists = linkExists(nl, dev)
+		wgExists = linkExists(nl, "cilium_wg0")
+
+		// Populate overlay tables ALWAYS (warm standby even when overlay=tinc).
+		if nl != nil && devExists {
+			if ip := net.ParseIP(pubIP); ip != nil && nl.RouteReplaceDefault != nil {
+				if err := nl.RouteReplaceDefault(dev, ip, pubID); err != nil {
+					logger().Warn("T5b: route replace default failed",
+						"dev", dev, "src", pubIP, "table", pubID, "error", err)
+				}
+			}
+			if strings.HasPrefix(nodeIPV, mb+".") {
+				if ip := net.ParseIP(nodeIPV); ip != nil && nl.RouteReplaceDefault != nil {
+					if err := nl.RouteReplaceDefault(dev, ip, markID); err != nil {
+						logger().Warn("T5b: route replace default failed",
+							"dev", dev, "src", nodeIPV, "table", markID, "error", err)
+					}
+				}
+			} else if nl.RouteFlushTable != nil {
+				if err := nl.RouteFlushTable(markID); err != nil {
+					logger().Warn("T5b: route flush marker table failed",
+						"table", markID, "error", err)
+				}
+			}
+		}
+
+		if nl != nil && rulesOK {
+			c.convergeNebulaPolicyRules(nl, existingRules, dev, mb, nodeIPV, pubID, markID)
+		}
+	}); err != nil {
+		logger().Warn("T5b: netlink route session open failed — falling back to iptables/nft only", "error", err)
+		c.pruneHubHairpins(nil)
+		applyMangle()
 	}
 
 	// Proactive TCP MSS clamp: double encapsulation (nebula + cilium-wg/liqo)
 	// silently blackholes TCP when SYN carries an oversized MSS.
-	hasLiqo := hasLiqoInterface(r.hp("/sys/class/net"))
-	devExists := linkExists(nl, dev)
-	wgExists := linkExists(nl, "cilium_wg0")
 	for _, chain := range []string{"POSTROUTING", "FORWARD"} {
 		if devExists {
 			c.ensureTCPMSSClamp(chain, dev)
@@ -119,37 +166,10 @@ func (c *cyc) nebulaRouting() {
 		}
 	}
 
-	// Populate overlay tables ALWAYS (warm standby even when overlay=tinc).
-	if nl != nil && devExists {
-		if ip := net.ParseIP(pubIP); ip != nil && nl.RouteReplaceDefault != nil {
-			if err := nl.RouteReplaceDefault(dev, ip, pubID); err != nil {
-				logger().Warn("T5b: route replace default failed",
-					"dev", dev, "src", pubIP, "table", pubID, "error", err)
-			}
-		}
-		if strings.HasPrefix(nodeIPV, mb+".") {
-			if ip := net.ParseIP(nodeIPV); ip != nil && nl.RouteReplaceDefault != nil {
-				if err := nl.RouteReplaceDefault(dev, ip, markID); err != nil {
-					logger().Warn("T5b: route replace default failed",
-						"dev", dev, "src", nodeIPV, "table", markID, "error", err)
-				}
-			}
-		} else if nl.RouteFlushTable != nil {
-			if err := nl.RouteFlushTable(markID); err != nil {
-				logger().Warn("T5b: route flush marker table failed",
-					"table", markID, "error", err)
-			}
-		}
-	}
-
-	if nl != nil && rulesOK {
-		c.convergeNebulaPolicyRules(nl, existingRules, dev, mb, nodeIPV, pubID, markID)
-	}
-
 	c.convergeNebnatNFT(dev, pubIP, mkIP, mb)
 }
 
-func (c *cyc) pruneHubHairpins() {
+func (c *cyc) pruneHubHairpins(nl *NebulaNetlink) {
 	if !c.t.AmLighthouse {
 		return
 	}
@@ -162,9 +182,8 @@ func (c *cyc) pruneHubHairpins() {
 			}
 		}
 	}
-	nl := c.r.cfg.NebulaNetlink
 	for _, tgt := range c.t.Targets {
-		via, ok := c.hairpinVia(tgt)
+		via, ok := c.hairpinVia(nl, tgt)
 		if !ok || !meshIPs[via] {
 			continue
 		}
@@ -313,32 +332,36 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 	if !pubOK || !markOK {
 		return
 	}
-	if nl.Rules != nil {
-		rules, err := nl.Rules()
-		if err != nil {
-			logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500 rule sweep", "error", err)
-		} else {
-			for _, ru := range netlinkx.FilterIPv4Rules(rules) {
-				if ru.Priority == 1500 && ru.Table == pubID {
-					del := newIPv4Rule(1500, pubID)
-					del.Dst = ru.Dst
-					ruleDelBestEffort(nl, del)
+	if err := withNebulaNetlinkSession(nl, func(snl *NebulaNetlink) {
+		if snl.Rules != nil {
+			rules, err := snl.Rules()
+			if err != nil {
+				logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500 rule sweep", "error", err)
+			} else {
+				for _, ru := range netlinkx.FilterIPv4Rules(rules) {
+					if ru.Priority == 1500 && ru.Table == pubID {
+						del := newIPv4Rule(1500, pubID)
+						del.Dst = ru.Dst
+						ruleDelBestEffort(snl, del)
+					}
 				}
 			}
 		}
-	}
-	if mbCIDR := parseIPv4Net(mb + ".0/24"); mbCIDR != nil {
-		del := newIPv4Rule(1490, markID)
-		del.Dst = mbCIDR
-		ruleDelBestEffort(nl, del)
-	}
-	if nl.RouteFlushTable != nil {
-		if err := nl.RouteFlushTable(pubID); err != nil {
-			logger().Warn("T5b/disable: route flush pub table failed", "table", pubID, "error", err)
+		if mbCIDR := parseIPv4Net(mb + ".0/24"); mbCIDR != nil {
+			del := newIPv4Rule(1490, markID)
+			del.Dst = mbCIDR
+			ruleDelBestEffort(snl, del)
 		}
-		if err := nl.RouteFlushTable(markID); err != nil {
-			logger().Warn("T5b/disable: route flush marker table failed", "table", markID, "error", err)
+		if snl.RouteFlushTable != nil {
+			if err := snl.RouteFlushTable(pubID); err != nil {
+				logger().Warn("T5b/disable: route flush pub table failed", "table", pubID, "error", err)
+			}
+			if err := snl.RouteFlushTable(markID); err != nil {
+				logger().Warn("T5b/disable: route flush marker table failed", "table", markID, "error", err)
+			}
 		}
+	}); err != nil {
+		logger().Warn("T5b/disable: netlink route session open failed", "error", err)
 	}
 }
 
@@ -594,8 +617,12 @@ func nodeIP(c *cyc) string {
 
 // hairpinVia resolves the gateway IP for tgt with mark 0x1000 via
 // netlink first (when wired) and falls back to `ip -o route get`.
-func (c *cyc) hairpinVia(tgt string) (string, bool) {
-	if fn := c.r.cfg.RouteGetViaFn; fn != nil {
+func (c *cyc) hairpinVia(nl *NebulaNetlink, tgt string) (string, bool) {
+	fn := c.r.cfg.RouteGetViaFn
+	if nl != nil && nl.RouteGetVia != nil {
+		fn = nl.RouteGetVia
+	}
+	if fn != nil {
 		if dst := net.ParseIP(tgt); dst != nil {
 			gw, err := fn(dst, 0x1000)
 			if err == nil {

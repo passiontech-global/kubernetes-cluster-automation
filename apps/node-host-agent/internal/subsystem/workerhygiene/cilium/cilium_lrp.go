@@ -169,7 +169,7 @@ func (c *CiliumLRPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Hold BEFORE the budget spend (same rule the spegel/calico
 	// remedies carry): a maintenance-held delete must not consume
 	// the restart cooldown for an action that never ran.
-	if c.d.HoldEmergencyHeal(ctx) {
+	if c.d.CycleHoldEmergencyHeal(ctx, e) {
 		c.d.State.AppendLog("suspect: cilium-lrp-dns pod delete held — " +
 			"maintenance window in progress")
 		c.d.CycleResult(wdeps.CheckCiliumLRP, "ok")
@@ -237,7 +237,7 @@ func (c *CiliumLRPCheck) serviceDesync(ctx context.Context,
 
 func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
 	e *wdeps.CycleEnv, agentTasks []wdeps.CtrTask) (handled, aborted bool) {
-	backends, err := c.d.Cfg.Seams.Cilium.ServiceBackends(ctx, c.d.Cfg.Cilium.Socket)
+	backends, err := c.d.CiliumServiceBackends(ctx, e)
 	if ctx.Err() != nil {
 		return false, true
 	}
@@ -275,7 +275,7 @@ func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
 	if ctx.Err() != nil {
 		return false, true
 	}
-	held := c.d.HoldEmergencyHeal(ctx)
+	held := c.d.CycleHoldEmergencyHeal(ctx, e)
 	if ctx.Err() != nil {
 		return false, true
 	}

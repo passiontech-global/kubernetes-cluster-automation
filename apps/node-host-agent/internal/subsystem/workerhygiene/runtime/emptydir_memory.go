@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -59,7 +60,7 @@ func (c *EmptyDirMemoryCheck) Name() string { return wdeps.CheckEmptyDirMemory }
 // Run executes one statfs-only emptyDir memory usage sweep.
 func (c *EmptyDirMemoryCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Cfg.Runtime.EmptyDirMemoryMode == envx.ModeOff {
-		c.d.CycleResult(wdeps.CheckEmptyDirMemory, "disabled")
+		c.d.CycleResult(wdeps.CheckEmptyDirMemory, subframe.ResultDisabled)
 		return
 	}
 	if c.d.Gated(e, wdeps.CheckEmptyDirMemory) {
