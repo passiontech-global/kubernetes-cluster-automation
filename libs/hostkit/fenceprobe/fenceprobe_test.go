@@ -826,13 +826,16 @@ func TestVirtualizorGetPowerStatusByIDAndDeterministicIPs(t *testing.T) {
 	if st, err := c.GetPowerStatusByID(t.Context(), "77"); err != nil || st != PowerOn {
 		t.Fatalf("GetPowerStatusByID(77) = (%q, %v), want PowerOn", st, err)
 	}
+	if st, err := c.GetPowerStatusByID(t.Context(), " 77 "); err != nil || st != PowerOn {
+		t.Fatalf("GetPowerStatusByID(\" 77 \") = (%q, %v), want PowerOn", st, err)
+	}
 	if st, err := c.GetPowerStatusByID(t.Context(), "78"); err != nil || st != PowerOff {
 		t.Fatalf("GetPowerStatusByID(78) = (%q, %v), want PowerOff", st, err)
 	}
 	if st, err := c.GetPowerStatusByID(t.Context(), "79"); err == nil || st != PowerUnknown {
 		t.Fatalf("GetPowerStatusByID(79) = (%q, %v), want PowerUnknown+err", st, err)
 	}
-	if listCalls.Load() != 0 || startCalls.Load() != 3 {
+	if listCalls.Load() != 0 || startCalls.Load() != 4 {
 		t.Fatalf("expected GetPowerStatusByID to skip listvs: list=%d start=%d", listCalls.Load(), startCalls.Load())
 	}
 
@@ -898,7 +901,7 @@ func TestParseTimeoutRejectsNonFiniteAndOverflow(t *testing.T) {
 	if got := ParseTimeout("2.5", def); got != 2500*time.Millisecond {
 		t.Fatalf("ParseTimeout(2.5) = %v, want 2.5s", got)
 	}
-	for _, raw := range []string{"", "0", "-1", "NaN", "+Inf", "-Inf", "1e20", "abc"} {
+	for _, raw := range []string{"", "0", "1e-12", "-1", "NaN", "+Inf", "-Inf", "1e20", "9223372036.854775807", "abc"} {
 		if got := ParseTimeout(raw, def); got != def {
 			t.Fatalf("ParseTimeout(%q) = %v, want default %v", raw, got, def)
 		}

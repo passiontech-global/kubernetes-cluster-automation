@@ -41,8 +41,6 @@ type ContaboConfig struct {
 type ContaboClient struct {
 	baseURL    string
 	authURL    string
-	parsedAuth *url.URL
-	timeout    time.Duration
 	formBody   string
 	client     *http.Client
 	authClient *http.Client
@@ -88,8 +86,6 @@ func NewContaboClient(cfg ContaboConfig) (*ContaboClient, error) {
 	return &ContaboClient{
 		baseURL:    apiURL,
 		authURL:    authURL,
-		parsedAuth: parsedAuth,
-		timeout:    timeout,
 		formBody:   form,
 		client:     httpx.EnsureSameOriginClient(cfg.HTTPClient, parsedAPI, timeout, 4),
 		authClient: httpx.EnsureSameOriginClient(cfg.AuthClient, parsedAuth, timeout, 2),

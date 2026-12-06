@@ -741,6 +741,7 @@ func TestParseFloatSeconds(t *testing.T) {
 	}{
 		{"0", 0},
 		{"0.0", 0},
+		{"1e-12", 0},
 		{" 1.5 ", 1500 * time.Millisecond},
 		{"0.25", 250 * time.Millisecond},
 		{"30", 30 * time.Second},
@@ -765,6 +766,7 @@ func TestParseFloatSeconds(t *testing.T) {
 		"abc",
 		"1e20",
 		"9223372037",
+		"9223372036.854775807",
 		"9223372036.854776",
 	}
 	for _, raw := range invalid {

@@ -69,15 +69,11 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 	}
 	minSev := strings.ToLower(strings.TrimSpace(minSeverity))
 	minRank, hasMin := severityRank[minSev]
-	var redactedMinSev string
-	if minSev != "" {
-		redactedMinSev = RedactSensitiveText(minSev)
-		if !hasMin {
-			logx.For("holmesgpt-bridge").Warn("unknown MIN_SEVERITY; failing open",
-				"source", "alertmanager",
-				"min_severity", redactedMinSev,
-			)
-		}
+	if minSev != "" && !hasMin {
+		logx.For("holmesgpt-bridge").Warn("unknown MIN_SEVERITY; failing open",
+			"source", "alertmanager",
+			"min_severity", RedactSensitiveText(minSev),
+		)
 	}
 	var kept []map[string]any
 	for _, item := range rawAlerts {
@@ -124,7 +120,7 @@ func FilterAlertmanagerPayload(payload map[string]any, ignored map[string]bool, 
 				"source", "alertmanager",
 				"item", RedactSensitiveText(alertname),
 				"severity", RedactSensitiveText(severity),
-				"min_severity", redactedMinSev,
+				"min_severity", minSev,
 			)
 			kept = append(kept, alert)
 			continue

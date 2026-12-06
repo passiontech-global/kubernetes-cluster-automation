@@ -328,7 +328,8 @@ func (c *VirtualizorClient) ResolveInstance(ctx context.Context, plug string) (I
 // its resolved ID using Virtualizor's read-only act=start (without do=1) status
 // probe and an explicit fail-closed allowlist.
 func (c *VirtualizorClient) GetPowerStatusByID(ctx context.Context, id string) (PowerState, error) {
-	if strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return "", errors.New("vps id is required")
 	}
 	res, err := c.get(ctx, map[string]string{
