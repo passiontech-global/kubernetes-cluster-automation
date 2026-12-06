@@ -319,6 +319,10 @@ func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect 
 	poolCfg.ConnConfig = connCfg
 	poolCfg.MaxConns = pgWireMaxConns
 	poolCfg.MinConns = 0
+	if db == "pgbouncer" {
+		// PgBouncer's admin console rejects pgxpool's default "-- ping" health check.
+		poolCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	}
 	// Never run session-level SET in AfterConnect on PgBouncer transaction-mode
 	// pools (isDirect=false): it poisons pooled backends for other clients.
 	if isDirect {

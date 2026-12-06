@@ -33,38 +33,63 @@ func (d *Deps) WirePoolQuery(ctx context.Context, db, user, pass, appName, sql s
 	if db == "" {
 		db = pgWireDatabase
 	}
+	maxAttempts := 1
+	if db == "pgbouncer" {
+		// ShouldPing is disabled on the pgbouncer admin DB; retry once on a
+		// fresh pooled conn if an idle conn died with a non-server error.
+		maxAttempts = 2
+	}
+	for attempt := range maxAttempts {
+		out, used, retry, err := d.wirePoolQueryOnce(ctx, db, user, pass, appName, sql, includeHeaders, attempt < maxAttempts-1)
+		if retry {
+			continue
+		}
+		return out, used, err
+	}
+	return "", false, nil
+}
+
+func (d *Deps) wirePoolQueryOnce(ctx context.Context, db, user, pass, appName, sql string, includeHeaders, allowStaleRetry bool) (string, bool, bool, error) {
 	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer acqCancel()
 
 	conn, err := d.pgAcquireDB(acqCtx, d.Cfg.WireAddr, db, user, pass, appName, false, false)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", true, ctx.Err()
+			return "", true, false, ctx.Err()
 		}
 		if wireShouldFallbackConn(ctx, false, err) {
 			d.warnWireFallback(err)
-			return "", false, nil
+			return "", false, false, nil
 		}
-		return "", true, err
+		return "", true, false, err
 	}
-	defer conn.Release()
 
 	qctx, qcancel := context.WithTimeout(ctx, d.Cfg.CmdTimeout)
-	defer qcancel()
-
 	results, qerr := conn.Conn().PgConn().Exec(qctx, sql).ReadAll()
 	if qerr != nil {
+		if allowStaleRetry && !isWireQueryServerErr(qerr) && ctx.Err() == nil && qctx.Err() == nil {
+			qcancel()
+			_ = conn.Conn().Close(context.Background())
+			conn.Release()
+			return "", false, true, nil
+		}
 		cancelAndCloseTimedOutConn(qctx, conn)
+		qcancel()
+		conn.Release()
 		if wireShouldFallbackConn(ctx, false, qerr) {
 			d.warnWireFallback(qerr)
-			return "", false, nil
+			return "", false, false, nil
 		}
-		return d.wireHandleErr(ctx, qerr)
+		out, used, herr := d.wireHandleErr(ctx, qerr)
+		return out, used, false, herr
 	}
+	qcancel()
+	conn.Release()
 	if includeHeaders {
-		return formatPGResultsWithHeaders(results), true, nil
+		return formatPGResultsWithHeaders(results), true, false, nil
 	}
-	return formatPGResults(results), true, nil
+	return formatPGResults(results), true, false, nil
 }
 
 func (d *Deps) wireQueryDB(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {

@@ -152,7 +152,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// deleted on a single read: an interface mid-creation can read
 	// carrier 0 for a moment).
 	if c.d.State.Exists(latchdefs.LatchCalicoVethLeak) {
-		gcCalicoOrphanVeths(c.d, ctx)
+		gcCalicoOrphanVeths(c.d, ctx, e)
 	}
 	// Check 2 — felix readiness, gated on a Running calico-node pod
 	// on this node (no pod → nothing to probe).
@@ -197,7 +197,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: calico-felix-down %dx but node overloaded — skip pod restart", c.felixFails))
-			case c.d.HoldEmergencyHeal(ctx):
+			case c.d.CycleHoldEmergencyHeal(ctx, e):
 				c.d.State.AppendLog(
 					"suspect: calico-felix-down pod delete held — cluster maintenance in progress")
 			case !c.d.State.RateTrySpend("last-calico-restart", c.d.Cfg.MinRestartInterval):
@@ -376,13 +376,13 @@ func (c *CalicoCheck) checkWireguardCali(ctx context.Context, felix *corev1.Pod)
 // wedged-seen-* pattern — a single down read is not enough: an
 // iface mid-creation reads carrier 0 briefly). Markers for ifaces
 // that vanished or came back up are pruned.
-func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context) {
+func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv) {
 	entries, err := os.ReadDir(d.Cfg.SysClassNet)
 	if err != nil {
 		return
 	}
-	for _, e := range entries {
-		name := e.Name()
+	for _, ent := range entries {
+		name := ent.Name()
 		if !strings.HasPrefix(name, "cali") {
 			continue
 		}
@@ -414,7 +414,7 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context) {
 				name, int(calicoVethGCMinAge.Minutes())))
 			continue
 		}
-		if d.HoldLocalAction(ctx) {
+		if d.CycleHoldLocalAction(ctx, env) {
 			d.State.AppendLog("cleanup: calico-hygiene orphan veth delete held — cluster maintenance in progress")
 			break
 		}

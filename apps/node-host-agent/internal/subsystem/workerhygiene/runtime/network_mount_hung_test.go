@@ -844,3 +844,59 @@ func TestNetworkMountStaleOptInOrphanUmountSafetyAndBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestNetworkMountHungResetsPrePIDsAfterHungMount(t *testing.T) {
+	e := fixture(t)
+	ctx := context.Background()
+	chk := e.H.Check(wdeps.CheckNetworkMountHung).(*whruntime.NetworkMountHungCheck)
+	chk.ProbeTimeout = 100 * time.Millisecond
+	chk.WaitDelayHold = 5 * time.Millisecond
+
+	setupMountinfo(t, e,
+		"31 20 0:31 / /mnt/a rw - nfs4 10.0.0.1:/a rw\n"+
+			"32 20 0:32 / /mnt/b rw - nfs4 10.0.0.2:/b rw\n")
+
+	var callsA, callsB atomic.Int32
+	e.HostExec = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+		if name != "stat" {
+			return "", nil
+		}
+		target := args[len(args)-1]
+		switch target {
+		case "/mnt/a":
+			if callsA.Add(1) == 1 {
+				wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "54321", "stat"),
+					"54321 (stat) D 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 999999 0\n")
+				return "", exec.ErrWaitDelay
+			}
+			return "nfs\n", nil
+		case "/mnt/b":
+			if callsB.Add(1) == 1 {
+				return "", exec.ErrWaitDelay
+			}
+			return "nfs\n", nil
+		}
+		return "", nil
+	}
+
+	// Cycle 1: /mnt/a spawns PID 54321 and hangs (WaitDelay); /mnt/b also gets WaitDelay
+	// but spawns no child PID. prePIDs must reset between /mnt/a and /mnt/b so PID 54321
+	// is NOT misattributed to /mnt/b.
+	runMountHung(e, ctx)
+	if callsA.Load() != 1 || callsB.Load() != 1 {
+		t.Fatalf("cycle 1 calls=(%d,%d), want (1,1)", callsA.Load(), callsB.Load())
+	}
+
+	// Wait past /mnt/b's short WaitDelayHold while PID 54321 remains alive for /mnt/a.
+	e.Now = e.Now.Add(15 * time.Millisecond)
+
+	// Cycle 2: /mnt/a stays pinned by live PID 54321 (callsA==1), while /mnt/b must
+	// re-probe and recover (callsB==2).
+	runMountHung(e, ctx)
+	if callsA.Load() != 1 {
+		t.Fatalf("/mnt/a re-probed while PID 54321 alive: callsA=%d want 1", callsA.Load())
+	}
+	if callsB.Load() != 2 {
+		t.Fatalf("/mnt/b remained falsely pinned by /mnt/a's leaked PID 54321: callsB=%d want 2", callsB.Load())
+	}
+}

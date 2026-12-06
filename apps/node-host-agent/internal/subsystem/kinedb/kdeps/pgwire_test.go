@@ -1046,3 +1046,144 @@ func TestPGWireTLSNegotiationAndPlaintextFallback(t *testing.T) {
 		t.Fatalf("require mode over plaintext server should reject wire and fallback: out=%q err=%v cli=%d", out, err, frPlain.Count())
 	}
 }
+
+func TestWirePoolQueryPGbouncerNoPingAndStaleConnRetry(t *testing.T) {
+	ctx := context.Background()
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var accepts atomic.Int32
+	var mu sync.Mutex
+	var queries []string
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			connIdx := accepts.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn, idx int32) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				var hello []byte
+				hello = appendPGMsg(hello, 'R', []byte{0, 0, 0, 0})
+				hello = appendPGMsg(hello, 'Z', []byte{'I'})
+				if _, werr := conn.Write(hello); werr != nil {
+					return
+				}
+				qNum := 0
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 0 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if n > 0 {
+						if _, rerr := io.ReadFull(r, pay); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					if mt != 'Q' {
+						continue
+					}
+					qNum++
+					sql := strings.TrimRight(string(pay), "\x00")
+					mu.Lock()
+					queries = append(queries, sql)
+					mu.Unlock()
+					// Simulate PgBouncer closing an idle pooled conn right when conn 1 receives query 2.
+					if idx == 1 && qNum == 2 {
+						return
+					}
+					var resp []byte
+					resp = appendRowDesc(resp, []string{"database", "cl_active"})
+					resp = appendDataRow(resp, []string{"postgres", "1"})
+					resp = appendPGMsg(resp, 'C', []byte("SHOW\x00"))
+					resp = appendPGMsg(resp, 'Z', []byte{'I'})
+					if _, werr := conn.Write(resp); werr != nil {
+						return
+					}
+				}
+			}(c, connIdx)
+		}
+	}()
+
+	fr := testutil.NewFakeExec()
+	d := wireDepsFixture(t, lis.Addr().String(), fr)
+	t.Cleanup(func() {
+		d.Close()
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	out, used, qerr := d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "database|cl_active\npostgres|1\n") {
+		t.Fatalf("call 1 WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+
+	// Exceed pgxpool's 1s default ShouldPing idle threshold; pgbouncer DB must skip "-- ping".
+	time.Sleep(1100 * time.Millisecond)
+
+	// Call 2 hits EOF on idle conn 1 and must retry once on fresh conn 2 without psql fallback.
+	out, used, qerr = d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres|1\n") {
+		t.Fatalf("call 2 stale-conn retry WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+	// Call 3 reuses conn 2 without dialing a 3rd connection.
+	out, used, qerr = d.WirePoolQuery(ctx, "pgbouncer", "postgres", "pw", AppNameProbe, "SHOW POOLS", true)
+	if qerr != nil || !used || !strings.Contains(out, "postgres|1\n") {
+		t.Fatalf("call 3 reuse WirePoolQuery = (%q, %v, %v)", out, used, qerr)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("unexpected CLI fallback calls: %v", fr.Cmds())
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("accepts = %d, want 2 (1 initial + 1 retry/reused)", got)
+	}
+	mu.Lock()
+	gotQ := slices.Clone(queries)
+	mu.Unlock()
+	for _, q := range gotQ {
+		if strings.Contains(q, "-- ping") {
+			t.Fatalf("pgbouncer admin pool sent forbidden ping query: %v", gotQ)
+		}
+	}
+}

@@ -83,10 +83,12 @@ func (c *CiliumFQDNCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 			}
 		}
-		if cacheBody, err := c.d.Cfg.Seams.Cilium.UnixGet(ctx, c.d.Cfg.Cilium.Socket, "/v1/fqdn/cache"); err == nil {
-			if entries, ok := parseFQDNCacheArray(cacheBody); ok {
-				fqdnCacheOK = true
-				hasFQDNEntries = entries > 0
+		if c.d.Cfg.Seams.Cilium.UnixGet != nil {
+			if cacheBody, err := c.d.Cfg.Seams.Cilium.UnixGet(ctx, c.d.Cfg.Cilium.Socket, "/v1/fqdn/cache"); err == nil {
+				if entries, ok := parseFQDNCacheArray(cacheBody); ok {
+					fqdnCacheOK = true
+					hasFQDNEntries = entries > 0
+				}
 			}
 		}
 	}

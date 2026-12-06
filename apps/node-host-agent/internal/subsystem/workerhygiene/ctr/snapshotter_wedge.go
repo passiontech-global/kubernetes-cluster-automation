@@ -140,7 +140,7 @@ func (c *SnapshotterWedgeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if u == "" {
 			continue
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"cleanup: containerd-snapshotter-wedged restart %s held — cluster maintenance in progress",
 				u))

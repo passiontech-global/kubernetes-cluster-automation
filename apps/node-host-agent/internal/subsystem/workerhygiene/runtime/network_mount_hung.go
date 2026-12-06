@@ -121,18 +121,20 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	outcomes := make([]mountProbeOutcome, len(targets))
 	anyInconclusive := false
-	var (
-		prePIDsOnce sync.Once
-		prePIDs     map[int]leakedPID
-	)
+	var prePIDs map[int]leakedPID
 	getPrePIDs := func() map[int]leakedPID {
-		prePIDsOnce.Do(func() {
+		if prePIDs == nil {
 			prePIDs = snapshotProbePIDs(c.d.Proc)
-		})
+		}
 		return prePIDs
 	}
 	for i, target := range targets {
 		outcomes[i] = c.probeMount(ctx, target.Mountpoint, getPrePIDs)
+		if outcomes[i] == mountProbeHung {
+			// Force a fresh /proc baseline for subsequent mounts so any child PID
+			// leaked by this hung mount cannot be attributed to later targets.
+			prePIDs = nil
+		}
 		if outcomes[i] == mountProbeInconclusive {
 			anyInconclusive = true
 		}

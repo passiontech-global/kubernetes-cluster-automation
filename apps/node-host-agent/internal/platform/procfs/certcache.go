@@ -65,6 +65,7 @@ func (c *PinnedFileCache[T]) Get(
 
 	data, err := readAllPinned(path, f)
 	if err != nil {
+		c.delete(path)
 		var zero T
 		return zero, err
 	}

@@ -496,3 +496,88 @@ func TestCheckConntrack_SharesSingleDumpPerCycleAcrossSubChecks(t *testing.T) {
 		t.Fatalf("cycle 3 calls=%d filters=%+v, want 1 call with Proto=UDP,DNATOnly=true", listCalls, gotFilters)
 	}
 }
+
+func TestCheckConntrack_DeadPodMultipleIPsDeletesEachFlowOnceAndInvalidatesOnPartialErr(t *testing.T) {
+	e := fixture(t, &watchdogconf.Config{NetlinkConntrack: "on"})
+	e.n.cfg.ConntrackDeadPodUDPFlush = true
+	e.n.cfg.ConntrackStatFile = filepath.Join(filepath.Dir(e.ctcount), "nf_conntrack_stat")
+	e.n.cfg.Client = testutil.FakeKube(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Spec:       corev1.NodeSpec{PodCIDRs: []string{"10.244.0.0/16"}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "live-pod", Namespace: "default"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.10"},
+		},
+	)
+	testutil.WriteFile(t, e.ctcount, "100\n")
+	testutil.WriteFile(t, e.ctmax, "10000\n")
+	testutil.WriteFile(t, e.n.cfg.ConntrackStatFile,
+		"entries  searched found new invalid ignore delete delete_list insert insert_failed drop early_drop icmp_error expect_new expect_create expect_delete search_restart\n"+
+			"00000000 0        0     0   0       0      0      0           0      0             0    0          0          0          0             0             0\n")
+
+	established := netlinkx.IPSConfirmed | netlinkx.IPSSeenReply | netlinkx.IPSAssured
+	deadFlows := func() []netlinkx.ConntrackFlow {
+		return []netlinkx.ConntrackFlow{
+			w7Flow(11, unix.AF_INET, unix.IPPROTO_UDP, established|netlinkx.IPSDstNAT,
+				"10.244.1.5", "10.96.0.10", 40011, 53,
+				"10.244.1.98", "10.244.1.5", 5353, 40011),
+			w7Flow(12, unix.AF_INET, unix.IPPROTO_UDP, established|netlinkx.IPSDstNAT,
+				"10.244.1.5", "10.96.0.10", 40012, 53,
+				"10.244.1.99", "10.244.1.5", 5353, 40012),
+		}
+	}
+
+	var listCalls int
+	var deletedIDs []uint32
+	e.n.cfg.conntrackListFn = func(int, netlinkx.ConntrackFilter) ([]netlinkx.ConntrackFlow, error) {
+		listCalls++
+		return deadFlows(), nil
+	}
+	e.n.cfg.conntrackDeleteFn = func(_ int, flows []netlinkx.ConntrackFlow) (int, error) {
+		for _, f := range flows {
+			deletedIDs = append(deletedIDs, f.ID)
+		}
+		return len(flows), nil
+	}
+
+	// Cycle 1 reaches streak=1 (confirm=2); Cycle 2 flushes BOTH dead pod IPs inside one checkConntrack cycle.
+	e.n.checkConntrack(context.Background())
+	if len(deletedIDs) != 0 {
+		t.Fatalf("cycle 1 deleted unexpectedly: %v", deletedIDs)
+	}
+	e.n.checkConntrack(context.Background())
+	if len(deletedIDs) != 2 {
+		t.Fatalf("cycle 2 deleted %v (len=%d), want exactly 2 unique deletes (slice aliasing check)",
+			deletedIDs, len(deletedIDs))
+	}
+	slices.Sort(deletedIDs)
+	if !slices.Equal(deletedIDs, []uint32{11, 12}) {
+		t.Fatalf("cycle 2 deleted IDs = %v, want [11 12]", deletedIDs)
+	}
+
+	// Partial delete failure (deleted > 0 && err != nil) must invalidate ctCycle.
+	listCalls = 0
+	e.n.ctCycle = &conntrackCycleCache{}
+	flows, err := e.n.listConntrack(1, netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true})
+	if err != nil || len(flows) != 2 || listCalls != 1 {
+		t.Fatalf("initial listConntrack = (len=%d, calls=%d, err=%v)", len(flows), listCalls, err)
+	}
+	e.n.cfg.conntrackDeleteFn = func(int, []netlinkx.ConntrackFlow) (int, error) {
+		return 1, errors.New("partial netlink delete error")
+	}
+	deleted, derr := e.n.deleteSelectedConntrack(1, flows[:1])
+	if derr == nil || deleted != 1 {
+		t.Fatalf("deleteSelectedConntrack = (%d, %v), want (1, err)", deleted, derr)
+	}
+	if e.n.ctCycle.loaded || e.n.ctCycle.flows != nil {
+		t.Fatalf("expected ctCycle invalidated on partial delete failure, got %+v", e.n.ctCycle)
+	}
+	if _, err := e.n.listConntrack(1, netlinkx.ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 2 {
+		t.Fatalf("listCalls after partial-delete invalidation = %d, want 2", listCalls)
+	}
+}

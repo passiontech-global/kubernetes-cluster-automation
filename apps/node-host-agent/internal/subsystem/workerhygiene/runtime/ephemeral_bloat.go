@@ -81,12 +81,13 @@ func (c *EphemeralBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	now := c.d.Cfg.Seams.Host.Clock.Now()
-	if !c.lastScan.IsZero() &&
-		now.Sub(c.lastScan) < c.d.Cfg.Disk.BloatScanInterval &&
-		(!scanLogs || c.lastScanLogs) &&
-		(!scanSnaps || c.lastScanSnaps) {
-		c.d.CycleResult(wdeps.CheckEphemeralBloat, "ok")
-		return
+	if !c.lastScan.IsZero() && c.d.Cfg.Disk.BloatScanInterval > 0 {
+		if age := now.Sub(c.lastScan); age >= 0 && age < c.d.Cfg.Disk.BloatScanInterval &&
+			(!scanLogs || c.lastScanLogs) &&
+			(!scanSnaps || c.lastScanSnaps) {
+			c.d.CycleResult(wdeps.CheckEphemeralBloat, "ok")
+			return
+		}
 	}
 
 	var podByUID map[string]*corev1.Pod

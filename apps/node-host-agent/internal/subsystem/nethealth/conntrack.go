@@ -151,7 +151,7 @@ func (n *NetHealth) evictCachedConntrackFlows(pid int, deletedBatch []netlinkx.C
 			hasZeroID = true
 		}
 	}
-	kept := n.ctCycle.flows[:0]
+	kept := make([]netlinkx.ConntrackFlow, 0, len(n.ctCycle.flows))
 	for i := range n.ctCycle.flows {
 		f := &n.ctCycle.flows[i]
 		if f.ID != 0 {
@@ -267,6 +267,9 @@ func (n *NetHealth) deleteSelectedConntrack(pid int, flows []netlinkx.ConntrackF
 	deleted, err := n.cfg.conntrackDeleteFn(pid, flows)
 	if err == nil {
 		n.evictCachedConntrackFlows(pid, flows)
+	} else if deleted > 0 && pid == 1 && n.ctCycle != nil {
+		n.ctCycle.loaded = false
+		n.ctCycle.flows = nil
 	}
 	return deleted, err
 }

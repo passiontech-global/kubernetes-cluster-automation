@@ -492,7 +492,7 @@ func TestGcCalicoOrphanVeths(t *testing.T) {
 	// The link-delete seam fails by default injection — the
 	// delete-failure path logs suspect and keeps the marker.
 	f.LinkDelErrs = map[string]error{"cali1234": errors.New("netlink denied")}
-	gcCalicoOrphanVeths(d, ctx)
+	gcCalicoOrphanVeths(d, ctx, nil)
 	marker := filepath.Join(d.Cfg.WatchdogStateDir, "veth-seen-cali1234")
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("candidate marker missing after first pass: %v", err)
@@ -502,7 +502,7 @@ func TestGcCalicoOrphanVeths(t *testing.T) {
 	// client → the skip-delete guard keeps the marker.
 	f.Now = f.Now.Add(time.Hour)
 	d.Cfg.Seams.Host.LinkDelFn = nil // no-client guard: skip delete, keep marker
-	gcCalicoOrphanVeths(d, ctx)
+	gcCalicoOrphanVeths(d, ctx, nil)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("no-client pass must keep the marker (skip delete)")
 	}
@@ -513,7 +513,7 @@ func TestGcCalicoOrphanVeths(t *testing.T) {
 	d.Cfg.Seams.Host.LinkDelFn = func(name string) error {
 		return errors.New("netlink denied")
 	}
-	gcCalicoOrphanVeths(d, ctx)
+	gcCalicoOrphanVeths(d, ctx, nil)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("failed delete must keep the marker")
 	}
@@ -529,9 +529,9 @@ func TestGcCalicoOrphanVethsDeletesViaLinkDel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ifaceDir, "carrier"), []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gcCalicoOrphanVeths(d, ctx) // candidate + marker
+	gcCalicoOrphanVeths(d, ctx, nil) // candidate + marker
 	f.Now = f.Now.Add(time.Hour)
-	gcCalicoOrphanVeths(d, ctx) // confirmed → link delete + prune
+	gcCalicoOrphanVeths(d, ctx, nil) // confirmed → link delete + prune
 	if !f.LinkDelRan("caliabcd") {
 		t.Fatal("confirmed orphan veth must be deleted via LinkDelFn")
 	}
@@ -552,7 +552,7 @@ func TestGcCalicoOrphanVethsDeletesViaLinkDel(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gcCalicoOrphanVeths(d, ctx)
+	gcCalicoOrphanVeths(d, ctx, nil)
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatal("live veth must clear the stale marker")
 	}
@@ -562,7 +562,7 @@ func TestGcCalicoOrphanVethsDeletesViaLinkDel(t *testing.T) {
 	if err := os.WriteFile(gone, []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gcCalicoOrphanVeths(d, ctx)
+	gcCalicoOrphanVeths(d, ctx, nil)
 	if _, err := os.Stat(gone); !os.IsNotExist(err) {
 		t.Fatal("marker for vanished iface must be pruned")
 	}
@@ -897,7 +897,7 @@ func TestCalicoGCOrphanVethsHoldLocalAction(t *testing.T) {
 		},
 	}
 
-	gcCalicoOrphanVeths(d, context.Background())
+	gcCalicoOrphanVeths(d, context.Background(), nil)
 	if len(deleted) != 0 {
 		t.Fatalf("LinkDelFn called while held: %v", deleted)
 	}

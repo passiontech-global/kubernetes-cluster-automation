@@ -304,3 +304,21 @@ func TestCiliumFQDNActionLogThrottled(t *testing.T) {
 		t.Fatalf("ACTION: cilium-fqdn-pressure logged %d times inside 30m, want 1:\n%s", n, e.LogLines(t))
 	}
 }
+
+func TestCiliumFQDNEndpointOnceOnlyWithoutUnixGetDoesNotPanic(t *testing.T) {
+	e := fixture(t)
+	e.MkCiliumTask(t, 4008)
+	e.H.Cfg.Seams.Cilium.UnixGet = nil
+	e.H.Cfg.Cilium.MetricsURL = ""
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		CiliumEndpointOnce: func(context.Context) ([]byte, error) {
+			return []byte(`[]`), nil
+		},
+	}
+	e.H.Check(wdeps.CheckCiliumFQDN).Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumFQDN, "ok")); got != 1 {
+		t.Fatalf("ok cycles=%v want 1", got)
+	}
+}
