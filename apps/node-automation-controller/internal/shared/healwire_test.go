@@ -1,8 +1,14 @@
 package shared
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // emitCircuitOpenEvent stamps the RemediationCircuitBreakerOpen
@@ -258,5 +265,69 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 		if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != wantGauge {
 			t.Fatalf("iter %d: HealPartitionGuardFrozen = %v, want %v (PartitionFrozen=%v)", i, got, wantGauge, frozen)
 		}
+	}
+}
+
+func TestWireDryRunSetsEscalationNodeReader(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-wired"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{
+					Type:    corev1.NodeConditionType(nodecond.KernelDeadlock),
+					Status:  corev1.ConditionTrue,
+					Message: "task hung token=ghp_1234567890abcdef12345678",
+				},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(node)
+
+	var (
+		mu       sync.Mutex
+		received []heal.EscalationEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev heal.EscalationEvent
+		_ = json.Unmarshal(body, &ev)
+		mu.Lock()
+		received = append(received, ev)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	t.Cleanup(func() {
+		heal.ShutdownEscalation(context.Background())
+		_ = heal.ConfigureEscalation(heal.EscalationConfig{})
+		WireDryRun(nil)
+	})
+
+	WireDryRun(cs)
+	if err := heal.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatalf("ConfigureEscalation failed: %v", err)
+	}
+	heal.Escalate(context.Background(), heal.EscalationEvent{
+		SourceModule:    "test-mod",
+		Severity:        "warning",
+		GuardrailReason: "test",
+		TargetKind:      "Node",
+		TargetName:      "worker-wired",
+		EvidenceSummary: "initial summary",
+	})
+	heal.ShutdownEscalation(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("received %d events, want 1", len(received))
+	}
+	ev := received[0]
+	if !strings.Contains(ev.EvidenceSummary, "KernelDeadlock=True") {
+		t.Fatalf("expected wired node digest in evidence, got %q", ev.EvidenceSummary)
+	}
+	if strings.Contains(ev.EvidenceSummary, "ghp_1234567890abcdef12345678") {
+		t.Fatalf("expected secret redacted in wired node digest, got %q", ev.EvidenceSummary)
 	}
 }

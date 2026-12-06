@@ -35,6 +35,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -47,6 +48,13 @@ const (
 	// transient Unknown states on its own.
 	unknownPodMinAge = 15 * time.Minute
 	unknownPodCap    = 10
+
+	// topologyAffinityErrorReason is the Failed tombstone reason emitted
+	// when kubelet TopologyManager rejects a pod during admission; gated
+	// behind an opt-in env flag so clusters relying on Failed pod forensics
+	// keep them until operators opt in.
+	topologyAffinityErrorReason  = "TopologyAffinityError"
+	topologyAffinityTombstoneCap = evictedPodCap
 )
 
 // evictedPodReasons is the set of terminal status.reason values that
@@ -83,24 +91,44 @@ type evictedPodJanitor struct {
 	// unknownSeen tracks first observation of controller-owned pods
 	// stranded in ContainerStatusUnknown/PodUnknown on Ready nodes.
 	unknownSeen state.FirstSeenLedger
+	// topologyAffinityGC opts into reaping Failed/TopologyAffinityError
+	// admission tombstones past evictedPodMaxAge.
+	topologyAffinityGC bool
 }
 
-// Setup registers the 10-minute sweep. The gate rides
-// shared.SetupNoConfig like every module: Deps.Disabled registers
-// nothing (no knobs to parse — SetupNoConfig is the module's shape).
+type evictedPodJanitorConfig struct {
+	TopologyAffinityTombstoneGC bool
+}
+
+type failedPodTarget struct {
+	ns, name, node, reason string
+	uid                    types.UID
+	ageHours               int
+	pod                    *corev1.Pod
+}
+
+// Setup registers the 10-minute sweep.
 func Setup(d shared.Deps) error {
-	return shared.SetupNoConfig(d, func() error {
-		j := &evictedPodJanitor{
-			cs:         d.CS,
-			dyn:        d.Dyn,
-			nodeReader: d.CachedClient(),
-			census:     d.Census,
-			verdict:    d.Maintenance,
-			queue:      d.Name,
-			now:        shared.SystemClock,
-		}
-		return shared.AddPeriodic(d.Mgr, j.queue, 10*time.Minute, j.run)
-	})
+	return shared.SetupWithConfig(d,
+		func() evictedPodJanitorConfig {
+			return evictedPodJanitorConfig{
+				TopologyAffinityTombstoneGC: envx.Gate("NODE_AUTOMATION_TOPOLOGY_AFFINITY_TOMBSTONE_GC_ENABLED", false),
+			}
+		},
+		func(cfg evictedPodJanitorConfig) error {
+			j := &evictedPodJanitor{
+				cs:                 d.CS,
+				dyn:                d.Dyn,
+				nodeReader:         d.CachedClient(),
+				census:             d.Census,
+				verdict:            d.Maintenance,
+				queue:              d.Name,
+				now:                shared.SystemClock,
+				topologyAffinityGC: cfg.TopologyAffinityTombstoneGC,
+			}
+			return shared.AddPeriodic(d.Mgr, j.queue, 10*time.Minute, j.run)
+		},
+	)
 }
 
 func (j *evictedPodJanitor) run(ctx context.Context) error {
@@ -123,27 +151,24 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		}
 	}
 
-	type target struct {
-		ns, name, node, reason string
-		uid                    types.UID
-		ageHours               int
-		pod                    *corev1.Pod
-	}
 	type unknownTarget struct {
 		ns, name, node, phase, reason string
 		uid                           types.UID
 		ageMinutes                    int
 		pod                           *corev1.Pod
 	}
-	var evictedTargets []target
+	var evictedTargets []failedPodTarget
+	var topologyTargets []failedPodTarget
 	var unknownTargets []*unknownTarget
 	keepUnknown := map[string]bool{}
 
 	collectPods := func(page []corev1.Pod) error {
 		for i := range page {
 			pod := &page[i]
-			if pod.Status.Phase == corev1.PodFailed {
-				if _, ok := evictedPodReasons[pod.Status.Reason]; ok && pod.DeletionTimestamp == nil {
+			if pod.Status.Phase == corev1.PodFailed && pod.DeletionTimestamp == nil {
+				_, isEvicted := evictedPodReasons[pod.Status.Reason]
+				isTopo := j.topologyAffinityGC && pod.Status.Reason == topologyAffinityErrorReason
+				if isEvicted || isTopo {
 					// The eviction happened when the containers died, not when
 					// the pod object was created — a pod can live for weeks
 					// before eviction, and CreationTimestamp-based aging would
@@ -151,7 +176,7 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 					age := now.Sub(evictionTime(pod))
 					if age > evictedPodMaxAge {
 						cp := *pod
-						evictedTargets = append(evictedTargets, target{
+						tgt := failedPodTarget{
 							ns:       pod.Namespace,
 							name:     pod.Name,
 							node:     pod.Spec.NodeName,
@@ -159,7 +184,12 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 							uid:      pod.UID,
 							ageHours: int(age.Hours()),
 							pod:      &cp,
-						})
+						}
+						if isEvicted {
+							evictedTargets = append(evictedTargets, tgt)
+						} else {
+							topologyTargets = append(topologyTargets, tgt)
+						}
 					}
 				}
 			}
@@ -199,40 +229,21 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		return fmt.Errorf("list failed pods: %w", err) // periodic wrapper IncErrors j.queue
 	}
 
-	deleted, failed, capped := reap.Sweep(ctx, log, evictedTargets, reap.Options[target]{
-		// The cap bounds delete attempts (failed deletes churn the
-		// apiserver the same way) — leftover targets drain next run.
-		Cap: evictedPodCap,
-		LogTarget: func(log logr.Logger, t target) {
-			log.Info("DELETE: evicted pod past retention",
-				"pod", t.ns+"/"+t.name, "node", t.node,
-				"reason", t.reason, "ageHours", t.ageHours)
-		},
-		Delete: func(ctx context.Context, t target) error {
-			// UID precondition: the listed object is what we vetted —
-			// a same-named pod recreated in between is not ours to reap.
-			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
-				CS:     j.cs,
-				Obj:    t.pod,
-				Action: "delete-evicted-pod",
-				Now:    now,
-			}, func(ctx context.Context) error {
-				return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
-					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
-			})
-			if err != nil {
-				return err
-			}
-			j.census.MarkPodDeleted(t.uid)
-			return nil
-		},
-		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
-			func() { metrics.IncError(j.queue) }),
-	})
+	deleted, failed, capped := j.sweepFailedPods(ctx, log, now, evictedTargets, evictedPodCap,
+		"delete-evicted-pod", "DELETE: evicted pod past retention")
 	if capped {
 		log.Info("SKIP rest: cap reached", "cap", evictedPodCap)
 	}
 	log.Info("sweep done", "deleted", deleted, "failed", failed)
+
+	if j.topologyAffinityGC && len(topologyTargets) > 0 {
+		tDeleted, tFailed, tCapped := j.sweepFailedPods(ctx, log, now, topologyTargets, topologyAffinityTombstoneCap,
+			"delete-topology-affinity-tombstone", "DELETE: TopologyAffinityError tombstone pod past retention")
+		if tCapped {
+			log.Info("SKIP rest topology-affinity tombstones: cap reached", "cap", topologyAffinityTombstoneCap)
+		}
+		log.Info("topology-affinity tombstone sweep done", "deleted", tDeleted, "failed", tFailed)
+	}
 
 	if nodeErr != nil {
 		return fmt.Errorf("list nodes: %w", nodeErr)
@@ -326,6 +337,46 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 	}
 	log.Info("unknown-pod sweep done", "deleted", uDeleted, "failed", uFailed)
 	return nil
+}
+
+func (j *evictedPodJanitor) sweepFailedPods(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	targets []failedPodTarget,
+	capLimit int,
+	action, logMsg string,
+) (int, int, bool) {
+	return reap.Sweep(ctx, log, targets, reap.Options[failedPodTarget]{
+		// The cap bounds delete attempts (failed deletes churn the
+		// apiserver the same way) — leftover targets drain next run.
+		Cap: capLimit,
+		LogTarget: func(log logr.Logger, t failedPodTarget) {
+			log.Info(logMsg,
+				"pod", t.ns+"/"+t.name, "node", t.node,
+				"reason", t.reason, "ageHours", t.ageHours)
+		},
+		Delete: func(ctx context.Context, t failedPodTarget) error {
+			// UID precondition: the listed object is what we vetted —
+			// a same-named pod recreated in between is not ours to reap.
+			err := reap.DeleteObjectAdapter(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.pod,
+				Action: action,
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			j.census.MarkPodDeleted(t.uid)
+			return nil
+		},
+		OnError: reap.DeleteErrorHandler("pod", func(t failedPodTarget) string { return t.ns + "/" + t.name },
+			func() { metrics.IncError(j.queue) }),
+	})
 }
 
 // isStrandedUnknownPod reports whether pod is a controller-owned

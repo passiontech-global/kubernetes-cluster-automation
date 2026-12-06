@@ -83,8 +83,10 @@ type latencyKey struct {
 }
 
 type latencySignals struct {
-	breaches   map[string]string // sub-webhook name -> reason ("error_rate"|"latency_p99")
-	queryError bool
+	breaches                 map[string]string  // sub-webhook name -> reason ("error_rate"|"latency_p99")
+	p99Breaches              map[string]float64 // sub-webhook name -> observed p99 seconds (>= latThresh)
+	queryError               bool
+	promSuppressedByTopology bool
 }
 
 func (b *Breaker) effDegradedThreshold() time.Duration {
@@ -114,6 +116,16 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 		}
 		return latencySignals{}
 	}
+	runProm, topoErr := g.ShouldRunAPIServerPromQL(ctx)
+	if topoErr != nil {
+		metrics.IncError(g.Queue)
+		logf.FromContext(ctx).Error(topoErr, "check apiserver metrics availability failed")
+		return latencySignals{queryError: true}
+	}
+	if !runProm {
+		logf.FromContext(ctx).V(1).Info("hosted-k0smotron child lacks apiserver metrics — apiserver_admission_webhook_* queries degraded cleanly")
+		return latencySignals{promSuppressedByTopology: true}
+	}
 	errThresh := g.WebhookErrorRateThreshold
 	if errThresh <= 0 {
 		errThresh = defaultErrorRateThreshold
@@ -130,6 +142,7 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 	}
 	log := logf.FromContext(ctx)
 	breaches := map[string]string{}
+	p99Breaches := map[string]float64{}
 
 	errSamples, err := g.PromClient.InstantQuery(ctx, g.PromEndpoint, promErrorRateQuery)
 	if err != nil {
@@ -156,12 +169,13 @@ func (b *Breaker) queryLatencySignals(ctx context.Context, g *guardstate.Guard) 
 	for _, s := range latSamples {
 		name := s.Label("name", "webhook")
 		if name != "" && s.Value >= latThresh {
+			p99Breaches[name] = s.Value
 			if _, already := breaches[name]; !already {
 				breaches[name] = reasonLatencyP99
 			}
 		}
 	}
-	return latencySignals{breaches: breaches}
+	return latencySignals{breaches: breaches, p99Breaches: p99Breaches}
 }
 
 // latencyVerdict summarizes metric-driven degradation decisions for a single

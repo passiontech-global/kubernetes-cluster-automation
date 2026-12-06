@@ -21,3 +21,18 @@ func TestSetupRegistersPeriodic(t *testing.T) {
 		CS:   fake.NewSimpleClientset(),
 	}, "evicted-pod-janitor", 10*time.Minute)
 }
+
+func TestSetupParsesTopologyAffinityGate(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_TOPOLOGY_AFFINITY_TOMBSTONE_GC_ENABLED", "true")
+	mgr := testutil.NewStubManager()
+	if err := Setup(shared.Deps{
+		Name: "evicted-pod-janitor",
+		CS:   fake.NewSimpleClientset(),
+		Mgr:  mgr,
+	}); err != nil {
+		t.Fatalf("Setup failed: %v", err)
+	}
+	if len(mgr.Added) != 1 {
+		t.Fatalf("expected 1 runnable added, got %d", len(mgr.Added))
+	}
+}

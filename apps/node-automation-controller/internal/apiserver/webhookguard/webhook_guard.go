@@ -121,6 +121,8 @@ type guardConfig struct {
 	errRateThreshold   float64
 	latP99Threshold    float64
 	latencyTripEnabled bool
+	reinvocationBreak  bool
+	kyvernoVerifyBreak bool
 	timeoutClampOn     bool
 	maxTimeoutSeconds  int32
 	extraCriticalNS    []string
@@ -136,6 +138,8 @@ func configFromEnv() guardConfig {
 		errRateThreshold:   envx.GetenvFloatPositive("WEBHOOK_ERROR_RATE_THRESHOLD", defaultErrorRateThreshold),
 		latP99Threshold:    envx.GetenvFloatPositive("WEBHOOK_LATENCY_P99_SECONDS", defaultLatencyP99Seconds),
 		latencyTripEnabled: envx.Gate("WEBHOOK_LATENCY_BREAKER_TRIP_ENABLED", true),
+		reinvocationBreak:  envx.Gate("NODE_AUTOMATION_WEBHOOK_REINVOCATION_BREAKER_ENABLED", false),
+		kyvernoVerifyBreak: envx.Gate("NODE_AUTOMATION_KYVERNO_VERIFY_IMAGES_BREAKER_ENABLED", false),
 		timeoutClampOn:     envx.Gate("WEBHOOK_TIMEOUT_CLAMP_ENABLED", true),
 		maxTimeoutSeconds:  int32(envx.GetenvIntMin("WEBHOOK_MAX_TIMEOUT_SECONDS", defaultMaxTimeoutSeconds, 1)),
 		extraCriticalNS:    guardstate.ParseExtraCriticalNamespaces(envx.Getenv("CRITICAL_SELF_HEALING_NAMESPACES_EXTRA", "")),
@@ -177,6 +181,8 @@ func Setup(d shared.Deps) error {
 			"celCircuitBreaker", celpolicy.CircuitBreakerEnabled(),
 			"unmeshedRemediation", unmeshed.RemediationEnabled(),
 			"latencyTrip", cfg.latencyTripEnabled,
+			"reinvocationBreaker", cfg.reinvocationBreak,
+			"kyvernoVerifyImagesBreaker", cfg.kyvernoVerifyBreak,
 			"timeoutClamp", cfg.timeoutClampOn,
 			"maxTimeoutSeconds", cfg.maxTimeoutSeconds,
 			"promEndpoint", cfg.promEndpoint,
@@ -194,9 +200,12 @@ func Setup(d shared.Deps) error {
 			WebhookErrorRateThreshold:          cfg.errRateThreshold,
 			WebhookLatencyP99Seconds:           cfg.latP99Threshold,
 			LatencyBreakerTripEnabled:          cfg.latencyTripEnabled,
+			ReinvocationBreakerEnabled:         cfg.reinvocationBreak,
+			KyvernoVerifyImagesBreakerEnabled:  cfg.kyvernoVerifyBreak,
 			TimeoutClampEnabled:                cfg.timeoutClampOn,
 			MaxWebhookTimeoutSeconds:           cfg.maxTimeoutSeconds,
 			ExtraCriticalSelfHealingNamespaces: cfg.extraCriticalNS,
+			Topology:                           d.Topology,
 		}}
 		return shared.AddPeriodic(d.Mgr, g.Queue, 5*time.Minute, g.run)
 	})

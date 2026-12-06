@@ -18,15 +18,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -46,21 +52,29 @@ const (
 	// EscalationDropReasonHTTPStatus indicates the webhook returned a non-2xx HTTP status.
 	EscalationDropReasonHTTPStatus = "http_status"
 
-	maxEscalationDedupeEntries  = 1024
-	maxEscalationEvidenceBytes  = 1024
-	maxEscalationDrainBodyBytes = 4096
+	maxEscalationDedupeEntries    = 1024
+	maxEscalationEvidenceBytes    = 1024
+	maxEscalationDrainBodyBytes   = 4096
+	maxEscalationNodeLookupBudget = time.Second
 )
 
+// EscalationNodeReader fetches a live Node for L3 diagnostic digest enrichment
+// when a node-scoped escalation event did not pass EscalationEvent.Node directly.
+type EscalationNodeReader func(ctx context.Context, name string) (*corev1.Node, error)
+
 // EscalationEvent matches holmesgpt-bridge's POST /webhook/selfheal JSON contract.
+// Node is an optional in-memory hint used to enrich EvidenceSummary with active
+// condition messages before transmission; it is never serialized on the wire.
 type EscalationEvent struct {
-	SourceModule      string `json:"source_module"`
-	Severity          string `json:"severity"`
-	GuardrailReason   string `json:"guardrail_reason"`
-	TargetKind        string `json:"target_kind"`
-	TargetNamespace   string `json:"target_namespace"`
-	TargetName        string `json:"target_name"`
-	EvidenceSummary   string `json:"evidence_summary"`
-	ManualRunbookHint string `json:"manual_runbook_hint"`
+	SourceModule      string       `json:"source_module"`
+	Severity          string       `json:"severity"`
+	GuardrailReason   string       `json:"guardrail_reason"`
+	TargetKind        string       `json:"target_kind"`
+	TargetNamespace   string       `json:"target_namespace"`
+	TargetName        string       `json:"target_name"`
+	EvidenceSummary   string       `json:"evidence_summary"`
+	ManualRunbookHint string       `json:"manual_runbook_hint"`
+	Node              *corev1.Node `json:"-"`
 }
 
 // EscalationConfig configures a Policy's non-blocking webhook escalation client.
@@ -72,6 +86,7 @@ type EscalationConfig struct {
 	QueueSize   int
 	Now         func() time.Time
 	HTTPClient  *http.Client
+	NodeReader  EscalationNodeReader
 }
 
 type escalationDedupeKey struct {
@@ -90,6 +105,7 @@ type escalationClient struct {
 	timeout    time.Duration
 	now        func() time.Time
 	client     *http.Client
+	nodeReader EscalationNodeReader
 
 	workerCtx    context.Context
 	workerCancel context.CancelFunc
@@ -112,6 +128,12 @@ func SetEscalationDroppedHook(fn func(reason string)) {
 	DefaultPolicy().SetEscalationDroppedHook(fn)
 }
 
+// SetEscalationNodeReader registers the process-default node lookup callback
+// used to enrich node-scoped escalation evidence digests when Node is omitted.
+func SetEscalationNodeReader(fn EscalationNodeReader) {
+	DefaultPolicy().SetEscalationNodeReader(fn)
+}
+
 // ShutdownEscalation gracefully drains queued escalation events on the
 // process-default Policy up to ctx's deadline.
 func ShutdownEscalation(ctx context.Context) {
@@ -122,6 +144,16 @@ func ShutdownEscalation(ctx context.Context) {
 // to DefaultPolicy). Strictly non-blocking and fail-open.
 func Escalate(ctx context.Context, ev EscalationEvent) {
 	ResolvePolicy(ctx, nil).Escalate(ctx, ev)
+}
+
+// SetEscalationNodeReader installs fn on p for best-effort node condition
+// enrichment inside the background escalation worker.
+func (p *Policy) SetEscalationNodeReader(fn EscalationNodeReader) {
+	if fn == nil {
+		p.escalationNodeReader.Store(nil)
+		return
+	}
+	p.escalationNodeReader.Store(&fn)
 }
 
 // SetEscalationDroppedHook installs fn on p for drop accounting without
@@ -204,6 +236,7 @@ func (p *Policy) ConfigureEscalation(cfg EscalationConfig) error {
 		timeout:      timeout,
 		now:          nowFn,
 		client:       client,
+		nodeReader:   cfg.NodeReader,
 		workerCtx:    workerCtx,
 		workerCancel: workerCancel,
 		done:         make(chan struct{}),
@@ -254,9 +287,7 @@ func sanitizeEscalationEvent(ctx context.Context, ev EscalationEvent) Escalation
 	if ev.SourceModule == "" {
 		ev.SourceModule = ModuleFromContext(ctx)
 	}
-	if len(ev.EvidenceSummary) > maxEscalationEvidenceBytes {
-		ev.EvidenceSummary = ev.EvidenceSummary[:maxEscalationEvidenceBytes]
-	}
+	ev.EvidenceSummary = enrichEvidenceWithNode(ev.EvidenceSummary, ev.Node)
 	return ev
 }
 
@@ -304,7 +335,38 @@ func (c *escalationClient) run() {
 	}
 }
 
+func (c *escalationClient) resolveNodeReader() EscalationNodeReader {
+	if c.nodeReader != nil {
+		return c.nodeReader
+	}
+	if c.policy != nil {
+		if fn := c.policy.escalationNodeReader.Load(); fn != nil && *fn != nil {
+			return *fn
+		}
+	}
+	return nil
+}
+
+func (c *escalationClient) enrichFromNodeReader(ev EscalationEvent) EscalationEvent {
+	if ev.Node != nil || !strings.EqualFold(ev.TargetKind, "Node") || ev.TargetName == "" {
+		return ev
+	}
+	reader := c.resolveNodeReader()
+	if reader == nil {
+		return ev
+	}
+	lookupCtx, cancel := context.WithTimeout(c.workerCtx, maxEscalationNodeLookupBudget)
+	defer cancel()
+	node, err := reader(lookupCtx, ev.TargetName)
+	if err != nil || node == nil {
+		return ev
+	}
+	ev.EvidenceSummary = enrichEvidenceWithNode(ev.EvidenceSummary, node)
+	return ev
+}
+
 func (c *escalationClient) post(ev EscalationEvent) {
+	ev = c.enrichFromNodeReader(ev)
 	body, err := json.Marshal(ev)
 	if err != nil {
 		c.policy.recordEscalationDropped(EscalationDropReasonSendError)
@@ -369,4 +431,188 @@ func (c *escalationClient) abort() {
 	c.closeChannel()
 	c.workerCancel()
 	<-c.done
+}
+
+var (
+	privKeyRE        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	authHdrRE        = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	urlUserPassRE    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:\s/@]*):([^@\s/]+)@`)
+	urlTokenUserRE   = regexp.MustCompile(`(?i)(https?://)[A-Za-z0-9._-]{16,}@`)
+	webhookURLRE     = regexp.MustCompile(`(?i)https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s"',;}{]+`)
+	tgBotURLRE       = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
+	tgBotTokenRE     = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
+	jwtRE            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	awsKeyRE         = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	ghTokenRE        = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})\b`)
+	urlQuerySecretRE = regexp.MustCompile(`(?i)([?&](?:token|access_token|id_token|refresh_token|secret|password|passwd|api_?key|key|sig|signature|auth|credential|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\s"',;}{]+`)
+	kvWebhookURLRE   = regexp.MustCompile(`(?i)\b(webhook[_-]?url)\b(\s*[:=]\s*)"?https?://[^\s"',;}{]+"?`)
+	kvDoubleRE       = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|private[_-]?key|credential)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
+	kvSingleRE       = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|private[_-]?key|credential)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
+	kvBareRE         = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token|private[_-]?key|credential)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+)
+
+// RedactSensitiveText scrubs credentials, bearer/JWT/cloud tokens, private keys,
+// webhook URLs, and authenticated/tokenized URLs from diagnostic text.
+func RedactSensitiveText(text string) string {
+	s := privKeyRE.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
+	s = authHdrRE.ReplaceAllString(s, "$1 [REDACTED]")
+	s = urlUserPassRE.ReplaceAllString(s, "$1$2:[REDACTED]@")
+	s = urlTokenUserRE.ReplaceAllString(s, "$1[REDACTED]@")
+	s = webhookURLRE.ReplaceAllString(s, "[REDACTED_WEBHOOK_URL]")
+	s = tgBotURLRE.ReplaceAllString(s, "/bot[REDACTED]")
+	s = urlQuerySecretRE.ReplaceAllString(s, "$1[REDACTED]")
+	s = kvWebhookURLRE.ReplaceAllString(s, "$1$2[REDACTED_URL]")
+	s = jwtRE.ReplaceAllString(s, "[REDACTED_JWT]")
+	s = awsKeyRE.ReplaceAllString(s, "[REDACTED_AWS_KEY]")
+	s = ghTokenRE.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = kvDoubleRE.ReplaceAllString(s, `$1$2"[REDACTED]"`)
+	s = kvSingleRE.ReplaceAllString(s, `$1$2'[REDACTED]'`)
+	s = kvBareRE.ReplaceAllString(s, `$1$2[REDACTED]`)
+	s = tgBotTokenRE.ReplaceAllString(s, "[REDACTED_TELEGRAM_TOKEN]")
+	return s
+}
+
+var faultConditionSet = buildFaultConditionSet()
+
+func buildFaultConditionSet() map[string]struct{} {
+	set := make(map[string]struct{}, len(nodecond.HeartbeatSweptNames)+len(nodecond.StormGateNames)+len(nodecond.PartitionNames)+12)
+	for _, list := range [][]string{
+		nodecond.HeartbeatSweptNames,
+		nodecond.StormGateNames,
+		nodecond.PartitionNames,
+		{
+			nodecond.KernelDeadlock,
+			nodecond.ClusterNetworkProblems,
+			nodecond.HostNetworkProblem,
+			nodecond.ClusterNetworkProblem,
+			nodecond.CondLocalRemediation,
+			nodecond.SpotTerminationPending,
+			string(corev1.NodeMemoryPressure),
+			string(corev1.NodeDiskPressure),
+			string(corev1.NodePIDPressure),
+			string(corev1.NodeNetworkUnavailable),
+		},
+	} {
+		for _, name := range list {
+			set[name] = struct{}{}
+		}
+	}
+	delete(set, string(corev1.NodeReady))
+	return set
+}
+
+// FormatNodeConditionDigest extracts active fault and kubelet pressure
+// condition messages from node (skipping healthy False and Ready=True noise),
+// redacts sensitive values, prioritizes active True faults ahead of degraded
+// Ready states, and truncates safely on UTF-8 rune boundaries to <= maxBytes.
+func FormatNodeConditionDigest(node *corev1.Node, maxBytes int) string {
+	if node == nil || maxBytes <= 0 || len(node.Status.Conditions) == 0 {
+		return ""
+	}
+	type rankedCond struct {
+		priority int
+		text     string
+	}
+	var items []rankedCond
+	for _, c := range node.Status.Conditions {
+		condType := string(c.Type)
+		var prio int
+		switch {
+		case c.Type == corev1.NodeReady:
+			if c.Status == corev1.ConditionTrue {
+				continue
+			}
+			prio = 2
+		case c.Status == corev1.ConditionTrue:
+			if _, ok := faultConditionSet[condType]; !ok {
+				continue
+			}
+			prio = 1
+		case c.Status == corev1.ConditionUnknown:
+			if _, ok := faultConditionSet[condType]; !ok {
+				continue
+			}
+			prio = 3
+		default:
+			continue
+		}
+
+		msg := c.Message
+		if msg == "" {
+			msg = c.Reason
+		}
+		msg = strings.Join(strings.Fields(RedactSensitiveText(msg)), " ")
+		var entry string
+		if msg != "" {
+			entry = fmt.Sprintf("%s=%s(%s)", condType, c.Status, msg)
+		} else {
+			entry = fmt.Sprintf("%s=%s", condType, c.Status)
+		}
+		items = append(items, rankedCond{priority: prio, text: entry})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	slices.SortStableFunc(items, func(a, b rankedCond) int {
+		return a.priority - b.priority
+	})
+	entries := make([]string, len(items))
+	for i, it := range items {
+		entries[i] = it.text
+	}
+	return truncateUTF8("node_conditions: "+strings.Join(entries, "; "), maxBytes)
+}
+
+func enrichEvidenceWithNode(summary string, node *corev1.Node) string {
+	summary = RedactSensitiveText(summary)
+	digest := FormatNodeConditionDigest(node, maxEscalationEvidenceBytes)
+	if digest == "" {
+		return truncateUTF8(summary, maxEscalationEvidenceBytes)
+	}
+	if summary == "" {
+		return digest
+	}
+	const sep = " | "
+	if len(summary)+len(sep)+len(digest) <= maxEscalationEvidenceBytes {
+		return summary + sep + digest
+	}
+	summaryBudget := maxEscalationEvidenceBytes - len(sep) - len(digest)
+	minSummaryBudget := maxEscalationEvidenceBytes / 3
+	if summaryBudget < minSummaryBudget {
+		summaryBudget = minSummaryBudget
+	}
+	summary = truncateUTF8(summary, summaryBudget)
+	digestBudget := maxEscalationEvidenceBytes - len(sep) - len(summary)
+	if digestBudget <= 0 {
+		return truncateUTF8(summary, maxEscalationEvidenceBytes)
+	}
+	return summary + sep + truncateUTF8(digest, digestBudget)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		for cut > 0 && !utf8.ValidString(s[:cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	limit := maxBytes - len(ellipsis)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	for limit > 0 && !utf8.ValidString(s[:limit]) {
+		limit--
+	}
+	return s[:limit] + ellipsis
 }

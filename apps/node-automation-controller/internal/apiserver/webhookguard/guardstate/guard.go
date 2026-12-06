@@ -11,6 +11,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -90,6 +91,26 @@ type Guard struct {
 	// self-healing namespaces (from CRITICAL_SELF_HEALING_NAMESPACES_EXTRA)
 	// to CriticalSelfHealingNamespaces.
 	ExtraCriticalSelfHealingNamespaces []string
+	// Topology supplies the shared 15m-cached k0smotron topology detector so
+	// apiserver PromQL correlation cleanly degrades to posture-audit-only on
+	// hosted-k0smotron child clusters lacking apiserver_* metrics.
+	Topology *kube.TopologyDetector
+	// ReinvocationBreakerEnabled opts into active reinvocationPolicy: IfNeeded
+	// -> Never tripping when overlapping mutating webhooks correlate with
+	// apiserver_admission_webhook_* p99 latency spikes.
+	ReinvocationBreakerEnabled bool
+	// KyvernoVerifyImagesBreakerEnabled opts into temporary Enforce -> Audit
+	// fallback for non-critical Kyverno verifyImages policies experiencing
+	// remote Rekor/TUF verification outages.
+	KyvernoVerifyImagesBreakerEnabled bool
+	// SecurityAllowlist holds caller-specified webhook/policy keys
+	// exempted from fail-open/reinvocation/Kyverno circuit trips.
+	SecurityAllowlist map[string]bool
+	// RekorOutageProbe optionally checks remote Rekor/TUF URL reachability;
+	// nil uses in-cluster Policy status & K8s Event outage signals only.
+	RekorOutageProbe func(ctx context.Context, urls []string) bool
+
+	apiMetrics atomic.Pointer[apiMetricsCache]
 }
 
 // Snapshot carries the cluster state one run shares across its

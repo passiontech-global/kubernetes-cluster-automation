@@ -11,10 +11,12 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/fencecfg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 type deadNodeSweeper struct {
@@ -40,6 +42,13 @@ type deadNodeSweeper struct {
 	// path cannot be served by the fake clientset, so tests stub the
 	// healthz outcome per node.
 	probeFn func(ctx context.Context, nodeName string) (bool, error)
+	// fenceClientFactory overrides fenceprobe client construction in tests;
+	// nil uses fencecfg.NewClientWithTimeout (strictly read-only).
+	fenceClientFactory fencecfg.ClientFactory
+	// fenceProbeDisabled disables closed-loop hardware power confirmation when
+	// DEAD_NODE_SWEEPER_FENCEPROBE_CONFIRM_ENABLED=false; zero-value keeps
+	// confirmation enabled by default.
+	fenceProbeDisabled bool
 	// statefulSkipEmitted is the GaugeLedger for
 	// DeadNodeUnfencedStatefulSkipped: a node Set(1)'d by the
 	// split-brain gate is re-emitted every sweep it still holds
@@ -60,12 +69,30 @@ type deadNodeSweeper struct {
 	fencedWithoutSNREmitted state.GaugeLedger[string]
 }
 
+type deadNodeSweeperConfig struct {
+	FenceProbeConfirmEnabled bool
+}
+
 // Setup registers the 5-minute sweep.
 func Setup(d shared.Deps) error {
-	return shared.SetupNoConfig(d, func() error {
-		s := &deadNodeSweeper{cs: d.CS, dyn: d.Dyn, queue: d.Name,
-			nodeReader: d.CachedClient(), verdict: d.Maintenance, now: shared.SystemClock}
-		s.probeFn = s.probe
-		return shared.AddPeriodic(d.Mgr, s.queue, 5*time.Minute, s.run)
-	})
+	return shared.SetupWithConfig(d,
+		func() deadNodeSweeperConfig {
+			return deadNodeSweeperConfig{
+				FenceProbeConfirmEnabled: envx.Gate("DEAD_NODE_SWEEPER_FENCEPROBE_CONFIRM_ENABLED", true),
+			}
+		},
+		func(cfg deadNodeSweeperConfig) error {
+			s := &deadNodeSweeper{
+				cs:                 d.CS,
+				dyn:                d.Dyn,
+				queue:              d.Name,
+				nodeReader:         d.CachedClient(),
+				verdict:            d.Maintenance,
+				now:                shared.SystemClock,
+				fenceProbeDisabled: !cfg.FenceProbeConfirmEnabled,
+			}
+			s.probeFn = s.probe
+			return shared.AddPeriodic(d.Mgr, s.queue, 5*time.Minute, s.run)
+		},
+	)
 }

@@ -14,6 +14,7 @@ package circuitbreaker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -153,6 +154,17 @@ type Breaker struct {
 	degradedEmitted      state.GaugeLedger[latencyKey]
 	degradedThreshold    time.Duration
 	latencyTripThreshold time.Duration
+
+	// reinvocationBrokenEmitted / reinvocationRecoverStreak track active
+	// reinvocationPolicy: IfNeeded -> Never circuit-breaker transitions.
+	reinvocationBrokenEmitted state.GaugeLedger[reinvocationKey]
+	reinvocationRecoverStreak state.StreakLedger
+
+	// kyvernoBrokenEmitted / kyvernoRecoverStreak track temporary
+	// Kyverno verifyImages Enforce -> Audit downgrades under Rekor/TUF outage.
+	kyvernoBrokenEmitted state.GaugeLedger[kyvernoKey]
+	kyvernoRecoverStreak state.StreakLedger
+	kyvernoEverBroken    bool
 }
 
 // Sweep trips fail-closed sub-webhooks whose backend
@@ -236,6 +248,9 @@ func (b *Breaker) sweep(ctx context.Context, snap *guardstate.Snapshot,
 	s.buildJobs()
 	s.runJobs(ctx)
 
+	reinvErr := s.sweepReinvocationBreaker(ctx)
+	kyvErr := s.sweepKyvernoVerifyImages(ctx)
+
 	// circuit-breaker-bounce stage 1 — rolling pod bounce: a webhook backend whose
 	// Ready endpoints ALL fail the TCP+TLS handshake has a hung pod,
 	// not a partitioned one. Bounce the oldest Ready backing pod so
@@ -259,11 +274,12 @@ func (b *Breaker) sweep(ctx context.Context, snap *guardstate.Snapshot,
 	// The deadSince and recoverStreak prunes run via defer (declared
 	// beside their keep-sets above) so they fire on every cycle,
 	// including the early-return census failures.
+	var patchErr error
 	if len(s.failed) > 0 {
-		return fmt.Errorf("circuit breaker patches failed for: %s",
+		patchErr = fmt.Errorf("circuit breaker patches failed for: %s",
 			strings.Join(s.failed, ", "))
 	}
-	return nil
+	return errors.Join(patchErr, reinvErr, kyvErr)
 }
 
 // markHealthyStreak advances key's consecutive-healthy-sweep count

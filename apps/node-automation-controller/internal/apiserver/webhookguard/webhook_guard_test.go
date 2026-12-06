@@ -1073,3 +1073,16 @@ func TestWebhookGuardNoDoubleIncErrorOnSharedSnapshotFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigFromEnvG3OptInGates(t *testing.T) {
+	cfg := configFromEnv()
+	if cfg.reinvocationBreak || cfg.kyvernoVerifyBreak {
+		t.Fatalf("expected G3 opt-in gates default false, got %+v", cfg)
+	}
+	t.Setenv("NODE_AUTOMATION_WEBHOOK_REINVOCATION_BREAKER_ENABLED", "true")
+	t.Setenv("NODE_AUTOMATION_KYVERNO_VERIFY_IMAGES_BREAKER_ENABLED", "true")
+	cfg = configFromEnv()
+	if !cfg.reinvocationBreak || !cfg.kyvernoVerifyBreak {
+		t.Fatalf("expected G3 opt-in gates enabled when set true, got %+v", cfg)
+	}
+}
