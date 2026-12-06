@@ -32,7 +32,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -70,14 +69,14 @@ func (s *circuitSweep) sweepReinvocationBreaker(ctx context.Context) error {
 		!s.latency.promSuppressedByTopology && !s.latency.queryError && g.PromEndpoint != ""
 
 	var wantTrip map[string]map[string]string
-	var hookRefCount map[string]int
 	if canTrip {
-		overlaps := guardstate.FindReinvocationIfNeededOverlaps(s.snap.MWC)
+		overlaps := guardstate.FindEffectiveReinvocationOverlaps(s.snap.MWC, func(_ string, hookName string, annos map[string]string) bool {
+			return guardstate.ParseCircuitAnnotation(annos[ReinvocationBrokenAnno])[hookName]
+		})
 		if len(overlaps) > 0 {
 			wantTrip = collectLatencyCorrelatedOverlaps(ctx, s.snap, overlaps, s.latency.p99Breaches)
 		}
 	}
-	_ = hookRefCount
 
 	var errs []error
 	for i := range s.snap.MWC.Items {
@@ -264,7 +263,6 @@ func (s *circuitSweep) reconcileMWCReinvocation(
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
 		reemitCarryForward()
-		metrics.IncError(s.g.Queue)
 		return fmt.Errorf("marshal reinvocation patch %s: %w", cfg.Name, err)
 	}
 
@@ -291,7 +289,6 @@ func (s *circuitSweep) reconcileMWCReinvocation(
 				"config", cfg.Name, "error", err)
 			return nil
 		}
-		metrics.IncError(s.g.Queue)
 		log.Error(err, "reinvocation circuit breaker patch failed", "config", cfg.Name)
 		return fmt.Errorf("reinvocation patch %s: %w", cfg.Name, err)
 	}

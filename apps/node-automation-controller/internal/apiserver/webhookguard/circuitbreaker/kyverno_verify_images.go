@@ -14,6 +14,7 @@
 package circuitbreaker
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"errors"
@@ -34,7 +35,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -98,42 +98,78 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 
 	log := logf.FromContext(ctx)
 	var allPolicies []struct {
-		gvr schema.GroupVersionResource
-		obj *unstructured.Unstructured
+		gvr  schema.GroupVersionResource
+		kind string
+		obj  *unstructured.Unstructured
 	}
 	var errs []error
-	for _, gvr := range []schema.GroupVersionResource{gvrKyvernoClusterPolicy, gvrKyvernoPolicy} {
-		items, listErr := listOptionalKyvernoPolicies(ctx, g.Dyn, gvr)
+	failedKinds := map[string]bool{}
+	for _, spec := range []struct {
+		gvr  schema.GroupVersionResource
+		kind string
+	}{
+		{gvrKyvernoClusterPolicy, "ClusterPolicy"},
+		{gvrKyvernoPolicy, "Policy"},
+	} {
+		items, listErr := listOptionalKyvernoPolicies(ctx, g.Dyn, spec.gvr)
 		if listErr != nil {
-			if kube.IsCRDAbsent(listErr) || apierrors.IsForbidden(listErr) || apierrors.IsUnauthorized(listErr) {
-				log.V(1).Info("kyverno policy list skipped (403/404)", "resource", gvr.Resource, "error", listErr)
+			if kube.IsCRDAbsent(listErr) {
+				log.V(1).Info("kyverno policy CRD absent (404/NoMatch)", "resource", spec.gvr.Resource)
 				continue
 			}
-			metrics.IncError(g.Queue)
-			log.Error(listErr, "list kyverno policies failed", "resource", gvr.Resource)
+			// On 403/401 RBAC denial or transient API failure, carry existing live
+			// gauges for this kind instead of falsely wiping active alerts.
+			failedKinds[spec.kind] = true
+			if apierrors.IsForbidden(listErr) || apierrors.IsUnauthorized(listErr) {
+				log.V(1).Info("kyverno policy list skipped (403/401) — carrying existing gauges",
+					"resource", spec.gvr.Resource, "error", listErr)
+				continue
+			}
+			log.Error(listErr, "list kyverno policies failed", "resource", spec.gvr.Resource)
 			errs = append(errs, listErr)
 			continue
 		}
 		for i := range items {
 			allPolicies = append(allPolicies, struct {
-				gvr schema.GroupVersionResource
-				obj *unstructured.Unstructured
-			}{gvr: gvr, obj: &items[i]})
+				gvr  schema.GroupVersionResource
+				kind string
+				obj  *unstructured.Unstructured
+			}{gvr: spec.gvr, kind: spec.kind, obj: &items[i]})
 		}
 	}
+
+	carryFailedKinds := func() {
+		for k, lv := range s.b.kyvernoBrokenEmitted.Last() {
+			if failedKinds[k.kind] {
+				s.b.kyvernoBrokenEmitted.Emit(k, lv...)
+				polKey := k.kind + "/" + k.namespace + "/" + k.name
+				if k.namespace == "" {
+					polKey = k.kind + "/" + k.name
+				}
+				recoverSeen[polKey] = true
+			}
+		}
+	}
+
 	if len(allPolicies) == 0 {
+		carryFailedKinds()
 		s.b.kyvernoBrokenEmitted.Prune(KyvernoVerifyImagesBroken.DeleteLabelValues)
 		return errors.Join(errs...)
 	}
 
 	var recentWarnings []corev1.Event
+	var eventsErr error
 	eventsLoaded := false
-	loadEvents := func() []corev1.Event {
+	loadEvents := func() ([]corev1.Event, error) {
 		if !eventsLoaded {
 			eventsLoaded = true
-			recentWarnings = listRecentWarningEvents(ctx, g.CS, s.now)
+			recentWarnings, eventsErr = listRecentWarningEvents(ctx, g.CS, s.now)
+			if eventsErr != nil {
+				log.V(1).Info("kyverno rekor outage event scan failed — holding active entries fail-closed",
+					"error", eventsErr)
+			}
 		}
-		return recentWarnings
+		return recentWarnings, eventsErr
 	}
 
 	for _, entry := range allPolicies {
@@ -149,14 +185,7 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 			continue
 		}
 
-		kind := pol.GetKind()
-		if kind == "" {
-			if entry.gvr.Resource == "clusterpolicies" {
-				kind = "ClusterPolicy"
-			} else {
-				kind = "Policy"
-			}
-		}
+		kind := cmp.Or(pol.GetKind(), entry.kind)
 		ns := pol.GetNamespace()
 		name := pol.GetName()
 		polKey := kind + "/" + ns + "/" + name
@@ -166,10 +195,12 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 
 		if brokenPrior != "" {
 			s.b.kyvernoEverBroken = true
-			outage, outageReason := detectKyvernoRekorOutage(ctx, g, pol, kind, analysis.remoteURLs, loadEvents())
-			if allowNewTrips && outage {
+			isAllowlisted := guardstate.IsSecurityAllowlistedObject(ctx, g.SecurityAllowlist, pol, name, kind+"/"+name, polKey)
+			evs, evErr := loadEvents()
+			outage, outageReason := detectKyvernoRekorOutage(ctx, g, pol, kind, analysis.remoteURLs, evs)
+			if allowNewTrips && !isAllowlisted && (outage || evErr != nil) {
 				s.b.kyvernoRecoverStreak.Reset(polKey)
-				if strings.EqualFold(analysis.action, "Enforce") {
+				if outage && strings.EqualFold(analysis.action, "Enforce") {
 					if _, err := s.patchKyvernoAction(ctx, entry.gvr, pol, kind, polKey, "Audit", brokenPrior, "kyverno-verify-images-reassert"); err != nil {
 						errs = append(errs, err)
 					}
@@ -187,7 +218,7 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 					kyvernoKey{kind: kind, namespace: ns, name: name}, kind, ns, name)
 				continue
 			}
-			// Outage cleared (or breaker lever turned off) for RecoverConfirmSweeps: restore Enforce.
+			// Outage cleared (or newly allowlisted / lever turned off) for RecoverConfirmSweeps: restore Enforce.
 			restoreAction := "Enforce"
 			if strings.EqualFold(brokenPrior, "Audit") {
 				restoreAction = brokenPrior
@@ -218,7 +249,8 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 		if guardstate.IsSecurityAllowlistedObject(ctx, g.SecurityAllowlist, pol, name, kind+"/"+name, polKey) {
 			continue
 		}
-		outage, outageReason := detectKyvernoRekorOutage(ctx, g, pol, kind, analysis.remoteURLs, loadEvents())
+		evs, _ := loadEvents()
+		outage, outageReason := detectKyvernoRekorOutage(ctx, g, pol, kind, analysis.remoteURLs, evs)
 		if !outage {
 			continue
 		}
@@ -251,6 +283,7 @@ func (s *circuitSweep) sweepKyvernoVerifyImages(ctx context.Context) error {
 		}
 	}
 
+	carryFailedKinds()
 	s.b.kyvernoBrokenEmitted.Prune(KyvernoVerifyImagesBroken.DeleteLabelValues)
 	return errors.Join(errs...)
 }
@@ -405,29 +438,31 @@ func inspectVerifyEntry(ent map[string]any, usesRemote *bool, addURL func(string
 	}
 }
 
-func listRecentWarningEvents(ctx context.Context, cs kubernetes.Interface, now time.Time) []corev1.Event {
+func listRecentWarningEvents(ctx context.Context, cs kubernetes.Interface, now time.Time) ([]corev1.Event, error) {
 	if cs == nil {
-		return nil
+		return nil, nil
 	}
-	list, err := cs.CoreV1().Events("").List(ctx, metav1.ListOptions{
+	items, err := kube.ListAll(ctx, metav1.ListOptions{
 		FieldSelector:   "type=Warning",
 		ResourceVersion: "0",
-		Limit:           kube.DefaultListPageSize,
-	})
-	if err != nil || list == nil {
-		return nil
+	}, kube.Events(cs, ""))
+	if err != nil {
+		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	cutoff := now.Add(-kyvernoEventLookback)
 	var out []corev1.Event
-	for i := range list.Items {
-		ev := &list.Items[i]
+	for i := range items {
+		ev := &items[i]
 		ts := eventTimestamp(ev)
 		if !ts.IsZero() && ts.Before(cutoff) {
 			continue
 		}
 		out = append(out, *ev)
 	}
-	return out
+	return out, nil
 }
 
 func eventTimestamp(ev *corev1.Event) time.Time {
@@ -474,11 +509,17 @@ func detectKyvernoRekorOutage(
 	ns := pol.GetNamespace()
 	for i := range events {
 		ev := &events[i]
-		matchedTarget := (ev.InvolvedObject.Name == name &&
-			(ev.InvolvedObject.Kind == kind || ev.InvolvedObject.Kind == "") &&
-			(ns == "" || ev.InvolvedObject.Namespace == ns)) ||
-			strings.Contains(ev.Message, name)
-		if !matchedTarget {
+		evNS := cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace)
+		if ns != "" && evNS != "" && evNS != ns {
+			continue
+		}
+		if ns == "" && ev.InvolvedObject.Kind == kind && ev.InvolvedObject.Namespace != "" {
+			continue
+		}
+		exactObj := ev.InvolvedObject.Name == name &&
+			(ev.InvolvedObject.Kind == kind || ev.InvolvedObject.Kind == "")
+		msgMatch := containsPolicyToken(ev.Message, name)
+		if !exactObj && !msgMatch {
 			continue
 		}
 		combined := ev.Reason + " " + ev.Message
@@ -489,8 +530,44 @@ func detectKyvernoRekorOutage(
 	return false, ""
 }
 
+func containsPolicyToken(msg, name string) bool {
+	if msg == "" || name == "" {
+		return false
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+	}
+	for off := 0; off < len(msg); {
+		idx := strings.Index(msg[off:], name)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(name)
+		leftOK := start == 0 || !isIdent(msg[start-1])
+		rightOK := end == len(msg) || !isIdent(msg[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = end
+	}
+	return false
+}
+
 func hasRekorFailureMarker(text string) bool {
 	lower := strings.ToLower(text)
+	for _, rejectTok := range []string{
+		"no matching signatures",
+		"signature verification",
+		"invalid signature",
+		"policyviolation",
+		"attestation verification failed",
+	} {
+		if strings.Contains(lower, rejectTok) {
+			return false
+		}
+	}
 	hasSupplyChainTarget := false
 	for _, tgt := range []string{"rekor", "tuf", "sigstore", "fulcio", "verifyimages", "cosign", "transparency log"} {
 		if strings.Contains(lower, tgt) {
@@ -504,7 +581,8 @@ func hasRekorFailureMarker(text string) bool {
 	for _, errTok := range []string{
 		"timeout", "timed out", "i/o timeout", "context deadline exceeded",
 		"connection refused", "no route to host", "dial tcp", "network is unreachable",
-		"tls handshake", "egress", "eof", "502", "503", "504", "unavailable", "failed",
+		"tls handshake", "egress", "unexpected eof", "connection reset",
+		"no such host", "502", "503", "504", "service unavailable",
 	} {
 		if strings.Contains(lower, errTok) {
 			return true
@@ -535,7 +613,6 @@ func (s *circuitSweep) patchKyvernoAction(
 		},
 	})
 	if err != nil {
-		metrics.IncError(s.g.Queue)
 		return false, fmt.Errorf("marshal kyverno patch %s: %w", polKey, err)
 	}
 
@@ -565,7 +642,6 @@ func (s *circuitSweep) patchKyvernoAction(
 				"policy", polKey, "error", err)
 			return false, nil
 		}
-		metrics.IncError(s.g.Queue)
 		return false, fmt.Errorf("patch kyverno policy %s: %w", polKey, err)
 	}
 	if executed && patched != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func clusterIPServiceWithSlice(ns, name, clusterIP string, ready bool) (*corev1.Service, *discoveryv1.EndpointSlice) {
@@ -405,4 +406,187 @@ func TestDNSWireCheckNXDOMAINOnLoopback(t *testing.T) {
 		t.Fatalf("expected (false, nil) for RCODE=0, got (%v, %v)", isNX, err)
 	}
 	_ = ptr.To(true)
+}
+
+func TestCoreDNSNXDOMAINProbeSafetyGatesAndServiceFilters(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("reloadFailed inhibits NXDOMAIN bounce", func(t *testing.T) {
+		svc, es := clusterIPServiceWithSlice("apps", "api", "10.96.10.1", true)
+		cs := fake.NewSimpleClientset(
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			cdnsDeployment(2, 2, nil),
+			svc, es,
+		)
+		w := newCDNSWatchdog(cs)
+		w.now = shared.NewClock(func() time.Time { return now })
+		w.metricsFn = func(_ context.Context, podIP string) (podMetrics, bool) {
+			if podIP == "10.0.0.1" {
+				return podMetrics{reloadFailed: 1}, true
+			}
+			return podMetrics{}, true
+		}
+		w.dnsNXDOMAINFn = func(context.Context, string, string) (bool, error) { return true, nil }
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExists(t, cs, corednsNS, "cdns-0") {
+			t.Fatal("reloadFailed active must inhibit NXDOMAIN bounce")
+		}
+	})
+
+	t.Run("ApiserverWatchCacheWedged and NotReady storm gate inhibit NXDOMAIN bounce", func(t *testing.T) {
+		svc, es := clusterIPServiceWithSlice("apps", "api", "10.96.10.1", true)
+		wedgedNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+					{
+						Type:               corev1.NodeConditionType(nodecond.ApiserverWatchCacheWedged),
+						Status:             corev1.ConditionTrue,
+						LastHeartbeatTime:  metav1.NewTime(now.Add(-time.Minute)),
+						LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+					},
+				},
+			},
+		}
+		cs := fake.NewSimpleClientset(
+			wedgedNode,
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			cdnsDeployment(2, 2, nil),
+			svc, es,
+		)
+		w := newCDNSWatchdog(cs)
+		w.now = shared.NewClock(func() time.Time { return now })
+		w.dnsNXDOMAINFn = func(context.Context, string, string) (bool, error) { return true, nil }
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExists(t, cs, corednsNS, "cdns-0") {
+			t.Fatal("ApiserverWatchCacheWedged must inhibit NXDOMAIN bounce")
+		}
+
+		notReadyNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w2"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+			},
+		}
+		cs2 := fake.NewSimpleClientset(
+			notReadyNode,
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			cdnsDeployment(2, 2, nil),
+			svc, es,
+		)
+		w2 := newCDNSWatchdog(cs2)
+		w2.now = shared.NewClock(func() time.Time { return now })
+		w2.dnsNXDOMAINFn = func(context.Context, string, string) (bool, error) { return true, nil }
+		if err := w2.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExists(t, cs2, corednsNS, "cdns-0") {
+			t.Fatal("NotReady storm gate must inhibit NXDOMAIN bounce")
+		}
+	})
+
+	t.Run("rollout in progress inhibits NXDOMAIN bounce", func(t *testing.T) {
+		svc, es := clusterIPServiceWithSlice("apps", "api", "10.96.10.1", true)
+		dep := cdnsDeployment(3, 2, nil)
+		dep.Status.UpdatedReplicas = 2
+		cs := fake.NewSimpleClientset(
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			dep, svc, es,
+		)
+		w := newCDNSWatchdog(cs)
+		w.now = shared.NewClock(func() time.Time { return now })
+		w.dnsNXDOMAINFn = func(context.Context, string, string) (bool, error) { return true, nil }
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.PodExists(t, cs, corednsNS, "cdns-0") {
+			t.Fatal("rollout in progress must inhibit NXDOMAIN bounce")
+		}
+	})
+
+	t.Run("skips brand-new <30s service, ExternalName service, and uses single EndpointSlice list", func(t *testing.T) {
+		brandNewSvc, brandNewES := clusterIPServiceWithSlice("apps", "too-fresh", "10.96.10.9", true)
+		brandNewSvc.CreationTimestamp = metav1.NewTime(now.Add(-10 * time.Second))
+
+		extSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "apps",
+				Name:              "ext-svc",
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+			},
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeExternalName,
+				ExternalName: "upstream.example.com",
+				ClusterIP:    "10.96.10.8", // even if synthetic fixture carries IP, Type=ExternalName skips
+			},
+		}
+		_, extES := clusterIPServiceWithSlice("apps", "ext-svc", "10.96.10.8", true)
+
+		var sliceListCalls atomic.Int32
+		cs := fake.NewSimpleClientset(
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			cdnsDeployment(2, 2, nil),
+			brandNewSvc, brandNewES, extSvc, extES,
+		)
+		cs.PrependReactor("list", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			sliceListCalls.Add(1)
+			return false, nil, nil
+		})
+		w := newCDNSWatchdog(cs)
+		w.now = shared.NewClock(func() time.Time { return now })
+		var probed atomic.Int32
+		w.dnsNXDOMAINFn = func(context.Context, string, string) (bool, error) {
+			probed.Add(1)
+			return true, nil
+		}
+		if err := w.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if probed.Load() != 0 {
+			t.Fatalf("brand-new and ExternalName services must not be probed, got %d probes", probed.Load())
+		}
+
+		// With 2 mature services (first without ready endpoints, second with ready endpoints) + NOERROR,
+		// EndpointSlices is listed ONCE in pickLiveReadyClusterIPTarget (instead of per-Service).
+		sliceListCalls.Store(0)
+		unreadySvc, unreadyES := clusterIPServiceWithSlice("apps", "empty-svc", "10.96.10.3", false)
+		readySvc, readyES := clusterIPServiceWithSlice("apps", "live-svc", "10.96.10.4", true)
+		readySvc.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Minute))
+		cs2 := fake.NewSimpleClientset(
+			cdnsPodWithUID("cdns-0", "10.0.0.1", "uid-0"),
+			cdnsPodWithUID("cdns-1", "10.0.0.2", "uid-1"),
+			cdnsDeployment(2, 2, nil),
+			unreadySvc, unreadyES, readySvc, readyES,
+		)
+		var cs2SliceLists atomic.Int32
+		cs2.PrependReactor("list", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			cs2SliceLists.Add(1)
+			return false, nil, nil
+		})
+		w2 := newCDNSWatchdog(cs2)
+		w2.now = shared.NewClock(func() time.Time { return now })
+		w2.dnsNXDOMAINFn = func(_ context.Context, _, fqdn string) (bool, error) {
+			if fqdn != "live-svc.apps.svc.cluster.local" {
+				t.Fatalf("unexpected fqdn %q", fqdn)
+			}
+			return false, nil
+		}
+		_, ok := w2.pickLiveReadyClusterIPTarget(ctx)
+		if !ok {
+			t.Fatal("expected ready live-svc picked")
+		}
+		if cs2SliceLists.Load() != 1 {
+			t.Fatalf("expected exactly 1 EndpointSlice list across all candidates, got %d", cs2SliceLists.Load())
+		}
+	})
 }

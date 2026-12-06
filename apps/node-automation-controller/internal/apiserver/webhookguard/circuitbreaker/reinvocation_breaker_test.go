@@ -199,6 +199,7 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 
 	nsWeb := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "webhooks"}}
 	nsKMC := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kmc-prod"}}
+	nsK0s := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "k0smotron"}}
 
 	neverFailOpen := ifNeededMWC("sec-mwc", "webhooks", "svc-sec", "sec.example.com",
 		map[string]string{kube.AnnoWebhookNeverFailOpen: "true"}, nil)
@@ -207,6 +208,7 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 			Operations: []admissionv1.OperationType{admissionv1.Create},
 			Rule:       admissionv1.Rule{APIGroups: []string{"k0smotron.io"}, Resources: []string{"controlplanes"}},
 		}})
+	k0sSysMWC := ifNeededMWC("k0s-sys-webhook", "k0smotron", "svc-k0s", "k0s-sys.example.com", nil, nil)
 	unprotected := ifNeededMWC("app-mwc", "webhooks", "svc-app", "app.example.com", nil,
 		[]admissionv1.RuleWithOperations{{
 			Operations: []admissionv1.OperationType{admissionv1.OperationAll},
@@ -214,10 +216,11 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 		}})
 
 	cs := fake.NewSimpleClientset(
-		nsWeb, nsKMC,
-		neverFailOpen, kmcMWC, unprotected,
+		nsWeb, nsKMC, nsK0s,
+		neverFailOpen, kmcMWC, k0sSysMWC, unprotected,
 		readySliceWithPod("webhooks", "svc-sec", "pod-s"),
 		readySliceWithPod("kmc-prod", "svc-kmc", "pod-k"),
+		readySliceWithPod("k0smotron", "svc-k0s", "pod-k0s"),
 		readySliceWithPod("webhooks", "svc-app", "pod-a"),
 	)
 	srv := mockPromServer(t, func(query string) []promResult {
@@ -225,6 +228,7 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 			return []promResult{
 				{Metric: map[string]string{"name": "sec.example.com"}, Value: [2]any{1, "9.0"}},
 				{Metric: map[string]string{"name": "kmc.example.com"}, Value: [2]any{1, "9.0"}},
+				{Metric: map[string]string{"name": "k0s-sys.example.com"}, Value: [2]any{1, "9.0"}},
 				{Metric: map[string]string{"name": "app.example.com"}, Value: [2]any{1, "9.0"}},
 			}
 		}
@@ -243,6 +247,7 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 	}
 	gotSec, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "sec-mwc", metav1.GetOptions{})
 	gotKMC, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "kmc-webhook", metav1.GetOptions{})
+	gotK0s, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "k0s-sys-webhook", metav1.GetOptions{})
 	gotApp, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "app-mwc", metav1.GetOptions{})
 
 	if *gotSec.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
@@ -250,6 +255,9 @@ func TestReinvocationBreakerProtectsSecurityAllowlistAndKMCTenants(t *testing.T)
 	}
 	if *gotKMC.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
 		t.Fatal("kmc-* / k0smotron webhook must stay protected")
+	}
+	if *gotK0s.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+		t.Fatal("k0smotron namespace webhook must stay protected")
 	}
 	if *gotApp.Webhooks[0].ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
 		t.Fatal("unprotected overlapping partner should flip to Never")
@@ -302,5 +310,64 @@ func TestReinvocationBreakerDegradesGracefullyOnHostedK0smotronChildWithoutAPIMe
 	gotA, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "mwc-a", metav1.GetOptions{})
 	if *gotA.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
 		t.Fatal("hosted child without apiserver metrics must degrade to posture-audit-only and never trip")
+	}
+}
+
+func TestReinvocationBreakerHoldsAcrossSustainedP99SpikeWithoutSawtooth(t *testing.T) {
+	WebhookReinvocationBroken.Reset()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "webhooks"}}
+	mwcA := ifNeededMWC("mwc-a", "webhooks", "svc-a", "hook-a.example.com", nil, nil)
+	mwcB := ifNeededMWC("mwc-b", "webhooks", "svc-b", "hook-b.example.com", nil, nil)
+	cs := fake.NewSimpleClientset(ns, mwcA, mwcB,
+		readySliceWithPod("webhooks", "svc-a", "pod-a"),
+		readySliceWithPod("webhooks", "svc-b", "pod-b"),
+	)
+
+	var p99Val atomic.Value
+	p99Val.Store("6.5")
+	srv := mockPromServer(t, func(query string) []promResult {
+		if strings.Contains(query, "histogram_quantile(0.99") {
+			return []promResult{{
+				Metric: map[string]string{"name": "hook-a.example.com"},
+				Value:  [2]any{1, p99Val.Load().(string)},
+			}}
+		}
+		return nil
+	})
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	g, b := wgBreakerGuard(cs, &now)
+	g.PromEndpoint = srv.URL + "/api/v1/query"
+	g.PromClient = promq.Client{HTTP: srv.Client()}
+	g.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeStandalone})
+	g.ReinvocationBreakerEnabled = true
+
+	// 3+ consecutive sweeps under sustained p99 spike must NEVER sawtooth Never<->IfNeeded.
+	for i := 0; i < 4; i++ {
+		if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+			t.Fatal(err)
+		}
+		gotA, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "mwc-a", metav1.GetOptions{})
+		gotB, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "mwc-b", metav1.GetOptions{})
+		if *gotA.Webhooks[0].ReinvocationPolicy != admissionv1.NeverReinvocationPolicy ||
+			*gotB.Webhooks[0].ReinvocationPolicy != admissionv1.NeverReinvocationPolicy {
+			t.Fatalf("sweep %d: expected sustained hold at Never, got A=%s B=%s",
+				i+1, *gotA.Webhooks[0].ReinvocationPolicy, *gotB.Webhooks[0].ReinvocationPolicy)
+		}
+		now = now.Add(5 * time.Minute)
+	}
+
+	// Only after spike clears for RecoverConfirmSweeps should hooks restore.
+	p99Val.Store("0.05")
+	for i := 0; i < RecoverConfirmSweeps; i++ {
+		if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Minute)
+	}
+	gotA, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "mwc-a", metav1.GetOptions{})
+	if *gotA.Webhooks[0].ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+		t.Fatalf("expected restored IfNeeded after healthy sweeps, got %s", *gotA.Webhooks[0].ReinvocationPolicy)
 	}
 }

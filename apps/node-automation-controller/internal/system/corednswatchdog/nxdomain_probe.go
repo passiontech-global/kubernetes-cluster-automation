@@ -20,6 +20,7 @@ import (
 	"slices"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,6 +36,7 @@ import (
 const (
 	corednsMinReadyForNXDOMAINBounce = 2
 	corednsNXDOMAINStaggerCooldown   = 5 * time.Minute
+	minNXDOMAINServiceAge            = 30 * time.Second
 	defaultClusterDomain             = "cluster.local"
 )
 
@@ -129,24 +131,71 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 			"readyPods", len(podIP), "fqdn", target.fqdn, "nxdomainPods", nxdomainPods)
 		return nil
 	}
+
 	deploy, depErr := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
-	if depErr == nil && deploy != nil && deploy.Status.ReadyReplicas < corednsMinReadyForNXDOMAINBounce {
-		log.Info("SKIP nxdomain bounce: deploy/coredns ReadyReplicas < 2",
-			"readyReplicas", deploy.Status.ReadyReplicas, "fqdn", target.fqdn)
-		return nil
-	} else if depErr != nil && !apierrors.IsNotFound(depErr) {
+	if depErr != nil && !apierrors.IsNotFound(depErr) {
+		if failedPods := w.reloadFailedPodNames(); len(failedPods) > 0 {
+			w.inhibitNXDOMAINForReloadFailed(ctx, nil, failedPods)
+			return nil
+		}
 		return fmt.Errorf("get deployment %s/coredns: %w", corednsNS, depErr)
+	}
+	if apierrors.IsNotFound(depErr) {
+		deploy = nil
+	}
+	if failedPods := w.reloadFailedPodNames(); len(failedPods) > 0 {
+		w.inhibitNXDOMAINForReloadFailed(ctx, deploy, failedPods)
+		return nil
 	}
 
 	gateNow := w.nowTime()
 	if deploy != nil {
-		if last, ok := kube.ParseAnnoTime(deploy.Annotations[corednsTSAnno]); ok && !last.IsZero() &&
-			gateNow.Sub(last) < corednsCooldownS*time.Second {
-			log.Info("SKIP nxdomain bounce: coredns deployment cooldown active",
-				"cooldown", corednsCooldownS*time.Second)
+		if last, ok := kube.AnnoTime(deploy, corednsTSAnno); ok {
+			if ago := gateNow.Sub(last); ago >= -time.Minute && ago < corednsCooldownS*time.Second {
+				log.Info("SKIP nxdomain bounce: coredns deployment cooldown active",
+					"agoS", int64(ago.Seconds()), "cooldownS", corednsCooldownS)
+				return nil
+			}
+		}
+		if heal.ObjectSelfHealMode(ctx, deploy) != "" {
+			pol.CheckDryRunAt(ctx, w.cs, deploy, "nxdomain-bounce-coredns", gateNow)
+			return nil
+		}
+		desired := int32(1)
+		if deploy.Spec.Replicas != nil {
+			desired = *deploy.Spec.Replicas
+		}
+		if deploy.Generation != deploy.Status.ObservedGeneration ||
+			deploy.Status.UpdatedReplicas < desired ||
+			deploy.Status.ReadyReplicas < deploy.Status.Replicas ||
+			deploy.Status.ReadyReplicas < corednsMinReadyForNXDOMAINBounce {
+			log.Info("SKIP nxdomain bounce: deploy/coredns not fully ready",
+				"generation", deploy.Generation, "observed", deploy.Status.ObservedGeneration,
+				"updated", deploy.Status.UpdatedReplicas, "ready", deploy.Status.ReadyReplicas,
+				"replicas", deploy.Status.Replicas)
 			return nil
 		}
 	}
+
+	notReady, nrErr := kube.CountNotReadyNodesCached(ctx, w.nodeReader, w.cs)
+	if nrErr != nil {
+		return fmt.Errorf("count not-ready nodes (storm gate): %w", nrErr)
+	}
+	if notReady > 0 {
+		log.Info("SKIP nxdomain bounce: nodes NotReady — cluster storm", "notReady", notReady)
+		return nil
+	}
+
+	wedged, wedgeErr := w.watchCacheWedgedNode(ctx)
+	if wedgeErr != nil {
+		return fmt.Errorf("check apiserver watch-cache wedge: %w", wedgeErr)
+	}
+	if wedged != "" {
+		log.Info("SKIP nxdomain bounce: apiserver watch-cache wedged — deferring DNS pod churn",
+			"node", wedged)
+		return nil
+	}
+
 	if w.nxdomainHeals.CooledDown("nxdomain-stagger", corednsNXDOMAINStaggerCooldown, gateNow) {
 		log.Info("SKIP nxdomain bounce: staggered nxdomain cooldown active",
 			"cooldown", corednsNXDOMAINStaggerCooldown)
@@ -216,6 +265,19 @@ func (w *coreDNSWatchdog) sweepNXDOMAINStale(
 	return nil
 }
 
+func (w *coreDNSWatchdog) inhibitNXDOMAINForReloadFailed(ctx context.Context, deploy *appsv1.Deployment, failedPods []string) {
+	log := logf.FromContext(ctx)
+	log.Info("SKIP nxdomain bounce: CoreDNS Corefile reload failed — refusing to evict pods running last-good config",
+		"reloadFailedPods", failedPods)
+	desired := make(map[string][]string, len(failedPods))
+	for _, name := range failedPods {
+		desired[name] = []string{name}
+		coreDNSReloadFailedGauge.WithLabelValues(name).Set(1)
+	}
+	w.reloadFailedLedger.Reconcile(desired, coreDNSReloadFailedGauge.DeleteLabelValues)
+	w.emitReloadFailedEvent(ctx, log, deploy, failedPods)
+}
+
 func (w *coreDNSWatchdog) checkPodNXDOMAIN(ctx context.Context, podIP, fqdn string) (bool, error) {
 	if w.dnsNXDOMAINFn != nil {
 		return w.dnsNXDOMAINFn(ctx, podIP, fqdn)
@@ -257,6 +319,7 @@ func (w *coreDNSWatchdog) pickLiveReadyClusterIPTarget(ctx context.Context) (liv
 		return liveClusterIPTarget{}, false
 	}
 
+	now := w.nowTime()
 	type svcEntry struct {
 		ns, name string
 		created  time.Time
@@ -264,7 +327,13 @@ func (w *coreDNSWatchdog) pickLiveReadyClusterIPTarget(ctx context.Context) (liv
 	var cands []svcEntry
 	for i := range svcItems {
 		s := &svcItems[i]
-		if s.DeletionTimestamp != nil || s.Spec.ClusterIP == "" || s.Spec.ClusterIP == corev1.ClusterIPNone {
+		if s.DeletionTimestamp != nil ||
+			s.Spec.Type == corev1.ServiceTypeExternalName ||
+			s.Spec.ClusterIP == "" ||
+			s.Spec.ClusterIP == corev1.ClusterIPNone {
+			continue
+		}
+		if !s.CreationTimestamp.IsZero() && now.Sub(s.CreationTimestamp.Time) < minNXDOMAINServiceAge {
 			continue
 		}
 		cands = append(cands, svcEntry{ns: s.Namespace, name: s.Name, created: s.CreationTimestamp.Time})
@@ -291,29 +360,48 @@ func (w *coreDNSWatchdog) pickLiveReadyClusterIPTarget(ctx context.Context) (liv
 		return 0
 	})
 
-	var censusSlices []discoveryv1.EndpointSlice
-	if w.census != nil {
-		censusSlices, _ = w.census.EndpointSlices(ctx, w.cs)
+	readySvcSet := make(map[svcProbeKey]bool)
+	recordSlices := func(items []discoveryv1.EndpointSlice) {
+		for i := range items {
+			es := &items[i]
+			if es.DeletionTimestamp != nil {
+				continue
+			}
+			svcName := es.Labels[discoveryv1.LabelServiceName]
+			if svcName == "" {
+				continue
+			}
+			key := svcProbeKey{ns: es.Namespace, svc: svcName}
+			if readySvcSet[key] {
+				continue
+			}
+			if endpointSliceHasReadyAddr(es) {
+				readySvcSet[key] = true
+			}
+		}
 	}
+	if w.census != nil {
+		censusSlices, cerr := w.census.EndpointSlices(ctx, w.cs)
+		if cerr != nil {
+			return liveClusterIPTarget{}, false
+		}
+		recordSlices(censusSlices)
+	} else {
+		listErr := kube.ListEach(ctx,
+			metav1.ListOptions{ResourceVersion: "0"},
+			kube.EndpointSlices(w.cs, metav1.NamespaceAll),
+			func(items []discoveryv1.EndpointSlice) error {
+				recordSlices(items)
+				return nil
+			})
+		if listErr != nil {
+			return liveClusterIPTarget{}, false
+		}
+	}
+
 	domain := w.effClusterDomain()
 	for _, c := range cands {
-		var eps []discoveryv1.EndpointSlice
-		if w.census != nil {
-			for si := range censusSlices {
-				es := &censusSlices[si]
-				if es.Namespace == c.ns && es.Labels[discoveryv1.LabelServiceName] == c.name {
-					eps = append(eps, *es)
-				}
-			}
-		} else {
-			eps, _ = kube.ListAll(ctx,
-				metav1.ListOptions{
-					ResourceVersion: "0",
-					LabelSelector:   discoveryv1.LabelServiceName + "=" + c.name,
-				},
-				kube.EndpointSlices(w.cs, c.ns))
-		}
-		if endpointSlicesHaveReadyAddr(eps) {
+		if readySvcSet[svcProbeKey{ns: c.ns, svc: c.name}] {
 			return liveClusterIPTarget{
 				ns:   c.ns,
 				name: c.name,
@@ -332,7 +420,13 @@ func (w *coreDNSWatchdog) confirmLiveReadyClusterIPTarget(ctx context.Context, n
 	if err != nil {
 		return false, err
 	}
-	if svc.DeletionTimestamp != nil || svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone {
+	if svc.DeletionTimestamp != nil ||
+		svc.Spec.Type == corev1.ServiceTypeExternalName ||
+		svc.Spec.ClusterIP == "" ||
+		svc.Spec.ClusterIP == corev1.ClusterIPNone {
+		return false, nil
+	}
+	if !svc.CreationTimestamp.IsZero() && w.nowTime().Sub(svc.CreationTimestamp.Time) < minNXDOMAINServiceAge {
 		return false, nil
 	}
 	eps, err := kube.ListAll(ctx,
@@ -346,17 +440,24 @@ func (w *coreDNSWatchdog) confirmLiveReadyClusterIPTarget(ctx context.Context, n
 
 func endpointSlicesHaveReadyAddr(eps []discoveryv1.EndpointSlice) bool {
 	for i := range eps {
-		if eps[i].DeletionTimestamp != nil {
+		if endpointSliceHasReadyAddr(&eps[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointSliceHasReadyAddr(es *discoveryv1.EndpointSlice) bool {
+	if es == nil || es.DeletionTimestamp != nil {
+		return false
+	}
+	for j := range es.Endpoints {
+		ep := &es.Endpoints[j]
+		if len(ep.Addresses) == 0 {
 			continue
 		}
-		for j := range eps[i].Endpoints {
-			ep := &eps[i].Endpoints[j]
-			if len(ep.Addresses) == 0 {
-				continue
-			}
-			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
-				return true
-			}
+		if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+			return true
 		}
 	}
 	return false

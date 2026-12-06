@@ -293,22 +293,46 @@ func cacheBlockMissing(inner, serveStale string) []string {
 	return out
 }
 
-// clampDenialDirective clamps any denial <size> <ttl> [minttl] directive whose
-// TTL exceeds corefileMaxDenialTTL (5s) down to 5s, leaving values <= 5s intact.
+// clampDenialDirective clamps denial <size> (no explicit TTL, defaulting to
+// cache maxTTL), denial <size> <ttl> (> 5s -> 5s), and any optional 3rd arg
+// minttl (> min(ttl, 5)) down to safe <= 5s negative caching limits.
 func clampDenialDirective(directive string) (string, bool) {
 	fields := strings.Fields(directive)
-	if len(fields) < 3 || fields[0] != "denial" {
+	if len(fields) < 2 || fields[0] != "denial" {
 		return directive, false
+	}
+	size, serr := strconv.Atoi(fields[1])
+	if serr != nil {
+		return directive, false
+	}
+	if len(fields) == 2 {
+		if size == 0 {
+			return directive, false
+		}
+		fields = append(fields, strconv.Itoa(corefileMaxDenialTTL))
+		return strings.Join(fields, " "), true
 	}
 	ttl, err := strconv.Atoi(fields[2])
-	if err != nil || ttl <= corefileMaxDenialTTL {
+	if err != nil {
 		return directive, false
 	}
-	fields[2] = strconv.Itoa(corefileMaxDenialTTL)
+	changed := false
+	if ttl > corefileMaxDenialTTL {
+		fields[2] = strconv.Itoa(corefileMaxDenialTTL)
+		ttl = corefileMaxDenialTTL
+		changed = true
+	}
 	if len(fields) >= 4 {
-		if minTTL, merr := strconv.Atoi(fields[3]); merr == nil && minTTL > corefileMaxDenialTTL {
-			fields[3] = strconv.Itoa(corefileMaxDenialTTL)
+		if minTTL, merr := strconv.Atoi(fields[3]); merr == nil {
+			capTTL := min(ttl, corefileMaxDenialTTL)
+			if minTTL > capTTL {
+				fields[3] = strconv.Itoa(capTTL)
+				changed = true
+			}
 		}
+	}
+	if !changed {
+		return directive, false
 	}
 	return strings.Join(fields, " "), true
 }

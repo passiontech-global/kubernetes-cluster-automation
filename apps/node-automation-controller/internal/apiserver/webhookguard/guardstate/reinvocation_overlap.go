@@ -41,6 +41,17 @@ type IfNeededOverlapMatch struct {
 // entries carrying reinvocationPolicy: IfNeeded that overlap on rule target,
 // namespace/object selectors, and CEL matchConditions with >=1 other entry.
 func FindReinvocationIfNeededOverlaps(mwc *admissionv1.MutatingWebhookConfigurationList) []IfNeededOverlapMatch {
+	return FindEffectiveReinvocationOverlaps(mwc, nil)
+}
+
+// FindEffectiveReinvocationOverlaps generalizes FindReinvocationIfNeededOverlaps
+// so the active reinvocation circuit breaker can include webhooks whose
+// reinvocationPolicy is currently tripped to Never (via includeBroken) and keep
+// holding them through a sustained p99 latency spike instead of sawtoothing.
+func FindEffectiveReinvocationOverlaps(
+	mwc *admissionv1.MutatingWebhookConfigurationList,
+	includeBroken func(cfgName, hookName string, annos map[string]string) bool,
+) []IfNeededOverlapMatch {
 	if mwc == nil {
 		return nil
 	}
@@ -52,7 +63,8 @@ func FindReinvocationIfNeededOverlaps(mwc *admissionv1.MutatingWebhookConfigurat
 		}
 		for j := range cfg.Webhooks {
 			w := &cfg.Webhooks[j]
-			if w.ReinvocationPolicy == nil || *w.ReinvocationPolicy != admissionv1.IfNeededReinvocationPolicy {
+			isIfNeeded := w.ReinvocationPolicy != nil && *w.ReinvocationPolicy == admissionv1.IfNeededReinvocationPolicy
+			if !isIfNeeded && (includeBroken == nil || !includeBroken(cfg.Name, w.Name, cfg.Annotations)) {
 				continue
 			}
 			if len(w.Rules) == 0 {

@@ -461,15 +461,16 @@ func TestEscalationEnrichesEvidenceFromNodeAndReader(t *testing.T) {
 	}
 	node1.Name = "worker-1"
 
-	// 1. Caller provides Node directly.
+	// 1. Caller provides Node directly (plus secrets inside ManualRunbookHint).
 	pol.Escalate(context.Background(), EscalationEvent{
-		SourceModule:    "dead-node-sweeper",
-		Severity:        "critical",
-		GuardrailReason: "power_on",
-		TargetKind:      "Node",
-		TargetName:      "worker-1",
-		EvidenceSummary: "dead node check url https://bot:topsecret@api.example/cb?token=secret123",
-		Node:            node1,
+		SourceModule:      "dead-node-sweeper",
+		Severity:          "critical",
+		GuardrailReason:   "power_on",
+		TargetKind:        "Node",
+		TargetName:        "worker-1",
+		EvidenceSummary:   "dead node check url https://bot:topsecret@api.example/cb?token=secret123",
+		ManualRunbookHint: "Check https://admin:hintpw@bmc.internal/login?api_key=hinttok123",
+		Node:              node1,
 	})
 	// 2. Caller omits Node, worker enriches via NodeReader.
 	pol.Escalate(context.Background(), EscalationEvent{
@@ -501,6 +502,9 @@ func TestEscalationEnrichesEvidenceFromNodeAndReader(t *testing.T) {
 	}
 	if !strings.Contains(ev1.EvidenceSummary, "KernelDeadlock=True") {
 		t.Fatalf("ev1 missing node condition digest: %q", ev1.EvidenceSummary)
+	}
+	if strings.Contains(ev1.ManualRunbookHint, "hintpw") || strings.Contains(ev1.ManualRunbookHint, "hinttok123") {
+		t.Fatalf("ev1 leaked secret in ManualRunbookHint: %q", ev1.ManualRunbookHint)
 	}
 
 	ev2 := received[1]

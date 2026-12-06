@@ -288,6 +288,7 @@ func sanitizeEscalationEvent(ctx context.Context, ev EscalationEvent) Escalation
 		ev.SourceModule = ModuleFromContext(ctx)
 	}
 	ev.EvidenceSummary = enrichEvidenceWithNode(ev.EvidenceSummary, ev.Node)
+	ev.ManualRunbookHint = RedactSensitiveText(ev.ManualRunbookHint)
 	return ev
 }
 

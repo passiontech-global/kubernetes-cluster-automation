@@ -196,7 +196,8 @@ func IsProtectedMutatingWebhook(ctx context.Context, snap *Snapshot, entry IfNee
 	if IsK0smotronOrCAPICRDOnlyRules(entry.Rules) {
 		return true
 	}
-	if strings.HasPrefix(entry.CfgName, "kmc-") || strings.HasPrefix(entry.SvcNS, "kmc-") {
+	if entry.SvcNS == "k0smotron" || entry.SvcNS == "capi-system" ||
+		strings.HasPrefix(entry.CfgName, "kmc-") || strings.HasPrefix(entry.SvcNS, "kmc-") {
 		return true
 	}
 	if entry.SvcNS != "" && isK0smotronTenantNamespace(snap, entry.SvcNS) {

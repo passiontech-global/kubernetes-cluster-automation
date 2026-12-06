@@ -359,3 +359,157 @@ func TestKyvernoVerifyImagesBreakerProtectsSecurityAllowlistAndFailGraceful403An
 		}
 	})
 }
+
+func TestKyvernoVerifyImagesIgnoresPolicyViolationsAndIsolatesNamespaces(t *testing.T) {
+	KyvernoVerifyImagesBroken.Reset()
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	cp := kyvernoVerifyClusterPolicy("verify-signed", "Enforce", nil, "https://rekor.sigstore.dev",
+		[]any{map[string]any{
+			"type":    "Ready",
+			"status":  "False",
+			"reason":  "PolicyViolation",
+			"message": "verifyImages failed: no matching signatures found for image",
+		}},
+	)
+	polTeamA := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "kyverno.io/v1",
+			"kind":       "Policy",
+			"metadata": map[string]any{
+				"namespace": "team-a",
+				"name":      "verify-img",
+			},
+			"spec": map[string]any{
+				"validationFailureAction": "Enforce",
+				"rules": []any{map[string]any{
+					"name": "keyless",
+					"verifyImages": []any{map[string]any{
+						"attestors": []any{map[string]any{"entries": []any{map[string]any{"keyless": map[string]any{}}}}},
+					}},
+				}},
+			},
+		},
+	}
+
+	evViolation := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-viol"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "PolicyViolation",
+		Message:        "verifyImages policy verify-signed: signature verification failed: no matching signatures",
+		InvolvedObject: corev1.ObjectReference{Kind: "ClusterPolicy", Name: "verify-signed"},
+		LastTimestamp:  metav1.NewTime(now.Add(-time.Minute)),
+	}
+	evOtherNS := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "team-b", Name: "ev-team-b"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "PolicyError",
+		Message:        "rekor query context deadline exceeded for policy verify-img",
+		InvolvedObject: corev1.ObjectReference{Kind: "Policy", Namespace: "team-b", Name: "verify-img"},
+		LastTimestamp:  metav1.NewTime(now.Add(-time.Minute)),
+	}
+	evSubstringOnly := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "team-a", Name: "ev-sub"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "PolicyError",
+		Message:        "rekor query context deadline exceeded for verify-img-v2",
+		InvolvedObject: corev1.ObjectReference{Kind: "Policy", Namespace: "team-a", Name: "verify-img-v2"},
+		LastTimestamp:  metav1.NewTime(now.Add(-time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(evViolation, evOtherNS, evSubstringOnly)
+	dyn := kyvernoDynFake(cp, polTeamA)
+	g, b := wgBreakerGuard(cs, &now)
+	g.Dyn = dyn
+	g.Queue = "admission-webhook-guard"
+	g.KyvernoVerifyImagesBreakerEnabled = true
+
+	if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+		t.Fatal(err)
+	}
+	gotCP, _ := dyn.Resource(gvrKyvernoClusterPolicy).Get(context.Background(), "verify-signed", metav1.GetOptions{})
+	if gotCP.Object["spec"].(map[string]any)["validationFailureAction"] != "Enforce" {
+		t.Fatal("unsigned image PolicyViolation must NEVER trigger Enforce->Audit downgrade")
+	}
+	gotTeamA, _ := dyn.Resource(gvrKyvernoPolicy).Namespace("team-a").Get(context.Background(), "verify-img", metav1.GetOptions{})
+	if gotTeamA.Object["spec"].(map[string]any)["validationFailureAction"] != "Enforce" {
+		t.Fatal("cross-namespace or substring-only event must NOT downgrade team-a Policy")
+	}
+}
+
+func TestKyvernoVerifyImagesGaugeCarryOnListError403AndNewlyAllowlistedRestore(t *testing.T) {
+	KyvernoVerifyImagesBroken.Reset()
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	pol := kyvernoVerifyClusterPolicy("carry-policy", "Enforce", nil, "https://rekor.sigstore.dev", nil)
+	cs := fake.NewSimpleClientset()
+	dyn := kyvernoDynFake(pol)
+
+	g, b := wgBreakerGuard(cs, &now)
+	g.Dyn = dyn
+	const qName = "admission-webhook-guard-kyv-carry"
+	g.Queue = qName
+	g.KyvernoVerifyImagesBreakerEnabled = true
+	outageActive := true
+	g.RekorOutageProbe = func(context.Context, []string) bool { return outageActive }
+
+	// 1. Sweep downgrades policy and emits broken gauge = 1.
+	if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+		t.Fatal(err)
+	}
+	if v := ptestutil.ToFloat64(KyvernoVerifyImagesBroken.WithLabelValues("ClusterPolicy", "", "carry-policy")); v != 1 {
+		t.Fatalf("expected broken gauge 1 after downgrade, got %v", v)
+	}
+
+	// 2. Subsequent 403 AND transient 500 error listing clusterpolicies -> carry gauge = 1 AND zero double IncError!
+	beforeErr := hookRunErrCount(t, qName)
+	listErr := error(apierrors.NewForbidden(schema.GroupResource{Group: "kyverno.io", Resource: "clusterpolicies"}, "", errors.New("403")))
+	dyn.PrependReactor("list", "clusterpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+		if listErr != nil {
+			return true, nil, listErr
+		}
+		return false, nil, nil
+	})
+	if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+		t.Fatalf("expected 403 fail-graceful nil err, got %v", err)
+	}
+	if v := ptestutil.ToFloat64(KyvernoVerifyImagesBroken.WithLabelValues("ClusterPolicy", "", "carry-policy")); v != 1 {
+		t.Fatalf("expected gauge carried forward on 403, got %v", v)
+	}
+	if got := hookRunErrCount(t, qName); got != beforeErr {
+		t.Fatalf("expected 0 hookRunErrCount delta on 403, got %v", got-beforeErr)
+	}
+
+	listErr = errors.New("500 internal error")
+	err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background()))
+	if err == nil {
+		t.Fatal("expected returned error on 500 list failure")
+	}
+	if v := ptestutil.ToFloat64(KyvernoVerifyImagesBroken.WithLabelValues("ClusterPolicy", "", "carry-policy")); v != 1 {
+		t.Fatalf("expected gauge carried forward on transient 500 list failure, got %v", v)
+	}
+	if got := hookRunErrCount(t, qName); got != beforeErr {
+		t.Fatalf("sweep returning error must not pre-IncError before Periodic (got %v)", got-beforeErr)
+	}
+
+	// 3. Remove list failure; operator newly marks policy AnnoWebhookNeverFailOpen=true while Rekor outage still active ->
+	// must NOT re-assert Audit, and restores to Enforce after RecoverConfirmSweeps.
+	listErr = nil
+	cur, _ := dyn.Resource(gvrKyvernoClusterPolicy).Get(context.Background(), "carry-policy", metav1.GetOptions{})
+	ann := cur.GetAnnotations()
+	ann["passiontech.dev/webhook-never-fail-open"] = "true"
+	cur.SetAnnotations(ann)
+	_, _ = dyn.Resource(gvrKyvernoClusterPolicy).Update(context.Background(), cur, metav1.UpdateOptions{})
+
+	for i := 0; i < RecoverConfirmSweeps; i++ {
+		now = now.Add(5 * time.Minute)
+		if err := b.Sweep(context.Background(), g.TakeSnapshot(context.Background())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, _ := dyn.Resource(gvrKyvernoClusterPolicy).Get(context.Background(), "carry-policy", metav1.GetOptions{})
+	if restored.Object["spec"].(map[string]any)["validationFailureAction"] != "Enforce" ||
+		restored.GetAnnotations()[KyvernoBrokenAnno] != "" {
+		t.Fatalf("newly allowlisted policy should restore to Enforce even during outage, got %v", restored.Object)
+	}
+}
