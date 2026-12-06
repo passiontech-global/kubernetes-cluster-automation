@@ -166,10 +166,15 @@ func TestClusterCensusRestoresHealthyOnQuietWatchReconnect(t *testing.T) {
 	})
 	var failWatch atomic.Bool
 	failWatch.Store(true)
+	watchFailed := make(chan struct{}, 4)
 	watchOpened := make(chan struct{}, 4)
 
 	cs.PrependWatchReactor("nodes", func(k8stesting.Action) (bool, watch.Interface, error) {
 		if failWatch.Load() {
+			select {
+			case watchFailed <- struct{}{}:
+			default:
+			}
 			return true, nil, errors.New("transient watch error")
 		}
 		select {
@@ -186,8 +191,23 @@ func TestClusterCensusRestoresHealthyOnQuietWatchReconnect(t *testing.T) {
 	census.Start(ctx)
 
 	// Trigger initial List (succeeds) + first Watch (fails -> healthy=false).
-	if nodes, ok := census.Nodes(ctx); ok || nodes != nil {
-		t.Fatalf("expected unhealthy census after initial watch error, got (%+v, %v)", nodes, ok)
+	_, _ = census.Nodes(ctx)
+	select {
+	case <-watchFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial watch never attempted")
+	}
+	// store.replace closes s.settled before watchFn runs and calls recordError,
+	// so wait briefly for recordError to mark the census unhealthy.
+	unhealthyDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if nodes, ok := census.Nodes(ctx); !ok && nodes == nil {
+			break
+		}
+		if time.Now().After(unhealthyDeadline) {
+			t.Fatal("census did not become unhealthy after initial watch error")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Allow next watch reconnect to succeed without emitting any watch event.
