@@ -379,7 +379,7 @@ func TestVaultSecretsSyncGuardExcludesTerminalAndJobPodsFromServerPods(t *testin
 		t.Fatalf("terminal and Job-owned Vault pods must not trigger vault_sealed, got %+v", res)
 	}
 	for _, excluded := range []string{"vault-init-abc", "vault-snapshot-old", "vault-backup-run"} {
-		if m := probetest.FindMetric(t, "node_automation_vault_secrets_sync_degraded", map[string]string{
+		if m := probetest.FindMetric(t, "node_automation_vault_secrets_degraded", map[string]string{
 			"kind": "Vault", "namespace": "vault", "name": excluded, "reason": vaultSyncReasonSealed,
 		}); m != nil {
 			t.Fatalf("terminal/Job pod %s unexpectedly flagged as sealed Vault server: %v", excluded, m)

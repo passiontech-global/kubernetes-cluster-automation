@@ -436,16 +436,16 @@ func (p *gatekeeperHealthCheck) podLoopReason(pod *corev1.Pod, now time.Time, li
 		return "", ""
 	}
 	for _, cs := range pod.Status.ContainerStatuses {
-		if r, d := checkStatus(cs); r != "" {
-			return r, d
+		if r, d := checkStatus(cs); r != "" && reason == "" {
+			reason, desc = r, d
 		}
 	}
 	for _, cs := range pod.Status.InitContainerStatuses {
-		if r, d := checkStatus(cs); r != "" {
-			return r, d
+		if r, d := checkStatus(cs); r != "" && reason == "" {
+			reason, desc = r, d
 		}
 	}
-	return "", ""
+	return reason, desc
 }
 
 func oldestRunningGatekeeperPod(pods []*corev1.Pod) *corev1.Pod {

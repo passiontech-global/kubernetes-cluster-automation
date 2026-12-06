@@ -440,6 +440,8 @@ func scaleEventFirstTime(e *corev1.Event, last time.Time) time.Time {
 // Events are grouped chronologically per RS and only compacted counts whose
 // [first, last] intervals overlap interleave into multiple flips; disjoint
 // monotonic scale-up then scale-down bursts yield at most 1 flip across bursts.
+// A single up->down lifecycle (1 flip) on an RS is normal rollout retirement,
+// so only RS groups exhibiting >=2 flips contribute to the total.
 func correlatedScaleFlips(evs []scaleFlapEvent) int {
 	byRS := map[string][]scaleFlapEvent{}
 	for _, ev := range evs {
@@ -447,7 +449,9 @@ func correlatedScaleFlips(evs []scaleFlapEvent) int {
 	}
 	total := 0
 	for _, group := range byRS {
-		total += correlatedRSFlips(group)
+		if rsFlips := correlatedRSFlips(group); rsFlips >= 2 {
+			total += rsFlips
+		}
 	}
 	return total
 }

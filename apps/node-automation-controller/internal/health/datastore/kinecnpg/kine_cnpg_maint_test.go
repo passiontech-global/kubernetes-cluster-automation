@@ -907,8 +907,8 @@ func TestBuildPGXConfigSpecialCredentialChars(t *testing.T) {
 	cfg := dbConnConfig{
 		Host:     "cnpg-kine-rw.db.svc.cluster.local",
 		Port:     "5432",
-		User:     "svc+admin@corp",
-		Password: "p+w/d?=#&% space!",
+		User:     "svc:admin+user@corp",
+		Password: "p:w+d/d?=#&% space!",
 		Database: "kine",
 		SSLMode:  "disable",
 	}

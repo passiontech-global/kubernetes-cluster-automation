@@ -21,16 +21,14 @@ import (
 )
 
 // rabbitCensus is one sweep's view of the RabbitMQ fleet: member
-// pods keyed both ways a signal can name them, the unlabeled subset
-// ReadyByOwner needs for the fallback grouping, and the
-// downscaled-cluster set that excuses parked members from every
-// finding below.
+// pods keyed both ways a signal can name them, the downscaled-cluster
+// set that excuses parked members from every finding below, and the
+// StatefulSet census backing Raft quorum safety.
 type rabbitCensus struct {
 	byName     map[string]*corev1.Pod // "ns/name" — findings key on it
 	byPodName  map[string]*corev1.Pod // bare name — raft-term series fallback
 	ambiguous  map[string]bool        // bare names colliding across namespaces
 	members    []*corev1.Pod
-	unlabeled  []*corev1.Pod
 	downscaled map[string]bool
 	stsByKey   map[string]*appsv1.StatefulSet // "ns/stsName" -> owning StatefulSet
 	stsErr     error
@@ -90,9 +88,6 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 		}
 		c.byPodName[pod.Name] = pod
 		c.members = append(c.members, pod)
-		if rabbitClusterKey(pod) == "" {
-			c.unlabeled = append(c.unlabeled, pod)
-		}
 	}
 	return c, nil
 }

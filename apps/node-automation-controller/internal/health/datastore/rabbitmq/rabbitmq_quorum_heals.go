@@ -16,7 +16,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -30,57 +29,50 @@ import (
 // behind, not the census taken before it), and the per-cluster /
 // per-pod dedupe sets.
 type rabbitHealPass struct {
-	p              *rabbitMQQuorumHealthCheck
-	log            logr.Logger
-	now            time.Time
-	census         *rabbitCensus
-	findings       map[string]map[string]bool
-	readyByCluster map[string]int
-	readyByOwner   map[types.UID]int
-	healedCluster  map[string]bool
-	seenKeep       map[string]bool
+	p             *rabbitMQQuorumHealthCheck
+	log           logr.Logger
+	now           time.Time
+	census        *rabbitCensus
+	findings      map[string]map[string]bool
+	readyBySTS    map[string]int
+	healedCluster map[string]bool
+	seenKeep      map[string]bool
 }
 
 // newRabbitHealPass builds the pass and takes the Ready-sibling
-// census per RabbitmqCluster — the quorum precondition for every
-// heal below (>=2 OTHER members Ready). Grouping by namespace
-// would pool the Ready members of two clusters sharing one
-// namespace into a single tally and "prove" quorum that does not
-// exist (rabbitmq-quorum-heal). The primary grouping is the
-// operator's app.kubernetes.io/name label; pods missing it fall
-// back to controller-owner grouping via ReadyByOwner, and an
-// unlabeled AND unowned pod cannot prove siblings at all
-// (0 — fail closed).
+// census per owning StatefulSet — the quorum precondition for every
+// heal below (want/2+1 OTHER members of the same StatefulSet Ready).
+// Only pods whose controller owner ref is a known StatefulSet with a
+// matching UID (when non-empty) enter readyBySTS, so unowned pods,
+// non-StatefulSet pods carrying RabbitMQ labels, or a second
+// StatefulSet in the same namespace can never inflate Raft quorum.
 func newRabbitHealPass(p *rabbitMQQuorumHealthCheck, log logr.Logger,
 	now time.Time, c *rabbitCensus,
 	findings map[string]map[string]bool) *rabbitHealPass {
 	h := &rabbitHealPass{
-		p:              p,
-		log:            log,
-		now:            now,
-		census:         c,
-		findings:       findings,
-		readyByCluster: map[string]int{},
-		healedCluster:  map[string]bool{},
-		seenKeep:       map[string]bool{},
+		p:             p,
+		log:           log,
+		now:           now,
+		census:        c,
+		findings:      findings,
+		readyBySTS:    map[string]int{},
+		healedCluster: map[string]bool{},
+		seenKeep:      map[string]bool{},
 	}
 	for _, pod := range c.members {
-		if metav1.GetControllerOf(pod) == nil {
-			continue
-		}
-		if key := rabbitClusterKey(pod); key != "" &&
-			probefw.PodRunningReady(pod) {
-			h.readyByCluster[key]++
-		}
-	}
-	h.readyByOwner = map[types.UID]int{}
-	for _, pod := range c.unlabeled {
 		if !probefw.PodRunningReady(pod) {
 			continue
 		}
-		if owner := metav1.GetControllerOf(pod); owner != nil {
-			h.readyByOwner[owner.UID]++
+		ctrl := metav1.GetControllerOf(pod)
+		if ctrl == nil || ctrl.Kind != "StatefulSet" {
+			continue
 		}
+		stsKey := pod.Namespace + "/" + ctrl.Name
+		sts := c.stsByKey[stsKey]
+		if sts == nil || (sts.UID != "" && ctrl.UID != "" && sts.UID != ctrl.UID) {
+			continue
+		}
+		h.readyBySTS[stsKey]++
 	}
 	return h
 }
@@ -114,13 +106,10 @@ func (h *rabbitHealPass) tryHeal(ctx context.Context, pod *corev1.Pod) {
 		// the next candidate would then see a quorum that is
 		// one short of reality and defer a legitimate heal.
 		if probefw.PodRunningReady(pod) {
-			if rck := rabbitClusterKey(pod); rck != "" {
-				if h.readyByCluster[rck] > 0 {
-					h.readyByCluster[rck]--
-				}
-			} else if ref := metav1.GetControllerOf(pod); ref != nil {
-				if h.readyByOwner[ref.UID] > 0 {
-					h.readyByOwner[ref.UID]--
+			if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "StatefulSet" {
+				stsKey := pod.Namespace + "/" + ref.Name
+				if h.readyBySTS[stsKey] > 0 {
+					h.readyBySTS[stsKey]--
 				}
 			}
 		}
@@ -158,7 +147,7 @@ func (h *rabbitHealPass) quorumSafe(pod *corev1.Pod) bool {
 		return false
 	}
 	quorum := want/2 + 1
-	other := rabbitReadySiblings(h.readyByCluster, h.readyByOwner, pod)
+	other := rabbitReadySiblings(h.readyBySTS, pod)
 	if other < quorum {
 		h.log.Info("skip rabbitmq heal: deleting pod would drop below Raft quorum",
 			"pod", pod.Namespace+"/"+pod.Name, "sts", stsKey,

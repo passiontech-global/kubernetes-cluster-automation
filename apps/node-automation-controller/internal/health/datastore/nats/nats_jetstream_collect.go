@@ -109,7 +109,11 @@ func collectNATS(ctx context.Context, d *probefw.Deps) (*natsCensus, error) {
 		}
 		if probefw.PodRunningReady(pod) {
 			if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "StatefulSet" {
-				c.readyBySTS[pod.Namespace+"/"+ctrl.Name]++
+				stsKey := pod.Namespace + "/" + ctrl.Name
+				if sts := c.stsByKey[stsKey]; sts != nil &&
+					(sts.UID == "" || ctrl.UID == "" || sts.UID == ctrl.UID) {
+					c.readyBySTS[stsKey]++
+				}
 			}
 		}
 	}

@@ -278,7 +278,11 @@ func TestRabbitMQQuorumPerClusterCensus(t *testing.T) {
 	b0 := rabbitMQClusterPod("mq", "rmq-b", "rmq-b-server-0", true)
 	b1 := rabbitMQClusterPod("mq", "rmq-b", "rmq-b-server-1", true)
 	b2 := rabbitMQClusterPod("mq", "rmq-b", "rmq-b-server-2", true)
-	cs := fake.NewSimpleClientset(bad, a1, a2, b0, b1, b2)
+	cs := fake.NewSimpleClientset(
+		rabbitMQClusterSTS("mq", "rmq-a", 3),
+		rabbitMQClusterSTS("mq", "rmq-b", 3),
+		bad, a1, a2, b0, b1, b2,
+	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
@@ -305,7 +309,15 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 		b0 := rabbitMQOwnedPod("mq", "y-server-0", true, "sts-b")
 		b1 := rabbitMQOwnedPod("mq", "y-server-1", true, "sts-b")
 		b2 := rabbitMQOwnedPod("mq", "y-server-2", true, "sts-b")
-		cs := fake.NewSimpleClientset(bad, a1, b0, b1, b2)
+		stsA := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "mq", Name: "sts-a-sts", UID: "sts-a"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+		}
+		stsB := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "mq", Name: "sts-b-sts", UID: "sts-b"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+		}
+		cs := fake.NewSimpleClientset(stsA, stsB, bad, a1, b0, b1, b2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 
@@ -366,7 +378,7 @@ func TestRabbitMQQuorumReadyAlarmDoesNotSelfCount(t *testing.T) {
 	down := rabbitMQMemberPod("mq", "rabbitmq-server-2", false)
 	down.Status.Conditions[0].LastTransitionTime = metav1.NewTime(
 		base.Add(-5 * time.Minute))
-	cs := fake.NewSimpleClientset(flagged, r1, down)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), flagged, r1, down)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -404,7 +416,7 @@ func TestRabbitMQQuorumDiskWatermarkNeverHeals(t *testing.T) {
 			base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
-	cs := fake.NewSimpleClientset(flagged, r1, r2)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), flagged, r1, r2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -937,19 +949,42 @@ func TestRabbitMQQuorumRejectsUnownedPodAndMissingSTS(t *testing.T) {
 			"app.kubernetes.io/part-of":   "rabbitmq",
 			"app.kubernetes.io/component": "rabbitmq",
 		}
-		if got := rabbitReadySiblings(map[string]int{"mq/rabbitmq": 3}, nil, unowned); got != 0 {
+		if got := rabbitReadySiblings(map[string]int{"mq/rabbitmq-server": 3}, unowned); got != 0 {
 			t.Fatalf("rabbitReadySiblings(unowned) = %d, want 0", got)
 		}
 
-		// Stuck unready pod with only 1 real owned sibling + 1 unowned labeled sibling must NOT heal.
+		rsPod := probetest.PodWithPhase("mq", "rabbitmq-decoy-abc", corev1.PodRunning, true, time.Hour)
+		rsPod.Labels = map[string]string{
+			"app.kubernetes.io/name":      "rabbitmq",
+			"app.kubernetes.io/part-of":   "rabbitmq",
+			"app.kubernetes.io/component": "rabbitmq",
+		}
+		rsPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rabbitmq-decoy-rs",
+			UID: types.UID("rs-decoy"), Controller: ptr.To(true),
+		}}
+		if got := rabbitReadySiblings(map[string]int{"mq/rabbitmq-server": 3}, rsPod); got != 0 {
+			t.Fatalf("rabbitReadySiblings(ReplicaSet-owned) = %d, want 0", got)
+		}
+
+		// Second StatefulSet carrying the same app.kubernetes.io/name=rabbitmq label must not inflate quorum.
+		otherSTS := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "mq", Name: "other-rabbitmq-server", UID: types.UID("sts-other")},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+		}
+		otherPod := rabbitMQClusterPod("mq", "rabbitmq", "other-rabbitmq-server-0", true)
+		otherPod.OwnerReferences[0].Name = "other-rabbitmq-server"
+		otherPod.OwnerReferences[0].UID = types.UID("sts-other")
+
+		// Stuck unready pod with only 1 real owned sibling + unowned/ReplicaSet/other-STS labeled siblings must NOT heal.
 		bad := rabbitMQMemberPod("mq", "rabbitmq-server-1", false)
 		bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-15 * time.Minute))
 		r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
-		cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), unowned, bad, r2)
+		cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), otherSTS, unowned, rsPod, otherPod, bad, r2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		_ = probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-1", metav1.GetOptions{}); err != nil {
-			t.Fatalf("unowned cluster-labeled pod inflated quorum census and caused unsafe delete: %v", err)
+			t.Fatalf("unowned/ReplicaSet/other-STS labeled pods inflated quorum census and caused unsafe delete: %v", err)
 		}
 	})
 

@@ -133,7 +133,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		nsForbidden = true
 		log.V(1).Info("kms-secret-migrator namespace list skipped (403)", "error", err)
 	} else {
-		progressRep.CarryLedgerTo(&c.progressEmit, "namespace list error", &summaryRep, nil)
+		progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
 		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list error", &summaryRep, nil)
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
@@ -142,7 +142,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 
 	if c.targetKeyID == "" && len(nsTargets) == 0 {
 		if nsForbidden {
-			progressRep.CarryLedgerTo(&c.progressEmit, "namespace list forbidden (403)", &summaryRep, nil)
+			progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
 			pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, nil)
 			progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 			pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
@@ -157,13 +157,13 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("kms-secret-migrator skipped (403 Secrets list)", "error", err)
-			progressRep.CarryLedgerTo(&c.progressEmit, "secrets list forbidden (403)", &summaryRep, nil)
+			progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
 			pendingRep.CarryLedgerTo(&c.pendingEmit, "secrets list forbidden (403)", &summaryRep, nil)
 			progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 			pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
 			return summaryRep.Verdict("kms secret migration pending: ", ", ")
 		}
-		progressRep.CarryLedgerTo(&c.progressEmit, "secrets list error", &summaryRep, nil)
+		progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
 		pendingRep.CarryLedgerTo(&c.pendingEmit, "secrets list error", &summaryRep, nil)
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
@@ -232,7 +232,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 	}
 
 	if nsForbidden {
-		progressRep.CarryLedgerTo(&c.progressEmit, "namespace list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+		progressRep.CarryLedgerWhere(&c.progressEmit, "", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] != c.targetKeyID
 		})
 		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {

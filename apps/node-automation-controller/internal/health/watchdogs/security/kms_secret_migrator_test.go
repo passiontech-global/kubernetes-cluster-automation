@@ -269,3 +269,78 @@ func TestKMSSecretMigratorNamespaceList403CarriesActiveGauges(t *testing.T) {
 		t.Fatalf("403 namespace list must carry unmigrated gauge=1, got %v", m)
 	}
 }
+
+func TestKMSSecretMigratorHealthyCluster403PreservesProgressAndPass(t *testing.T) {
+	kmsMigProgressGauge.Reset()
+	kmsMigUnmigratedGauge.Reset()
+	t.Cleanup(func() {
+		kmsMigProgressGauge.Reset()
+		kmsMigUnmigratedGauge.Reset()
+	})
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "")
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "false")
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "payments",
+			Annotations: map[string]string{kube.AnnoKMSKeyGeneration: "kek-ns-v2"},
+		},
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "payments",
+			Name:        "db-cred",
+			Annotations: map[string]string{kube.AnnoKMSKeyGeneration: "kek-ns-v2"},
+		},
+	}
+	var denyNS, denySec atomic.Bool
+	cs := fake.NewSimpleClientset(ns, sec)
+	cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyNS.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denySec.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("sweep 1 expected clean 100%%-migrated pass, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kms_secret_migration_progress", map[string]string{
+		"target_key": "kek-ns-v2",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("sweep 1 expected progress=1, got %v", m)
+	}
+
+	denyNS.Store(true)
+	probetest.FreezeNow(p, now.Add(2*time.Hour))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("100%%-migrated cluster must remain Pass=true on 403 namespaces, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kms_secret_migration_progress", map[string]string{
+		"target_key": "kek-ns-v2",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 namespaces must preserve progress=1, got %v", m)
+	}
+
+	denyNS.Store(false)
+	denySec.Store(true)
+	probetest.FreezeNow(p, now.Add(4*time.Hour))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("100%%-migrated cluster must remain Pass=true on 403 secrets, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kms_secret_migration_progress", map[string]string{
+		"target_key": "kek-ns-v2",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 secrets must preserve progress=1, got %v", m)
+	}
+}

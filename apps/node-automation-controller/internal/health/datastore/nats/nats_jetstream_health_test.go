@@ -750,4 +750,30 @@ func TestNatsJetstreamQuorumFailClosedWithoutStatefulSetOrReplicas(t *testing.T)
 			t.Fatal("unowned pod without StatefulSet controller ref must never be deleted")
 		}
 	})
+
+	t.Run("UID-mismatched StatefulSet owner does not inflate readyBySTS", func(t *testing.T) {
+		base := time.Now()
+		sts := natsSTS("mq", "nats")
+		sts.UID = types.UID("sts-nats")
+		spoofed := natsMemberPod("mq", "nats", "nats-1", true)
+		spoofed.OwnerReferences[0].UID = types.UID("stale-sts-uid")
+		cs := fake.NewSimpleClientset(
+			sts,
+			natsMemberPod("mq", "nats", "nats-0", true),
+			spoofed,
+			natsMemberPod("mq", "nats", "nats-2", true),
+		)
+		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
+			"WRN stream has no leader: events > A\n", nil))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+
+		check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
+			t.Fatal("UID-mismatched Ready sibling must not count toward quorum")
+		}
+	})
 }

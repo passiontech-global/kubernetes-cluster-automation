@@ -338,4 +338,44 @@ func TestGatekeeperHealthGuardOOMRecencyAndReadyGate(t *testing.T) {
 			t.Fatalf("expected controller_oom_loop metric=1, got %v", m)
 		}
 	})
+
+	t.Run("early match on container 0 preserves sibling container OOM baselines", func(t *testing.T) {
+		pod := gatekeeperPod("gatekeeper-controller-manager-5", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-3 * time.Minute)),
+					},
+				},
+			})
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses,
+			corev1.ContainerStatus{
+				Name:         "istio-proxy",
+				Ready:        true,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(pod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		chk := NewGatekeeperHealthGuardCheck(d).(*gatekeeperHealthCheck)
+		probetest.FreezeNow(d, base)
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected manager OOM loop failure")
+		}
+		if _, ok := chk.oomBaselines[string(pod.UID)+"/manager"]; !ok {
+			t.Fatalf("missing manager baseline in %+v", chk.oomBaselines)
+		}
+		if _, ok := chk.oomBaselines[string(pod.UID)+"/istio-proxy"]; !ok {
+			t.Fatalf("sibling container OOM baseline was prematurely pruned: %+v", chk.oomBaselines)
+		}
+	})
 }
