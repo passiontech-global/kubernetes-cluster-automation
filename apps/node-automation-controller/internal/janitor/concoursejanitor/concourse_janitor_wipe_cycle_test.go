@@ -981,6 +981,109 @@ func TestConcourseJanitor65GiBCapAndSharedCacheIsolation(t *testing.T) {
 			t.Fatalf("expected combined >85GiB warning log, got:\n%s", joined)
 		}
 	})
+
+	t.Run("CONCOURSE_JANITOR_MIN_NODEFS_PCT override and bounds", func(t *testing.T) {
+		for _, bad := range []string{"0", "-1", "100", "150", "bogus"} {
+			t.Setenv(cjMinNodefsPctEnv, bad)
+			if got := loadCJSetupConfig().minNodefsPct; got != 75 {
+				t.Fatalf("env=%q minNodefsPct=%d, want 75", bad, got)
+			}
+		}
+
+		t.Setenv(cjMinNodefsPctEnv, "85")
+		sc := loadCJSetupConfig()
+		if sc.minNodefsPct != 85 {
+			t.Fatalf("loadCJSetupConfig minNodefsPct=%d, want 85", sc.minNodefsPct)
+		}
+
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil // 80% nodefs (< 85% override)
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.cfg.minNodefsPct = sc.minNodefsPct
+		j.prom = &cjFakeProm{bcBytes: 30 * gib, bcOK: true}
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("80% nodefs was wiped despite MIN_NODEFS_PCT=85 override")
+		}
+	})
+
+	t.Run("CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB override and bounds", func(t *testing.T) {
+		for _, bad := range []string{"0", "-5", "bogus"} {
+			t.Setenv(cjMinReclaimableGiBEnv, bad)
+			if got := loadCJSetupConfig().minReclaimableGiB; got != 25 {
+				t.Fatalf("env=%q minReclaimableGiB=%d, want 25", bad, got)
+			}
+		}
+
+		t.Setenv(cjMinReclaimableGiBEnv, "40")
+		sc := loadCJSetupConfig()
+		if sc.minReclaimableGiB != 40 {
+			t.Fatalf("loadCJSetupConfig minReclaimableGiB=%d, want 40", sc.minReclaimableGiB)
+		}
+
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil // 80% nodefs (>= 75% default)
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.cfg.minReclaimableGiB = sc.minReclaimableGiB
+		j.prom = &cjFakeProm{bcBytes: 30 * gib, bcOK: true} // < 40GiB override
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if cjPod(t, cs, "concourse-worker-0").UID != "uid-0" {
+			t.Fatal("30GiB baggageclaim under 80% nodefs was wiped despite MIN_RECLAIMABLE_GIB=40")
+		}
+	})
+
+	t.Run("CONCOURSE_JANITOR_COMBINED_WARN_GIB override and bounds", func(t *testing.T) {
+		for _, bad := range []string{"0", "-2", "bogus"} {
+			t.Setenv(cjCombinedWarnGiBEnv, bad)
+			if got := loadCJSetupConfig().combinedWarnGiB; got != 85 {
+				t.Fatalf("env=%q combinedWarnGiB=%d, want 85", bad, got)
+			}
+		}
+
+		t.Setenv(cjCombinedWarnGiBEnv, "100")
+		sc := loadCJSetupConfig()
+		if sc.combinedWarnGiB != 100 {
+			t.Fatalf("loadCJSetupConfig combinedWarnGiB=%d, want 100", sc.combinedWarnGiB)
+		}
+
+		var events []string
+		pod := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		cs := fake.NewSimpleClientset(cjWorkerSTS(1), pod, cjReadySibling(), cjLocalUsers())
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(string, int) (int64, int64, int64, error) {
+				return 100 * gib, 200 * gib, 10 * gib, nil // 50% nodefs
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		j.cfg.combinedWarnGiB = sc.combinedWarnGiB
+		j.prom = &cjFakeProm{
+			bcBytes: 10 * gib, bcOK: true,
+			scBytes: 80 * gib, scOK: true, // combined 90GiB <= 100GiB override
+		}
+
+		var logs []string
+		logCtx := logr.NewContext(ctx, logr.New(&cjSliceSink{lines: &logs}))
+		if err := j.run(logCtx); err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(logs, "\n")
+		if strings.Contains(joined, "WARN: total concourse workdir") {
+			t.Fatalf("unexpected combined warning under 100GiB override:\n%s", joined)
+		}
+	})
 }
 
 type cjSliceSink struct {

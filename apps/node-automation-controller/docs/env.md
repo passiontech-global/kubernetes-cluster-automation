@@ -110,6 +110,9 @@ Parsing rules (`libs/hostkit/envx` — the strict `Getenv*`/`Gate` family):
 |---|---|---|---|
 | `CONCOURSE_JANITOR_ENABLED` | concourse-workdir-janitor | opt-in (`"true"`) | Registration gate — cleans Concourse worker work-dir cruft. |
 | `CONCOURSE_JANITOR_MAX_WORKDIR_GIB` | concourse-workdir-janitor | `65` | Baggageclaim work-dir GiB ceiling before replacing a worker pod (`shared_cache_bytes` is never counted toward pod deletion). |
+| `CONCOURSE_JANITOR_MIN_NODEFS_PCT` | concourse-workdir-janitor | `75` | Nodefs used-percent pressure threshold (clamped/validated `1..99`, defaults to `75` if out of range) requiring `workdir >= CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB` before replacing a worker pod. |
+| `CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB` | concourse-workdir-janitor | `25` | Minimum Concourse baggageclaim GiB required to justify a nodefs-pressure pod replacement (`>= 1`). |
+| `CONCOURSE_JANITOR_COMBINED_WARN_GIB` | concourse-workdir-janitor | `85` | Best-effort `shared_cache_bytes + baggageclaim_bytes` GiB threshold before logging a combined-workdir warning (`>= 1`). |
 | `VOLUMEATTACHMENT_CLEANER_ENABLED` | volumeattachment-cleaner | on unless `"false"` | Registration gate — deletes orphaned VolumeAttachments. |
 | `ZOMBIE_SIDECAR_REAPER_ENABLED` | zombie-sidecar-reaper | on unless `"false"` | Registration gate — kills sidecars outliving their main container. |
 | `ORPHAN_ENDPOINTSLICE_CLEANER_ENABLED` | orphan-endpointslice-cleaner | on unless `"false"` | Registration gate — prunes EndpointSlices with no owning Service/endpoints. |
