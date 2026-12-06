@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -89,7 +90,60 @@ func imageRegistry(image string) (registry string, hasExplicitDomain bool) {
 	return strings.ToLower(first), true
 }
 
-func isPrivateRegistryImage(image string) (string, bool) {
+const (
+	envImagePullPublicPrefixes     = "NODE_AUTOMATION_IMAGEPULL_PUBLIC_PREFIXES"
+	defaultImagePullPublicPrefixes = "registry.passiontech.xyz/passiontech-public/"
+)
+
+func parsePublicImagePrefixes(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		p = strings.TrimRight(p, "/")
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isExemptPublicImagePrefix(image string, prefixes []string) bool {
+	if len(prefixes) == 0 {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(image))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range prefixes {
+		if prefix == "" {
+			continue
+		}
+		if lower == prefix ||
+			strings.HasPrefix(lower, prefix+"/") ||
+			strings.HasPrefix(lower, prefix+":") ||
+			strings.HasPrefix(lower, prefix+"@") {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *imagePullSecretAuditorCheck) activePublicPrefixes() []string {
+	if p.publicPrefixesSet {
+		return p.publicPrefixes
+	}
+	return parsePublicImagePrefixes(defaultImagePullPublicPrefixes)
+}
+
+func isPrivateRegistryImage(image string, publicPrefixes []string) (string, bool) {
+	if isExemptPublicImagePrefix(image, publicPrefixes) {
+		return "", false
+	}
 	reg, explicit := imageRegistry(image)
 	if !explicit || reg == "" {
 		return "", false
@@ -116,10 +170,10 @@ func hasEffectivePullSecret(ns, saName string, lrefs []corev1.LocalObjectReferen
 	return saHasPullSecrets[ns+"/"+saName]
 }
 
-func privateRegistriesForPodSpec(spec *corev1.PodSpec) []string {
+func privateRegistriesForPodSpec(spec *corev1.PodSpec, publicPrefixes []string) []string {
 	seen := map[string]bool{}
 	check := func(image string) {
-		if reg, ok := isPrivateRegistryImage(image); ok {
+		if reg, ok := isPrivateRegistryImage(image, publicPrefixes); ok {
 			seen[reg] = true
 		}
 	}
@@ -150,11 +204,12 @@ func (p *imagePullSecretAuditorCheck) auditMissingPullSecrets(
 	rep *probefw.SweepReport,
 	missingRep *probefw.SweepReport,
 ) {
+	prefixes := p.activePublicPrefixes()
 	record := func(apiVersion, kind, ns, name string, uid types.UID, spec *corev1.PodSpec, saName string) {
 		if hasEffectivePullSecret(ns, saName, spec.ImagePullSecrets, census.saHasPullSecrets) {
 			return
 		}
-		for _, reg := range privateRegistriesForPodSpec(spec) {
+		for _, reg := range privateRegistriesForPodSpec(spec, prefixes) {
 			key := ns + "/" + kind + "/" + name + "/" + reg
 			missingRep.Flag(imagePullMissingSecretGauge, key, []string{ns, kind, name, reg})
 			rep.Find(fmt.Sprintf("%s/%s/%s(missing_pull_secret:%s)", ns, kind, name, reg))
@@ -215,6 +270,19 @@ func (p *imagePullSecretAuditorCheck) auditMissingPullSecrets(
 			saName = ds.Spec.Template.Spec.DeprecatedServiceAccount
 		}
 		record("apps/v1", "DaemonSet", ds.Namespace, ds.Name, ds.UID, &ds.Spec.Template.Spec, saName)
+	}
+
+	for i := range census.rss {
+		rs := &census.rss[i]
+		// Deployment-owned active ReplicaSets are already covered by census.deps.
+		if ctrl := metav1.GetControllerOf(rs); ctrl != nil && ctrl.Kind == "Deployment" {
+			continue
+		}
+		saName := rs.Spec.Template.Spec.ServiceAccountName
+		if saName == "" {
+			saName = rs.Spec.Template.Spec.DeprecatedServiceAccount
+		}
+		record("apps/v1", "ReplicaSet", rs.Namespace, rs.Name, rs.UID, &rs.Spec.Template.Spec, saName)
 	}
 }
 

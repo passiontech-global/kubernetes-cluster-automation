@@ -103,7 +103,9 @@ func ciliumCEPUnprogrammed(cep *unstructured.Unstructured, pod *corev1.Pod) bool
 	if pod != nil {
 		podIP = pod.Status.PodIP
 	}
-	podIPMatched := podIP == ""
+	// Do not treat an empty PodIP as healthy when PodSandboxNotReady indicates
+	// the sandbox itself lost its IP while a stale CEP still advertises the old IP.
+	podIPMatched := podIP == "" && !kube.IsPodSandboxNoIP(pod)
 	for _, a := range addrs {
 		m, ok := a.(map[string]any)
 		if !ok {

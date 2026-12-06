@@ -21,6 +21,7 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"rabbitmq-quorum-health":             {probefw.SliceUnstructReads},
 	"dragonfly-replica-sync-storm":       {probefw.SliceUnstructReads},
 	"image-pull-storm":                   {probefw.SliceEvents, probefw.SliceReplicaSets},
+	"imagepull-secret-auditor":           {probefw.SliceReplicaSets},
 	"api-object-sprawl-report-gc":        {probefw.SliceJobs, probefw.SliceReplicaSets, probefw.SliceSecretMeta, probefw.SliceUnstructReads},
 	"cilium-missing-endpoint":            {probefw.SliceUnstructReads},
 	"liqo-tunnel-health":                 {probefw.SliceUnstructReads},

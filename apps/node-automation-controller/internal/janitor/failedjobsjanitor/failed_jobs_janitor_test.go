@@ -12,16 +12,13 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -446,210 +443,12 @@ func TestAuditStuckPVCReferencedKept(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// buildrun-ttl-sweep — Shipwright BuildRun TTL sweep
-// ---------------------------------------------------------------------------
-
-// fjjBuildRun builds a BuildRun — succeeded is the Succeeded condition
-// status ("True"/"False"/"" for none), completedAgo backs
-// status.completionTime (0 omits it).
-func fjjBuildRun(ns, name, succeeded string, completedAgo time.Duration) *unstructured.Unstructured {
-	return fjjRun(k8smeta.GVRShipwrightBuildRun, "BuildRun", ns, name, succeeded, completedAgo)
-}
-
-// fjjRun builds one run object (PipelineRun/TaskRun/BuildRun) in the
-// knative-style condition shape all three controllers write —
-// succeeded is the Succeeded condition status ("True"/"False"/"" for
-// none), completedAgo backs status.completionTime (0 omits it).
-func fjjRun(gvr schema.GroupVersionResource, kind, ns, name, succeeded string,
-	completedAgo time.Duration) *unstructured.Unstructured {
-	status := map[string]any{}
-	if completedAgo > 0 {
-		status["completionTime"] = time.Now().Add(-completedAgo).UTC().Format(time.RFC3339)
-	}
-	if succeeded != "" {
-		status["conditions"] = []any{map[string]any{
-			"type":   "Succeeded",
-			"status": succeeded,
-		}}
-	}
-	return testutil.Unstructured(
-		gvr.GroupVersion().WithKind(kind), ns, name,
-		map[string]any{"status": status})
-}
-
 func fjjDynFake(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	return testutil.NewDynamicClient(objs...)
 }
 
-func fjjRunExists(t *testing.T, dyn *dynamicfake.FakeDynamicClient,
-	gvr schema.GroupVersionResource, ns, name string) bool {
-	t.Helper()
-	_, err := dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-	if err == nil {
-		return true
-	}
-	if apierrors.IsNotFound(err) {
-		return false
-	}
-	t.Fatalf("get %s %s/%s: %v", gvr.Resource, ns, name, err)
-	return false
-}
-
-func fjjBuildRunExists(t *testing.T, dyn *dynamicfake.FakeDynamicClient, ns, name string) bool {
-	t.Helper()
-	return fjjRunExists(t, dyn, k8smeta.GVRShipwrightBuildRun, ns, name)
-}
-
-// Completed BuildRuns older than 24h are reaped; fresh completions,
-// still-running builds and builds with no Succeeded condition all
-// stay.
-func TestFailedJobsJanitorBuildRunTTL(t *testing.T) {
-	dyn := fjjDynFake(
-		fjjBuildRun("cicd", "old-ok", "True", 25*time.Hour),    // delete
-		fjjBuildRun("cicd", "old-fail", "False", 30*time.Hour), // delete
-		fjjBuildRun("cicd", "fresh", "True", 2*time.Hour),      // keep — inside TTL
-		fjjBuildRun("cicd", "running", "", 0),                  // keep — not completed
-		fjjBuildRun("cicd", "no-cond", "", 48*time.Hour),       // keep — no condition
-		fjjBuildRun("other", "old-ok", "True", 48*time.Hour),   // delete — all namespaces
-		// Registers tekton.dev/v1 TaskRun in the fake (the
-		// testhelp GVK table covers PipelineRun only) — the
-		// table sweep lists every kind, and a non-terminal
-		// taskrun doubles as a keep-witness.
-		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0),
-	)
-	j := &failedJobsJanitor{
-		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"old-ok", "old-fail"} {
-		if fjjBuildRunExists(t, dyn, "cicd", name) {
-			t.Fatalf("completed BuildRun %s older than TTL must be deleted", name)
-		}
-	}
-	if fjjBuildRunExists(t, dyn, "other", "old-ok") {
-		t.Fatal("completed BuildRun in another namespace must be deleted")
-	}
-	for _, name := range []string{"fresh", "running", "no-cond"} {
-		if !fjjBuildRunExists(t, dyn, "cicd", name) {
-			t.Fatalf("BuildRun %s must survive", name)
-		}
-	}
-}
-
-// run-workspace-reaper — Tekton PipelineRuns and TaskRuns share the same 24h
-// retention horizon: terminal past-TTL objects are reaped while
-// running/fresh/unresolved ones stay.
-func TestFailedJobsJanitorTektonRunTTL(t *testing.T) {
-	dyn := fjjDynFake(
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old-ok", "True", 30*time.Hour), // delete
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-fresh", "True", 2*time.Hour),   // keep — inside TTL
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-running", "", 0),               // keep — not terminal
-		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-old-fail", "False", 48*time.Hour),      // delete
-		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-running", "", 0),                       // keep — not terminal
-	)
-	j := &failedJobsJanitor{
-		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd", "pr-old-ok") {
-		t.Fatal("completed PipelineRun older than TTL must be deleted")
-	}
-	if fjjRunExists(t, dyn, k8smeta.GVRTektonTaskRun, "cicd", "tr-old-fail") {
-		t.Fatal("failed TaskRun older than TTL must be deleted")
-	}
-	for _, c := range []struct {
-		gvr  schema.GroupVersionResource
-		name string
-	}{
-		{k8smeta.GVRTektonPipelineRun, "pr-fresh"},
-		{k8smeta.GVRTektonPipelineRun, "pr-running"},
-		{k8smeta.GVRTektonTaskRun, "tr-running"},
-	} {
-		if !fjjRunExists(t, dyn, c.gvr, "cicd", c.name) {
-			t.Fatalf("%s %s must survive", c.gvr.Resource, c.name)
-		}
-	}
-}
-
-// A terminal condition without a completionTime is still reaped —
-// the condition's lastTransitionTime is the finish stamp (older
-// controllers resolved runs without stamping completionTime).
-func TestFailedJobsJanitorRunTerminalFallbackTimestamp(t *testing.T) {
-	obj := fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-no-ct", "True", 0)
-	if err := unstructured.SetNestedSlice(obj.Object, []any{map[string]any{
-		"type":               "Succeeded",
-		"status":             "False",
-		"lastTransitionTime": time.Now().Add(-30 * time.Hour).UTC().Format(time.RFC3339),
-	}}, "status", "conditions"); err != nil {
-		t.Fatal(err)
-	}
-	dyn := fjjDynFake(obj)
-	j := &failedJobsJanitor{
-		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fjjRunExists(t, dyn, k8smeta.GVRTektonTaskRun, "cicd", "tr-no-ct") {
-		t.Fatal("terminal TaskRun aged by lastTransitionTime must be deleted")
-	}
-}
-
-// No Shipwright CRD → the sweep is a quiet no-op, not an error.
-func TestFailedJobsJanitorBuildRunCRDAbsent(t *testing.T) {
-	j := &failedJobsJanitor{
-		cs: fake.NewSimpleClientset(), now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	// dyn nil — the sweep must no-op without a dynamic client.
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatalf("nil dyn must no-op: %v", err)
-	}
-	// A dyn fake without the BuildRun GVR registered panics on List —
-	// simulate the absent-CRD contract via a reactor returning 404.
-	dyn := fjjDynFake()
-	dyn.PrependReactor("list", "buildruns",
-		func(a ktesting.Action) (bool, runtime.Object, error) {
-			return true, nil, apierrors.NewNotFound(
-				schema.GroupResource{Group: "shipwright.io", Resource: "buildruns"}, "x")
-		})
-	j.dyn = dyn
-	if err := j.sweepCompletedRunKind(ctx, k8smeta.GVRShipwrightBuildRun, "buildrun"); err != nil {
-		t.Fatalf("absent Shipwright CRD must be a quiet no-op: %v", err)
-	}
-	// Absent Tekton (both GVRs 404) must not break the table sweep —
-	// Shipwright objects still get reaped. A throwaway TaskRun seed is
-	// required only to register the type in the fake (the testhelp GVK
-	// table covers PipelineRun only); the list reactor still 404s.
-	dyn2 := fjjDynFake(
-		fjjBuildRun("cicd", "old-ok", "True", 25*time.Hour),
-		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
-	for _, res := range []string{"pipelineruns", "taskruns"} {
-		dyn2.PrependReactor("list", res,
-			func(a ktesting.Action) (bool, runtime.Object, error) {
-				return true, nil, apierrors.NewNotFound(
-					schema.GroupResource{Group: "tekton.dev", Resource: res}, "x")
-			})
-	}
-	j.dyn = dyn2
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatalf("absent Tekton CRDs must be a quiet no-op: %v", err)
-	}
-	if fjjBuildRunExists(t, dyn2, "cicd", "old-ok") {
-		t.Fatal("completed BuildRun must still be reaped when Tekton is absent")
-	}
-}
-
 // ---------------------------------------------------------------------------
-// run-workspace-reaper — orphaned run-workspace PVC reaper
+// run-workspace-reaper — orphaned Job-workspace PVC reaper
 // ---------------------------------------------------------------------------
 
 // fjjWorkspacePVC builds a PVC age old carrying the given
@@ -703,80 +502,70 @@ func fjjPVCExists(t *testing.T, cs *fake.Clientset, ns, name string) bool {
 // it; live owners, mounting pods, fresh claims, terminating claims
 // and claimless PVCs all stay.
 func TestOrphanWorkspacePVCReaper(t *testing.T) {
-	dyn := fjjDynFake(
-		// pr-live is non-terminal (no condition) — its PVC stays.
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-live", "", 0),
-		// pr-done is terminal (>= 6h ago, still inside 24h run TTL) — goes now.
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-done", "True", 8*time.Hour),
-		// pr-recent-done completed only 30m ago — its 8h-old PVC must stay within workspacePVCMinAge (L13).
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-recent-done", "True", 30*time.Minute),
-	)
-	// Already terminating → skipped, not re-deleted.
+	doneTime := metav1.NewTime(time.Now().Add(-8 * time.Hour))
+	recentTime := metav1.NewTime(time.Now().Add(-30 * time.Minute))
 	terminating := fjjWorkspacePVC("cicd", "pvc-terminating", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	terminating.Finalizers = []string{"kubernetes.io/pvc-protection"}
 	termAt := metav1.NewTime(time.Now())
 	terminating.DeletionTimestamp = &termAt
 	cs := fake.NewSimpleClientset(
-		// Owner gone from the API server → delete.
-		fjjWorkspacePVC("cicd", "pvc-owner-gone", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
-		// Owner exists and finished >=6h ago → delete.
-		fjjWorkspacePVC("cicd", "pvc-owner-terminal", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-done")}, nil),
-		// Owner finished 30m ago despite 8h-old PVC → keep (L13).
-		fjjWorkspacePVC("cicd", "pvc-owner-recent-terminal", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-recent-done")}, nil),
-		// Owner live and non-terminal → keep.
-		fjjWorkspacePVC("cicd", "pvc-owner-live", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-live")}, nil),
-		// tekton.dev/pipelineRun label only (no ownerRef) → delete.
-		fjjWorkspacePVC("cicd", "pvc-label-orphan", 8*time.Hour,
-			nil, map[string]string{"tekton.dev/pipelineRun": "pr-gone"}),
-		// shipwright.io/buildRun label only → delete.
-		fjjWorkspacePVC("cicd", "pvc-shipwright-orphan", 8*time.Hour,
-			nil, map[string]string{"shipwright.io/buildRun": "br-gone"}),
-		// Gone Job owner → delete.
+		// Gone Job owner -> delete.
 		fjjWorkspacePVC("cicd", "pvc-job-orphan", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil),
-		// Live incomplete Job owner → keep.
+		// Terminal Job finished >=6h ago -> delete.
+		fjjWorkspacePVC("cicd", "pvc-job-terminal", 8*time.Hour,
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-done")}, nil),
+		// Terminal Job finished 30m ago despite 8h-old PVC -> keep (within workspacePVCMinAge).
+		fjjWorkspacePVC("cicd", "pvc-job-recent-terminal", 8*time.Hour,
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-recent-done")}, nil),
+		// Live incomplete Job owner -> keep.
 		fjjWorkspacePVC("cicd", "pvc-job-live", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-live")}, nil),
-		// Still mounted by a Running pod → keep.
+		// Still mounted by a Running pod -> keep.
 		fjjWorkspacePVC("cicd", "pvc-mounted", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
-		// Mounted only by a terminal pod → delete (volumes released).
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil),
+		// Mounted only by a terminal pod -> delete (volumes released).
 		fjjWorkspacePVC("cicd", "pvc-terminal-pod", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
-		// Too young → keep.
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil),
+		// Too young -> keep.
 		fjjWorkspacePVC("cicd", "pvc-young", 2*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
-		// No run refs at all → keep.
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil),
+		// No Job owner refs -> keep.
 		fjjWorkspacePVC("cicd", "pvc-plain", 8*time.Hour, nil, nil),
 		terminating,
-		// The live Job for pvc-job-live.
 		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "cicd", Name: "job-live"}},
-		// Pods: one Running mounting pvc-mounted, one Failed mounting
-		// pvc-terminal-pod.
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "cicd", Name: "job-done"},
+			Status: batchv1.JobStatus{
+				CompletionTime: &doneTime,
+				Conditions:     []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
+			},
+		},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "cicd", Name: "job-recent-done"},
+			Status: batchv1.JobStatus{
+				CompletionTime: &recentTime,
+				Conditions:     []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
+			},
+		},
 		fjjPodClaiming("cicd", "runner", "pvc-mounted", corev1.PodRunning),
 		fjjPodClaiming("cicd", "done-pod", "pvc-terminal-pod", corev1.PodFailed),
 	)
 	j := &failedJobsJanitor{
-		cs: cs, dyn: dyn, now: time.Now,
+		cs: cs, dyn: fjjDynFake(), now: time.Now,
 		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
 	}
 	if err := j.sweepOrphanWorkspacePVCs(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{
-		"pvc-owner-gone", "pvc-owner-terminal", "pvc-label-orphan",
-		"pvc-shipwright-orphan", "pvc-job-orphan", "pvc-terminal-pod"} {
+	for _, name := range []string{"pvc-job-orphan", "pvc-job-terminal", "pvc-terminal-pod"} {
 		if fjjPVCExists(t, cs, "cicd", name) {
 			t.Fatalf("orphan workspace pvc %s must be deleted", name)
 		}
 	}
 	for _, name := range []string{
-		"pvc-owner-live", "pvc-owner-recent-terminal", "pvc-job-live", "pvc-mounted",
+		"pvc-job-recent-terminal", "pvc-job-live", "pvc-mounted",
 		"pvc-young", "pvc-plain", "pvc-terminating"} {
 		if !fjjPVCExists(t, cs, "cicd", name) {
 			t.Fatalf("pvc %s must survive", name)
@@ -788,7 +577,7 @@ func TestOrphanWorkspacePVCReaper(t *testing.T) {
 // recreated since the list must not inherit the delete.
 func TestOrphanWorkspacePVCUIDPrecondition(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-orphan", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	pvc.UID = "uid-pvc-orphan"
 	cs := fake.NewSimpleClientset(pvc)
 	var gotUID *types.UID
@@ -816,15 +605,14 @@ func TestOrphanWorkspacePVCUIDPrecondition(t *testing.T) {
 // kept, the run still nils out, the failure is IncError'd once.
 func TestOrphanWorkspacePVCFailClosedOnRefGetError(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-orphan", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-maybe")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-maybe")}, nil)
 	cs := fake.NewSimpleClientset(pvc)
-	dyn := fjjDynFake()
-	dyn.PrependReactor("get", "pipelineruns",
+	cs.PrependReactor("get", "jobs",
 		func(a ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
 	j := &failedJobsJanitor{
-		cs: cs, dyn: dyn, now: time.Now, queue: "failed-jobs-janitor",
+		cs: cs, dyn: fjjDynFake(), now: time.Now, queue: "failed-jobs-janitor",
 		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
 	}
 	before := testutil.QueueErrorCount(t, "failed-jobs-janitor")
@@ -839,12 +627,9 @@ func TestOrphanWorkspacePVCFailClosedOnRefGetError(t *testing.T) {
 	}
 }
 
-// Without a dynamic client, CRD-owned claims cannot be verified and
-// stay — but Job-owned orphans still reap through the typed client.
+// Job-owned orphans reap cleanly even without a dynamic client.
 func TestOrphanWorkspacePVCNilDyn(t *testing.T) {
 	cs := fake.NewSimpleClientset(
-		fjjWorkspacePVC("cicd", "pvc-crd-owned", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil),
 		fjjWorkspacePVC("cicd", "pvc-job-owned", 8*time.Hour,
 			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil),
 	)
@@ -855,38 +640,8 @@ func TestOrphanWorkspacePVCNilDyn(t *testing.T) {
 	if err := j.sweepOrphanWorkspacePVCs(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !fjjPVCExists(t, cs, "cicd", "pvc-crd-owned") {
-		t.Fatal("CRD-owned pvc deleted without a dyn client to verify the owner")
-	}
 	if fjjPVCExists(t, cs, "cicd", "pvc-job-owned") {
 		t.Fatal("Job-owned orphan pvc must reap without a dyn client")
-	}
-}
-
-// The reaper rides the same hourly run() — an orphan PVC owned by a
-// just-reaped PipelineRun reads "owner gone" inside one pass.
-func TestOrphanWorkspacePVCReapedAfterRunTTL(t *testing.T) {
-	dyn := fjjDynFake(
-		fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun", "cicd", "pr-old", "True", 30*time.Hour),
-		// Registers tekton.dev/v1 TaskRun in the fake — the table
-		// sweep lists every kind.
-		fjjRun(k8smeta.GVRTektonTaskRun, "TaskRun", "cicd", "tr-live", "", 0))
-	cs := fake.NewSimpleClientset(
-		fjjWorkspacePVC("cicd", "pvc-workspace", 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-old")}, nil),
-	)
-	j := &failedJobsJanitor{
-		cs: cs, dyn: dyn, now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd", "pr-old") {
-		t.Fatal("past-TTL PipelineRun must be reaped")
-	}
-	if fjjPVCExists(t, cs, "cicd", "pvc-workspace") {
-		t.Fatal("workspace pvc of the reaped run must be deleted in the same pass")
 	}
 }
 
@@ -917,7 +672,7 @@ func TestFailedJobDeleteNotFoundNotMetered(t *testing.T) {
 // an error.
 func TestOrphanWorkspacePVCDeleteConflictNotMetered(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-orphan", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	cs := fake.NewSimpleClientset(pvc)
 	cs.PrependReactor("delete", "persistentvolumeclaims",
 		func(ktesting.Action) (bool, runtime.Object, error) {
@@ -947,7 +702,7 @@ func TestOrphanWorkspacePVCDeleteConflictNotMetered(t *testing.T) {
 // cached snapshot cannot see mounts that landed after it was filled.
 func TestOrphanWorkspacePVCConfirmRequeriesPods(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-orphan", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	cs := fake.NewSimpleClientset(pvc)
 	var podLists int32
 	cs.PrependReactor("list", "pods",
@@ -1018,8 +773,8 @@ func TestClaimedPVCNamesIncludesEphemeral(t *testing.T) {
 // ephemeral volume of a live pod — the pre-Ephemeral scan read it as
 // unmounted and would have deleted live storage.
 func TestOrphanWorkspacePVCEphemeralClaimKept(t *testing.T) {
-	pvc := fjjWorkspacePVC("cicd", "runner-scratch", 8*time.Hour, nil,
-		map[string]string{"tekton.dev/pipelineRun": "pr-gone"})
+	pvc := fjjWorkspacePVC("cicd", "runner-scratch", 8*time.Hour,
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "cicd", Name: "runner"},
 		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
@@ -1039,35 +794,6 @@ func TestOrphanWorkspacePVCEphemeralClaimKept(t *testing.T) {
 	}
 	if !fjjPVCExists(t, cs, "cicd", "runner-scratch") {
 		t.Fatal("ephemeral-backed claim deleted while its pod still runs")
-	}
-}
-
-// The completed-run TTL sweep caps delete attempts at
-// failedJobsDeleteCap (500) per sweep — a four-figure backlog drains
-// over several hourly runs instead of hammering the apiserver once.
-func TestCompletedRunKindCappedAtFiveHundred(t *testing.T) {
-	var runs []runtime.Object
-	for i := 0; i <= failedJobsDeleteCap; i++ { // cap+1 candidates
-		runs = append(runs, fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun",
-			"cicd", fmt.Sprintf("pr-old-%04d", i), "True", 30*time.Hour))
-	}
-	dyn := fjjDynFake(runs...)
-	j := &failedJobsJanitor{
-		cs: fake.NewSimpleClientset(), dyn: dyn, now: time.Now,
-		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
-	}
-	if err := j.sweepCompletedRuns(ctx); err != nil {
-		t.Fatal(err)
-	}
-	remaining := 0
-	for i := 0; i <= failedJobsDeleteCap; i++ {
-		if fjjRunExists(t, dyn, k8smeta.GVRTektonPipelineRun, "cicd",
-			fmt.Sprintf("pr-old-%04d", i)) {
-			remaining++
-		}
-	}
-	if remaining != 1 {
-		t.Fatalf("%d runs left after the sweep, want exactly 1 (the cap held)", remaining)
 	}
 }
 

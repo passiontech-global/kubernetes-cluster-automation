@@ -60,7 +60,8 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 			if guardstate.AllClusterScopedRules(rules) {
 				continue
 			}
-			exposed := exposedCriticalNamespaces(p, c.bindings[p.Name], matchedCritNS, critNS)
+			reqCritNS := guardstate.FilterCriticalNamespacesForRules(snap, critNS, rules)
+			exposed := exposedCriticalNamespaces(p, c.bindings[p.Name], matchedCritNS, reqCritNS)
 			if len(exposed) == 0 {
 				continue
 			}
@@ -89,7 +90,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 			payload, err := json.Marshal(map[string]any{
 				"spec": map[string]any{
 					"matchConstraints": map[string]any{
-						"namespaceSelector": guardstate.MergeCriticalNSExclusion(p.MatchConstraints.NamespaceSelector, critNS...),
+						"namespaceSelector": guardstate.MergeCriticalNSExclusion(p.MatchConstraints.NamespaceSelector, reqCritNS...),
 					},
 				},
 			})
@@ -182,7 +183,16 @@ func policyHeartbeatHits(rules []admissionv1.RuleWithOperations) []string {
 func exposedCriticalNamespaces(p *policyView, bindings []bindingView,
 	matched func(*metav1.LabelSelector) []string, critNS []string) []string {
 
-	polMatched := matched(p.MatchConstraints.NamespaceSelector)
+	allowed := make(map[string]bool, len(critNS))
+	for _, ns := range critNS {
+		allowed[ns] = true
+	}
+	var polMatched []string
+	for _, ns := range matched(p.MatchConstraints.NamespaceSelector) {
+		if allowed[ns] {
+			polMatched = append(polMatched, ns)
+		}
+	}
 	if len(polMatched) == 0 {
 		return nil
 	}

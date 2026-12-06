@@ -286,23 +286,8 @@ var (
 		Group: "velero.io", Version: "v2alpha1", Resource: "datadownloads"}
 
 	// ---------------------------------------------------------------
-	// Shipwright (failed-jobs-janitor BuildRuns; cluster-health-probes
-	// watchdog rows for Builds and the operator's ShipwrightBuild CRD).
+	// KEDA + OLM (cluster-health-probes watchdog rows).
 	// ---------------------------------------------------------------
-	GVRShipwrightBuild = schema.GroupVersionResource{
-		Group: "shipwright.io", Version: "v1beta1", Resource: "builds"}
-	GVRShipwrightBuildRun = schema.GroupVersionResource{
-		Group: "shipwright.io", Version: "v1beta1", Resource: "buildruns"}
-	GVRShipwrightOperatorBuild = schema.GroupVersionResource{
-		Group: "operator.shipwright.io", Version: "v1alpha1", Resource: "shipwrightbuilds"}
-
-	// ---------------------------------------------------------------
-	// Tekton + KEDA + OLM (cluster-health-probes watchdog rows).
-	// ---------------------------------------------------------------
-	GVRTektonPipelineRun = schema.GroupVersionResource{
-		Group: "tekton.dev", Version: "v1", Resource: "pipelineruns"}
-	GVRTektonTaskRun = schema.GroupVersionResource{
-		Group: "tekton.dev", Version: "v1", Resource: "taskruns"}
 	GVRKedaScaledObject = schema.GroupVersionResource{
 		Group: "keda.sh", Version: "v1alpha1", Resource: "scaledobjects"}
 	GVROLMClusterServiceVersion = schema.GroupVersionResource{

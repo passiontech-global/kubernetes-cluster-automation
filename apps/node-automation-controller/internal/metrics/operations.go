@@ -227,8 +227,9 @@ var PDBOverlapping = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 while two or more PodDisruptionBudgets select the same non-terminal Pod in a namespace — pdb-deadlock-watchdog.",
 }, []string{"namespace", "pdbs"})
 
-// OrphanedRunsCancelledTotal counts active Tekton/Shipwright runs
-// cancelled after losing all active backing pods >=20m (failed-jobs-janitor).
+// OrphanedRunsCancelledTotal is retired (Tekton/Shipwright controllers were
+// removed from the fleet) and retained as a registered no-op counter solely
+// for opscontract.json append-only Prometheus metric-family compatibility.
 var OrphanedRunsCancelledTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "node_automation_orphaned_runs_cancelled_total",
 	Help: "Active Tekton PipelineRuns/TaskRuns and Shipwright BuildRuns cancelled after losing all active backing pods >=20m.",

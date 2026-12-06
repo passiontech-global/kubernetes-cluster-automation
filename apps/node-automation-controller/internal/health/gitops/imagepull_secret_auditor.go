@@ -30,6 +30,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // imagePullSecretAuditorCheck is the pullsecret-audit pull-secret hygiene
@@ -52,13 +53,19 @@ type imagePullSecretAuditorCheck struct {
 	// cadence gates the full pull-secret census on HeavyScanCycles
 	// (~30m) and carries the completed Result forward between scans.
 	cadence probefw.HeavyCadence
+
+	publicPrefixes    []string
+	publicPrefixesSet bool
 }
 
 // NewImagePullSecretAuditorCheck builds the pullsecret-audit check — the
 // emitted ledgers are zero-value usable.
 func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
+	prefixes := parsePublicImagePrefixes(envx.LookupString(envImagePullPublicPrefixes, defaultImagePullPublicPrefixes))
 	return &imagePullSecretAuditorCheck{
-		Deps: d,
+		Deps:              d,
+		publicPrefixes:    prefixes,
+		publicPrefixesSet: true,
 		cadence: probefw.HeavyCadence{
 			Cycles:     probefw.HeavyScanCycles,
 			StaggerKey: CheckNameImagePullSecretAuditor,
@@ -232,6 +239,7 @@ type pullSecretCensus struct {
 	deps             []appsv1.Deployment
 	stss             []appsv1.StatefulSet
 	dss              []appsv1.DaemonSet
+	rss              []appsv1.ReplicaSet
 }
 
 // collectPullSecretCensus gathers the deduped (ns,name) set of every
@@ -259,6 +267,11 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 	}
 	c.pods = pods
 	for i := range pods {
+		if pods[i].DeletionTimestamp != nil ||
+			pods[i].Status.Phase == corev1.PodSucceeded ||
+			pods[i].Status.Phase == corev1.PodFailed {
+			continue
+		}
 		add(pods[i].Namespace, pods[i].Spec.ImagePullSecrets)
 	}
 
@@ -299,7 +312,26 @@ func (p *imagePullSecretAuditorCheck) collectPullSecretCensus(ctx context.Contex
 		add(dss[i].Namespace, dss[i].Spec.Template.Spec.ImagePullSecrets)
 	}
 
+	rss, err := p.AllTypedReplicaSets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list replicasets: %w", err)
+	}
+	for i := range rss {
+		rs := &rss[i]
+		// Skip deleting or inactive 0-replica historical ReplicaSets
+		// (retained after a Deployment removes imagePullSecrets).
+		if rs.DeletionTimestamp != nil || isInactiveZeroReplicaSet(rs) {
+			continue
+		}
+		c.rss = append(c.rss, rss[i])
+		add(rs.Namespace, rs.Spec.Template.Spec.ImagePullSecrets)
+	}
+
 	return c, nil
+}
+
+func isInactiveZeroReplicaSet(rs *appsv1.ReplicaSet) bool {
+	return rs.Spec.Replicas != nil && *rs.Spec.Replicas == 0 && rs.Status.Replicas == 0
 }
 
 // auditPullSecret classifies one referenced Secret — returns the

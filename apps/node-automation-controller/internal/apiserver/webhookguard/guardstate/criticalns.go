@@ -16,6 +16,10 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
+// LabelK0smotronCP marks hosted control plane namespaces on k0smotron
+// management clusters (`k0smotron`, `capi-system`, `kmc-*`).
+const LabelK0smotronCP = "platform.passiontech.dev/k0smotron-cp"
+
 // CriticalSelfHealingNamespaces are the namespaces that run CNI,
 // DNS, the kubelet heartbeat, the OLM operator stack, and the node
 // self-healing stack itself — a fail-closed admission webhook or CEL
@@ -83,12 +87,28 @@ func EffectiveCriticalNamespaces(extra ...string) []string {
 }
 
 // CriticalNamespaces returns the merged base + Guard.ExtraCriticalSelfHealingNamespaces
-// list for this snapshot.
+// list plus any active namespaces carrying platform.passiontech.dev/k0smotron-cp=true.
 func (s *Snapshot) CriticalNamespaces() []string {
-	if s == nil || s.G == nil || len(s.G.ExtraCriticalSelfHealingNamespaces) == 0 {
+	var extra []string
+	if s != nil && s.G != nil {
+		extra = append(extra, s.G.ExtraCriticalSelfHealingNamespaces...)
+	}
+	if s != nil && s.NS != nil {
+		var discovered []string
+		for i := range s.NS.Items {
+			ns := &s.NS.Items[i]
+			if ns.DeletionTimestamp != nil || ns.Labels[LabelK0smotronCP] != "true" {
+				continue
+			}
+			discovered = append(discovered, ns.Name)
+		}
+		slices.Sort(discovered)
+		extra = append(extra, discovered...)
+	}
+	if len(extra) == 0 {
 		return slices.Clone(CriticalSelfHealingNamespaces)
 	}
-	return EffectiveCriticalNamespaces(s.G.ExtraCriticalSelfHealingNamespaces...)
+	return EffectiveCriticalNamespaces(extra...)
 }
 
 // WebhookHeartbeatResources is the rule-resource set on the node/pod
@@ -212,7 +232,11 @@ func MatchedCriticalNamespaces(snap *Snapshot) (matched func(*metav1.LabelSelect
 	critNamespaces := snap.CriticalNamespaces()
 	critLabels := make(map[string]labels.Set, len(critNamespaces))
 	for _, ns := range critNamespaces {
-		critLabels[ns] = labels.Set{"kubernetes.io/metadata.name": ns}
+		lbls := labels.Set{"kubernetes.io/metadata.name": ns}
+		if ns == "k0smotron" || ns == "capi-system" || strings.HasPrefix(ns, "kmc-") {
+			lbls[LabelK0smotronCP] = "true"
+		}
+		critLabels[ns] = lbls
 	}
 	if snap.NS != nil {
 		for i := range snap.NS.Items {
@@ -255,6 +279,92 @@ func CriticalNSMatcher(snap *Snapshot) (matches func(*metav1.LabelSelector) bool
 	return func(ls *metav1.LabelSelector) bool {
 		return len(matched(ls)) > 0
 	}, true
+}
+
+// IsK0smotronOrCAPICRDOnlyRules reports whether every rule exclusively targets
+// k0smotron / Cluster API CRDs (k0smotron.io, *.k0smotron.io, cluster.x-k8s.io,
+// *.cluster.x-k8s.io) without core (""), apps, or wildcard ("*") groups.
+// Those webhooks must remain active on kmc-* hosted control-plane namespaces
+// where CAPI/k0smotron custom resources live, while still excluding base
+// control-plane namespaces (kube-system, node-ops, medik8s, etc.).
+func IsK0smotronOrCAPICRDOnlyRules(rules []admissionv1.RuleWithOperations) bool {
+	if len(rules) == 0 {
+		return false
+	}
+	for _, r := range rules {
+		if len(r.APIGroups) == 0 {
+			return false
+		}
+		for _, g := range r.APIGroups {
+			g = strings.ToLower(strings.TrimSpace(g))
+			if g != "k0smotron.io" && !strings.HasSuffix(g, ".k0smotron.io") &&
+				g != "cluster.x-k8s.io" && !strings.HasSuffix(g, ".cluster.x-k8s.io") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isK0smotronTenantNamespace(snap *Snapshot, ns string) bool {
+	if slices.Contains(CriticalSelfHealingNamespaces, ns) {
+		return false
+	}
+	if strings.HasPrefix(ns, "kmc-") {
+		return true
+	}
+	if snap != nil && snap.NS != nil {
+		for i := range snap.NS.Items {
+			if snap.NS.Items[i].Name == ns && snap.NS.Items[i].Labels[LabelK0smotronCP] == "true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// FilterCriticalNamespacesForRules narrows critNS for CRD-only k0smotron/CAPI
+// webhooks so hosted control-plane tenant namespaces (kmc-* / non-system
+// k0smotron-cp=true namespaces) are not required to be excluded, preventing
+// k0smotron/CAPI webhooks from self-blocking on their own CRDs.
+func FilterCriticalNamespacesForRules(snap *Snapshot, critNS []string, rules []admissionv1.RuleWithOperations) []string {
+	if !IsK0smotronOrCAPICRDOnlyRules(rules) {
+		return critNS
+	}
+	out := make([]string, 0, len(critNS))
+	for _, ns := range critNS {
+		if isK0smotronTenantNamespace(snap, ns) {
+			continue
+		}
+		out = append(out, ns)
+	}
+	return out
+}
+
+// ExposedCriticalNamespacesForRules returns the subset of critNS required for
+// rules that match ls.
+func ExposedCriticalNamespacesForRules(
+	matched func(*metav1.LabelSelector) []string,
+	snap *Snapshot,
+	critNS []string,
+	rules []admissionv1.RuleWithOperations,
+	ls *metav1.LabelSelector,
+) []string {
+	reqCritNS := FilterCriticalNamespacesForRules(snap, critNS, rules)
+	if len(reqCritNS) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(reqCritNS))
+	for _, ns := range reqCritNS {
+		allowed[ns] = true
+	}
+	var out []string
+	for _, ns := range matched(ls) {
+		if allowed[ns] {
+			out = append(out, ns)
+		}
+	}
+	return out
 }
 
 // MergeCriticalNSExclusion builds a namespaceSelector map merging the

@@ -79,23 +79,27 @@ type podTerminatingSigkillGuardCheck struct {
 
 	cleanupEnabled          bool
 	jobTrackingStripEnabled bool
+	sandboxNoIPHealDisabled bool
 
 	termEmitted          state.GaugeLedger[string]
 	sigkillEmitted       state.GaugeLedger[string]
 	jobTrackingEmitted   state.GaugeLedger[string]
 	jobTrackingFirstSeen state.FirstSeenLedger
 	jobTrackingStreak    state.StreakLedger
+	sandboxNoIPFirstSeen state.FirstSeenLedger
 	eventCooldown        state.CooldownSet
 }
 
 // NewPodTerminatingSigkillGuard constructs the pod-terminating-sigkill-guard check,
-// resolving NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED and
-// NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED once at construction.
+// resolving NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED,
+// NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED, and
+// NODE_AUTOMATION_POD_SANDBOX_NOIP_HEAL_ENABLED once at construction.
 func NewPodTerminatingSigkillGuard(d *probefw.Deps) probefw.Check {
 	return &podTerminatingSigkillGuardCheck{
 		Deps:                    d,
 		cleanupEnabled:          envx.Gate("NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED", false),
 		jobTrackingStripEnabled: envx.Gate("NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED", true),
+		sandboxNoIPHealDisabled: !envx.Gate("NODE_AUTOMATION_POD_SANDBOX_NOIP_HEAL_ENABLED", true),
 	}
 }
 
@@ -264,6 +268,13 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 	if c.cleanupEnabled && len(termFindings) > 0 {
 		c.maybeForceDeleteStuckTerminatingPods(ctx, log, now, termFindings)
 	}
+
+	c.reconcilePodSandboxNoIP(
+		ctx, log, now, em, pods, readyNodes,
+		pvcByKey, pvByName, vaAttachedByNodePV,
+		vaVerified, pvcVerified, pvVerified,
+		termFindings, &termRep, &summaryRep,
+	)
 
 	c.scanJobTrackingAndIndexedDeadlocks(ctx, log, now, em, pods, &jobTrackingRep, &summaryRep)
 

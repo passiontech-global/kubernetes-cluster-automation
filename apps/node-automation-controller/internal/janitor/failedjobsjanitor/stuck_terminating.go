@@ -901,3 +901,39 @@ func nsFinalizerNames(n *corev1.Namespace) []string {
 	}
 	return out
 }
+
+func terminalPodFinishedAt(p *corev1.Pod) (time.Time, bool) {
+	var latest time.Time
+	record := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if latest.IsZero() || t.After(latest) {
+			latest = t
+		}
+	}
+	for _, csList := range [][]corev1.ContainerStatus{
+		p.Status.ContainerStatuses,
+		p.Status.InitContainerStatuses,
+		p.Status.EphemeralContainerStatuses,
+	} {
+		for i := range csList {
+			if csList[i].State.Terminated != nil {
+				record(csList[i].State.Terminated.FinishedAt.Time)
+			}
+		}
+	}
+	if !latest.IsZero() {
+		return latest, true
+	}
+	for _, c := range p.Status.Conditions {
+		if (c.Type == corev1.PodReady || c.Type == corev1.ContainersReady) &&
+			c.Status == corev1.ConditionFalse {
+			record(c.LastTransitionTime.Time)
+		}
+	}
+	if !latest.IsZero() {
+		return latest, true
+	}
+	return time.Time{}, false
+}

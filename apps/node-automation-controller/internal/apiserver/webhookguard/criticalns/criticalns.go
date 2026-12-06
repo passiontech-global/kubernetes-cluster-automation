@@ -68,12 +68,12 @@ func (s *Sweeper) Sweep(snap *guardstate.Snapshot) {
 	s.auditHeartbeat(snap)
 }
 
-func matcher(snap *guardstate.Snapshot) (matches func(*metav1.LabelSelector) bool, ok bool) {
+func matchedCritNSHelper(snap *guardstate.Snapshot) (matched func(*metav1.LabelSelector) []string, ok bool) {
 	if snap == nil || snap.MWCErr != nil || snap.VWCErr != nil ||
 		snap.MWC == nil || snap.VWC == nil {
 		return nil, false
 	}
-	return guardstate.CriticalNSMatcher(snap)
+	return guardstate.MatchedCriticalNamespaces(snap)
 }
 
 func mergeExclusion(sel *metav1.LabelSelector, extra ...string) map[string]any {
@@ -100,7 +100,7 @@ func mergeExclusion(sel *metav1.LabelSelector, extra ...string) map[string]any {
 // pinning a stale series.
 func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 	s.exclusionEmitted.Begin() // drop any aborted sweep's leftover emissions
-	matchesCriticalNS, ok := matcher(snap)
+	matchedCritNS, ok := matchedCritNSHelper(snap)
 	if !ok {
 		return
 	}
@@ -170,8 +170,12 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 			// exclusion is not a finding and the patch would be a
 			// no-op.
 			if !guardstate.FailClosed(w.FailurePolicy) ||
-				!matchesCriticalNS(w.NamespaceSelector) ||
 				allClusterScopedRules(w.Rules) {
+				continue
+			}
+			reqCritNS := guardstate.FilterCriticalNamespacesForRules(snap, critNS, w.Rules)
+			exposed := guardstate.ExposedCriticalNamespacesForRules(matchedCritNS, snap, reqCritNS, w.Rules, w.NamespaceSelector)
+			if len(exposed) == 0 {
 				continue
 			}
 			if !enforce || criticalNSPatchAllowlist[cfg.Name+"/"+w.Name] {
@@ -183,7 +187,7 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 				continue
 			}
 			merges = append(merges, map[string]any{
-				"name": w.Name, "namespaceSelector": mergeExclusion(w.NamespaceSelector, critNS...)})
+				"name": w.Name, "namespaceSelector": mergeExclusion(w.NamespaceSelector, reqCritNS...)})
 			queued = append(queued, w)
 		}
 		// An auto-enforced webhook emits the series only when its
@@ -224,10 +228,11 @@ func allClusterScopedRules(rules []admissionv1.RuleWithOperations) bool {
 // wedge the cluster's self-healing path.
 func (s *Sweeper) auditHeartbeat(snap *guardstate.Snapshot) {
 	s.heartbeatEmitted.Begin() // drop any aborted sweep's leftover emissions
-	matchesCriticalNS, ok := matcher(snap)
+	matchedCritNS, ok := matchedCritNSHelper(snap)
 	if !ok {
 		return
 	}
+	critNS := snap.CriticalNamespaces()
 	// emitWebhook flags one webhook: each rule's resources are matched
 	// against the heartbeat set GROUP-AWARE (see heartbeatRuleHits) and
 	// each hit becomes a series keyed "kind/name/webhook/resource".
@@ -253,7 +258,9 @@ func (s *Sweeper) auditHeartbeat(snap *guardstate.Snapshot) {
 			if !guardstate.FailClosed(w.FailurePolicy) {
 				continue
 			}
-			emitWebhook(cfg.Kind, cfg.Name, w.Name, w.Rules, matchesCriticalNS(w.NamespaceSelector))
+			exposed := len(guardstate.ExposedCriticalNamespacesForRules(
+				matchedCritNS, snap, critNS, w.Rules, w.NamespaceSelector)) > 0
+			emitWebhook(cfg.Kind, cfg.Name, w.Name, w.Rules, exposed)
 		}
 	})
 	s.heartbeatEmitted.Prune(metrics.WebhookHeartbeatResourceExposed.DeleteLabelValues)

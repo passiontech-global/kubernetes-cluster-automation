@@ -832,9 +832,9 @@ func TestSprawlGCReportAndCICensusUseRV0(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/vulnerabilityreports"):
 			gotRVs["vulnerabilityreports"] = rv
 			_, _ = w.Write([]byte(`{"apiVersion":"aquasecurity.github.io/v1alpha1","kind":"VulnerabilityReportList","items":[]}`))
-		case strings.HasSuffix(r.URL.Path, "/pipelineruns"):
-			gotRVs["pipelineruns"] = rv
-			_, _ = w.Write([]byte(`{"apiVersion":"tekton.dev/v1","kind":"PipelineRunList","items":[]}`))
+		case strings.HasSuffix(r.URL.Path, "/analysisruns"):
+			gotRVs["analysisruns"] = rv
+			_, _ = w.Write([]byte(`{"apiVersion":"argoproj.io/v1alpha1","kind":"AnalysisRunList","items":[]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -851,7 +851,7 @@ func TestSprawlGCReportAndCICensusUseRV0(t *testing.T) {
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	for _, resName := range []string{"vulnerabilityreports", "pipelineruns"} {
+	for _, resName := range []string{"vulnerabilityreports", "analysisruns"} {
 		if got := gotRVs[resName]; got != "0" {
 			t.Fatalf("%s resourceVersion = %q, want \"0\"", resName, got)
 		}

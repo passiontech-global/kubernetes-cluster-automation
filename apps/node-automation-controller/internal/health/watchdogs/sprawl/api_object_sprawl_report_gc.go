@@ -124,16 +124,15 @@ var sprawlReportKinds = []struct {
 }
 
 // sprawlCIKinds is the census half plus, since rollout-scale-flap, the
-// completed-CR GC half: CI/CD CRs that pile up when their operators
-// run without retention (Tekton prune keep cap unset, Shipwright
-// succeededLimit/failedLimit absent). Counted into the same
+// completed-CR GC half: rollout/CI CRs that pile up when their operators
+// run without retention. Counted into the same
 // api-object census. gcCompleted kinds additionally GC their
 // TERMINAL-phase objects past sprawlOrphanMinAge (argo rollouts'
 // AnalysisRun/Experiment never delete their Successful/Failed/
 // Error/Inconclusive records — they accumulate forever, one per
 // canary step) — still NEVER owner-orphan-GC'd (reportOwnerGone does
 // not apply to operator-owned records). An absent CRD (a cluster
-// without Tekton, Shipwright or Argo Rollouts) skips silently.
+// without Argo Rollouts) skips silently.
 var sprawlCIKinds = []struct {
 	gvr      schema.GroupVersionResource
 	kind     string
@@ -142,9 +141,6 @@ var sprawlCIKinds = []struct {
 	// past sprawlOrphanMinAge (rollout-scale-flap: argo AnalysisRun/Experiment).
 	gcCompleted bool
 }{
-	{k8smeta.GVRTektonPipelineRun, "pipelinerun", "pipelineruns", false},
-	{k8smeta.GVRTektonTaskRun, "taskrun", "taskruns", false},
-	{k8smeta.GVRShipwrightBuildRun, "buildrun", "buildruns", false},
 	{k8smeta.GVRArgoAnalysisRun, "analysisrun", "analysisruns", true},
 	{k8smeta.GVRArgoExperiment, "experiment", "experiments", true},
 }
@@ -364,7 +360,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if ciTotal > sprawlCIMax {
 		objects.Find(fmt.Sprintf(
-			"%d CI/CD CRs cluster-wide (>%d — Tekton/Shipwright retention missing)",
+			"%d CI/CD CRs cluster-wide (>%d — Argo Rollouts retention missing)",
 			ciTotal, sprawlCIMax))
 	}
 

@@ -1,17 +1,10 @@
 // failed_jobs_janitor.go — the facade: module doc, shared struct,
-// Setup and the run() coordinator for the three duties that ride the
+// Setup and the run() coordinator for the duties that ride the
 // single hourly tick (was crontab 17 * * * *):
 //
-//   - failed_job_reap.go  — port of hooks/80-failed-jobs-janitor.sh:
-//     deletes Jobs stuck in Failed=True for >24h. CronJob
-//     failedJobsHistoryLimit only keeps the N most recent failures —
-//     manual jobs and jobs that failed before the limit existed linger
-//     forever, wasting storage and cluttering `kubectl get jobs`
-//     (nonprod 2026-09-22).
-//   - buildrun_reap.go    — buildrun-ttl-sweep + run-workspace-reaper: the completed-run TTL
-//     sweep (Shipwright BuildRuns plus Tekton PipelineRuns/TaskRuns,
-//     same 24h retention horizon) and the orphaned run-workspace PVC
-//     reaper.
+//   - failed_job_reap.go  — deletes Jobs stuck in Failed=True for >24h
+//     and succeeded Complete Jobs >7d.
+//   - workspace_pvc.go    — orphaned Job-workspace PVC reaper.
 //   - stuck_terminating.go — C3b: detect-only auditor for Namespaces,
 //     PVCs and VolumeAttachments wedged in Terminating past 2h, plus
 //     the va-stuck-terminating pvc-protection unstick.
@@ -47,11 +40,8 @@ type stuckTerminatingKey struct {
 
 type failedJobsJanitor struct {
 	cs kubernetes.Interface
-	// dyn reads/writes CRDs (Shipwright BuildRuns and Tekton
-	// PipelineRuns/TaskRuns — buildrun-ttl-sweep/run-workspace-reaper) — nil disables the
-	// completed-run sweep only and keeps CRD-owned workspace PVCs
-	// (their owner cannot be verified); every typed sweep is
-	// unaffected. main.go always wires the manager's dynamic client.
+	// dyn reads/writes VolumeSnapshot / VolumeSnapshotContent CRDs
+	// in stuck_terminating_storage.go and PartialObjectMetadata lists.
 	dyn dynamic.Interface
 	// meta feeds kube.ListPartialOrFallback for the census reads that
 	// only need ObjectMeta (the shared cluster PVC census, the
@@ -73,13 +63,9 @@ type failedJobsJanitor struct {
 	// vanished) gets its series deleted so /metrics never leaks a
 	// stale "stuck" series.
 	stuckEmitted state.GaugeLedger[stuckTerminatingKey]
-	// verdict, orphanHeals, stuckPVCReapHeals, and orphanFirstSeen gate
-	// orphaned Tekton/Shipwright run cancellations (orphaned_run_heal.go)
-	// and P1-4 blocking terminal-pod reaps (stuck_terminating.go).
+	// verdict and stuckPVCReapHeals gate P1-4 blocking terminal-pod reaps (stuck_terminating.go).
 	verdict           *maintenance.Verdict
-	orphanHeals       state.CooldownSet
 	stuckPVCReapHeals state.CooldownSet
-	orphanFirstSeen   state.FirstSeenLedger
 	// succeededJobGCDisabled opts out of the default-ON Wave 8 #6b
 	// Complete-Job >7d TTL GC (NODE_AUTOMATION_SUCCEEDED_JOB_GC_ENABLED=false).
 	succeededJobGCDisabled bool
@@ -122,9 +108,7 @@ func (j *failedJobsJanitor) run(ctx context.Context) error {
 	// shared so the two PVC-consuming duties pay one cluster list +
 	// one pod scan per namespace per run, not two.
 	census := &pvcCensus{}
-	runs := &runSnapshot{}
-	return errors.Join(j.sweepCompletedRunsWith(ctx, runs),
-		j.healOrphanedRunsWith(ctx, census, runs),
+	return errors.Join(
 		j.sweepOrphanWorkspacePVCs(ctx, census),
 		j.auditStuckTerminating(ctx, census))
 }

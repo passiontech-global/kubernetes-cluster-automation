@@ -1,5 +1,5 @@
 // workspace_pvc_reorder_test.go — owner liveness is checked BEFORE the
-// per-namespace pod LIST: a still-live run rejects the claim in the
+// per-namespace pod LIST: a still-live Job rejects the claim in the
 // collect loop, so no pod scan is paid at collect OR at Confirm.
 package failedjobsjanitor
 
@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -17,30 +18,27 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
-// A live run's claim is filtered before claimedPVCNames runs, so the
-// namespace's pod LIST is never issued. The old order re-listed pods
-// for every candidate before discovering the owner was still alive.
+// A live Job's claim is filtered before claimedPVCNames runs, so the
+// namespace's pod LIST is never issued.
 func TestOrphanWorkspacePVCLiveRefSkipsPodListEntirely(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-live-owner", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-live")}, nil)
-	cs := fake.NewSimpleClientset(pvc)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-live")}, nil)
+	liveJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cicd", Name: "job-live"},
+	}
+	cs := fake.NewSimpleClientset(pvc, liveJob)
 	var podLists int32
 	cs.PrependReactor("list", "pods",
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			atomic.AddInt32(&podLists, 1)
-			return false, nil, nil // fall through to the tracker
+			return false, nil, nil
 		})
-	// No terminal condition → the PipelineRun is still running.
-	live := fjjRun(k8smeta.GVRTektonPipelineRun, "PipelineRun",
-		"cicd", "pr-live", "", 0)
-	dyn := fjjDynFake(live)
 	j := &failedJobsJanitor{
-		cs: cs, dyn: dyn, now: time.Now,
+		cs: cs, dyn: fjjDynFake(), now: time.Now,
 		stuckEmitted: state.GaugeLedger[stuckTerminatingKey]{},
 	}
 
@@ -54,8 +52,6 @@ func TestOrphanWorkspacePVCLiveRefSkipsPodListEntirely(t *testing.T) {
 		t.Fatalf("pod scans = %d, want 0 (live owner filtered before the LIST)", got)
 	}
 
-	// Confirm a live pod would have been seen by claimedPVCNames if it
-	// had run: dropping such a pod in must not affect the verdict.
 	if err := cs.Tracker().Add(fjjPodClaiming("cicd", "runner", "pvc-live-owner", corev1.PodRunning)); err != nil {
 		t.Fatal(err)
 	}
@@ -69,13 +65,13 @@ func TestOrphanWorkspacePVCLiveRefSkipsPodListEntirely(t *testing.T) {
 // fail-closed mount check for genuine orphan candidates.
 func TestOrphanWorkspacePVCDoneRefsStillPayPodList(t *testing.T) {
 	pvc := fjjWorkspacePVC("cicd", "pvc-done-owner", 8*time.Hour,
-		[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+		[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 	cs := fake.NewSimpleClientset(pvc)
 	var podLists int32
 	cs.PrependReactor("list", "pods",
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			atomic.AddInt32(&podLists, 1)
-			return false, nil, nil // fall through to the tracker
+			return false, nil, nil
 		})
 	j := &failedJobsJanitor{
 		cs: cs, dyn: fjjDynFake(), now: time.Now,
@@ -119,7 +115,7 @@ func TestOrphanWorkspacePVCConfirmBatchedPerNamespace(t *testing.T) {
 	objs := make([]runtime.Object, 0, 5)
 	for i := range 5 {
 		pvc := fjjWorkspacePVC("cicd", fmt.Sprintf("pvc-orphan-%d", i), 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil)
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil)
 		pvc.UID = types.UID(fmt.Sprintf("uid-%d", i))
 		objs = append(objs, pvc)
 	}
@@ -168,7 +164,7 @@ func TestOrphanWorkspacePVCConfirmPodListErrorFailsClosedOnce(t *testing.T) {
 	objs := make([]runtime.Object, 0, 3)
 	for i := range 3 {
 		objs = append(objs, fjjWorkspacePVC("cicd", fmt.Sprintf("pvc-err-%d", i), 8*time.Hour,
-			[]metav1.OwnerReference{fjjPVCOwner("tekton.dev/v1", "PipelineRun", "pr-gone")}, nil))
+			[]metav1.OwnerReference{fjjPVCOwner("batch/v1", "Job", "job-gone")}, nil))
 	}
 	cs := fake.NewSimpleClientset(objs...)
 	var podLists atomic.Int32

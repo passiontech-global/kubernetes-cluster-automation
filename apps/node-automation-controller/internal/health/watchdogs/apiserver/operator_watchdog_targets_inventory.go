@@ -239,26 +239,14 @@ var operatorTargets = []operatorTarget{
 			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
 		}},
 	},
-	{
-		name:        "shipwright-build-controller",
-		leaseNS:     "shipwright-build",
-		leaseNames:  []string{"shipwright-build-controller"},
-		podSelector: "app.kubernetes.io/name=shipwright-build-controller",
-		stuckMinAge: operatorStuckMinAge,
-		resources: []opStuckResource{{
-			gvr:    k8smeta.GVRShipwrightBuild,
-			reason: kcmReasonStaleGen, stuck: staleObservedGeneration,
-		}},
-	},
 
 	// ------------------------------------------------------------------
 	// operator-workqueue-watchdog — the remaining operators whose stuck queues still gate
 	// the self-healing path. Lease ids, namespaces, pod selectors and
 	// CRD anchors were verified against the cluster's Flux manifests
 	// and upstream kubebuilder scaffolds (medik8s election ids
-	// e1f13584/547f6cb6.medik8s.io, fluent 45c4fdd2.fluent.io,
-	// shipwright 01a9b2d1.shipwright.io); where upstream can
-	// legitimately run without a Lease (single replica or
+	// e1f13584/547f6cb6.medik8s.io, fluent 45c4fdd2.fluent.io); where
+	// upstream can legitimately run without a Lease (single replica or
 	// leader-elect patched out) leaseOptional lets the Running-pod
 	// fallback carry the liveness proof.
 	// ------------------------------------------------------------------
@@ -351,30 +339,6 @@ var operatorTargets = []operatorTarget{
 		podSelector:   "app.kubernetes.io/name=fluent-operator",
 		leaseOptional: true,
 		stuckMinAge:   operatorStuckMinAge,
-	},
-	{
-		name:          "tekton-pipelines-controller",
-		leaseNS:       "tekton-pipelines",
-		leaseNames:    []string{"tekton-pipelines-controller.tkn-leader-election", "tekton-pipelines-controller.pipelinerun.00-of-01"},
-		podSelector:   "app.kubernetes.io/component=controller,app.kubernetes.io/part-of=tekton-pipelines",
-		leaseOptional: true,
-		stuckMinAge:   operatorStuckMinAge,
-		resources: []opStuckResource{{
-			gvr:    k8smeta.GVRTektonPipelineRun,
-			reason: opReasonNoConditions, stuck: noStatusConditions,
-		}},
-	},
-	{
-		name:          "shipwright-operator",
-		leaseNS:       "operators",
-		leaseNames:    []string{"01a9b2d1.shipwright.io"},
-		podSelector:   "name=shipwright-operator",
-		leaseOptional: true,
-		stuckMinAge:   operatorStuckMinAge,
-		resources: []opStuckResource{{
-			gvr:    k8smeta.GVRShipwrightOperatorBuild,
-			reason: opReasonNoConditions, stuck: noStatusConditions,
-		}},
 	},
 	{
 		// rollout-scale-flap — argo-rollouts: the Rollouts controller reconciles

@@ -1,7 +1,5 @@
-// workspace_pvc.go — duty 2b of failed-jobs-janitor: the
-// run-workspace-reaper half of the buildrun sweep — the orphaned
-// run-workspace PVC reaper (split out of buildrun_reap.go — see its
-// header for the run-retention contract and the run kinds).
+// workspace_pvc.go — duty 2 of failed-jobs-janitor: the
+// orphaned Job-workspace PVC reaper.
 package failedjobsjanitor
 
 import (
@@ -14,39 +12,34 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
+)
+
+const (
+	// workspacePVCMinAge bounds the orphan-PVC reaper: a claim younger
+	// than 6h is never touched even when its owner is gone.
+	workspacePVCMinAge = 6 * time.Hour
+	// workspacePVCCap bounds delete attempts per sweep.
+	workspacePVCCap = 50
 )
 
 // ---------------------------------------------------------------------------
 // run-workspace-reaper — orphaned run-workspace PVC reaper
 // ---------------------------------------------------------------------------
 
-// workspacePVCRef is one owning-run pointer harvested from a PVC — an
-// ownerReference of a run kind, or a workspace label Tekton/Shipwright
-// stamp on their volumeClaimTemplate claims. The labels matter as much
-// as the ownerReferences: some Tekton paths create the workspace claim
-// with labels only, and a label is what survives when the ownerRef's
-// UID target is already gone.
+// workspacePVCRef is one owning-Job pointer harvested from a PVC's ownerReferences.
 type workspacePVCRef struct {
-	kind string // "PipelineRun", "TaskRun", "BuildRun" or "Job"
+	kind string // "Job"
 	name string
 }
 
-// workspacePVCRefs harvests every run-object pointer a PVC carries:
-// ownerReferences of the run kinds plus the tekton.dev/pipelineRun,
-// tekton.dev/taskRun, shipwright.io/buildRun and
-// buildrun.shipwright.io/name labels (the two Shipwright spellings
-// both appear in the wild — the annotation-style label is what the
-// controller stamps on generated resources). All of it is ObjectMeta,
-// so the census's PartialObjectMetadata objects feed it directly.
+// workspacePVCRefs harvests every batch/v1 Job ownerReference a PVC carries.
 func workspacePVCRefs(pvc *metav1.PartialObjectMetadata) []workspacePVCRef {
 	var refs []workspacePVCRef
 	seen := map[workspacePVCRef]bool{}
@@ -59,82 +52,35 @@ func workspacePVCRefs(pvc *metav1.PartialObjectMetadata) []workspacePVCRef {
 		refs = append(refs, ref)
 	}
 	for _, or := range pvc.OwnerReferences {
-		switch or.Kind {
-		case "PipelineRun", "TaskRun", "BuildRun", "Job":
+		if or.Kind == "Job" {
 			add(or.Kind, or.Name)
 		}
 	}
-	labels := pvc.Labels
-	add("PipelineRun", labels["tekton.dev/pipelineRun"])
-	add("TaskRun", labels["tekton.dev/taskRun"])
-	add("BuildRun", labels["shipwright.io/buildRun"])
-	add("BuildRun", labels["buildrun.shipwright.io/name"])
 	return refs
 }
 
-// runRefGVR maps an ownerReference/label run kind to its serving GVR —
-// Job resolves through the typed clientset instead and never reaches
-// this table.
-func runRefGVR(kind string) (schema.GroupVersionResource, bool) {
-	switch kind {
-	case "PipelineRun":
-		return k8smeta.GVRTektonPipelineRun, true
-	case "TaskRun":
-		return k8smeta.GVRTektonTaskRun, true
-	case "BuildRun":
-		return k8smeta.GVRShipwrightBuildRun, true
-	}
-	return schema.GroupVersionResource{}, false
-}
-
-// runRefDone reports whether the run a PVC ref points at is gone from
-// the API server or already terminal — the "nobody will read this
-// workspace again" verdict — along with its completion timestamp when
-// present and terminal so callers can enforce workspacePVCMinAge from run
-// completion rather than PVC creation. A non-NotFound lookup error is "cannot
-// prove": the caller keeps the claim (fail closed). An uninstalled
-// CRD reads as gone: a PipelineRun cannot be live where tekton.dev
-// does not exist.
+// runRefDone reports whether the Job a PVC ref points at is gone from
+// the API server or already terminal, along with its completion timestamp
+// when present. A non-NotFound lookup error fails closed (claim kept).
 func (j *failedJobsJanitor) runRefDone(ctx context.Context, ns string,
 	ref workspacePVCRef) (bool, time.Time, error) {
-	if ref.kind == "Job" {
-		job, err := j.cs.BatchV1().Jobs(ns).Get(ctx, ref.name, metav1.GetOptions{})
-		switch {
-		case apierrors.IsNotFound(err):
-			return true, time.Time{}, nil
-		case err != nil:
-			return false, time.Time{}, err
-		}
-		if job.DeletionTimestamp != nil {
-			return true, job.DeletionTimestamp.Time, nil // already on its way out
-		}
-		if !kube.JobTerminal(job) {
-			return false, time.Time{}, nil
-		}
-		ft, _ := jobFinishedAt(job)
-		return true, ft, nil
-	}
-	gvr, ok := runRefGVR(ref.kind)
-	if !ok || j.dyn == nil {
-		// Unknown kind (never happens — refs are built from the same
-		// table) or no dyn client: cannot prove the owner is gone, so
-		// the claim is kept rather than risk a live workspace.
+	if ref.kind != "Job" {
 		return false, time.Time{}, nil
 	}
-	obj, err := j.dyn.Resource(gvr).Namespace(ns).Get(ctx, ref.name, metav1.GetOptions{})
+	job, err := j.cs.BatchV1().Jobs(ns).Get(ctx, ref.name, metav1.GetOptions{})
 	switch {
-	case kube.IsCRDAbsent(err):
+	case apierrors.IsNotFound(err):
 		return true, time.Time{}, nil
 	case err != nil:
 		return false, time.Time{}, err
 	}
-	if obj.GetDeletionTimestamp() != nil {
-		return true, obj.GetDeletionTimestamp().Time, nil
+	if job.DeletionTimestamp != nil {
+		return true, job.DeletionTimestamp.Time, nil // already on its way out
 	}
-	if !runTerminal(obj) {
+	if !kube.JobTerminal(job) {
 		return false, time.Time{}, nil
 	}
-	ft, _ := runFinishedAt(obj)
+	ft, _ := jobFinishedAt(job)
 	return true, ft, nil
 }
 

@@ -277,7 +277,7 @@ func TestCheckOperatorWorkqueuesHealsOneReplicaOnly(t *testing.T) {
 // operatorTargets — operator-watchdog-targeting selector/lease regressions
 // ---------------------------------------------------------------------------
 
-// The three medik8s-family/shipwright targets must carry selectors
+// The two medik8s-family targets must carry selectors
 // that match the pods the clusters actually deploy, and FAR must pin
 // its medik8s election lease so the stale-Lease check + cooldown
 // annotation heal apply like NHC/SNR. A drifted selector silently
@@ -296,9 +296,6 @@ func TestOperatorTargetsW21SelectorsAndLeases(t *testing.T) {
 		{"self-node-remediation-operator",
 			"app.kubernetes.io/name=self-node-remediation-operator",
 			[]string{"547f6cb6.medik8s.io"}},
-		{"shipwright-operator",
-			"name=shipwright-operator",
-			[]string{"01a9b2d1.shipwright.io"}},
 		{"fence-agents-remediation-operator",
 			"app.kubernetes.io/name=fence-agents-remediation-operator",
 			[]string{"cb305759.medik8s.io", "c21c06a5.medik8s.io"}},

@@ -227,3 +227,64 @@ func IsDNSPod(pod *corev1.Pod) bool {
 	return pod.Labels["app.kubernetes.io/name"] == "coredns" ||
 		pod.Labels["app.kubernetes.io/name"] == "node-local-dns"
 }
+
+// PodSandboxNoIPCondition reports whether pod is scheduled onto a node
+// without hostNetwork, has an empty PodIP/PodIPs, and currently carries
+// PodReadyToStartContainers=False caused by an IP-less / not-ready sandbox
+// (excluding image pull and container config errors).
+func PodSandboxNoIPCondition(pod *corev1.Pod) (corev1.PodCondition, bool) {
+	if pod == nil || pod.Spec.HostNetwork || pod.Spec.NodeName == "" {
+		return corev1.PodCondition{}, false
+	}
+	if pod.Status.PodIP != "" || len(pod.Status.PodIPs) > 0 {
+		return corev1.PodCondition{}, false
+	}
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return corev1.PodCondition{}, false
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if isNonSandboxContainerWaiting(cs.State.Waiting) {
+			return corev1.PodCondition{}, false
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if isNonSandboxContainerWaiting(cs.State.Waiting) {
+			return corev1.PodCondition{}, false
+		}
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type != corev1.PodReadyToStartContainers || c.Status != corev1.ConditionFalse {
+			continue
+		}
+		lowerReason := strings.ToLower(strings.TrimSpace(c.Reason))
+		lowerMsg := strings.ToLower(strings.TrimSpace(c.Message))
+		if strings.Contains(lowerMsg, "sandbox has no ip") ||
+			strings.Contains(lowerMsg, "no ip address") ||
+			(lowerReason == "podsandboxnotready" &&
+				(lowerMsg == "" ||
+					strings.Contains(lowerMsg, "sandbox") ||
+					strings.Contains(lowerMsg, "network") ||
+					strings.Contains(lowerMsg, "cni") ||
+					strings.Contains(lowerMsg, "ip"))) {
+			return c, true
+		}
+	}
+	return corev1.PodCondition{}, false
+}
+
+// IsPodSandboxNoIP reports whether PodSandboxNoIPCondition matches pod.
+func IsPodSandboxNoIP(pod *corev1.Pod) bool {
+	_, ok := PodSandboxNoIPCondition(pod)
+	return ok
+}
+
+func isNonSandboxContainerWaiting(w *corev1.ContainerStateWaiting) bool {
+	if w == nil {
+		return false
+	}
+	switch w.Reason {
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError":
+		return true
+	}
+	return false
+}

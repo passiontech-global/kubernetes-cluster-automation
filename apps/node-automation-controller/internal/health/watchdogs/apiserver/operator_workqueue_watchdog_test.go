@@ -49,20 +49,19 @@ func TestOperatorWatchdogTargetsComplete(t *testing.T) {
 		}
 		seen[op.name] = true
 	}
-	if len(operatorTargets) != 32 {
-		t.Fatalf("operatorTargets = %d, want 32", len(operatorTargets))
+	if len(operatorTargets) != 29 {
+		t.Fatalf("operatorTargets = %d, want 29", len(operatorTargets))
 	}
 	for _, want := range []string{
 		"source-controller", "cert-manager",
 		"external-secrets", "rabbitmq-cluster-operator", "keda-operator",
 		"argocd-operator", "kargo-controller", "everest-operator",
-		"shipwright-build-controller", "flux-operator",
+		"flux-operator",
 		// operator-workqueue-watchdog additions.
 		"notification-controller", "node-healthcheck-operator",
 		"self-node-remediation-operator",
 		"percona-xtradb-cluster-operator", "percona-postgresql-operator",
 		"percona-server-mongodb-operator", "fluent-operator",
-		"tekton-pipelines-controller", "shipwright-operator",
 		// rollout-scale-flap additions.
 		"argo-rollouts-controller", "cloudflare-tunnel-gateway-controller",
 		// cp-observability-metrics operator-watchdog additions.
@@ -197,32 +196,6 @@ func TestCheckOperatorWorkqueuesPersistedFirstSeenResume(t *testing.T) {
 		t.Fatal("persisted first-seen must trip on the first post-restart sweep")
 	}
 	if v, _ := shOpFrozenGauge(t, "cert-manager", opReasonNoConditions); v != 1 {
-		t.Fatalf("frozen gauge = %v, want 1", v)
-	}
-}
-
-// A shipwright-operator ShipwrightBuild never reconciled (no
-// status.conditions) freezes under the no_status_conditions reason —
-// this exercises the operator.shipwright.io GVR row end-to-end so the
-// shOpDyn registration cannot silently drift from production again.
-func TestCheckOperatorWorkqueuesShipwrightOperatorNoConditions(t *testing.T) {
-	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "shipwright-operator", opReasonNoConditions)
-	base := time.Now()
-	cs := fake.NewSimpleClientset(
-		shLease("operators", "01a9b2d1.shipwright.io",
-			"shipwright-operator-abc_uid", 2*time.Second, base))
-	stuck := probetest.UnstructuredObj("operator.shipwright.io/v1alpha1", "ShipwrightBuild",
-		"", "build-1", 1, 0)
-	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
-		Observe("shipwright-operator/shipwrightbuilds//build-1/"+opReasonNoConditions, base.Add(-time.Hour))
-
-	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
-		t.Fatal("never-reconciled ShipwrightBuild must FAIL")
-	}
-	if v, _ := shOpFrozenGauge(t, "shipwright-operator", opReasonNoConditions); v != 1 {
 		t.Fatalf("frozen gauge = %v, want 1", v)
 	}
 }
