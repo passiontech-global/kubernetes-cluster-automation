@@ -130,13 +130,18 @@ func tcpCensusDumpWithRange(fd int, buf []byte, out *TCPCensus, loPort, hiPort u
 	// Single 0xFFF pass for AF_INET + AF_INET6 collects ListenPorts inline
 	// and buffers [loPort, hiPort] outbound candidates until both families'
 	// dumps complete so out.OutboundPerTuple sees the full ListenPorts set.
+	seq := uint32(9)
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		if err := unix.Sendto(fd, diagRequest(1, family, 0xFFF, nil,
+		seq++
+		dumpSeq := seq
+		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, 0xFFF, nil,
 			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
 			0, sa); err != nil {
 			return fmt.Errorf("sock_diag send %d: %w", family, err)
 		}
-		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), acc.parseBatch); err != nil {
+		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
+			return acc.parseBatchWithSeq(b, dumpSeq)
+		}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — not an error
 			}
@@ -168,13 +173,20 @@ func noInet6Family(err error) bool {
 // walkNLMsgs iterates 4-byte-aligned netlink messages in buf, handling
 // NLMSG_DONE and NLMSG_ERROR (returning non-nil error on negative errno,
 // or seq + done=true on ACK/DONE) and passing data payloads to onPayload.
-func walkNLMsgs(buf []byte, destroyCtx bool, onPayload func(payload []byte)) (seq uint32, done bool, err error) {
+// When expectedSeq != 0, messages whose nlmsg_seq mismatches are rejected.
+func walkNLMsgs(buf []byte, expectedSeq uint32, destroyCtx bool, onPayload func(payload []byte)) (seq uint32, done bool, err error) {
 	for len(buf) >= 16 {
 		length := int(binary.LittleEndian.Uint32(buf[0:4]))
 		mtype := binary.LittleEndian.Uint16(buf[4:6])
 		msgSeq := binary.LittleEndian.Uint32(buf[8:12])
 		if length < 16 || length > len(buf) {
 			return 0, false, fmt.Errorf("sock_diag: bad nlmsg len %d", length)
+		}
+		if expectedSeq != 0 && msgSeq != expectedSeq {
+			if destroyCtx {
+				return 0, false, fmt.Errorf("sock_diag destroy: unexpected nlmsg seq %d (want %d)", msgSeq, expectedSeq)
+			}
+			return 0, false, fmt.Errorf("sock_diag: unexpected nlmsg seq %d (want %d)", msgSeq, expectedSeq)
 		}
 		switch mtype {
 		case nlmsgDone:
@@ -253,7 +265,11 @@ func newDiagCensusAcc(out *TCPCensus, loPort, hiPort uint16) *diagCensusAcc {
 }
 
 func (a *diagCensusAcc) parseBatch(buf []byte) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+	return a.parseBatchWithSeq(buf, 0)
+}
+
+func (a *diagCensusAcc) parseBatchWithSeq(buf []byte, expectedSeq uint32) (bool, error) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		// inet_diag_msg: family@0, state@1, sockid@4 —
 		// sport (BE) at sockid+0, dport (BE) at sockid+2, daddr at sockid+20 (4 bytes
 		// for AF_INET, the full 16 for AF_INET6; the kernel

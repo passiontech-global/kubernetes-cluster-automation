@@ -279,7 +279,7 @@ func (n *NetHealth) detectNetworkdReload(ctx context.Context) bool {
 				lookback = upDur - networkdBootStartGrace
 			}
 		}
-		since := n.cfg.Clock.Now().Add(-lookback).Format("2006-01-02 15:04:05")
+		since := n.cfg.Clock.Now().Add(-lookback).UTC().Format("2006-01-02 15:04:05 UTC")
 		out, err := n.cfg.journalExecFn(ctx, "-u", networkdUnit, "--since", since, "--no-pager", "-o", "cat")
 		if err == nil && hasNetworkdReloadEvidence(out) {
 			return true

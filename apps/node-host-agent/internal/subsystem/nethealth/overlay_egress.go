@@ -147,9 +147,13 @@ func ruleTablesFor(rules []netlink.Rule, ip string) []int {
 	if relay == nil {
 		return nil
 	}
+	wantFamily := unix.AF_INET6
+	if relay.To4() != nil {
+		wantFamily = unix.AF_INET
+	}
 	var out []int
 	for _, r := range rules {
-		if r.Priority != 1500 || r.Dst == nil || netlinkx.IsReservedRouteTable(r.Table) {
+		if r.Family != wantFamily || r.Priority != 1500 || r.Dst == nil || netlinkx.IsReservedRouteTable(r.Table) {
 			continue
 		}
 		ones, bits := r.Dst.Mask.Size()
@@ -169,7 +173,7 @@ func ruleTablesFor(rules []netlink.Rule, ip string) []int {
 // not.
 func hasFwmark2000Rule(rules []netlink.Rule) bool {
 	for _, r := range rules {
-		if r.Mark == 0x2000 {
+		if r.Family == unix.AF_INET && r.Mark == 0x2000 {
 			return true
 		}
 	}

@@ -51,10 +51,11 @@ func dumpConnectedUDPWithFD(fd int, buf []byte) ([]ConnectedUDPSocket, error) {
 		if err := unix.Sendto(fd, req, 0, sa); err != nil {
 			return nil, fmt.Errorf("udp sock_diag send %d: %w", family, err)
 		}
+		dumpSeq := seq
 		if err := diagRecvLoop(fd, buf,
 			fmt.Sprintf("udp sock_diag recv %d", family),
 			func(b []byte) (bool, error) {
-				return parseConnectedUDP(b, family, &out)
+				return parseConnectedUDPWithSeq(b, dumpSeq, family, &out)
 			}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue
@@ -196,10 +197,11 @@ func udpBoundPortsWithFD(fd int, buf []byte, out map[uint16]bool) error {
 		if err := unix.Sendto(fd, req, 0, sa); err != nil {
 			return fmt.Errorf("udp bound-port sock_diag send %d: %w", family, err)
 		}
+		boundSeq := seq
 		if err := diagRecvLoop(fd, buf,
 			fmt.Sprintf("udp bound-port sock_diag recv %d", family),
 			func(b []byte) (bool, error) {
-				return parseUDPBoundPorts(b, family, out)
+				return parseUDPBoundPorts(b, boundSeq, family, out)
 			}); err != nil {
 			if family == unix.AF_INET6 && noInet6Family(err) {
 				continue // kernel has no IPv6 — not an error
@@ -210,8 +212,8 @@ func udpBoundPortsWithFD(fd int, buf []byte, out map[uint16]bool) error {
 	return nil
 }
 
-func parseUDPBoundPorts(buf []byte, family uint8, out map[uint16]bool) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+func parseUDPBoundPorts(buf []byte, expectedSeq uint32, family uint8, out map[uint16]bool) (bool, error) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		if len(payload) < diagMsg || payload[0] != family {
 			return
 		}
@@ -238,7 +240,11 @@ func parseUDPBoundPorts(buf []byte, family uint8, out map[uint16]bool) (bool, er
 }
 
 func parseConnectedUDP(buf []byte, family uint8, out *[]ConnectedUDPSocket) (bool, error) {
-	_, done, err := walkNLMsgs(buf, false, func(payload []byte) {
+	return parseConnectedUDPWithSeq(buf, 0, family, out)
+}
+
+func parseConnectedUDPWithSeq(buf []byte, expectedSeq uint32, family uint8, out *[]ConnectedUDPSocket) (bool, error) {
+	_, done, err := walkNLMsgs(buf, expectedSeq, false, func(payload []byte) {
 		if len(payload) < diagMsg {
 			return
 		}
@@ -299,33 +305,62 @@ func destroyUDPSocketInNS(family uint8, id [48]byte) (bool, error) {
 }
 
 // DestroyUDPSockets sends NETLINK_SOCK_DIAG SOCK_DESTROY for every target in
-// pid's netns over a single InNetNS + diagSock scope.
+// pid's netns over a single InNetNS scope, closing and reopening the netlink
+// socket on any recv/timeout/seq error so unread kernel packets never poison
+// subsequent targets.
 func DestroyUDPSockets(pid int, targets []UDPSocketTarget) ([]UDPDestroyResult, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
 	results := make([]UDPDestroyResult, len(targets))
 	err := InNetNS(pid, func() error {
-		fd, err := diagSock()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = unix.Close(fd) }()
-
-		bufp := diagBufPool.Get().(*[]byte)
-		defer diagBufPool.Put(bufp)
-		buf := *bufp
-
-		for i, t := range targets {
-			destroyed, derr := destroyUDPSocketWithFD(fd, buf, uint32(1+i), t.Family, t.ID)
-			results[i] = UDPDestroyResult{Destroyed: destroyed, Err: derr}
-		}
-		return nil
+		return destroyUDPSocketsWith(diagSock, destroyUDPSocketWithFD, targets, results)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return results, nil
+}
+
+func destroyUDPSocketsWith(
+	openSock func() (int, error),
+	destroyFn func(int, []byte, uint32, uint8, [48]byte) (bool, error),
+	targets []UDPSocketTarget,
+	results []UDPDestroyResult,
+) error {
+	fd, err := openSock()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	bufp := diagBufPool.Get().(*[]byte)
+	defer diagBufPool.Put(bufp)
+	buf := *bufp
+
+	for i, t := range targets {
+		if fd < 0 {
+			fd, err = openSock()
+			if err != nil {
+				fd = -1
+				for j := i; j < len(targets); j++ {
+					results[j] = UDPDestroyResult{Err: err}
+				}
+				return nil
+			}
+		}
+		destroyed, derr := destroyFn(fd, buf, uint32(1+i), t.Family, t.ID)
+		results[i] = UDPDestroyResult{Destroyed: destroyed, Err: derr}
+		if derr != nil {
+			_ = unix.Close(fd)
+			fd = -1
+		}
+	}
+	return nil
 }
 
 func destroyUDPSocketWithFD(fd int, buf []byte, seq uint32, family uint8, id [48]byte) (bool, error) {
@@ -344,7 +379,7 @@ func destroyUDPSocketWithFD(fd int, buf []byte, seq uint32, family uint8, id [48
 	// id was already gone (idempotent, but NOT a kill we performed).
 	var destroyed bool
 	if err := diagRecvLoop(fd, buf, "udp sock_diag destroy recv", func(b []byte) (bool, error) {
-		_, done, err := walkNLMsgs(b, true, nil)
+		_, done, err := walkNLMsgs(b, seq, true, nil)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				return true, nil // already gone — no real destroy

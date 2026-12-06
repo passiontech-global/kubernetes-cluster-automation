@@ -102,7 +102,7 @@ func ComputeNebulaRestorePlan(currentRoutes []netlink.Route, currentRules []netl
 		}
 	}
 
-	haveRules := slices.Clone(currentRules)
+	haveRules := netlinkx.FilterIPv4Rules(currentRules)
 
 	// Shared fwmark 0x1000 bypass rule at pref 1400 (matches nebula-up.sh line 26).
 	if !hasFwmarkBypassRule(haveRules, routeGuardPrefFwmark, 0x1000, unix.RT_TABLE_MAIN) {
@@ -358,7 +358,7 @@ func (n *NetHealth) loadTopologyForRouteGuard() *topology.Topology {
 
 func (n *NetHealth) resolveFromTopology(wd *watchdogconf.Config) (NebulaRestoreSpec, bool, error) {
 	t := n.loadTopologyForRouteGuard()
-	if t == nil || !t.Found || !t.Vars.Bool("interdc_nebula_enabled") {
+	if t == nil || !t.Found || !t.Vars.BoolDef("interdc_nebula_enabled", false) {
 		return NebulaRestoreSpec{}, false, nil
 	}
 
@@ -384,7 +384,7 @@ func (n *NetHealth) resolveFromTopology(wd *watchdogconf.Config) (NebulaRestoreS
 	markerBase := strings.TrimSpace(t.Vars.StrDef("interdc_marker_base", "172.29.0"))
 	nodeIP := readK0sNodeIP(n.cfg.HostRoot)
 	if nodeIP == "" && t.Node != nil {
-		if hv, ok := t.Node.Get("hub"); ok && jinja.Truthy(hv) {
+		if t.Node.BoolDef("hub", false) {
 			nodeIP = t.Markers[t.MeshName]
 		}
 	}

@@ -142,8 +142,8 @@ func TestDirectTCPAndHasRule(t *testing.T) {
 	// Partial rule present + restore error + restore ok.
 	env.deps.Rules = func(int) ([]netlink.Rule, error) {
 		return []netlink.Rule{
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
 		}, nil
 	}
 	ruleAddCalls := 0
@@ -164,19 +164,24 @@ func TestDirectTCPAndHasRule(t *testing.T) {
 		t.Fatalf("expected 4 RuleAdd calls total, got %d", ruleAddCalls)
 	}
 
-	if hasDirectTCPRule([]netlink.Rule{{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 100, End: 200}}}, 100, directTCPDirections[0].getPort, directTCPDirections[0].getOtherPort) {
+	if hasDirectTCPRule([]netlink.Rule{{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 100, End: 200}}}, 100, directTCPDirections[0].getPort, directTCPDirections[0].getOtherPort) {
 		t.Fatal("range rule should not match single-port check")
 	}
 }
 
 func TestPlanMissingDirectTCPRulesRealisticKernelDump(t *testing.T) {
 	dump := []netlink.Rule{
-		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
-		{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
-		{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
-		{Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
-		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
-		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
+		{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
+		// IPv6 pref-1499 rules for port 22 MUST NOT mask missing IPv4 port 22 rules.
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
 	}
 	plan := planMissingDirectTCPRules(dump, []int{443, 22, 0, 70000})
 	if len(plan) != 2 {

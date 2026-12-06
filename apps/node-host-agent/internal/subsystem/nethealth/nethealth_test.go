@@ -202,7 +202,7 @@ func fixture(t *testing.T, wd *watchdogconf.Config) *env {
 // priority + lookup table + optional host dst ("to <ip>", the
 // /32-or-/128 shape iproute2 prints for a bare address).
 func nlRule(pref, table int, dst string) netlink.Rule {
-	r := netlink.Rule{Priority: pref, Table: table}
+	r := netlink.Rule{Family: unix.AF_INET, Priority: pref, Table: table}
 	if dst != "" {
 		ip := net.ParseIP(dst)
 		if ip == nil {
@@ -210,6 +210,8 @@ func nlRule(pref, table int, dst string) netlink.Rule {
 		}
 		if ip4 := ip.To4(); ip4 != nil {
 			ip = ip4
+		} else {
+			r.Family = unix.AF_INET6
 		}
 		bits := 8 * len(ip)
 		r.Dst = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}

@@ -102,7 +102,7 @@ func (p *Prober) Cycle(ctx context.Context) {
 
 	fresh, primaryFresh, stale, statusByName, aborted := p.probeBackends(ctx,
 		backends, wdir, svnameByAddr)
-	if aborted {
+	if aborted || ctx.Err() != nil {
 		return
 	}
 	_ = fresh

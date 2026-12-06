@@ -91,7 +91,7 @@ func (c *cyc) nebulaRouting() {
 			rulesOK = false
 			logger().Warn("T5b: netlink rule dump failed — skipping policy rule convergence", "error", err)
 		} else {
-			existingRules = list
+			existingRules = netlinkx.FilterIPv4Rules(list)
 		}
 	}
 	if nl != nil && rulesOK {
@@ -182,6 +182,7 @@ func (c *cyc) pruneHubHairpins() {
 }
 
 func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule, dev, mb, nodeIPV string, pubID, markID int) {
+	rules = netlinkx.FilterIPv4Rules(rules)
 	mbCIDR := parseIPv4Net(mb + ".0/24")
 	if c.t.Overlay != "nebula" {
 		// overlay=tinc rollback: drop pref-1500/1490 rules BEFORE pref-1499
@@ -317,7 +318,7 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 		if err != nil {
 			logger().Warn("T5b/disable: netlink rule dump failed — skipping pref-1500 rule sweep", "error", err)
 		} else {
-			for _, ru := range rules {
+			for _, ru := range netlinkx.FilterIPv4Rules(rules) {
 				if ru.Priority == 1500 && ru.Table == pubID {
 					del := newIPv4Rule(1500, pubID)
 					del.Dst = ru.Dst
@@ -550,7 +551,7 @@ func hasRuleMatching(rules []netlinkx.Rule, pred func(netlinkx.Rule) bool) bool 
 }
 
 func sameTCPRule(a, b netlinkx.Rule) bool {
-	if a.Priority != b.Priority || a.Table != b.Table || a.IPProto != b.IPProto {
+	if a.Family != b.Family || a.Priority != b.Priority || a.Table != b.Table || a.IPProto != b.IPProto {
 		return false
 	}
 	samePort := func(x, y *netlinkx.RulePortRange) bool {

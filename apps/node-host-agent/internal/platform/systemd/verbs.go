@@ -29,7 +29,7 @@ func (c *Client) runVerb(ctx context.Context, dbusFn func(context.Context) error
 		if err == nil {
 			return nil
 		}
-		if !c.dbusUnavailable(err) {
+		if ctx.Err() != nil || !c.dbusUnavailable(err) {
 			return err
 		}
 	}

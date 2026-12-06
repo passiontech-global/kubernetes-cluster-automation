@@ -162,3 +162,28 @@ func TestDpkgQueryCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("post-status-edit dpkg-query calls = %d, want 3", got)
 	}
 }
+
+func TestCycVBUsesBoolDef(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	patchVarsFile(t, vars, "cluster.yaml", `b_false: "false"
+b_no: "no"
+b_zero: "0"
+b_off: "OFF"
+b_true: "true"
+b_yes: "YES"
+b_one: "1"
+b_on: "on"
+`)
+	r := cycleFixture(t, vars)
+	c := loadCyc(t, r, vars, "node-b")
+	for _, k := range []string{"b_false", "b_no", "b_zero", "b_off", "unset_key"} {
+		if c.vb(k) {
+			t.Fatalf("c.vb(%q) = true, want false", k)
+		}
+	}
+	for _, k := range []string{"b_true", "b_yes", "b_one", "b_on"} {
+		if !c.vb(k) {
+			t.Fatalf("c.vb(%q) = false, want true", k)
+		}
+	}
+}

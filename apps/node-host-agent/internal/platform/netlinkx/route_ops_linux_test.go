@@ -270,3 +270,66 @@ func TestRoutesAndLinkIndexSelf(t *testing.T) {
 		t.Fatalf("Routes(%d) missing RT_TABLE_LOCAL (255) entries; got %d routes", pid, len(routes))
 	}
 }
+
+func TestFilterIPv4RulesMixedKernelDumpAndReservedProtection(t *testing.T) {
+	_, overlayV4, _ := net.ParseCIDR("172.29.0.0/16")
+	_, overlayV6, _ := net.ParseCIDR("fd00:29::/48")
+
+	// Realistic mixed IPv4 + IPv6 kernel-dump fixture matching `ip rule show`
+	// on dual-stack nodes, including kernel reserved rules/tables.
+	dump := []Rule{
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET, Priority: 1400, Mark: 0x1000, Mask: func() *uint32 { v := uint32(0x1000); return &v }(), Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 1400, Mark: 0x2000, Table: 100},
+		{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Dport: NewRulePortRange(6443, 6443), Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 1500, Dst: overlayV4, Table: 100},
+		{Family: unix.AF_INET6, Priority: 1500, Dst: overlayV6, Table: 100},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+
+	got := FilterIPv4Rules(dump)
+	if len(got) != 5 {
+		t.Fatalf("FilterIPv4Rules len = %d, want 5 IPv4 rules; got=%+v", len(got), got)
+	}
+	for _, r := range got {
+		if r.Family != unix.AF_INET {
+			t.Fatalf("FilterIPv4Rules leaked non-AF_INET rule: %+v", r)
+		}
+		if r.Priority == 1499 {
+			t.Fatalf("FilterIPv4Rules leaked IPv6 pref 1499 rule: %+v", r)
+		}
+	}
+	// Reserved kernel rules/tables remain protected in filtered output.
+	if !IsProtectedKernelRule(got[0]) || !IsProtectedKernelRule(got[3]) || !IsProtectedKernelRule(got[4]) {
+		t.Fatalf("protected kernel rules failed guard after filtering: %+v", got)
+	}
+	if !IsReservedRouteTable(unix.RT_TABLE_DEFAULT) || !IsReservedRouteTable(unix.RT_TABLE_MAIN) || !IsReservedRouteTable(unix.RT_TABLE_LOCAL) {
+		t.Fatal("reserved route tables must stay protected")
+	}
+}
+
+func TestRulesV4SelfAndRouteHandleTimeout(t *testing.T) {
+	pid := os.Getpid()
+	rules, err := RulesV4(pid)
+	if err != nil {
+		t.Fatalf("RulesV4(%d): %v", pid, err)
+	}
+	for _, r := range rules {
+		if r.Family != unix.AF_INET {
+			t.Fatalf("RulesV4 returned non-AF_INET rule: %+v", r)
+		}
+	}
+	var sawLocal bool
+	for _, r := range rules {
+		if r.Priority == 0 && r.Table == unix.RT_TABLE_LOCAL {
+			sawLocal = true
+			break
+		}
+	}
+	if !sawLocal {
+		t.Fatalf("RulesV4(%d) missing pref 0 local rule; got %d rules", pid, len(rules))
+	}
+}

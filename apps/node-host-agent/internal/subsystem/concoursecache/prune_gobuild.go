@@ -182,6 +182,9 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		blocks := entryBlocks(info)
 		if !d.IsDir() && d.Type().IsRegular() {
 			if now.Sub(info.ModTime()) < ccGoBuildGraceAge {
+				if goBuildEntryKind(d.Name()) == 'a' {
+					indexFiles = append(indexFiles, rel)
+				}
 				graceBytes += int64(blocks)
 				sz += blocks
 				return nil

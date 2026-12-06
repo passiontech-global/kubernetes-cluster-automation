@@ -264,7 +264,7 @@ func TestDestroyUDPSocketWithFDWaitsForDone(t *testing.T) {
 	var destroyed bool
 	buf := make([]byte, 4096)
 	err = diagRecvLoop(sp[0], buf, "test udp ack", func(b []byte) (bool, error) {
-		_, done, werr := walkNLMsgs(b, true, nil)
+		_, done, werr := walkNLMsgs(b, 1, true, nil)
 		if werr != nil {
 			return true, werr
 		}
@@ -276,5 +276,123 @@ func TestDestroyUDPSocketWithFDWaitsForDone(t *testing.T) {
 	})
 	if err != nil || !destroyed {
 		t.Fatalf("diagRecvLoop got (%v, destroyed=%v), want (nil, true)", err, destroyed)
+	}
+}
+
+func TestWalkNLMsgsRejectsSeqMismatch(t *testing.T) {
+	reply := buildFakeDiagReply(201, unix.AF_INET, tcpStateEstablished,
+		41000, 5353, net.ParseIP("10.0.0.2").To4(), net.ParseIP("10.96.0.10").To4())
+
+	var seen int
+	seq, done, err := walkNLMsgs(reply, 201, false, func(_ []byte) { seen++ })
+	if err != nil || !done || seq != 201 || seen != 1 {
+		t.Fatalf("matching seq walk = (%d, %v, %v, seen=%d), want (201, true, nil, 1)",
+			seq, done, err, seen)
+	}
+
+	seen = 0
+	_, _, err = walkNLMsgs(reply, 202, false, func(_ []byte) { seen++ })
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("unexpected nlmsg seq")) || seen != 0 {
+		t.Fatalf("mismatched seq walk = (%v, seen=%d), want unexpected nlmsg seq with 0 payloads", err, seen)
+	}
+
+	ack := make([]byte, 20)
+	binary.LittleEndian.PutUint32(ack[0:4], 20)
+	binary.LittleEndian.PutUint16(ack[4:6], nlmsgError)
+	binary.LittleEndian.PutUint32(ack[8:12], 99)
+	_, _, err = walkNLMsgs(ack, 100, true, nil)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("unexpected nlmsg seq")) {
+		t.Fatalf("mismatched destroy ack = %v, want unexpected nlmsg seq", err)
+	}
+}
+
+func TestDestroyUDPSocketsReopensFDOnRecvError(t *testing.T) {
+	var opened []int
+	var closeOthers []int
+	t.Cleanup(func() {
+		for _, fd := range closeOthers {
+			_ = unix.Close(fd)
+		}
+	})
+
+	openSock := func() (int, error) {
+		if len(opened) > 0 {
+			prev := opened[len(opened)-1]
+			if _, err := unix.FcntlInt(uintptr(prev), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+				t.Fatalf("previous fd %d was NOT closed before reopen (err=%v)", prev, err)
+			}
+		}
+		var p [2]int
+		if err := unix.Pipe(p[:]); err != nil {
+			return -1, err
+		}
+		closeOthers = append(closeOthers, p[1])
+		opened = append(opened, p[0])
+		return p[0], nil
+	}
+
+	var reopenSawSeq int
+	destroyFn := func(fd int, _ []byte, seq uint32, _ uint8, _ [48]byte) (bool, error) {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil {
+			t.Fatalf("fd %d closed prematurely before seq=%d: %v", fd, seq, err)
+		}
+		if seq == 1 {
+			return false, unix.EAGAIN // simulates recv timeout
+		}
+		if len(opened) == 2 && reopenSawSeq == 0 {
+			reopenSawSeq = int(seq)
+		}
+		return true, nil
+	}
+
+	targets := []UDPSocketTarget{
+		{Family: unix.AF_INET},
+		{Family: unix.AF_INET},
+		{Family: unix.AF_INET},
+	}
+	results := make([]UDPDestroyResult, len(targets))
+	if err := destroyUDPSocketsWith(openSock, destroyFn, targets, results); err != nil {
+		t.Fatalf("destroyUDPSocketsWith: %v", err)
+	}
+	if len(opened) != 2 || reopenSawSeq != 2 {
+		t.Fatalf("opened=%d (reopenSawSeq=%d), want 2 opens and reopen used starting at seq=2", len(opened), reopenSawSeq)
+	}
+	// Second fd must also be closed cleanly before destroyUDPSocketsWith returns.
+	if _, err := unix.FcntlInt(uintptr(opened[1]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("final fd %d still open on return (err=%v)", opened[1], err)
+	}
+	if !errors.Is(results[0].Err, unix.EAGAIN) || results[0].Destroyed {
+		t.Fatalf("results[0] = %+v, want EAGAIN error", results[0])
+	}
+	if results[1].Err != nil || !results[1].Destroyed || results[2].Err != nil || !results[2].Destroyed {
+		t.Fatalf("results[1..2] = %+v, want both Destroyed=true nil", results[1:])
+	}
+
+	// Reopen error must reset fd=-1 before defer cleanup even if openSock returns (0, err).
+	openCount := 0
+	openFailReopen := func() (int, error) {
+		openCount++
+		if openCount == 1 {
+			var p [2]int
+			if err := unix.Pipe(p[:]); err != nil {
+				return -1, err
+			}
+			closeOthers = append(closeOthers, p[1])
+			return p[0], nil
+		}
+		return 0, unix.ENOBUFS
+	}
+	reopenResults := make([]UDPDestroyResult, 2)
+	err := destroyUDPSocketsWith(openFailReopen, func(_ int, _ []byte, _ uint32, _ uint8, _ [48]byte) (bool, error) {
+		return false, unix.EAGAIN
+	}, targets[:2], reopenResults)
+	if err != nil {
+		t.Fatalf("destroyUDPSocketsWith reopen fail returned err=%v, want nil with per-target error", err)
+	}
+	if !errors.Is(reopenResults[0].Err, unix.EAGAIN) || !errors.Is(reopenResults[1].Err, unix.ENOBUFS) {
+		t.Fatalf("reopenResults = %+v, want [EAGAIN ENOBUFS]", reopenResults)
+	}
+	if _, ferr := unix.FcntlInt(0, unix.F_GETFD, 0); errors.Is(ferr, unix.EBADF) {
+		t.Fatal("stdin fd 0 was closed when openSock returned (0, err)")
 	}
 }

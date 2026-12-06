@@ -23,11 +23,12 @@ import (
 )
 
 type fakeDBusPeer struct {
-	mu       sync.Mutex
-	delay    time.Duration
-	dropNext atomic.Bool
-	onCall   func(iface, member string)
-	conns    []net.Conn
+	mu           sync.Mutex
+	delay        time.Duration
+	dropNext     atomic.Bool
+	onCall       func(iface, member string)
+	onAfterReply func(nc net.Conn, iface, member string)
+	conns        []net.Conn
 }
 
 func readLineRaw(r io.Reader) (string, error) {
@@ -169,6 +170,7 @@ func serveFakeDBusMessages(nc net.Conn, peer *fakeDBusPeer) {
 		peer.mu.Lock()
 		d := peer.delay
 		cb := peer.onCall
+		afterCB := peer.onAfterReply
 		peer.mu.Unlock()
 		if cb != nil {
 			cb(iface, member)
@@ -211,14 +213,21 @@ func serveFakeDBusMessages(nc net.Conn, peer *fakeDBusPeer) {
 			err = writeDBusReply(nc, outSeq, serial, "a(ssssssouso)", units)
 		case iface == "org.freedesktop.systemd1.Manager" && member == "GetUnitFileState":
 			err = writeDBusReply(nc, outSeq, serial, "s", "enabled")
-		case iface == "org.freedesktop.systemd1.Manager" && member == "RestartUnit":
+		case iface == "org.freedesktop.systemd1.Manager" &&
+			(member == "RestartUnit" || member == "StartUnit" || member == "StopUnit" ||
+				member == "ReloadUnit" || member == "ReloadOrRestartUnit"):
 			err = writeDBusReply(nc, outSeq, serial, "o",
 				godbus.ObjectPath("/org/freedesktop/systemd1/job/1"))
+		case iface == "org.freedesktop.systemd1.Manager" && member == "DisableUnitFiles":
+			err = writeDBusReply(nc, outSeq, serial, "a(sss)", []sdbus.DisableUnitFileChange{})
 		default:
 			err = writeDBusReply(nc, outSeq, serial, "")
 		}
 		if err != nil {
 			return
+		}
+		if afterCB != nil {
+			afterCB(nc, iface, member)
 		}
 	}
 }
@@ -1276,6 +1285,104 @@ func TestDBusMidFramePaddingTruncateRetriesAndFallsBackToCLI(t *testing.T) {
 		}
 		if accepts.Load() < 4 {
 			t.Fatalf("accepts = %d, want >= 4 (initial + retry)", accepts.Load())
+		}
+	})
+}
+
+func TestDBusPostEnqueueTransportLossDoesNotFallbackToCLI(t *testing.T) {
+	hostRoot, peer := startFakeDBusPeer(t)
+	var cliCalls atomic.Int32
+	c := New(Config{
+		HostRoot: hostRoot,
+		Timeout:  2 * time.Second,
+		RunCmd: func(_ context.Context, args []string) (string, error) {
+			cliCalls.Add(1)
+			return "", fmt.Errorf("unexpected CLI fallback: %v", args)
+		},
+	})
+	c.dbus = newDBusBackend(hostRoot)
+	defer c.Close()
+
+	closeOtherPeerConns := func(cur net.Conn) {
+		peer.mu.Lock()
+		conns := append([]net.Conn(nil), peer.conns...)
+		peer.mu.Unlock()
+		for _, pc := range conns {
+			if pc != cur {
+				_ = pc.Close()
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		member string
+		call   func() error
+	}{
+		{"Restart", "RestartUnit", func() error { return c.Restart(context.Background(), "k0sworker") }},
+		{"Start", "StartUnit", func() error { return c.Start(context.Background(), "k0sworker") }},
+		{"Stop", "StopUnit", func() error { return c.Stop(context.Background(), "k0sworker") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Ensure a live D-Bus conn exists before the verb runs.
+			if _, err := c.Active(context.Background(), "k0sworker"); err != nil {
+				t.Fatalf("pre-warmup Active: %v", err)
+			}
+			peer.mu.Lock()
+			peer.onCall = nil
+			peer.onAfterReply = func(nc net.Conn, _, member string) {
+				if member == tc.member {
+					// Close the signal leg (rawSig != nc) immediately after
+					// writing the MethodReply on rawSys so Restart/Start/Stop
+					// receives the job path (enqueued) and then observes
+					// transportDead while waiting on JobRemoved.
+					closeOtherPeerConns(nc)
+				}
+			}
+			peer.mu.Unlock()
+
+			beforeCLI := cliCalls.Load()
+			err := tc.call()
+			if err == nil {
+				t.Fatalf("%s expected transport-lost error after enqueue, got nil", tc.name)
+			}
+			if errors.Is(err, errDBusUnavailable) {
+				t.Fatalf("%s wrapped errDBusUnavailable after enqueue: %v", tc.name, err)
+			}
+			if cliCalls.Load() != beforeCLI {
+				t.Fatalf("%s re-issued duplicate CLI systemctl after enqueue (cliCalls=%d)", tc.name, cliCalls.Load())
+			}
+		})
+	}
+
+	t.Run("DisableNow_post_disable_stop_unavailable_does_not_reissue_disable", func(t *testing.T) {
+		if _, err := c.Active(context.Background(), "k0sworker"); err != nil {
+			t.Fatalf("pre-warmup Active: %v", err)
+		}
+		peer.mu.Lock()
+		peer.onAfterReply = nil
+		peer.onCall = func(_, member string) {
+			if member == "StopUnit" {
+				// Drop the conn before StopUnit replies so dbusJob returns
+				// errDBusUnavailable AFTER DisableUnitFiles already succeeded.
+				c.dbus.mu.Lock()
+				cur := c.dbus.conn
+				c.dbus.mu.Unlock()
+				c.dbus.dropConn(cur)
+			}
+		}
+		peer.mu.Unlock()
+
+		beforeCLI := cliCalls.Load()
+		err := c.DisableNow(context.Background(), "k0sworker")
+		if err == nil {
+			t.Fatal("DisableNow expected error when post-disable stop lost transport")
+		}
+		if errors.Is(err, errDBusUnavailable) {
+			t.Fatalf("DisableNow wrapped errDBusUnavailable after DisableUnitFiles succeeded: %v", err)
+		}
+		if cliCalls.Load() != beforeCLI {
+			t.Fatalf("DisableNow re-issued CLI `systemctl disable --now` (cliCalls=%d)", cliCalls.Load())
 		}
 	})
 }

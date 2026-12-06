@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1022,4 +1023,76 @@ api_host_port: "7443"
 			t.Fatalf("api_host_port DNSFallbackMap=%q want %q", topoHostPort.DNSFallbackMap, wantHostPort)
 		}
 	})
+}
+
+func TestDeriveBoolStringsFalseNoZero(t *testing.T) {
+	for _, falsy := range []string{"false", "no", "0", "OFF", " False "} {
+		t.Run("disabled_"+strings.TrimSpace(falsy), func(t *testing.T) {
+			dir := writeVars(t)
+			if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"),
+				[]byte("interdc_nebula_enabled: \""+falsy+"\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			topo, err := Load(Config{VarsDir: dir, NodeName: "node-a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if topo.AmLighthouse || len(topo.Lighthouses) != 0 || len(topo.Targets) != 0 {
+				t.Fatalf("interdc_nebula_enabled=%q unexpectedly ran derive stages: %+v", falsy, topo)
+			}
+		})
+
+		t.Run("hub_and_relay_"+strings.TrimSpace(falsy), func(t *testing.T) {
+			dir := writeVars(t)
+			nodes := fmt.Sprintf(`node-a:
+  name: a
+  ip: 10.0.1.10
+  site: s1
+  agent: false
+  hub: %q
+  nebula_am_relay: %q
+  nebula_relays:
+    - b
+node-b:
+  name: b
+  ip: 10.0.2.20
+  site: s2
+  hub: %q
+  nebula_am_relay: %q
+`, falsy, falsy, falsy, falsy)
+			if err := os.WriteFile(filepath.Join(dir, "interdc_nodes.yaml"), []byte(nodes), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			topo, err := Load(Config{VarsDir: dir, NodeName: "node-a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if topo.AmLighthouse {
+				t.Fatalf("hub=%q set AmLighthouse=true", falsy)
+			}
+			if IsController(topo.Node) {
+				t.Fatalf("agent:false + hub=%q falsely classified as controller", falsy)
+			}
+			if len(topo.Lighthouses) != 0 {
+				t.Fatalf("hub=%q populated Lighthouses=%+v", falsy, topo.Lighthouses)
+			}
+			if len(topo.DNSResolvers) != 0 {
+				t.Fatalf("hub=%q populated DNSResolvers=%+v", falsy, topo.DNSResolvers)
+			}
+			if topo.AmRelay {
+				t.Fatalf("nebula_am_relay=%q set AmRelay=true", falsy)
+			}
+			// target node-b has nebula_am_relay: falsy, so stageNebulaRelays must reject it.
+			var sawRelayReject bool
+			for _, e := range topo.Errors {
+				if strings.Contains(e, "lacks nebula_am_relay") {
+					sawRelayReject = true
+					break
+				}
+			}
+			if !sawRelayReject {
+				t.Fatalf("target with nebula_am_relay=%q was accepted as relay; errors=%v", falsy, topo.Errors)
+			}
+		})
+	}
 }

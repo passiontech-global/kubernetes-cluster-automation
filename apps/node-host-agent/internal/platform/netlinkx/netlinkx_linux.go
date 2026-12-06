@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -195,12 +196,17 @@ func routeHandle(pid int) (*netlink.Handle, error) {
 	return h, nil
 }
 
+const defaultRouteHandleTimeout = 5 * time.Second
+
 func withRouteHandle(pid int, fn func(*netlink.Handle) error) error {
 	h, err := routeHandle(pid)
 	if err != nil {
 		return err
 	}
 	defer h.Close()
+	if err := h.SetSocketTimeout(defaultRouteHandleTimeout); err != nil {
+		return fmt.Errorf("netlink set socket timeout: %w", err)
+	}
 	return fn(h)
 }
 
@@ -214,6 +220,21 @@ func Rules(pid int) ([]netlink.Rule, error) {
 		return rerr
 	})
 	return out, err
+}
+
+// RulesV4 returns the IPv4 policy routing rules of pid's netns —
+// `ip -4 rule show` parity — filtered to unix.AF_INET.
+func RulesV4(pid int) ([]netlink.Rule, error) {
+	var out []netlink.Rule
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		var rerr error
+		out, rerr = h.RuleList(netlink.FAMILY_V4)
+		return rerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return FilterIPv4Rules(out), nil
 }
 
 // LinkAddrs lists every address bound to the named link in pid's

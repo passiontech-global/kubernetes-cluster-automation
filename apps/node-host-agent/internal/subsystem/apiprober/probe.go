@@ -49,18 +49,19 @@ func (p *Prober) tcpPreflight(ctx context.Context, addr string) error {
 type failClass string
 
 const (
-	failNone    failClass = ""              // query OK
-	failToken   failClass = "token_read"    // token file unreadable — request never sent
-	failAuth    failClass = "auth"          // HTTP 401/403 — credential rejected
-	failTLS     failClass = "tls"           // handshake/x509 — trust/identity mismatch
-	failRequest failClass = "request_build" // URL/header build failed — local config
-	failTimeout failClass = "timeout"       // deadline exceeded — apiserver/network stall
-	failRefused failClass = "conn_refused"  // ECONNREFUSED despite TCP preflight
-	failConn    failClass = "conn_dropped"  // reset/aborted/EOF mid-request
-	failTransp  failClass = "transport"     // other RoundTrip error
-	failStatus  failClass = "http_status"   // non-200, non-auth response
-	failBody    failClass = "body_read"     // response body read error
-	failParse   failClass = "parse"         // bad JSON / non-numeric resourceVersion
+	failNone     failClass = ""              // query OK
+	failCanceled failClass = "canceled"      // outer ctx canceled (shutdown) — never apiserver evidence
+	failToken    failClass = "token_read"    // token file unreadable — request never sent
+	failAuth     failClass = "auth"          // HTTP 401/403 — credential rejected
+	failTLS      failClass = "tls"           // handshake/x509 — trust/identity mismatch
+	failRequest  failClass = "request_build" // URL/header build failed — local config
+	failTimeout  failClass = "timeout"       // deadline exceeded — apiserver/network stall
+	failRefused  failClass = "conn_refused"  // ECONNREFUSED despite TCP preflight
+	failConn     failClass = "conn_dropped"  // reset/aborted/EOF mid-request
+	failTransp   failClass = "transport"     // other RoundTrip error
+	failStatus   failClass = "http_status"   // non-200, non-auth response
+	failBody     failClass = "body_read"     // response body read error
+	failParse    failClass = "parse"         // bad JSON / non-numeric resourceVersion
 )
 
 // maxProbeBody is the safety bound on how much of an apiserver LIST
@@ -102,6 +103,9 @@ func failDetail(c failClass, err error) string {
 // vs reset vs TLS — instead of an undifferentiated "transport
 // failed".
 func classifyTransport(err error) failClass {
+	if errors.Is(err, context.Canceled) {
+		return failCanceled
+	}
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) ||
 		(errors.As(err, &ne) && ne.Timeout()) {
@@ -152,6 +156,9 @@ func classifyTransport(err error) failClass {
 // next probe without an agent restart — there is no startup-cached
 // credential to expire.
 func (p *Prober) listRV(ctx context.Context, addr, path string) (rv int64, fc failClass, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, failCanceled, err
+	}
 	qctx, cancel := context.WithTimeout(ctx, p.cfg.QueryTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(qctx, http.MethodGet,
@@ -184,6 +191,9 @@ func (p *Prober) listRV(ctx context.Context, addr, path string) (rv int64, fc fa
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, failCanceled, ctx.Err()
+		}
 		return 0, classifyTransport(err), err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -210,6 +220,9 @@ func (p *Prober) listRV(ctx context.Context, addr, path string) (rv int64, fc fa
 	}
 	dec := jsontext.NewDecoder(io.LimitReader(resp.Body, maxProbeBody))
 	if err := decodeListRV(dec, &list.Metadata.ResourceVersion); err != nil {
+		if ctx.Err() != nil {
+			return 0, failCanceled, ctx.Err()
+		}
 		// Check ErrUnexpectedEOF before SyntacticError: jsontext wraps
 		// truncated-stream ErrUnexpectedEOF inside *jsontext.SyntacticError,
 		// and a truncated body stream is a body-read fault, not bad syntax.
@@ -235,6 +248,9 @@ func (p *Prober) listRV(ctx context.Context, addr, path string) (rv int64, fc fa
 		return 0, failParse,
 			fmt.Errorf("non-numeric resourceVersion %q: %w",
 				list.Metadata.ResourceVersion, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, failCanceled, err
 	}
 	return rv, failNone, nil
 }

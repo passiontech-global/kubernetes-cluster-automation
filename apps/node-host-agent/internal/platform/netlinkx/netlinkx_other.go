@@ -24,6 +24,9 @@ func InNetNS(int, func() error) error { return errNotLinux }
 // Rules refuses off Linux.
 func Rules(int) ([]netlink.Rule, error) { return nil, errNotLinux }
 
+// RulesV4 refuses off Linux.
+func RulesV4(int) ([]netlink.Rule, error) { return nil, errNotLinux }
+
 // LinkAddrs refuses off Linux.
 func LinkAddrs(int, string) ([]netlink.Addr, error) { return nil, errNotLinux }
 

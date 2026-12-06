@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1561,5 +1562,58 @@ func TestGoBuildIndexFIFOAndDirDoNotBlockOrCrash(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Sweep blocked opening FIFO at go-build -a index path")
+	}
+}
+
+func TestRemoveTrashTreeGentleMixedErrorsAndCancelRace(t *testing.T) {
+	ccNoPerms(t)
+	root := t.TempDir()
+	pvc := ccPVCName("trashrace")
+	pvcPath := filepath.Join(root, pvc)
+	mkSharedCache(t, root, pvc)
+
+	trashPath := filepath.Join(pvcPath, ".trash-race")
+	// Two top-level unremovable files sort before b-big/sub so every worker
+	// deterministically writes *os.PathError to firstErr before entering
+	// b-big/sub, where cancellation writes context.Canceled concurrently.
+	ro0 := filepath.Join(trashPath, "a-ro-0")
+	ro1 := filepath.Join(trashPath, "a-ro-1")
+	ccFile(t, ro0, 16, 0)
+	ccFile(t, ro1, 16, 0)
+	bigSubDir := filepath.Join(trashPath, "b-big", "sub")
+	for i := range ccTrashYieldEvery * 4 {
+		ccFile(t, filepath.Join(bigSubDir, fmt.Sprintf("f-%04d", i)), 16, 0)
+	}
+	if err := os.Chmod(trashPath, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(trashPath, 0o755) })
+
+	pvcRoot, err := openDirRootNoSymlink(pvcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pvcRoot.Close() }()
+	trashRoot, err := openSubRootNoSymlink(pvcRoot, ".trash-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = trashRoot.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancel()
+	}()
+
+	var freed atomic.Int64
+	err = removeTrashTreeGentle(ctx, pvcRoot, trashRoot, ".trash-race", &freed)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("removeTrashTreeGentle err=%v, want context.Canceled", err)
+	}
+	for _, p := range []string{ro0, ro1} {
+		if _, serr := os.Stat(p); serr != nil {
+			t.Fatalf("expected unremovable %s to remain on disk: %v", p, serr)
+		}
 	}
 }

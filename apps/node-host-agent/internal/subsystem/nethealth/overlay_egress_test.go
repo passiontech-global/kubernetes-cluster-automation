@@ -93,7 +93,7 @@ func TestEgressNoOverlayCleanup(t *testing.T) {
 	// Nebula down → overlayUp false → full cleanup when fwmark rule + relay rule exist.
 	e.sd.Reset()
 	e.nlRules = []netlink.Rule{
-		{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
 		nlRule(1500, 100, "8.8.8.8"),
 	}
 	testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
@@ -114,9 +114,9 @@ func TestEgressNoOverlaySkipsAbsentPref1390AndStaleDeletes(t *testing.T) {
 	e.sd.Reset()
 	// Realistic kernel rule dump without fwmark 0x2000 or pref-1500 rules:
 	e.nlRules = []netlink.Rule{
-		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
-		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
-		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
 	}
 	e.n.Cycle(context.Background())
 	if e.hasDeletedRule(isFwmark2000Rule) {
@@ -372,13 +372,13 @@ func TestEgressEPERMProbeFallbackRestoresRuleOnCancelledCtx(t *testing.T) {
 func TestRuleTablesForExcludesReservedTables(t *testing.T) {
 	_, dst, _ := net.ParseCIDR("8.8.8.8/32")
 	rules := []netlink.Rule{
-		{Priority: 1500, Dst: dst, Table: 0},
-		{Priority: 1500, Dst: dst, Table: 252},
-		{Priority: 1500, Dst: dst, Table: 253},
-		{Priority: 1500, Dst: dst, Table: 254},
-		{Priority: 1500, Dst: dst, Table: 255},
-		{Priority: 1500, Dst: dst, Table: 100},
-		{Priority: 1500, Dst: dst, Table: 102},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 0},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 252},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 253},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 254},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 255},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 100},
+		{Family: unix.AF_INET, Priority: 1500, Dst: dst, Table: 102},
 	}
 	got := ruleTablesFor(rules, "8.8.8.8")
 	if len(got) != 2 || got[0] != 100 || got[1] != 102 {
@@ -403,7 +403,7 @@ func TestEgressRefusesReservedRouteTable(t *testing.T) {
 func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 	t.Run("rule_add_failure_does_not_increment_metric_or_log_action", func(t *testing.T) {
 		e := overlayEnv(t, nil)
-		e.nlRules = []netlink.Rule{{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000}}
+		e.nlRules = []netlink.Rule{{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000}}
 		e.pingOK["8.8.8.8|true"] = false
 		e.tcpOK["8.8.8.8:53"] = false
 		e.nlAddFail = func(netlinkx.Rule) error { return errCmdFail }
@@ -421,7 +421,7 @@ func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 	t.Run("rule_del_failure_does_not_increment_metric_or_log_action", func(t *testing.T) {
 		e := overlayEnv(t, nil)
 		e.nlRules = []netlink.Rule{
-			{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+			{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
 			nlRule(1500, 100, "8.8.8.8"),
 		}
 		testutil.WriteFile(t, filepath.Join(e.state, "egress-state-8.8.8.8"), "relay\n")
@@ -443,8 +443,8 @@ func TestEgressRuleMutationErrorSuppressesActionAndMetric(t *testing.T) {
 
 func TestPlanEgressCleanupAndDriftRealisticKernelDump(t *testing.T) {
 	dump := []netlink.Rule{
-		{Priority: 0, Table: unix.RT_TABLE_LOCAL},
-		{Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000},
 		nlRule(1500, 0, "8.8.8.8"),
 		nlRule(1500, 252, "8.8.8.8"),
 		nlRule(1500, 253, "8.8.8.8"),
@@ -452,8 +452,8 @@ func TestPlanEgressCleanupAndDriftRealisticKernelDump(t *testing.T) {
 		nlRule(1500, 255, "8.8.8.8"),
 		nlRule(1500, 102, "8.8.8.8"),
 		nlRule(1500, 100, "8.8.8.8"),
-		{Priority: 32766, Table: unix.RT_TABLE_MAIN},
-		{Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
 	}
 
 	cleanup := planEgressCleanup(dump, []string{"8.8.8.8"})
@@ -475,5 +475,44 @@ func TestPlanEgressCleanupAndDriftRealisticKernelDump(t *testing.T) {
 	}
 	if len(stale) != 1 || stale[0].Table != 102 {
 		t.Fatalf("planEgressDrift stale = %+v, want only table 102", stale)
+	}
+}
+
+func TestOverlayEgressMixedIPv4IPv6KernelDumpAndFwmarkFamily(t *testing.T) {
+	// Realistic mixed IPv4 + IPv6 kernel dump including kernel reserved rules
+	// (pref 0 local=255, pref 32766 main=254, pref 32767 default=253) plus an
+	// IPv6 fwmark 0x2000 rule and IPv6 pref-1500 rules.
+	e := overlayEnv(t, nil)
+	e.nlRules = []netlink.Rule{
+		{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		{Family: unix.AF_INET6, Priority: 1390, Table: unix.RT_TABLE_MAIN, Mark: 0x2000}, // IPv6 must NOT satisfy IPv4 fwmark check
+		nlRule(1500, 254, "8.8.8.8"),
+		nlRule(1500, 255, "8.8.8.8"),
+		nlRule(1500, 253, "8.8.8.8"),
+		nlRule(1500, 100, "2001:4860:4860::8888"),
+		{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	}
+
+	if hasFwmark2000Rule(e.nlRules) {
+		t.Fatal("IPv6 fwmark 0x2000 rule falsely satisfied IPv4 hasFwmark2000Rule")
+	}
+	if tables := ruleTablesFor(e.nlRules, "8.8.8.8"); len(tables) != 0 {
+		t.Fatalf("ruleTablesFor(8.8.8.8) = %v, want [] (reserved + IPv6 excluded)", tables)
+	}
+	if tables := ruleTablesFor(e.nlRules, "2001:4860:4860::8888"); len(tables) != 1 || tables[0] != 100 {
+		t.Fatalf("ruleTablesFor(v6) = %v, want [100]", tables)
+	}
+
+	e.n.Cycle(context.Background())
+	if !e.hasAddedRule(isFwmark2000Rule) {
+		t.Fatal("expected IPv4 fwmark 0x2000 rule to be added when only IPv6 fwmark 0x2000 exists")
+	}
+	for _, r := range e.nlDeleted {
+		if netlinkx.IsProtectedKernelRule(r) || netlinkx.IsReservedRouteTable(r.Table) {
+			t.Fatalf("overlay_egress deleted protected/reserved rule: %+v", r)
+		}
 	}
 }

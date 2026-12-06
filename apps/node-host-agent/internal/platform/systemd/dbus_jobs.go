@@ -110,8 +110,8 @@ func (b *dbusBackend) dbusJob(ctx context.Context, unit, method string) error {
 		return ctx.Err()
 	case <-transportDead:
 		b.dropConn(conn)
-		return fmt.Errorf("%w: systemd dbus transport lost during %s %s",
-			errDBusUnavailable, method, unit)
+		return fmt.Errorf("systemd dbus transport lost after enqueue during %s %s",
+			method, unit)
 	}
 }
 
@@ -235,10 +235,14 @@ func (b *dbusBackend) dbusDisableNow(ctx context.Context, units ...string) error
 	var stopErrs []error
 	for _, u := range norm {
 		if err := b.dbusJob(ctx, u, "stop"); err != nil {
-			if errors.Is(err, errDBusUnavailable) {
-				return err
-			}
 			if isNotFoundErr(err) {
+				continue
+			}
+			// DisableUnitFilesContext already persisted the disable; never
+			// propagate errDBusUnavailable so runVerb cannot re-issue a
+			// duplicate `systemctl disable --now` across all units.
+			if errors.Is(err, errDBusUnavailable) {
+				stopErrs = append(stopErrs, fmt.Errorf("dbus stop %s after disable: %s", u, err.Error()))
 				continue
 			}
 			stopErrs = append(stopErrs, err)

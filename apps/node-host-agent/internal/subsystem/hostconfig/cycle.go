@@ -201,7 +201,7 @@ func (c *cyc) dpkgVersionSatisfied(ctx context.Context, pkg, minVer string) bool
 	return err == nil
 }
 
-func (c *cyc) vb(name string) bool { return c.t.Vars.Bool(name) }
+func (c *cyc) vb(name string) bool { return c.t.Vars.BoolDef(name, false) }
 
 func (c *cyc) vl(name string) []any { return c.t.Vars.List(name) }
 

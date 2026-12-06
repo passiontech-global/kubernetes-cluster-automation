@@ -48,6 +48,9 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 			continue
 		}
 		v := p.probeOne(ctx, b, st, wdir, svnameByAddr)
+		if ctx.Err() != nil {
+			return 0, 0, nil, nil, true
+		}
 		statusByName[b.Name] = *b
 		if v.stale {
 			stale[b.Name] = true
@@ -73,18 +76,33 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 
 	log := logger()
 	var v probeVerdict
+	if ctx.Err() != nil {
+		return v
+	}
 
 	// TCP preflight: unreachable → HAProxy tcp-check owns the
 	// verdict; we neither count it fresh nor stale.
 	if err := p.tcpPreflight(ctx, b.Addr); err != nil {
+		if ctx.Err() != nil {
+			return v
+		}
 		log.Info("probe: unreachable — skip (haproxy health-check owns it)",
 			"backend", b.Name, "addr", b.Addr, "error", err)
 		p.probeFailures.WithLabelValues(b.Name, "tcp").Inc()
 		return v
 	}
+	if ctx.Err() != nil {
+		return v
+	}
 
 	rvCache, fcC, errC := p.listRV(ctx, b.Addr, p.cfg.CachePath)
+	if ctx.Err() != nil || fcC == failCanceled {
+		return v
+	}
 	rvNow, fcN, errN := p.listRV(ctx, b.Addr, p.cfg.LivePath)
+	if ctx.Err() != nil || fcN == failCanceled {
+		return v
+	}
 	okC, okN := fcC == failNone, fcN == failNone
 	if !okC || !okN {
 		// Split the verdict: a probe-side fault (credential

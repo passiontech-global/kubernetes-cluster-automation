@@ -261,7 +261,7 @@ func (c *Config) applyDefaults() {
 					return netlinkx.LinkExists(1, name)
 				},
 				Rules: func() ([]netlinkx.Rule, error) {
-					return netlinkx.Rules(1)
+					return netlinkx.RulesV4(1)
 				},
 				RuleAdd: func(rule netlinkx.Rule) error {
 					return netlinkx.RuleAdd(1, rule)

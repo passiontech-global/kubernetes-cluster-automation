@@ -7,11 +7,15 @@ package apiprober
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -300,10 +304,11 @@ func TestPersistDepartedBackendFilesPruned(t *testing.T) {
 }
 
 func TestPersistFlushCoversCancelledCycle(t *testing.T) {
-	// A cycle cancelled mid-loop still flushes the partial round's
-	// counters via the deferred flush — a shutdown must not drop a
-	// wedge streak one cycle from firing.
+	// A cycle cancelled mid-loop still flushes counters completed BEFORE
+	// cancellation via the deferred flush, while the backend interrupted
+	// by shutdown cancellation never counts spurious qfail/probeFailures.
 	bad := newAPIStub(t)
+	bad.setFail(true)
 	good := newAPIStub(t)
 	ha := newFakeHAProxy(t,
 		[2]string{"hub1", bad.addr()},
@@ -314,11 +319,11 @@ func TestPersistFlushCoversCancelledCycle(t *testing.T) {
 	p.cfg.WatchdogStateDir = dir
 
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel during hub1's processing: its queries then fail
-	// ctx.Canceled → transport class → apiserver-side → qfail++ —
-	// and hub2's iteration bails on the ctx.Err() check.
+	// hub1 runs to completion before cancellation (recording its real
+	// HTTP 500 failure). Cancel hits during hub2: hub2's probeOne must
+	// short-circuit without classifying/mutating/persisting failure counters.
 	p.cfg.TCPCheck = func(_ context.Context, addr string) error {
-		if addr == bad.addr() {
+		if addr == good.addr() {
 			cancel()
 		}
 		return nil
@@ -326,17 +331,80 @@ func TestPersistFlushCoversCancelledCycle(t *testing.T) {
 	p.Cycle(ctx)
 
 	if p.states["hub1"].qfail != 1 {
-		t.Fatalf("hub1 qfail=%d want 1 — cancelled cycle counted no failure",
+		t.Fatalf("hub1 qfail=%d want 1 — pre-cancel completed failure missing",
 			p.states["hub1"].qfail)
 	}
 	if got := fileContent(t, beFile(dir, "apibe-qfail-", "hub1")); got != "1\n" {
 		t.Fatalf("apibe-qfail-hub1=%q want %q — deferred flush missed the early return",
 			got, "1\n")
 	}
-	// hub2 never got a state entry — nothing persisted for it.
-	if _, err := os.Stat(beFile(dir, "apibe-prevcache-", "hub2")); !os.IsNotExist(err) {
-		t.Fatal("hub2 file written although its iteration never ran")
+	if p.states["hub2"].qfail != 0 {
+		t.Fatalf("hub2 qfail=%d want 0 on cancelled cycle", p.states["hub2"].qfail)
 	}
+	if _, err := os.Stat(beFile(dir, "apibe-qfail-", "hub2")); !os.IsNotExist(err) {
+		t.Fatal("hub2 qfail file written despite shutdown cancellation")
+	}
+}
+
+func TestCancelledCycleDoesNotMutateOrPersistFailureCounters(t *testing.T) {
+	good := newAPIStub(t)
+	ha := newFakeHAProxy(t, [2]string{"hub1", good.addr()})
+	dir := t.TempDir()
+	p := fixture(t, ha, ModeEnforce, nil)
+	p.cfg.WatchdogStateDir = dir
+
+	// Cycle 1 & 2: frozen cache step sets hasPrev=true and frozen=1 on hub1.
+	good.set(10, 20)
+	p.Cycle(context.Background())
+	good.set(10, 30)
+	p.Cycle(context.Background())
+	st := p.states["hub1"]
+	if st == nil || !st.hasPrev || st.frozen != 1 || st.qfail != 0 {
+		t.Fatalf("baseline state unexpected: %+v", st)
+	}
+
+	// Cycle 3: cancel right inside listRV RoundTrip before response arrives,
+	// even if transport returns a generic error rather than raw context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	origClient := p.client
+	p.client = &http.Client{
+		Transport: cancelRoundTripper{
+			cancel: cancel,
+			err:    errors.New("connection closed on shutdown"),
+		},
+	}
+	p.Cycle(ctx)
+	p.client = origClient
+
+	if st.qfail != 0 {
+		t.Fatalf("qfail=%d want 0 after cancelled RoundTrip", st.qfail)
+	}
+	if !st.hasPrev || st.frozen != 1 || st.prevCache != 10 {
+		t.Fatalf("existing streaks mutated on shutdown cancel: hasPrev=%v frozen=%d prevCache=%d",
+			st.hasPrev, st.frozen, st.prevCache)
+	}
+	if got := fileContent(t, beFile(dir, "apibe-frozen-", "hub1")); got != "1\n" {
+		t.Fatalf("apibe-frozen-hub1=%q want %q", got, "1\n")
+	}
+	if st.probeErr != "" {
+		t.Fatalf("probeErr=%q want empty on shutdown cancel", st.probeErr)
+	}
+	if got := promtestutil.ToFloat64(p.probeFailures.WithLabelValues("hub1", "query")); got != 0 {
+		t.Fatalf("probeFailures(query)=%v want 0", got)
+	}
+	if _, err := os.Stat(beFile(dir, "apibe-qfail-", "hub1")); !os.IsNotExist(err) {
+		t.Fatalf("apibe-qfail-hub1 unexpectedly exists or stat failed: %v", err)
+	}
+}
+
+type cancelRoundTripper struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (rt cancelRoundTripper) RoundTrip(_ *http.Request) (*http.Response, error) {
+	rt.cancel()
+	return nil, rt.err
 }
 
 func TestPersistGarbageFilesReadAsZero(t *testing.T) {

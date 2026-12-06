@@ -368,3 +368,30 @@ func TestFindVerifiedCiliumAgentPIDCapturesStartTime(t *testing.T) {
 		t.Fatal("expected non-empty startTime captured during verification")
 	}
 }
+
+func TestCNIReclaimJournalSinceUsesExplicitUTC(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	loc := time.FixedZone("UTC+7", 7*3600)
+	c.now = time.Date(2026, 12, 6, 10, 30, 0, 0, loc) // 03:30:00 UTC
+
+	var gotArgs []string
+	c.n.cfg.journalExecFn = func(_ context.Context, args ...string) (string, error) {
+		gotArgs = append([]string(nil), args...)
+		return "Reloading\ncilium_host: Lost carrier\n", nil
+	}
+
+	ev := c.n.detectNetworkdReload(context.Background())
+	if !ev {
+		t.Fatal("expected detectNetworkdReload to match fixture output")
+	}
+	wantSince := "2026-12-06 03:20:00 UTC"
+	for i := 0; i+1 < len(gotArgs); i++ {
+		if gotArgs[i] == "--since" {
+			if gotArgs[i+1] != wantSince {
+				t.Fatalf("--since = %q, want %q (args=%v)", gotArgs[i+1], wantSince, gotArgs)
+			}
+			return
+		}
+	}
+	t.Fatalf("--since flag missing in journalctl args: %v", gotArgs)
+}

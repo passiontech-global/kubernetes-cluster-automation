@@ -440,8 +440,8 @@ func TestDirectTCPSkipsPresentRules(t *testing.T) {
 	e := directTCPEnv(t)
 	e.n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return []netlink.Rule{
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
 		}, nil
 	}
 	e.n.cfg.NebulaDirectTCPPorts = []int{22, 6443}
@@ -492,11 +492,11 @@ func TestDirectTCPRejectsMismatchedProtoTableAndOppositePort(t *testing.T) {
 	e.n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return []netlink.Rule{
 			// Wrong IPProto (UDP instead of TCP)
-			{Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
 			// Wrong Table (100 instead of main/254)
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: 100, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: 100, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
 			// Opposite port set (Sport != nil on Dport rule)
-			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}, Sport: &netlink.RulePortRange{Start: 9999, End: 9999}},
+			{Family: unix.AF_INET, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}, Sport: &netlink.RulePortRange{Start: 9999, End: 9999}},
 		}, nil
 	}
 	e.n.cfg.NebulaDirectTCPPorts = []int{22}

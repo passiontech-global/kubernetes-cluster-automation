@@ -49,13 +49,10 @@ func (r *Runner) Name() string { return "concourse-cache" }
 // Run starts the background .trash-* cleaner goroutine and blocks on
 // the periodic shared-cache prune loop until ctx is cancelled.
 func (r *Runner) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		r.pruner.runTrashLoop(ctx, r.openebsRoot)
-	}()
-	defer wg.Wait()
+	stopTrash := cycle.Spawn(ctx, "concourse-cache-trash", func(cctx context.Context) {
+		r.pruner.runTrashLoop(cctx, r.openebsRoot)
+	})
+	defer stopTrash()
 
 	cycle.Every("concourse-cache", r.interval, func(cctx context.Context) {
 		if err := r.pruner.Sweep(cctx, r.openebsRoot); err != nil {
@@ -240,7 +237,7 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 		close(ch)
 
 		var wg sync.WaitGroup
-		var firstErr atomic.Value
+		var firstErr atomic.Pointer[error]
 		workers := min(ccTrashWorkers, len(work))
 		for range workers {
 			wg.Add(1)
@@ -252,7 +249,8 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 						return
 					}
 					if err := removeSubtreeGentleRoot(ctx, trashRoot, rel, freed, &removedCount); err != nil {
-						firstErr.CompareAndSwap(nil, err)
+						errCopy := err
+						firstErr.CompareAndSwap(nil, &errCopy)
 					}
 				}
 			}()
@@ -261,8 +259,8 @@ func removeTrashTreeGentle(ctx context.Context, pvcRoot, trashRoot *os.Root, tra
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if v := firstErr.Load(); v != nil {
-			return v.(error)
+		if ep := firstErr.Load(); ep != nil {
+			return *ep
 		}
 	}
 	return removeTreeRoot(pvcRoot, trashName)

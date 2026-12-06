@@ -218,7 +218,7 @@ func IsController(om *jinja.OMap) bool {
 			if b {
 				return false
 			}
-			return om.Bool("hub")
+			return om.BoolDef("hub", false)
 		}
 	}
 	return false
@@ -266,7 +266,7 @@ func stageDNS(t *Topology, c *deriveCtx) {
 				return
 			}
 			mk, hasMk := t.Markers[nodeNameOf(om)]
-			if om.Bool("hub") && hasMk && mk != "" {
+			if om.BoolDef("hub", false) && hasMk && mk != "" {
 				resolvers = append(resolvers, mk)
 			}
 			if IsController(om) {
@@ -377,7 +377,7 @@ func stageLighthouses(t *Topology, c *deriveCtx) {
 	lhMap := map[string]Lighthouse{}
 	t.walkNodes(func(_ string, om *jinja.OMap) {
 		nm := nodeNameOf(om)
-		if om.Bool("hub") && nm != "" {
+		if om.BoolDef("hub", false) && nm != "" {
 			if mk, ok := t.Markers[nm]; ok {
 				lhMap[nm] = Lighthouse{Name: nm, Marker: mk, IP: om.Str("ip")}
 				lhNames = append(lhNames, nm)
@@ -398,7 +398,7 @@ func stageLighthouses(t *Topology, c *deriveCtx) {
 // and a listed node without am_relay would reject relay requests —
 // both are registry errors, not silent skips.
 func stageNebulaRelays(t *Topology, c *deriveCtx) {
-	t.AmRelay = t.Node.Bool("nebula_am_relay")
+	t.AmRelay = t.Node.BoolDef("nebula_am_relay", false)
 	byName := map[string]*jinja.OMap{}
 	t.walkNodes(func(_ string, om *jinja.OMap) {
 		if nm := nodeNameOf(om); nm != "" {
@@ -429,7 +429,7 @@ func stageNebulaRelays(t *Topology, c *deriveCtx) {
 			case !ok:
 				bad("node %q (mesh %q): nebula_relays entry %q not in registry",
 					t.NodeKey, c.self, name)
-			case !target.Bool("nebula_am_relay"):
+			case !target.BoolDef("nebula_am_relay", false):
 				bad("node %q (mesh %q): nebula_relays entry %q lacks nebula_am_relay — it would reject relay requests",
 					t.NodeKey, c.self, name)
 			default:

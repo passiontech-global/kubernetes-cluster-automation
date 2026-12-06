@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -1566,6 +1568,11 @@ func TestSameTCPRuleChecksTable(t *testing.T) {
 	if sameTCPRule(a, b) {
 		t.Fatal("TCP bypass rules with different tables falsely matched")
 	}
+	c := a
+	c.Family = unix.AF_INET6
+	if sameTCPRule(a, c) {
+		t.Fatal("TCP bypass rules with different address families falsely matched")
+	}
 }
 
 // TestGroupNebulaRefusesReservedTablesAndShellMetachars verifies C4:
@@ -1921,6 +1928,277 @@ func TestNebulaRoutingNetlinkRulesErrorIsFailClosed(t *testing.T) {
 	for _, ru := range st.deleted {
 		if netlinkx.IsReservedRouteTable(ru.Table) || ru.Priority == 0 || ru.Priority == 32766 || ru.Priority == 32767 {
 			t.Fatalf("touched reserved rule/table on nl.Rules() error: %+v", ru)
+		}
+	}
+}
+
+type nebulaStageTestRunner struct {
+	onRun func(ctx context.Context, name string, args ...string) (string, error)
+}
+
+func (n *nebulaStageTestRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	return n.onRun(ctx, name, args...)
+}
+
+func TestNebulaStageCertsBeforeTestFailurePreservesLiveFilesAndCleansTemp(t *testing.T) {
+	varsDir := writeVarsDir(t, "interdc_nebula_version: \"\"\n")
+	certsDir := t.TempDir()
+	hostRoot := t.TempDir()
+
+	// Discover mesh name & net from topology cleanly before converging.
+	probeR, err := New(Config{
+		NodeName:       "node-b",
+		HostRoot:       hostRoot,
+		VarsDir:        varsDir,
+		NebulaCertsDir: certsDir,
+		Runner:         newScripted(nil, nil),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeC := loadCyc(t, probeR, varsDir, "node-b")
+	net := probeC.t.Vars.Str("interdc_nebula_net")
+	meshName := probeC.t.MeshName
+	if net == "" || meshName == "" {
+		t.Fatalf("unexpected topology net=%q mesh=%q", net, meshName)
+	}
+
+	if err := os.MkdirAll(filepath.Join(hostRoot, "dev", "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", filepath.Join(hostRoot, "dev", "net", "tun")); err != nil {
+		t.Fatal(err)
+	}
+	nebDir := filepath.Join(hostRoot, "etc", "nebula", net)
+	if err := os.MkdirAll(nebDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	liveCA := filepath.Join(nebDir, "ca.crt")
+	liveHost := filepath.Join(nebDir, "host.crt")
+	liveCfg := filepath.Join(nebDir, "config.yaml")
+	if err := os.WriteFile(filepath.Join(nebDir, "host.key"), []byte("EXISTING-KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveCA, []byte("OLD-CA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveHost, []byte("OLD-HOST\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveCfg, []byte("OLD-CONFIG\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(certsDir, "nebula-ca.crt"), []byte("NEW-CA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certsDir, "nebula-"+meshName+".crt"), []byte("NEW-HOST\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	failTest := true
+	var testCalls int
+	var systemctlCalls []string
+	runner := &nebulaStageTestRunner{
+		onRun: func(_ context.Context, name string, args ...string) (string, error) {
+			if name == "nebula" && len(args) >= 3 && args[0] == "-config" && args[2] == "-test" {
+				testCalls++
+				stagedCfgBytes, rerr := os.ReadFile(filepath.Join(hostRoot, args[1]))
+				if rerr != nil {
+					t.Fatalf("staged config %q unreadable during -test: %v", args[1], rerr)
+				}
+				cfgStr := string(stagedCfgBytes)
+
+				// Extract staged ca/cert paths and confirm live files are still OLD-* during -test.
+				var stagedCAPath, stagedHostPath string
+				for line := range strings.SplitSeq(cfgStr, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if p, ok := strings.CutPrefix(trimmed, "ca: "); ok {
+						stagedCAPath = strings.TrimSpace(p)
+					}
+					if p, ok := strings.CutPrefix(trimmed, "cert: "); ok {
+						stagedHostPath = strings.TrimSpace(p)
+					}
+				}
+				if !strings.Contains(stagedCAPath, ".ca.crt.tmp-") {
+					t.Fatalf("staged config pki.ca = %q, want temp staged path", stagedCAPath)
+				}
+				if !strings.Contains(stagedHostPath, ".host.crt.tmp-") {
+					t.Fatalf("staged config pki.cert = %q, want temp staged path", stagedHostPath)
+				}
+				if b, err := os.ReadFile(filepath.Join(hostRoot, stagedCAPath)); err != nil || string(b) != "NEW-CA\n" {
+					t.Fatalf("staged CA = (%q, %v), want NEW-CA", string(b), err)
+				}
+				if b, err := os.ReadFile(filepath.Join(hostRoot, stagedHostPath)); err != nil || string(b) != "NEW-HOST\n" {
+					t.Fatalf("staged host cert = (%q, %v), want NEW-HOST", string(b), err)
+				}
+				if b, _ := os.ReadFile(liveCA); string(b) != "OLD-CA\n" {
+					t.Fatalf("live ca.crt modified before -test passed: %q", string(b))
+				}
+				if b, _ := os.ReadFile(liveHost); string(b) != "OLD-HOST\n" {
+					t.Fatalf("live host.crt modified before -test passed: %q", string(b))
+				}
+				if b, _ := os.ReadFile(liveCfg); string(b) != "OLD-CONFIG\n" {
+					t.Fatalf("live config.yaml modified before -test passed: %q", string(b))
+				}
+				if failTest {
+					return "bad cert", errors.New("exit status 1")
+				}
+				return "", nil
+			}
+			if name == "systemctl" {
+				systemctlCalls = append(systemctlCalls, strings.Join(args, " "))
+				return "inactive", nil
+			}
+			return "", nil
+		},
+	}
+
+	nl, _ := newFakeNebulaNetlink()
+	r, err := New(Config{
+		NodeName:           "node-b",
+		HostRoot:           hostRoot,
+		VarsDir:            varsDir,
+		NebulaCertsDir:     certsDir,
+		WatchdogScriptsDir: t.TempDir(),
+		Runner:             runner,
+		NebulaNetlink:      nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: nebula -test fails -> live ca.crt, host.crt, config.yaml unchanged; zero temp leftovers.
+	c1 := loadCyc(t, r, varsDir, "node-b")
+	c1.groupNebula()
+	if testCalls != 1 {
+		t.Fatalf("testCalls = %d, want 1", testCalls)
+	}
+	if c1.errs == 0 {
+		t.Fatal("expected c.errs > 0 after failed nebula -test")
+	}
+	if len(systemctlCalls) != 0 {
+		t.Fatalf("systemctl must not run after failed -test: %v", systemctlCalls)
+	}
+	for path, want := range map[string]string{liveCA: "OLD-CA\n", liveHost: "OLD-HOST\n", liveCfg: "OLD-CONFIG\n"} {
+		if b, _ := os.ReadFile(path); string(b) != want {
+			t.Fatalf("%s = %q, want %q preserved after failed -test", path, string(b), want)
+		}
+	}
+	if tmps, _ := filepath.Glob(filepath.Join(nebDir, ".*.tmp-*")); len(tmps) != 0 {
+		t.Fatalf("temp files leaked after failed -test: %v", tmps)
+	}
+
+	// Run 2: nebula -test passes -> live ca.crt, host.crt, config.yaml promoted atomically cleanly.
+	failTest = false
+	c2 := loadCyc(t, r, varsDir, "node-b")
+	c2.groupNebula()
+	if testCalls != 2 {
+		t.Fatalf("testCalls = %d, want 2", testCalls)
+	}
+	if b, _ := os.ReadFile(liveCA); string(b) != "NEW-CA\n" {
+		t.Fatalf("live ca.crt = %q, want NEW-CA", string(b))
+	}
+	if b, _ := os.ReadFile(liveHost); string(b) != "NEW-HOST\n" {
+		t.Fatalf("live host.crt = %q, want NEW-HOST", string(b))
+	}
+	if b, _ := os.ReadFile(liveCfg); !strings.Contains(string(b), "ca: /etc/nebula/"+net+"/ca.crt") ||
+		!strings.Contains(string(b), "cert: /etc/nebula/"+net+"/host.crt") {
+		t.Fatalf("promoted live config.yaml missing live cert paths:\n%s", string(b))
+	}
+	if tmps, _ := filepath.Glob(filepath.Join(nebDir, ".*.tmp-*")); len(tmps) != 0 {
+		t.Fatalf("temp files leaked after promotion: %v", tmps)
+	}
+}
+
+func TestNebulaRoutingIgnoresIPv6RulesOnMixedKernelDump(t *testing.T) {
+	varsNeb := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	_, mbNet, _ := net.ParseCIDR("172.29.0.0/24")
+	_, tgtNet, _ := net.ParseCIDR("10.0.2.20/32")
+
+	// Realistic mixed IPv4 + IPv6 kernel rule dump including reserved tables
+	// (0=local:255, 32766=main:254, 32767=default:253) plus IPv6 rules matching
+	// Nebula's priorities (1400, 1490, 1499, 1500) that must NOT mask IPv4 rules.
+	nl, st := newFakeNebulaNetlink(
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1400, Mark: 0x1000, Table: unix.RT_TABLE_MAIN},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1490, Dst: mbNet, Table: 101},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: netlinkx.NewRulePortRange(22, 22)},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: netlinkx.NewRulePortRange(22, 22)},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1500, Dst: tgtNet, Table: 100},
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	)
+	r, err := New(Config{
+		NodeName:       "node-b",
+		HostRoot:       t.TempDir(),
+		VarsDir:        varsNeb,
+		NebulaCertsDir: t.TempDir(),
+		Runner:         sr,
+		NebulaNetlink:  nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, varsNeb, "node-b")
+	c.nebulaRouting()
+
+	var saw1400, saw1490, saw1499, saw1500 int
+	for _, ru := range st.added {
+		if ru.Family != unix.AF_INET {
+			t.Fatalf("added non-AF_INET rule: %+v", ru)
+		}
+		if netlinkx.IsProtectedKernelRule(ru) {
+			t.Fatalf("added protected kernel rule: %+v", ru)
+		}
+		switch ru.Priority {
+		case 1400:
+			saw1400++
+		case 1490:
+			saw1490++
+		case 1499:
+			saw1499++
+		case 1500:
+			saw1500++
+		}
+	}
+	if saw1400 != 1 || saw1490 != 1 || saw1499 == 0 || saw1500 == 0 {
+		t.Fatalf("expected IPv4 rules added despite IPv6 lookalikes; got 1400=%d 1490=%d 1499=%d 1500=%d added=%+v",
+			saw1400, saw1490, saw1499, saw1500, st.added)
+	}
+	for _, ru := range st.deleted {
+		if ru.Family != unix.AF_INET || netlinkx.IsProtectedKernelRule(ru) {
+			t.Fatalf("deleted non-AF_INET or protected rule: %+v", ru)
+		}
+	}
+
+	// Verify tinc rollback & disable sweep ignore IPv6 pref-1500 rules and never touch reserved tables.
+	varsTinc := writeVarsDir(t, "interdc_overlay_default: tinc\n")
+	nlSweep, stSweep := newFakeNebulaNetlink(
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 0, Table: unix.RT_TABLE_LOCAL},
+		netlinkx.Rule{Family: unix.AF_INET6, Priority: 1500, Dst: tgtNet, Table: 100},
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 32766, Table: unix.RT_TABLE_MAIN},
+		netlinkx.Rule{Family: unix.AF_INET, Priority: 32767, Table: unix.RT_TABLE_DEFAULT},
+	)
+	rSweep, err := New(Config{
+		NodeName:       "node-b",
+		HostRoot:       t.TempDir(),
+		VarsDir:        varsTinc,
+		NebulaCertsDir: t.TempDir(),
+		Runner:         newScripted(nil, nil),
+		NebulaNetlink:  nlSweep,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cSweep := loadCyc(t, rSweep, varsTinc, "node-b")
+	cSweep.sweepDisabledNebulaNetlink("100", "101", "172.29.0")
+	for _, ru := range stSweep.deleted {
+		if ru.Priority == 1500 || netlinkx.IsProtectedKernelRule(ru) || netlinkx.IsReservedRouteTable(ru.Table) {
+			t.Fatalf("sweepDisabledNebulaNetlink deleted IPv6 pref-1500 or reserved rule: %+v", ru)
 		}
 	}
 }
