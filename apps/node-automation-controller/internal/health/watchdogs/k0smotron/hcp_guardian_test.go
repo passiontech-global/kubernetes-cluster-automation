@@ -937,3 +937,117 @@ func TestBug16HCPProbeClosesIdleConnectionsOnSecretRotationAndPrune(t *testing.T
 		t.Fatalf("pruneClients CloseIdleConnections count = %d, want 1", trPrune.closed.Load())
 	}
 }
+
+func TestHCPGuardianRemoteMachineForbiddenContinuesKCPAudit(t *testing.T) {
+	const ns = "kmc-rm403"
+	const cluster = "cl-rm403"
+	clusterKey := ns + "/" + cluster
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "rm-1", reasonRemoteMachineStall)
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, cluster, reasonKCPNotReady)
+	testutil.CleanupMetric(t, hcpUnhealthyGauge, clusterKey, "kmc-"+cluster+"-0", reasonOOMKilled)
+
+	base := time.Date(2026, 12, 5, 6, 0, 0, 0, time.UTC)
+	kcp := makeKCP(ns, cluster, cluster, false, "")
+	rm := makeRemoteMachine(ns, "rm-1", cluster, false)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "kmc-" + cluster + "-0",
+			Labels:    map[string]string{"cluster.x-k8s.io/cluster-name": cluster},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+
+	dyn := testutil.NewDynWithCRDs(kcp, rm)
+	var denyRM atomic.Bool
+	dyn.PrependReactor("list", "remotemachines", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyRM.Load() {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "remotemachines"},
+				"", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
+	d := probetest.NewDeps(cs, dyn)
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	// Sweep 1 + 2: KCP and RemoteMachine stall past stallMinAge and emit their respective gauges.
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	probetest.FreezeNow(d, base.Add(20*time.Minute))
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatalf("expected initial failure on stalled KCP + stalled RM, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "rm-1", "reason": reasonRemoteMachineStall,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected RemoteMachine stalled gauge=1 before 403, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": cluster, "reason": reasonKCPNotReady,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected KCP kcp_not_ready gauge=1 before 403, got %v", m)
+	}
+
+	// Sweep 3: RemoteMachine returns 403 while KCP recovers -> RM gauge is carried ONLY
+	// for reasonRemoteMachineStall, while KCP audit still ran and pruned kcp_not_ready!
+	denyRM.Store(true)
+	kcpReadyObj := makeKCP(ns, cluster, cluster, true, "")
+	if _, err := dyn.Resource(k8smeta.GVRK0smotronControlPlane).Namespace(ns).Update(t.Context(), kcpReadyObj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(25*time.Minute))
+	res = probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("carried RemoteMachine stall should stay failing without Infra error, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "rm-1", "reason": reasonRemoteMachineStall,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected RemoteMachine stalled gauge carried during 403, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": cluster, "reason": reasonKCPNotReady,
+	}); m != nil {
+		t.Fatalf("recovered KCP kcp_not_ready gauge must be pruned even when RemoteMachine returns 403, got %v", m)
+	}
+
+	// Sweep 4: KCP pod suffers OOMKilled while RemoteMachine still returns 403 -> pod/OOM audit STILL detects it!
+	podOOM := pod.DeepCopy()
+	podOOM.Status.Conditions[0].Status = corev1.ConditionFalse
+	podOOM.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "apiserver",
+		Ready: false,
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{
+				Reason:     "OOMKilled",
+				FinishedAt: metav1.NewTime(base.Add(28 * time.Minute)),
+			},
+		},
+	}}
+	if _, err := cs.CoreV1().Pods(ns).UpdateStatus(t.Context(), podOOM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probetest.FreezeNow(d, base.Add(30*time.Minute))
+	res = probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatal("expected KCP pod OOM failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": "kmc-" + cluster + "-0", "reason": reasonOOMKilled,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected KCP pod oom_killed=1 emitted even when RemoteMachine returns 403, got %v", m)
+	}
+}

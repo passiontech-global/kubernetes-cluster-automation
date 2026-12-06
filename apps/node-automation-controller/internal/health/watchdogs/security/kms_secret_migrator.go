@@ -122,13 +122,17 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 	var progressRep, pendingRep, summaryRep probefw.SweepReport
 
 	nsTargets := map[string]string{}
+	nsForbidden := false
 	if nss, err := c.AllNamespaces(ctx); err == nil {
 		for i := range nss {
 			if tk := strings.TrimSpace(kube.EffectiveAnno(ctx, &nss[i], kube.AnnoKMSKeyGeneration)); tk != "" {
 				nsTargets[nss[i].Name] = tk
 			}
 		}
-	} else if !apierrors.IsForbidden(err) {
+	} else if apierrors.IsForbidden(err) {
+		nsForbidden = true
+		log.V(1).Info("kms-secret-migrator namespace list skipped (403)", "error", err)
+	} else {
 		progressRep.CarryLedgerTo(&c.progressEmit, "namespace list error", &summaryRep, nil)
 		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list error", &summaryRep, nil)
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
@@ -137,6 +141,13 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 	}
 
 	if c.targetKeyID == "" && len(nsTargets) == 0 {
+		if nsForbidden {
+			progressRep.CarryLedgerTo(&c.progressEmit, "namespace list forbidden (403)", &summaryRep, nil)
+			pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, nil)
+			progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
+			pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
+			return summaryRep.Verdict("kms secret migration pending: ", ", ")
+		}
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
 		return probefw.Result{Pass: true}
@@ -220,9 +231,20 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		progressRep.Set(kmsMigProgressGauge, ratio, tk, []string{tk})
 	}
 
+	if nsForbidden {
+		progressRep.CarryLedgerTo(&c.progressEmit, "namespace list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] != c.targetKeyID
+		})
+		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] != c.targetKeyID
+		})
+	}
 	if len(pending) == 0 {
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
 		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
+		if nsForbidden {
+			return summaryRep.Verdict("kms secret migration pending: ", ", ")
+		}
 		return probefw.Result{Pass: true}
 	}
 

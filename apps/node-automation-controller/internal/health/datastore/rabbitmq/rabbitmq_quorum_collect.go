@@ -11,6 +11,7 @@ import (
 	"context"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -31,6 +32,8 @@ type rabbitCensus struct {
 	members    []*corev1.Pod
 	unlabeled  []*corev1.Pod
 	downscaled map[string]bool
+	stsByKey   map[string]*appsv1.StatefulSet // "ns/stsName" -> owning StatefulSet
+	stsErr     error
 }
 
 // collectRabbitCensus lists the pods and the RabbitmqCluster CRs,
@@ -52,11 +55,21 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 		log.Info("WARN: list rabbitmqclusters failed — downscaler awareness off",
 			"error", err)
 	}
+	stss, stsErr := d.AllStatefulSets(ctx)
+	if stsErr != nil {
+		log.Info("WARN: list statefulsets failed — rabbitmq quorum-safe heal blocked",
+			"error", stsErr)
+	}
 	c := &rabbitCensus{
 		byName:     map[string]*corev1.Pod{},
 		byPodName:  map[string]*corev1.Pod{},
 		ambiguous:  map[string]bool{},
 		downscaled: downscaled,
+		stsByKey:   map[string]*appsv1.StatefulSet{},
+		stsErr:     stsErr,
+	}
+	for i := range stss {
+		c.stsByKey[stss[i].Namespace+"/"+stss[i].Name] = &stss[i]
 	}
 	for i := range pods {
 		pod := &pods[i]

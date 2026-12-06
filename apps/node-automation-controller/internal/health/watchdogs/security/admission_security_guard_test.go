@@ -756,3 +756,39 @@ func TestAdmissionSecurityGuardPriorityClassNamespaceListErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestAdmissionSecurityGuardRoleRefKindRequired(t *testing.T) {
+	anonymousRBACBindingGauge.Reset()
+	t.Cleanup(anonymousRBACBindingGauge.Reset)
+
+	// RoleBinding referencing a namespaced Role named "system:discovery" (which matches
+	// an allowlisted ClusterRole name) must STILL be flagged because RoleRef.Kind != "ClusterRole".
+	rbSameNameRole := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "shadow-discovery-role"},
+		RoleRef:    rbacv1.RoleRef{Kind: "Role", Name: "system:discovery"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:anonymous"}},
+	}
+	// RoleBinding explicitly referencing ClusterRole "system:discovery" IS allowlisted.
+	rbClusterRoleAllow := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ok-discovery-clusterrole"},
+		RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "system:discovery"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:anonymous"}},
+	}
+
+	cs := fake.NewSimpleClientset(rbSameNameRole, rbClusterRoleAllow)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+	res := probetest.Drive(t, t.Context(), p, NewAdmissionSecurityGuardCheck(p))
+	if res.Pass {
+		t.Fatal("RoleBinding referencing Role named system:discovery (Kind=Role) must FAIL")
+	}
+	if m := probetest.FindMetric(t, "node_automation_anonymous_rbac_binding", map[string]string{
+		"kind": "RoleBinding", "namespace": "prod", "binding": "shadow-discovery-role", "role": "system:discovery",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected shadow RoleBinding gauge=1, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_anonymous_rbac_binding", map[string]string{
+		"kind": "RoleBinding", "namespace": "prod", "binding": "ok-discovery-clusterrole", "role": "system:discovery",
+	}); m != nil {
+		t.Fatalf("ClusterRole allowlist entry must still allow RoleBinding referencing ClusterRole, got %v", m)
+	}
+}

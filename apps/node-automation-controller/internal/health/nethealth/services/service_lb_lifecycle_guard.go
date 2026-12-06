@@ -223,8 +223,13 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 				})
 			}
 		}
-	case apierrors.IsForbidden(ingErr) || kube.IsCRDAbsent(ingErr):
-		log.V(1).Info("Ingress list skipped", "error", ingErr)
+	case apierrors.IsForbidden(ingErr):
+		log.V(1).Info("Ingress list skipped (403)", "error", ingErr)
+		rep.CarryLedgerTo(&c.emitted, "ingress list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] == "Ingress"
+		})
+	case kube.IsCRDAbsent(ingErr):
+		log.V(1).Info("Ingress CRD absent — skipped", "error", ingErr)
 	default:
 		return probefw.Result{Infra: fmt.Errorf("list ingresses: %w", ingErr)}
 	}

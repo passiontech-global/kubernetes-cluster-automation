@@ -313,7 +313,8 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 			},
 			Reason:            dsWedgeEventValkeyWedged,
 			Note:              fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
-			ReportingInstance: c.Name,
+			ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+			Now:               now,
 		})
 	}
 }

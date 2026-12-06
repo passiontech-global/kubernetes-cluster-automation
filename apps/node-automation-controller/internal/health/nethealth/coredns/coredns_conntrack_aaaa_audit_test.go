@@ -14,10 +14,13 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -285,6 +288,33 @@ func TestCoreDNSConntrackAAAARaceAudit(t *testing.T) {
 			"namespace": "prod", "kind": "Deployment", "name": "api-circuit",
 		}); !ok || v != 1 {
 			t.Fatalf("sweep 2 (CircuitOpen): expected active conntrack_aaaa_posture_risk gauge preserved at 1, got (%v, %v)", v, ok)
+		}
+	})
+
+	t.Run("single-kind 403 on Deployments carries Deployment series without dropping active gauge", func(t *testing.T) {
+		coreDNSConntrackAAAARiskGauge.Reset()
+		t.Cleanup(coreDNSConntrackAAAARiskGauge.Reset)
+
+		depBad := makeDNSWorkloadDeploy("prod", "web-403", 3, nil, "", false)
+		d := conntrackAAAADeps(t, 1.5, depBad)
+		probetest.FreezeNow(d, base)
+		chk := NewCoreDNSForwardSaturationCheck(d)
+		if res1 := probetest.Drive(t, t.Context(), d, chk); res1.Pass {
+			t.Fatal("sweep 1 expected FAIL")
+		}
+
+		// Return 403 only on deployments list (statefulsets still succeeds cleanly).
+		d.CS.(*fake.Clientset).PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "", errors.New("forbidden"))
+		})
+		res2 := probetest.Drive(t, t.Context(), d, chk)
+		if res2.Pass || res2.Infra != nil {
+			t.Fatalf("sweep 2 expected carried fail without Infra error, got %+v", res2)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_conntrack_aaaa_posture_risk", map[string]string{
+			"namespace": "prod", "kind": "Deployment", "name": "web-403",
+		}); !ok || v != 1 {
+			t.Fatalf("single-family 403 on deployments must preserve Deployment gauge=1, got (%v, %v)", v, ok)
 		}
 	})
 }

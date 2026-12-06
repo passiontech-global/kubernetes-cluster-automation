@@ -399,6 +399,7 @@ func (s *walGuardSweep) processPromXIDWraparound(ctx context.Context, res probef
 			Reason:            pgXIDEventReason,
 			Note:              fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
 			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
+			Now:               s.now,
 		})
 	}
 }
@@ -443,6 +444,7 @@ func (s *walGuardSweep) processPromIdleInTransaction(ctx context.Context, res pr
 			Reason:            pgIdleInTxEventReason,
 			Note:              fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
 			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
+			Now:               s.now,
 		})
 	}
 }

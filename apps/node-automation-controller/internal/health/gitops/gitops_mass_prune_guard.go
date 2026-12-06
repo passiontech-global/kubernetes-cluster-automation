@@ -15,6 +15,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"fmt"
@@ -288,7 +289,8 @@ func (c *gitopsMassPruneGuardCheck) emitAnomalyEvent(
 		Note: fmt.Sprintf(
 			"GitOps mass-prune detected on %s %s/%s: tracked inventory dropped from %d to %d (>%d%%)",
 			kind, ns, name, prev, curr, gitopsMassPruneDropPercent),
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(c.Name, CheckNameGitOpsMassPruneGuard),
+		Now:               now,
 	})
 }
 
@@ -556,6 +558,7 @@ func (c *gitopsMassPruneGuardCheck) emitAppSetEvent(
 		},
 		Reason:            gitopsMassPruneEventReason,
 		Note:              note,
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(c.Name, CheckNameGitOpsMassPruneGuard),
+		Now:               now,
 	})
 }

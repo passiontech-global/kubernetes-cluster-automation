@@ -51,6 +51,7 @@ const (
 	gatekeeperHealEnv          = "NODE_AUTOMATION_GATEKEEPER_HEAL_ENABLED"
 	gatekeeperTemplateMinAge   = 15 * time.Minute
 	gatekeeperAuditMaxStale    = 2 * time.Hour
+	gatekeeperOOMWindow        = 30 * time.Minute
 	gatekeeperEventCooldown    = 30 * time.Minute
 	gatekeeperHealCooldown     = time.Hour
 	gatekeeperMaxEventsSweep   = 20
@@ -86,6 +87,7 @@ type gatekeeperHealthCheck struct {
 	firstSeen     state.FirstSeenLedger
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
+	oomBaselines  map[string]*probefw.ContainerTerminationBaseline
 }
 
 // NewGatekeeperHealthGuardCheck constructs the gatekeeper-health-guard check,
@@ -179,6 +181,10 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 			return len(lv) >= 4 && (lv[3] == gatekeeperReasonCtrlCrashLoop || lv[3] == gatekeeperReasonCtrlOOMLoop || lv[3] == gatekeeperReasonAuditStale)
 		})
 	} else {
+		if p.oomBaselines == nil {
+			p.oomBaselines = map[string]*probefw.ContainerTerminationBaseline{}
+		}
+		liveOOMKeys := map[string]bool{}
 		for i := range pods {
 			pod := &pods[i]
 			if pod.DeletionTimestamp != nil {
@@ -187,7 +193,7 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 			switch {
 			case isGatekeeperControllerPod(pod):
 				ctrlPods = append(ctrlPods, pod)
-				if reason, desc := gatekeeperPodLoopReason(pod); reason != "" {
+				if reason, desc := p.podLoopReason(pod, now, liveOOMKeys); reason != "" {
 					crashCtrlPods = append(crashCtrlPods, pod)
 					findings = append(findings, gatekeeperFinding{
 						apiVersion: "v1",
@@ -206,6 +212,7 @@ func (p *gatekeeperHealthCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 		}
+		probefw.PruneTerminationBaselines(p.oomBaselines, liveOOMKeys)
 	}
 
 	auditStale := false
@@ -403,12 +410,21 @@ func isGatekeeperAuditPod(pod *corev1.Pod) bool {
 	return pod.Labels["gatekeeper.sh/system"] == "yes" && pod.Labels["control-plane"] == "audit-controller"
 }
 
-func gatekeeperPodLoopReason(pod *corev1.Pod) (reason, desc string) {
+func (p *gatekeeperHealthCheck) podLoopReason(pod *corev1.Pod, now time.Time, liveOOMKeys map[string]bool) (reason, desc string) {
 	checkStatus := func(cs corev1.ContainerStatus) (string, string) {
-		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+		bKey := string(pod.UID) + "/" + cs.Name
+		if pod.UID == "" {
+			bKey = pod.Namespace + "/" + pod.Name + "/" + cs.Name
+		}
+		liveOOMKeys[bKey] = true
+		oomHits := probefw.RecentContainerTerminations(p.oomBaselines, pod, cs, bKey, now, probefw.TerminationWindowOpts{
+			Window: gatekeeperOOMWindow,
+			Reason: "OOMKilled",
+		})
+		if !cs.Ready && oomHits > 0 {
 			return gatekeeperReasonCtrlOOMLoop, fmt.Sprintf("container %s OOMKilled (restarts=%d)", cs.Name, cs.RestartCount)
 		}
-		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
+		if !cs.Ready && cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
 			return gatekeeperReasonCtrlOOMLoop, fmt.Sprintf("container %s OOMKilled", cs.Name)
 		}
 		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {

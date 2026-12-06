@@ -22,6 +22,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -415,7 +416,8 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 			Name:       name,
 			UID:        hpa.UID,
 		},
-		ReportingInstance: p.Name,
+		ReportingInstance: cmp.Or(p.Name, CheckNameHPAScalingGuard),
+		Now:               now,
 	})
 	return true
 }

@@ -40,6 +40,7 @@ func (c *kafkaConnGuardCheck) emitWarning(ctx context.Context, log logr.Logger, 
 		Reason:            kafkaConnEventReason,
 		Note:              f.detail,
 		ReportingInstance: cmp.Or(c.Name, CheckNameKafkaConnectRebalanceGuard),
+		Now:               now,
 	})
 }
 

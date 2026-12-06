@@ -333,7 +333,25 @@ func vaultSyncIsVaultOrInjectorPod(p *corev1.Pod) bool {
 	return name == "vault" || strings.HasPrefix(name, "vault-")
 }
 
+func vaultIsJobOwnedPod(p *corev1.Pod) bool {
+	if ctrl := metav1.GetControllerOf(p); ctrl != nil && ctrl.Kind == "Job" {
+		return true
+	}
+	for i := range p.OwnerReferences {
+		if p.OwnerReferences[i].Kind == "Job" {
+			return true
+		}
+	}
+	return p.Labels["batch.kubernetes.io/job-name"] != "" || p.Labels["job-name"] != ""
+}
+
 func vaultSyncIsServerPod(p *corev1.Pod) bool {
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if vaultIsJobOwnedPod(p) {
+		return false
+	}
 	if p.Labels["vault-sealed"] != "" {
 		return true
 	}

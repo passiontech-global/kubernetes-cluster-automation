@@ -486,3 +486,56 @@ func TestArgoCDAgentSpinPresenceGateSkipsPromQL(t *testing.T) {
 		t.Fatalf("expected 0 PromQL queries when ArgoCD pods absent, got %d", promHits.Load())
 	}
 }
+
+func TestArgoCDAgentSpinPromErrorCarriesActiveCPUGauge(t *testing.T) {
+	argocdAgentSpinGauge.Reset()
+	t.Cleanup(argocdAgentSpinGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var failProm atomic.Bool
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		if failProm.Load() {
+			return nil
+		}
+		return []probetest.PromTestSample{{
+			Labels: map[string]string{"pod": "argocd-agent-agent-0"},
+			Value:  0.9,
+		}}
+	})
+	// Switch server handler to HTTP 503 when failProm is set.
+	_ = srv
+	pod := agentPod("argocd-agent-agent-0", base.Add(-2*time.Hour))
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("all good\n", nil))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
+
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected CPU spin failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_argocd_agent_spin", map[string]string{
+		"namespace": "argocd", "pod": "argocd-agent-agent-0", "reason": "cpu",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("sweep 1 expected cpu spin gauge=1, got %v", m)
+	}
+
+	// Point Prom client to broken endpoint (cpuOK=false) while log channel succeeds clean (logOK=true).
+	failProm.Store(true)
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1"
+	probetest.FreezeNow(p, base.Add(4*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatalf("expected carried CPU spin failure when Prom unavailable even if logs succeeded, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_argocd_agent_spin", map[string]string{
+		"namespace": "argocd", "pod": "argocd-agent-agent-0", "reason": "cpu",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("Prom error must carry active cpu gauge=1, got %v", m)
+	}
+	if _, seen := chk.seen.Seen("argocd/argocd-agent-agent-0", base.Add(4*time.Minute)); !seen {
+		t.Fatal("Prom error must preserve first-seen ledger key while log channel succeeded clean")
+	}
+}

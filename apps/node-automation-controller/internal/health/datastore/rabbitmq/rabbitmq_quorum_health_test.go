@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -73,7 +74,7 @@ func TestRabbitMQQuorumPromResumeHeals(t *testing.T) {
 			base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
-	cs := fake.NewSimpleClientset(flagged, r1, r2)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), flagged, r1, r2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -96,7 +97,7 @@ func TestRabbitMQQuorumStuckUnreadyHeal(t *testing.T) {
 	bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-15 * time.Minute))
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
-	cs := fake.NewSimpleClientset(bad, r1, r2)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), bad, r1, r2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
@@ -134,7 +135,7 @@ func TestRabbitMQQuorumUnreadyDeleteKeepsReadyCensus(t *testing.T) {
 	partitioned.Annotations = map[string]string{
 		kube.AnnoFirstSeenRabbitQuorum: `{"prom/mq/rabbitmq-server-3":"` +
 			base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
-	cs := fake.NewSimpleClientset(r1, r2, unready, partitioned)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), r1, r2, unready, partitioned)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -323,7 +324,11 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 			time.Now().Add(-15 * time.Minute))
 		a1 := rabbitMQOwnedPod("mq", "x-server-1", true, "sts-a")
 		a2 := rabbitMQOwnedPod("mq", "x-server-2", true, "sts-a")
-		cs := fake.NewSimpleClientset(bad, a1, a2)
+		stsA := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "mq", Name: "sts-a-sts", UID: "sts-a"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+		}
+		cs := fake.NewSimpleClientset(stsA, bad, a1, a2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 
@@ -447,7 +452,7 @@ func TestRabbitMQQuorumDiskPlusHealableHeals(t *testing.T) {
 			base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
-	cs := fake.NewSimpleClientset(flagged, r1, r2)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), flagged, r1, r2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -459,6 +464,18 @@ func TestRabbitMQQuorumDiskPlusHealableHeals(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0",
 		metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("disk+memory alarm with quorum intact should heal, err=%v", err)
+	}
+}
+
+// rabbitMQClusterSTS builds the owning StatefulSet for rabbitMQClusterPod.
+func rabbitMQClusterSTS(ns, cluster string, replicas int32) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      cluster + "-server",
+			UID:       types.UID("sts-" + ns + "-" + cluster),
+		},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(replicas)},
 	}
 }
 
@@ -480,6 +497,13 @@ func rabbitMQClusterPod(ns, cluster, name string, ready bool) *corev1.Pod {
 		"app.kubernetes.io/part-of":   "rabbitmq",
 		"app.kubernetes.io/component": "rabbitmq",
 	}
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "StatefulSet",
+		Name:       cluster + "-server",
+		UID:        types.UID("sts-" + ns + "-" + cluster),
+		Controller: ptr.To(true),
+	}}
 	return pod
 }
 
@@ -492,7 +516,7 @@ func rabbitMQOwnedPod(ns, name string, ready bool, ownerUID string) *corev1.Pod 
 		"app.kubernetes.io/component": "rabbitmq",
 	}
 	pod.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: "apps/v1", Kind: "StatefulSet", Name: name + "-sts",
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: ownerUID + "-sts",
 		UID: types.UID(ownerUID), Controller: ptr.To(true)}}
 	return pod
 }
@@ -738,7 +762,7 @@ func TestRabbitMQQuorumOnePodPerClusterPerSweep(t *testing.T) {
 	unready2 := rabbitMQMemberPod("mq", "rabbitmq-server-3", false)
 	unready2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(
 		base.Add(-15 * time.Minute))
-	cs := fake.NewSimpleClientset(alarmedReady, r2, unready1, unready2)
+	cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), alarmedReady, r2, unready1, unready2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -823,6 +847,129 @@ func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
 		}
 		if promHits.Load() != 0 {
 			t.Fatalf("expected 0 PromQL queries when 0 RabbitMQ pods exist, got %d", promHits.Load())
+		}
+	})
+}
+
+func TestRabbitMQQuorumDynamicFiveNodeCluster(t *testing.T) {
+	t.Run("three of five ready blocks delete of alarmed-ready pod (other=2 < quorum=3)", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "file_descriptor_limit") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0"},
+					Value:  1,
+				}}
+			}
+			return nil
+		})
+		base := time.Now()
+		p0 := rabbitMQMemberPod("mq", "rabbitmq-server-0", true)
+		p0.Annotations = map[string]string{
+			kube.AnnoFirstSeenRabbitQuorum: `{"prom/mq/rabbitmq-server-0":"` +
+				base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
+		u3 := rabbitMQMemberPod("mq", "rabbitmq-server-3", false)
+		u3.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-2 * time.Minute))
+		u4 := rabbitMQMemberPod("mq", "rabbitmq-server-4", false)
+		u4.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-2 * time.Minute))
+		cs := fake.NewSimpleClientset(
+			rabbitMQClusterSTS("mq", "rabbitmq", 5),
+			p0,
+			rabbitMQMemberPod("mq", "rabbitmq-server-1", true),
+			rabbitMQMemberPod("mq", "rabbitmq-server-2", true),
+			u3,
+			u4,
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		p.Now = func() time.Time { return base }
+
+		if res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p)); res.Pass {
+			t.Fatal("alarm must FAIL")
+		}
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("3/5 Ready must NOT delete alarmed-ready pod (would leave 2/5 < quorum 3), err=%v", err)
+		}
+	})
+
+	t.Run("four of five ready allows delete of alarmed-ready pod (other=3 >= quorum=3)", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "file_descriptor_limit") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0"},
+					Value:  1,
+				}}
+			}
+			return nil
+		})
+		base := time.Now()
+		p0 := rabbitMQMemberPod("mq", "rabbitmq-server-0", true)
+		p0.Annotations = map[string]string{
+			kube.AnnoFirstSeenRabbitQuorum: `{"prom/mq/rabbitmq-server-0":"` +
+				base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
+		u4 := rabbitMQMemberPod("mq", "rabbitmq-server-4", false)
+		u4.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-2 * time.Minute))
+		cs := fake.NewSimpleClientset(
+			rabbitMQClusterSTS("mq", "rabbitmq", 5),
+			p0,
+			rabbitMQMemberPod("mq", "rabbitmq-server-1", true),
+			rabbitMQMemberPod("mq", "rabbitmq-server-2", true),
+			rabbitMQMemberPod("mq", "rabbitmq-server-3", true),
+			u4,
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		p.Now = func() time.Time { return base }
+
+		_ = probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("4/5 Ready should heal rabbitmq-server-0 (leaves 3/5 == quorum 3), err=%v", err)
+		}
+	})
+}
+
+func TestRabbitMQQuorumRejectsUnownedPodAndMissingSTS(t *testing.T) {
+	t.Run("unowned pod with cluster label returns 0 siblings and does not inflate Ready tally", func(t *testing.T) {
+		unowned := probetest.PodWithPhase("mq", "rabbitmq-server-0", corev1.PodRunning, true, time.Hour)
+		unowned.Labels = map[string]string{
+			"app.kubernetes.io/name":      "rabbitmq",
+			"app.kubernetes.io/part-of":   "rabbitmq",
+			"app.kubernetes.io/component": "rabbitmq",
+		}
+		if got := rabbitReadySiblings(map[string]int{"mq/rabbitmq": 3}, nil, unowned); got != 0 {
+			t.Fatalf("rabbitReadySiblings(unowned) = %d, want 0", got)
+		}
+
+		// Stuck unready pod with only 1 real owned sibling + 1 unowned labeled sibling must NOT heal.
+		bad := rabbitMQMemberPod("mq", "rabbitmq-server-1", false)
+		bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-15 * time.Minute))
+		r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
+		cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), unowned, bad, r2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		_ = probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("unowned cluster-labeled pod inflated quorum census and caused unsafe delete: %v", err)
+		}
+	})
+
+	t.Run("missing owning StatefulSet or nil Spec.Replicas fails closed", func(t *testing.T) {
+		bad := rabbitMQMemberPod("mq", "rabbitmq-server-0", false)
+		bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-15 * time.Minute))
+		r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
+		r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
+		stsNil := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "mq",
+				Name:      "rabbitmq-server",
+				UID:       types.UID("sts-mq-rabbitmq"),
+			},
+		}
+		cs := fake.NewSimpleClientset(stsNil, bad, r1, r2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		_ = probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
+			t.Fatalf("nil Spec.Replicas must fail closed, err=%v", err)
 		}
 	})
 }

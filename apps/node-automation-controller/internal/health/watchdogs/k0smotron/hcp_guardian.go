@@ -211,30 +211,28 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	rmCarryPred := func(_ string, lv []string) bool {
+		return len(lv) >= 3 && lv[2] == reasonRemoteMachineStall
+	}
 	remoteMachines, rmAvail, rmBlocked := c.ListOptionalCRD(ctx, log, k8smeta.RemoteMachineGVRs[0], probefw.OptionalCRDOpts{
-		Kind:   "RemoteMachine",
-		Rep:    &unhealthyRep,
-		Ledger: &c.unhealthyEmitted,
+		Kind:      "RemoteMachine",
+		Rep:       &unhealthyRep,
+		Ledger:    &c.unhealthyEmitted,
+		CarryPred: rmCarryPred,
 	})
 	if (!rmAvail || len(remoteMachines) == 0) && !rmBlocked {
 		// Fall back to v1beta1 if v1beta2 is absent or empty.
 		if fb, ok, blocked := c.ListOptionalCRD(ctx, log, k8smeta.RemoteMachineGVRs[1], probefw.OptionalCRDOpts{
-			Kind:   "RemoteMachine",
-			Rep:    &unhealthyRep,
-			Ledger: &c.unhealthyEmitted,
+			Kind:      "RemoteMachine",
+			Rep:       &unhealthyRep,
+			Ledger:    &c.unhealthyEmitted,
+			CarryPred: rmCarryPred,
 		}); blocked {
 			rmBlocked = true
 		} else if ok && len(fb) > 0 {
 			remoteMachines = fb
 			rmAvail = true
 		}
-	}
-	if rmBlocked {
-		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
-		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
-		closeSideReports()
-		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
-		return unhealthyRep.Verdict(CheckNameHCPGuardian+": ", "; ")
 	}
 
 	var filteredRMs []*unstructured.Unstructured
@@ -247,7 +245,11 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if len(filteredKCPs) == 0 && len(filteredRMs) == 0 {
-		c.firstSeen.Clear()
+		if rmBlocked {
+			c.firstSeen.Prune(func(k string) bool { return strings.HasPrefix(k, "rm/") })
+		} else {
+			c.firstSeen.Clear()
+		}
 		c.pruneClients(nil)
 		closeSideReports()
 		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
@@ -265,7 +267,11 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	filteredKCPs = filterUnpausedCAPI(ctx, filteredKCPs, pausedClusters, true)
 	filteredRMs = filterUnpausedCAPI(ctx, filteredRMs, pausedClusters, false)
 	if len(filteredKCPs) == 0 && len(filteredRMs) == 0 {
-		c.firstSeen.Clear()
+		if rmBlocked {
+			c.firstSeen.Prune(func(k string) bool { return strings.HasPrefix(k, "rm/") })
+		} else {
+			c.firstSeen.Clear()
+		}
 		c.pruneClients(nil)
 		closeSideReports()
 		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
@@ -440,7 +446,9 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveKeys[k] })
+	c.firstSeen.Prune(func(k string) bool {
+		return liveKeys[k] || (rmBlocked && strings.HasPrefix(k, "rm/"))
+	})
 	c.pruneClients(activeClusters)
 	closeSideReports()
 	return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")

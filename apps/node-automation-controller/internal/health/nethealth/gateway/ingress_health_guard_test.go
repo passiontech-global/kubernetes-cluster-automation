@@ -13,7 +13,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -386,4 +389,63 @@ func TestIngressHealthGuardRolloutListOptionalCRD(t *testing.T) {
 			t.Fatalf("expected transient Rollout list error to surface Infra, got %+v", resErr)
 		}
 	})
+}
+
+func TestIngressHealthGuard403TLSSecretAndSkippedPromCarryActiveGauges(t *testing.T) {
+	ingressUnhealthyGauge.Reset()
+	t.Cleanup(ingressUnhealthyGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	ing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "ing-403", UID: "ing-1"},
+		Spec: networkingv1.IngressSpec{
+			TLS: []networkingv1.IngressTLS{{Hosts: []string{"app.example.com"}, SecretName: "missing-sec"}},
+		},
+	}
+	var denySec atomic.Bool
+	cs := fake.NewSimpleClientset(ing)
+	cs.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denySec.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "missing-sec", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"ingress-nginx","pod":"nginx-0"},"value":[1700000000,"1"]}]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+
+	// Sweep 1 + 2 (+11m) trigger tls_invalid and sustained config_reload_failed (>=10m).
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("sweep 2 expected tls_invalid + config_reload_failed failure")
+	}
+
+	// Sweep 3: Secrets GET returns 403 and Prometheus endpoint becomes unconfigured (sw.Skipped()).
+	denySec.Store(true)
+	p.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("sweep 3 expected carried failure without Infra error, got %+v", res3)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_unhealthy", map[string]string{
+		"namespace": "apps", "ingress": "ing-403", "reason": ingressReasonTLSInvalid,
+	}); !ok || v != 1 {
+		t.Fatalf("403 secret get must carry tls_invalid gauge=1, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_ingress_unhealthy", map[string]string{
+		"namespace": "ingress-nginx", "ingress": "nginx-0", "reason": ingressReasonConfigReloadFailed,
+	}); !ok || v != 1 {
+		t.Fatalf("PromSweep skipped must carry config_reload_failed gauge=1, got (%v, %v)", v, ok)
+	}
 }

@@ -387,4 +387,115 @@ func TestCNPGStandbyReseed(t *testing.T) {
 			t.Fatalf("PVC must NOT be deleted when pod deletion fails: %v", err)
 		}
 	})
+
+	t.Run("stamps cooldown immediately when PVC delete fails after pod delete", func(t *testing.T) {
+		cr, b, pod, pvc, pv, node := makeCNPGStandbyFixture(now, struct {
+			instances     int64
+			ready         int64
+			curPrimary    string
+			tgtPrimary    string
+			archivingTrue bool
+			backupAge     time.Duration
+			withBackup    bool
+			podName       string
+			podRole       string
+			podPendingAge time.Duration
+			nodeExists    bool
+			nodeOutOfSvc  bool
+			clusterAnnos  map[string]string
+			podAnnos      map[string]string
+			maintenance   bool
+		}{
+			instances: 2, ready: 1, curPrimary: "pg-main-1", tgtPrimary: "pg-main-1",
+			withBackup: true, backupAge: 30 * time.Minute,
+			podName: "pg-main-2", podRole: "replica", podPendingAge: 35 * time.Minute,
+			nodeExists: true, nodeOutOfSvc: true,
+		})
+		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
+		failPVC := true
+		cs.PrependReactor("delete", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failPVC {
+				return true, nil, errors.New("pvc delete failed")
+			}
+			return false, nil, nil
+		})
+		dyn := probetest.OpDyn(cr, b)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		probetest.FreezeNow(p, now)
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		// Even though PVC delete failed before Cluster annotation patch ran,
+		// cooldown key must already be stamped on p.Heals.
+		key := "selfheal/postgres-wal-archive-guard/cnpg-reseed/db/pg-main"
+		if last, ok := chk.Heals.Last(key); !ok || last.IsZero() {
+			t.Fatalf("expected immediate cooldown stamp on p.Heals after pod delete, got ok=%v last=%v", ok, last)
+		}
+
+		// Recreate standby pod 10m later and clear PVC reactor error: cooldown must block repeat reseed.
+		failPVC = false
+		newPod := pod.DeepCopy()
+		newPod.UID = "pod-2-recreated"
+		newPod.CreationTimestamp = metav1.NewTime(now.Add(-25 * time.Minute))
+		if _, err := cs.CoreV1().Pods("db").Create(t.Context(), newPod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("recreate standby pod: %v", err)
+		}
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("cooldown must block repeat reseed 10m later after partial delete: %v", err)
+		}
+	})
+
+	t.Run("stamps cooldown immediately when Cluster patch fails after deletes", func(t *testing.T) {
+		cr, b, pod, pvc, pv, node := makeCNPGStandbyFixture(now, struct {
+			instances     int64
+			ready         int64
+			curPrimary    string
+			tgtPrimary    string
+			archivingTrue bool
+			backupAge     time.Duration
+			withBackup    bool
+			podName       string
+			podRole       string
+			podPendingAge time.Duration
+			nodeExists    bool
+			nodeOutOfSvc  bool
+			clusterAnnos  map[string]string
+			podAnnos      map[string]string
+			maintenance   bool
+		}{
+			instances: 2, ready: 1, curPrimary: "pg-main-1", tgtPrimary: "pg-main-1",
+			withBackup: true, backupAge: 30 * time.Minute,
+			podName: "pg-main-2", podRole: "replica", podPendingAge: 35 * time.Minute,
+			nodeExists: true, nodeOutOfSvc: true,
+		})
+		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
+		dyn := probetest.OpDyn(cr, b)
+		dyn.PrependReactor("patch", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("cluster patch rejected")
+		})
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		probetest.FreezeNow(p, now)
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		// Even with Cluster annotation patch failing, pod+PVC deletes happened and cooldown must be stamped.
+		newPod := pod.DeepCopy()
+		newPod.UID = "pod-2-recreated"
+		newPod.CreationTimestamp = metav1.NewTime(now.Add(-25 * time.Minute))
+		newPVC := pvc.DeepCopy()
+		newPVC.UID = "pvc-2-recreated"
+		if _, err := cs.CoreV1().Pods("db").Create(t.Context(), newPod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("recreate pod: %v", err)
+		}
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Create(t.Context(), newPVC, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("recreate pvc: %v", err)
+		}
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("cooldown must block repeat reseed even when cluster patch failed: %v", err)
+		}
+	})
 }

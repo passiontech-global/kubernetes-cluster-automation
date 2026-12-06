@@ -137,7 +137,7 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 	pods, podsOK := c.listCorePods(ctx, log, &rep)
 	svcs, svcsOK := c.listCoreServices(ctx, log, &rep)
 	slicesList, slicesOK := c.listCoreEndpointSlices(ctx, log, &rep)
-	promSpikes := c.queryExtProcSpikes(ctx)
+	promSpikes := c.queryExtProcSpikes(ctx, log, &rep)
 
 	svcIndex := infEPPIndexServices(svcs)
 	sliceIndex := infEPPIndexEndpointSlices(slicesList)
@@ -248,15 +248,31 @@ type infEPPSpike struct {
 	value float64
 }
 
-func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context) []infEPPSpike {
+func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) []infEPPSpike {
+	carryExtProc := func(why string) {
+		rep.CarryLedgerWhere(&c.emitted, why, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == infEPPReasonExtProcErrors
+		})
+	}
 	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: infEPPPromQueries,
 	})
 	if promRes.Skipped() {
+		if promRes.CircuitOpen && promRes.Err != nil {
+			rep.InfraErr(promRes.Err)
+		}
+		carryExtProc("prometheus ext_proc_errors skipped")
 		return nil
 	}
 	res, ok := promRes.ByName("ext_proc_errors")
-	if !ok || res.Err != nil || len(res.Samples) == 0 {
+	if !ok || res.Err != nil {
+		if res.Err != nil {
+			log.V(1).Info("WARN: inference-pool ext_proc_errors PromQL query failed", "error", res.Err)
+		}
+		carryExtProc("prometheus ext_proc_errors unavailable")
+		return nil
+	}
+	if len(res.Samples) == 0 {
 		return nil
 	}
 	var out []infEPPSpike

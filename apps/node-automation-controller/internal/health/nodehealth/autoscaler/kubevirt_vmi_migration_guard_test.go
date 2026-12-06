@@ -134,6 +134,9 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 			Name:      "virt-handler-n2",
 			UID:       "vh-2",
 			Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "virt-handler", UID: "ds-vh", Controller: ptr.To(true),
+			}},
 		},
 		Spec: corev1.PodSpec{NodeName: "virt-node-2"},
 		Status: corev1.PodStatus{
@@ -216,6 +219,9 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 				Name:      "virt-handler-n1",
 				UID:       "vh-1",
 				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: "virt-handler", UID: "ds-vh", Controller: ptr.To(true),
+				}},
 			},
 			Spec: corev1.PodSpec{NodeName: "virt-node-1"},
 			Status: corev1.PodStatus{
@@ -291,6 +297,9 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 				Name:      "virt-handler-n2",
 				UID:       "vh-2",
 				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: "virt-handler", UID: "ds-vh", Controller: ptr.To(true),
+				}},
 			},
 			Spec: corev1.PodSpec{NodeName: "virt-node-2"},
 			Status: corev1.PodStatus{
@@ -340,6 +349,9 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 				Name:      "virt-handler-n3",
 				UID:       "vh-3",
 				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: "virt-handler", UID: "ds-vh", Controller: ptr.To(true),
+				}},
 			},
 			Spec: corev1.PodSpec{NodeName: "virt-node-3"},
 			Status: corev1.PodStatus{
@@ -457,6 +469,56 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 1 {
 			t.Fatalf("H5: recreated DaemonSet pod on same node must respect 30m cooldown, got evicts=%d", evicts.Load())
+		}
+	})
+
+	t.Run("rejects unowned and untrusted-namespace virt-handler pods", func(t *testing.T) {
+		kubevirtDegradedGauge.Reset()
+		t.Cleanup(kubevirtDegradedGauge.Reset)
+		t.Setenv(kubevirtHealEnv, "true")
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "virt-node-sec"}}
+		vmi := kubevirtMakeVMI("vms", "linux-vm-sec", "virt-node-sec", "True")
+		unownedHandler := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kubevirt", Name: "virt-handler-unowned", UID: "vh-unowned",
+				Labels: map[string]string{"kubevirt.io": "virt-handler"},
+			},
+			Spec: corev1.PodSpec{NodeName: "virt-node-sec"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type: corev1.PodReady, Status: corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}},
+			},
+		}
+		wrongNSHandler := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default", Name: "virt-handler-spoof", UID: "vh-spoof",
+				Labels: map[string]string{"kubevirt.io": "virt-handler"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: "virt-handler", UID: "ds-spoof", Controller: ptr.To(true),
+				}},
+			},
+			Spec:   unownedHandler.Spec,
+			Status: unownedHandler.Status,
+		}
+
+		cs := fake.NewSimpleClientset(node, unownedHandler, wrongNSHandler)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, NewKubeVirtVMIMigrationGuardCheck(p))
+		if !res.Pass || evicts.Load() != 0 {
+			t.Fatalf("unowned or wrong-namespace virt-handler must be ignored and never evicted, got res=%+v evicts=%d", res, evicts.Load())
 		}
 	})
 }

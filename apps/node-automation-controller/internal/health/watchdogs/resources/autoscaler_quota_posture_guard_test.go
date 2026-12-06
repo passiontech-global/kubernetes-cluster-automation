@@ -804,3 +804,92 @@ func TestAutoscalerQuotaPostureGuardRecentSyncAndHPABlockedNoDuplicate(t *testin
 		t.Fatalf("hpaBlocked must not emit duplicate extraKeys series: %v", dup)
 	}
 }
+
+func TestAutoscalerPostureOptionalCRD403CarriesLedgerGauges(t *testing.T) {
+	autoscalerPostureGitOpsConflictGauge.Reset()
+	autoscalerPostureVPAUnschedGauge.Reset()
+	t.Cleanup(func() {
+		autoscalerPostureGitOpsConflictGauge.Reset()
+		autoscalerPostureVPAUnschedGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-small"},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")},
+		},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			MinReplicas: ptr.To(int32(1)), MaxReplicas: 5,
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+		},
+	}
+	argo := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"namespace": "argocd", "name": "web-app"},
+		"spec": map[string]any{
+			"destination": map[string]any{"namespace": "prod"},
+			"syncPolicy":  map[string]any{"automated": map[string]any{"selfHeal": true}},
+		},
+		"status": map[string]any{
+			"resources": []any{map[string]any{"group": "apps", "kind": "Deployment", "namespace": "prod", "name": "web"}},
+		},
+	}}
+	vpa := autoscalerPostureTestVPA("prod", "web-vpa", "Off", "Deployment", "web", []string{"cpu"})
+	_ = unstructured.SetNestedSlice(vpa.Object, []any{
+		map[string]any{"containerName": "app", "target": map[string]any{"cpu": "16"}},
+	}, "status", "recommendation", "containerRecommendations")
+
+	kinds := maps.Clone(testutil.DynListKinds())
+	kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+	dyn := testutil.NewFakeDyn(kinds, argo, vpa)
+	denyCRD := false
+	dyn.PrependReactor("list", "applications", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyCRD {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "argoproj.io", Resource: "applications"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	dyn.PrependReactor("list", "verticalpodautoscalers", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyCRD {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "autoscaling.k8s.io", Resource: "verticalpodautoscalers"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset(node, dep, hpa)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected argocd gitops conflict + VPA unschedulable failure")
+	}
+
+	// Sweep 2: Optional CRDs return 403 -> passing non-nil Ledgers to ListOptionalCRD must carry both gauges!
+	denyCRD = true
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 expected carried failures without Infra error, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_gitops_autoscaler_conflict", map[string]string{
+		"namespace": "prod", "workload": "web", "kind": "Deployment", "gitops": "argocd", "autoscaler": "HPA/web-hpa",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 Application list must carry gitops_autoscaler_conflict gauge=1 via Ledger, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", map[string]string{
+		"namespace": "prod", "vpa": "web-vpa", "reason": vpaReasonCPUExceedsAlloc,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 VPA list must carry vpa_unschedulable_recommendation gauge=1 via Ledger, got %v", m)
+	}
+}

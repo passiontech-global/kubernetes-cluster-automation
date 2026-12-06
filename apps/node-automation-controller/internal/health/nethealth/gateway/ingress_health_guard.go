@@ -258,7 +258,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 	tlsKey := ns + "/" + name + "/" + ingressReasonTLSInvalid
 
 	var tlsIssues []string
-	var hadTransientErr bool
+	var hadForbidden, hadTransientErr bool
 	var lastErr error
 
 	for _, tls := range ing.Spec.TLS {
@@ -276,6 +276,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 				delete(p.secretCache, secNN)
 				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s not found", ns, secretName))
 			case apierrors.IsForbidden(err):
+				hadForbidden = true
 			default:
 				hadTransientErr = true
 				lastErr = err
@@ -326,8 +327,10 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 		})
 		return
 	}
-	if hadTransientErr {
-		rep.InfraErr(fmt.Errorf("get TLS secret for ingress %s/%s: %w", ns, name, lastErr))
+	if hadTransientErr || hadForbidden {
+		if hadTransientErr {
+			rep.InfraErr(fmt.Errorf("get TLS secret for ingress %s/%s: %w", ns, name, lastErr))
+		}
 		if lv, ok := p.emitted.Last()[tlsKey]; ok {
 			rep.Carry(tlsKey, lv)
 			rep.Find(fmt.Sprintf("%s/%s (%s)", ns, name, ingressReasonTLSInvalid))
@@ -635,17 +638,24 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 		}},
 		Limit: 1,
 	})
-	if sw.Skipped() {
-		return
-	}
-	q := sw.At(0)
-	if q.Err != nil {
+	carryReload := func() {
 		for k, lv := range p.emitted.Last() {
 			if len(lv) == 3 && lv[2] == ingressReasonConfigReloadFailed {
 				rep.Carry(k, lv)
 				rep.Find(k)
 			}
 		}
+	}
+	if sw.Skipped() {
+		if sw.CircuitOpen && sw.Err != nil {
+			rep.InfraErr(sw.Err)
+		}
+		carryReload()
+		return
+	}
+	q := sw.At(0)
+	if q.Err != nil {
+		carryReload()
 		return
 	}
 

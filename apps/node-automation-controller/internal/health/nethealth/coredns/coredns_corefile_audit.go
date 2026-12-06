@@ -12,6 +12,7 @@
 package coredns
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -60,7 +61,12 @@ func (p *coreDNSForwardSaturationCheck) auditCorefilePosture(
 ) {
 	cm, err := p.GetConfigMap(ctx, coreDNSConfigMapNS, coreDNSConfigMapName)
 	if err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("coredns corefile audit skipped (403)", "error", err)
+			corefileRep.CarryLedgerTo(&p.corefileEmitted, "coredns configmap forbidden (403)", summaryRep, nil)
 			return
 		}
 		corefileRep.CarryLedgerTo(&p.corefileEmitted, "coredns configmap get error", summaryRep, nil)
@@ -92,7 +98,8 @@ func (p *coreDNSForwardSaturationCheck) auditCorefilePosture(
 			},
 			Reason:            coreDNSCorefileEventReason,
 			Note:              r.note,
-			ReportingInstance: p.Name,
+			ReportingInstance: cmp.Or(p.Name, CheckNameCoreDNSForwardSaturation),
+			Now:               now,
 		})
 	}
 }

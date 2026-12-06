@@ -12,6 +12,8 @@ import (
 	"context"
 	"slices"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -50,14 +52,34 @@ func (s *natsSweep) bounceWedged(ctx context.Context) {
 		if !healable || healed {
 			continue
 		}
-		other := s.census.readyBySTS[natsSTSKey(pod)]
+		ctrl := metav1.GetControllerOf(pod)
+		if ctrl == nil || ctrl.Kind != "StatefulSet" {
+			s.log.Info("skip nats jetstream heal: pod lacks StatefulSet controller reference",
+				"pod", key)
+			continue
+		}
+		stsKey := pod.Namespace + "/" + ctrl.Name
+		sts := s.census.stsByKey[stsKey]
+		if sts == nil || sts.Spec.Replicas == nil ||
+			(sts.UID != "" && ctrl.UID != "" && sts.UID != ctrl.UID) {
+			s.log.Info("skip nats jetstream heal: owning StatefulSet replicas unknown",
+				"pod", key, "sts", stsKey)
+			continue
+		}
+		want := int(*sts.Spec.Replicas)
+		if want <= 1 {
+			s.log.Info("skip nats jetstream heal: single-replica StatefulSet",
+				"pod", key, "sts", stsKey, "want", want)
+			continue
+		}
+		quorum := want/2 + 1
+		other := s.census.readyBySTS[stsKey]
 		if probefw.PodRunningReady(pod) {
 			other--
 		}
-		if other < 2 {
-			s.log.Info("skip nats jetstream heal: fewer than 2 other Ready "+
-				"members — a delete would break Raft quorum",
-				"pod", key, "otherReady", other)
+		if other < quorum {
+			s.log.Info("skip nats jetstream heal: deleting pod would drop below Raft quorum",
+				"pod", key, "sts", stsKey, "otherReady", other, "quorum", quorum, "want", want)
 			continue
 		}
 		// The heal cooldown keys on the pod's CONTROLLER

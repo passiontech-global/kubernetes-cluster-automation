@@ -470,3 +470,54 @@ func TestIstioAmbientExcludesCrashLoopRecoveredAndOldCNIAndInf(t *testing.T) {
 		t.Fatalf("istio-cni-node-recent must NOT be bounced for CrashLoop/recovered pods, got err=%v", err)
 	}
 }
+
+func TestIstioAmbientCNIDaemonSetScopeAndTrustedNS(t *testing.T) {
+	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		istioAmbientIssueGauge.Reset()
+		heal.ConfigureTargetBreaker(0, 0)
+	})
+	heal.ConfigureTargetBreaker(0, 0)
+
+	nsAmb := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "shop",
+			Labels: map[string]string{istioAmbientLabelDataplaneMode: istioAmbientValAmbient},
+		},
+	}
+	// Spoofed unowned pod and spoofed untrusted-namespace DaemonSet pod on node-spoof -> never identified as CNI or bounced.
+	spoofUnowned := istioAmbientCNIPod("istio-cni-node-unowned", "node-spoof", base.Add(-2*time.Minute))
+	spoofUnowned.OwnerReferences = nil
+	spoofWrongNS := istioAmbientCNIPod("istio-cni-node-wrongns", "node-spoof", base.Add(-2*time.Minute))
+	spoofWrongNS.Namespace = "app-ns"
+	pSpoof1 := istioAmbientTestPod("shop", "s-1", "node-spoof", nil, false, nil)
+	pSpoof2 := istioAmbientTestPod("shop", "s-2", "node-spoof", nil, false, nil)
+
+	// Valid DaemonSet CNI pod on node-1 with an unrelated node cordoned -> ScopeNode allows bounce on node-1.
+	unrelatedCordoned := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-node"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+	}
+	cni1 := istioAmbientCNIPod("istio-cni-node-real", "node-1", base.Add(-2*time.Minute))
+	p1a := istioAmbientTestPod("shop", "a-1", "node-1", nil, false, nil)
+	p1b := istioAmbientTestPod("shop", "a-2", "node-1", nil, false, nil)
+
+	cs := fake.NewSimpleClientset(nsAmb, unrelatedCordoned, spoofUnowned, spoofWrongNS, pSpoof1, pSpoof2, cni1, p1a, p1b)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(6*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	if _, err := cs.CoreV1().Pods("istio-system").Get(t.Context(), "istio-cni-node-unowned", metav1.GetOptions{}); err != nil {
+		t.Fatalf("unowned CNI pod must never be bounced: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("app-ns").Get(t.Context(), "istio-cni-node-wrongns", metav1.GetOptions{}); err != nil {
+		t.Fatalf("wrong-namespace CNI pod must never be bounced: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("istio-system").Get(t.Context(), "istio-cni-node-real", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("valid DaemonSet CNI pod on node-1 should bounce despite unrelated node cordoned (ScopeNode), got err=%v", err)
+	}
+}

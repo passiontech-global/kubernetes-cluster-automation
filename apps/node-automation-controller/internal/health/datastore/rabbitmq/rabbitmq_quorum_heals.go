@@ -65,6 +65,9 @@ func newRabbitHealPass(p *rabbitMQQuorumHealthCheck, log logr.Logger,
 		seenKeep:       map[string]bool{},
 	}
 	for _, pod := range c.members {
+		if metav1.GetControllerOf(pod) == nil {
+			continue
+		}
 		if key := rabbitClusterKey(pod); key != "" &&
 			probefw.PodRunningReady(pod) {
 			h.readyByCluster[key]++
@@ -124,6 +127,47 @@ func (h *rabbitHealPass) tryHeal(ctx context.Context, pod *corev1.Pod) {
 	}
 }
 
+// quorumSafe gates every RabbitMQ member deletion on dynamic Raft
+// quorum: want/2+1 derived from the owning StatefulSet's Spec.Replicas.
+// Missing controller ref, missing/errored StatefulSet, nil Replicas,
+// or single-replica clusters fail closed (return false).
+func (h *rabbitHealPass) quorumSafe(pod *corev1.Pod) bool {
+	if h.census.stsErr != nil {
+		h.log.Info("skip rabbitmq heal: statefulset census unavailable",
+			"pod", pod.Namespace+"/"+pod.Name, "error", h.census.stsErr)
+		return false
+	}
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.Kind != "StatefulSet" {
+		h.log.Info("skip rabbitmq heal: pod lacks StatefulSet controller reference",
+			"pod", pod.Namespace+"/"+pod.Name)
+		return false
+	}
+	stsKey := pod.Namespace + "/" + owner.Name
+	sts := h.census.stsByKey[stsKey]
+	if sts == nil || sts.Spec.Replicas == nil ||
+		(sts.UID != "" && owner.UID != "" && sts.UID != owner.UID) {
+		h.log.Info("skip rabbitmq heal: owning StatefulSet replicas unknown",
+			"pod", pod.Namespace+"/"+pod.Name, "sts", stsKey)
+		return false
+	}
+	want := int(*sts.Spec.Replicas)
+	if want <= 1 {
+		h.log.Info("skip rabbitmq heal: single-replica StatefulSet",
+			"pod", pod.Namespace+"/"+pod.Name, "sts", stsKey, "want", want)
+		return false
+	}
+	quorum := want/2 + 1
+	other := rabbitReadySiblings(h.readyByCluster, h.readyByOwner, pod)
+	if other < quorum {
+		h.log.Info("skip rabbitmq heal: deleting pod would drop below Raft quorum",
+			"pod", pod.Namespace+"/"+pod.Name, "sts", stsKey,
+			"otherReady", other, "quorum", quorum, "want", want)
+		return false
+	}
+	return true
+}
+
 // scanUnready runs the stuck-unready pod signature — independent of
 // Prometheus: a rabbitmq pod unready >=10m while >=2 siblings of the
 // SAME cluster stay Ready gets deleted so the cluster re-forms
@@ -147,10 +191,8 @@ func (h *rabbitHealPass) scanUnready(ctx context.Context) {
 			h.findings[key] = map[string]bool{}
 		}
 		h.findings[key]["stuck_unready"] = true
-		// Heal only when quorum survives: >=2 OTHER members of the
-		// SAME cluster Ready — the unready pod itself is never
-		// Ready, so the sibling count already excludes it.
-		if rabbitReadySiblings(h.readyByCluster, h.readyByOwner, pod) >= 2 {
+		// Heal only when dynamic Raft quorum (want/2+1) survives.
+		if h.quorumSafe(pod) {
 			h.tryHeal(ctx, pod)
 		}
 	}
@@ -192,12 +234,8 @@ func (h *rabbitHealPass) healPromFindings(ctx context.Context) {
 		if !rabbitHealableFindings(h.findings[key]) {
 			continue
 		}
-		// >=2 OTHER members of the same cluster Ready — the
-		// alarmed pod may itself still report Ready (the
-		// gray-failure shape), and counting it would let a 3-node
-		// cluster at 2/3 Ready approve a delete that drops it to
-		// 1/3 — Raft quorum loss (rabbitmq-quorum-heal).
-		if rabbitReadySiblings(h.readyByCluster, h.readyByOwner, pod) >= 2 {
+		// Dynamic Raft quorum (want/2+1) with gray-failure self-discount.
+		if h.quorumSafe(pod) {
 			h.tryHeal(ctx, pod)
 		}
 	}

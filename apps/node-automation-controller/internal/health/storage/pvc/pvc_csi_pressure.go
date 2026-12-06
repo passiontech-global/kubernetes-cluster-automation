@@ -29,7 +29,11 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 	csiNodes, err := c.AllCSINodes(ctx)
 	switch {
 	case err == nil:
-	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("csinode list skipped (403)", "error", err)
+		csiRep.CarryLedgerTo(&c.csiEmitted, "csinode list forbidden (403)", summaryRep, nil)
+		return
+	case kube.IsCRDAbsent(err):
 		return
 	default:
 		summaryRep.InfraErr(fmt.Errorf("list csinodes: %w", err))
@@ -43,7 +47,11 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 	vas, err := c.AllVolumeAttachments(ctx)
 	switch {
 	case err == nil:
-	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("volumeattachment list skipped (403)", "error", err)
+		csiRep.CarryLedgerTo(&c.csiEmitted, "volumeattachment list forbidden (403)", summaryRep, nil)
+		return
+	case kube.IsCRDAbsent(err):
 		return
 	default:
 		summaryRep.InfraErr(fmt.Errorf("list volumeattachments: %w", err))

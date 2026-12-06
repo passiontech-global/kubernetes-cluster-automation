@@ -16,6 +16,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -245,6 +246,7 @@ func (c *argoRollGuardCheck) emitWarning(
 		},
 		Reason:            reason,
 		Note:              note,
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(c.Name, CheckNameArgoRolloutsGuard),
+		Now:               now,
 	})
 }

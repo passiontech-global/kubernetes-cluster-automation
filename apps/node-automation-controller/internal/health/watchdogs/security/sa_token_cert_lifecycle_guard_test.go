@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -533,5 +534,54 @@ func TestSATokenCertGuardM7SelfHealDisabledPodContinuesToNextCandidate(t *testin
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	if len(evicted) != 1 || evicted[0] != "apps/web-1" {
 		t.Fatalf("expected M7 continue past self-heal=false pod to evict apps/web-1, got %v", evicted)
+	}
+}
+
+func TestSATokenCertGuardPCR403CarriesGaugeAndFirstSeen(t *testing.T) {
+	saTokenCertIssueGauge.Reset()
+	t.Cleanup(saTokenCertIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pcrDenied := saTokenCertMakePCR("v1beta1", "apps", "pcr-403", base.Add(-15*time.Minute), map[string]any{
+		"type":   "Failed",
+		"status": "True",
+		"reason": "SignerDenied",
+	})
+	pcrPendingZeroTS := saTokenCertMakePCR("v1beta1", "apps", "pcr-wait", time.Time{})
+	cs := fake.NewSimpleClientset()
+	dyn := testutil.NewFakeDyn(saTokenCertListKinds(), pcrDenied, pcrPendingZeroTS)
+	var denyPCR atomic.Bool
+	dyn.PrependReactor("list", "podcertificaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyPCR.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "certificates.k8s.io", Resource: "podcertificaterequests"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	d := probetest.NewDeps(cs, dyn)
+	d.Cfg.HTTPContent.URL = ""
+	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+
+	probetest.FreezeNow(d, base)
+	if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+		t.Fatal("sweep 1 expected denied PCR failure")
+	}
+	if _, ok := chk.firstSeen.Seen("pcr/apps/pcr-wait", base); !ok {
+		t.Fatal("sweep 1 expected pcr/apps/pcr-wait recorded in firstSeen")
+	}
+
+	// Sweep 2 hits 403 on PodCertificateRequest -> active pcr_denied gauge and pcr/ firstSeen must be preserved without InfraErr.
+	denyPCR.Store(true)
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("sweep 2 expected carried failure without Infra error on 403, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_sa_token_cert_issue", map[string]string{
+		"namespace": "apps", "name": "pcr-403", "reason": saTokenCertReasonPCRDenied,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 PCR list must carry active pcr_denied gauge=1, got %v", m)
+	}
+	if _, ok := chk.firstSeen.Seen("pcr/apps/pcr-wait", base.Add(5*time.Minute)); !ok {
+		t.Fatal("403 PCR list must preserve pcr/ key in firstSeen")
 	}
 }

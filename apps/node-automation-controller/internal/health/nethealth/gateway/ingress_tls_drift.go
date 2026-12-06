@@ -325,6 +325,7 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 		}
 	}
 	if ctx.Err() != nil {
+		tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress TLS probe canceled", summaryRep, nil)
 		return
 	}
 

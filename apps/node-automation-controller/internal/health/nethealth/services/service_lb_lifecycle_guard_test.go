@@ -1,9 +1,11 @@
 package services
 
 import (
+	"errors"
 	"maps"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,4 +302,45 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 			t.Fatalf("expected pool-warn-only gauge=1 carried on 403, got (%v, %v)", v, ok)
 		}
 	})
+}
+
+func TestServiceLBLifecycleGuardIngress403CarriesActiveGauge(t *testing.T) {
+	serviceLBLifecycleStuckGauge.Reset()
+	t.Cleanup(serviceLBLifecycleStuckGauge.Reset)
+
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	liveNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}}
+	ingTerm := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "ing-403", UID: "i403",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-16 * time.Minute))),
+		},
+	}
+	var denyIng atomic.Bool
+	cs := fake.NewSimpleClientset(liveNS, ingTerm)
+	cs.PrependReactor("list", "ingresses", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyIng.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "ingresses"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected stuck Ingress failure")
+	}
+
+	denyIng.Store(true)
+	probetest.FreezeNow(p, base.Add(time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("403 ingress list must carry active Ingress finding without Infra error, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_service_lb_lifecycle_stuck", map[string]string{
+		"namespace": "apps", "kind": "Ingress", "name": "ing-403", "reason": svcLBReasonTerminatingStuck,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 ingress list must carry active Ingress gauge=1, got %v", m)
+	}
 }

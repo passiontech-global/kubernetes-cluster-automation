@@ -87,14 +87,22 @@ func (p *coreDNSForwardSaturationCheck) auditConntrackAAAARace(
 	stss, stssErr := p.AllStatefulSets(ctx)
 	if depsErr != nil || stssErr != nil {
 		for _, item := range []struct {
-			kind string
-			err  error
-		}{{"deployments", depsErr}, {"statefulsets", stssErr}} {
+			kind      string
+			labelKind string
+			err       error
+		}{
+			{"deployments", "Deployment", depsErr},
+			{"statefulsets", "StatefulSet", stssErr},
+		} {
 			if item.err == nil {
 				continue
 			}
 			if apierrors.IsForbidden(item.err) {
 				log.V(1).Info("conntrack AAAA audit workload list skipped (403)", "kind", item.kind, "error", item.err)
+				lk := item.labelKind
+				conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, item.kind+" list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
+					return len(lv) > 1 && lv[1] == lk
+				})
 				continue
 			}
 			conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, "workload list failed", summaryRep, nil)
@@ -102,7 +110,6 @@ func (p *coreDNSForwardSaturationCheck) auditConntrackAAAARace(
 			return
 		}
 		if apierrors.IsForbidden(depsErr) && apierrors.IsForbidden(stssErr) {
-			conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, "workload list forbidden", summaryRep, nil)
 			return
 		}
 	}

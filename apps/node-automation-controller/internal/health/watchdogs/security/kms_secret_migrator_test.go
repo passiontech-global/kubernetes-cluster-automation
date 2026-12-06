@@ -215,3 +215,57 @@ func TestKMSSecretMigratorNoHeadOfLineStarvation(t *testing.T) {
 		t.Fatalf("eligible secret starved behind leading self-heal=disabled secrets (M16): annos=%v", got.Annotations)
 	}
 }
+
+func TestKMSSecretMigratorNamespaceList403CarriesActiveGauges(t *testing.T) {
+	kmsMigProgressGauge.Reset()
+	kmsMigUnmigratedGauge.Reset()
+	t.Cleanup(func() {
+		kmsMigProgressGauge.Reset()
+		kmsMigUnmigratedGauge.Reset()
+	})
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "")
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "false")
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "payments",
+			Annotations: map[string]string{kube.AnnoKMSKeyGeneration: "kek-ns-v2"},
+		},
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "db-cred"},
+	}
+	var denyNS atomic.Bool
+	cs := fake.NewSimpleClientset(ns, sec)
+	cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyNS.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
+
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected unmigrated secret failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_kms_secrets_unmigrated", map[string]string{
+		"namespace": "payments", "target_key": "kek-ns-v2",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("sweep 1 expected unmigrated gauge=1, got %v", m)
+	}
+
+	denyNS.Store(true)
+	probetest.FreezeNow(p, now.Add(2*time.Hour))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("403 namespace list must carry pending failure without Infra error, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kms_secrets_unmigrated", map[string]string{
+		"namespace": "payments", "target_key": "kek-ns-v2",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 namespace list must carry unmigrated gauge=1, got %v", m)
+	}
+}

@@ -378,3 +378,65 @@ func TestInferencePoolEPPGuardH7SkipsYoungStartingHAPods(t *testing.T) {
 		t.Fatalf("expected 0 evictions for <5m starting HA EPP pod, got %d", evicts.Load())
 	}
 }
+
+func TestInferencePoolEPPGuardCarriesExtProcGaugeOnPromError(t *testing.T) {
+	infEPPDegradedGauge.Reset()
+	t.Cleanup(infEPPDegradedGauge.Reset)
+	now := time.Now()
+
+	var failProm atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failProm.Load() {
+			http.Error(w, "prom down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"ml","pool":"llama","service":"llama-epp"},"value":[1700000000,"2.5"]}]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	pool := infEPPMakePoolV1("ml", "llama", "llama-epp", map[string]any{"model": "llama"},
+		map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+	)
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "llama-epp"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "llama-epp"}},
+	}
+	es := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ml", Name: "llama-epp-0",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "llama-epp"},
+		},
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.9"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	eppPod := infEPPMakePod("ml", "llama-epp-0", map[string]string{"app": "llama-epp"}, true, now.Add(-time.Hour), false)
+	readyModel := infEPPMakePod("ml", "llama-0", map[string]string{"model": "llama"}, true, now.Add(-time.Hour), false)
+
+	cs := fake.NewSimpleClientset(svc, es, eppPod, readyModel)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected FAIL on ext_proc spike")
+	}
+	if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "llama", infEPPReasonExtProcErrors)); got != 1 {
+		t.Fatalf("sweep 1 expected %s=1, got %v", infEPPReasonExtProcErrors, got)
+	}
+
+	// Sweep 2: Prom fails 503 -> must carry ext_proc_error_spike gauge at 1!
+	failProm.Store(true)
+	probetest.FreezeNow(p, now.Add(time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 2 expected carried failure while ext_proc PromQL errored")
+	}
+	if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "llama", infEPPReasonExtProcErrors)); got != 1 {
+		t.Fatalf("Prom error must carry active %s gauge=1, got %v", infEPPReasonExtProcErrors, got)
+	}
+}

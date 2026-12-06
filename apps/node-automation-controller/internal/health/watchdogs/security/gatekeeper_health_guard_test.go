@@ -243,3 +243,99 @@ func TestGatekeeperHealthGuardEvictOnlyWithTwoReadyAndEnvOptOut(t *testing.T) {
 		t.Fatalf("expected 1 eviction of oldest controller pod gatekeeper-controller-manager-1, got count=%d name=%q", evictCount, evictedName)
 	}
 }
+
+func TestGatekeeperHealthGuardOOMRecencyAndReadyGate(t *testing.T) {
+	gatekeeperUnhealthyGauge.Reset()
+	t.Cleanup(gatekeeperUnhealthyGauge.Reset)
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("healthy Ready pod with historical or recent OOM is never evicted", func(t *testing.T) {
+		ctrl1 := gatekeeperPod("gatekeeper-controller-manager-1", true, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        true,
+				RestartCount: 2,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Minute)),
+					},
+				},
+			})
+		ctrl2 := gatekeeperPod("gatekeeper-controller-manager-2", true, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        true,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+
+		cs := fake.NewSimpleClientset(ctrl1, ctrl2)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if !res.Pass {
+			t.Fatalf("healthy Running pods with past OOMs must pass, got %+v", res)
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "create" && act.GetSubresource() == "eviction" {
+				t.Fatalf("must never evict healthy Ready Gatekeeper pods, saw %+v", act)
+			}
+		}
+	})
+
+	t.Run("unready pod with stale FinishedAt outside OOM window does not trigger OOM loop", func(t *testing.T) {
+		stalePod := gatekeeperPod("gatekeeper-controller-manager-3", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 2,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-2 * time.Hour)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(stalePod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if !res.Pass {
+			t.Fatalf("stale OOMKilled outside 30m window (< threshold restarts, not CrashLoopBackOff) must pass, got %+v", res)
+		}
+	})
+
+	t.Run("unready pod with recent OOMKilled triggers controller_oom_loop", func(t *testing.T) {
+		recentPod := gatekeeperPod("gatekeeper-controller-manager-4", false, base.Add(-4*time.Hour),
+			corev1.ContainerStatus{
+				Name:         "manager",
+				Ready:        false,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(base.Add(-5 * time.Minute)),
+					},
+				},
+			})
+		cs := fake.NewSimpleClientset(recentPod)
+		d := probetest.NewDeps(cs, gatekeeperTestDyn())
+		probetest.FreezeNow(d, base)
+		res := probetest.Drive(t, t.Context(), d, NewGatekeeperHealthGuardCheck(d))
+		if res.Pass {
+			t.Fatal("unready pod with recent OOMKilled inside 30m window must FAIL")
+		}
+		if m := probetest.FindMetric(t, "node_automation_gatekeeper_unhealthy", map[string]string{
+			"kind": "Pod", "namespace": "gatekeeper-system",
+			"name": "gatekeeper-controller-manager-4", "reason": gatekeeperReasonCtrlOOMLoop,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected controller_oom_loop metric=1, got %v", m)
+		}
+	})
+}

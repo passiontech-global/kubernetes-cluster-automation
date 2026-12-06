@@ -160,23 +160,47 @@ func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result
 			events = append(events, danglingRefEventTarget{w: w, refKind: refKind, missing: missing})
 		}
 
+		carryIfSkipped := func(w danglingRefWorkload, refKind string) {
+			tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + refKind
+			if lv, ok := c.emitted.Last()[tupleKey]; ok {
+				rep.Carry(tupleKey, lv)
+				rep.Find(fmt.Sprintf("%s/%s/%s missing %s (carried — list forbidden)", w.kind, w.ns, w.name, refKind))
+			}
+		}
+
 		for _, w := range workloads {
-			if w.sa != "" && !saSkip && !saSet[w.ns+"/"+w.sa] {
-				emitMissing(w, "ServiceAccount", []string{w.sa})
+			if w.sa != "" {
+				if saSkip {
+					carryIfSkipped(w, "ServiceAccount")
+				} else if !saSet[w.ns+"/"+w.sa] {
+					emitMissing(w, "ServiceAccount", []string{w.sa})
+				}
 			}
-			if w.pc != "" && !pcSkip && !pcSet[w.pc] {
-				emitMissing(w, "PriorityClass", []string{w.pc})
+			if w.pc != "" {
+				if pcSkip {
+					carryIfSkipped(w, "PriorityClass")
+				} else if !pcSet[w.pc] {
+					emitMissing(w, "PriorityClass", []string{w.pc})
+				}
 			}
-			if w.rc != "" && !rcSkip && !rcSet[w.rc] {
-				emitMissing(w, "RuntimeClass", []string{w.rc})
+			if w.rc != "" {
+				if rcSkip {
+					carryIfSkipped(w, "RuntimeClass")
+				} else if !rcSet[w.rc] {
+					emitMissing(w, "RuntimeClass", []string{w.rc})
+				}
 			}
-			if len(w.cms) > 0 && !cmSkip {
-				if miss := missingNamespaced(w.ns, w.cms, cmSet); len(miss) > 0 {
+			if len(w.cms) > 0 {
+				if cmSkip {
+					carryIfSkipped(w, "ConfigMap")
+				} else if miss := missingNamespaced(w.ns, w.cms, cmSet); len(miss) > 0 {
 					emitMissing(w, "ConfigMap", miss)
 				}
 			}
-			if len(w.secrets) > 0 && !secSkip {
-				if miss := missingNamespaced(w.ns, w.secrets, secSet); len(miss) > 0 {
+			if len(w.secrets) > 0 {
+				if secSkip {
+					carryIfSkipped(w, "Secret")
+				} else if miss := missingNamespaced(w.ns, w.secrets, secSet); len(miss) > 0 {
 					emitMissing(w, "Secret", miss)
 				}
 			}

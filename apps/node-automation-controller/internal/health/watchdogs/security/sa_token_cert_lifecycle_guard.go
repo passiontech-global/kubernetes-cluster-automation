@@ -117,15 +117,19 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	pcrOK := true
 	if c.Dyn != nil {
-		var pcrErr error
-		var pcrFindings []saTokenCertFinding
-		pcrFindings, pcrErr = c.scanPodCertificateRequests(ctx, log, now, liveFirstSeen)
-		if pcrErr != nil {
+		pcrFindings, pcrForbidden, pcrErr := c.scanPodCertificateRequests(ctx, log, now, liveFirstSeen)
+		if pcrErr != nil || pcrForbidden {
 			pcrOK = false
-			rep.CarryLedgerWhere(&c.emitted, "podcertificaterequest scan error", func(_ string, lv []string) bool {
+			why := "podcertificaterequest scan error"
+			if pcrForbidden {
+				why = "podcertificaterequest list forbidden (403)"
+			}
+			rep.CarryLedgerWhere(&c.emitted, why, func(_ string, lv []string) bool {
 				return len(lv) > 2 && (lv[2] == saTokenCertReasonPCRPending || lv[2] == saTokenCertReasonPCRDenied)
 			})
-			rep.InfraErr(pcrErr)
+			if pcrErr != nil {
+				rep.InfraErr(pcrErr)
+			}
 		} else {
 			findings = append(findings, pcrFindings...)
 		}
@@ -197,17 +201,17 @@ func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 	log logr.Logger,
 	now time.Time,
 	liveFirstSeen map[string]bool,
-) ([]saTokenCertFinding, error) {
+) ([]saTokenCertFinding, bool, error) {
 	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
-			return nil, nil
+			return nil, false, nil
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("PodCertificateRequest list skipped (403)", "error", err)
-			return nil, nil
+			return nil, true, nil
 		}
-		return nil, fmt.Errorf("list podcertificaterequests: %w", err)
+		return nil, false, fmt.Errorf("list podcertificaterequests: %w", err)
 	}
 
 	var out []saTokenCertFinding
@@ -254,7 +258,7 @@ func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 			regarding:  ref,
 		})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 type saTokenCertPCRStatus struct {

@@ -19,6 +19,7 @@
 package datastore
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"fmt"
@@ -262,7 +263,8 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 			},
 			Reason:            dsWedgeEventESReadOnly,
 			Note:              fmt.Sprintf("Elasticsearch/OpenSearch %s retains index.blocks.read_only_allow_delete=true on %d indices despite >=20%% PVC free space", epKey, len(blockedIndices)),
-			ReportingInstance: c.Name,
+			ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+			Now:               now,
 		})
 
 		if c.esUnblockEnabled && c.esStreaks[epKey] >= dsWedgeESMinSweeps {
@@ -543,7 +545,8 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 						},
 						Reason:            dsWedgeEventKafkaURP,
 						Note:              fmt.Sprintf("Kafka %s/%s reports UnderReplicatedPartitions=%.0f >=15m with brokers Ready", ns, target, s.Value),
-						ReportingInstance: c.Name,
+						ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+						Now:               now,
 					})
 				}
 			}
