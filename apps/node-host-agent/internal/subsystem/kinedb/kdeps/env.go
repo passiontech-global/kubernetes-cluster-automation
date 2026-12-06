@@ -28,6 +28,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 	cfg := Config{
 		TextfileDir: d.TextfileDir,
 		Clock:       d.Clock,
+		Escalate:    d.Escalate,
+		NodeName:    d.NodeName,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{

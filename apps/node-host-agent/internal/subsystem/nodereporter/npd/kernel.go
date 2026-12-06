@@ -76,6 +76,8 @@ var kernelTempRules = []rule{
 	{"HardwareMemoryError", kmsg.HWCorruptRe},
 	{"PCIeBusError", kmsg.PCIeNVMeResetRe},
 	{"GPUXidError", kmsg.GPUXidRe},
+	// Xid 63 signals ECC page retirement / row-remapping pending reboot (G4).
+	{nodecond.GPURowRemapPending, kmsg.GPURowRemapPendingXidRe},
 	// Non-fatal Xids 31/43 stay in GPUXidError per the plan's code
 	// set — they surface as warning Events without latching
 	// GPUHardwareError (kernelfail's gpuFatalXidRe keeps the fatal

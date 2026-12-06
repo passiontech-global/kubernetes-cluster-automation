@@ -131,6 +131,9 @@ const (
 
 	// Wave 6 self-healing guards — appended strictly at the tail.
 	CheckOrphanRBDUnmap = "orphan-rbd-unmap" // P2-2 guarded opt-in orphan kernel RBD unmap
+
+	// Phase 3 self-healing guards — appended strictly at the tail.
+	CheckCiliumCTFlush = "cilium-ct-flush" // S3 L3-authorized Cilium BPF conntrack flush
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

@@ -2,8 +2,10 @@ package apiprober
 
 import (
 	"context"
+	"slices"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/haproxy"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 )
 
 // haproxyReplyMaxBytes caps one admin-socket reply read (shared with
@@ -48,8 +50,77 @@ func (p *Prober) discover(ctx context.Context) ([]backend, error) {
 // socket for every backend in [BackendName]+CompanionBackends.
 func (p *Prober) haproxyServer(ctx context.Context, action, name string,
 	tolerateMissingPrimary bool) error {
-	return p.haproxyClient().ServerAction(ctx, p.eff.backend, p.eff.companions,
+	_, err := p.haproxyClient().ServerActionApplied(ctx, p.eff.backend, p.eff.companions,
 		action, name, tolerateMissingPrimary)
+	return err
+}
+
+// haproxyServerApplied issues "<action> server <backend>/<name>" and
+// returns the backends where HAProxy accepted the command.
+func (p *Prober) haproxyServerApplied(ctx context.Context, action, name string,
+	tolerateMissingPrimary bool) ([]string, error) {
+	return p.haproxyClient().ServerActionApplied(ctx, p.eff.backend, p.eff.companions,
+		action, name, tolerateMissingPrimary)
+}
+
+// haproxyServerBackend issues "<action> server <be>/<name>" on a single backend.
+func (p *Prober) haproxyServerBackend(ctx context.Context, be, action, name string,
+	tolerateMissing bool) (bool, error) {
+	return p.haproxyClient().ServerActionBackend(ctx, be, action, name, tolerateMissing)
+}
+
+func (p *Prober) tryArbitratedEnable(ctx context.Context, svname string,
+	tolerateMissingPrimary bool) (enabled bool, heldBy []string, err error) {
+	if !p.drainArbitrationEnabled() || p.drainLedger == nil {
+		if err := p.haproxyServer(ctx, "enable", svname, tolerateMissingPrimary); err != nil {
+			return false, nil, err
+		}
+		return true, nil, nil
+	}
+	nonSelfOwners := func(be string) []string {
+		var others []string
+		for _, o := range p.drainLedger.Owners(be, svname) {
+			if o != hoststate.HAProxyOwnerAPIProber {
+				others = append(others, o)
+			}
+		}
+		slices.Sort(others)
+		return others
+	}
+
+	primaryHeld := nonSelfOwners(p.eff.backend)
+	if len(primaryHeld) > 0 {
+		_, _ = p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+	} else {
+		ok, perr := p.haproxyServerBackend(ctx, p.eff.backend, "enable", svname, tolerateMissingPrimary)
+		if perr != nil {
+			return false, nil, perr
+		}
+		if ok || tolerateMissingPrimary {
+			_, _ = p.drainLedger.ExitFrom(p.eff.backend, svname, hoststate.HAProxyOwnerAPIProber)
+		}
+	}
+
+	for _, be := range p.eff.companions {
+		if be == "" {
+			continue
+		}
+		if len(nonSelfOwners(be)) > 0 {
+			_, _ = p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
+			continue
+		}
+		if _, cerr := p.haproxyServerBackend(ctx, be, "enable", svname, true); cerr != nil {
+			logger().Warn("haproxy companion enable failed — tolerated",
+				"backend", be, "server", svname, "error", cerr)
+			continue
+		}
+		_, _ = p.drainLedger.ExitFrom(be, svname, hoststate.HAProxyOwnerAPIProber)
+	}
+
+	if len(primaryHeld) > 0 {
+		return false, primaryHeld, nil
+	}
+	return true, nil, nil
 }
 
 // shutdownSessions issues `shutdown sessions server <be>/<name>` on

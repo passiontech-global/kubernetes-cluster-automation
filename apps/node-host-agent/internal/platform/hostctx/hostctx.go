@@ -13,6 +13,7 @@ package hostctx
 
 import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
@@ -93,6 +94,17 @@ type Deps struct {
 	// store and clock reads. Nil → each subsystem's applyDefaults
 	// arms its own NewCell(nil); DepsFromEnv always fills it.
 	Clock *timex.Cell
+	// Escalate is the shared bounded S4 /webhook/selfheal client
+	// (disabled no-op with zero goroutines when webhook URL is unset).
+	Escalate *escalate.Client
+}
+
+// Close releases background resources held by Deps (such as the S4
+// escalation worker when enabled). Safe to call on zero-value Deps.
+func (d Deps) Close() {
+	if d.Escalate != nil {
+		d.Escalate.Close()
+	}
 }
 
 // PathJoin is the nil-safe form of the HostPath join: nil HostPath →

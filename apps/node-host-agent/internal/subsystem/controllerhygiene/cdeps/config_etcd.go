@@ -76,6 +76,9 @@ type EtcdGuardConfig struct {
 	DefragFragRatio          float64       // default 0.50 (>=50% unused)
 	DefragCooldown           time.Duration // default 6h (last-etcd-frag-defrag)
 	DefragLeaseRenewInterval time.Duration // default 1m (TTL/5); injectable for fast tests
+	// DeadLearnerRemoveEnabled opts into automatic removal of etcd learner
+	// members unreachable or stalled >1h when voting quorum is 100% healthy (default false).
+	DeadLearnerRemoveEnabled bool
 }
 
 func (c *Config) applyEtcdGuardDefaults() {

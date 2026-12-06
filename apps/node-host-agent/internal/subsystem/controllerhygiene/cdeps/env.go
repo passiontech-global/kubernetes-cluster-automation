@@ -102,6 +102,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		JournalUnreadableNeeded: d.JournalUnreadableNeeded,
 	}
 	// The env surface, one row per knob in declaration order.
+	var haproxyDrainArb bool
 	envx.Apply([]envx.Knob{
 		envx.DurationKnob(envnames.EnvControllerInterval, &cfg.Interval, defaultInterval),
 		envx.StringKnob(envnames.EnvProcRoot, &cfg.ProcRoot, defaultProcRoot),
@@ -192,6 +193,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 			}
 		}},
 		envx.DurationKnob(envnames.EnvEtcdDefragCooldown, &cfg.EtcdGuard.DefragCooldown, DefaultEtcdDefragCooldown),
+		envx.BoolKnob(envnames.EnvEtcdDeadLearnerRemoveEnabled, &cfg.EtcdGuard.DeadLearnerRemoveEnabled, false),
 		// konnectivity-server goroutine & RSS leak guard knobs.
 		{Name: envnames.EnvKonnectivityMaxGoroutines, Resolve: func(name string) {
 			cfg.CPFreeze.KonnectivityMaxGoroutines = DefaultKonnectivityMaxGoroutines
@@ -281,7 +283,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 		}},
 		envx.BoolKnob(envnames.EnvAuditLogRelief, &cfg.AuditLogReliefEnabled, false),
 		envx.StringKnob(envnames.EnvAuditLogDir, &cfg.AuditLogDir, ""),
+		envx.BoolKnob(envnames.EnvHaproxyDrainArbitrationEnabled, &haproxyDrainArb, true),
 	})
+	cfg.CCMLeaseLoss.DrainArbitrationEnabled = &haproxyDrainArb
 	sockPath := "/run/api-local-lb-admin.sock"
 	if wd.APILBSocket != "" {
 		sockPath = wd.APILBSocket

@@ -39,6 +39,7 @@ import (
 type GuardCheck struct {
 	d                 *cdeps.Deps
 	qt                quorumTracker
+	lt                learnerTracker
 	haMu              sync.Mutex
 	leaderDeferCycles int
 }
@@ -113,6 +114,7 @@ func (c *GuardCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "corrupt_alarm").Inc()
 		return
 	}
+	c.maybeRemoveDeadLearner(ctx, st)
 
 	var reason string
 	switch {

@@ -185,7 +185,15 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	anyDegradedSignal := corruptNow || stuckLearner || lostLeader || leaderStorm || fsyncHigh
 	if enterReason != "" {
 		c.qt.cleanStreak = 0
+		wasActive := c.d.State.Exists(cdeps.StateEtcdQuorumDegraded)
 		c.d.State.Enter(cdeps.StateEtcdQuorumDegraded, enterReason)
+		if !wasActive {
+			c.d.EscalateLatch(
+				"EtcdQuorumDegraded",
+				enterReason,
+				"Check embedded etcd member health, alarms, and disk fsync latency; restore quorum before restarting controllers.",
+			)
+		}
 	} else if !alarmReadOK {
 		// An inconclusive alarm read can never be the evidence that CLEARS
 		// the degraded latch — no cleanStreak advance, no exit.

@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/escalate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -175,6 +176,10 @@ type Config struct {
 
 	CmdTimeout     time.Duration // per command budget
 	LongCmdTimeout time.Duration // compact/vacuum/reindex/repack budget
+
+	// Escalate is the optional S4 webhook escalation client.
+	Escalate *escalate.Client
+	NodeName string
 
 	// ReadOnly suppresses every mutating path in the probe checks
 	// and the WAL/XID hygiene block — the check-kine-db CLI mode:

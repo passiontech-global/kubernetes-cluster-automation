@@ -38,6 +38,7 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		StateDir:         c.cfg.WatchdogStateDir,
 		ProcRoot:         c.cfg.ProcRoot,
 		HostRoot:         c.cfg.HostRoot,
+		Escalate:         c.cfg.Escalate,
 		ConntrackMaxFile: c.cfg.ConntrackMaxFile,
 		FileNRFile:       c.cfg.FileNRFile,
 		OpenEBSLocalDir:  c.cfg.OpenEBSLocalDir,

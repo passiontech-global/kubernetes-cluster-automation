@@ -87,8 +87,16 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		// each respawn within seconds, so the pid is almost always
 		// absent when this check samples it, and no journal regex
 		// ever matched. Latch kine-down instead.
+		wasActive := c.d.State.Exists(cdeps.StateKineDown)
 		c.d.State.Enter(cdeps.StateKineDown,
 			"no kine pid in k0scontroller or kine.service cgroup")
+		if !wasActive {
+			c.d.EscalateLatch(
+				"KineDBUnhealthy",
+				"kine-down: no kine process in k0scontroller or kine.service cgroup while controller unit active",
+				"Inspect k0scontroller/kine systemd unit logs and port :2380/:2379 bind conflicts.",
+			)
+		}
 		c.d.State.SuspectLog(cdeps.StateKineDown, fmt.Sprintf(
 			"suspect: kine-down - no kine process in the %s or kine.service cgroup while the unit is active; kube-apiserver cannot start without its datastore",
 			cdeps.K0sControllerCgroupSubstr), c.d.Cfg.SuspectLogCadence)
@@ -215,8 +223,16 @@ func (c *TTLCheck) Run(ctx context.Context) {
 
 	switch {
 	case rew >= c.d.Cfg.KineTTL.RewedgeCycles:
+		wasLoop := c.d.State.Exists(cdeps.StateKineTTLLoop)
 		c.d.State.Enter(cdeps.StateKineTTLLoop,
 			fmt.Sprintf("rewedge=%dx pid=%d", rew, kpid))
+		if !wasLoop {
+			c.d.EscalateLatch(
+				"KineDBUnhealthy",
+				fmt.Sprintf("kine-ttl-loop: %d consecutive kine pids wedged at boot (pid=%d)", rew, kpid),
+				"Inspect PostgreSQL Kine datastore latency and TTL seed queries on kine-db.",
+			)
+		}
 		// Held-latch dedupe (nonprod 2026-10: this line logged every
 		// 60s cycle for weeks, 1600+ mentions) — first line on latch
 		// entry, then one re-reminder per SuspectLogCadence. The rew

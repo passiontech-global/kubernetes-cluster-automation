@@ -6,6 +6,7 @@ package cdeps
 import (
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
 
@@ -39,6 +40,13 @@ type CCMLeaseLossConfig struct {
 	CompanionBackends []string
 	ServerName        string
 	Servers           []watchdogconf.APIBackend
+	// DrainLedger shares multi-owner HAProxy drain claims across subsystems
+	// (ccm_lease_loss + apiprober). Nil defaults to SharedHAProxyDrainLedger
+	// over WatchdogStateDir when present on disk, else an in-memory ledger.
+	DrainLedger *hoststate.HAProxyDrainLedger
+	// DrainArbitrationEnabled toggles S1 multi-owner HAProxy drain arbitration
+	// (nil defaults to true).
+	DrainArbitrationEnabled *bool
 
 	enabledEnvSet     bool
 	windowEnvSet      bool
@@ -70,4 +78,9 @@ func (c *Config) applyCCMLeaseLossDefaults() {
 	if !g.companionsSet && len(g.CompanionBackends) == 0 {
 		g.CompanionBackends = append([]string(nil), defaultCCMLeaseLossCompanions...)
 	}
+}
+
+// DrainArbitration reports whether S1 multi-owner HAProxy drain arbitration is enabled.
+func (g CCMLeaseLossConfig) DrainArbitration() bool {
+	return g.DrainArbitrationEnabled == nil || *g.DrainArbitrationEnabled
 }

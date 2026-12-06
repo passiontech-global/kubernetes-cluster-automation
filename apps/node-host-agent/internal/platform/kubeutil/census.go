@@ -21,6 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -79,6 +81,7 @@ var retainedNodeAnnotations = []string{
 	"io.cilium.network.ipv6-health-ip",
 	"io.cilium.network.ipv4-cilium-host",
 	"io.cilium.network.ipv6-cilium-host",
+	nodecond.AnnoCiliumCTFlushUntil,
 }
 
 func projectPod(p *corev1.Pod) (string, CensusPod) {

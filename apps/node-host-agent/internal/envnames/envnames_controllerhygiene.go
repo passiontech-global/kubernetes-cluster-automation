@@ -59,4 +59,6 @@ const (
 	// P1-3 apiserver audit pipeline guard & emergency disk relief (opt-in, default false).
 	EnvAuditLogRelief = "NODE_HOST_AGENT_AUDIT_LOG_RELIEF"
 	EnvAuditLogDir    = "NODE_HOST_AGENT_AUDIT_LOG_DIR"
+	// O2H-3 opt-in dead etcd learner removal (default false).
+	EnvEtcdDeadLearnerRemoveEnabled = "NODE_HOST_AGENT_ETCD_DEAD_LEARNER_REMOVE_ENABLED"
 )

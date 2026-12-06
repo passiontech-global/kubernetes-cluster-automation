@@ -77,6 +77,8 @@ func (r *Runner) classifyKernelLine(ctx context.Context, msg string, st *kernelS
 		r.noteHardwareCorrupt(msg)
 	case gpuFatalXidRe.MatchString(msg):
 		r.noteGPUXid(msg)
+	case kmsg.GPURowRemapPendingXidRe.MatchString(msg):
+		r.noteGPURowRemapPending(msg)
 	case gpuUVHangRe.MatchString(msg):
 		r.noteGPUUVHang(msg)
 	case pcieNVMeResetRe.MatchString(msg):

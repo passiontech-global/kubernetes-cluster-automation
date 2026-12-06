@@ -258,6 +258,15 @@ func (r *Runner) updateFSReadonlyEvidence() {
 	switch {
 	case evidence != "" && !latched:
 		r.ensureStateLatch(p, latchdefs.LatchFilePrefix+latchdefs.LatchFSReadonly, evidence)
+		if r.deps.Escalate != nil {
+			r.deps.Escalate.ReportLatch(
+				"hostmetrics",
+				"FilesystemReadOnly",
+				r.deps.NodeName,
+				evidence,
+				"Inspect kernel dmesg/mount tables for read-only filesystem transitions and drain/recover storage.",
+			)
+		}
 	case evidence == "" && latched && mountsOK:
 		// STATE-EXIT: the file is the contract half; the log line
 		// is what nodereporter's filelog tails for the transition.

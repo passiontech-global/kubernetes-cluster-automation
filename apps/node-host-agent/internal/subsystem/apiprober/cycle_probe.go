@@ -298,15 +298,19 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 		if st.drained || b.maint() {
 			// Re-enable only after RecoverCycles consecutive
 			// fresh cycles (drained by us, or admin-disabled
-			// externally — reconciled the same way).
+			// externally — reconciled the same way). Under S1 drain
+			// arbitration, release apiprober's ownership first and only
+			// issue `enable server` (HAProxy MAINT->ready) when zero
+			// other drain owners remain.
 			if st.ok >= p.eff.recoverC {
 				if p.eff.mode == ModeEnforce {
 					svname, inPrimary := actionTarget(*b, svnameByAddr)
-					if err := p.haproxyServer(ctx, "enable",
-						svname, !inPrimary); err != nil {
+					enabled, heldByOwners, err := p.tryArbitratedEnable(ctx, svname, !inPrimary)
+					switch {
+					case err != nil:
 						log.Error("enable via HAProxy socket failed",
 							"backend", b.Name, "server", svname, "error", err)
-					} else {
+					case enabled:
 						st.drained = false
 						st.ok = 0
 						b.Status = "UP"
@@ -317,6 +321,12 @@ func (p *Prober) probeOne(ctx context.Context, b *backend,
 						log.Info("ACTION: enabled backend — fresh again",
 							"backend", b.Name, "haproxyBackend", p.eff.backend,
 							"ok", p.eff.recoverC, "gap", gap)
+					default:
+						// Another owner (e.g. ccm_lease_loss) still holds MAINT.
+						st.drained = false
+						log.Info("drain arbitration: holding HAProxy server in MAINT — other owners remain",
+							"backend", b.Name, "haproxyBackend", p.eff.backend,
+							"server", svname, "owners", heldByOwners)
 					}
 				} else {
 					log.Info("DRY-RUN: would enable backend",

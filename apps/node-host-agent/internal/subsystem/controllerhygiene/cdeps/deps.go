@@ -51,6 +51,9 @@ type Deps struct {
 	// consecutive-*/last-suspect-* file and the watchdog log append
 	// goes through it (the single lib.sh-parity implementation).
 	State *hoststate.Store
+	// DrainLedger arbitrates HAProxy MAINT ownership across ccm_lease_loss
+	// and apiprober.
+	DrainLedger *hoststate.HAProxyDrainLedger
 
 	// JournalReads is the journal-unreadable accounting — every
 	// JournalText result is classified into it; the tracker fires
@@ -187,4 +190,13 @@ func (d *Deps) EnsureKubeClient() (kubernetes.Interface, error) {
 	}
 	d.Cfg.KubeClient = cs
 	return cs, nil
+}
+
+// EscalateLatch emits an asynchronous non-blocking S4 escalation when
+// Cfg.Escalate is wired and enabled.
+func (d *Deps) EscalateLatch(reason, summary, runbookHint string) {
+	if d == nil || d.Cfg.Escalate == nil {
+		return
+	}
+	d.Cfg.Escalate.ReportLatch("controllerhygiene", reason, d.Cfg.NodeName, summary, runbookHint)
 }

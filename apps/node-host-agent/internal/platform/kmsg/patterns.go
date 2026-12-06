@@ -59,10 +59,13 @@ var (
 	NVMeResetRe = regexp.MustCompile(NVMeResetPattern)
 	// PCIeNVMeResetRe combines fatal PCIe AER and NVMe controller resets.
 	PCIeNVMeResetRe = regexp.MustCompile(PCIeAERFatalPattern + `|` + NVMeResetPattern)
-	// GPUFatalXidRe matches latch-grade fatal NVIDIA Xids (48/74/79/94/95/119/120).
-	GPUFatalXidRe = regexp.MustCompile(gpuXidPrefix + `(48|74|79|94|95|119|120),`)
-	// GPUXidRe matches NPD's NVIDIA Xid set (includes non-fatal 31/43 warning Xids).
-	GPUXidRe = regexp.MustCompile(gpuXidPrefix + `(?:31|43|48|74|79|94|95|119|120),`)
+	// GPUFatalXidRe matches latch-grade fatal NVIDIA Xids (48/64/74/79/94/95/119/120).
+	GPUFatalXidRe = regexp.MustCompile(gpuXidPrefix + `(48|64|74|79|94|95|119|120),`)
+	// GPURowRemapPendingXidRe matches NVIDIA Xid 63 (ECC page retirement /
+	// row-remapping pending reboot — does NOT latch GPUHardwareError).
+	GPURowRemapPendingXidRe = regexp.MustCompile(gpuXidPrefix + `(63),`)
+	// GPUXidRe matches NPD's NVIDIA Xid set (includes non-fatal 31/43 warning Xids and 63/64).
+	GPUXidRe = regexp.MustCompile(gpuXidPrefix + `(?:31|43|48|63|64|74|79|94|95|119|120),`)
 	// GPUUVHangRe matches nvidia-uvm channel / global fatal errors.
 	GPUUVHangRe = regexp.MustCompile(`uvm[^\n]*(?:global fatal error|channel error)`)
 )

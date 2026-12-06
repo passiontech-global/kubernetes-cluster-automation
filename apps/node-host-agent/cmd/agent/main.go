@@ -223,6 +223,7 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 		Systemd:  sdClient,
 		HostExec: hostRunner,
 	})
+	defer hc.Close()
 
 	// Guarantee reboot detection and boot-scoped latch cleanup finish
 	// synchronously BEFORE any subsystem (nodereporter, hostmetrics,
