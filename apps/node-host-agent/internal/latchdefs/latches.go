@@ -272,6 +272,9 @@ const (
 
 	// Wave 6 self-healing latches.
 	LatchXFSFragmentationPressure = "xfs-fragmentation-pressure" // P2-1 XFS tiny-extent ratio >=85% & free <35% across 2 30m samples
+
+	// Phase 3 self-healing latches.
+	LatchGPURowRemapPending = "gpu-row-remap-pending" // NVIDIA Xid 63 / ECC row-remap pending reboot/cordon
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -502,6 +505,9 @@ var LatchDefs = []LatchDef{
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},
+
+	// Phase 3 self-healing latches.
+	{Name: LatchGPURowRemapPending, Owner: "hostmetrics"},
 }
 
 // SharedOwners returns the declared multi-owner producer ids for a

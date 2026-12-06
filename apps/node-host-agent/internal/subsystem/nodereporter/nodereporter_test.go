@@ -299,6 +299,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		corev1.NodeConditionType(latchdefs.CondCNIDataplaneConflict):      {"CNIDataplaneClean", "no conflicting orphan kube-proxy iptables, nftables, or IPVS state alongside Cilium KPR"},
 		// Wave 6 self-healing latch→condition surface.
 		corev1.NodeConditionType(latchdefs.CondXFSFragmentationPressure): {"XFSFragmentationNormal", "XFS mounts have sufficient contiguous free-space extents"},
+		// Phase 3 self-healing latch→condition surface.
+		nodecond.GPURowRemapPending: {"GPURowRemapHealthy", "no NVIDIA GPU ECC row-remap pending reboot"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

@@ -164,6 +164,9 @@ const (
 
 	// Wave-15 (P0-5) self-healing additions.
 	CondDaemonFDPressure = "DaemonFDPressure" // daemon open-FD ratio >=85%/75% or containerd meta.db >1GiB >=15m (daemon-fd-pressure latch)
+
+	// Phase 3 self-healing additions.
+	GPURowRemapPending = "GPURowRemapPending" // NVIDIA Xid 63 / ECC row-remap pending reboot/cordon (gpu-row-remap-pending latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -180,6 +183,7 @@ const (
 	AnnoClusterMaintenanceUntil = "passiontech.dev/cluster-maintenance-until"
 	AnnoLocalRemediationUntil   = "passiontech.dev/local-remediation-until"
 	AnnoLastPodHealedAt         = "passiontech.dev/last-pod-healed-at"
+	AnnoCiliumCTFlushUntil      = "passiontech.dev/cilium-ct-flush-until"
 )
 
 // CondLocalRemediation is the NodeCondition node-host-agent writes
@@ -441,6 +445,7 @@ var condCatalog = []condSpec{
 	{name: "CiliumLRPDegraded", stormOrder: 34},
 	{name: CondLocalRemediation},
 	{name: SpotTerminationPending},
+	{name: GPURowRemapPending, heartbeatSwept: true, stormOrder: 84},
 }
 
 func collectOrdered(specs []condSpec, orderFn func(condSpec) int) []string {
