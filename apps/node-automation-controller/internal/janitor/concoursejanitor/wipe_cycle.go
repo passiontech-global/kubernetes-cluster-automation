@@ -105,14 +105,16 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 
 	j.warnIfCombinedWorkdirHigh(ctx, podName, s, log)
 
+	minNodefsPct := j.minNodefsPct()
+	minReclaimableGiB := j.minReclaimableGiB()
 	// Keep the cache only when we KNOW workdir <= cap AND either nodefs
-	// has headroom (< 75%) OR Concourse reclaimable baggageclaim is too
-	// small (< 25 GiB) to justify wiping when non-Concourse PVCs drove
+	// has headroom (< minNodefsPct) OR Concourse reclaimable baggageclaim is too
+	// small (< minReclaimableGiB) to justify wiping when non-Concourse PVCs drove
 	// nodefs up; over-cap, pressure+reclaimable, or unreadable stats all
 	// wipe (fail-open).
 	if s.workdirOK && s.nodefsOK &&
 		s.workdirGiB <= maxWorkdirGiB &&
-		(s.pct < cjMinNodefsPct || s.workdirGiB < cjMinReclaimableGiB) {
+		(s.pct < minNodefsPct || s.workdirGiB < minReclaimableGiB) {
 		// concourse-worker-stall — a steady-state (Ready >= 15m) worker can still be
 		// dead: the TSA records it `stalled`, or Garden hit
 		// max-containers / baggageclaim ran out of volume space. Such
@@ -128,8 +130,8 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			log.Info("SKIP: under caps — keep cache",
 				"pod", podName, "workdirGiB", s.workdirGiB,
 				"workdirCapGiB", maxWorkdirGiB,
-				"nodefsPct", s.pct, "nodefsMinPct", cjMinNodefsPct,
-				"minReclaimableGiB", cjMinReclaimableGiB)
+				"nodefsPct", s.pct, "nodefsMinPct", minNodefsPct,
+				"minReclaimableGiB", minReclaimableGiB)
 			return false, nil
 		}
 	}
@@ -237,7 +239,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			// trash_bytes > 0. Defer baseline stamping both when trash_bytes > 0
 			// AND when a >=25GiB wipe has not yet dropped nodefs by >=5GiB so
 			// the next sweep's fresh-worker stamp records the true post-drain baseline.
-			unreclaimed := s.nodefsOK && s.workdirOK && s.workdirGiB >= cjMinReclaimableGiB &&
+			unreclaimed := s.nodefsOK && s.workdirOK && s.workdirGiB >= minReclaimableGiB &&
 				(s.usedGiB-s2.usedGiB) < cjMinReclaimDropGiB
 			if j.trashDraining(ctx, s2.node, log) || unreclaimed {
 				log.Info("SKIP: post-wipe baseline annotate deferred — .trash-* async deletion still draining",
@@ -280,14 +282,15 @@ func (j *concourseWorkdirJanitor) warnIfCombinedWorkdirHigh(ctx context.Context,
 	if !s.fromProm {
 		bcBytes = s.workdirGiB * gib
 	}
-	if scBytes+bcBytes > cjCombinedWarnGiB*gib {
-		log.Info("WARN: total concourse workdir (shared+baggageclaim) exceeds 85GiB",
+	warnGiB := j.combinedWarnGiB()
+	if scBytes+bcBytes > warnGiB*gib {
+		log.Info(fmt.Sprintf("WARN: total concourse workdir (shared+baggageclaim) exceeds %dGiB", warnGiB),
 			"pod", podName,
 			"node", s.node,
 			"sharedCacheGiB", scBytes/gib,
 			"baggageclaimGiB", bcBytes/gib,
 			"totalGiB", (scBytes+bcBytes)/gib,
-			"warnThresholdGiB", cjCombinedWarnGiB)
+			"warnThresholdGiB", warnGiB)
 	}
 }
 

@@ -4,6 +4,7 @@
 package envnames
 
 const (
+	EnvConcourseCacheConfigPath   = "NODE_HOST_AGENT_CONCOURSE_CACHE_CONFIG_PATH"
 	EnvConcourseCacheInterval     = "NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL"
 	EnvConcourseCacheGlobalCapGiB = "NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB"
 	EnvConcourseCacheGlobalLowGiB = "NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB"

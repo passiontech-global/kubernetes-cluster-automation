@@ -138,10 +138,14 @@ const (
 	cjSecretKey    = "local-users"
 	cjBaselineAnno = kube.AnnoConcourseBaselineNodeFSGiB
 
-	cjMaxWorkdirGiBEnv  = "CONCOURSE_JANITOR_MAX_WORKDIR_GIB"
+	cjMaxWorkdirGiBEnv     = "CONCOURSE_JANITOR_MAX_WORKDIR_GIB"
+	cjMinNodefsPctEnv      = "CONCOURSE_JANITOR_MIN_NODEFS_PCT"
+	cjMinReclaimableGiBEnv = "CONCOURSE_JANITOR_MIN_RECLAIMABLE_GIB"
+	cjCombinedWarnGiBEnv   = "CONCOURSE_JANITOR_COMBINED_WARN_GIB"
+
 	cjMaxWorkdirGiB     = 65 // work-dir cap (baggageclaim) — the disk limit Concourse lacks
 	cjCombinedWarnGiB   = 85 // warn when shared_cache_bytes + baggageclaim_bytes exceeds this
-	cjMinNodefsPct      = 75 // nodefs pressure threshold (requires >= cjMinReclaimableGiB)
+	cjMinNodefsPct      = 75 // nodefs pressure threshold (requires >= minReclaimableGiB)
 	cjMinReclaimableGiB = 25 // minimum Concourse baggageclaim GiB to wipe on nodefs pressure
 	cjMinReclaimDropGiB = 5  // minimum post-wipe nodefs drop confirming sync reclaim (vs async .trash-*)
 	cjOSBaselineGiB     = 32 // OS + k0s + other pods beyond imageFs (no anno)
@@ -211,17 +215,20 @@ type atcIface interface {
 // populated from the cj* consts in Setup (production values match the
 // bash ones); tests shrink them.
 type cjConfig struct {
-	runTimeout     time.Duration
-	reqTimeout     time.Duration
-	drainTimeout   time.Duration
-	landFailWait   time.Duration
-	pruneStateWait time.Duration
-	deleteTimeout  time.Duration
-	uidPollTimeout time.Duration
-	readyTimeout   time.Duration
-	fastPoll       time.Duration
-	slowPoll       time.Duration
-	maxWorkdirGiB  int64
+	runTimeout        time.Duration
+	reqTimeout        time.Duration
+	drainTimeout      time.Duration
+	landFailWait      time.Duration
+	pruneStateWait    time.Duration
+	deleteTimeout     time.Duration
+	uidPollTimeout    time.Duration
+	readyTimeout      time.Duration
+	fastPoll          time.Duration
+	slowPoll          time.Duration
+	maxWorkdirGiB     int64
+	minNodefsPct      int64
+	minReclaimableGiB int64
+	combinedWarnGiB   int64
 }
 
 type concourseWorkdirJanitor struct {
@@ -248,14 +255,24 @@ type concourseWorkdirJanitor struct {
 }
 
 type cjSetupConfig struct {
-	prom          *cjPromMetrics
-	maxWorkdirGiB int64
+	prom              *cjPromMetrics
+	maxWorkdirGiB     int64
+	minNodefsPct      int64
+	minReclaimableGiB int64
+	combinedWarnGiB   int64
 }
 
 func loadCJSetupConfig() cjSetupConfig {
+	minNodefsPct := envx.GetenvIntMin(cjMinNodefsPctEnv, cjMinNodefsPct, 1)
+	if minNodefsPct > 99 {
+		minNodefsPct = cjMinNodefsPct
+	}
 	return cjSetupConfig{
-		prom:          newConcoursePromMetrics(),
-		maxWorkdirGiB: int64(envx.GetenvIntMin(cjMaxWorkdirGiBEnv, cjMaxWorkdirGiB, 1)),
+		prom:              newConcoursePromMetrics(),
+		maxWorkdirGiB:     int64(envx.GetenvIntMin(cjMaxWorkdirGiBEnv, cjMaxWorkdirGiB, 1)),
+		minNodefsPct:      int64(minNodefsPct),
+		minReclaimableGiB: int64(envx.GetenvIntMin(cjMinReclaimableGiBEnv, cjMinReclaimableGiB, 1)),
+		combinedWarnGiB:   int64(envx.GetenvIntMin(cjCombinedWarnGiBEnv, cjCombinedWarnGiB, 1)),
 	}
 }
 
@@ -279,17 +296,20 @@ func Setup(d shared.Deps) error {
 			now:         shared.SystemClock,
 
 			cfg: cjConfig{
-				runTimeout:     cjRunTimeout,
-				reqTimeout:     cjReqTimeout,
-				drainTimeout:   cjDrainTimeout,
-				landFailWait:   cjLandFailWait,
-				pruneStateWait: cjPruneStateTimeout,
-				deleteTimeout:  cjDeleteTimeout,
-				uidPollTimeout: cjUIDPollTimeout,
-				readyTimeout:   cjReadyTimeout,
-				fastPoll:       cjFastPoll,
-				slowPoll:       cjSlowPoll,
-				maxWorkdirGiB:  sc.maxWorkdirGiB,
+				runTimeout:        cjRunTimeout,
+				reqTimeout:        cjReqTimeout,
+				drainTimeout:      cjDrainTimeout,
+				landFailWait:      cjLandFailWait,
+				pruneStateWait:    cjPruneStateTimeout,
+				deleteTimeout:     cjDeleteTimeout,
+				uidPollTimeout:    cjUIDPollTimeout,
+				readyTimeout:      cjReadyTimeout,
+				fastPoll:          cjFastPoll,
+				slowPoll:          cjSlowPoll,
+				maxWorkdirGiB:     sc.maxWorkdirGiB,
+				minNodefsPct:      sc.minNodefsPct,
+				minReclaimableGiB: sc.minReclaimableGiB,
+				combinedWarnGiB:   sc.combinedWarnGiB,
 			},
 		}
 		return shared.AddPeriodicWithTimeout(mgr, j.queue, 30*time.Minute, j.cfg.runTimeout, j.run)
@@ -301,6 +321,27 @@ func (j *concourseWorkdirJanitor) maxWorkdirGiB() int64 {
 		return j.cfg.maxWorkdirGiB
 	}
 	return cjMaxWorkdirGiB
+}
+
+func (j *concourseWorkdirJanitor) minNodefsPct() int64 {
+	if j.cfg.minNodefsPct > 0 {
+		return j.cfg.minNodefsPct
+	}
+	return cjMinNodefsPct
+}
+
+func (j *concourseWorkdirJanitor) minReclaimableGiB() int64 {
+	if j.cfg.minReclaimableGiB > 0 {
+		return j.cfg.minReclaimableGiB
+	}
+	return cjMinReclaimableGiB
+}
+
+func (j *concourseWorkdirJanitor) combinedWarnGiB() int64 {
+	if j.cfg.combinedWarnGiB > 0 {
+		return j.cfg.combinedWarnGiB
+	}
+	return cjCombinedWarnGiB
 }
 
 func (j *concourseWorkdirJanitor) nowTime() time.Time {

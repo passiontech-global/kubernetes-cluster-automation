@@ -261,6 +261,10 @@ func (p *Pruner) walkGoBuildDir(ctx context.Context, dirRoot *os.Root, bucket st
 		batch:  newDirFDBatch(dirRoot, goBuildBatchDirLimit),
 	}
 
+	graceAge := cfg.GoBuildGraceAge
+	if graceAge <= 0 {
+		graceAge = ccGoBuildGraceAge
+	}
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -279,7 +283,7 @@ func (p *Pruner) walkGoBuildDir(ctx context.Context, dirRoot *os.Root, bucket st
 		blocks := entryBlocks(info)
 		if !d.IsDir() && d.Type().IsRegular() {
 			kind := classifyGoBuildRel(rel, d.Name())
-			if now.Sub(info.ModTime()) < ccGoBuildGraceAge {
+			if now.Sub(info.ModTime()) < graceAge {
 				switch kind {
 				case goBuildKindIndex:
 					ds.indexFiles = append(ds.indexFiles, rel)
@@ -591,6 +595,10 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 	}
 	sortCacheFilesByAge(files)
 	now := p.cfg.Clock.Now()
+	graceAge := cfg.GoBuildGraceAge
+	if graceAge <= 0 {
+		graceAge = ccGoBuildGraceAge
+	}
 	need := int64(sz) - cfg.GoModLowMark
 	var acc, freed int64
 	var deleted, failed int
@@ -601,7 +609,7 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 		if ctx.Err() != nil || acc >= need {
 			break
 		}
-		if now.Sub(f.modTime) < ccGoBuildGraceAge {
+		if now.Sub(f.modTime) < graceAge {
 			continue
 		}
 		acc += f.size

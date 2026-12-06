@@ -1,9 +1,11 @@
 package concoursecache
 
 import (
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -37,60 +39,92 @@ func positiveEnvInt(key string, def int) int {
 	return v
 }
 
+func defaultGlobalLowBytes(highGiB int) int64 {
+	if highGiB == defaultGlobalCapGiB {
+		return ccGlobalLow
+	}
+	if highGiB > 10 {
+		return int64(highGiB-10) << 30
+	}
+	return max(1<<30, int64(highGiB/2)<<30)
+}
+
+func defaultCasPkgsLowBytes(highGiB int) int64 {
+	if highGiB == defaultCasPkgsCapGiB {
+		return ccCasPkgsLow
+	}
+	high := int64(highGiB) << 30
+	low := max(1, high*2/3)
+	if low >= high {
+		return halfMark(high)
+	}
+	return low
+}
+
 // ConfigFromEnv resolves the NODE_HOST_AGENT_* knobs the
 // concourse-cache pruner reads. NODE_HOST_AGENT_SWEEP_BASE_DIR is
 // shared with the orphan sweeper (same openebs root — the pruner
 // walks its pvc-*/shared-cache children); the enable gate
 // (NODE_HOST_AGENT_ENABLE_CONCOURSE_CACHE) stays in the caller.
 //
-// Unlike every other subsystem env loader this takes no EnvDeps:
-// the pruner is pure host-fs work — nothing injectable (no kube
-// client, watchdog conf, systemd or host-path seams) — so the env
-// surface stays self-contained and callers have nothing to wire.
+// Policy precedence is: defaults < YAML/JSON policy file
+// (NODE_HOST_AGENT_CONCOURSE_CACHE_CONFIG_PATH) < explicit
+// NODE_HOST_AGENT_CONCOURSE_*_GIB environment overrides.
 func ConfigFromEnv() Knobs {
-	globalHighGiB := positiveEnvInt(envnames.EnvConcourseCacheGlobalCapGiB, defaultGlobalCapGiB)
-	var globalLowGiB int
+	var env envPolicyOverrides
+	if envx.IsSet(envnames.EnvConcourseCacheGlobalCapGiB) {
+		if v := envx.Int(envnames.EnvConcourseCacheGlobalCapGiB, 0); v > 0 {
+			env.hasGlobalHigh = true
+			env.globalHighGiB = v
+		}
+	}
 	if envx.IsSet(envnames.EnvConcourseCacheGlobalLowGiB) {
-		globalLowGiB = envx.Int(envnames.EnvConcourseCacheGlobalLowGiB, 0)
+		if v := envx.Int(envnames.EnvConcourseCacheGlobalLowGiB, 0); v > 0 {
+			env.hasGlobalLow = true
+			env.globalLowGiB = v
+		}
 	}
-	if globalLowGiB <= 0 {
-		if globalHighGiB == defaultGlobalCapGiB {
-			globalLowGiB = defaultGlobalLowGiB
-		} else if globalHighGiB > 10 {
-			globalLowGiB = globalHighGiB - 10
+	if envx.IsSet(envnames.EnvConcourseGoBuildCapGiB) {
+		if v := envx.Int(envnames.EnvConcourseGoBuildCapGiB, 0); v > 0 {
+			env.hasGoBuild = true
+			env.goBuildCapGiB = v
+		}
+	}
+	if envx.IsSet(envnames.EnvConcourseCasPkgsCapGiB) {
+		if v := envx.Int(envnames.EnvConcourseCasPkgsCapGiB, 0); v > 0 {
+			env.hasCasPkgs = true
+			env.casPkgsCapGiB = v
+		}
+	}
+
+	// Still invoke positiveEnvInt on the default path so invalid env
+	// logs/parsing stay identical.
+	_ = positiveEnvInt(envnames.EnvConcourseCacheGlobalCapGiB, defaultGlobalCapGiB)
+	_ = positiveEnvInt(envnames.EnvConcourseGoBuildCapGiB, defaultGoBuildCapGiB)
+	_ = positiveEnvInt(envnames.EnvConcourseCasPkgsCapGiB, defaultCasPkgsCapGiB)
+
+	configPath := strings.TrimSpace(envx.String(envnames.EnvConcourseCacheConfigPath, ""))
+	baseCfg := applyPolicy(Config{ConfigPath: configPath}, nil, env)
+
+	var pf *policyFile
+	finalCfg := baseCfg
+	if configPath != "" {
+		loaded, err := fileconf.Load(configPath, parsePolicyYAML)
+		if err != nil {
+			logger().Warn("concourse-cache: policy load failed — running on defaults/env",
+				"path", configPath, "error", err)
 		} else {
-			globalLowGiB = max(1, globalHighGiB/2)
+			pf = loaded
+			finalCfg = applyPolicy(baseCfg, pf, env)
 		}
 	}
-	if globalLowGiB >= globalHighGiB {
-		globalLowGiB = max(1, globalHighGiB-1)
-	}
-
-	goBuildHighGiB := positiveEnvInt(envnames.EnvConcourseGoBuildCapGiB, defaultGoBuildCapGiB)
-	goBuildHigh := int64(goBuildHighGiB) << 30
-	goBuildLow := halfMark(goBuildHigh)
-
-	casPkgsHighGiB := positiveEnvInt(envnames.EnvConcourseCasPkgsCapGiB, defaultCasPkgsCapGiB)
-	casPkgsHigh := int64(casPkgsHighGiB) << 30
-	var casPkgsLow int64
-	if casPkgsHighGiB == defaultCasPkgsCapGiB {
-		casPkgsLow = ccCasPkgsLow
-	} else {
-		casPkgsLow = max(1, casPkgsHigh*2/3)
-		if casPkgsLow >= casPkgsHigh {
-			casPkgsLow = halfMark(casPkgsHigh)
-		}
-	}
+	finalCfg.baseNoFile = &baseCfg
+	finalCfg.envOverrides = env
+	finalCfg.loadedPolicy = pf
+	finalCfg.ConfigPath = configPath
 
 	return Knobs{
-		Config: Config{
-			GlobalHighMark:  int64(globalHighGiB) << 30,
-			GlobalLowMark:   int64(globalLowGiB) << 30,
-			GoBuildHighMark: goBuildHigh,
-			GoBuildLowMark:  goBuildLow,
-			CasPkgsHighMark: casPkgsHigh,
-			CasPkgsLowMark:  casPkgsLow,
-		},
+		Config: finalCfg,
 		CacheRoot: envx.String(envnames.EnvSweepBaseDir,
 			envnames.DefaultSweepBaseDir),
 		Interval: envx.Duration(envnames.EnvConcourseCacheInterval,
