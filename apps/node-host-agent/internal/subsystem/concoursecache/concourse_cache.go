@@ -38,6 +38,7 @@ package concoursecache
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -65,21 +66,42 @@ const DefaultTrashInterval = 30 * time.Second
 
 // prune.sh constants. Size thresholds were KiB (du -sk); here bytes.
 const (
-	ccOwner       = concourse.CacheOwner
-	ccPerm        = concourse.CachePerm
-	ccGoBuildHigh = 15 << 30 // 15728640 KiB
-	ccGoBuildLow  = 8 << 30  //  8388608 KiB
-	ccBuildHigh   = 6 << 30  //  6291456 KiB
-	ccBuildLow    = 3 << 30  //  3145728 KiB
-	ccTurboHigh   = 4 << 30
-	ccTurboLow    = 2 << 30
-	ccNodeDepsHi  = 6 << 30 //  6291456 KiB
-	ccNodeDepsLow = 4 << 30 //  4194304 KiB
-	ccMiseHigh    = 10 << 30
-	ccMiseLow     = 6 << 30
-	ccMiseMaxAge  = 30 * 24 * time.Hour
-	ccGoModHigh   = 10 << 30
-	ccGoModLow    = 6 << 30
+	ccOwner                 = concourse.CacheOwner
+	ccPerm                  = concourse.CachePerm
+	ccGlobalHigh            = 45 << 30
+	ccGlobalLow             = 35 << 30
+	ccGoBuildHigh           = 12 << 30
+	ccGoBuildLow            = 6 << 30
+	ccBuildHigh             = 6 << 30 //  6291456 KiB
+	ccBuildLow              = 3 << 30 //  3145728 KiB
+	ccTurboHigh             = 4 << 30
+	ccTurboLow              = 2 << 30
+	ccNodeDepsHi            = 6 << 30 //  6291456 KiB
+	ccNodeDepsLow           = 4 << 30 //  4194304 KiB
+	ccNodeDepsManifestsHigh = 256 << 20
+	ccNodeDepsManifestsLow  = 128 << 20
+	ccNodeDepsOverlaysHigh  = 1 << 30
+	ccNodeDepsOverlaysLow   = 512 << 20
+	ccCasPkgsHigh           = 6 << 30
+	ccCasPkgsLow            = 4 << 30
+	ccCasPkgsMaxAge         = 8 * 24 * time.Hour // -mtime +7
+	ccCasPkgsCritMaxAge     = time.Hour
+	ccMiseHigh              = 10 << 30
+	ccMiseLow               = 6 << 30
+	ccMiseHighPressure      = 6 << 30
+	ccMiseLowPressure       = 4 << 30
+	ccMiseMaxAge            = 30 * 24 * time.Hour
+	ccMiseCritMaxAge        = 3 * 24 * time.Hour
+	ccGoModHigh             = 10 << 30
+	ccGoModLow              = 6 << 30
+	ccGoModHighPressure     = 6 << 30
+	ccGoModLowPressure      = 4 << 30
+	ccGoPathHigh            = 2 << 30
+	ccGoPathLow             = 1 << 30
+	ccGoPathMaxAge          = 72 * time.Hour // -mtime +2
+	ccCiToolKeepCount       = 3
+	ccCiToolMinAge          = 60 * time.Minute
+	ccCtrfLedgerMaxBytes    = 8 << 20
 
 	ccTrashMinAge     = 5 * time.Second
 	ccTrashWorkers    = 2
@@ -126,30 +148,48 @@ type Config struct {
 	Mode               os.FileMode
 
 	GoBuildMaxAge   time.Duration // find -mtime +2
-	GoBuildHighMark int64         // du > 15GiB
-	GoBuildLowMark  int64         // trim oldest files to <= 8GiB
+	GoBuildHighMark int64         // aggregate du > 12GiB across go-build + go-build-*
+	GoBuildLowMark  int64         // trim oldest files to <= 6GiB
 
-	ArtifactMaxAge time.Duration // build+coverage -mtime +1
-	BuildHighMark  int64         // du > 6GiB
+	ArtifactMaxAge time.Duration // build+build-app+coverage+sarif+ctrf -mtime +1
+	BuildHighMark  int64         // du > 6GiB (shared across build + build-app)
 	BuildLowMark   int64         // oldest <key> dirs to <= 3GiB
 	TurboHighMark  int64         // du > 4GiB
 	TurboLowMark   int64         // oldest files to <= 2GiB
 
-	StaleMaxAge time.Duration // affected+ytt -mtime +2
+	StaleMaxAge time.Duration // affected -mtime +2
 	GraphMaxAge time.Duration // nx+moon+turbo -mtime +7
 	ToolMaxAge  time.Duration // trivy/sonar/npm/pnpm/cargo/… -mtime +14
 
-	MiseHighMark int64         // du > 10GiB
-	MiseLowMark  int64         // oldest unused installs/<tool>/<ver> to <= 6GiB
-	MiseMaxAge   time.Duration // unused > 30d
+	GoPathMaxAge   time.Duration // go -mtime +2 (72h)
+	GoPathHighMark int64         // du > 2GiB
+	GoPathLowMark  int64         // oldest files to <= 1GiB
 
-	GoModHighMark int64 // du > 10GiB
-	GoModLowMark  int64 // oldest entries to <= 6GiB
+	CiToolKeepCount int           // keep latest N ci-tool-* binaries (default 3)
+	CiToolMinAge    time.Duration // min age before pruning excess ci-tool-* (default 60m)
 
-	NodeDepsDirMaxAge time.Duration // <cksum> dirs -mtime +7
-	NodeDepsLockAge   time.Duration // *.lock/*.tmp-*/.oci-*/.old.*/.oci-work-* -mmin +60
-	NodeDepsHighMark  int64         // du > 6GiB
-	NodeDepsLowMark   int64         // oldest <cksum> dirs to <= 4GiB
+	MiseHighMark int64         // du > 10GiB (6GiB at DiskHigh)
+	MiseLowMark  int64         // oldest unused installs/<tool>/<ver> to <= 6GiB (4GiB at DiskHigh)
+	MiseMaxAge   time.Duration // unused > 30d (3d at DiskCrit)
+
+	GoModHighMark int64 // du > 10GiB (6GiB at DiskHigh)
+	GoModLowMark  int64 // oldest entries to <= 6GiB (4GiB at DiskHigh)
+
+	NodeDepsDirMaxAge         time.Duration // <cksum> dirs & manifests/overlays files -mtime +7
+	NodeDepsLockAge           time.Duration // *.lock/*.tmp-*/.oci-*/.old.*/.oci-work-*/.cas-work-*/.cas-restore-* -mmin +60
+	NodeDepsHighMark          int64         // du > 6GiB
+	NodeDepsLowMark           int64         // oldest <cksum> dirs to <= 4GiB
+	NodeDepsManifestsHighMark int64         // node-deps/manifests files > 256MiB
+	NodeDepsManifestsLowMark  int64         // trim to <= 128MiB
+	NodeDepsOverlaysHighMark  int64         // node-deps/overlays files > 1GiB
+	NodeDepsOverlaysLowMark   int64         // trim to <= 512MiB
+
+	CasPkgsMaxAge   time.Duration // cas-pkgs/<shard>/<sha> TTL > 8d (1h at DiskCrit)
+	CasPkgsHighMark int64         // du > 6GiB
+	CasPkgsLowMark  int64         // LRU oldest-mtime to <= 4GiB
+
+	GlobalHighMark int64 // safety cap on total shared-cache (main+pr) > 45GiB
+	GlobalLowMark  int64 // target <= 35GiB when safety cap fires
 
 	TrashInterval time.Duration // async .trash-* scan cadence (default 30s)
 	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
@@ -231,6 +271,21 @@ func (c *Config) applyDefaults() {
 	if c.ToolMaxAge <= 0 {
 		c.ToolMaxAge = 15 * 24 * time.Hour // -mtime +14
 	}
+	if c.GoPathMaxAge <= 0 {
+		c.GoPathMaxAge = ccGoPathMaxAge
+	}
+	if c.GoPathHighMark <= 0 {
+		c.GoPathHighMark = ccGoPathHigh
+	}
+	if c.GoPathLowMark <= 0 {
+		c.GoPathLowMark = ccGoPathLow
+	}
+	if c.CiToolKeepCount <= 0 {
+		c.CiToolKeepCount = ccCiToolKeepCount
+	}
+	if c.CiToolMinAge <= 0 {
+		c.CiToolMinAge = ccCiToolMinAge
+	}
 	if c.MiseHighMark <= 0 {
 		c.MiseHighMark = ccMiseHigh
 	}
@@ -257,6 +312,42 @@ func (c *Config) applyDefaults() {
 	}
 	if c.NodeDepsLowMark <= 0 {
 		c.NodeDepsLowMark = ccNodeDepsLow
+	}
+	if c.NodeDepsManifestsHighMark <= 0 {
+		c.NodeDepsManifestsHighMark = ccNodeDepsManifestsHigh
+	}
+	if c.NodeDepsManifestsLowMark <= 0 {
+		c.NodeDepsManifestsLowMark = ccNodeDepsManifestsLow
+	}
+	if c.NodeDepsOverlaysHighMark <= 0 {
+		c.NodeDepsOverlaysHighMark = ccNodeDepsOverlaysHigh
+	}
+	if c.NodeDepsOverlaysLowMark <= 0 {
+		c.NodeDepsOverlaysLowMark = ccNodeDepsOverlaysLow
+	}
+	if c.CasPkgsMaxAge <= 0 {
+		c.CasPkgsMaxAge = ccCasPkgsMaxAge
+	}
+	if c.CasPkgsHighMark <= 0 {
+		c.CasPkgsHighMark = ccCasPkgsHigh
+	}
+	if c.CasPkgsLowMark <= 0 {
+		c.CasPkgsLowMark = ccCasPkgsLow
+	}
+	if c.GlobalHighMark <= 0 {
+		c.GlobalHighMark = ccGlobalHigh
+	}
+	if c.GlobalLowMark <= 0 {
+		if c.GlobalHighMark == ccGlobalHigh {
+			c.GlobalLowMark = ccGlobalLow
+		} else if c.GlobalHighMark > 10<<30 {
+			c.GlobalLowMark = c.GlobalHighMark - (10 << 30)
+		} else {
+			c.GlobalLowMark = halfMark(c.GlobalHighMark)
+		}
+	}
+	if c.GlobalLowMark >= c.GlobalHighMark {
+		c.GlobalLowMark = max(1, c.GlobalHighMark-1)
 	}
 	if c.TrashInterval <= 0 {
 		c.TrashInterval = DefaultTrashInterval
@@ -300,14 +391,15 @@ func (c *Config) applyDefaults() {
 type Pruner struct {
 	cfg Config
 
-	cycles            *prometheus.CounterVec // result: ok|abort
-	filesDeleted      *prometheus.CounterVec // bucket label
-	bytesFreed        prometheus.Counter
-	baggageclaimBytes prometheus.Gauge
-	trashBytes        prometheus.Gauge
-	sharedCacheBytes  prometheus.Gauge
-	trashDirsDeleted  prometheus.Counter
-	trashBytesFreed   prometheus.Counter
+	cycles                 *prometheus.CounterVec // result: ok|abort
+	filesDeleted           *prometheus.CounterVec // bucket label
+	bytesFreed             prometheus.Counter
+	baggageclaimBytes      prometheus.Gauge
+	trashBytes             prometheus.Gauge
+	sharedCacheBytes       prometheus.Gauge
+	sharedCacheBucketBytes *prometheus.GaugeVec // bucket label (bounded)
+	trashDirsDeleted       prometheus.Counter
+	trashBytesFreed        prometheus.Counter
 
 	trashMu      sync.Mutex
 	trashGaugeMu sync.Mutex
@@ -315,6 +407,43 @@ type Pruner struct {
 
 	slowScanMu   sync.Mutex
 	lastSlowScan time.Time
+}
+
+// knownSharedCacheBuckets defines the fixed bounded label set for
+// node_host_agent_concourse_shared_cache_bucket_bytes (plus "other").
+var knownSharedCacheBuckets = []string{
+	"go-mod", "go-build", "go", "mise", "bun", "uv", "pip", "affected",
+	"golangci-lint", "build", "build-app", "coverage", "ci-tool",
+	"sarif", "ctrf", "node-deps", "cas-pkgs", "trivy", "sonar",
+	"nx", "moon", "turbo", "npm", "pnpm", "cargo", "bin",
+	"py-tools", "proto", "uv-tools",
+}
+
+var knownSharedCacheBucketSet = func() map[string]bool {
+	m := make(map[string]bool, len(knownSharedCacheBuckets))
+	for _, b := range knownSharedCacheBuckets {
+		m[b] = true
+	}
+	return m
+}()
+
+func canonicalSharedCacheBucket(name string) string {
+	if name == "go-build" || strings.HasPrefix(name, "go-build-") {
+		return "go-build"
+	}
+	if knownSharedCacheBucketSet[name] {
+		return name
+	}
+	return "other"
+}
+
+func newBucketTotalsMap() map[string]uint64 {
+	m := make(map[string]uint64, len(knownSharedCacheBuckets)+1)
+	for _, b := range knownSharedCacheBuckets {
+		m[b] = 0
+	}
+	m["other"] = 0
+	return m
 }
 
 // New returns a pruner and registers its metrics
@@ -346,6 +475,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 		Name: "node_host_agent_concourse_shared_cache_bytes",
 		Help: "Total bytes in Concourse worker PVC shared-cache directories.",
 	})
+	p.sharedCacheBucketBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_concourse_shared_cache_bucket_bytes",
+		Help: "Bytes in Concourse worker PVC shared-cache directories by bucket.",
+	}, []string{"bucket"})
 	p.trashDirsDeleted = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "node_host_agent_concourse_trash_dirs_deleted_total",
 		Help: "Concourse worker .trash-* directories removed asynchronously.",
@@ -357,7 +490,7 @@ func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 	if err := subframe.RegisterAll(reg,
 		p.cycles, p.filesDeleted, p.bytesFreed,
 		p.baggageclaimBytes, p.trashBytes, p.sharedCacheBytes,
-		p.trashDirsDeleted, p.trashBytesFreed); err != nil {
+		p.sharedCacheBucketBytes, p.trashDirsDeleted, p.trashBytesFreed); err != nil {
 		return nil, err
 	}
 	return p, nil

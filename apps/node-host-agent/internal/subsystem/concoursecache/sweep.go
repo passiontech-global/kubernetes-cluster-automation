@@ -1,15 +1,18 @@
 // sweep.go — the sweep orchestration: the pvc-*/shared-cache walk,
 // the per-cache prune order, fs-pressure escalation (statfs →
-// high/crit tightened limits) and the one-level ownership/perm
-// invariant enforced before pruning, all pinned via *os.Root.
+// high/crit tightened limits), global 45->35 GiB safety cap, and the
+// one-level ownership/perm invariant enforced before pruning, all pinned
+// via *os.Root.
 package concoursecache
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,12 +28,12 @@ func (p *Pruner) reclaimSlab() {
 
 // Sweep runs one prune pass over every pvc-*/shared-cache under
 // openebsRoot and updates the Concourse PVC usage gauges
-// (baggageclaim, trash, shared-cache). The name check is the orphan
-// sweeper's strict pvc-<uuid> belt (pvcNameRe) — a hand-made pvc-* dir
-// or a stray pvc-* file is not a worker volume and gets no
-// chown/chmod/prune. Non-matching dirs, symlinked pvc/shared-cache
-// dirs, and non-Concourse PVCs (lacking shared-cache and .trash-*) are
-// skipped.
+// (baggageclaim, trash, shared-cache, and per-bucket breakdown).
+// The name check is the orphan sweeper's strict pvc-<uuid> belt
+// (pvcNameRe) — a hand-made pvc-* dir or a stray pvc-* file is not a
+// worker volume and gets no chown/chmod/prune. Non-matching dirs,
+// symlinked pvc/shared-cache dirs, and non-Concourse PVCs (lacking
+// shared-cache and .trash-*) are skipped.
 func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	genBefore := p.trashGen.Load()
 	now := p.cfg.Clock.Now()
@@ -40,6 +43,9 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 			p.setBaggageclaimBytesIfUnchanged(0, genBefore)
 			p.setTrashBytesIfUnchanged(0, genBefore)
 			p.sharedCacheBytes.Set(0)
+			for b := range newBucketTotalsMap() {
+				p.sharedCacheBucketBytes.WithLabelValues(b).Set(0)
+			}
 			p.cycles.WithLabelValues("ok").Inc()
 			return nil
 		}
@@ -55,6 +61,10 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	}
 	pressure, pressureOK := p.fsPressure(openebsRoot)
 	doSlowScan := p.shouldRunSlowScan(now, pressure, pressureOK)
+	var bucketTotals map[string]uint64
+	if doSlowScan {
+		bucketTotals = newBucketTotalsMap()
+	}
 	var baggageclaimTotal, trashIndicatorTotal, sharedCacheTotal uint64
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
@@ -68,7 +78,7 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		if err != nil {
 			continue
 		}
-		bc, tr, sc := p.processConcoursePVC(ctx, pvcRoot, filepath.Join(openebsRoot, e.Name()), doSlowScan)
+		bc, tr, sc := p.processConcoursePVC(ctx, pvcRoot, filepath.Join(openebsRoot, e.Name()), doSlowScan, bucketTotals)
 		_ = pvcRoot.Close()
 		baggageclaimTotal += bc
 		trashIndicatorTotal += tr
@@ -81,6 +91,9 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 	if doSlowScan {
 		p.setBaggageclaimBytesIfUnchanged(baggageclaimTotal, genBefore)
 		p.sharedCacheBytes.Set(float64(sharedCacheTotal))
+		for b, v := range bucketTotals {
+			p.sharedCacheBucketBytes.WithLabelValues(b).Set(float64(v))
+		}
 		p.markSlowScan(now)
 	}
 	p.setTrashBytesIfUnchanged(trashIndicatorTotal, genBefore)
@@ -133,7 +146,7 @@ func (p *Pruner) setBaggageclaimBytesIfUnchanged(bytes uint64, genBefore uint64)
 // counted in O(1) without walking pending-delete trees. PVCs without
 // shared-cache and without .trash-* are non-Concourse volumes (e.g.
 // Garage/CNPG/Loki) and return all zeroes.
-func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcDisplay string, doSlowScan bool) (baggageclaimBytes, trashBytes, sharedCacheBytes uint64) {
+func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcDisplay string, doSlowScan bool, bucketTotals map[string]uint64) (baggageclaimBytes, trashBytes, sharedCacheBytes uint64) {
 	pvcEntries, err := fs.ReadDir(pvcRoot.FS(), ".")
 	if err != nil {
 		return 0, 0, 0
@@ -161,7 +174,7 @@ func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcD
 
 	if hasSharedCache {
 		if scRoot, err := openSubRootNoSymlink(pvcRoot, concourse.SharedCacheName); err == nil {
-			sharedCacheBytes = p.pruneSharedCacheRoot(ctx, scRoot, filepath.Join(pvcDisplay, concourse.SharedCacheName), doSlowScan)
+			sharedCacheBytes = p.pruneSharedCacheRoot(ctx, scRoot, filepath.Join(pvcDisplay, concourse.SharedCacheName), doSlowScan, bucketTotals)
 			_ = scRoot.Close()
 		}
 	}
@@ -216,31 +229,70 @@ func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcD
 	return baggageclaimBytes, trashBytes, sharedCacheBytes
 }
 
-func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string, doSlowScan bool) uint64 {
+func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string, doSlowScan bool, bucketTotals map[string]uint64) uint64 {
 	log := logger().With("subsystem", "concourse-cache", "cacheRoot", scDisplay)
 	p.enforcePermsRoot(scRoot, log)
-	eff := p.escalatedLimits(scDisplay, log)
+	eff, pct, pressured := p.escalatedLimitsWithStatus(scDisplay, log)
 
-	// Open pr before walking scRoot so diskUsageExceptRoot inside
-	// prunePartitionBucketsRoot knows whether "pr" will be summed by
-	// prRoot directly (when pr is a real directory) vs counted as an
-	// entry on scRoot (if pr is a symlink or file).
+	// Open pr before walking scRoot so partition accounting knows whether
+	// "pr" will be summed by prRoot directly (when pr is a real directory)
+	// vs counted as an entry on scRoot (if pr is a symlink or file).
 	prRoot, prErr := openSubRootNoSymlink(scRoot, "pr")
 	if prRoot != nil {
 		defer func() { _ = prRoot.Close() }()
 	}
-	mainBytes := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
+	mainBytes, mainBuckets := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
 
 	var prBytes uint64
+	var prBuckets map[string]uint64
 	if prErr == nil {
 		prLog := log.With("partition", "pr")
 		p.enforcePermsRoot(prRoot, prLog)
-		prBytes = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
+		prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
 	}
 	if !doSlowScan {
 		return 0
 	}
-	return mainBytes + prBytes
+
+	total := mainBytes + prBytes
+	// Global safety cap: even when nodefs < 75%, if total shared-cache
+	// exceeds GlobalHighMark (45 GiB), run a local DiskHigh pass targeting
+	// GlobalLowMark (35 GiB).
+	if p.cfg.GlobalHighMark > 0 && int64(total) > p.cfg.GlobalHighMark && ctx.Err() == nil {
+		log.Warn("shared-cache exceeds global safety cap — running local DiskHigh pass",
+			"totalGiB", float64(total)/(1<<30),
+			"globalHighGiB", float64(p.cfg.GlobalHighMark)/(1<<30),
+			"globalLowGiB", float64(p.cfg.GlobalLowMark)/(1<<30))
+		crit := pressured && pct >= p.cfg.DiskCritPct
+		if !pressured {
+			highEff := applyPressureLimits(p.cfg, false)
+			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, highEff, true, prErr == nil, log)
+			if prErr == nil {
+				prLog := log.With("partition", "pr")
+				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(highEff), true, false, prLog)
+			}
+			total = mainBytes + prBytes
+		}
+		if p.cfg.GlobalLowMark > 0 && int64(total) > p.cfg.GlobalLowMark && ctx.Err() == nil {
+			targetEff := scaleMarksForTarget(applyPressureLimits(p.cfg, crit), total, uint64(p.cfg.GlobalLowMark))
+			mainBytes, mainBuckets = p.prunePartitionBucketsRoot(ctx, scRoot, targetEff, true, prErr == nil, log)
+			if prErr == nil {
+				prLog := log.With("partition", "pr")
+				prBytes, prBuckets = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(targetEff), true, false, prLog)
+			}
+			total = mainBytes + prBytes
+		}
+	}
+
+	if bucketTotals != nil {
+		for b, v := range mainBuckets {
+			bucketTotals[b] += v
+		}
+		for b, v := range prBuckets {
+			bucketTotals[b] += v
+		}
+	}
+	return total
 }
 
 func halfMark(v int64) int64 {
@@ -250,15 +302,56 @@ func halfMark(v int64) int64 {
 	return max(1, v/2)
 }
 
+func scaleMark(v int64, target, curTotal uint64) int64 {
+	if v <= 0 || curTotal == 0 || target >= curTotal {
+		return v
+	}
+	capped := min(v, int64(curTotal))
+	scaled := int64(float64(capped) * (float64(target) / float64(curTotal)))
+	return max(1, scaled)
+}
+
+func scaleMarksForTarget(cfg Config, curTotal, target uint64) Config {
+	cfg.GoBuildHighMark = scaleMark(cfg.GoBuildHighMark, target, curTotal)
+	cfg.GoBuildLowMark = scaleMark(cfg.GoBuildLowMark, target, curTotal)
+	cfg.CasPkgsHighMark = scaleMark(cfg.CasPkgsHighMark, target, curTotal)
+	cfg.CasPkgsLowMark = scaleMark(cfg.CasPkgsLowMark, target, curTotal)
+	cfg.BuildHighMark = scaleMark(cfg.BuildHighMark, target, curTotal)
+	cfg.BuildLowMark = scaleMark(cfg.BuildLowMark, target, curTotal)
+	cfg.TurboHighMark = scaleMark(cfg.TurboHighMark, target, curTotal)
+	cfg.TurboLowMark = scaleMark(cfg.TurboLowMark, target, curTotal)
+	cfg.GoPathHighMark = scaleMark(cfg.GoPathHighMark, target, curTotal)
+	cfg.GoPathLowMark = scaleMark(cfg.GoPathLowMark, target, curTotal)
+	cfg.NodeDepsHighMark = scaleMark(cfg.NodeDepsHighMark, target, curTotal)
+	cfg.NodeDepsLowMark = scaleMark(cfg.NodeDepsLowMark, target, curTotal)
+	cfg.NodeDepsManifestsHighMark = scaleMark(cfg.NodeDepsManifestsHighMark, target, curTotal)
+	cfg.NodeDepsManifestsLowMark = scaleMark(cfg.NodeDepsManifestsLowMark, target, curTotal)
+	cfg.NodeDepsOverlaysHighMark = scaleMark(cfg.NodeDepsOverlaysHighMark, target, curTotal)
+	cfg.NodeDepsOverlaysLowMark = scaleMark(cfg.NodeDepsOverlaysLowMark, target, curTotal)
+	cfg.MiseHighMark = scaleMark(cfg.MiseHighMark, target, curTotal)
+	cfg.MiseLowMark = scaleMark(cfg.MiseLowMark, target, curTotal)
+	cfg.GoModHighMark = scaleMark(cfg.GoModHighMark, target, curTotal)
+	cfg.GoModLowMark = scaleMark(cfg.GoModLowMark, target, curTotal)
+	return cfg
+}
+
 func prPartitionLimits(cfg Config) Config {
 	cfg.GoBuildHighMark = halfMark(cfg.GoBuildHighMark)
 	cfg.GoBuildLowMark = halfMark(cfg.GoBuildLowMark)
+	cfg.CasPkgsHighMark = halfMark(cfg.CasPkgsHighMark)
+	cfg.CasPkgsLowMark = halfMark(cfg.CasPkgsLowMark)
 	cfg.BuildHighMark = halfMark(cfg.BuildHighMark)
 	cfg.BuildLowMark = halfMark(cfg.BuildLowMark)
 	cfg.TurboHighMark = halfMark(cfg.TurboHighMark)
 	cfg.TurboLowMark = halfMark(cfg.TurboLowMark)
+	cfg.GoPathHighMark = halfMark(cfg.GoPathHighMark)
+	cfg.GoPathLowMark = halfMark(cfg.GoPathLowMark)
 	cfg.NodeDepsHighMark = halfMark(cfg.NodeDepsHighMark)
 	cfg.NodeDepsLowMark = halfMark(cfg.NodeDepsLowMark)
+	cfg.NodeDepsManifestsHighMark = halfMark(cfg.NodeDepsManifestsHighMark)
+	cfg.NodeDepsManifestsLowMark = halfMark(cfg.NodeDepsManifestsLowMark)
+	cfg.NodeDepsOverlaysHighMark = halfMark(cfg.NodeDepsOverlaysHighMark)
+	cfg.NodeDepsOverlaysLowMark = halfMark(cfg.NodeDepsOverlaysLowMark)
 	cfg.MiseHighMark = halfMark(cfg.MiseHighMark)
 	cfg.MiseLowMark = halfMark(cfg.MiseLowMark)
 	cfg.GoModHighMark = halfMark(cfg.GoModHighMark)
@@ -266,10 +359,10 @@ func prPartitionLimits(cfg Config) Config {
 	return cfg
 }
 
-func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, log *slog.Logger) uint64 {
+func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, log *slog.Logger) (uint64, map[string]uint64) {
 	var walked map[string]uint64
 	if doSlowScan {
-		walked = make(map[string]uint64, 24)
+		walked = make(map[string]uint64, 32)
 		if skipPR {
 			walked["pr"] = 0
 		}
@@ -280,22 +373,40 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 		}
 	}
 
-	// go-build: stale entries + its own size cap (reclaims slab per cache dir).
+	// go-build + go-build-*: aggregate cap per partition + gocacheprog L1 ref-aware prune.
 	p.pruneGoBuildRoot(ctx, root, eff, walked, log)
 
-	// Artifact bus: 48h files + empty dirs, plus build <key> cap in one pass.
-	sz, ok := p.pruneAndCapTopLevelDirsRoot(ctx, root, "build",
-		eff.ArtifactMaxAge, eff.BuildHighMark, eff.BuildLowMark, log)
-	record("build", sz, ok)
-	sz, ok = p.pruneAgeBucketRoot(ctx, root, "coverage", eff.ArtifactMaxAge, true, doSlowScan, log)
-	record("coverage", sz, ok)
+	// cas-pkgs: flock-protected hardlink pool TTL + LRU cap.
+	sz, ok := p.pruneCasPkgsRoot(ctx, root, eff, log)
+	record("cas-pkgs", sz, ok)
 	p.reclaimSlab()
 
-	// affected + ytt: 72h files, no dir cleanup.
-	for _, b := range []string{"affected", "ytt"} {
-		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.StaleMaxAge, false, doSlowScan, log)
+	// Artifact bus: 48h files + empty dirs, plus shared build + build-app cap in one pass.
+	buildSizes, buildOpened := p.pruneAndCapSharedTopLevelDirsRoot(ctx, root, []string{"build", "build-app"},
+		eff.ArtifactMaxAge, eff.BuildHighMark, eff.BuildLowMark, log)
+	for _, b := range []string{"build", "build-app"} {
+		record(b, buildSizes[b], buildOpened[b])
+	}
+	for _, b := range []string{"coverage", "sarif"} {
+		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ArtifactMaxAge, true, doSlowScan, log)
 		record(b, sz, ok)
 	}
+	sz, ok = p.pruneCtrfRoot(ctx, root, eff.ArtifactMaxAge, doSlowScan, log)
+	record("ctrf", sz, ok)
+	p.reclaimSlab()
+
+	// affected: 72h files, no dir cleanup.
+	sz, ok = p.pruneAgeBucketRoot(ctx, root, "affected", eff.StaleMaxAge, false, doSlowScan, log)
+	record("affected", sz, ok)
+
+	// go (GOPATH): 72h files + 2->1 GiB cap.
+	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "go", eff.GoPathMaxAge, eff.GoPathHighMark, eff.GoPathLowMark, log)
+	record("go", sz, ok)
+
+	// ci-tool: keep latest 3 ci-tool-* binaries, prune older excess >60m.
+	sz, ok = p.pruneCiToolRoot(ctx, root, eff, doSlowScan, log)
+	record("ci-tool", sz, ok)
+
 	// nx + moon + turbo task-graph caches: 8d files + empty dirs;
 	// turbo also enforces its 4GiB -> 2GiB file cap in one pass.
 	for _, b := range []string{"nx", "moon"} {
@@ -323,7 +434,7 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	p.reclaimSlab()
 
 	if !doSlowScan {
-		return 0
+		return 0, nil
 	}
 	sz, ok = p.pruneMiseRoot(ctx, root, eff, log)
 	record("mise", sz, ok)
@@ -333,7 +444,271 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	record("go-mod", sz, ok)
 	p.reclaimSlab()
 
-	return diskUsageExceptRoot(ctx, root, walked)
+	return summarizePartitionUsageRoot(ctx, root, walked, skipPR)
+}
+
+func summarizePartitionUsageRoot(ctx context.Context, root *os.Root, walked map[string]uint64, skipPR bool) (uint64, map[string]uint64) {
+	buckets := make(map[string]uint64, len(walked)+1)
+	var total uint64
+	for k, v := range walked {
+		if skipPR && k == "pr" {
+			continue
+		}
+		total += v
+		buckets[canonicalSharedCacheBucket(k)] += v
+	}
+
+	if fi, err := root.Stat("."); err == nil {
+		b := entryBlocks(fi)
+		total += b
+		buckets["other"] += b
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return total, buckets
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return total, buckets
+		}
+		name := e.Name()
+		if _, done := walked[name]; done {
+			continue
+		}
+		var sz uint64
+		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
+			if sub, serr := openSubRootNoSymlink(root, name); serr == nil {
+				sz = diskUsageRoot(ctx, sub)
+				_ = sub.Close()
+			}
+		} else if info, ierr := e.Info(); ierr == nil {
+			sz = entryBlocks(info)
+		}
+		total += sz
+		buckets[canonicalSharedCacheBucket(name)] += sz
+	}
+	return total, buckets
+}
+
+func isCtrfExemptName(name string) bool {
+	return name == "flake-ledger.jsonl" ||
+		name == "flake-ledger.jsonl.lock" ||
+		strings.HasPrefix(name, "flake-ledger.jsonl.")
+}
+
+// pruneCtrfRoot removes <head-sha>/ subdirs (and loose non-ledger files)
+// older than maxAge (48h) while strictly exempting flake-ledger.jsonl and
+// its .lock sibling from age deletion.
+func (p *Pruner) pruneCtrfRoot(ctx context.Context, scRoot *os.Root, maxAge time.Duration, trackSize bool, log *slog.Logger) (uint64, bool) {
+	dirRoot, err := openSubRootNoSymlink(scRoot, "ctrf")
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	entries, err := fs.ReadDir(dirRoot.FS(), ".")
+	if err != nil {
+		return 0, false
+	}
+	now := p.cfg.Clock.Now()
+	var sz uint64
+	if trackSize {
+		if fi, serr := dirRoot.Stat("."); serr == nil {
+			sz += entryBlocks(fi)
+		}
+	}
+
+	var dirsRemoved, filesRemoved int
+	var freed int64
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return sz, true
+		}
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		name := e.Name()
+		info, ierr := e.Info()
+		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if isCtrfExemptName(name) {
+			if name == "flake-ledger.jsonl" && info.Mode().IsRegular() && info.Size() > ccCtrfLedgerMaxBytes {
+				log.Warn("ctrf: flake-ledger.jsonl exceeds size threshold",
+					"bytes", info.Size(), "maxBytes", ccCtrfLedgerMaxBytes)
+			}
+			if trackSize {
+				sz += entryBlocks(info)
+			}
+			continue
+		}
+		if info.IsDir() {
+			subRoot, serr := openSubRootNoSymlink(dirRoot, name)
+			if serr != nil {
+				continue
+			}
+			var newest time.Time
+			hasFiles := false
+			var subSz uint64
+			_ = fs.WalkDir(subRoot.FS(), ".", func(_ string, d fs.DirEntry, werr error) error {
+				if werr != nil || d.Type()&fs.ModeSymlink != 0 {
+					return nil //nolint:nilerr // unreadable entries are skipped, never fatal
+				}
+				fi, ferr := d.Info()
+				if ferr != nil || fi.Mode()&os.ModeSymlink != 0 {
+					return nil //nolint:nilerr // unreadable entries are skipped, never fatal
+				}
+				subSz += entryBlocks(fi)
+				if !d.IsDir() {
+					if !hasFiles || fi.ModTime().After(newest) {
+						newest = fi.ModTime()
+						hasFiles = true
+					}
+				}
+				return nil
+			})
+			_ = subRoot.Close()
+			if !hasFiles {
+				newest = info.ModTime()
+			}
+			if now.Sub(newest) > maxAge {
+				if rerr := removeTreeRoot(dirRoot, name); rerr == nil {
+					dirsRemoved++
+					freed += int64(subSz)
+					p.filesDeleted.WithLabelValues("ctrf").Inc()
+					p.bytesFreed.Add(float64(subSz))
+					continue
+				}
+			}
+			if trackSize {
+				sz += subSz
+			}
+			continue
+		}
+		if info.Mode().IsRegular() {
+			blocks := entryBlocks(info)
+			if now.Sub(info.ModTime()) > maxAge {
+				if uerr := unlinkRootNoFollow(dirRoot, name, 0); uerr == nil {
+					filesRemoved++
+					freed += int64(blocks)
+					p.filesDeleted.WithLabelValues("ctrf").Inc()
+					p.bytesFreed.Add(float64(blocks))
+					continue
+				}
+			}
+			if trackSize {
+				sz += blocks
+			}
+		}
+	}
+	if dirsRemoved > 0 || filesRemoved > 0 {
+		log.Info("age prune", "bucket", "ctrf",
+			"dirs", dirsRemoved, "files", filesRemoved,
+			"freedGiB", float64(freed)/(1<<30))
+	}
+	return sz, true
+}
+
+// pruneCiToolRoot keeps the latest CiToolKeepCount (3) ci-tool-* binaries
+// and removes older excess entries past CiToolMinAge (60m).
+func (p *Pruner) pruneCiToolRoot(ctx context.Context, scRoot *os.Root, cfg Config, trackSize bool, log *slog.Logger) (uint64, bool) {
+	dirRoot, err := openSubRootNoSymlink(scRoot, "ci-tool")
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	entries, err := fs.ReadDir(dirRoot.FS(), ".")
+	if err != nil {
+		return 0, false
+	}
+	now := p.cfg.Clock.Now()
+	var sz uint64
+	if trackSize {
+		if fi, serr := dirRoot.Stat("."); serr == nil {
+			sz += entryBlocks(fi)
+		}
+	}
+
+	type ciToolItem struct {
+		name    string
+		isDir   bool
+		bytes   uint64
+		modTime time.Time
+	}
+	var items []ciToolItem
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return sz, true
+		}
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		name := e.Name()
+		info, ierr := e.Info()
+		if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		var bytes uint64
+		if info.IsDir() {
+			if sub, serr := openSubRootNoSymlink(dirRoot, name); serr == nil {
+				bytes = diskUsageRoot(ctx, sub)
+				_ = sub.Close()
+			}
+		} else {
+			bytes = entryBlocks(info)
+		}
+		if !strings.HasPrefix(name, "ci-tool-") {
+			if trackSize {
+				sz += bytes
+			}
+			continue
+		}
+		items = append(items, ciToolItem{
+			name:    name,
+			isDir:   info.IsDir(),
+			bytes:   bytes,
+			modTime: info.ModTime(),
+		})
+	}
+
+	// Sort newest-first so items[:keep] are retained.
+	slices.SortFunc(items, func(a, b ciToolItem) int {
+		if c := cmp.Compare(b.modTime.UnixNano(), a.modTime.UnixNano()); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.name, a.name)
+	})
+
+	keep := max(1, cfg.CiToolKeepCount)
+	var removed int
+	var freed int64
+	for i, it := range items {
+		if i >= keep && now.Sub(it.modTime) > cfg.CiToolMinAge {
+			var rerr error
+			if it.isDir {
+				rerr = removeTreeRoot(dirRoot, it.name)
+			} else if unlinkErr := unlinkRootNoFollow(dirRoot, it.name, 0); unlinkErr != nil {
+				rerr = unlinkErr
+			}
+			if rerr == nil {
+				removed++
+				freed += int64(it.bytes)
+				p.filesDeleted.WithLabelValues("ci-tool").Inc()
+				p.bytesFreed.Add(float64(it.bytes))
+				continue
+			}
+			log.Warn("ci-tool: excess binary removal failed", "entry", it.name, "error", rerr)
+		}
+		if trackSize {
+			sz += it.bytes
+		}
+	}
+	if removed > 0 {
+		log.Info("ci-tool trimmed", "removed", removed, "kept", min(keep, len(items)),
+			"freedGiB", float64(freed)/(1<<30))
+	}
+	return sz, true
 }
 
 // fsPressure returns the used percent of the filesystem holding
@@ -364,21 +739,10 @@ func (p *Pruner) fsPressure(path string) (pct float64, ok bool) {
 	return max(diskPct, inodePct), true
 }
 
-// escalatedLimits returns the effective prune config for one
-// shared-cache: the configured knobs unchanged under normal fs
-// pressure, tightened once DiskHighPct/DiskCritPct are crossed (see
-// their doc). Pressure is measured on sc itself — every pvc-* dir
-// could in principle sit on a different filesystem.
-func (p *Pruner) escalatedLimits(sc string, log *slog.Logger) Config {
-	eff := p.cfg
-	pct, ok := p.fsPressure(sc)
-	if !ok || pct < eff.DiskHighPct {
-		return eff
-	}
-	crit := pct >= eff.DiskCritPct
+func applyPressureLimits(eff Config, crit bool) Config {
 	ages := []*time.Duration{
 		&eff.GoBuildMaxAge, &eff.ArtifactMaxAge, &eff.StaleMaxAge,
-		&eff.GraphMaxAge, &eff.ToolMaxAge,
+		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
 		&eff.NodeDepsDirMaxAge, &eff.NodeDepsLockAge,
 	}
 	for _, d := range ages {
@@ -393,19 +757,54 @@ func (p *Pruner) escalatedLimits(sc string, log *slog.Logger) Config {
 			*d /= 2 // high: prune twice as eagerly as scheduled
 		}
 	}
+	if crit {
+		eff.CasPkgsMaxAge = min(eff.CasPkgsMaxAge, ccCasPkgsCritMaxAge)
+		eff.MiseMaxAge = min(eff.MiseMaxAge, ccMiseCritMaxAge)
+	} else {
+		eff.CasPkgsMaxAge /= 2
+	}
 	// Size caps engage at their LOW marks — under pressure the trim
 	// trigger and the trim target collapse to the low watermark.
 	eff.GoBuildHighMark = eff.GoBuildLowMark
 	eff.BuildHighMark = eff.BuildLowMark
 	eff.TurboHighMark = eff.TurboLowMark
+	eff.GoPathHighMark = eff.GoPathLowMark
 	eff.NodeDepsHighMark = eff.NodeDepsLowMark
+	eff.NodeDepsManifestsHighMark = eff.NodeDepsManifestsLowMark
+	eff.NodeDepsOverlaysHighMark = eff.NodeDepsOverlaysLowMark
+	eff.CasPkgsHighMark = eff.CasPkgsLowMark
+	eff.MiseHighMark = min(eff.MiseHighMark, ccMiseHighPressure)
+	eff.MiseLowMark = min(eff.MiseLowMark, min(eff.MiseHighMark, ccMiseLowPressure))
+	eff.GoModHighMark = min(eff.GoModHighMark, ccGoModHighPressure)
+	eff.GoModLowMark = min(eff.GoModLowMark, min(eff.GoModHighMark, ccGoModLowPressure))
+	return eff
+}
+
+// escalatedLimits returns the effective prune config for one
+// shared-cache: the configured knobs unchanged under normal fs
+// pressure, tightened once DiskHighPct/DiskCritPct are crossed (see
+// their doc). Pressure is measured on sc itself — every pvc-* dir
+// could in principle sit on a different filesystem.
+func (p *Pruner) escalatedLimits(sc string, log *slog.Logger) Config {
+	eff, _, _ := p.escalatedLimitsWithStatus(sc, log)
+	return eff
+}
+
+func (p *Pruner) escalatedLimitsWithStatus(sc string, log *slog.Logger) (Config, float64, bool) {
+	eff := p.cfg
+	pct, ok := p.fsPressure(sc)
+	if !ok || pct < eff.DiskHighPct {
+		return eff, pct, false
+	}
+	crit := pct >= eff.DiskCritPct
+	eff = applyPressureLimits(eff, crit)
 	level := "high"
 	if crit {
 		level = "crit"
 	}
 	log.Warn("fs pressure — escalating shared-cache prune",
 		"usedPct", pct, "pressureLevel", level)
-	return eff
+	return eff, pct, true
 }
 
 // enforcePerms is `chown 4294967294:4294967294 "$SC" "$SC"/* &&

@@ -4,5 +4,9 @@
 package envnames
 
 const (
-	EnvConcourseCacheInterval = "NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL"
+	EnvConcourseCacheInterval     = "NODE_HOST_AGENT_CONCOURSE_CACHE_INTERVAL"
+	EnvConcourseCacheGlobalCapGiB = "NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_CAP_GIB"
+	EnvConcourseCacheGlobalLowGiB = "NODE_HOST_AGENT_CONCOURSE_CACHE_GLOBAL_LOW_GIB"
+	EnvConcourseGoBuildCapGiB     = "NODE_HOST_AGENT_CONCOURSE_GOBUILD_CAP_GIB"
+	EnvConcourseCasPkgsCapGiB     = "NODE_HOST_AGENT_CONCOURSE_CAS_PKGS_CAP_GIB"
 )

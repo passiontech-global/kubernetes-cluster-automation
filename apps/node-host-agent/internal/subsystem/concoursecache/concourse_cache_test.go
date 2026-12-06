@@ -366,26 +366,24 @@ func TestBuildSizeCap(t *testing.T) {
 	ccPresent(t, filepath.Join(dir, "k-new"))
 }
 
-// affected + ytt: 72h files die, but empty dirs are NEVER swept —
-// the script gave these buckets no dir cleanup.
-func TestAffectedYtt(t *testing.T) {
+// affected: 72h files die, but empty dirs are NEVER swept —
+// the script gave this bucket no dir cleanup.
+func TestAffected(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("ay"))
 
-	for _, bucket := range []string{"affected", "ytt"} {
-		old := ccFile(t, filepath.Join(sc, bucket, "dead"), 4, 73*time.Hour)
-		fresh := ccFile(t, filepath.Join(sc, bucket, "live"), 4, 71*time.Hour)
-		empty := filepath.Join(sc, bucket, "empty-sub")
-		ccDir(t, empty, 0)
+	old := ccFile(t, filepath.Join(sc, "affected", "dead"), 4, 73*time.Hour)
+	fresh := ccFile(t, filepath.Join(sc, "affected", "live"), 4, 71*time.Hour)
+	empty := filepath.Join(sc, "affected", "empty-sub")
+	ccDir(t, empty, 0)
 
-		p := ccPruner(t, nil)
-		if err := p.Sweep(context.Background(), root); err != nil {
-			t.Fatal(err)
-		}
-		ccMissing(t, old)
-		ccPresent(t, fresh)
-		ccPresent(t, empty) // no -type d -empty for this bucket
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
 	}
+	ccMissing(t, old)
+	ccPresent(t, fresh)
+	ccPresent(t, empty) // no -type d -empty for this bucket
 }
 
 // nx + moon: 8d files die, empty dirs are swept.
@@ -598,7 +596,7 @@ func TestContextCancelled(t *testing.T) {
 func TestSweepSharedCacheFunc(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("fn"))
-	old := ccFile(t, filepath.Join(sc, "ytt", "stale"), 4, 73*time.Hour)
+	old := ccFile(t, filepath.Join(sc, "affected", "stale"), 4, 73*time.Hour)
 	if err := SweepSharedCache(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
@@ -1459,22 +1457,22 @@ func TestSweepRejectsSymlinkedSharedCacheAndBucketIntraSymlink(t *testing.T) {
 	}
 
 	// Case 2: intra-root symlink bucket go-build -> go-mod, plus
-	// escaping intermediate and leaf symlinks inside ytt & node-deps.
+	// escaping intermediate and leaf symlinks inside affected & node-deps.
 	sc := mkSharedCache(t, root, ccPVCName("intra"))
 	precious := ccFile(t, filepath.Join(sc, "go-mod", "keep"), 8, 200*time.Hour)
 	if err := os.Symlink("go-mod", filepath.Join(sc, "go-build")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(sc, "ytt"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(sc, "affected"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(sc, "ytt", "escape-dir")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(sc, "affected", "escape-dir")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideOld, filepath.Join(sc, "ytt", "escape-leaf")); err != nil {
+	if err := os.Symlink(outsideOld, filepath.Join(sc, "affected", "escape-leaf")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(precious, filepath.Join(sc, "ytt", "intra-leaf")); err != nil {
+	if err := os.Symlink(precious, filepath.Join(sc, "affected", "intra-leaf")); err != nil {
 		t.Fatal(err)
 	}
 

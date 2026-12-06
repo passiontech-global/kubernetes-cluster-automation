@@ -6,6 +6,7 @@
 package concoursecache
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"log/slog"
@@ -277,16 +278,10 @@ func (p *Pruner) trimTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, buc
 	return sz - uint64(removedBytes)
 }
 
-// pruneAndCapTopLevelDirsRoot folds age-pruning, empty-dir collapse,
-// and first-level dir size capping into one walk of bucket (e.g. build),
-// returning surviving allocated block bytes when opened.
-func (p *Pruner) pruneAndCapTopLevelDirsRoot(ctx context.Context, scRoot *os.Root, bucket string, maxAge time.Duration, high, low int64, log *slog.Logger) (uint64, bool) {
-	dirRoot, err := openSubRootNoSymlink(scRoot, bucket)
-	if err != nil {
-		return 0, false
-	}
-	defer func() { _ = dirRoot.Close() }()
-
+// pruneAndCapSharedTopLevelDirsRoot folds age-pruning, empty-dir collapse,
+// and shared first-level dir size capping across multiple sibling buckets
+// (e.g. build + build-app sharing one 6->3 GiB budget).
+func (p *Pruner) pruneAndCapSharedTopLevelDirsRoot(ctx context.Context, scRoot *os.Root, buckets []string, maxAge time.Duration, high, low int64, log *slog.Logger) (map[string]uint64, map[string]bool) {
 	type buildDirInfo struct {
 		path    string
 		top     string
@@ -294,110 +289,175 @@ func (p *Pruner) pruneAndCapTopLevelDirsRoot(ctx context.Context, scRoot *os.Roo
 		blocks  uint64
 		modTime time.Time
 	}
+	type sharedTopDir struct {
+		bucket  string
+		dirRoot *os.Root
+		path    string
+		blocks  uint64
+		modTime time.Time
+	}
+
+	perBucket := make(map[string]uint64, len(buckets))
+	opened := make(map[string]bool, len(buckets))
+	var openRoots []*os.Root
+	defer func() {
+		for _, r := range openRoots {
+			_ = r.Close()
+		}
+	}()
 
 	now := p.cfg.Clock.Now()
-	perDir := map[string]uint64{}
-	var dirs []buildDirInfo
-	var sz uint64
-	var ageDeleted, ageFailed int
-	var ageFreed int64
-	var ageErr error
+	var allTopDirs []sharedTopDir
 
-	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
+	for _, bucket := range buckets {
+		if ctx.Err() != nil {
+			return perBucket, opened
 		}
+		dirRoot, err := openSubRootNoSymlink(scRoot, bucket)
 		if err != nil {
-			log.Debug("age prune: unreadable entry skipped",
-				"bucket", bucket, "path", rel, "error", err)
-			return nil
+			continue
 		}
-		info, err := d.Info()
-		if err != nil {
-			log.Debug("age prune: unreadable entry skipped",
-				"bucket", bucket, "path", rel, "error", err)
-			return nil
-		}
-		blocks := entryBlocks(info)
-		if !d.IsDir() && d.Type().IsRegular() && now.Sub(info.ModTime()) > maxAge {
-			if rerr := unlinkRootNoFollow(dirRoot, rel, 0); rerr == nil {
-				ageDeleted++
-				ageFreed += int64(blocks)
+		openRoots = append(openRoots, dirRoot)
+		opened[bucket] = true
+
+		perDir := map[string]uint64{}
+		var dirs []buildDirInfo
+		var sz uint64
+		var ageDeleted, ageFailed int
+		var ageFreed int64
+		var ageErr error
+
+		_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			if err != nil {
+				log.Debug("age prune: unreadable entry skipped",
+					"bucket", bucket, "path", rel, "error", err)
 				return nil
-			} else {
-				ageFailed++
-				ageErr = rerr
 			}
-		}
-		sz += blocks
-		if rel == "." {
-			return nil
-		}
-		top := rel
-		isTop := true
-		if i := strings.IndexByte(top, '/'); i >= 0 {
-			top = top[:i]
-			isTop = false
-		}
-		perDir[top] += blocks
-		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			dirs = append(dirs, buildDirInfo{
-				path:    rel,
-				top:     top,
-				isTop:   isTop,
-				blocks:  blocks,
-				modTime: info.ModTime(),
-			})
-		}
-		return nil
-	})
-
-	p.recordAgePrune(bucket, ageDeleted, ageFailed, ageFreed, ageErr, log)
-	if ctx.Err() != nil {
-		return sz, true
-	}
-
-	var removedTop map[string]bool
-	if ageDeleted > 0 {
-		removedTop = make(map[string]bool)
-		var emptyDirs int
-		batch := newDirFDBatch(dirRoot, 128)
-		for i := len(dirs) - 1; i >= 0; i-- {
-			if ctx.Err() != nil {
-				break
+			info, err := d.Info()
+			if err != nil {
+				log.Debug("age prune: unreadable entry skipped",
+					"bucket", bucket, "path", rel, "error", err)
+				return nil
 			}
-			d := dirs[i]
-			err := batch.unlink(d.path, unix.AT_REMOVEDIR)
-			if isPermErr(err) {
-				batch.chmodDirWritable(path.Dir(d.path))
-				err = batch.unlink(d.path, unix.AT_REMOVEDIR)
-			}
-			if err == nil {
-				emptyDirs++
-				sz -= d.blocks
-				perDir[d.top] -= d.blocks
-				if d.isTop {
-					removedTop[d.path] = true
+			blocks := entryBlocks(info)
+			if !d.IsDir() && d.Type().IsRegular() && now.Sub(info.ModTime()) > maxAge {
+				if rerr := unlinkRootNoFollow(dirRoot, rel, 0); rerr == nil {
+					ageDeleted++
+					ageFreed += int64(blocks)
+					return nil
+				} else {
+					ageFailed++
+					ageErr = rerr
 				}
 			}
+			sz += blocks
+			if rel == "." {
+				return nil
+			}
+			top := rel
+			isTop := true
+			if i := strings.IndexByte(top, '/'); i >= 0 {
+				top = top[:i]
+				isTop = false
+			}
+			perDir[top] += blocks
+			if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+				dirs = append(dirs, buildDirInfo{
+					path:    rel,
+					top:     top,
+					isTop:   isTop,
+					blocks:  blocks,
+					modTime: info.ModTime(),
+				})
+			}
+			return nil
+		})
+
+		p.recordAgePrune(bucket, ageDeleted, ageFailed, ageFreed, ageErr, log)
+		if ctx.Err() != nil {
+			perBucket[bucket] = sz
+			return perBucket, opened
 		}
-		batch.close()
-		if emptyDirs > 0 {
-			log.Info("empty dirs pruned", "bucket", bucket, "dirs", emptyDirs)
+
+		var removedTop map[string]bool
+		if ageDeleted > 0 {
+			removedTop = make(map[string]bool)
+			var emptyDirs int
+			batch := newDirFDBatch(dirRoot, 128)
+			for i := len(dirs) - 1; i >= 0; i-- {
+				if ctx.Err() != nil {
+					break
+				}
+				d := dirs[i]
+				err := batch.unlink(d.path, unix.AT_REMOVEDIR)
+				if isPermErr(err) {
+					batch.chmodDirWritable(path.Dir(d.path))
+					err = batch.unlink(d.path, unix.AT_REMOVEDIR)
+				}
+				if err == nil {
+					emptyDirs++
+					sz -= d.blocks
+					perDir[d.top] -= d.blocks
+					if d.isTop {
+						removedTop[d.path] = true
+					}
+				}
+			}
+			batch.close()
+			if emptyDirs > 0 {
+				log.Info("empty dirs pruned", "bucket", bucket, "dirs", emptyDirs)
+			}
+		}
+
+		perBucket[bucket] = sz
+		for _, d := range dirs {
+			if d.isTop && !removedTop[d.path] {
+				allTopDirs = append(allTopDirs, sharedTopDir{
+					bucket:  bucket,
+					dirRoot: dirRoot,
+					path:    d.path,
+					blocks:  perDir[d.path],
+					modTime: d.modTime,
+				})
+			}
 		}
 	}
 
-	topDirs := make([]cacheFile, 0, len(dirs))
-	for _, d := range dirs {
-		if d.isTop && !removedTop[d.path] {
-			topDirs = append(topDirs, cacheFile{
-				path:    d.path,
-				modTime: d.modTime,
-			})
-		}
+	var totalSz uint64
+	for _, b := range buckets {
+		totalSz += perBucket[b]
 	}
-	sortCacheFilesByAge(topDirs)
-	return p.trimTopLevelDirsRoot(ctx, dirRoot, bucket, sz, perDir, topDirs, high, low, false, log), true
+	if ctx.Err() != nil || int64(totalSz) <= high || len(allTopDirs) < 2 {
+		return perBucket, opened
+	}
+
+	slices.SortFunc(allTopDirs, func(a, b sharedTopDir) int {
+		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
+	})
+	need := int64(totalSz) - low
+	var freed int64
+	label := strings.Join(buckets, "+")
+	for _, d := range allTopDirs[:len(allTopDirs)-1] {
+		if ctx.Err() != nil || freed >= need {
+			break
+		}
+		dsz := int64(d.blocks)
+		if err := d.dirRoot.RemoveAll(d.path); err == nil {
+			p.bytesFreed.Add(float64(dsz))
+			perBucket[d.bucket] -= min(perBucket[d.bucket], d.blocks)
+		} else {
+			log.Warn(d.bucket+": rm -rf failed — cap accounting may overshoot",
+				"entry", d.path, "error", err)
+		}
+		freed += dsz
+	}
+	log.Info(label+" trimmed",
+		"beforeGiB", float64(totalSz)/(1<<30),
+		"freedGiB", float64(freed)/(1<<30))
+	return perBucket, opened
 }
 
 // pruneAndCapBucketFilesRoot folds age-pruning, empty-dir collapse,

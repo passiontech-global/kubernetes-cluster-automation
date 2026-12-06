@@ -54,25 +54,28 @@ const (
 )
 
 // PersistentCacheDirs is the keep-list under shared-cache (and
-// shared-cache/pr) — the 21 caches expensive enough to rebuild
-// (go-mod ~1.4GB, go-build, toolchains, scanner DBs, package caches)
-// that the wipe preserves. Every other first-level entry is removed.
+// shared-cache/pr) — the 22 caches expensive enough to rebuild
+// (go-mod ~1.4GB, go-build, cas-pkgs, toolchains, scanner DBs,
+// package caches) that the wipe preserves. Every other first-level
+// entry is removed.
 var PersistentCacheDirs = []string{
-	"go-mod", "go-build", "mise", "ci-tool", "node-deps", "bun", "uv", "pip",
-	"trivy", "sonar", "golangci-lint", "nx", "moon", "turbo", "npm", "pnpm",
-	"cargo", "bin", "py-tools", "proto", "uv-tools",
+	"go-mod", "go-build", "mise", "ci-tool", "node-deps", "cas-pkgs",
+	"bun", "uv", "pip", "trivy", "sonar", "golangci-lint", "nx",
+	"moon", "turbo", "npm", "pnpm", "cargo", "bin", "py-tools",
+	"proto", "uv-tools",
 }
 
-// ScaffoldCacheDirs is the mkdir -p list — the 27 shared-cache
+// ScaffoldCacheDirs is the mkdir -p list — the 30 shared-cache
 // subdirs recreated every init (a superset of PersistentCacheDirs;
-// the difference — go, affected, build, coverage, ytt, pr —
-// is wiped and rebuilt empty each restart, with pr/ preserving its
-// own PersistentCacheDirs subset).
+// the difference — go, affected, build, build-app, coverage, sarif,
+// ctrf, pr — is wiped and rebuilt empty each restart, with pr/
+// preserving its own PersistentCacheDirs subset).
 var ScaffoldCacheDirs = []string{
 	"go-mod", "go-build", "go", "mise", "bun", "uv", "pip", "affected",
-	"golangci-lint", "build", "coverage", "ci-tool", "ytt", "node-deps",
-	"trivy", "sonar", "nx", "moon", "turbo", "npm", "pnpm", "cargo",
-	"bin", "py-tools", "proto", "uv-tools", "pr",
+	"golangci-lint", "build", "build-app", "coverage", "ci-tool",
+	"sarif", "ctrf", "node-deps", "cas-pkgs", "trivy", "sonar", "nx",
+	"moon", "turbo", "npm", "pnpm", "cargo", "bin", "py-tools",
+	"proto", "uv-tools", "pr",
 }
 
 // persistentSet is PersistentCacheDirs as a lookup map for the wipe.

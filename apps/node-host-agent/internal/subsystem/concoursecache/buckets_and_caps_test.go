@@ -1,0 +1,384 @@
+package concoursecache
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+// node-deps: .cas-work-* and .cas-restore-* staging dirs prune after 61m,
+// while manifests/ and overlays/ parent dirs survive both 8d age-prune
+// and DiskCrit (5m floor) and are excluded from snapshot cap eviction;
+// only individual files inside manifests/ and overlays/ are pruned.
+func TestNodeDepsCasWorkAndManifestsOverlaysSurvival(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("ndcas"))
+	nd := filepath.Join(sc, "node-deps")
+
+	staleCasWork := filepath.Join(nd, ".cas-work-123")
+	freshCasWork := filepath.Join(nd, ".cas-work-456")
+	staleCasRestore := filepath.Join(nd, ".cas-restore-789")
+	ccFile(t, filepath.Join(staleCasWork, "x"), 4, 62*time.Minute)
+	ccDir(t, staleCasWork, 62*time.Minute)
+	ccFile(t, filepath.Join(freshCasWork, "x"), 4, 2*time.Minute)
+	ccDir(t, freshCasWork, 2*time.Minute)
+	ccFile(t, filepath.Join(staleCasRestore, "x"), 4, 62*time.Minute)
+	ccDir(t, staleCasRestore, 62*time.Minute)
+
+	// Make manifests/ and overlays/ parent dirs very old (>9d), with one
+	// expired file and one fresh file inside each.
+	manDir := filepath.Join(nd, "manifests")
+	ovDir := filepath.Join(nd, "overlays")
+	manOld := ccFile(t, filepath.Join(manDir, "old.json"), 4, 9*24*time.Hour)
+	manNew := ccFile(t, filepath.Join(manDir, "new.json"), 4, 2*time.Minute)
+	ovOld := ccFile(t, filepath.Join(ovDir, "old.tar"), 4, 9*24*time.Hour)
+	ovNew := ccFile(t, filepath.Join(ovDir, "new.tar"), 4, 2*time.Minute)
+	ccDir(t, manDir, 10*24*time.Hour)
+	ccDir(t, ovDir, 10*24*time.Hour)
+
+	// Two snapshots: manifests/overlays must NOT be deleted or displace snap-new.
+	snapOld := filepath.Join(nd, "snap-old")
+	snapNew := filepath.Join(nd, "snap-new")
+	ccFile(t, filepath.Join(snapOld, "a"), 16*1024, 2*time.Hour)
+	ccDir(t, snapOld, 2*time.Hour)
+	ccFile(t, filepath.Join(snapNew, "b"), 16*1024, 1*time.Minute)
+	ccDir(t, snapNew, 1*time.Minute)
+
+	// Run under DiskCrit (90% used -> 5m floor on NodeDepsDirMaxAge),
+	// with tight NodeDepsHighMark so snapOld is evicted.
+	p := ccPruner(t, func(c *Config) {
+		c.statfsFn = ccStatfs(90, 20)
+		c.NodeDepsHighMark = 1
+		c.NodeDepsLowMark = 1
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, staleCasWork)
+	ccMissing(t, staleCasRestore)
+	ccPresent(t, freshCasWork)
+
+	// Parent dirs survive even under DiskCrit!
+	ccPresent(t, manDir)
+	ccPresent(t, ovDir)
+	ccMissing(t, manOld)
+	ccMissing(t, ovOld)
+	ccPresent(t, manNew)
+	ccPresent(t, ovNew)
+
+	ccMissing(t, snapOld)
+	ccPresent(t, snapNew)
+}
+
+// node-deps: individual files inside manifests/ (256->128 MiB) and
+// overlays/ (1 GiB->512 MiB) obey their file-level size caps while
+// keeping the parent directories intact.
+func TestNodeDepsManifestsOverlaysFileCaps(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("ndcap2"))
+	nd := filepath.Join(sc, "node-deps")
+
+	manOld := ccFile(t, filepath.Join(nd, "manifests", "old.json"), 4096, 2*time.Hour)
+	manNew := ccFile(t, filepath.Join(nd, "manifests", "new.json"), 4096, 1*time.Hour)
+	ovOld := ccFile(t, filepath.Join(nd, "overlays", "old.tar"), 4096, 2*time.Hour)
+	ovNew := ccFile(t, filepath.Join(nd, "overlays", "new.tar"), 4096, 1*time.Hour)
+
+	fiMan, err := os.Stat(manNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiOv, err := os.Stat(ovNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.NodeDepsManifestsHighMark = int64(entryBlocks(fiMan)) + 1
+		c.NodeDepsManifestsLowMark = int64(entryBlocks(fiMan))
+		c.NodeDepsOverlaysHighMark = int64(entryBlocks(fiOv)) + 1
+		c.NodeDepsOverlaysLowMark = int64(entryBlocks(fiOv))
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, manOld)
+	ccPresent(t, manNew)
+	ccMissing(t, ovOld)
+	ccPresent(t, ovNew)
+}
+
+// build-app shares the 48h age and 6->3 GiB top-level dir cap with build;
+// sarif prunes at 48h + empty dirs; ctrf prunes <head-sha>/ subdirs at 48h
+// while exempting flake-ledger.jsonl and flake-ledger.jsonl.lock; go prunes
+// at 72h + size cap; ci-tool keeps latest 3 ci-tool-* and prunes excess >60m.
+func TestBuildAppSarifCtrfGoAndCiToolBuckets(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bkts"))
+
+	// build + build-app shared cap: k-app-old (60h) in build-app is older than
+	// k-build-new (10h) in build, so shared cap trims k-app-old first.
+	bNew := ccFile(t, filepath.Join(sc, "build", "k-build-new", "out"), 4096, 10*time.Hour)
+	ccDir(t, filepath.Join(sc, "build", "k-build-new"), 10*time.Hour)
+	baOld := ccFile(t, filepath.Join(sc, "build-app", "k-app-old", "out"), 4096, 30*time.Hour)
+	ccDir(t, filepath.Join(sc, "build-app", "k-app-old"), 30*time.Hour)
+	baExpired := ccFile(t, filepath.Join(sc, "build-app", "k-app-expired", "out"), 4096, 50*time.Hour)
+
+	// sarif: 48h + empty dirs.
+	sarifOld := ccFile(t, filepath.Join(sc, "sarif", "sub", "old.sarif"), 4, 49*time.Hour)
+	sarifNew := ccFile(t, filepath.Join(sc, "sarif", "new.sarif"), 4, 47*time.Hour)
+
+	// ctrf: <head-sha>/ subdirs >48h pruned; flake-ledger.jsonl + .lock exempt.
+	ctrfOld := ccFile(t, filepath.Join(sc, "ctrf", "deadbeef", "report.json"), 4, 49*time.Hour)
+	ctrfFresh := ccFile(t, filepath.Join(sc, "ctrf", "cafebabe", "report.json"), 4, 24*time.Hour)
+	ledger := ccFile(t, filepath.Join(sc, "ctrf", "flake-ledger.jsonl"), 16, 30*24*time.Hour)
+	ledgerLock := ccFile(t, filepath.Join(sc, "ctrf", "flake-ledger.jsonl.lock"), 0, 30*24*time.Hour)
+
+	// go: 72h + size cap.
+	goExpired := ccFile(t, filepath.Join(sc, "go", "bin", "expired"), 4096, 73*time.Hour)
+	goOld := ccFile(t, filepath.Join(sc, "go", "bin", "old"), 4096, 20*time.Hour)
+	goNew := ccFile(t, filepath.Join(sc, "go", "bin", "new"), 4096, 5*time.Hour)
+
+	// ci-tool: keep latest 3 ci-tool-* binaries; prune >60m excess, keep <=60m excess.
+	ct1 := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v5"), 16, 10*time.Minute)
+	ct2 := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v4"), 16, 20*time.Minute)
+	ct3 := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v3"), 16, 30*time.Minute)
+	ct4Young := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v2"), 16, 45*time.Minute)
+	ct5Old := ccFile(t, filepath.Join(sc, "ci-tool", "ci-tool-v1"), 16, 90*time.Minute)
+
+	fiGoNew, err := os.Stat(goNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiBuildNew, err := os.Stat(bNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.BuildHighMark = int64(entryBlocks(fiBuildNew)) + 1
+		c.BuildLowMark = int64(entryBlocks(fiBuildNew))
+		c.GoPathHighMark = int64(entryBlocks(fiGoNew)) + 1
+		c.GoPathLowMark = int64(entryBlocks(fiGoNew))
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, baExpired)
+	ccMissing(t, baOld)
+	ccPresent(t, bNew)
+
+	ccMissing(t, sarifOld)
+	ccMissing(t, filepath.Join(sc, "sarif", "sub"))
+	ccPresent(t, sarifNew)
+
+	ccMissing(t, ctrfOld)
+	ccMissing(t, filepath.Join(sc, "ctrf", "deadbeef"))
+	ccPresent(t, ctrfFresh)
+	ccPresent(t, ledger)
+	ccPresent(t, ledgerLock)
+
+	ccMissing(t, goExpired)
+	ccMissing(t, goOld)
+	ccPresent(t, goNew)
+
+	ccPresent(t, ct1)
+	ccPresent(t, ct2)
+	ccPresent(t, ct3)
+	ccPresent(t, ct4Young)
+	ccMissing(t, ct5Old)
+}
+
+// go-build + go-build-* share one aggregate cap per partition: each dir
+// below GoBuildHighMark alone, yet combined > GoBuildHighMark trims the
+// oldest entries across the partition down to <= GoBuildLowMark.
+func TestGoBuildAggregateCapAcrossSiblings(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gbagg"))
+
+	fMainOld := ccFile(t, filepath.Join(sc, "go-build", "old-main"), 4096, 40*time.Hour)
+	fLintOld := ccFile(t, filepath.Join(sc, "go-build-lint-ci", "old-lint"), 4096, 30*time.Hour)
+	fMainNew := ccFile(t, filepath.Join(sc, "go-build", "new-main"), 4096, 5*time.Hour)
+
+	duMain := int64(diskUsage(context.Background(), filepath.Join(sc, "go-build")))
+	duLint := int64(diskUsage(context.Background(), filepath.Join(sc, "go-build-lint-ci")))
+	// Set high mark strictly above each individual dir, below their sum.
+	high := max(duMain, duLint) + 1024
+	if high >= duMain+duLint {
+		t.Fatalf("unexpected du setup: main=%d lint=%d", duMain, duLint)
+	}
+	fiOne, err := os.Stat(fMainNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoBuildHighMark = high
+		c.GoBuildLowMark = int64(entryBlocks(fiOne)) // leaves room for fMainNew only
+	})
+	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
+
+	ccMissing(t, fMainOld)
+	ccMissing(t, fLintOld)
+	ccPresent(t, fMainNew)
+}
+
+// gocacheprog L1 ref-aware pruning (flat + 2-hex sharded): live ac/
+// protects referenced cas/, expired ac/ unprotects cas/, orphan ac/
+// >=2h is cleaned, and <2h grace is always preserved.
+func TestGocacheprogRefAwarePruning(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gcp"))
+	l1 := filepath.Join(sc, "go-build-lint-job-l1")
+
+	acLiveHex := strings.Repeat("1", 64)
+	casLiveHex := strings.Repeat("2", 64)
+	acOrphanHex := strings.Repeat("3", 64)
+	casMissingHex := strings.Repeat("4", 64)
+	acGraceHex := strings.Repeat("5", 64)
+	acExpHex := strings.Repeat("6", 64)
+	casExpHex := strings.Repeat("7", 64)
+	casUnrefHex := strings.Repeat("8", 64)
+
+	// 1. Live sharded ac/<xx>/<hex> (10h) -> protects sharded cas/<xx>/<hex> (80h > MaxAge!)
+	acLive := ccFile(t, filepath.Join(l1, "ac", acLiveHex[:2], acLiveHex), 0, 10*time.Hour)
+	if err := os.WriteFile(acLive, []byte(fmt.Sprintf(`{"output_id":"%s","cas_id":"%s","size":16,"time_unix_nano":1}`, casLiveHex, casLiveHex)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old10h := time.Now().Add(-10 * time.Hour)
+	if err := os.Chtimes(acLive, old10h, old10h); err != nil {
+		t.Fatal(err)
+	}
+	casLive := ccFile(t, filepath.Join(l1, "cas", casLiveHex[:2], casLiveHex), 16, 80*time.Hour)
+
+	// 2. Orphan flat ac/<hex> (3h >= 2h grace) pointing to missing cas/ -> cleaned!
+	acOrphan := ccFile(t, filepath.Join(l1, "ac", acOrphanHex), 0, 3*time.Hour)
+	if err := os.WriteFile(acOrphan, []byte(fmt.Sprintf(`{"output_id":"%s","cas_id":"%s","size":16,"time_unix_nano":1}`, casMissingHex, casMissingHex)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old3h := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(acOrphan, old3h, old3h); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Young orphan ac/ (1h < 2h ccGoBuildGraceAge) -> preserved!
+	acGrace := ccFile(t, filepath.Join(l1, "ac", acGraceHex[:2], acGraceHex), 0, time.Hour)
+	if err := os.WriteFile(acGrace, []byte(fmt.Sprintf(`{"output_id":"%s","cas_id":"%s","size":16,"time_unix_nano":1}`, casMissingHex, casMissingHex)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old1h := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(acGrace, old1h, old1h); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Expired ac/ (80h) -> pruned, so casExp (80h) is unprotected and also pruned!
+	acExp := ccFile(t, filepath.Join(l1, "ac", acExpHex), 0, 80*time.Hour)
+	if err := os.WriteFile(acExp, []byte(fmt.Sprintf(`{"output_id":"%s","cas_id":"%s","size":16,"time_unix_nano":1}`, casExpHex, casExpHex)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old80h := time.Now().Add(-80 * time.Hour)
+	if err := os.Chtimes(acExp, old80h, old80h); err != nil {
+		t.Fatal(err)
+	}
+	casExp := ccFile(t, filepath.Join(l1, "cas", casExpHex), 16, 80*time.Hour)
+
+	// 5. Unreferenced flat cas/ (80h) -> pruned.
+	casUnref := ccFile(t, filepath.Join(l1, "cas", casUnrefHex), 16, 80*time.Hour)
+
+	p := ccPruner(t, nil)
+	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
+
+	ccPresent(t, acLive)
+	ccPresent(t, casLive) // protected by live ac/ despite 80h age
+	ccMissing(t, acOrphan)
+	ccPresent(t, acGrace) // protected by 2h grace
+	ccMissing(t, acExp)
+	ccMissing(t, casExp)
+	ccMissing(t, casUnref)
+}
+
+// escalatedLimits tightens Mise/GoMod to 6->4 GiB and CasPkgs to LowMark at
+// DiskHigh (>=75%), and drops MiseMaxAge to 3d and CasPkgsMaxAge to 1h at DiskCrit (>=85%).
+func TestEscalatedLimitsTightening(t *testing.T) {
+	pHigh := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(76, 10) })
+	effHigh := pHigh.escalatedLimits("/tmp", logger())
+	if effHigh.MiseHighMark != 6<<30 || effHigh.MiseLowMark != 4<<30 {
+		t.Fatalf("DiskHigh Mise marks = (%d, %d), want (6GiB, 4GiB)", effHigh.MiseHighMark, effHigh.MiseLowMark)
+	}
+	if effHigh.GoModHighMark != 6<<30 || effHigh.GoModLowMark != 4<<30 {
+		t.Fatalf("DiskHigh GoMod marks = (%d, %d), want (6GiB, 4GiB)", effHigh.GoModHighMark, effHigh.GoModLowMark)
+	}
+	if effHigh.CasPkgsHighMark != effHigh.CasPkgsLowMark {
+		t.Fatalf("DiskHigh CasPkgsHighMark=%d want %d", effHigh.CasPkgsHighMark, effHigh.CasPkgsLowMark)
+	}
+	if effHigh.MiseMaxAge != ccMiseMaxAge {
+		t.Fatalf("DiskHigh MiseMaxAge=%v want %v", effHigh.MiseMaxAge, ccMiseMaxAge)
+	}
+
+	pCrit := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(86, 10) })
+	effCrit := pCrit.escalatedLimits("/tmp", logger())
+	if effCrit.MiseMaxAge != 3*24*time.Hour {
+		t.Fatalf("DiskCrit MiseMaxAge=%v want 72h", effCrit.MiseMaxAge)
+	}
+	if effCrit.CasPkgsMaxAge != time.Hour {
+		t.Fatalf("DiskCrit CasPkgsMaxAge=%v want 1h", effCrit.CasPkgsMaxAge)
+	}
+}
+
+// Global safety cap: even when nodefs < 75%, if main + pr > GlobalHighMark
+// (45 GiB), a local DiskHigh pass trims shared-cache down toward GlobalLowMark (35 GiB);
+// slow scan also populates sharedCacheBucketBytes per bounded bucket.
+func TestGlobalSafetyCapAndBucketMetrics(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("glob"))
+
+	gbOld := ccFile(t, filepath.Join(sc, "go-build", "old"), 32*1024, 10*time.Hour)
+	gbLint := ccFile(t, filepath.Join(sc, "go-build-lint-ci", "lint"), 32*1024, 5*time.Hour)
+	gbNew := ccFile(t, filepath.Join(sc, "go-build", "new"), 32*1024, 3*time.Hour)
+	unknown := ccFile(t, filepath.Join(sc, "future-cache", "blob"), 8*1024, time.Hour)
+
+	totalBefore := int64(diskUsage(context.Background(), sc))
+	fiOne, err := os.Stat(gbNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiUnknown, err := os.Stat(unknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// nodefs is healthy (40% < 75%), individual GoBuildHighMark is huge,
+	// yet GlobalHighMark is exceeded -> local safety pass trims go-build!
+	p := ccPruner(t, func(c *Config) {
+		c.statfsFn = ccStatfs(40, 20)
+		c.GoBuildHighMark = 1 << 30
+		c.GoBuildLowMark = 512 << 20
+		c.GlobalHighMark = totalBefore - 1
+		c.GlobalLowMark = int64(entryBlocks(fiOne)+entryBlocks(fiUnknown)) + 8192
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, gbOld)
+	ccMissing(t, gbLint)
+	ccPresent(t, gbNew)
+	ccPresent(t, unknown)
+
+	gotGoBuild := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("go-build"))
+	if gotGoBuild <= 0 {
+		t.Fatalf("sharedCacheBucketBytes{bucket=go-build} = %v, want > 0", gotGoBuild)
+	}
+	gotOther := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("other"))
+	if gotOther < float64(entryBlocks(fiUnknown)) {
+		t.Fatalf("sharedCacheBucketBytes{bucket=other} = %v, want >= %d", gotOther, entryBlocks(fiUnknown))
+	}
+}
