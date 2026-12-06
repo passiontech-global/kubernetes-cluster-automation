@@ -42,7 +42,9 @@ type apiObjectSprawlReportGCCheck struct {
 	// emittedLargeObjects tracks the kine large-object series
 	// ("kind/namespace/name") — objects that shrink or vanish get
 	// their series pruned next sweep.
-	emittedLargeObjects state.GaugeLedger[string]
+	emittedLargeObjects  state.GaugeLedger[string]
+	emittedCRDGroupBytes state.GaugeLedger[string]
+	emittedCRDBudget     state.GaugeLedger[string]
 
 	// ownerSeen memoizes one sweep's owner-existence probes: a pod
 	// with N containers produces N identical reports per kind, all
@@ -54,8 +56,14 @@ type apiObjectSprawlReportGCCheck struct {
 	// kineCadence gates the kine large-object census on
 	// HeavyScanCycles (~30m) and carries its last tuples + findings
 	// forward between audits.
-	kineCadence      probefw.HeavyCadence
-	kineLastFindings []string
+	kineCadence                probefw.HeavyCadence
+	kineLastFindings           []string
+	kineBudgetEscalateCooldown state.CooldownSet
+	kineBudgetEventCooldown    state.CooldownSet
+	crdCountThreshold          int
+	crdTotalBytesThreshold     int64
+	openAPIV3BytesThreshold    int64
+	openAPIV3ProbeFn           func(context.Context) (int64, time.Duration, error)
 
 	// historyGCEnabled is NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED
 	// resolved once at construction (default true).
@@ -93,8 +101,11 @@ func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
 			Cycles:     probefw.HeavyScanCycles,
 			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-history",
 		},
-		historyGCEnabled:      envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
-		orphanScrapeGCEnabled: envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
+		historyGCEnabled:        envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
+		orphanScrapeGCEnabled:   envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
+		crdCountThreshold:       envx.GetenvIntMin(EnvKineCRDCountThreshold, kineCRDCountDefault, 1),
+		crdTotalBytesThreshold:  int64(envx.GetenvIntMin(EnvKineCRDTotalBytesThreshold, kineCRDTotalBytesDefault, 1)),
+		openAPIV3BytesThreshold: int64(envx.GetenvIntMin(EnvKineOpenAPIV3BytesThreshold, kineOpenAPIV3BytesDefault, 1)),
 	}
 }
 
@@ -211,7 +222,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 
-	var objects, orphans, helmRep, kineRep, historyRep, orphanScrapeRep probefw.SweepReport
+	var objects, orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, historyRep, orphanScrapeRep probefw.SweepReport
 	orphanBudget := sprawlMaxOrphanDeletes
 	p.ownerSeen = map[string]bool{}
 	for _, rk := range sprawlReportKinds {
@@ -414,7 +425,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if due, _ := p.kineCadence.DueIn(ctx, now); due {
 		before := len(objects.Findings())
-		if err := p.auditKineLargeObjects(ctx, &objects, &kineRep); err != nil {
+		if err := p.auditKineLargeObjects(ctx, &objects, &kineRep, &crdGroupRep, &crdBudgetRep); err != nil {
 			return probefw.Result{Infra: err}
 		}
 		p.kineLastFindings = append([]string(nil),
@@ -423,6 +434,12 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		for k, lv := range p.emittedLargeObjects.Last() {
 			kineRep.Carry(k, lv)
+		}
+		for k, lv := range p.emittedCRDGroupBytes.Last() {
+			crdGroupRep.Carry(k, lv)
+		}
+		for k, lv := range p.emittedCRDBudget.Last() {
+			crdBudgetRep.Carry(k, lv)
 		}
 		for _, f := range p.kineLastFindings {
 			objects.Find(f)
@@ -433,6 +450,8 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	orphans.Close(&p.emittedOrphans, ephemeralReportsOrphanedGauge.DeleteLabelValues)
 	helmRep.Close(&p.emittedHelm, helmSecretsExcessGauge.DeleteLabelValues)
 	kineRep.Close(&p.emittedLargeObjects, kineLargeObjectBytesGauge.DeleteLabelValues)
+	crdGroupRep.Close(&p.emittedCRDGroupBytes, kineCRDGroupBytesGauge.DeleteLabelValues)
+	crdBudgetRep.Close(&p.emittedCRDBudget, kineCRDBudgetAlertGauge.DeleteLabelValues)
 	historyRep.Close(&p.emittedHistorySprawl, apiObjectSprawlCountGauge.DeleteLabelValues)
 	orphanScrapeRep.Close(&p.emittedOrphanScrapes, orphanScrapeCRDCountGauge.DeleteLabelValues)
 	return objects.Verdict("api object sprawl: ", ", ")

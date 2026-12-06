@@ -4,16 +4,21 @@
 package sprawl
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +35,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -868,4 +874,202 @@ func TestSprawlGCAnalysisRunZeroNPlusOneGets(t *testing.T) {
 			t.Fatalf("expected zero N+1 Get calls on analysisruns (R1a), got %v", act)
 		}
 	}
+}
+
+func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
+	resetKineCRDGauges := func() {
+		kineLargeObjectBytesGauge.Reset()
+		kineCRDGroupBytesGauge.Reset()
+		kineCRDBudgetAlertGauge.Reset()
+		kineCRDCountGauge.Set(0)
+		kineCRDTotalBytesGauge.Set(0)
+		kineOpenAPIV3BytesGauge.Set(0)
+		kineOpenAPIV3LatencyMsGauge.Set(0)
+	}
+	t.Cleanup(resetKineCRDGauges)
+
+	makeSmallCRD := func(name, rv string) *unstructured.Unstructured {
+		crd := testutil.Unstructured(schema.GroupVersionKind{
+			Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition",
+		}, "", name, map[string]any{"spec": map[string]any{"group": crdGroupFromName(name)}})
+		crd.SetResourceVersion(rv)
+		return crd
+	}
+
+	t.Run("Tier 1 alerts on aggregate CRD budget on hosted-k0smotron child without RSS, emits top-N groups, escalates, and NEVER deletes CRDs", func(t *testing.T) {
+		resetKineCRDGauges()
+		t.Setenv(EnvKineCRDCountThreshold, "3")
+		t.Setenv(EnvKineCRDTotalBytesThreshold, "10000")
+
+		base := time.Date(2026, 12, 6, 17, 0, 0, 0, time.UTC)
+		var escMu sync.Mutex
+		var escEvts []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escEvts = append(escEvts, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+
+		pol := heal.NewPolicy()
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		crd1 := makeSmallCRD("widgets.example.io", "")
+		crd2 := makeSmallCRD("gadgets.example.io", "")
+		crd3 := makeSmallCRD("clusters.postgresql.cnpg.io", "")
+		tbl := kube.NewCRDSizeTable(64)
+		tbl.Record("widgets.example.io", "", 6000)
+		tbl.Record("gadgets.example.io", "", 3000)
+		tbl.Record("clusters.postgresql.cnpg.io", "", 2500)
+
+		dyn := sprawlDyn(crd1, crd2, crd3).(*dynamicfake.FakeDynamicClient)
+		var crdDeletes atomic.Int32
+		dyn.PrependReactor("delete", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+			crdDeletes.Add(1)
+			return false, nil, nil
+		})
+
+		cs := fake.NewSimpleClientset()
+		var rssQueries atomic.Int32
+		promSrv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+			if strings.Contains(q, "apiserver_request_total") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			if strings.Contains(q, "container_memory_rss") {
+				rssQueries.Add(1)
+			}
+			return nil
+		})
+		d := probetest.NewDeps(cs, dyn)
+		d.Policy = pol
+		d.CRDSize = tbl
+		d.Cfg.HTTPContent.URL = promSrv.URL
+		d.HTTPClient = promSrv.Client()
+		d.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeK0smotronChild, Now: func() time.Time { return base }})
+		probetest.FreezeNow(d, base)
+
+		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
+			return 2048, 25 * time.Millisecond, nil
+		}
+
+		res := probetest.Drive(t, t.Context(), d, chk)
+		if res.Pass {
+			t.Fatal("expected Tier 1 aggregate CRD budget alert FAIL")
+		}
+		if crdDeletes.Load() != 0 {
+			t.Fatalf("must NEVER delete CRDs, got %d deletes", crdDeletes.Load())
+		}
+		if rssQueries.Load() != 0 {
+			t.Fatalf("hosted-k0smotron child must skip Tier 2 apiserver RSS PromQL queries cleanly, got %d", rssQueries.Load())
+		}
+		if got := ptestutil.ToFloat64(kineCRDCountGauge); got != 3 {
+			t.Fatalf("kine_crd_count = %v, want 3", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDTotalBytesGauge); got != 11500 {
+			t.Fatalf("kine_crd_total_bytes = %v, want 11500", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDGroupBytesGauge.WithLabelValues("example.io")); got != 9000 {
+			t.Fatalf("example.io group bytes = %v, want 9000", got)
+		}
+		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier1_crd_budget")); got != 1 {
+			t.Fatalf("tier1_crd_budget gauge = %v, want 1", got)
+		}
+
+		pol.ShutdownEscalation(context.Background())
+		escMu.Lock()
+		defer escMu.Unlock()
+		if len(escEvts) != 1 || escEvts[0].GuardrailReason != "kine_crd_openapi_budget_exceeded" {
+			t.Fatalf("expected 1 Tier 1 escalation, got %+v", escEvts)
+		}
+	})
+
+	t.Run("Tier 2 correlates kube-apiserver RSS > 75% on standard cluster and skips cleanly when !HasAPIServerMetrics", func(t *testing.T) {
+		resetKineCRDGauges()
+		base := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+
+		// 1. !HasAPIServerMetrics -> skips Tier 2 cleanly without failing.
+		crdOK := makeSmallCRD("small.example.io", "1")
+		tbl := kube.NewCRDSizeTable(64)
+		tbl.Record("small.example.io", "1", 1024)
+		dynNoMetrics := sprawlDyn(crdOK)
+		promNoAPI, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+			return nil // count(apiserver_request_total) == 0 -> HasAPIServerMetrics=false
+		})
+		dNoAPI := probetest.NewDeps(fake.NewSimpleClientset(), dynNoMetrics)
+		dNoAPI.CRDSize = tbl
+		dNoAPI.Cfg.HTTPContent.URL = promNoAPI.URL
+		dNoAPI.HTTPClient = promNoAPI.Client()
+		probetest.FreezeNow(dNoAPI, base)
+		if res := probetest.Drive(t, t.Context(), dNoAPI, NewAPIObjectSprawlReportGCCheck(dNoAPI)); !res.Pass {
+			t.Fatalf("below Tier 1 threshold with !HasAPIServerMetrics must pass, got %+v", res)
+		}
+
+		// 2. HasAPIServerMetrics == true + RSS > 75% -> Tier 2 triggers + escalates!
+		var escMu sync.Mutex
+		var escEvts []heal.EscalationEvent
+		escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var ev heal.EscalationEvent
+			if json.NewDecoder(r.Body).Decode(&ev) == nil {
+				escMu.Lock()
+				escEvts = append(escEvts, ev)
+				escMu.Unlock()
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer escSrv.Close()
+		pol := heal.NewPolicy()
+		if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+			t.Fatalf("configure escalation: %v", err)
+		}
+
+		promHighRSS, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, "apiserver_request_total"):
+				return []probetest.PromTestSample{{Value: 1}}
+			case strings.Contains(query, "container_memory_rss"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"pod": "kube-apiserver-cp1"},
+					Value:  float64(820 << 20), // 820Mi / 1Gi = 80% > 75%
+				}}
+			case strings.Contains(query, "kube_pod_container_resource_limits"):
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"pod": "kube-apiserver-cp1"},
+					Value:  float64(1024 << 20),
+				}}
+			}
+			return nil
+		})
+
+		dTier2 := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(crdOK))
+		dTier2.Policy = pol
+		dTier2.CRDSize = tbl
+		dTier2.Cfg.HTTPContent.URL = promHighRSS.URL
+		dTier2.HTTPClient = promHighRSS.Client()
+		probetest.FreezeNow(dTier2, base)
+
+		chkTier2 := NewAPIObjectSprawlReportGCCheck(dTier2).(*apiObjectSprawlReportGCCheck)
+		chkTier2.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
+			return 0, 0, errors.New("403 forbidden")
+		}
+		resTier2 := probetest.Drive(t, t.Context(), dTier2, chkTier2)
+		if resTier2.Pass || !strings.Contains(resTier2.Why, "kube-apiserver RSS") {
+			t.Fatalf("expected Tier 2 RSS correlation failure despite 403 /openapi/v3, got %+v", resTier2)
+		}
+		if got := ptestutil.ToFloat64(kineCRDBudgetAlertGauge.WithLabelValues("tier2_apiserver_rss")); got != 1 {
+			t.Fatalf("tier2_apiserver_rss gauge = %v, want 1", got)
+		}
+		pol.ShutdownEscalation(context.Background())
+		escMu.Lock()
+		defer escMu.Unlock()
+		if len(escEvts) != 1 || escEvts[0].GuardrailReason != "kine_apiserver_rss_crd_correlation" {
+			t.Fatalf("expected 1 Tier 2 escalation, got %+v", escEvts)
+		}
+	})
 }

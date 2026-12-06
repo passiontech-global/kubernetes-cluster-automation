@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ import (
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -1085,5 +1089,240 @@ func TestHCPGuardianNoOpOnNonManagementCluster(t *testing.T) {
 	}
 	if got := dynCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 dynamic list calls on non-management cluster, got %d", got)
+	}
+}
+
+func TestHCPGuardianEscalateCriticalPathsAndCooldown(t *testing.T) {
+	const ns = "kmc-esc"
+	const cluster = "cl-esc"
+	clusterKey := ns + "/" + cluster
+	hcpUnhealthyGauge.Reset()
+	t.Cleanup(hcpUnhealthyGauge.Reset)
+
+	base := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	curNow := base
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: clock}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	expiredPEM, _ := makeTestCertPEM(t, []string{"kubernetes.default.svc"}, nil, base.Add(-2*time.Hour))
+	certSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "apiserver-cert", UID: "sec-uid"},
+		Data:       map[string][]byte{"tls.crt": expiredPEM},
+	}
+
+	// Single HCP pod wedged -> hard fence forbids delete -> escalates watch_cache_wedged.
+	// Same pod also has OOMKilled LastTerminationState -> escalates oom_killed.
+	podWedgedOOM := makeHCPPod(ns, "kmc-"+cluster+"-0", cluster, "10.0.0.1", 6443, true)
+	podWedgedOOM.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "kube-apiserver",
+		Ready: true,
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{
+				Reason:     "OOMKilled",
+				FinishedAt: metav1.NewTime(base.Add(-5 * time.Minute)),
+			},
+		},
+	}}
+
+	kcp := makeKCP(ns, cluster, cluster, false, "apiserver-cert")
+	dyn := testutil.NewDynWithCRDs(kcp)
+	cs := fake.NewSimpleClientset(podWedgedOOM, certSec, buildTestKubeconfigSecret(ns, cluster, []byte("ca"), "tok"))
+	d := newHCPMgmtDeps(cs, dyn)
+	d.Policy = pol
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	var rvStep atomic.Int64
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100 + rvStep.Add(1)*50, cacheRV: 100}
+	}
+
+	// Drive 4 sweeps to trigger watch_cache_wedged (baseline + 3 frozen cycles) and >15m for kcp_not_ready.
+	steps := []time.Duration{0, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute}
+	for _, off := range steps {
+		nowMu.Lock()
+		curNow = base.Add(off)
+		nowMu.Unlock()
+		probetest.FreezeNow(d, curNow)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+	}
+	// Sweep 5 inside 1h cooldown -> must not duplicate escalations.
+	nowMu.Lock()
+	curNow = base.Add(25 * time.Minute)
+	nowMu.Unlock()
+	probetest.FreezeNow(d, curNow)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	pol.ShutdownEscalation(context.Background())
+
+	escMu.Lock()
+	gotReasons := make(map[string]int)
+	for _, ev := range escEvts {
+		if ev.TargetNamespace == ns || strings.Contains(ev.TargetName, cluster) || ev.TargetName == "apiserver-cert" {
+			gotReasons[ev.GuardrailReason]++
+		}
+	}
+	escMu.Unlock()
+
+	for _, want := range []string{reasonWatchCacheWedged, reasonOOMKilled, reasonPKICertExpired, reasonKCPNotReady} {
+		if gotReasons[want] != 1 {
+			t.Fatalf("expected 1 escalation for %q within cooldown window, got counts=%v (events=%+v)", want, gotReasons, escEvts)
+		}
+	}
+	_ = clusterKey
+}
+
+func TestHCPGuardianKMCMemoryPressurePromCarryAndNonManagement(t *testing.T) {
+	const ns = "kmc-mem"
+	const cluster = "cl-mem"
+	clusterKey := ns + "/" + cluster
+	hcpUnhealthyGauge.Reset()
+	hcpPodMemoryRatioGauge.Reset()
+	t.Cleanup(func() {
+		hcpUnhealthyGauge.Reset()
+		hcpPodMemoryRatioGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	var escMu sync.Mutex
+	var escEvts []heal.EscalationEvent
+	escSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			escMu.Lock()
+			escEvts = append(escEvts, ev)
+			escMu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer escSrv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: escSrv.URL, Now: func() time.Time { return base }}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	kcp := makeKCP(ns, cluster, cluster, true, "")
+	podHigh := makeHCPPod(ns, "kmc-"+cluster+"-apiserver-0", cluster, "10.0.0.10", 6443, true)
+	podHigh.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("1Gi"),
+	}
+	podLow := makeHCPPod(ns, "kmc-"+cluster+"-kine-0", cluster, "10.0.0.11", 6443, true)
+	podLow.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("512Mi"),
+	}
+
+	promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "container_memory_working_set_bytes") {
+			return []probetest.PromTestSample{
+				{
+					Labels: map[string]string{"namespace": ns, "pod": podHigh.Name, "container": "controller"},
+					Value:  float64(900 << 20), // 900Mi / 1Gi = 87.89% >= 80%
+				},
+				{
+					Labels: map[string]string{"namespace": ns, "pod": podLow.Name, "container": "controller"},
+					Value:  float64(256 << 20), // 256Mi / 512Mi = 50% < 80%
+				},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(podHigh, podLow, buildTestKubeconfigSecret(ns, cluster, []byte("ca"), "tok"))
+	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = promSrv.URL
+	d.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk.logTailEnabled = false
+	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
+		return podRVProbeResult{liveRV: 100, cacheRV: 100}
+	}
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL when kmc pod memory ratio >= 80%")
+	}
+	if !strings.Contains(res.Why, podHigh.Name) {
+		t.Fatalf("expected failure Why to mention %q, got %q", podHigh.Name, res.Why)
+	}
+	if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, podHigh.Name, reasonMemoryPressure)); got != 1 {
+		t.Fatalf("memory_pressure gauge for %s = %v, want 1", podHigh.Name, got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k0smotron_hcp_unhealthy", map[string]string{
+		"cluster": clusterKey, "pod": podLow.Name, "reason": reasonMemoryPressure,
+	}); m != nil {
+		t.Fatalf("podLow (<80%%) must not emit memory_pressure gauge, got %v", m)
+	}
+	if got := ptestutil.ToFloat64(hcpPodMemoryRatioGauge.WithLabelValues(clusterKey, podHigh.Name)); got < 0.87 || got > 0.89 {
+		t.Fatalf("podHigh memory ratio = %v, want ~0.879", got)
+	}
+	if got := ptestutil.ToFloat64(hcpPodMemoryRatioGauge.WithLabelValues(clusterKey, podLow.Name)); got < 0.49 || got > 0.51 {
+		t.Fatalf("podLow memory ratio = %v, want ~0.50", got)
+	}
+
+	// Prometheus outage must carry held memory_pressure gauges cleanly without Infra error.
+	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	d.HTTPClient = &http.Client{Timeout: time.Second}
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	resPromErr := probetest.Drive(t, t.Context(), d, chk)
+	if resPromErr.Pass || resPromErr.Infra != nil {
+		t.Fatalf("Prom outage should carry held memory_pressure without Infra error, got %+v", resPromErr)
+	}
+	if got := ptestutil.ToFloat64(hcpUnhealthyGauge.WithLabelValues(clusterKey, podHigh.Name, reasonMemoryPressure)); got != 1 {
+		t.Fatalf("expected memory_pressure gauge carried during Prom outage, got %v", got)
+	}
+
+	pol.ShutdownEscalation(context.Background())
+	escMu.Lock()
+	memEsc := 0
+	for _, ev := range escEvts {
+		if ev.GuardrailReason == reasonMemoryPressure && ev.TargetName == podHigh.Name {
+			memEsc++
+		}
+	}
+	escMu.Unlock()
+	if memEsc != 1 {
+		t.Fatalf("expected 1 memory_pressure escalation, got %d (%+v)", memEsc, escEvts)
+	}
+
+	// Non-management cluster -> 0 Prom queries, clean Pass no-op.
+	var nonMgmtProm atomic.Int32
+	promCountSrv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		nonMgmtProm.Add(1)
+		return nil
+	})
+	dNon := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp))
+	dNon.Cfg.HTTPContent.URL = promCountSrv.URL
+	dNon.HTTPClient = promCountSrv.Client()
+	chkNon := NewHCPGuardianCheck(dNon)
+	if resNon := probetest.Drive(t, t.Context(), dNon, chkNon); !resNon.Pass || resNon.Infra != nil {
+		t.Fatalf("non-management cluster must cleanly no-op, got %+v", resNon)
+	}
+	if nonMgmtProm.Load() != 0 {
+		t.Fatalf("non-management cluster made %d Prom queries, want 0", nonMgmtProm.Load())
 	}
 }

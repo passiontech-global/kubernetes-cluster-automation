@@ -349,3 +349,195 @@ func (s *stubFenceLister) ListInstances(context.Context) ([]fenceprobe.Instance,
 func (s *stubFenceLister) GetPowerStatus(context.Context, string) (fenceprobe.PowerState, error) {
 	return fenceprobe.PowerOn, s.listErr
 }
+
+func captureEscalationServer(t *testing.T) (*httptest.Server, *sync.Mutex, *[]heal.EscalationEvent) {
+	t.Helper()
+	var mu sync.Mutex
+	var events []heal.EscalationEvent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &mu, &events
+}
+
+func TestFenceReadinessGuardInstanceAmbiguousAndEscalation(t *testing.T) {
+	fenceReadinessUnhealthyGauge.Reset()
+	t.Cleanup(fenceReadinessUnhealthyGauge.Reset)
+
+	escSrv, escMu, escEvts := captureEscalationServer(t)
+	base := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: escSrv.URL,
+		Now:        func() time.Time { return base },
+	}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	cs := fake.NewSimpleClientset(
+		makeWorkerWithReady("worker-1", true, nil),
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "medik8s", Name: "contabo-creds"},
+			Data: map[string][]byte{
+				"client-id":     []byte("cid"),
+				"client-secret": []byte("csec"),
+				"username":      []byte("u"),
+				"password":      []byte("p"),
+			},
+		},
+	)
+	tmpl := makeFARTemplate("medik8s", "contabo-tmpl", "fence_contabo", "contabo-creds",
+		map[string]any{}, map[string]any{"worker-1": "worker-dup"}, nil)
+	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+
+	chk := newFenceReadinessGuardCheckWithFactory(d, &fenceReadinessGuard{
+		newLister: func(string, map[string]string) (fenceprobe.StatusLister, error) {
+			return &stubFenceLister{
+				instances: []fenceprobe.Instance{
+					{ID: "101", Alias: "worker-dup", Names: []string{"worker-dup"}, IPs: []string{"10.0.0.1"}},
+					{ID: "102", Alias: "worker-dup", Names: []string{"worker-dup"}, IPs: []string{"10.0.0.2"}},
+				},
+			}, nil
+		},
+	})
+
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL on instance_ambiguous")
+	}
+	if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/contabo-tmpl", "worker-1", "contabo", fenceReasonInstanceAmbiguous)); got != 1 {
+		t.Fatalf("instance_ambiguous gauge = %v, want 1", got)
+	}
+	pol.ShutdownEscalation(context.Background())
+
+	escMu.Lock()
+	defer escMu.Unlock()
+	if len(*escEvts) != 1 || (*escEvts)[0].GuardrailReason != fenceReasonInstanceAmbiguous {
+		t.Fatalf("expected 1 instance_ambiguous escalation, got %+v", *escEvts)
+	}
+}
+
+func TestFenceReadinessGuardTemplateAmbiguousAndEscalation(t *testing.T) {
+	fenceReadinessUnhealthyGauge.Reset()
+	t.Cleanup(fenceReadinessUnhealthyGauge.Reset)
+
+	escSrv, escMu, escEvts := captureEscalationServer(t)
+	base := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{
+		WebhookURL: escSrv.URL,
+		Now:        func() time.Time { return base },
+	}); err != nil {
+		t.Fatalf("configure escalation: %v", err)
+	}
+
+	cs := fake.NewSimpleClientset(
+		makeWorkerWithReady("worker-1", true, map[string]string{"pool": "a"}),
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "medik8s", Name: "dh-creds"},
+			Data:       map[string][]byte{"api-key": []byte("dhk")},
+		},
+	)
+	t1 := makeFARTemplate("medik8s", "dh-a", "fence_datahub", "dh-creds",
+		map[string]any{}, map[string]any{"worker-1": "10.0.0.1"}, map[string]any{"pool": "a"})
+	t2 := makeFARTemplate("medik8s", "dh-b", "fence_datahub", "dh-creds",
+		map[string]any{}, map[string]any{"worker-1": "10.0.0.1"}, map[string]any{"pool": "a"})
+
+	d := probetest.NewDeps(cs, probetest.OpDyn(t1, t2))
+	d.Policy = pol
+	probetest.FreezeNow(d, base)
+
+	chk := newFenceReadinessGuardCheckWithFactory(d, &fenceReadinessGuard{
+		newLister: func(string, map[string]string) (fenceprobe.StatusLister, error) {
+			return &stubFenceLister{
+				instances: []fenceprobe.Instance{{ID: "vps-1", IPs: []string{"10.0.0.1"}}},
+			}, nil
+		},
+	})
+
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL on template_ambiguous")
+	}
+	if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/dh-a", "worker-1", "datahub", fenceReasonTemplateAmbiguous)); got != 1 {
+		t.Fatalf("template_ambiguous gauge = %v, want 1", got)
+	}
+	pol.ShutdownEscalation(context.Background())
+
+	escMu.Lock()
+	defer escMu.Unlock()
+	if len(*escEvts) != 1 || (*escEvts)[0].GuardrailReason != fenceReasonTemplateAmbiguous {
+		t.Fatalf("expected 1 template_ambiguous escalation, got %+v", *escEvts)
+	}
+}
+
+func TestFenceReadinessGuardIPDrift(t *testing.T) {
+	fenceReadinessUnhealthyGauge.Reset()
+	t.Cleanup(fenceReadinessUnhealthyGauge.Reset)
+
+	wDrift := makeWorkerWithReady("worker-drift", true, nil)
+	wDrift.Status.Addresses = []corev1.NodeAddress{
+		{Type: corev1.NodeInternalIP, Address: "198.51.100.10"},
+	}
+	wOK := makeWorkerWithReady("worker-ok", true, nil)
+	wOK.Status.Addresses = []corev1.NodeAddress{
+		{Type: corev1.NodeInternalIP, Address: "198.51.100.30"},
+	}
+
+	cs := fake.NewSimpleClientset(
+		wDrift,
+		wOK,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "medik8s", Name: "virt-creds"},
+			Data: map[string][]byte{
+				"api-url":  []byte("https://panel.example.com:4083"),
+				"api-key":  []byte("vk"),
+				"api-pass": []byte("vp"),
+			},
+		},
+	)
+	tmpl := makeFARTemplate("medik8s", "virt-tmpl", "fence_virtualizor", "virt-creds",
+		map[string]any{},
+		map[string]any{"worker-drift": "vps-drift", "worker-ok": "vps-ok"},
+		nil,
+	)
+	d := probetest.NewDeps(cs, probetest.OpDyn(tmpl))
+	base := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(d, base)
+
+	chk := newFenceReadinessGuardCheckWithFactory(d, &fenceReadinessGuard{
+		newLister: func(string, map[string]string) (fenceprobe.StatusLister, error) {
+			return &stubFenceLister{
+				instances: []fenceprobe.Instance{
+					{ID: "vps-drift", Names: []string{"worker-drift"}, IPs: []string{"198.51.100.20"}},
+					{ID: "vps-ok", Names: []string{"worker-ok"}, IPs: []string{"198.51.100.30"}},
+				},
+			}, nil
+		},
+	})
+
+	res := probetest.Drive(t, context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected degraded FAIL finding for ip_drift")
+	}
+	if !strings.Contains(res.Why, "ip_drift") && !strings.Contains(res.Why, "worker-drift") {
+		t.Fatalf("expected Why to reference ip_drift/worker-drift, got %q", res.Why)
+	}
+	if got := testutil.ToFloat64(fenceReadinessUnhealthyGauge.WithLabelValues("medik8s/virt-tmpl", "worker-drift", "virtualizor", fenceReasonIPDrift)); got != 1 {
+		t.Fatalf("ip_drift gauge for worker-drift = %v, want 1", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_fence_readiness_unhealthy", map[string]string{
+		"template": "medik8s/virt-tmpl", "node": "worker-ok",
+	}); m != nil {
+		t.Fatal("worker-ok matching provider IP must not emit unhealthy gauge")
+	}
+}

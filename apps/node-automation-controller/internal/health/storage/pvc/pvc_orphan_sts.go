@@ -93,6 +93,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 	log logr.Logger,
 	now time.Time,
 	orphanRep *probefw.SweepReport,
+	scaledDownRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
 	pvcs, err := c.AllPVCs(ctx)
@@ -101,6 +102,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 			summaryRep.InfraErr(fmt.Errorf("orphan sts pvc list: %w", err))
 		}
 		orphanRep.CarryLedgerTo(&c.orphanSTSEmitted, "pvc list skipped", summaryRep, nil)
+		scaledDownRep.CarryLedgerTo(&c.scaledDownSTSEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}
 	var candidates []parsedSTSPVC
@@ -117,6 +119,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 	}
 	if len(candidates) == 0 {
 		c.orphanSTSSeen.Prune(func(string) bool { return false })
+		c.scaledDownSTSSeen.Prune(func(string) bool { return false })
 		return
 	}
 
@@ -130,6 +133,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 			}
 		}
 		orphanRep.CarryLedgerTo(&c.orphanSTSEmitted, "orphan sts pvc census skipped", summaryRep, nil)
+		scaledDownRep.CarryLedgerTo(&c.scaledDownSTSEmitted, "orphan sts pvc census skipped", summaryRep, nil)
 		return
 	}
 
@@ -156,6 +160,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 	nsPodsCache := map[string][]corev1.Pod{}
 	nsSTSCache := map[string][]appsv1.StatefulSet{}
 	seenKeep := map[string]bool{}
+	scaledSeenKeep := map[string]bool{}
 	gcDeletes := 0
 
 	for _, cand := range candidates {
@@ -219,6 +224,45 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 
 		seenKey := pvcKey + "/" + string(pvc.UID)
 		seenKeep[seenKey] = true
+
+		// G9 observe-only posture audit (>24h): scaled-down StatefulSet ordinal PVCs.
+		if ownerSTS != nil && ownerSTS.DeletionTimestamp == nil && reason != "sts_terminating" {
+			scaledSeenKeep[seenKey] = true
+			if first, _ := c.scaledDownSTSSeen.Observe(seenKey, now); now.Sub(first) > pvcScaledDownSTSMinAge {
+				detail := fmt.Sprintf("pvc/%s (scaled_down_sts_pvc sts=%s %s >%s)", pvcKey, stsName, reason, pvcScaledDownSTSMinAge)
+				scaledDownRep.Flag(pvcScaledDownSTSPostureGauge, pvcKey, []string{pvc.Namespace, pvc.Name, stsName})
+				summaryRep.Find(detail)
+				probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "scaled-down-sts-pvc/"+pvcKey,
+					pvcExtEventCooldown, now, k8sevents.WarningEvent{
+						Name:      k8sevents.TruncatedEventName("scaled-sts-pvc."+pvc.Name, pvcKey, now),
+						Namespace: pvc.Namespace,
+						Reason:    pvcScaledDownSTSPostureEvReason,
+						Note:      detail,
+						Regarding: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "PersistentVolumeClaim",
+							Namespace:  pvc.Namespace,
+							Name:       pvc.Name,
+							UID:        pvc.UID,
+						},
+						ReportingInstance: c.Name,
+					})
+				if !c.g9EscalateCooldown.CooledDown("scaled-down-sts/"+seenKey, pvcScaledDownSTSEscalateCool, now) {
+					c.g9EscalateCooldown.Stamp("scaled-down-sts/"+seenKey, now)
+					heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+						SourceModule:      CheckNamePVCLifecycleGuard,
+						Severity:          "warning",
+						GuardrailReason:   "pvc_scaled_down_sts_posture",
+						TargetKind:        "PersistentVolumeClaim",
+						TargetNamespace:   pvc.Namespace,
+						TargetName:        pvc.Name,
+						EvidenceSummary:   detail,
+						ManualRunbookHint: fmt.Sprintf("Verify whether Bound PVC %s belonging to scaled-down StatefulSet %s/%s (%s) can be reclaimed; posture audit is strictly observe-only", pvcKey, pvc.Namespace, stsName, reason),
+					})
+				}
+			}
+		}
+
 		if !probefw.Persisted(&c.orphanSTSSeen, seenKey, now, orphanSTSPVCMinAge, log) {
 			continue
 		}
@@ -254,6 +298,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 		}
 	}
 	c.orphanSTSSeen.Prune(func(k string) bool { return seenKeep[k] })
+	c.scaledDownSTSSeen.Prune(func(k string) bool { return scaledSeenKeep[k] })
 }
 
 func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(

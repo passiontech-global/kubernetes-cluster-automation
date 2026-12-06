@@ -111,6 +111,11 @@ func (c *HCPGuardianCheck) auditCertificateRefs(
 			Reason: eventReasonCertExpiring,
 			Note:   msg,
 		})
+		if reason == reasonPKICertExpired {
+			c.escalateIssue(ctx, now, "pki-expired/"+clusterKey+"/"+secName, "critical", reasonPKICertExpired,
+				"Secret", secNS, secName, msg,
+				fmt.Sprintf("Rotate expired k0smotron certificateRefs Secret %s/%s immediately", secNS, secName))
+		}
 	}
 }
 

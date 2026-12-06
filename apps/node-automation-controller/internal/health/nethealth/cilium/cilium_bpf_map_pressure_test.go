@@ -12,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // ---------------------------------------------------------------------------
@@ -216,4 +219,228 @@ func TestCiliumBPFMapPressureServiceIDCeilingWarnAndCriticalEscalate(t *testing.
 	if len(warnEsc) != 1 || warnEsc[0].Severity != "critical" || warnEsc[0].GuardrailReason != "cilium_service_id_ceiling_critical" {
 		t.Fatalf("expected 1 critical escalation, got %+v", warnEsc)
 	}
+}
+
+func makeCiliumReadyWorkerNodes(count, readyCount int) []runtime.Object {
+	objs := make([]runtime.Object, 0, count)
+	for i := range count {
+		condStatus := corev1.ConditionFalse
+		if i < readyCount {
+			condStatus = corev1.ConditionTrue
+		}
+		objs = append(objs, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   fmt.Sprintf("w%d", i+1),
+				Labels: map[string]string{"node-role.kubernetes.io/worker": ""},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: condStatus},
+				},
+			},
+		})
+	}
+	return objs
+}
+
+func TestCiliumBPFMapPressureCTFlushDefaultDisabled(t *testing.T) {
+	ciliumBPFMapPressureGauge.Reset()
+	t.Cleanup(ciliumBPFMapPressureGauge.Reset)
+
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		return []probetest.PromTestSample{{
+			Labels: map[string]string{"node": "w1", "map_name": "ct4_global"},
+			Value:  0.95,
+		}}
+	})
+	objs := makeCiliumReadyWorkerNodes(5, 5)
+	cs := fake.NewSimpleClientset(objs...)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	chk := NewCiliumBPFMapPressureCheck(d)
+	base := time.Date(2026, 12, 6, 6, 0, 0, 0, time.UTC)
+	for step := range 3 {
+		probetest.FreezeNow(d, base.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+	}
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get w1: %v", err)
+	}
+	if got := n.Annotations[nodecond.AnnoCiliumCTFlushUntil]; got != "" {
+		t.Fatalf("default opt-in disabled must not stamp AnnoCiliumCTFlushUntil, got %q", got)
+	}
+}
+
+func TestCiliumBPFMapPressureCTFlushEnabledMaxOnePerSweepAndCooldown(t *testing.T) {
+	t.Setenv(EnvCiliumCTFlushEnabled, "true")
+	ciliumBPFMapPressureGauge.Reset()
+	t.Cleanup(ciliumBPFMapPressureGauge.Reset)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_bpf_map_pressure") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w1", "map_name": "ct4_global"}, Value: 0.96},
+				{Labels: map[string]string{"node": "w2", "map_name": "ct4_global"}, Value: 0.92},
+			}
+		}
+		return nil
+	})
+	cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	pol := heal.NewPolicy()
+	pol.ConfigureBudget(10, time.Hour)
+	d.Policy = pol
+
+	chk := NewCiliumBPFMapPressureCheck(d)
+	base := time.Date(2026, 12, 6, 6, 0, 0, 0, time.UTC)
+
+	// Sweep 1: 1st high CT observation (<2 consecutive sweeps) -> no stamp yet.
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	n2, _ := cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" || n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" {
+		t.Fatalf("sweep 1 must not stamp before 2 consecutive sweeps (w1=%q w2=%q)",
+			n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+
+	// Sweep 2 (T+5m): 2nd consecutive sweep -> stamps ONLY w1 (highest pressure), max 1/sweep.
+	t2 := base.Add(5 * time.Minute)
+	probetest.FreezeNow(d, t2)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	n2, _ = cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+	wantW1 := t2.Add(ciliumCTFlushTTL).UTC().Format(time.RFC3339)
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1 {
+		t.Fatalf("w1 AnnoCiliumCTFlushUntil = %q, want %q", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], wantW1)
+	}
+	if n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" {
+		t.Fatalf("sweep 2 must stamp max 1 node/sweep; w2 unexpectedly stamped %q", n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+
+	// Sweep 3 (T+20m): w1 is within 1h cooldown, so w2 gets its 1-node slot.
+	t3 := base.Add(20 * time.Minute)
+	probetest.FreezeNow(d, t3)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	n2, _ = cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+	wantW2 := t3.Add(ciliumCTFlushTTL).UTC().Format(time.RFC3339)
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1 {
+		t.Fatalf("w1 cooldown violated: stamp changed to %q", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+	if n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW2 {
+		t.Fatalf("w2 AnnoCiliumCTFlushUntil = %q, want %q", n2.Annotations[nodecond.AnnoCiliumCTFlushUntil], wantW2)
+	}
+
+	// Sweep 4 (T+35m): both w1 and w2 within 1h cooldown -> neither changes.
+	probetest.FreezeNow(d, base.Add(35*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	n2, _ = cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1 || n2.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW2 {
+		t.Fatalf("both nodes should be held by 1h cooldown (w1=%q w2=%q)", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], n2.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+	}
+
+	// Sweep 5 (T+66m): w1 1h cooldown expired -> re-stamped once.
+	t5 := base.Add(66 * time.Minute)
+	probetest.FreezeNow(d, t5)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	n1, _ = cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+	wantW1After := t5.Add(ciliumCTFlushTTL).UTC().Format(time.RFC3339)
+	if n1.Annotations[nodecond.AnnoCiliumCTFlushUntil] != wantW1After {
+		t.Fatalf("w1 after 1h cooldown = %q, want %q", n1.Annotations[nodecond.AnnoCiliumCTFlushUntil], wantW1After)
+	}
+}
+
+func TestCiliumBPFMapPressureCTFlushBlockedByFleetHealthPartitionDryRunAndMaintenance(t *testing.T) {
+	t.Setenv(EnvCiliumCTFlushEnabled, "true")
+	ciliumBPFMapPressureGauge.Reset()
+	t.Cleanup(ciliumBPFMapPressureGauge.Reset)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_bpf_map_pressure") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1", "map_name": "ct4_global"},
+				Value:  0.94,
+			}}
+		}
+		return nil
+	})
+	base := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
+
+	driveTwoSweeps := func(t *testing.T, cs *fake.Clientset, pol *heal.Policy) {
+		t.Helper()
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		d.Policy = pol
+		chk := NewCiliumBPFMapPressureCheck(d)
+		for step := range 2 {
+			probetest.FreezeNow(d, base.Add(time.Duration(step)*5*time.Minute))
+			_ = probetest.Drive(t, t.Context(), d, chk)
+		}
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
+		if n.Annotations[nodecond.AnnoCiliumCTFlushUntil] != "" {
+			t.Fatalf("expected CT flush annotation blocked, got %q", n.Annotations[nodecond.AnnoCiliumCTFlushUntil])
+		}
+	}
+
+	// 1. Below 80% healthy fleet (3/5 Ready = 60%): blocked.
+	t.Run("below_80pct_healthy", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 3)...)
+		driveTwoSweeps(t, cs, heal.NewPolicy())
+	})
+
+	// 2. PartitionGuard frozen (even with 5/5 Ready nodes in cs): blocked.
+	t.Run("partition_guard_frozen", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+		pol := heal.NewPolicy()
+		pol.ConfigurePartitionGuard(heal.PartitionGuardConfig{
+			Enabled:    true,
+			TripRatio:  0.4,
+			ClearRatio: 0.2,
+			Window:     time.Minute,
+			MinNodes:   3,
+		})
+		var baseline []corev1.Node
+		for _, o := range makeCiliumReadyWorkerNodes(5, 5) {
+			baseline = append(baseline, *o.(*corev1.Node))
+		}
+		var nrNodes []corev1.Node
+		for _, o := range makeCiliumReadyWorkerNodes(5, 1) {
+			nrNodes = append(nrNodes, *o.(*corev1.Node))
+		}
+		pol.ObserveClusterNodes(baseline, base.Add(-2*time.Minute))
+		pol.ObserveClusterNodes(nrNodes, base)
+		if frozen, _ := pol.PartitionFrozen(); !frozen {
+			t.Fatal("precondition failed: partition guard not frozen")
+		}
+		driveTwoSweeps(t, cs, pol)
+	})
+
+	// 3. Dry-run enabled: blocked.
+	t.Run("dry_run", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(makeCiliumReadyWorkerNodes(5, 5)...)
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		driveTwoSweeps(t, cs, pol)
+	})
+
+	// 4. d.Maintenance hold (kured node lock): blocked.
+	t.Run("maintenance_hold", func(t *testing.T) {
+		objs := append(makeCiliumReadyWorkerNodes(5, 5), &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "kube-system",
+				Name:        "kured",
+				Annotations: map[string]string{"weave.works/kured-node-lock": `{"nodeID":"w2"}`},
+			},
+		})
+		cs := fake.NewSimpleClientset(objs...)
+		driveTwoSweeps(t, cs, heal.NewPolicy())
+	})
 }

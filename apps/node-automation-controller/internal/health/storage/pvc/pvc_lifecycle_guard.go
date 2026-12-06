@@ -47,13 +47,18 @@ const (
 	csiTaintCooldown        = 30 * time.Minute
 	csiVolumePressureTaint  = "passiontech.dev/csi-volume-pressure"
 
-	orphanSTSPVCMinAge        = 7 * 24 * time.Hour
-	orphanSTSPVCCooldown      = time.Hour
-	orphanSTSPVCMaxDeletes    = 10
-	annoOrphanSTSPVCGC        = "passiontech.dev/orphan-sts-pvc-gc"
-	pvcFSGroupPostureMinBytes = int64(50) << 30 // 50 GiB
-	pvcPostureEventCooldown   = 6 * time.Hour
-	pvcPostureEventReason     = "FSGroupRecursiveChownRisk"
+	orphanSTSPVCMinAge              = 7 * 24 * time.Hour
+	orphanSTSPVCCooldown            = time.Hour
+	orphanSTSPVCMaxDeletes          = 10
+	annoOrphanSTSPVCGC              = "passiontech.dev/orphan-sts-pvc-gc"
+	pvcFSGroupPostureMinBytes       = int64(50) << 30 // 50 GiB
+	pvcPostureEventCooldown         = 6 * time.Hour
+	pvcPostureEventReason           = "FSGroupRecursiveChownRisk"
+	pvcScaledDownSTSMinAge          = 24 * time.Hour
+	pvcScaledDownSTSEscalateCool    = 24 * time.Hour
+	pvcRuntimeFSGroupStallMinAge    = 3 * time.Minute
+	pvcRuntimeFSGroupEventReason    = "PVCFSGroupChownStall"
+	pvcScaledDownSTSPostureEvReason = "ScaledDownStatefulSetPVCRisk"
 )
 
 var (
@@ -116,6 +121,16 @@ var (
 		Name: "node_automation_csi_selinux_mount_posture_risk",
 		Help: "1 while a CSIDriver object does not set spec.seLinuxMount: true.",
 	}, []string{"driver"})
+
+	pvcScaledDownSTSPostureGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pvc_scaled_down_sts_posture_risk",
+		Help: "1 while a Bound PVC belonging to a scaled-down StatefulSet ordinal (>= spec.replicas) stays unmounted >24h (observe-only).",
+	}, []string{"namespace", "pvc", "statefulset"})
+
+	pvcRuntimeFSGroupStallPostureGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pvc_runtime_fsgroup_chown_stall_risk",
+		Help: "1 while a ContainerCreating Pod mounts a large (>=50GiB) or RWX PVC lacking fsGroupChangePolicy: OnRootMismatch >3m (observe-only).",
+	}, []string{"namespace", "pod"})
 )
 
 func init() {
@@ -132,6 +147,8 @@ func init() {
 		pvZoneAffinityStrandedGauge,
 		pvcFSGroupPostureRiskGauge,
 		csiSELinuxMountPostureRiskGauge,
+		pvcScaledDownSTSPostureGauge,
+		pvcRuntimeFSGroupStallPostureGauge,
 	)
 }
 
@@ -143,19 +160,23 @@ type pvcLifecycleGuardCheck struct {
 	csiTaintEnabled       bool
 	orphanSTSPVCGCEnabled bool
 
-	pendingSeen   state.FirstSeenLedger
-	fsgroupSeen   state.FirstSeenLedger
-	rwoSeen       state.FirstSeenLedger
-	orphanSTSSeen state.FirstSeenLedger
-	populatorSeen state.FirstSeenLedger
+	pendingSeen        state.FirstSeenLedger
+	fsgroupSeen        state.FirstSeenLedger
+	runtimeFSGroupSeen state.FirstSeenLedger
+	rwoSeen            state.FirstSeenLedger
+	orphanSTSSeen      state.FirstSeenLedger
+	scaledDownSTSSeen  state.FirstSeenLedger
+	populatorSeen      state.FirstSeenLedger
 
 	pendingEmitted        state.GaugeLedger[string]
 	fsgroupEmitted        state.GaugeLedger[string]
+	runtimeFSGroupEmitted state.GaugeLedger[string]
 	pvEmitted             state.GaugeLedger[string]
 	scDefaultEmitted      state.GaugeLedger[string]
 	rwoEmitted            state.GaugeLedger[string]
 	csiEmitted            state.GaugeLedger[string]
 	orphanSTSEmitted      state.GaugeLedger[string]
+	scaledDownSTSEmitted  state.GaugeLedger[string]
 	populatorEmitted      state.GaugeLedger[string]
 	capacityEmitted       state.GaugeLedger[string]
 	zoneAffinityEmitted   state.GaugeLedger[string]
@@ -171,6 +192,7 @@ type pvcLifecycleGuardCheck struct {
 	orphanSTSHeals       state.CooldownSet
 	eventCooldown        state.CooldownSet
 	postureEventCooldown state.CooldownSet
+	g9EscalateCooldown   state.CooldownSet
 }
 
 // NewPVCLifecycleGuardCheck builds the pvc-lifecycle-guard check, resolving
@@ -197,15 +219,16 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.rwoHeals.PruneExpired(now, rwoDeadlockHealCooldown)
 	c.csiHeals.PruneExpired(now, csiTaintCooldown)
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
+	c.g9EscalateCooldown.PruneExpired(now, pvcScaledDownSTSEscalateCool)
 
-	var pendingRep, fsgroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, summaryRep probefw.SweepReport
+	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, summaryRep probefw.SweepReport
 
-	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &summaryRep)
+	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &runtimeFSGroupRep, &summaryRep)
 	c.scanReleasedPVs(ctx, log, now, &pvRep, &summaryRep)
 	c.scanDefaultStorageClasses(ctx, log, now, &scDefaultRep, &summaryRep)
 	c.scanRWORollingUpdateDeadlocks(ctx, log, now, &rwoRep, &summaryRep)
 	c.scanCSINodeVolumePressure(ctx, log, now, &csiRep, &summaryRep)
-	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &summaryRep)
+	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &scaledDownSTSRep, &summaryRep)
 	c.scanVolumePopulators(ctx, log, now, &populatorRep, &summaryRep)
 	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, &summaryRep)
 	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, &summaryRep)
@@ -213,11 +236,13 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
+	runtimeFSGroupRep.Close(&c.runtimeFSGroupEmitted, pvcRuntimeFSGroupStallPostureGauge.DeleteLabelValues)
 	pvRep.Close(&c.pvEmitted, pvReleasedStaleGauge.DeleteLabelValues)
 	scDefaultRep.Close(&c.scDefaultEmitted, storageClassDefaultAnomalyGauge.DeleteLabelValues)
 	rwoRep.Close(&c.rwoEmitted, rwoRollingUpdateDeadlockGauge.DeleteLabelValues)
 	csiRep.Close(&c.csiEmitted, csiVolumePressureGauge.DeleteLabelValues)
 	orphanSTSRep.Close(&c.orphanSTSEmitted, orphanSTSPVCGauge.DeleteLabelValues)
+	scaledDownSTSRep.Close(&c.scaledDownSTSEmitted, pvcScaledDownSTSPostureGauge.DeleteLabelValues)
 	populatorRep.Close(&c.populatorEmitted, pvcPopulatorMissingGauge.DeleteLabelValues)
 	capacityRep.Close(&c.capacityEmitted, csiStorageCapacityGauge.DeleteLabelValues)
 	zoneAffinityRep.Close(&c.zoneAffinityEmitted, pvZoneAffinityStrandedGauge.DeleteLabelValues)

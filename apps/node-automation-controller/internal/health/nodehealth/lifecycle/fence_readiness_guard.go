@@ -22,8 +22,11 @@ package lifecycle
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,7 +39,9 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
 )
 
 const (
@@ -48,6 +53,9 @@ const (
 	fenceReasonAuthFailed          = fencecfg.ReasonAuthFailed
 	fenceReasonProviderUnreachable = fencecfg.ReasonProviderUnreachable
 	fenceReasonInstanceNotFound    = fencecfg.ReasonInstanceNotFound
+	fenceReasonInstanceAmbiguous   = "instance_ambiguous"
+	fenceReasonTemplateAmbiguous   = "template_ambiguous"
+	fenceReasonIPDrift             = "ip_drift"
 
 	fenceProviderContabo    = fencecfg.ProviderContabo
 	fenceProviderDatahub    = fencecfg.ProviderDatahub
@@ -70,7 +78,8 @@ func init() {
 }
 
 type fenceReadinessGuard struct {
-	newLister fencecfg.ClientFactory
+	newLister   fencecfg.ClientFactory
+	escCooldown state.CooldownSet
 }
 
 // NewFenceReadinessGuardCheck constructs the HeavyCadence (30m)
@@ -147,6 +156,14 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 	}
 
 	var findings []fenceFinding
+	for i := range readyWorkers {
+		w := &readyWorkers[i]
+		if _, matchErr := fencecfg.MatchNode(parsedTemplates, w); errors.Is(matchErr, fencecfg.ErrAmbiguousTemplate) {
+			if finding, ok := buildAmbiguousTemplateFinding(parsedTemplates, w); ok {
+				findings = append(findings, finding)
+			}
+		}
+	}
 	for i := range parsedTemplates {
 		tmpl := &parsedTemplates[i]
 		matchingWorkers := fencecfg.FilterNodesBySelector(readyWorkers, tmpl.Selector)
@@ -216,14 +233,33 @@ func (g *fenceReadinessGuard) run(ctx context.Context, sc *probefw.SweepContext)
 		for j := range mappedWorkers {
 			w := mappedWorkers[j]
 			plug, _ := tmpl.PlugForNode(w.Name)
-			if !fencecfg.HasMatchingInstance(instances, plug) {
+			inst, resolveErr := resolveTemplateInstance(tmpl.Provider, instances, plug)
+			if resolveErr != nil {
+				reason := fenceReasonInstanceNotFound
+				detail := fmt.Sprintf("template %s (%s) plug %q for worker %s not found among %d provider instances", tmpl.Key, tmpl.Provider, plug, w.Name, len(instances))
+				if errors.Is(resolveErr, fencecfg.ErrAmbiguousInstance) {
+					reason = fenceReasonInstanceAmbiguous
+					detail = fmt.Sprintf("template %s (%s) plug %q for worker %s matched multiple provider instances: %v", tmpl.Key, tmpl.Provider, plug, w.Name, resolveErr)
+				}
 				findings = append(findings, fenceFinding{
 					tmplObj:  tmpl.Obj,
 					template: tmpl.Key,
 					node:     w.Name,
 					provider: tmpl.Provider,
-					reason:   fenceReasonInstanceNotFound,
-					detail:   fmt.Sprintf("template %s (%s) plug %q for worker %s not found among %d provider instances", tmpl.Key, tmpl.Provider, plug, w.Name, len(instances)),
+					reason:   reason,
+					detail:   detail,
+				})
+				continue
+			}
+
+			if drifted, nodeIPs := hasProviderIPDrift(&w, inst.IPs); drifted {
+				findings = append(findings, fenceFinding{
+					tmplObj:  tmpl.Obj,
+					template: tmpl.Key,
+					node:     w.Name,
+					provider: tmpl.Provider,
+					reason:   fenceReasonIPDrift,
+					detail:   fmt.Sprintf("template %s (%s) worker %s node IPs %v do not match provider instance %s IPs %v", tmpl.Key, tmpl.Provider, w.Name, nodeIPs, inst.ID, inst.IPs),
 				})
 			}
 		}
@@ -258,7 +294,15 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 			})
 		}
 
-		if sc.Persisted("escalate/"+tupleKey, fenceEscalationMinAge) {
+		shouldEscalate := sc.Persisted("escalate/"+tupleKey, fenceEscalationMinAge)
+		immediateEsc := f.reason == fenceReasonInstanceAmbiguous || f.reason == fenceReasonTemplateAmbiguous
+		if immediateEsc {
+			shouldEscalate = !g.escCooldown.CooledDown(tupleKey, fenceEscalationMinAge, sc.Now)
+		}
+		if shouldEscalate {
+			if immediateEsc {
+				g.escCooldown.Stamp(tupleKey, sc.Now)
+			}
 			targetKind := "FenceAgentsRemediationTemplate"
 			targetNS := ""
 			targetName := f.template
@@ -267,8 +311,11 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 				targetName = f.tmplObj.GetName()
 			}
 			severity := "error"
-			if f.reason == fenceReasonMissingSecret || f.reason == fenceReasonAuthFailed {
+			switch f.reason {
+			case fenceReasonMissingSecret, fenceReasonAuthFailed, fenceReasonInstanceAmbiguous, fenceReasonTemplateAmbiguous:
 				severity = "critical"
+			case fenceReasonIPDrift:
+				severity = "warning"
 			}
 			heal.ResolvePolicy(ctx, sc.Deps.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNameFenceReadinessGuard,
@@ -282,6 +329,155 @@ func (g *fenceReadinessGuard) recordFindings(ctx context.Context, sc *probefw.Sw
 			})
 		}
 	}
+	g.escCooldown.PruneExpired(sc.Now, fenceEscalationMinAge)
+}
+
+func buildAmbiguousTemplateFinding(templates []fencecfg.Template, node *corev1.Node) (fenceFinding, bool) {
+	var matched []fencecfg.Template
+	var names []string
+	for i := range templates {
+		t := &templates[i]
+		if !t.MatchesNode(node) {
+			continue
+		}
+		if _, ok := t.PlugForNode(node.Name); ok {
+			matched = append(matched, *t)
+			names = append(names, t.Key)
+		}
+	}
+	if len(matched) < 2 {
+		matched = matched[:0]
+		names = names[:0]
+		for i := range templates {
+			t := &templates[i]
+			if t.MatchesNode(node) {
+				matched = append(matched, *t)
+				names = append(names, t.Key)
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return fenceFinding{}, false
+	}
+	first := matched[0]
+	return fenceFinding{
+		tmplObj:  first.Obj,
+		template: first.Key,
+		node:     node.Name,
+		provider: first.Provider,
+		reason:   fenceReasonTemplateAmbiguous,
+		detail:   fmt.Sprintf("multiple FenceAgentsRemediationTemplates (%s) match Ready worker %s", strings.Join(names, ", "), node.Name),
+	}, true
+}
+
+func resolveTemplateInstance(provider string, instances []fenceprobe.Instance, plug string) (fenceprobe.Instance, error) {
+	cleanPlug := strings.TrimSpace(plug)
+	if cleanPlug == "" {
+		return fenceprobe.Instance{}, fencecfg.ErrInstanceNotFound
+	}
+	var matches []fenceprobe.Instance
+	for _, inst := range instances {
+		if inst.MatchesPlug(cleanPlug) {
+			matches = append(matches, inst)
+		}
+	}
+	if len(matches) == 0 {
+		return fenceprobe.Instance{}, fencecfg.ErrInstanceNotFound
+	}
+	if provider == fenceProviderDatahub && len(matches) > 1 {
+		if plugAddr, err := netip.ParseAddr(cleanPlug); err == nil {
+			var ipMatches []fenceprobe.Instance
+			for _, inst := range matches {
+				if instanceHasNormalizedIP(inst.IPs, plugAddr.String()) {
+					ipMatches = append(ipMatches, inst)
+				}
+			}
+			if len(ipMatches) > 0 {
+				matches = ipMatches
+			}
+		} else if fenceprobe.IsDigits(cleanPlug) {
+			var idMatches []fenceprobe.Instance
+			for _, inst := range matches {
+				if strings.TrimSpace(inst.ID) == cleanPlug {
+					idMatches = append(idMatches, inst)
+				}
+			}
+			if len(idMatches) > 0 {
+				matches = idMatches
+			}
+		}
+	}
+	if len(matches) > 1 {
+		ids := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if m.ID != "" {
+				ids = append(ids, m.ID)
+			} else if m.Alias != "" {
+				ids = append(ids, m.Alias)
+			}
+		}
+		return fenceprobe.Instance{}, fmt.Errorf("%w: %d matching instances [%s]", fencecfg.ErrAmbiguousInstance, len(matches), strings.Join(ids, ", "))
+	}
+	return matches[0], nil
+}
+
+func hasProviderIPDrift(node *corev1.Node, providerIPs []string) (bool, []string) {
+	if node == nil || len(providerIPs) == 0 {
+		return false, nil
+	}
+	nodeIPSet := make(map[string]struct{}, len(node.Status.Addresses))
+	var nodeIPs []string
+	for _, addr := range node.Status.Addresses {
+		if addr.Type != corev1.NodeInternalIP && addr.Type != corev1.NodeExternalIP {
+			continue
+		}
+		norm := normalizeIPString(addr.Address)
+		if norm == "" {
+			continue
+		}
+		if _, exists := nodeIPSet[norm]; !exists {
+			nodeIPSet[norm] = struct{}{}
+			nodeIPs = append(nodeIPs, norm)
+		}
+	}
+	if len(nodeIPs) == 0 {
+		return false, nil
+	}
+	hasProvIP := false
+	for _, rawIP := range providerIPs {
+		norm := normalizeIPString(rawIP)
+		if norm == "" {
+			continue
+		}
+		hasProvIP = true
+		if _, ok := nodeIPSet[norm]; ok {
+			return false, nodeIPs
+		}
+	}
+	if !hasProvIP {
+		return false, nodeIPs
+	}
+	return true, nodeIPs
+}
+
+func instanceHasNormalizedIP(ips []string, target string) bool {
+	for _, rawIP := range ips {
+		if normalizeIPString(rawIP) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeIPString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.String()
+	}
+	return trimmed
 }
 
 func classifyFenceError(err error) string {

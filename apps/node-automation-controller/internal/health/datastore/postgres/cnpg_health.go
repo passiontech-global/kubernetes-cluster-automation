@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -187,11 +188,90 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 	// PVC+Pod on confirmed-dead nodes when quorum + fresh backup hold.
 	p.checkCNPGStandbyReseed(ctx, log, clusters, now)
 
+	// (7) max_slot_wal_keep_size posture audit (observe-only, ON).
+	p.checkCNPGMaxSlotWALKeepSizePosture(ctx, log, rep, clusters, now)
+
 	// Resolved signatures re-arm: a phase that lands or a count that
 	// catches up drops its first-seen entry so a later flap measures
 	// a fresh window, and the emitted ledger prunes the series.
 	p.cnpgSeen.Prune(func(k string) bool { return live[k] })
 	cnpgRep.Close(&p.emittedCNPG, cnpgClusterUnhealthyGauge.DeleteLabelValues)
+}
+
+func (p *postgresWALArchiveGuardCheck) checkCNPGMaxSlotWALKeepSizePosture(
+	ctx context.Context,
+	log logr.Logger,
+	rep *probefw.SweepReport,
+	clusters []*unstructured.Unstructured,
+	now time.Time,
+) {
+	var postureRep probefw.SweepReport
+	for _, cr := range clusters {
+		if cr == nil || cr.GetDeletionTimestamp() != nil {
+			continue
+		}
+		reason, bad := cnpgMaxSlotWALKeepSizeIssue(cr)
+		if !bad {
+			continue
+		}
+		ns, name := cr.GetNamespace(), cr.GetName()
+		key := ns + "/" + name + "/" + reason
+		detail := fmt.Sprintf("%s/%s cnpg spec.postgresql.parameters.max_slot_wal_keep_size %s (unbounded replication-slot WAL retention risk)",
+			ns, name, reason)
+		postureRep.Flag(cnpgMaxSlotWALKeepSizePostureGauge, key, []string{ns, name, reason})
+		rep.Find(detail)
+		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown,
+			probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "max-slot-wal/"+ns+"/"+name),
+			pgEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("cnpg-slot-wal-"+name, key, now),
+				Namespace: ns,
+				Reason:    "CNPGMaxSlotWALKeepSizeRisk",
+				Note:      detail,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "postgresql.cnpg.io/v1",
+					Kind:       "Cluster",
+					Namespace:  ns,
+					Name:       name,
+					UID:        cr.GetUID(),
+				},
+				ReportingInstance: p.Name,
+			})
+	}
+	postureRep.Close(&p.emittedCNPGPosture, cnpgMaxSlotWALKeepSizePostureGauge.DeleteLabelValues)
+}
+
+func cnpgMaxSlotWALKeepSizeIssue(cr *unstructured.Unstructured) (string, bool) {
+	params, ok, _ := unstructured.NestedMap(cr.Object, "spec", "postgresql", "parameters")
+	if !ok {
+		return "missing", true
+	}
+	raw, exists := params["max_slot_wal_keep_size"]
+	if !exists || raw == nil {
+		return "missing", true
+	}
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return "missing", true
+		}
+		if trimmed == "-1" {
+			return "unbounded", true
+		}
+	case int:
+		if v < 0 {
+			return "unbounded", true
+		}
+	case int64:
+		if v < 0 {
+			return "unbounded", true
+		}
+	case float64:
+		if v < 0 {
+			return "unbounded", true
+		}
+	}
+	return "", false
 }
 
 // ---------------------------------------------------------------------------

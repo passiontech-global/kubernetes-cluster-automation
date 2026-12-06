@@ -6,8 +6,12 @@
 package sprawl
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +21,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -29,19 +35,75 @@ import (
 // multi-hundred-KiB row dominates compaction time and the
 // apiserver's watch-cache serialization budget no matter which
 // Kine backend backs it.
-const kineLargeObjectThreshold = 524288
+const (
+	kineLargeObjectThreshold = 524288
+
+	// G5 OpenAPI/CRD pre-OOM budget thresholds (alert ON everywhere, never delete CRDs).
+	EnvKineCRDCountThreshold       = "NODE_AUTOMATION_KINE_CRD_COUNT_THRESHOLD"
+	EnvKineCRDTotalBytesThreshold  = "NODE_AUTOMATION_KINE_CRD_TOTAL_BYTES_THRESHOLD"
+	EnvKineOpenAPIV3BytesThreshold = "NODE_AUTOMATION_KINE_OPENAPI_V3_BYTES_THRESHOLD"
+	kineCRDCountDefault            = 150
+	kineCRDTotalBytesDefault       = 16 << 20 // 16 MiB aggregate CRD size
+	kineOpenAPIV3BytesDefault      = 4 << 20  // 4 MiB /openapi/v3 index
+	kineOpenAPIV3LatencyThreshold  = 5 * time.Second
+	kineCRDTopNGroups              = 5
+	kineTier2RSSRatioThreshold     = 0.75
+	kineCRDBudgetEscalateCooldown  = time.Hour
+	kineCRDBudgetEventCooldown     = 30 * time.Minute
+	kineCRDBudgetEventReason       = "KineCRDOpenAPIBudgetExceeded"
+)
 
 // Serialized size of each ConfigMap/Secret past the Kine
 // large-object guard — the bloat census for the
 // datastore row itself, whatever backs kine (SQLite or
 // PostgreSQL).
-var kineLargeObjectBytesGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_kine_large_object_bytes",
-	Help: "Serialized bytes of objects above the 512 KiB Kine large-object guard.",
-}, []string{"kind", "namespace", "name"})
+var (
+	kineLargeObjectBytesGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_kine_large_object_bytes",
+		Help: "Serialized bytes of objects above the 512 KiB Kine large-object guard.",
+	}, []string{"kind", "namespace", "name"})
+
+	kineCRDCountGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_automation_kine_crd_count",
+		Help: "Aggregate CustomResourceDefinition count tracked for Kine/OpenAPI memory budget.",
+	})
+
+	kineCRDTotalBytesGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_automation_kine_crd_total_bytes",
+		Help: "Aggregate serialized CustomResourceDefinition size across the cluster in bytes.",
+	})
+
+	kineCRDGroupBytesGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_kine_crd_group_bytes",
+		Help: "Serialized CustomResourceDefinition bytes aggregated by top CRD API groups.",
+	}, []string{"group"})
+
+	kineOpenAPIV3BytesGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_automation_kine_openapi_v3_index_bytes",
+		Help: "Response byte size of /openapi/v3 index when readable (0 when unavailable).",
+	})
+
+	kineOpenAPIV3LatencyMsGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_automation_kine_openapi_v3_latency_ms",
+		Help: "Latency in milliseconds to fetch /openapi/v3 index when readable.",
+	})
+
+	kineCRDBudgetAlertGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_kine_crd_openapi_budget_exceeded",
+		Help: "1 while aggregate CRD/OpenAPI budget or correlated kube-apiserver RSS exceeds safe limits.",
+	}, []string{"tier"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(kineLargeObjectBytesGauge)
+	ctrlmetrics.Registry.MustRegister(
+		kineLargeObjectBytesGauge,
+		kineCRDCountGauge,
+		kineCRDTotalBytesGauge,
+		kineCRDGroupBytesGauge,
+		kineOpenAPIV3BytesGauge,
+		kineOpenAPIV3LatencyMsGauge,
+		kineCRDBudgetAlertGauge,
+	)
 }
 
 // auditKineLargeObjects pages ConfigMaps and Secrets
@@ -53,7 +115,7 @@ func init() {
 // report's "resource/ns" tuples); each hit is also a sweep finding on
 // objects so the check fails while the bloat is live.
 func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context,
-	objects, kineRep *probefw.SweepReport) error {
+	objects, kineRep, crdGroupRep, crdBudgetRep *probefw.SweepReport) error {
 
 	// Hits buffer until EVERY read source has succeeded: a partial
 	// census must never publish — a ConfigMap page that measured
@@ -61,6 +123,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 	// half the gauge tuples and findings live on an Infra-aborted
 	// sweep. Flush happens once, after the last source returns.
 	var hits []kineLargeHit
+	var crdCensus kineCRDCensus
 
 	// Stream pages instead of materializing the whole census — a
 	// cluster-wide ConfigMap+Secret list is the biggest read this
@@ -129,7 +192,9 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 			if p.Dyn == nil {
 				return fmt.Errorf("list %s: no dynamic client", rk.gvr.Resource)
 			}
-			if err := p.auditKineCRDSize(ctx, &hits); err != nil {
+			var err error
+			crdCensus, err = p.auditKineCRDSize(ctx, &hits)
+			if err != nil {
 				return err
 			}
 			continue
@@ -158,7 +223,219 @@ func (p *apiObjectSprawlReportGCCheck) auditKineLargeObjects(ctx context.Context
 		objects.Find(fmt.Sprintf("%s %s/%s carries %d bytes (Kine row guard %d)",
 			h.kind, h.ns, h.name, h.size, kineLargeObjectThreshold))
 	}
+
+	// G5 Tier 1 & Tier 2: aggregate CRD OpenAPI budget (works on all clusters
+	// including hosted-k0smotron) + optional kube-apiserver RSS correlation.
+	p.evaluateKineCRDOpenAPIBudget(ctx, crdCensus, objects, crdGroupRep, crdBudgetRep)
 	return nil
+}
+
+type kineCRDGroupTotal struct {
+	group string
+	bytes int64
+}
+
+type kineCRDCensus struct {
+	count      int
+	totalBytes int64
+	groupBytes map[string]int64
+}
+
+func (p *apiObjectSprawlReportGCCheck) evaluateKineCRDOpenAPIBudget(
+	ctx context.Context,
+	census kineCRDCensus,
+	objects, crdGroupRep, crdBudgetRep *probefw.SweepReport,
+) {
+	kineCRDCountGauge.Set(float64(census.count))
+	kineCRDTotalBytesGauge.Set(float64(census.totalBytes))
+
+	groups := make([]kineCRDGroupTotal, 0, len(census.groupBytes))
+	for g, b := range census.groupBytes {
+		groups = append(groups, kineCRDGroupTotal{group: g, bytes: b})
+	}
+	slices.SortFunc(groups, func(a, b kineCRDGroupTotal) int {
+		if d := cmp.Compare(b.bytes, a.bytes); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.group, b.group)
+	})
+	if len(groups) > kineCRDTopNGroups {
+		groups = groups[:kineCRDTopNGroups]
+	}
+	var topSummary []string
+	for _, g := range groups {
+		crdGroupRep.Set(kineCRDGroupBytesGauge, float64(g.bytes), g.group, []string{g.group})
+		topSummary = append(topSummary, fmt.Sprintf("%s=%dB", g.group, g.bytes))
+	}
+
+	openAPIBytes, openAPILatency := p.probeOpenAPIV3Budget(ctx)
+	kineOpenAPIV3BytesGauge.Set(float64(openAPIBytes))
+	kineOpenAPIV3LatencyMsGauge.Set(float64(openAPILatency.Milliseconds()))
+
+	countThresh := p.crdCountThreshold
+	if countThresh <= 0 {
+		countThresh = kineCRDCountDefault
+	}
+	bytesThresh := p.crdTotalBytesThreshold
+	if bytesThresh <= 0 {
+		bytesThresh = kineCRDTotalBytesDefault
+	}
+	openAPIThresh := p.openAPIV3BytesThreshold
+	if openAPIThresh <= 0 {
+		openAPIThresh = kineOpenAPIV3BytesDefault
+	}
+
+	now := p.Now()
+	p.kineBudgetEscalateCooldown.PruneExpired(now, kineCRDBudgetEscalateCooldown)
+	p.kineBudgetEventCooldown.PruneExpired(now, kineCRDBudgetEventCooldown)
+	log := logf.FromContext(ctx)
+
+	tier1Exceeded := census.count >= countThresh ||
+		census.totalBytes >= bytesThresh ||
+		openAPIBytes >= openAPIThresh ||
+		openAPILatency >= kineOpenAPIV3LatencyThreshold
+	if tier1Exceeded {
+		topText := strings.Join(topSummary, ", ")
+		detail := fmt.Sprintf("kine crd/openapi budget exceeded: count=%d (limit %d) total_bytes=%d (limit %d) openapi_v3_bytes=%d top_groups=[%s]",
+			census.count, countThresh, census.totalBytes, bytesThresh, openAPIBytes, topText)
+		crdBudgetRep.Flag(kineCRDBudgetAlertGauge, "tier1_crd_budget", []string{"tier1_crd_budget"})
+		objects.Find(detail)
+
+		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.kineBudgetEventCooldown,
+			"tier1-crd-budget", kineCRDBudgetEventCooldown, now, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("kine-crd-budget", "tier1", now),
+				Namespace: "kube-system",
+				Reason:    kineCRDBudgetEventReason,
+				Note:      detail,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       "kube-system",
+				},
+				ReportingInstance: p.Name,
+			})
+		if !p.kineBudgetEscalateCooldown.CooledDown("tier1_crd_budget", kineCRDBudgetEscalateCooldown, now) {
+			p.kineBudgetEscalateCooldown.Stamp("tier1_crd_budget", now)
+			heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+				SourceModule:      CheckNameAPIObjectSprawlReportGC,
+				Severity:          "warning",
+				GuardrailReason:   "kine_crd_openapi_budget_exceeded",
+				TargetKind:        "Cluster",
+				TargetName:        "crd-openapi-budget",
+				EvidenceSummary:   detail,
+				ManualRunbookHint: "Prune unused CRDs or slim large OpenAPI validation schemas (CRDs are never auto-deleted); top CRD groups: " + topText,
+			})
+		}
+	}
+
+	// Tier 2 (optional): correlate with kube-apiserver RSS > 75%.
+	// Cleanly skip when Prometheus lacks apiserver metrics or on hosted-k0smotron child clusters.
+	hasAPIServerMetrics, err := p.HasAPIServerMetrics(ctx)
+	if err != nil || !hasAPIServerMetrics {
+		return
+	}
+	if p.ClusterTopology(ctx).IsHostedControlPlane() {
+		return
+	}
+
+	rssSamples, rssErr := p.PromQuery(ctx, `max by (pod) (container_memory_rss{namespace="kube-system",pod=~"kube-apiserver.*",container!="POD",container!=""})`)
+	if rssErr != nil || len(rssSamples) == 0 {
+		return
+	}
+	limitByPod := make(map[string]float64)
+	if limSamples, limErr := p.PromQuery(ctx, `max by (pod) (kube_pod_container_resource_limits{resource="memory",namespace="kube-system",pod=~"kube-apiserver.*"})`); limErr == nil {
+		for _, s := range limSamples {
+			if pod := s.Pod(); pod != "" && s.Value > 0 {
+				limitByPod[pod] = s.Value
+			}
+		}
+	}
+	if len(limitByPod) == 0 && p.CS != nil {
+		if pods, pErr := p.AllPods(ctx); pErr == nil {
+			for i := range pods {
+				pod := &pods[i]
+				if pod.Namespace != "kube-system" || !strings.HasPrefix(pod.Name, "kube-apiserver") {
+					continue
+				}
+				var totalLim int64
+				for j := range pod.Spec.Containers {
+					if q, ok := pod.Spec.Containers[j].Resources.Limits[corev1.ResourceMemory]; ok && q.Value() > 0 {
+						totalLim += q.Value()
+					}
+				}
+				if totalLim > 0 {
+					limitByPod[pod.Name] = float64(totalLim)
+				}
+			}
+		}
+	}
+
+	worstRatio := 0.0
+	worstPod := ""
+	for _, s := range rssSamples {
+		pod := s.Pod()
+		lim := limitByPod[pod]
+		if pod == "" || lim <= 0 || s.Value < 0 {
+			continue
+		}
+		if ratio := s.Value / lim; ratio > worstRatio {
+			worstRatio = ratio
+			worstPod = pod
+		}
+	}
+	if worstRatio <= kineTier2RSSRatioThreshold {
+		return
+	}
+
+	topText := strings.Join(topSummary, ", ")
+	tier2Detail := fmt.Sprintf("kube-apiserver RSS %.1f%% (>75%%) on %s correlated with %d CRDs (%d bytes, top_groups=[%s])",
+		worstRatio*100, worstPod, census.count, census.totalBytes, topText)
+	crdBudgetRep.Flag(kineCRDBudgetAlertGauge, "tier2_apiserver_rss", []string{"tier2_apiserver_rss"})
+	objects.Find(tier2Detail)
+	if !p.kineBudgetEscalateCooldown.CooledDown("tier2_apiserver_rss", kineCRDBudgetEscalateCooldown, now) {
+		p.kineBudgetEscalateCooldown.Stamp("tier2_apiserver_rss", now)
+		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameAPIObjectSprawlReportGC,
+			Severity:          "critical",
+			GuardrailReason:   "kine_apiserver_rss_crd_correlation",
+			TargetKind:        "Pod",
+			TargetNamespace:   "kube-system",
+			TargetName:        worstPod,
+			EvidenceSummary:   tier2Detail,
+			ManualRunbookHint: "Inspect kube-apiserver memory growth vs CRD OpenAPI schema size and top CRD groups: " + topText,
+		})
+	}
+}
+
+func (p *apiObjectSprawlReportGCCheck) probeOpenAPIV3Budget(ctx context.Context) (int64, time.Duration) {
+	if p.openAPIV3ProbeFn != nil {
+		b, lat, err := p.openAPIV3ProbeFn(ctx)
+		if err != nil {
+			return 0, 0
+		}
+		return b, lat
+	}
+	if p.CS == nil || p.CS.Discovery() == nil {
+		return 0, 0
+	}
+	rc := p.CS.Discovery().RESTClient()
+	if rc == nil {
+		return 0, 0
+	}
+	t0 := time.Now()
+	raw, err := rc.Get().AbsPath("/openapi/v3").DoRaw(ctx)
+	if err != nil {
+		// Fail graceful on 403 Forbidden / 404 NotFound / unsupported endpoint.
+		return 0, 0
+	}
+	return int64(len(raw)), time.Since(t0)
+}
+
+func crdGroupFromName(name string) string {
+	if _, group, ok := strings.Cut(name, "."); ok && group != "" {
+		return group
+	}
+	return "core"
 }
 
 // kineLargeObjectCRDGVRs is the dynamic-client half of the census —
@@ -189,16 +466,17 @@ var kineLargeObjectCRDGVRs = []struct {
 // legacy ones: NotFound/NoMatch on the list means the CRD API is
 // absent (skip silently), any other list failure aborts the census.
 func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
-	hits *[]kineLargeHit) error {
+	hits *[]kineLargeHit) (kineCRDCensus, error) {
 
+	census := kineCRDCensus{groupBytes: make(map[string]int64)}
 	poms, err := k8smeta.ListPartialOrFallback(ctx, p.Meta, p.CS, p.Dyn,
 		k8smeta.GVRCustomResourceDefinition, metav1.NamespaceAll,
 		metav1.ListOptions{Limit: 25, ResourceVersion: "0"})
 	switch {
 	case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
-		return nil // CRD API absent or ungranted on this cluster — skip silently
+		return census, nil // CRD API absent or ungranted on this cluster — skip silently
 	case err != nil:
-		return fmt.Errorf("list %s: %w",
+		return census, fmt.Errorf("list %s: %w",
 			k8smeta.GVRCustomResourceDefinition.Resource, err)
 	}
 	crdSize := p.CRDSize
@@ -216,6 +494,9 @@ func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 				continue // gone or unreadable — same verdict as a list miss
 			}
 		}
+		census.count++
+		census.totalBytes += size
+		census.groupBytes[crdGroupFromName(pom.Name)] += size
 		if size <= kineLargeObjectThreshold {
 			continue
 		}
@@ -225,7 +506,7 @@ func (p *apiObjectSprawlReportGCCheck) auditKineCRDSize(ctx context.Context,
 			kind: "customresourcedefinition", ns: pom.Namespace,
 			name: pom.Name, size: size})
 	}
-	return nil
+	return census, nil
 }
 
 // liveKineCRDSize is the miss-path measure — the legacy dyn GET plus

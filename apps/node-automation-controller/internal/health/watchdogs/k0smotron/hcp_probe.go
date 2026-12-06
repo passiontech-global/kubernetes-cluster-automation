@@ -290,6 +290,9 @@ func (c *HCPGuardianCheck) reconcileWedgeHeals(
 		if healthySiblings < 1 {
 			log.Info("skip k0smotron HCP heal: hard fence forbids deleting last healthy replica",
 				"cluster", clusterKey, "pod", pod.Name, "replicas", len(pods))
+			c.escalateIssue(ctx, now, "wedged-hard-fence/"+pod.Namespace+"/"+pod.Name, "critical", reasonWatchCacheWedged,
+				"Pod", pod.Namespace, pod.Name, detail,
+				fmt.Sprintf("Wedged k0smotron HCP pod %s/%s blocked by hard fence (0 healthy siblings); inspect etcd/kine and manually recover", pod.Namespace, pod.Name))
 			continue
 		}
 		if metav1.GetControllerOf(pod) == nil {

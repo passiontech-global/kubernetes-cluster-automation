@@ -6,6 +6,7 @@ package postgres
 import (
 	json "encoding/json/v2"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -690,5 +691,68 @@ func TestCNPGUnfencePatchConflictAndNotFoundRefundGrant(t *testing.T) {
 				t.Fatalf("post-patch budget grant available = %v, want %v", proceed, tc.wantRefund)
 			}
 		})
+	}
+}
+
+func TestCNPGMaxSlotWALKeepSizePostureAudit(t *testing.T) {
+	cnpgMaxSlotWALKeepSizePostureGauge.Reset()
+	t.Cleanup(cnpgMaxSlotWALKeepSizePostureGauge.Reset)
+
+	// 1. Missing parameter -> posture metric(reason=missing) + finding + WarningEvent; strictly observe-only.
+	crMissing := cnpgClusterPrimary("db", "pg-missing", "pg-missing-1", "pg-missing-1")
+	unstructured.RemoveNestedField(crMissing.Object, "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	// 2. Explicitly "-1" -> posture metric(reason=unbounded) + finding.
+	crUnbounded := cnpgClusterPrimary("kmc-test", "pg-unbounded", "pg-unbounded-1", "pg-unbounded-1")
+	_ = unstructured.SetNestedField(crUnbounded.Object, "-1", "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	// 3. Explicit bounded parameter ("5GB") -> healthy.
+	crBounded := cnpgClusterPrimary("db", "pg-ok", "pg-ok-1", "pg-ok-1")
+	_ = unstructured.SetNestedField(crBounded.Object, "5GB", "spec", "postgresql", "parameters", "max_slot_wal_keep_size")
+
+	dyn := probetest.OpDyn(crMissing, crUnbounded, crBounded)
+	var writes int
+	dyn.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+	dyn.PrependReactor("update", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	chk := NewPostgresWALArchiveGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected posture finding FAIL when max_slot_wal_keep_size is missing or -1")
+	}
+	if writes != 0 {
+		t.Fatalf("posture audit must be observe-only (0 writes), got %d", writes)
+	}
+	if !strings.Contains(res.Why, "pg-missing") || !strings.Contains(res.Why, "pg-unbounded") || strings.Contains(res.Why, "pg-ok") {
+		t.Fatalf("unexpected res.Why = %q", res.Why)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-missing", "reason": "missing",
+	}); !ok || v != 1 {
+		t.Fatalf("missing posture gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "kmc-test", "name": "pg-unbounded", "reason": "unbounded",
+	}); !ok || v != 1 {
+		t.Fatalf("unbounded posture gauge = (%v, %v), want (1, true)", v, ok)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_cnpg_max_slot_wal_keep_size_risk", map[string]string{
+		"namespace": "db", "name": "pg-ok", "reason": "missing",
+	}); ok {
+		t.Fatal("bounded cluster pg-ok must not emit posture gauge")
+	}
+	evs, _ := cs.EventsV1().Events("db").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) == 0 {
+		t.Fatal("expected CNPGMaxSlotWALKeepSizeRisk Warning Event in db namespace")
 	}
 }

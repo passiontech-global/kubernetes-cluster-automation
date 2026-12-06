@@ -17,6 +17,7 @@ package cilium
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,24 +25,36 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
 	// CheckNameCiliumPolicyBGPGuard is the registry check name for #5B/#70.
 	CheckNameCiliumPolicyBGPGuard = "cilium-policy-bgp-guard"
 
-	ciliumPolicyErrorMinAge = 10 * time.Minute
-	ciliumBGPPeerDownMinAge = 5 * time.Minute
+	// EnvCiliumBGPHealEnabled controls automatic single-node GoBGP cilium-agent
+	// eviction when exactly 1 node has Connect/Active BGP peers >10m (O2H-2).
+	EnvCiliumBGPHealEnabled = "NODE_AUTOMATION_CILIUM_BGP_HEAL_ENABLED"
+
+	ciliumPolicyErrorMinAge  = 10 * time.Minute
+	ciliumBGPPeerDownMinAge  = 5 * time.Minute
+	ciliumBGPHealMinAge      = 10 * time.Minute
+	ciliumBGPHealCooldown    = 30 * time.Minute
+	ciliumBGPHealEventReason = "CiliumBGPPeerHealed"
 )
 
 var (
@@ -66,8 +79,11 @@ func init() {
 type ciliumPolicyBGPGuardCheck struct {
 	*probefw.Deps
 
-	policySeen state.FirstSeenLedger
-	bgpSeen    state.FirstSeenLedger
+	bgpHealEnabled bool
+
+	policySeen  state.FirstSeenLedger
+	bgpSeen     state.FirstSeenLedger
+	bgpHealSeen state.FirstSeenLedger
 
 	policyEmitted state.GaugeLedger[string]
 	bgpEmitted    state.GaugeLedger[string]
@@ -75,7 +91,10 @@ type ciliumPolicyBGPGuardCheck struct {
 
 // NewCiliumPolicyBGPGuardCheck builds the cilium-policy-bgp-guard check.
 func NewCiliumPolicyBGPGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumPolicyBGPGuardCheck{Deps: d}
+	return &ciliumPolicyBGPGuardCheck{
+		Deps:           d,
+		bgpHealEnabled: envx.Gate(EnvCiliumBGPHealEnabled, true),
+	}
 }
 
 func (c *ciliumPolicyBGPGuardCheck) Run(ctx context.Context) probefw.Result {
@@ -184,6 +203,7 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 	case kube.IsCRDAbsent(err):
 		// CRD absent — prune any stale series and first-seen entries.
 		c.bgpSeen.Prune(func(string) bool { return false })
+		c.bgpHealSeen.Prune(func(string) bool { return false })
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("CiliumBGPNodeConfig list skipped (403)", "error", err)
@@ -196,6 +216,9 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 	}
 
 	bgpSeenKeep := map[string]bool{}
+	bgpHealKeep := map[string]bool{}
+	downNodes := map[string]bool{}
+	stuckStaleNodes := map[string]string{}
 	for i := range items {
 		cfg := &items[i]
 		node := cfg.GetName()
@@ -226,6 +249,7 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 				if strings.EqualFold(sessionState, "established") {
 					continue
 				}
+				downNodes[node] = true
 				peer, _ := k8smeta.NestedString(peerMap, "peerAddress")
 				if peer == "" {
 					peer, _ = k8smeta.NestedString(peerMap, "name")
@@ -238,6 +262,22 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 					since = nodeDownSince
 				}
 				key := node + "/" + asn + "/" + peer
+				if strings.EqualFold(sessionState, "connect") || strings.EqualFold(sessionState, "active") {
+					healElapsed := false
+					if !since.IsZero() {
+						healElapsed = now.Sub(since) > ciliumBGPHealMinAge
+					} else {
+						bgpHealKeep[key] = true
+						if first, _ := c.bgpHealSeen.Observe(key, now); now.Sub(first) > ciliumBGPHealMinAge {
+							healElapsed = true
+						}
+					}
+					if healElapsed {
+						if _, seen := stuckStaleNodes[node]; !seen {
+							stuckStaleNodes[node] = fmt.Sprintf("asn=%s peer=%s state=%s", asn, peer, sessionState)
+						}
+					}
+				}
 				persisted := false
 				if !since.IsZero() {
 					persisted = now.Sub(since) >= ciliumBGPPeerDownMinAge
@@ -259,6 +299,98 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 	}
 
 	c.bgpSeen.Prune(func(k string) bool { return bgpSeenKeep[k] })
+	c.bgpHealSeen.Prune(func(k string) bool { return bgpHealKeep[k] })
+
+	c.maybeHealSingleNodeGoBGP(ctx, log, now, downNodes, stuckStaleNodes)
+}
+
+func (c *ciliumPolicyBGPGuardCheck) maybeHealSingleNodeGoBGP(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	downNodes map[string]bool,
+	stuckStaleNodes map[string]string,
+) {
+	if !c.bgpHealEnabled || len(downNodes) == 0 || len(stuckStaleNodes) == 0 {
+		return
+	}
+	// CRITICAL GUARD: >=2 nodes losing BGP simultaneously signals an upstream
+	// TOR/router outage, never a single wedged GoBGP instance — abort immediately.
+	if len(downNodes) >= 2 {
+		nodes := make([]string, 0, len(downNodes))
+		for n := range downNodes {
+			nodes = append(nodes, n)
+		}
+		slices.Sort(nodes)
+		log.Info("abort cilium GoBGP heal: >=2 nodes lost BGP peers simultaneously (upstream TOR/router outage guard)",
+			"downNodes", nodes)
+		return
+	}
+
+	var targetNode, detail string
+	for n, d := range stuckStaleNodes {
+		targetNode, detail = n, d
+		break
+	}
+	if c.CS == nil {
+		return
+	}
+	pods, err := c.AllPods(ctx)
+	if err != nil {
+		log.V(1).Info("skip cilium GoBGP heal: list pods failed", "node", targetNode, "error", err)
+		return
+	}
+	agents := ciliumEgressGWAgentsByNode(pods)
+	targetPod := agents[targetNode]
+	if targetPod == nil || targetPod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, targetPod.UID) {
+		return
+	}
+	if metav1.GetControllerOf(targetPod) == nil {
+		log.Info("skip cilium GoBGP heal: cilium-agent pod has no controller ownerReference",
+			"node", targetNode, "pod", targetPod.Namespace+"/"+targetPod.Name)
+		return
+	}
+	readySiblings := 0
+	for nodeName, p := range agents {
+		if nodeName == targetNode || p == nil || p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Status.Phase == corev1.PodRunning && kube.PodReadyCond(p) {
+			readySiblings++
+		}
+	}
+	if readySiblings < 1 {
+		log.Info("skip cilium GoBGP heal: no Ready sibling cilium-agent pod",
+			"node", targetNode, "pod", targetPod.Namespace+"/"+targetPod.Name)
+		return
+	}
+
+	if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:            CheckNameCiliumPolicyBGPGuard,
+		HealKey:          probefw.SelfHealKey(CheckNameCiliumPolicyBGPGuard, "bgp/"+targetNode),
+		TargetKey:        targetNode,
+		Pod:              targetPod,
+		Heals:            &c.Heals,
+		Cooldown:         ciliumBGPHealCooldown,
+		Now:              now,
+		Scope:            heal.ScopeNode,
+		UseTargetBreaker: true,
+	}) == probefw.EvictApplied {
+		_ = k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
+			Namespace: targetPod.Namespace,
+			Reason:    ciliumBGPHealEventReason,
+			Note: fmt.Sprintf("Evicted cilium-agent pod %s/%s on node %s for single-node GoBGP peer stuck in Connect/Active >%s (%s; %d Ready siblings active)",
+				targetPod.Namespace, targetPod.Name, targetNode, ciliumBGPHealMinAge, detail, readySiblings),
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  targetPod.Namespace,
+				Name:       targetPod.Name,
+				UID:        targetPod.UID,
+			},
+			ReportingInstance: c.Name,
+		})
+	}
 }
 
 func carryPolicyByKind(rep, summaryRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {

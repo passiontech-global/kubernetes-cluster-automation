@@ -35,18 +35,19 @@ const (
 	// CheckNamePVCAutoExpand is the registry check name for pvc-auto-expand.
 	CheckNamePVCAutoExpand = "pvc-auto-expand"
 
-	pvcAutoExpandQuery          = `kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.15`
-	pvcAutoExpandMinFreeRatio   = 0.15
-	pvcInodeExpandQuery         = `kubelet_volume_stats_inodes_free / kubelet_volume_stats_inodes < 0.10`
-	pvcInodeMinFreeRatio        = 0.10
-	pvcAutoExpandMinDuration    = 10 * time.Minute
-	pvcAutoExpandCooldown       = 6 * time.Hour
-	pvcAutoExpandEventCooldown  = 30 * time.Minute
-	pvcAutoExpandRunawayWindow  = 24 * time.Hour
-	pvcAutoExpandRunawayMax     = 2
-	pvcAutoExpandOneMiB         = int64(1024 * 1024)
-	pvcAutoExpandOneGiB         = int64(1024 * 1024 * 1024)
-	pvcAutoExpandDefaultCapMult = int64(2)
+	pvcAutoExpandQuery           = `kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.20`
+	pvcAutoExpandMinFreeRatio    = 0.15
+	pvcAutoExpandWALMinFreeRatio = 0.20
+	pvcInodeExpandQuery          = `kubelet_volume_stats_inodes_free / kubelet_volume_stats_inodes < 0.10`
+	pvcInodeMinFreeRatio         = 0.10
+	pvcAutoExpandMinDuration     = 10 * time.Minute
+	pvcAutoExpandCooldown        = 6 * time.Hour
+	pvcAutoExpandEventCooldown   = 30 * time.Minute
+	pvcAutoExpandRunawayWindow   = 24 * time.Hour
+	pvcAutoExpandRunawayMax      = 2
+	pvcAutoExpandOneMiB          = int64(1024 * 1024)
+	pvcAutoExpandOneGiB          = int64(1024 * 1024 * 1024)
+	pvcAutoExpandDefaultCapMult  = int64(2)
 
 	annoPVCAutoExpand         = "passiontech.dev/pvc-auto-expand"
 	annoPVCAutoExpandBaseline = "passiontech.dev/pvc-auto-expand-baseline"
@@ -134,29 +135,25 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		return c.carryForwardResult()
 	}
 
-	var bytesBreaches, inodeBreaches map[string]pvcAutoExpandBreach
+	var rawBytesBreaches, inodeBreaches map[string]pvcAutoExpandBreach
 	if bytesErr == nil {
-		bytesBreaches = parsePVCAutoExpandBreaches(bytesSamples, pvcAutoExpandMinFreeRatio)
+		rawBytesBreaches = parsePVCAutoExpandBreaches(bytesSamples, pvcAutoExpandWALMinFreeRatio)
 	}
 	if inodeErr == nil {
 		inodeBreaches = parsePVCAutoExpandBreaches(inodeSamples, pvcInodeMinFreeRatio)
 	}
 
-	// Reset runaway tracking for recovered/absent/expired PVCs (including paused ones)
-	// only when both Prometheus queries succeeded so transient query errors do not
-	// wipe runaway pause history (M15).
-	if bytesErr == nil && inodeErr == nil {
-		c.pruneExpandHistory(ctx, now, bytesBreaches, inodeBreaches)
-	}
-
 	var bytesRep, inodeRep, summaryRep probefw.SweepReport
-	if bytesErr == nil && len(bytesBreaches) == 0 {
+	if bytesErr == nil && len(rawBytesBreaches) == 0 {
 		c.firstSeen.Prune(func(string) bool { return false })
 	}
 	if inodeErr == nil && len(inodeBreaches) == 0 {
 		c.inodeFirstSeen.Prune(func(string) bool { return false })
 	}
-	if len(bytesBreaches) == 0 && len(inodeBreaches) == 0 {
+	if len(rawBytesBreaches) == 0 && len(inodeBreaches) == 0 {
+		if bytesErr == nil && inodeErr == nil {
+			c.pruneExpandHistory(ctx, now, nil, inodeBreaches)
+		}
 		if bytesErr != nil {
 			log.V(1).Info("pvc-auto-expand bytes query unavailable", "error", bytesErr)
 			bytesRep.CarryLedgerTo(&c.emitted, "prometheus bytes unavailable", &summaryRep, nil)
@@ -182,6 +179,17 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 	for i := range pvcs {
 		p := &pvcs[i]
 		pvcByKey[p.Namespace+"/"+p.Name] = p
+	}
+
+	bytesBreaches := filterPVCByteBreaches(rawBytesBreaches, pvcByKey)
+	// Reset runaway tracking for recovered/absent/expired PVCs (including paused ones)
+	// only when both Prometheus queries succeeded so transient query errors do not
+	// wipe runaway pause history (M15).
+	if bytesErr == nil && inodeErr == nil {
+		c.pruneExpandHistory(ctx, now, bytesBreaches, inodeBreaches)
+	}
+	if bytesErr == nil && len(bytesBreaches) == 0 {
+		c.firstSeen.Prune(func(string) bool { return false })
 	}
 
 	expandSeen := map[string]bool{}
@@ -310,6 +318,50 @@ func (c *pvcAutoExpandCheck) isAutoExpandEligible(ctx context.Context, pvc *core
 	return c.healEnabled
 }
 
+func filterPVCByteBreaches(raw map[string]pvcAutoExpandBreach, pvcByKey map[string]*corev1.PersistentVolumeClaim) map[string]pvcAutoExpandBreach {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]pvcAutoExpandBreach, len(raw))
+	for k, b := range raw {
+		pvc := pvcByKey[k]
+		if pvc == nil {
+			continue
+		}
+		limit := pvcAutoExpandMinFreeRatio
+		if pvcIsPostgresWAL(pvc) {
+			limit = pvcAutoExpandWALMinFreeRatio
+		}
+		if b.freeRatio < limit {
+			out[k] = b
+		}
+	}
+	return out
+}
+
+func pvcIsPostgresWAL(pvc *corev1.PersistentVolumeClaim) bool {
+	if pvc == nil {
+		return false
+	}
+	if strings.EqualFold(pvc.Labels["cnpg.io/pvcRole"], "PG_WAL") ||
+		strings.EqualFold(pvc.Labels["k8s.enterprisedb.io/pvcRole"], "PG_WAL") ||
+		strings.EqualFold(pvc.Labels["role"], "pg_wal") {
+		return true
+	}
+	hasPGCluster := pvc.Labels["cnpg.io/cluster"] != "" ||
+		pvc.Labels["postgresql.cnpg.io/cluster"] != "" ||
+		pvc.Labels["postgres-operator.crunchydata.com/cluster"] != "" ||
+		pvc.Labels["pgv2.percona.com/cluster"] != "" ||
+		pvc.Labels["everest.percona.com/cluster"] != ""
+	lowerName := strings.ToLower(pvc.Name)
+	if hasPGCluster && (strings.HasSuffix(lowerName, "-wal") || strings.Contains(lowerName, "wal")) {
+		return true
+	}
+	return strings.HasSuffix(lowerName, "-pg-wal") ||
+		strings.HasSuffix(lowerName, "-pgwal") ||
+		strings.HasSuffix(lowerName, "-wal")
+}
+
 func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 	ctx context.Context,
 	log logr.Logger,
@@ -317,9 +369,13 @@ func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 	b pvcAutoExpandBreach,
 	now time.Time,
 ) {
+	thresholdPct := pvcAutoExpandMinFreeRatio * 100
+	if pvcIsPostgresWAL(pvc) {
+		thresholdPct = pvcAutoExpandWALMinFreeRatio * 100
+	}
 	cdKey := "lowspace." + b.ns + "." + b.name
-	note := fmt.Sprintf("PVC %s/%s has %.1f%% free space (<15%%) sustained >=%s",
-		b.ns, b.name, b.freeRatio*100, pvcAutoExpandMinDuration)
+	note := fmt.Sprintf("PVC %s/%s has %.1f%% free space (<%.0f%%) sustained >=%s",
+		b.ns, b.name, b.freeRatio*100, thresholdPct, pvcAutoExpandMinDuration)
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{

@@ -8,6 +8,7 @@ package services
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -29,6 +31,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -615,4 +618,153 @@ func TestReadyEndpointBackendKeyDefaultsEmptyNonPodNamespace(t *testing.T) {
 	if got := readyEndpointBackendKey("s1", 0, "prod", ep); got != "ref/Node/prod/node-1" {
 		t.Fatalf("readyEndpointBackendKey = %q, want ref/Node/prod/node-1", got)
 	}
+}
+
+func makeOwnedServicePod(ns, name, node string, ready bool, age time.Duration, now time.Time) *corev1.Pod {
+	cond := corev1.ConditionFalse
+	if ready {
+		cond = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			UID:               types.UID("uid-" + ns + "-" + name),
+			CreationTimestamp: metav1.NewTime(now.Add(-age)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "rs-" + name,
+				UID:        "rs-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: cond}},
+		},
+	}
+}
+
+func TestServiceTrafficPolicyWedgedLocalPodHealAndGuards(t *testing.T) {
+	base := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	t.Run("evicts 1 wedged local pod with Ready sibling, never mutates ExternalTrafficPolicy Local, honors TargetBreaker", func(t *testing.T) {
+		svc := makeLocalService("apps", "edge-lb", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		p1 := makeOwnedServicePod("apps", "edge-0", "w-1", true, time.Hour, base)
+		p2 := makeOwnedServicePod("apps", "edge-1", "w-2", false, time.Hour, base)
+		n1 := makeNode("w-1", false)
+		n2 := makeNode("w-2", false)
+		es := makeEndpointSlice("apps", "edge-lb-1", "edge-lb",
+			discoveryv1.Endpoint{
+				Addresses: []string{"10.1.0.1"}, NodeName: ptr.To("w-1"),
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+				TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "edge-0", UID: p1.UID},
+			},
+			discoveryv1.Endpoint{
+				Addresses: []string{"10.1.0.2"}, NodeName: ptr.To("w-2"),
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)},
+				TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "edge-1", UID: p2.UID},
+			},
+		)
+		cs := fake.NewSimpleClientset(svc, n1, n2, p1, p2, es)
+		var evicted []string
+		var svcPatches atomic.Int32
+		cs.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				ev := act.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evicted = append(evicted, ev.Namespace+"/"+ev.Name)
+			}
+			return false, nil, nil
+		})
+		cs.PrependReactor("patch", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+			svcPatches.Add(1)
+			return false, nil, nil
+		})
+		cs.PrependReactor("update", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+			svcPatches.Add(1)
+			return false, nil, nil
+		})
+
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, 24*time.Hour)
+		pol.ConfigureTargetBreaker(1, 24*time.Hour)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Policy = pol
+		chk := NewServiceTrafficPolicyGuardCheck(d)
+
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if len(evicted) != 1 || evicted[0] != "apps/edge-1" {
+			t.Fatalf("expected eviction of apps/edge-1, got %v", evicted)
+		}
+		if svcPatches.Load() != 0 {
+			t.Fatalf("must NEVER mutate Service Local->Cluster, got %d writes", svcPatches.Load())
+		}
+		gotSvc, _ := cs.CoreV1().Services("apps").Get(t.Context(), "edge-lb", metav1.GetOptions{})
+		if gotSvc.Spec.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyLocal {
+			t.Fatalf("Service ExternalTrafficPolicy changed to %v", gotSvc.Spec.ExternalTrafficPolicy)
+		}
+
+		// Recreate edge-1 and advance past 30m cooldown (+40m): TargetBreaker limit=1 blocks repeat eviction!
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), makeOwnedServicePod("apps", "edge-1", "w-2", false, time.Hour, base), metav1.CreateOptions{})
+		probetest.FreezeNow(d, base.Add(40*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if len(evicted) != 1 {
+			t.Fatalf("TargetBreaker limit=1 must block 2nd eviction, got %v", evicted)
+		}
+	})
+
+	t.Run("ScopeNode maintenance hold, 0 ReadySiblings, protectedSystemNamespaces, and kmc-* exclusion", func(t *testing.T) {
+		// 1. ScopeNode: cordoned w-2 blocks eviction on w-2, does NOT fail.
+		svc := makeLocalService("apps", "edge-maint", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		p1 := makeOwnedServicePod("apps", "edge-0", "w-1", true, time.Hour, base)
+		p2 := makeOwnedServicePod("apps", "edge-1", "w-2", false, time.Hour, base)
+		n1 := makeNode("w-1", false)
+		n2 := makeNode("w-2", true)
+		n2.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule, TimeAdded: ptr.To(metav1.NewTime(base.Add(-5 * time.Minute)))}}
+		es := makeEndpointSlice("apps", "edge-maint-1", "edge-maint",
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.1"}, NodeName: ptr.To("w-1"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "edge-0"}},
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.2"}, NodeName: ptr.To("w-2"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "edge-1"}},
+		)
+
+		// 2. 0 ReadySiblings in ns2.
+		svcNoSib := makeLocalService("apps2", "nosib", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		pNoSib := makeOwnedServicePod("apps2", "nosib-0", "w-3", false, time.Hour, base)
+		esNoSib := makeEndpointSlice("apps2", "nosib-1", "nosib",
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.3"}, NodeName: ptr.To("w-3"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps2", Name: "nosib-0"}},
+		)
+
+		// 3. kmc-* and kube-system exclusions.
+		svcKMC := makeLocalService("kmc-prod", "kcp-lb", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		pKMC0 := makeOwnedServicePod("kmc-prod", "kcp-0", "w-1", true, time.Hour, base)
+		pKMC1 := makeOwnedServicePod("kmc-prod", "kcp-1", "w-4", false, time.Hour, base)
+		esKMC := makeEndpointSlice("kmc-prod", "kcp-lb-1", "kcp-lb",
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.4"}, NodeName: ptr.To("w-1"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "kmc-prod", Name: "kcp-0"}},
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.5"}, NodeName: ptr.To("w-4"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "kmc-prod", Name: "kcp-1"}},
+		)
+		svcSys := makeLocalService("kube-system", "sys-lb", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		pSys0 := makeOwnedServicePod("kube-system", "sys-0", "w-1", true, time.Hour, base)
+		pSys1 := makeOwnedServicePod("kube-system", "sys-1", "w-4", false, time.Hour, base)
+		esSys := makeEndpointSlice("kube-system", "sys-lb-1", "sys-lb",
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.6"}, NodeName: ptr.To("w-1"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "kube-system", Name: "sys-0"}},
+			discoveryv1.Endpoint{Addresses: []string{"10.1.0.7"}, NodeName: ptr.To("w-4"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "kube-system", Name: "sys-1"}},
+		)
+
+		cs := fake.NewSimpleClientset(svc, n1, n2, makeNode("w-3", false), makeNode("w-4", false), p1, p2, es, svcNoSib, pNoSib, esNoSib, svcKMC, pKMC0, pKMC1, esKMC, svcSys, pSys0, pSys1, esSys)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewServiceTrafficPolicyGuardCheck(d))
+		if evictions.Load() != 0 {
+			t.Fatalf("expected 0 evictions for ScopeNode/0-siblings/kmc-*/kube-system, got %d", evictions.Load())
+		}
+	})
 }
