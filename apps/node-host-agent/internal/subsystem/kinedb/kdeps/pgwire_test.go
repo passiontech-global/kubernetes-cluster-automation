@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/puddle/v2"
 
@@ -361,10 +362,18 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("PsqlScript(unlocked) = (%q, %v)", sout, serr)
 		}
 
-		// Non-tx query (ROLLBACK PREPARED) runs outside BEGIN/COMMIT.
+		// Non-tx query (ROLLBACK PREPARED) must NEVER route through PgBouncer WireAddr
+		// when DirectWireAddr is unset — it falls back to exec psql instead.
+		fr.On("-d postgres -tA -v ON_ERROR_STOP=1 -f -", "ROLLBACK PREPARED\n")
 		if _, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "ROLLBACK PREPARED 'gid1'"); err != nil {
-			t.Fatalf("PsqlQuery(ROLLBACK PREPARED) = %v", err)
+			t.Fatalf("PsqlQuery(ROLLBACK PREPARED fallback) = %v", err)
 		}
+		if fr.Count() != 1 || !strings.Contains(fr.LastStdin(), "ROLLBACK PREPARED 'gid1'") {
+			t.Fatalf("expected non-tx query to skip WireAddr and fall back to CLI, calls=%d stdin=%q",
+				fr.Count(), fr.LastStdin())
+		}
+		fr.ClearLog()
+		fr.Reset()
 
 		// Non-tx unlocked script (VACUUM) runs outside BEGIN/COMMIT.
 		if _, err := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine;"); err != nil {
@@ -405,8 +414,8 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		if !slices.Contains(srv.queries, "VACUUM kine") {
 			t.Fatalf("VACUUM statement missing from queries: %v", srv.queries)
 		}
-		if !slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
-			t.Fatalf("ROLLBACK PREPARED missing from queries: %v", srv.queries)
+		if slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
+			t.Fatalf("non-tx ROLLBACK PREPARED unexpectedly routed over PgBouncer WireAddr: %v", srv.queries)
 		}
 	})
 
@@ -619,8 +628,8 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("cancelled parent ctx fell back or succeeded: err=%v calls=%v", err, fr.Cmds())
 		}
 
-		// M23: Once a statement (e.g. VACUUM) has been transmitted on the wire,
-		// a slow execution exceeding budget/2 MUST NOT fall back to CLI psql.
+		// M23: Once a statement (e.g. VACUUM over DirectWireAddr) has been transmitted
+		// on the wire, a slow execution exceeding budget/2 MUST NOT fall back to CLI psql.
 		slowSrv := startFakePG(t, func(_, sql string) fakePGReply {
 			if strings.Contains(sql, "VACUUM") {
 				return fakePGReply{delay: 180 * time.Millisecond, tag: "VACUUM"}
@@ -629,6 +638,7 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		})
 		fr2 := testutil.NewFakeExec()
 		d2 := wireDepsFixture(t, slowSrv.lis.Addr().String(), fr2)
+		d2.Cfg.DirectWireAddr = slowSrv.lis.Addr().String()
 		d2.Cfg.CmdTimeout = 300 * time.Millisecond
 		if _, err := d2.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine"); err != nil {
 			t.Fatalf("slow VACUUM > CmdTimeout/2 failed instead of completing without fallback: %v", err)
@@ -646,6 +656,78 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		}
 		if !wireShouldFallbackConn(ctx, true, errors.New("dial tcp: connection refused")) {
 			t.Fatal("expected dial error to allow fallback on direct path")
+		}
+		noSuchDB := &pgconn.PgError{Message: "FATAL: no such database: postgres"}
+		if !isPGBouncerPoolerErr(noSuchDB) {
+			t.Fatal("expected 'no such database' to be classified as PgBouncer pooler error")
+		}
+		if !wireShouldFallbackConn(ctx, false, noSuchDB) {
+			t.Fatal("expected 'no such database' via WireAddr to fall back to CLI")
+		}
+		if wireShouldFallbackConn(ctx, true, noSuchDB) {
+			t.Fatal("expected 'no such database' via DirectWireAddr NOT to fall back")
+		}
+	})
+
+	t.Run("nonTx_never_uses_WireAddr_and_enforces_statement_timeout_on_direct", func(t *testing.T) {
+		pgbSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			t.Errorf("PgBouncer WireAddr unexpectedly received query: %q", sql)
+			return fakePGReply{errMsg: "unexpected wire query"}
+		})
+		directSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			return fakePGReply{tag: "VACUUM"}
+		})
+
+		// Case 1: Only WireAddr set -> nonTx falls back to CLI, never touches WireAddr.
+		frOnly := testutil.NewFakeExec(testutil.ExecRule{Substr: "-d kine", Out: "ROLLBACK PREPARED\n"})
+		dOnly := wireDepsFixture(t, pgbSrv.lis.Addr().String(), frOnly)
+		if _, err := dOnly.PsqlQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "VACUUM kine"); err != nil {
+			t.Fatalf("PsqlQueryDB(VACUUM) fallback = %v", err)
+		}
+		if frOnly.Count() != 1 {
+			t.Fatalf("expected 1 CLI fallback when DirectWireAddr unset, got %d", frOnly.Count())
+		}
+		// PsqlDirectQueryDB also bypasses WireAddr and targets requested db.
+		if _, err := dOnly.PsqlDirectQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "ROLLBACK PREPARED 'g1'"); err != nil {
+			t.Fatalf("PsqlDirectQueryDB fallback = %v", err)
+		}
+		if frOnly.Count() != 2 ||
+			!strings.Contains(frOnly.Joined(), "-d kine -tA -v ON_ERROR_STOP=1 -f -") ||
+			!strings.Contains(frOnly.LastStdin(), "ROLLBACK PREPARED 'g1'") {
+			t.Fatalf("expected PsqlDirectQueryDB to run -d kine via CLI, argv=%s stdin=%q", frOnly.Joined(), frOnly.LastStdin())
+		}
+
+		// Case 2: DirectWireAddr set -> nonTx routes to DirectWireAddr and explicitly
+		// sends SET statement_timeout = '<ms>' before the non-tx query.
+		frDirect := testutil.NewFakeExec()
+		dDirect := wireDepsFixture(t, pgbSrv.lis.Addr().String(), frDirect)
+		dDirect.Cfg.DirectWireAddr = directSrv.lis.Addr().String()
+		dDirect.Cfg.CmdTimeout = 30 * time.Second // queryTimeoutMS = 15000
+
+		if _, err := dDirect.PsqlDirectQueryDB(ctx, "pg", "postgres", "pw", "kine", AppNameProbe, "ROLLBACK PREPARED 'g2'"); err != nil {
+			t.Fatalf("PsqlDirectQueryDB(direct) = %v", err)
+		}
+		// Change CmdTimeout on the already-warmed direct pool to verify per-call SET statement_timeout.
+		dDirect.Cfg.CmdTimeout = 40 * time.Second // queryTimeoutMS = 25000
+		if _, err := dDirect.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "VACUUM kine"); err != nil {
+			t.Fatalf("PsqlQuery(VACUUM direct) = %v", err)
+		}
+		if frDirect.Count() != 0 {
+			t.Fatalf("unexpected CLI fallback when DirectWireAddr succeeded: %v", frDirect.Cmds())
+		}
+		directSrv.mu.Lock()
+		defer directSrv.mu.Unlock()
+		if !slices.Contains(directSrv.queries, "SET statement_timeout = '15000'") {
+			t.Fatalf("expected SET statement_timeout = '15000' on nonTx direct query, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "SET statement_timeout = '25000'") {
+			t.Fatalf("expected updated SET statement_timeout = '25000' on nonTx direct query, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "ROLLBACK PREPARED 'g2'") {
+			t.Fatalf("expected ROLLBACK PREPARED on DirectWireAddr, got: %v", directSrv.queries)
+		}
+		if !slices.Contains(directSrv.queries, "VACUUM kine") {
+			t.Fatalf("expected VACUUM kine on DirectWireAddr, got: %v", directSrv.queries)
 		}
 	})
 }

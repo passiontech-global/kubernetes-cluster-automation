@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -44,11 +45,16 @@ func (c *UDPStaleCheck) pausePIDs(e *wdeps.CycleEnv) ([]int, bool) {
 }
 
 func (c *UDPStaleCheck) podNetnsReps(pids []int) ([]udpNetnsRep, bool) {
-	hostLink, _ := os.Readlink(c.d.Proc.File(1, "ns", "net"))
-	seen := map[string]bool{}
-	if hostLink != "" {
-		seen[hostLink] = true
+	hostLink, err := os.Readlink(c.d.Proc.File(1, "ns", "net"))
+	if err != nil || hostLink == "" {
+		// Fail closed: without PID 1's netns link we cannot distinguish host-netns
+		// pause/infra processes from isolated pod netns (risk of host SOCK_DESTROY).
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: udp-stale-socket host netns readlink %s failed: %v — fail closed",
+			c.d.Proc.File(1, "ns", "net"), err))
+		return nil, true
 	}
+	seen := map[string]bool{hostLink: true}
 	var reps []udpNetnsRep
 	readErr := false
 	for _, pid := range pids {

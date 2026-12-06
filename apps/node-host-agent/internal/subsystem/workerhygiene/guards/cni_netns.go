@@ -320,7 +320,7 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			aborted = true
 			continue
 		}
-		if ok3 && freshLive[ino3] {
+		if !ok3 || freshLive[ino3] {
 			continue
 		}
 		if reaped >= cniNetnsMaxReapPerCycle {

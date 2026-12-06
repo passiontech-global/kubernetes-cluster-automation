@@ -63,7 +63,7 @@ func (p *Probe) hygienePreparedXactsWithBatch(ctx context.Context, pg, user, pas
 		if p.d.Cfg.ReadOnly {
 			continue // diagnostics only — no ROLLBACK PREPARED
 		}
-		if _, rerr := p.d.PsqlQueryDB(ctx, pg, user, pass, db, kdeps.AppNameProbe,
+		if _, rerr := p.d.PsqlDirectQueryDB(ctx, pg, user, pass, db, kdeps.AppNameProbe,
 			"ROLLBACK PREPARED "+kdeps.SQLQuote(gid)); rerr != nil {
 			note(fmt.Sprintf("rollback-prepared-%s-fail: %v", gid, rerr))
 			continue

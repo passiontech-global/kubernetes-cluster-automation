@@ -104,10 +104,10 @@ func TestRuncCmdlineQualifiesGlobalFlags(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "empty cmdline falls back to bare comm",
+			name:    "empty cmdline fails closed",
 			comm:    "runc",
 			cmdline: "",
-			want:    true,
+			want:    false,
 		},
 	}
 	for i, tc := range tests {
@@ -185,6 +185,18 @@ func TestR15RuncCmdlineQualifiesStat0000AndFIFO(t *testing.T) {
 			t.Fatalf("X-state runcCmdlineQualifiesChecked=(%v,%v) want (false,false)", r.q, r.inc)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("runcCmdlineQualifiesChecked blocked opening FIFO cmdline on X-state stat")
+		t.Fatalf("X-state runcCmdlineQualifiesChecked blocked opening FIFO cmdline")
+	}
+}
+
+func TestRuncCmdlineENOENTFailsClosed(t *testing.T) {
+	f := wdepstest.New(t)
+	d := ctrDeps(t, f)
+	wdepstest.WriteFile(t,
+		filepath.Join(f.ProcDir, "9361", "stat"),
+		"9361 (runc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+	q, inc := runcCmdlineQualifiesChecked(d, 9361, "runc")
+	if q || inc {
+		t.Fatalf("ENOENT cmdline returned (%v,%v), want (false,false)", q, inc)
 	}
 }

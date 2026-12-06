@@ -10,6 +10,7 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -58,26 +59,50 @@ func ipamCount(v jsontext.Value) (int, bool) {
 // can't be told apart from an allocated-only dump (the non-pool
 // modes), and reporting "0 free" there would false-latch exhaustion.
 func freeIPAMPool(m map[string]jsontext.Value) (int, bool) {
+	free, _, ok := freeIPAMPoolMode(m, false)
+	return free, ok
+}
+
+func freeIPAMPoolMode(m map[string]jsontext.Value, poolKnown bool) (free int, sawEmptyOwner bool, ok bool) {
 	if len(m) == 0 {
-		return 0, false
+		return 0, false, false
 	}
-	free := 0
+	valid := 0
 	for _, v := range m {
 		var owner string
 		if err := json.Unmarshal(v, &owner); err == nil {
+			valid++
 			if owner == "" {
 				free++
 			}
 			continue
 		}
 		var e struct {
-			Owner string `json:"owner"`
+			Owner *string `json:"owner"`
 		}
-		if err := json.Unmarshal(v, &e); err == nil && e.Owner == "" {
-			free++
+		if err := json.Unmarshal(v, &e); err == nil && e.Owner != nil {
+			valid++
+			if *e.Owner == "" {
+				free++
+			}
 		}
 	}
-	return free, free > 0
+	if valid == 0 {
+		return 0, false, false
+	}
+	if free > 0 {
+		return free, true, true
+	}
+	if poolKnown {
+		return 0, false, true
+	}
+	return 0, false, false
+}
+
+func isPoolIPAMMode(mode string) bool {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	return m == "cluster-pool" || strings.HasPrefix(m, "cluster-pool-") ||
+		m == "multi-pool" || strings.HasPrefix(m, "multi-pool-")
 }
 
 // ParseCiliumIPAM extracts used/available IPv4 counts from a
@@ -88,26 +113,36 @@ func freeIPAMPool(m map[string]jsontext.Value) (int, bool) {
 //   - ipam.ipv4 as an array — upstream cilium: the array IS the
 //     allocated-IP list, so used = len. The healthz payload carries
 //     no pool total in that shape; available is only recovered when
-//     ipam.allocations exposes free (unowned) pool entries, else -1
+//     ipam.allocations exposes free (unowned) pool entries or ipam.mode
+//     confirms cluster-pool/multi-pool mode, else -1
 //     (unknown — never invent a pool size).
 //
 // available == -1 means "unknown" — the `available <= 2` trigger is
 // then skipped while `leaked > 30` still applies. ok=false means no
 // usable ipam section: inconclusive.
 func ParseCiliumIPAM(body []byte) (used, available int, ok bool) {
+	used, available, _, _, ok = parseCiliumIPAM(body, false)
+	return used, available, ok
+}
+
+func parseCiliumIPAM(body []byte, priorPool bool) (used, available int, poolObserved, explicitNonPool, ok bool) {
 	var resp struct {
 		IPAM *struct {
+			Mode        string                    `json:"mode"`
 			IPV4        jsontext.Value            `json:"ipv4"`
 			Allocations map[string]jsontext.Value `json:"allocations"`
 		} `json:"ipam"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil || resp.IPAM == nil {
-		return 0, -1, false
+		return 0, -1, false, false, false
 	}
+	poolByMode := isPoolIPAMMode(resp.IPAM.Mode)
+	explicitNonPool = strings.TrimSpace(resp.IPAM.Mode) != "" && !poolByMode
+	poolKnown := poolByMode || (priorPool && !explicitNonPool)
 	available = -1
 	raw := bytes.TrimSpace(resp.IPAM.IPV4)
 	if len(raw) == 0 {
-		return 0, -1, false
+		return 0, -1, false, explicitNonPool, false
 	}
 	switch raw[0] {
 	case '{':
@@ -116,7 +151,7 @@ func ParseCiliumIPAM(body []byte) (used, available int, ok bool) {
 			Available jsontext.Value `json:"available"`
 		}
 		if err := json.Unmarshal(raw, &obj); err != nil {
-			return 0, -1, false
+			return 0, -1, false, explicitNonPool, false
 		}
 		hasUsed := false
 		if n, found := ipamCount(obj.Used); found {
@@ -129,25 +164,26 @@ func ParseCiliumIPAM(body []byte) (used, available int, ok bool) {
 			hasAvail = true
 		}
 		if !hasUsed && !hasAvail {
-			return 0, -1, false
+			return 0, -1, false, explicitNonPool, false
 		}
-		return used, available, true
+		return used, available, poolByMode, explicitNonPool, true
 	case '[':
 		var arr []jsontext.Value
 		if err := json.Unmarshal(raw, &arr); err != nil {
-			return 0, -1, false
+			return 0, -1, false, explicitNonPool, false
 		}
 		used = len(arr)
-		if free, found := freeIPAMPool(resp.IPAM.Allocations); found {
+		free, sawEmpty, found := freeIPAMPoolMode(resp.IPAM.Allocations, poolKnown)
+		if found {
 			available = free
 		}
-		return used, available, true
+		return used, available, poolByMode || (sawEmpty && !explicitNonPool), explicitNonPool, true
 	default:
 		// Bare number — the allocated count itself.
 		if n, found := ipamCount(raw); found {
-			return n, -1, true
+			return n, -1, poolByMode, explicitNonPool, true
 		}
-		return 0, -1, false
+		return 0, -1, false, explicitNonPool, false
 	}
 }
 
@@ -162,9 +198,10 @@ func ParseCiliumIPAM(body []byte) (used, available int, ok bool) {
 // the consecutive exhausted-pool streak (ex-Deps.CiliumIPAMFails) —
 // tests poke it via the named Hygiene field.
 type CiliumIPAMCheck struct {
-	d           *wdeps.Deps
-	Fails       int
-	seenZombies map[int64]bool
+	d                *wdeps.Deps
+	Fails            int
+	seenZombies      map[int64]bool
+	poolModeObserved bool
 }
 
 // Name returns the check label / WD_SIG key.
@@ -188,11 +225,16 @@ func (c *CiliumIPAMCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumIPAM, "abort")
 		return
 	}
-	used, available, ok := ParseCiliumIPAM(body)
+	used, available, poolObserved, explicitNonPool, ok := parseCiliumIPAM(body, c.poolModeObserved)
 	if !ok {
 		c.d.State.AppendLog("suspect: cilium-ipam healthz has no parseable ipam.ipv4 data — inconclusive")
 		c.d.CycleResult(wdeps.CheckCiliumIPAM, "abort")
 		return
+	}
+	if explicitNonPool {
+		c.poolModeObserved = false
+	} else if poolObserved {
+		c.poolModeObserved = true
 	}
 	inUse := 0
 	for i := range e.Pods {

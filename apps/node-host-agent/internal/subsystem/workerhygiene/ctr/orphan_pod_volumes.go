@@ -35,13 +35,17 @@ package ctr
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
+
+var opvLstat = os.Lstat
 
 const (
 	// orphanPodVolsMaxReapPerCycle bounds the per-cycle RemoveAll
@@ -204,6 +208,25 @@ func (c *OrphanPodVolsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.State.AppendLog("suspect: orphan-pod-volumes reap held — cluster maintenance in progress")
 			continue
 		}
+		// Uncached mountinfo re-read + Stat_t.Dev single-FS boundary right before RemoveAll:
+		// e.MountinfoOnce can go stale across HoldLocalAction/confirm checks, and RemoveAll
+		// traverses across mountpoints if a submount appeared under podDir.
+		freshMounts, freshOK := c.loadUncachedHostMounts()
+		if !freshOK {
+			c.d.CycleResult(wdeps.CheckOrphanPodVols, "abort")
+			return
+		}
+		if mountUnderPodDir(freshMounts, hostPodsDir, uid) ||
+			mountUnderPodDir(freshMounts, filepath.Clean(c.d.Cfg.PodsDir), uid) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: orphan-pod-volumes mount appeared under %s — skip rm", podDir))
+			continue
+		}
+		if !sameFilesystemTree(c.d.Cfg.PodsDir, podDir) {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: orphan-pod-volumes %s crosses filesystem boundary — skip rm", podDir))
+			continue
+		}
 		if err := os.RemoveAll(podDir); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: orphan-pod-volumes remove %s failed: %v", podDir, err))
@@ -260,6 +283,29 @@ func (c *OrphanPodVolsCheck) loadHostMounts(e *wdeps.CycleEnv, out *[]string) bo
 			c.d.Cfg.MountinfoFile, err))
 		return false
 	}
+	return collectHostMountpoints(entries, c.d.Cfg.MountinfoFile, c.d, out)
+}
+
+func (c *OrphanPodVolsCheck) loadUncachedHostMounts() ([]string, bool) {
+	if c.d.Cfg.MountinfoFile == "" {
+		return nil, false
+	}
+	miBytes, err := os.ReadFile(c.d.Cfg.MountinfoFile)
+	if err != nil {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: orphan-pod-volumes uncached read %s failed: %v — mount gate unverifiable",
+			c.d.Cfg.MountinfoFile, err))
+		return nil, false
+	}
+	entries, _ := wdeps.ParseMountinfo(miBytes)
+	var out []string
+	if !collectHostMountpoints(entries, c.d.Cfg.MountinfoFile, c.d, &out) {
+		return nil, false
+	}
+	return out, true
+}
+
+func collectHostMountpoints(entries []wdeps.MountEntry, miFile string, d *wdeps.Deps, out *[]string) bool {
 	for _, ent := range entries {
 		if !ent.HasMount {
 			continue
@@ -273,12 +319,49 @@ func (c *OrphanPodVolsCheck) loadHostMounts(e *wdeps.CycleEnv, out *[]string) bo
 		}
 	}
 	if len(*out) == 0 {
-		c.d.State.AppendLog(fmt.Sprintf(
+		d.State.AppendLog(fmt.Sprintf(
 			"suspect: orphan-pod-volumes read %s yielded no mountpoints — mount gate unverifiable",
-			c.d.Cfg.MountinfoFile))
+			miFile))
 		return false
 	}
 	return true
+}
+
+func statDev(path string) (uint64, bool) {
+	fi, err := opvLstat(path)
+	if err != nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true //nolint:unconvert // Dev is uint64 on amd64, uint32 on 32-bit
+}
+
+func sameFilesystemTree(podsDir, podDir string) bool {
+	parentDev, ok := statDev(podsDir)
+	if !ok {
+		return false
+	}
+	podDev, ok := statDev(podDir)
+	if !ok || podDev != parentDev {
+		return false
+	}
+	same := true
+	err := filepath.WalkDir(podDir, func(path string, _ fs.DirEntry, werr error) error {
+		if werr != nil {
+			same = false
+			return werr
+		}
+		dev, ok := statDev(path)
+		if !ok || dev != podDev {
+			same = false
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return err == nil && same
 }
 
 // mountUnderPodDir reports whether any mountpoint sits ANYWHERE in

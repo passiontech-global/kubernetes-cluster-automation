@@ -90,8 +90,8 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckMountinfo, "abort")
 		return
 	}
-	hostTaskRoot := fsx.HostSidePath(c.d.Cfg.CtrTaskRoot)
-	hostPodsDir := fsx.HostSidePath(c.d.Cfg.PodsDir)
+	hostTaskRoot := filepath.Clean(fsx.HostSidePath(c.d.Cfg.CtrTaskRoot))
+	hostPodsDir := filepath.Clean(fsx.HostSidePath(c.d.Cfg.PodsDir))
 
 	// podByUID only counts when the apiserver answered — an
 	// inconclusive LIST must never rehome a mounted volume
@@ -143,64 +143,66 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 		mount := ent.Mountpoint // field 5 is the mount point
-		if strings.HasPrefix(mount, hostTaskRoot+"/") &&
-			strings.HasSuffix(mount, "/rootfs") {
-			id := filepath.Base(strings.TrimSuffix(mount, "/rootfs"))
-			if id == "" || id == "." || id == "/" {
-				continue
-			}
-			// Task/container listing parity: the id must be gone
-			// from BOTH the runtime-v2 task root and the sandbox
-			// controller root. A dir still present means the task
-			// record exists (ctr-tasks owns the wedged-dir case).
-			// A non-ENOENT stat failure is unverifiable — fail closed
-			// and keep the confirmation marker intact.
-			taskListed, taskOK := taskDirStatus(c.d.Cfg.CtrTaskRoot, id)
-			sbListed, sbOK := taskDirStatus(c.d.Cfg.SandboxCtlRoot, id)
-			if !taskOK || !sbOK {
-				sawTaskStatErr = true
-				seen["mi-task-seen-"+id] = true
-				continue
-			}
-			if taskListed || sbListed {
-				// Recovered → drop any pending confirmation —
-				// ClearBudget removes file AND the RAM lastSpent
-				// mirror so the 30m window truly resets.
-				c.d.State.ClearBudget("mi-task-seen-" + id)
-				continue
-			}
-			seen["mi-task-seen-"+id] = true
-			marker := "mi-task-seen-" + id
-			if !c.d.StateFileExists(marker) {
-				c.d.State.RateSpend(marker)
-				c.d.State.AppendLog(fmt.Sprintf(
-					"mountinfo-hygiene: orphan task rootfs candidate %.12s - confirm in %dm",
-					id, int(mountinfoOrphanAge.Minutes())))
-				continue
-			}
-			if !c.d.State.RateOK(marker, mountinfoOrphanAge) {
-				continue // inside the 30m confirmation window
-			}
-			if reaped >= mountinfoMaxReapPerCycle {
-				if !capLogged {
-					capLogged = true
-					c.d.State.AppendLog(fmt.Sprintf(
-						"suspect: mountinfo-hygiene reap cap %d reached — remaining orphans drain next cycle",
-						mountinfoMaxReapPerCycle))
+		if hostTaskRoot != "" && hostTaskRoot != "/" {
+			if rel, ok := strings.CutPrefix(mount, hostTaskRoot+"/"); ok &&
+				strings.HasSuffix(rel, "/rootfs") {
+				id := strings.TrimSuffix(rel, "/rootfs")
+				if strings.Contains(id, "/") || !hexTaskIDRe.MatchString(id) {
+					continue
 				}
-				continue // skip the pointless stat/glob/marker work
-			}
-			if holdUmount() {
-				c.d.State.SuspectLog("mountinfo-umount-held",
-					"suspect: mountinfo-hygiene orphan umount held — cluster maintenance in progress",
-					mountPressureLogCadence)
+				// Task/container listing parity: the id must be gone
+				// from BOTH the runtime-v2 task root and the sandbox
+				// controller root. A dir still present means the task
+				// record exists (ctr-tasks owns the wedged-dir case).
+				// A non-ENOENT stat failure is unverifiable — fail closed
+				// and keep the confirmation marker intact.
+				taskListed, taskOK := taskDirStatus(c.d.Cfg.CtrTaskRoot, id)
+				sbListed, sbOK := taskDirStatus(c.d.Cfg.SandboxCtlRoot, id)
+				if !taskOK || !sbOK {
+					sawTaskStatErr = true
+					seen["mi-task-seen-"+id] = true
+					continue
+				}
+				if taskListed || sbListed {
+					// Recovered → drop any pending confirmation —
+					// ClearBudget removes file AND the RAM lastSpent
+					// mirror so the 30m window truly resets.
+					c.d.State.ClearBudget("mi-task-seen-" + id)
+					continue
+				}
+				seen["mi-task-seen-"+id] = true
+				marker := "mi-task-seen-" + id
+				if !c.d.StateFileExists(marker) {
+					c.d.State.RateSpend(marker)
+					c.d.State.AppendLog(fmt.Sprintf(
+						"mountinfo-hygiene: orphan task rootfs candidate %.12s - confirm in %dm",
+						id, int(mountinfoOrphanAge.Minutes())))
+					continue
+				}
+				if !c.d.State.RateOK(marker, mountinfoOrphanAge) {
+					continue // inside the 30m confirmation window
+				}
+				if reaped >= mountinfoMaxReapPerCycle {
+					if !capLogged {
+						capLogged = true
+						c.d.State.AppendLog(fmt.Sprintf(
+							"suspect: mountinfo-hygiene reap cap %d reached — remaining orphans drain next cycle",
+							mountinfoMaxReapPerCycle))
+					}
+					continue // skip the pointless stat/glob/marker work
+				}
+				if holdUmount() {
+					c.d.State.SuspectLog("mountinfo-umount-held",
+						"suspect: mountinfo-hygiene orphan umount held — cluster maintenance in progress",
+						mountPressureLogCadence)
+					continue
+				}
+				if c.umountOrphan(ctx, mount) {
+					reaped++
+					c.d.State.ClearBudget(marker)
+				}
 				continue
 			}
-			if c.umountOrphan(ctx, mount) {
-				reaped++
-				c.d.State.ClearBudget(marker)
-			}
-			continue
 		}
 		if !podVolEligible {
 			continue // an inconclusive LIST must never rehome a volume

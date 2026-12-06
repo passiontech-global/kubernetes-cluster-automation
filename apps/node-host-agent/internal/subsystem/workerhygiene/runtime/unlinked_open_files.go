@@ -138,7 +138,12 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// a failed signal still consumed it).
 	slices.Sort(holderPids) // deterministic signal order, same convention as dnsStale sort
 	for _, pid := range holderPids {
-		ident := holderIdents[pid]
+		ident, ok := holderIdents[pid]
+		if !ok || !ident.ok || ident.comm == "" {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: unlinked-open-files SIGHUP pid=%d skipped - stat identity unreadable", pid))
+			continue
+		}
 		if err := c.d.KillPIDVerified(pid, syscall.SIGHUP, ident.comm, ident.startTime); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: unlinked-open-files SIGHUP pid=%d failed: %v", pid, err))
@@ -155,6 +160,7 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 type procIdent struct {
 	comm      string
 	startTime string
+	ok        bool
 }
 
 // sweep walks <ProcRoot>/<pid>/fd and returns the deduped
@@ -214,8 +220,10 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 		if comm := c.procComm(pid); unlinkedSighupComms[comm] {
 			if shipperSeen[pid] == nil {
 				shipperSeen[pid] = map[inodeKey]bool{}
-				statComm, startTime, _ := c.d.Proc.Identity(pid)
-				holderIdents[pid] = procIdent{comm: statComm, startTime: startTime}
+				statComm, startTime, ok := c.d.Proc.Identity(pid)
+				if ok && statComm != "" {
+					holderIdents[pid] = procIdent{comm: statComm, startTime: startTime, ok: true}
+				}
 			}
 			if !shipperSeen[pid][k] {
 				shipperSeen[pid][k] = true

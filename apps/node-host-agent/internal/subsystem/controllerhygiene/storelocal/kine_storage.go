@@ -130,6 +130,15 @@ func (c *StorageCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "checkpoint_cooldown").Inc()
 		return
 	}
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.SuspectLog(cdeps.CheckKineStorage+"-hold", fmt.Sprintf(
+			"suspect: kine wal=%.0fMiB > %dMiB — cluster maintenance in progress — holding wal_checkpoint",
+			float64(walBytes)/(1<<20), WALCheckpointMinBytes>>20),
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckKineStorage, "maint_hold").Inc()
+		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "maint_hold").Inc()
+		return
+	}
 	err := CheckpointFn(withHostRoot(ctx, c.d.Cfg.HostRoot), c.kineDBPath())
 	switch {
 	case errors.Is(err, ErrNoSQLite3):

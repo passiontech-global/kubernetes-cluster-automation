@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -22,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // ageProc backdates a fixture proc dir so FS.Age reports `d` — the
@@ -52,12 +54,39 @@ func cycleEnv() *wdeps.CycleEnv {
 	return &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
 }
 
+// mkHostShimParent plants a host-root (non-kubepods, UID 0) in-scope
+// containerd-shim parent in ProcDir so child runc processes pass
+// W0-8's shim ancestry and scope verification.
+func mkHostShimParent(t *testing.T, e *env, shimPID int) {
+	t.Helper()
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(shimPID), "stat"),
+		fmt.Sprintf("%d (containerd-shim) S 1 0 0\n", shimPID))
+	seedHostRootShim(t, e, shimPID)
+	id := strings.Repeat("a", 64)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(shimPID), "cmdline"),
+		"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+			"\x00-address\x00"+fsx.HostSidePath(e.H.Cfg.CtrSocket)+"\x00")
+}
+
+func mkHungRuntime(t *testing.T, e *env, pid, shimPID int, comm, state, wchan, cmdline string) {
+	t.Helper()
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "stat"),
+		fmt.Sprintf("%d (%s) %s %d 0 0\n", pid, comm, state, shimPID))
+	if wchan != "" {
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "wchan"), wchan+"\n")
+	}
+	if cmdline != "" {
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, strconv.Itoa(pid), "cmdline"), cmdline)
+	}
+}
+
 // TestHungRuncConfirmThenKill pins the detection ladder: an aged
 // runc in S state is only a suspect on cycle 1, confirmed on
 // cycle N, and only then does the bounded SIGKILL + event fire.
 func TestHungRuncConfirmThenKill(t *testing.T) {
 	e := hungEnv(t, 2)
-	e.MkStatProc(t, 7100, "runc", "S", "do_wait")
+	mkHostShimParent(t, e, 7099)
+	mkHungRuntime(t, e, 7100, 7099, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7100, 10*time.Minute)
 	chk := hungCheck(e)
 	ctx := context.Background()
@@ -111,7 +140,8 @@ func TestHungRuncQualificationFilters(t *testing.T) {
 func TestHungRuncKillDisabledDetectOnly(t *testing.T) {
 	e := hungEnv(t, 1)
 	e.H.Cfg.Wave2.HungRuncKillEnabled = false
-	e.MkStatProc(t, 7300, "crun", "S", "futex_wait")
+	mkHostShimParent(t, e, 7299)
+	mkHungRuntime(t, e, 7300, 7299, "crun", "S", "futex_wait", "crun\x00create\x00cid\x00")
 	ageProc(t, e, 7300, 10*time.Minute)
 	chk := hungCheck(e)
 	chk.Run(context.Background(), cycleEnv())
@@ -125,8 +155,9 @@ func TestHungRuncKillDisabledDetectOnly(t *testing.T) {
 func TestHungRuncKillCap(t *testing.T) {
 	e := hungEnv(t, 1)
 	e.H.Cfg.Wave2.HungRuncMaxKillsPerCycle = 2
+	mkHostShimParent(t, e, 7399)
 	for i, pid := range []int{7400, 7401, 7402, 7403, 7404} {
-		e.MkStatProc(t, pid, "runc", "S", "do_wait")
+		mkHungRuntime(t, e, pid, 7399, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
 		ageProc(t, e, pid, time.Duration(10+i)*time.Minute)
 	}
 	chk := hungCheck(e)
@@ -136,15 +167,14 @@ func TestHungRuncKillCap(t *testing.T) {
 	}
 }
 
-// writeFullStat plants a /proc/<pid>/stat carrying >=20 post-comm
-// fields so Fields[19] (starttime) parses — MkStatProc's short form
-// leaves the streak key on the -1 sentinel.
-func writeFullStat(t *testing.T, e *env, pid int, comm, state string,
-	starttime int64) {
+// writeFullStatPPID plants a /proc/<pid>/stat carrying >=20 post-comm
+// fields so Fields[1] (ppid) and Fields[19] (starttime) parse.
+func writeFullStatPPID(t *testing.T, e *env, pid int, comm, state string,
+	ppid int, starttime int64) {
 	t.Helper()
-	// state + 18 filler fields + starttime at index 19.
-	fields := state
-	for i := 0; i < 18; i++ {
+	// state + ppid + 17 filler fields + starttime at index 19.
+	fields := state + " " + strconv.Itoa(ppid)
+	for i := 0; i < 17; i++ {
 		fields += " 0"
 	}
 	fields += " " + strconv.FormatInt(starttime, 10)
@@ -153,20 +183,28 @@ func writeFullStat(t *testing.T, e *env, pid int, comm, state string,
 		strconv.Itoa(pid)+" ("+comm+") "+fields+"\n")
 }
 
+func writeFullStat(t *testing.T, e *env, pid int, comm, state string,
+	starttime int64) {
+	t.Helper()
+	writeFullStatPPID(t, e, pid, comm, state, 0, starttime)
+}
+
 // TestHungRuncPidReuseResetsStreak is the PID-reuse regression: the
 // same pid recycled onto a NEW runtime process (different
 // starttime) must not inherit the dead one's confirmation streak —
 // it re-earns the full confirm window before any SIGKILL.
 func TestHungRuncPidReuseResetsStreak(t *testing.T) {
 	e := hungEnv(t, 2)
-	writeFullStat(t, e, 7500, "runc", "S", 111111)
+	mkHostShimParent(t, e, 7499)
+	writeFullStatPPID(t, e, 7500, "runc", "S", 7499, 111111)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7500", "cmdline"), "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7500, 10*time.Minute)
 	chk := hungCheck(e)
 	ctx := context.Background()
 
 	chk.Run(ctx, cycleEnv()) // old process: streak 1
 	// PID reuse: same pid dir, NEW starttime — a different process.
-	writeFullStat(t, e, 7500, "runc", "S", 222222)
+	writeFullStatPPID(t, e, 7500, "runc", "S", 7499, 222222)
 	chk.Run(ctx, cycleEnv()) // new process: streak restarts at 1
 	if len(e.Kills) != 0 {
 		t.Fatalf("recycled pid killed on inherited streak: %v", e.Kills)
@@ -183,26 +221,22 @@ func TestHungRuncPidReuseResetsStreak(t *testing.T) {
 // - `runc:[2:INIT]` in S state IS SIGKILLed after confirm cycles.
 func TestHungRuncExcludesExecAndRunAndDState(t *testing.T) {
 	e := hungEnv(t, 1)
+	mkHostShimParent(t, e, 7600)
 	// PID 7601: `runc exec` in S state
-	e.MkStatProc(t, 7601, "runc", "S", "futex_wait")
-	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7601", "cmdline"),
+	mkHungRuntime(t, e, 7601, 7600, "runc", "S", "futex_wait",
 		"runc\x00--root\x00/run/runc\x00exec\x00-t\x00cid\x00sh\x00")
 	ageProc(t, e, 7601, 10*time.Minute)
 
 	// PID 7602: `runc run` in S state
-	e.MkStatProc(t, 7602, "runc", "S", "do_wait")
-	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7602", "cmdline"),
-		"runc\x00run\x00cid\x00")
+	mkHungRuntime(t, e, 7602, 7600, "runc", "S", "do_wait", "runc\x00run\x00cid\x00")
 	ageProc(t, e, 7602, 10*time.Minute)
 
 	// PID 7603: `runc` lifecycle create in D state (uninterruptible)
-	e.MkStatProc(t, 7603, "runc", "D", "ext4_sync")
-	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7603", "cmdline"),
-		"runc\x00create\x00cid\x00")
+	mkHungRuntime(t, e, 7603, 7600, "runc", "D", "ext4_sync", "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7603, 10*time.Minute)
 
-	// PID 7604: `runc:[2:INIT]` in S state (ppid=1 by MkStatProc)
-	e.MkStatProc(t, 7604, "runc:[2:INIT]", "S", "pipe_read")
+	// PID 7604: `runc:[2:INIT]` in S state under host-root in-scope shim
+	mkHungRuntime(t, e, 7604, 7600, "runc:[2:INIT]", "S", "pipe_read", "")
 	ageProc(t, e, 7604, 10*time.Minute)
 
 	chk := hungCheck(e)
@@ -221,8 +255,8 @@ func TestHungRuncExcludesExecAndRunAndDState(t *testing.T) {
 // ignore D-state runc under non-shim parents.
 func TestHungRuncDStateSkipsCmdlineAndRequiresShimParent(t *testing.T) {
 	e := hungEnv(t, 1)
-	// Parent 7700: containerd-shim-runc-v2.
-	e.MkStatProc(t, 7700, "containerd-shim", "S", "")
+	// Parent 7700: host-root in-scope containerd-shim-runc-v2.
+	mkHostShimParent(t, e, 7700)
 	// Child 7701: D-state runc under shim 7700 with unreadable (chmod 000) cmdline.
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7701", "stat"),
 		"7701 (runc) D 7700 0 0\n")
@@ -261,13 +295,15 @@ func TestHungRuncDStateSkipsCmdlineAndRequiresShimParent(t *testing.T) {
 
 func TestHungRuncMidCycleTransitionToDAbortsKill(t *testing.T) {
 	e := hungEnv(t, 1)
-	writeFullStat(t, e, 7801, "runc", "S", 11111)
+	mkHostShimParent(t, e, 7800)
+	writeFullStatPPID(t, e, 7801, "runc", "S", 7800, 11111)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7801", "cmdline"), "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7801, 10*time.Minute)
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
 			// Simulate mid-cycle S -> D transition during HoldEmergencyHeal.
-			writeFullStat(t, e, 7801, "runc", "D", 11111)
+			writeFullStatPPID(t, e, 7801, "runc", "D", 7800, 11111)
 			return map[string]string{}, nil
 		},
 	}
@@ -283,13 +319,15 @@ func TestHungRuncMidCycleTransitionToDAbortsKill(t *testing.T) {
 
 func TestHungRuncMidCyclePIDReuseAbortsKill(t *testing.T) {
 	e := hungEnv(t, 1)
-	writeFullStat(t, e, 7802, "runc", "S", 11111)
+	mkHostShimParent(t, e, 7800)
+	writeFullStatPPID(t, e, 7802, "runc", "S", 7800, 11111)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7802", "cmdline"), "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7802, 10*time.Minute)
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
 			// Simulate mid-cycle PID reuse (starttime changed) during HoldEmergencyHeal.
-			writeFullStat(t, e, 7802, "runc", "S", 99999)
+			writeFullStatPPID(t, e, 7802, "runc", "S", 7800, 99999)
 			return map[string]string{}, nil
 		},
 	}
@@ -302,7 +340,8 @@ func TestHungRuncMidCyclePIDReuseAbortsKill(t *testing.T) {
 
 func TestHungRuncPidsOKFalseAndProcErrorPreserveStreak(t *testing.T) {
 	e := hungEnv(t, 2)
-	e.MkStatProc(t, 7810, "runc", "S", "do_wait")
+	mkHostShimParent(t, e, 7809)
+	mkHungRuntime(t, e, 7810, 7809, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
 	ageProc(t, e, 7810, 10*time.Minute)
 	chk := hungCheck(e)
 	ctx := context.Background()
@@ -358,21 +397,23 @@ func TestHungRuncPidsOKFalseAndProcErrorPreserveStreak(t *testing.T) {
 func TestHungRuncUsesStatsOnceAndKeepsTOCTOU(t *testing.T) {
 	e := hungEnv(t, 1)
 
-	// PID 9102 is a qualifying runc on disk, aged 5m.
-	writeFullStat(t, e, 9102, "runc", "S", 100)
+	// PID 9102 is a qualifying runc on disk under shim 9100, aged 5m.
+	mkHostShimParent(t, e, 9100)
+	writeFullStatPPID(t, e, 9102, "runc", "S", 9100, 100)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9102", "cmdline"), "runc\x00create\x00cid\x00")
 	ageProc(t, e, 9102, 5*time.Minute)
 
 	statsCalls := 0
 	statsSnap := map[int]procfs.Stat{
 		9101: {HasComm: true, Comm: "bash", Fields: []string{"S", "1"}}, // no /proc/9101/stat on disk
-		9102: {HasComm: true, Comm: "runc", Fields: []string{"S", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "100"}},
+		9102: {HasComm: true, Comm: "runc", Fields: []string{"S", "9100", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "100"}},
 	}
 	chk := hungCheck(e)
 	// First, test mid-cycle S->D transition caught by live TOCTOU check even when StatsOnce said "S":
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
-			writeFullStat(t, e, 9102, "runc", "D", 100)
+			writeFullStatPPID(t, e, 9102, "runc", "D", 9100, 100)
 			return map[string]string{}, nil
 		},
 	}
@@ -424,9 +465,9 @@ func TestR11HungRuncCmdlineAndStatEACCES(t *testing.T) {
 			t.Skip("chmod 0000 does not block root")
 		}
 		e := hungEnv(t, 1)
-		e.MkStatProc(t, 7901, "runc", "S", "futex_wait")
+		mkHostShimParent(t, e, 7900)
+		mkHungRuntime(t, e, 7901, 7900, "runc", "S", "futex_wait", "runc\x00exec\x00cid\x00sh\x00")
 		cmdPath := filepath.Join(e.ProcDir, "7901", "cmdline")
-		wdepstest.WriteFile(t, cmdPath, "runc\x00exec\x00cid\x00sh\x00")
 		ageProc(t, e, 7901, 10*time.Minute)
 		if err := os.Chmod(cmdPath, 0o000); err != nil {
 			t.Fatal(err)
@@ -444,7 +485,8 @@ func TestR11HungRuncCmdlineAndStatEACCES(t *testing.T) {
 			t.Skip("chmod 0000 does not block root")
 		}
 		e := hungEnv(t, 2)
-		e.MkStatProc(t, 7902, "runc", "S", "do_wait")
+		mkHostShimParent(t, e, 7900)
+		mkHungRuntime(t, e, 7902, 7900, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
 		ageProc(t, e, 7902, 10*time.Minute)
 		chk := hungCheck(e)
 		ctx := context.Background()
@@ -480,9 +522,9 @@ func TestR12HungRuncCmdlineAndPartialStatEACCES(t *testing.T) {
 			t.Skip("chmod 0000 does not block root")
 		}
 		e := hungEnv(t, 2)
-		e.MkStatProc(t, 7910, "runc", "S", "futex_wait")
+		mkHostShimParent(t, e, 7909)
+		mkHungRuntime(t, e, 7910, 7909, "runc", "S", "futex_wait", "runc\x00create\x00cid\x00")
 		cmdPath := filepath.Join(e.ProcDir, "7910", "cmdline")
-		wdepstest.WriteFile(t, cmdPath, "runc\x00create\x00cid\x00")
 		ageProc(t, e, 7910, 10*time.Minute)
 
 		chk := hungCheck(e)
@@ -515,9 +557,9 @@ func TestR12HungRuncCmdlineAndPartialStatEACCES(t *testing.T) {
 			t.Skip("chmod 0000 does not block root")
 		}
 		e := hungEnv(t, 2)
+		mkHostShimParent(t, e, 7909)
 		for _, pid := range []int{7911, 7912} {
-			e.MkStatProc(t, pid, "runc", "S", "futex_wait")
-			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprint(pid), "cmdline"), "runc\x00create\x00cid\x00")
+			mkHungRuntime(t, e, pid, 7909, "runc", "S", "futex_wait", "runc\x00create\x00cid\x00")
 			ageProc(t, e, pid, 10*time.Minute)
 		}
 		chk := hungCheck(e)
@@ -545,6 +587,168 @@ func TestR12HungRuncCmdlineAndPartialStatEACCES(t *testing.T) {
 		chk.Run(ctx, cycleEnv())
 		if len(e.Kills) != 2 || e.Kills[1].PID != 7911 {
 			t.Fatalf("kills=%+v want 7911 killed after recovery from preserved streak", e.Kills)
+		}
+	})
+}
+
+func TestW08HungRuncFailClosedGuards(t *testing.T) {
+	t.Run("empty_and_enoent_cmdline_fail_closed", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		mkHostShimParent(t, e, 8100)
+		mkHungRuntime(t, e, 8101, 8100, "runc", "S", "do_wait", "") // ENOENT cmdline
+		ageProc(t, e, 8101, 10*time.Minute)
+		mkHungRuntime(t, e, 8102, 8100, "runc", "S", "do_wait", "\x00") // empty NUL cmdline
+		ageProc(t, e, 8102, 10*time.Minute)
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none for empty/ENOENT cmdline", e.Kills)
+		}
+	})
+
+	t.Run("ppid_le_1_fails_closed", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		mkHungRuntime(t, e, 8103, 1, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8103, 10*time.Minute)
+		mkHungRuntime(t, e, 8104, 1, "runc:[2:INIT]", "S", "pipe_read", "")
+		ageProc(t, e, 8104, 10*time.Minute)
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none when ppid <= 1", e.Kills)
+		}
+	})
+
+	t.Run("foreign_socket_shim_fails_closed", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8110", "stat"), "8110 (containerd-shim) S 1 0 0\n")
+		seedHostRootShim(t, e, 8110)
+		id := strings.Repeat("b", 64)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8110", "cmdline"),
+			"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+				"\x00-address\x00/run/foreign/containerd.sock\x00")
+		mkHungRuntime(t, e, 8111, 8110, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8111, 10*time.Minute)
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none under foreign-socket shim", e.Kills)
+		}
+	})
+
+	t.Run("spoofed_kubepods_and_nonroot_shim_fail_closed", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		// Shim in kubepods cgroup (e.g. DinD container).
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8120", "stat"), "8120 (containerd-shim) S 1 0 0\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8120", "cgroup"), "0::/kubepods.slice/pod1/ctr1\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8120", "status"), "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n")
+		id := strings.Repeat("c", 64)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8120", "cmdline"),
+			"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+				"\x00-address\x00"+fsx.HostSidePath(e.H.Cfg.CtrSocket)+"\x00")
+		mkHungRuntime(t, e, 8121, 8120, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8121, 10*time.Minute)
+
+		// Shim with non-root UID 1000.
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8130", "stat"), "8130 (containerd-shim) S 1 0 0\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8130", "cgroup"), "0::/system.slice/containerd.service\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8130", "status"), "Name:\tcontainerd-shim\nUid:\t1000\t1000\t1000\t1000\n")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8130", "cmdline"),
+			"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+				"\x00-address\x00"+fsx.HostSidePath(e.H.Cfg.CtrSocket)+"\x00")
+		mkHungRuntime(t, e, 8131, 8130, "runc", "D", "ext4_sync", "")
+		ageProc(t, e, 8131, 10*time.Minute)
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none under kubepods/non-root shim", e.Kills)
+		}
+		if logs := e.LogLines(t); strings.Contains(logs, "pid=8131") {
+			t.Fatalf("D-state runc under non-root shim 8130 should be ignored:\n%s", logs)
+		}
+	})
+}
+
+func TestW08HungRuncShimVerifyInconclusiveAndXState(t *testing.T) {
+	t.Run("shim_status_0000_aborts_and_preserves_streak", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := hungEnv(t, 2)
+		mkHostShimParent(t, e, 8135)
+		mkHungRuntime(t, e, 8136, 8135, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8136, 10*time.Minute)
+
+		chk := hungCheck(e)
+		chk.Run(context.Background(), cycleEnv()) // streak = 1
+
+		statusPath := filepath.Join(e.ProcDir, "8135", "status")
+		if err := os.Chmod(statusPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statusPath, 0o644) })
+		chk.Run(context.Background(), cycleEnv()) // abort + preserve streak=1
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckHungRunc, "abort")); got != 1 {
+			t.Fatalf("abort cycles=%v want 1", got)
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none on unreadable shim status", e.Kills)
+		}
+
+		if err := os.Chmod(statusPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), cycleEnv()) // streak = 2 -> kills immediately
+		if len(e.Kills) != 1 || e.Kills[0].PID != 8136 {
+			t.Fatalf("kills=%+v want PID 8136 killed from preserved streak", e.Kills)
+		}
+	})
+
+	t.Run("x_state_shim_skips_cmdline_fifo_without_blocking", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8140", "stat"), "8140 (containerd-shim) X 1 0 0\n")
+		seedHostRootShim(t, e, 8140)
+		fifo := filepath.Join(e.ProcDir, "8140", "cmdline")
+		if err := unix.Mkfifo(fifo, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if fp, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
+				_ = fp.Close()
+			}
+		})
+		mkHungRuntime(t, e, 8141, 8140, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8141, 10*time.Minute)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hungCheck(e).Run(context.Background(), cycleEnv())
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run blocked opening FIFO cmdline of X-state shim")
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none under X-state shim", e.Kills)
+		}
+	})
+
+	t.Run("substring_comm_not_treated_as_shim", func(t *testing.T) {
+		e := hungEnv(t, 1)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8150", "stat"), "8150 (not-containerd-shim) S 1 0 0\n")
+		seedHostRootShim(t, e, 8150)
+		id := strings.Repeat("d", 64)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "8150", "cmdline"),
+			"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+id+
+				"\x00-address\x00"+fsx.HostSidePath(e.H.Cfg.CtrSocket)+"\x00")
+		mkHungRuntime(t, e, 8151, 8150, "runc", "S", "do_wait", "runc\x00create\x00cid\x00")
+		ageProc(t, e, 8151, 10*time.Minute)
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("kills=%+v want none under non-prefix spoofed shim comm", e.Kills)
 		}
 	})
 }

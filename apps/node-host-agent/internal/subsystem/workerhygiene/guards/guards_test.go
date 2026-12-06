@@ -623,3 +623,41 @@ func TestGuardsNilClientDoesNotPanic(t *testing.T) {
 		}
 	})
 }
+
+func TestW13CalicoVethLeakExitPrunesMarkers(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Calico.OrphanVethThreshold = 2
+	for _, name := range []string{"cali1", "cali2", "cali3", "cali4"} {
+		wdepstest.WriteFile(t, filepath.Join(e.H.Cfg.SysClassNet, name, "carrier"), "0\n")
+	}
+
+	chk := wdepstest.Check[*guards.CalicoCheck](e.H, wdeps.CheckCalico)
+	ceLeak := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	chk.Run(context.Background(), ceLeak)
+	chk.Run(context.Background(), ceLeak)
+	if !e.H.State.Exists(latchdefs.LatchCalicoVethLeak) {
+		t.Fatal("setup: LatchCalicoVethLeak not armed")
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "veth-seen-cali1")); err != nil {
+		t.Fatalf("setup: veth-seen-cali1 marker missing: %v", err)
+	}
+
+	// Pod count rises to cover cali count -> latch exits and all veth-seen-* markers prune.
+	pods := make([]corev1.Pod, 4)
+	for i := range pods {
+		pods[i] = corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("p%d", i), Namespace: "default"}}
+	}
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: pods})
+	if e.H.State.Exists(latchdefs.LatchCalicoVethLeak) {
+		t.Fatal("LatchCalicoVethLeak did not exit")
+	}
+	ents, err := os.ReadDir(e.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), "veth-seen-") {
+			t.Fatalf("stale marker %s survived latch exit", ent.Name())
+		}
+	}
+}

@@ -327,11 +327,7 @@ func (f *Feeder) RunRemediate(ctx context.Context) {
 	// G4: optional peer fence — WARN only, never blocks (a dead
 	// local apiserver is not made worse by restarting it).
 	peerDead := false
-	peer := f.PeerAPIServer()
-	if peer == "" && f.d.Cfg.Hub.PeerAPI != "" {
-		peerHost := strings.TrimPrefix(strings.TrimPrefix(f.d.Cfg.Hub.PeerAPI, "https://"), "http://")
-		peer = "https://" + peerHost + "/readyz"
-	}
+	peer := f.peerProbeURL(hub.PeerAPI)
 	if peer != "" {
 		if f.d.Cfg.ProbeFn(ctx, peer) {
 			f.d.State.AppendLog(fmt.Sprintf("G4: peer %s alive — wedge is local-only", peer))
@@ -381,7 +377,7 @@ func (f *Feeder) RunRemediate(ctx context.Context) {
 				probe))
 			return
 		}
-		if peer := f.PeerAPIServer(); peer != "" && f.d.Cfg.ProbeFn(ctx, peer) {
+		if peer := f.peerProbeURL(hub.PeerAPI); peer != "" && f.d.Cfg.ProbeFn(ctx, peer) {
 			f.d.State.AppendLog(fmt.Sprintf(
 				"G4b recheck: peer %s recovered during the hold — local wedge is now isolated, restarting",
 				peer))
@@ -464,6 +460,19 @@ func (f *Feeder) RunRemediate(ctx context.Context) {
 	f.d.State.AppendLog(fmt.Sprintf(
 		"G6: restart %s OK (rate-limit mark epoch=%d)", unit, f.d.Cfg.Clock.Now().Unix()))
 	f.d.Actions.WithLabelValues(cdeps.CheckFeeder, "restart_controller").Inc()
+}
+
+// peerProbeURL resolves the peer /readyz URL, preferring the remediate peer
+// file and falling back to the snapshotted Hub.PeerAPI host:port.
+func (f *Feeder) peerProbeURL(hubPeerAPI string) string {
+	if peer := f.PeerAPIServer(); peer != "" {
+		return peer
+	}
+	if hubPeerAPI == "" {
+		return ""
+	}
+	peerHost := strings.TrimPrefix(strings.TrimPrefix(hubPeerAPI, "https://"), "http://")
+	return "https://" + peerHost + "/readyz"
 }
 
 // peerAPIServer reads PEER_APISERVER="https://ip:6443" out of the

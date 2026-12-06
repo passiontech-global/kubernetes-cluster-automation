@@ -39,6 +39,9 @@ func (c *PodTeardownCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// exists — with none, the whole loop below is a no-op.
 	var tasks map[string][]wdeps.CtrTask
 	now := c.d.Cfg.Seams.Host.Clock.Now()
+	held := false
+	holdChecked := false
+	loggedHold := false
 	wedged := 0
 	ndel := 0
 	for i := range e.Pods {
@@ -86,11 +89,20 @@ func (c *PodTeardownCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue // per-cycle cap bounds the blast radius
 		}
 		// L1↔L3 hold: force-deleting pods mid cluster-maintenance is
-		// churn the drain then has to un-wedge — stop this cycle.
-		if c.d.HoldLocalAction(ctx) {
-			c.d.State.AppendLog("cleanup: pod-teardown force-delete held — " +
-				"cluster maintenance in progress")
-			break
+		// churn the drain then has to un-wedge — check lazily once per
+		// cycle and skip deletes only so remaining Terminating pods
+		// still feed wedged/LatchPodTeardownWedged.
+		if !holdChecked {
+			held = c.d.HoldLocalAction(ctx)
+			holdChecked = true
+		}
+		if held {
+			if !loggedHold {
+				c.d.State.AppendLog("cleanup: pod-teardown force-delete held — " +
+					"cluster maintenance in progress")
+				loggedHold = true
+			}
+			continue
 		}
 		// The heal stamp rides BEFORE the delete so the cluster side
 		// sees the attribution even if this process dies mid-call.

@@ -354,11 +354,13 @@ func (c *GuardCheck) renewDefragLeaseLoop(
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	lastRenewOK := c.d.Cfg.Clock.Now()
 	for {
 		select {
 		case <-rctx.Done():
 			return
 		case <-ticker.C:
+			attemptAt := c.d.Cfg.Clock.Now()
 			lost, err := c.renewDefragLeaseOnce(rctx, cs, nodeName)
 			if rctx.Err() != nil {
 				return
@@ -369,8 +371,17 @@ func (c *GuardCheck) renewDefragLeaseLoop(
 				return
 			}
 			if err != nil {
+				if elapsed := c.d.Cfg.Clock.Now().Sub(lastRenewOK); elapsed >= etcdDefragLeaseTTL-interval {
+					c.d.State.AppendLogWarn(fmt.Sprintf(
+						"etcdguard: HA defrag Lease renewal failed past safe TTL margin (%s >= %s) — cancelling local defrag: %v",
+						elapsed.Round(time.Second), (etcdDefragLeaseTTL - interval).Round(time.Second), err))
+					gcancel()
+					return
+				}
 				c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: renew defrag Lease failed (retrying): %v", err))
+				continue
 			}
+			lastRenewOK = attemptAt
 		}
 	}
 }

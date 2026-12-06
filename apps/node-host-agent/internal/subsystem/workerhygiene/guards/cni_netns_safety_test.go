@@ -104,4 +104,38 @@ func TestCNINetnsPresenceGateAndSymlinkSafety(t *testing.T) {
 			t.Fatalf("symlink entry removed: %v", err)
 		}
 	})
+
+	t.Run("vanished_netns_before_fresh_stat_skips_reap", func(t *testing.T) {
+		e := fixture(t)
+		dir := t.TempDir()
+		e.H.Cfg.Net.NetnsDir = dir
+		e.SDReply.Set("umount", "")
+		orphan := filepath.Join(dir, "cni-vanish")
+		wdepstest.WriteFile(t, orphan, "")
+
+		chk := wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns)
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     wdepstest.PidsOf(),
+			TasksOnce:    func() (map[string][]wdeps.CtrTask, bool) { return nil, true },
+		})
+		e.Now = e.Now.Add(31 * time.Minute)
+		old := e.Now.Add(-35 * time.Minute)
+		if err := os.Chtimes(orphan, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		// Vanish cni-vanish inside TasksOnce so netnsInodeChecked returns !ok3,!nonENOENT3.
+		chk.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     wdepstest.PidsOf(),
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				_ = os.Remove(orphan)
+				return nil, true
+			},
+		})
+		if e.SDRan("umount") {
+			t.Fatalf("reapCNINetns called on vanished netns (!ok3): sdcmds=%v", e.SDCmds)
+		}
+	})
 }

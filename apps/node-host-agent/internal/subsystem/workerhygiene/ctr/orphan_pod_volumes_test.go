@@ -607,3 +607,30 @@ func TestMountinfoPodVolSeenPreservedOnPodsDirErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestOrphanPodVolsUncachedMountinfoRereadBlocksRemoveAll(t *testing.T) {
+	e := fixture(t)
+	uid := opvUIDs[0]
+	podDir := mkOrphanPodDir(t, e, uid, 61*time.Minute)
+	// First cycle stamps marker while mountinfo is clear.
+	writeMountinfo(t, e, []string{miLine("/mnt/ordinary")})
+	opvRun(e, opvEnv(e, true))
+	e.Now = e.Now.Add(61 * time.Minute)
+
+	// On the confirm cycle, MountinfoOnce returns a stale cached snapshot (no pod mount),
+	// while the real MountinfoFile now has a newly-mounted volume under podDir!
+	ce := opvEnv(e, true)
+	ce.MountinfoOnce = func() ([]byte, error) {
+		return []byte(miLine("/mnt/ordinary") + "\n"), nil
+	}
+	volMount := filepath.Join(podDir, "volumes", "kubernetes.io~csi", "pvc-abc", "mount")
+	writeMountinfo(t, e, []string{miLine("/mnt/ordinary"), miLine(volMount)})
+
+	opvRun(e, ce)
+	if _, err := os.Stat(podDir); err != nil {
+		t.Fatalf("RemoveAll ran despite fresh mountinfo entry under podDir: %v", err)
+	}
+	if !strings.Contains(e.LogLines(t), "mount appeared under") {
+		t.Fatalf("expected uncached mountinfo refusal log:\n%s", e.LogLines(t))
+	}
+}

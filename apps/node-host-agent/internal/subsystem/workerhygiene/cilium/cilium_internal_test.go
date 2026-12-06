@@ -427,6 +427,20 @@ func TestFreeIPAMPoolShapes(t *testing.T) {
 			t.Fatalf("%s: freeIPAMPool=%d,%v want %d,%v", tc.name, got, ok, tc.want, tc.wantOK)
 		}
 	}
+
+	// Known pool mode (poolKnown=true) distinguishes 0 free IPs from absent pool info,
+	// while still refusing all-garbage maps.
+	allOwned := map[string]jsontext.Value{
+		"10.0.0.1": jsontext.Value(`"pod-a"`),
+		"10.0.0.2": jsontext.Value(`"pod-b"`),
+	}
+	if free, sawEmpty, ok := freeIPAMPoolMode(allOwned, true); free != 0 || sawEmpty || !ok {
+		t.Fatalf("freeIPAMPoolMode(allOwned, true)=(%d,%v,%v) want (0,false,true)", free, sawEmpty, ok)
+	}
+	garbage := map[string]jsontext.Value{"10.0.0.1": jsontext.Value(`garbage`)}
+	if free, sawEmpty, ok := freeIPAMPoolMode(garbage, true); free != 0 || sawEmpty || ok {
+		t.Fatalf("freeIPAMPoolMode(garbage, true)=(%d,%v,%v) want (0,false,false)", free, sawEmpty, ok)
+	}
 }
 
 // TestEvalEnvoyXDSPagesInconclusive — an unconfigured admin URL and

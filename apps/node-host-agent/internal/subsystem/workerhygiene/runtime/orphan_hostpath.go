@@ -16,6 +16,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // orphanHostPathMinAge is the ST2 grace period — a pvc-* dir younger
@@ -191,7 +192,7 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			if !c.dirUnmountedUncached(cd.path) {
 				continue
 			}
-			if rerr := os.RemoveAll(cd.path); rerr != nil {
+			if rerr := removeOrphanHPDir(cd.path); rerr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: orphan-hostpath remove %s failed: %v", cd.path, rerr))
 			} else {
@@ -252,19 +253,74 @@ func (c *OrphanHPCheck) dirUnmountedUncached(dirPath string) bool {
 			c.d.Cfg.MountinfoFile, dirPath, err))
 		return false
 	}
-	cleanDir := filepath.Clean(dirPath)
-	prefix := cleanDir + "/"
+	// Normalize DaemonSet container path (e.g. /host/var/...) to host-side
+	// mountpoint namespace before comparing against /proc/1/mountinfo.
+	hostDir := filepath.Clean(fsx.HostSidePath(filepath.Clean(dirPath)))
+	if hostDir == "" || hostDir == "/" {
+		return false
+	}
+	prefix := hostDir + "/"
 	entries, _ := wdeps.ParseMountinfo(data)
+	hasAnyMount := false
 	for _, m := range entries {
+		if !m.HasMount {
+			continue
+		}
+		hasAnyMount = true
 		mp := filepath.Clean(m.Mountpoint)
-		if mp == cleanDir || strings.HasPrefix(mp, prefix) {
+		if mp == hostDir || strings.HasPrefix(mp, prefix) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: orphan-hostpath %s has active mount %s — skip rm",
 				dirPath, mp))
 			return false
 		}
 	}
+	if !hasAnyMount {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: orphan-hostpath mountinfo %s parsed zero mount entries before rm %s — skip rm",
+			c.d.Cfg.MountinfoFile, dirPath))
+		return false
+	}
 	return true
+}
+
+// removeOrphanHPDir removes a verified-empty (or ".deleted"-only) orphan
+// hostPath directory via unlink + rmdir instead of recursive RemoveAll so any
+// concurrent data write or submount fails closed in the kernel.
+func removeOrphanHPDir(dirPath string) error {
+	dirInfo, err := os.Lstat(dirPath)
+	if err != nil {
+		return err
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("refusing remove of non-directory (%v)", dirInfo.Mode())
+	}
+	ents, err := os.ReadDir(dirPath)
+	if err != nil {
+		return err
+	}
+	switch len(ents) {
+	case 0:
+		return os.Remove(dirPath)
+	case 1:
+		if ents[0].Name() != ".deleted" {
+			return fmt.Errorf("unexpected entry %q in orphan dir", ents[0].Name())
+		}
+		marker := filepath.Join(dirPath, ".deleted")
+		fi, err := os.Lstat(marker)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("non-regular .deleted entry (%v)", fi.Mode())
+		}
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return os.Remove(dirPath)
+	default:
+		return fmt.Errorf("refusing remove of non-empty dir (%d entries)", len(ents))
+	}
 }
 
 // orphanHPKnownPV reports whether a pvc-* dir name still maps to a

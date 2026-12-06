@@ -168,6 +168,7 @@ func isPGBouncerPoolerErr(err error) bool {
 		"server_connect_timeout",
 		"server conn crashed",
 		"closing because:",
+		"no such database",
 	} {
 		if strings.Contains(msg, needle) {
 			return true

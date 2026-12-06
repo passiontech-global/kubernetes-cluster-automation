@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -22,10 +23,12 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/pods"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // --- check 1: pod-teardown ---
@@ -892,5 +895,62 @@ func TestKonnUnitFileUnreadableAbortsPreservesLatch(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
 		t.Fatal("LatchKonnectivityIPMismatch did not exit after recovery")
+	}
+}
+
+func TestW13PodTeardownHoldContinuesAndPreservesWedgeLatch(t *testing.T) {
+	e := fixture(t)
+	var holdCalls atomic.Int64
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			holdCalls.Add(1)
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	deadPod1 := e.TerminatingPod("dead-first", "default", wdepstest.UIDA, 20*time.Minute)
+	e.MkTask(t, wdepstest.UIDA, "app", 7701) // dead pid -> force-delete eligible
+	deadPod2 := e.TerminatingPod("dead-second", "default", wdepstest.UIDC, 20*time.Minute)
+	e.MkTask(t, wdepstest.UIDC, "app", 7703) // second delete-eligible pod
+	wedgedPod := e.TerminatingPod("wedged-third", "default", wdepstest.UIDB, 40*time.Minute)
+	e.MkProc(t, 7702, "S", "", "")
+	e.MkTask(t, wdepstest.UIDB, "app", 7702) // live task past StuckWedgeAge -> wedged
+
+	for _, pod := range []*corev1.Pod{deadPod1, deadPod2, wedgedPod} {
+		if _, err := e.CS.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	chk := wdepstest.Check[*pods.PodTeardownCheck](e.H, wdeps.CheckTeardown)
+	// Idle cycle (zero Terminating pods) and live-task-only cycle must make 0 HoldLocalAction calls.
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{*wedgedPod},
+	})
+	if got := holdCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 HoldLocalAction calls without force-delete candidates, got %d", got)
+	}
+
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{*deadPod1, *deadPod2, *wedgedPod},
+	}
+	chk.Run(context.Background(), ce)
+	e.Now = e.Now.Add(5 * time.Minute) // past nodecoord GetAnnos cache TTL
+	chk.Run(context.Background(), ce)
+
+	if dels := wdepstest.DeleteActions(e.CS); len(dels) != 0 {
+		t.Fatalf("force-delete fired while held: %+v", dels)
+	}
+	if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+		t.Fatal("LatchPodTeardownWedged lost when earlier pod skipped under HoldLocalAction")
+	}
+	if holdCalls.Load() != 2 {
+		t.Fatalf("HoldLocalAction GetAnnos calls=%d want 2 (1 per cycle with force-delete candidates)", holdCalls.Load())
 	}
 }

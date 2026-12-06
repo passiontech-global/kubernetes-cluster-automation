@@ -250,3 +250,23 @@ func TestNodeAgentPromTextfileWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestW09OrphanHostPathDeletedMarkerSafeRemoval(t *testing.T) {
+	unrelatedPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-other"},
+	}
+	e := fixture(t, unrelatedPV)
+	e.DiskUsed = 0.90
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+	prov := filepath.Join(t.TempDir(), "prov")
+	orphanDir := filepath.Join(prov, "pvc-marker-only")
+	wdepstest.WriteFile(t, filepath.Join(orphanDir, ".deleted"), "")
+	old := e.Now.Add(-48 * time.Hour)
+	_ = os.Chtimes(orphanDir, old, old)
+	e.H.Cfg.Disk.OrphanHostPathDirs = []string{prov}
+
+	wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf(".deleted-only orphan dir still exists: %v", err)
+	}
+}

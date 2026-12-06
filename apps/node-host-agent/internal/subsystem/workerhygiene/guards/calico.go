@@ -97,7 +97,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.felixFails = 0
 		c.wgFails = 0
 		c.ipDriftFails = 0
-		c.d.State.Exit(latchdefs.LatchCalicoVethLeak, nil)
+		exitCalicoVethLeakLatch(c.d)
 		c.d.State.Exit(latchdefs.LatchCalicoFelixDown, nil)
 		c.d.CycleResult(wdeps.CheckCalico, "ok")
 		return
@@ -116,7 +116,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.felixFails = 0
 		c.wgFails = 0
 		c.ipDriftFails = 0
-		c.d.State.Exit(latchdefs.LatchCalicoVethLeak, nil)
+		exitCalicoVethLeakLatch(c.d)
 		c.d.State.Exit(latchdefs.LatchCalicoFelixDown, nil)
 		c.d.CycleResult(wdeps.CheckCalico, "ok")
 		return
@@ -141,7 +141,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	} else {
 		c.VethFails = 0
-		c.d.State.Exit(latchdefs.LatchCalicoVethLeak, nil)
+		exitCalicoVethLeakLatch(c.d)
 	}
 	// Check 1b — orphan-veth GC (mesh-net-guards): while the leak latch is
 	// set, reap cali* host veths that stayed DOWN (carrier 0) for
@@ -437,4 +437,9 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context) {
 		_, err := os.Stat(filepath.Join(d.Cfg.SysClassNet, name))
 		return err == nil || !os.IsNotExist(err)
 	})
+}
+
+func exitCalicoVethLeakLatch(d *wdeps.Deps) {
+	d.State.Exit(latchdefs.LatchCalicoVethLeak, nil)
+	d.State.PruneMarkers("veth-seen-", func(string) bool { return false })
 }

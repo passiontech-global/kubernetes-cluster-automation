@@ -142,12 +142,10 @@ func runcCmdlineQualifiesChecked(d *wdeps.Deps, pid int, comm string) (qualifies
 		if procFileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
 			return false, true
 		}
-		return true, false
+		return false, false
 	}
 	if len(parts) == 1 && parts[0] == "" {
-		// Empty cmdline (e.g. kernel/test stat-only fixture):
-		// match bare runtime comm.
-		return true, false
+		return false, false
 	}
 	// Find the first non-empty arg after argv[0] that isn't a flag,
 	// stepping over the space-separated VALUE of a global flag. The
@@ -172,42 +170,65 @@ func runcCmdlineQualifiesChecked(d *wdeps.Deps, pid int, comm string) (qualifies
 	return false, false
 }
 
-// runcDStateQualifies classifies a D-state runtime using stat/comm/PPID
-// and containerd-shim ancestry without touching /proc/<pid>/cmdline
-// (mm->mmap_lock deadlock safety).
-func runcDStateQualifies(d *wdeps.Deps, pid int, st procfs.Stat) bool {
-	if strings.HasPrefix(st.Comm, "runc:[") || strings.HasPrefix(st.Comm, "crun:[") {
-		return true
-	}
-	if len(st.Fields) > 1 {
-		if ppid, err := strconv.Atoi(st.Fields[1]); err == nil && ppid > 1 {
-			return hasContainerdShimAncestor(d, pid)
-		}
-	}
-	return true
+// runcDStateQualifies classifies a D-state runtime using stat/PPID and
+// host-root in-scope containerd-shim ancestry without touching
+// /proc/<pid>/cmdline (mm->mmap_lock deadlock safety).
+func runcDStateQualifies(d *wdeps.Deps, pid int, _ procfs.Stat) (qualifies, inconclusive bool) {
+	return hasContainerdShimAncestor(d, pid)
 }
 
-func hasContainerdShimAncestor(d *wdeps.Deps, pid int) bool {
+func hasContainerdShimAncestor(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 	cur := pid
 	for range 4 {
-		st, ok := d.Proc.Stat(cur)
-		if !ok || len(st.Fields) <= 1 {
-			return false
+		st, sok := d.Proc.Stat(cur)
+		if !sok {
+			if procFileReadNonENOENT(d.Proc.File(cur, "stat")) {
+				return false, true
+			}
+			return false, false
+		}
+		if len(st.Fields) <= 1 {
+			return false, false
 		}
 		ppid, err := strconv.Atoi(st.Fields[1])
 		if err != nil || ppid <= 1 || ppid == cur {
-			return false
+			return false, false
 		}
 		pst, pok := d.Proc.Stat(ppid)
 		if !pok {
-			return false
+			if procFileReadNonENOENT(d.Proc.File(ppid, "stat")) {
+				return false, true
+			}
+			return false, false
 		}
-		if strings.Contains(pst.Comm, "containerd-shim") {
-			return true
+		if strings.HasPrefix(pst.Comm, "containerd-shim") {
+			hostOK, hostInc := verifyHostRootShim(d, ppid)
+			if hostInc {
+				return false, true
+			}
+			if !hostOK {
+				return false, false
+			}
+			if len(pst.Fields) == 0 || pst.Fields[0] == "X" || pst.Fields[0] == "x" {
+				return false, false
+			}
+			if pst.Fields[0] == "D" || pst.Fields[0] == "Z" {
+				_, _, inScope, scopeInc := dzShimScopeChecked(d, ppid)
+				if scopeInc {
+					return false, true
+				}
+				return inScope, false
+			}
+			argv := d.Proc.Cmdline(ppid)
+			if len(argv) == 0 && procFileReadNonENOENT(d.Proc.File(ppid, "cmdline")) {
+				return false, true
+			}
+			_, _, inScope := ctrShimScope(d, argv)
+			return inScope, false
 		}
 		cur = ppid
 	}
-	return false
+	return false, false
 }
 
 func procFileReadNonENOENT(path string) bool {
@@ -261,7 +282,16 @@ func (c *HungRuncCheck) scanHungRuntimes(e *wdeps.CycleEnv, now time.Time,
 			continue
 		}
 		if st.Fields[0] == "D" {
-			if !runcDStateQualifies(c.d, pid, st) {
+			qualifies, shimInc := runcDStateQualifies(c.d, pid, st)
+			if shimInc {
+				if unreadable == nil {
+					unreadable = map[int]bool{}
+				}
+				unreadable[pid] = true
+				inconclusive = true
+				continue
+			}
+			if !qualifies {
 				continue
 			}
 		} else {
@@ -275,6 +305,18 @@ func (c *HungRuncCheck) scanHungRuntimes(e *wdeps.CycleEnv, now time.Time,
 				continue
 			}
 			if !qualifies {
+				continue
+			}
+			shimOK, shimInc := hasContainerdShimAncestor(c.d, pid)
+			if shimInc {
+				if unreadable == nil {
+					unreadable = map[int]bool{}
+				}
+				unreadable[pid] = true
+				inconclusive = true
+				continue
+			}
+			if !shimOK {
 				continue
 			}
 		}
@@ -388,16 +430,11 @@ func (c *HungRuncCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				cd.pid, cd.comm, cd.wchan))
 			continue
 		}
-		if _, err := os.Stat(c.d.Proc.File(cd.pid, "stat")); err == nil {
-			// When ppid chain exists in /proc, require a containerd-shim ancestor
-			// unless cmdline was explicitly synthetic/unparented in tests (ppid <= 1).
-			if st, ok := c.d.Proc.Stat(cd.pid); ok && len(st.Fields) > 1 {
-				if ppid, err := strconv.Atoi(st.Fields[1]); err == nil && ppid > 1 {
-					if !hasContainerdShimAncestor(c.d, cd.pid) {
-						continue
-					}
-				}
-			}
+		if shimOK, shimInc := hasContainerdShimAncestor(c.d, cd.pid); shimInc {
+			scanInconclusive = true
+			continue
+		} else if !shimOK {
+			continue
 		}
 		if c.d.HoldEmergencyHeal(ctx) {
 			c.d.State.AppendLog(
@@ -419,12 +456,11 @@ func (c *HungRuncCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			}
 			continue
 		}
-		if len(st.Fields) > 1 {
-			if ppid, err := strconv.Atoi(st.Fields[1]); err == nil && ppid > 1 {
-				if !hasContainerdShimAncestor(c.d, cd.pid) {
-					continue
-				}
-			}
+		if shimOK, shimInc := hasContainerdShimAncestor(c.d, cd.pid); shimInc {
+			scanInconclusive = true
+			continue
+		} else if !shimOK {
+			continue
 		}
 		if cd.start >= 0 && parseProcStarttime(st) != cd.start {
 			continue

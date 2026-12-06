@@ -22,17 +22,23 @@ func (d *Deps) wireDirectQuery(ctx context.Context, db, user, pass, appName, sql
 
 func (d *Deps) wireQueryDB(ctx context.Context, db, user, pass, appName, sql string) (string, bool, error) {
 	nonTx := hasNonTxSQL(sql)
-	addr, isDirect := d.Cfg.WireAddr, false
-	if nonTx && d.directWireEnabled() {
-		addr, isDirect = d.Cfg.DirectWireAddr, true
-	} else if !d.wireEnabled() {
+	if nonTx {
+		if !d.directWireEnabled() {
+			return "", false, nil
+		}
+		return d.wireQueryTo(ctx, d.Cfg.DirectWireAddr, db, true, user, pass, appName, sql)
+	}
+	if !d.wireEnabled() {
 		return "", false, nil
 	}
-	return d.wireQueryTo(ctx, addr, db, isDirect, user, pass, appName, sql)
+	return d.wireQueryTo(ctx, d.Cfg.WireAddr, db, false, user, pass, appName, sql)
 }
 
 func (d *Deps) wireQueryTo(ctx context.Context, addr, db string, isDirect bool, user, pass, appName, sql string) (string, bool, error) {
 	nonTx := hasNonTxSQL(sql)
+	if nonTx && !isDirect {
+		return "", false, nil
+	}
 	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer acqCancel()
 
@@ -53,6 +59,11 @@ func (d *Deps) wireQueryTo(ctx context.Context, addr, db string, isDirect bool, 
 	defer qcancel()
 
 	if nonTx {
+		setSQL := fmt.Sprintf("SET statement_timeout = '%d'", d.queryTimeoutMS())
+		if _, serr := conn.Conn().PgConn().Exec(qctx, setSQL).ReadAll(); serr != nil {
+			cancelAndCloseTimedOutConn(qctx, conn)
+			return d.wireHandleErr(ctx, serr)
+		}
 		results, qerr := conn.Conn().PgConn().Exec(qctx, sql).ReadAll()
 		if qerr != nil {
 			cancelAndCloseTimedOutConn(qctx, conn)

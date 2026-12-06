@@ -730,8 +730,20 @@ func TestCycleProcChmod0111InconclusiveAcrossFiveChecks(t *testing.T) {
 		return 0, 0, 0, false
 	}
 
-	// 4. HungRunc (pid 7100) + 5. NetfilterGuard (pid 6101) with 3-cycle confirm.
-	e.MkStatProc(t, 7100, "runc", "S", "do_wait")
+	// 4. HungRunc (pid 7100 under host-root in-scope shim 7099) + 5. NetfilterGuard (pid 6101) with 3-cycle confirm.
+	liveID := strings.Repeat("b", 64)
+	e.MkStatProc(t, 7099, "containerd-shim", "S", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7099", "cgroup"), "0::/system.slice/containerd.service\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7099", "status"), "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7099", "cmdline"),
+		"containerd-shim-runc-v2\x00-id\x00"+liveID+"\x00-namespace\x00k8s.io\x00-address\x00/run/k0s/containerd.sock\x00")
+	e.Live[7099] = true
+	liveTaskDir := filepath.Join(e.H.Cfg.CtrTaskRoot, liveID)
+	wdepstest.WriteFile(t, filepath.Join(liveTaskDir, "init.pid"), "7099\n")
+	wdepstest.WriteFile(t, filepath.Join(liveTaskDir, "log.json"), "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7100", "stat"), "7100 (runc) S 7099 0 0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7100", "wchan"), "do_wait\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "7100", "cmdline"), "runc\x00create\x00cid\x00")
 	_ = os.Chtimes(filepath.Join(e.ProcDir, "7100"), old16m, old16m)
 	e.MkStatProc(t, 6101, "iptables", "S", "")
 	_ = os.Chtimes(filepath.Join(e.ProcDir, "6101"), old16m, old16m)
