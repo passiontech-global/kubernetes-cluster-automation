@@ -292,8 +292,12 @@ func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing
 
 		// >=30m (at base+20m -> 35m total) WITH active Running mover pod -> blocked!
 		activePod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "volsync-src-db-lock-abc"},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "volsync-src-db-lock-abc",
+				Labels:    map[string]string{"job-name": "volsync-src-db-lock"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), activePod, metav1.CreateOptions{})
 		probetest.FreezeNow(d, base.Add(20*time.Minute))
@@ -574,6 +578,36 @@ func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing
 		_ = probetest.Drive(t, t.Context(), d500, NewVolSyncDRRPOGuardCheck(d500))
 		if got := testutil.QueueErrorCount(t, d500.Name) - before500; got != 1 {
 			t.Fatalf("expected IncError delta=1 on 500 patch error, got %v", got)
+		}
+	})
+
+	t.Run("sibling prefix mover pod db-analytics does not block unlock for db (M7)", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		rsDB := volsyncLockedSource("apps", "db", base.Add(-45*time.Minute), "repo already locked")
+		dyn := volsyncTestFakeDyn(rsDB)
+		var patched atomic.Int32
+		dyn.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			patched.Add(1)
+			return false, nil, nil
+		})
+		siblingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "volsync-src-db-analytics-xyz",
+				Labels: map[string]string{
+					"job-name":                   "volsync-src-db-analytics",
+					"app.kubernetes.io/instance": "volsync-src-db-analytics",
+					"volsync.backube/source":     "db-analytics",
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := k8sfake.NewSimpleClientset(siblingPod)
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewVolSyncDRRPOGuardCheck(d))
+		if patched.Load() != 1 {
+			t.Fatalf("sibling db-analytics mover pod must not block db unlock, got %d patches", patched.Load())
 		}
 	})
 }

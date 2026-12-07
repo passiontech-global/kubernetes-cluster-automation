@@ -11,6 +11,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -85,7 +86,11 @@ type linkerdTemplateTarget struct {
 // from the template's effective annotations — opaque-ports plus the
 // skip-inbound/skip-outbound spellings all count as coverage.
 func templateMissingPorts(existing map[string]string, missing []int) []int {
-	covers := parsePortSet(existing[linkerdOpaquePortsAnno])
+	opaqueSet := parsePortSet(existing[linkerdOpaquePortsAnno])
+	covers := maps.Clone(opaqueSet)
+	if covers == nil {
+		covers = map[int]bool{}
+	}
 	for pt := range parsePortSet(existing[linkerdSkipInboundAnno]) {
 		covers[pt] = true
 	}
@@ -194,7 +199,11 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 	obj, kind, ns, name := target.obj, target.kind, target.ns, target.name
 	existing, cronJob := target.existing, target.cronJob
 
-	covers := parsePortSet(existing[linkerdOpaquePortsAnno])
+	opaqueSet := parsePortSet(existing[linkerdOpaquePortsAnno])
+	covers := maps.Clone(opaqueSet)
+	if covers == nil {
+		covers = map[int]bool{}
+	}
 	for pt := range parsePortSet(existing[linkerdSkipInboundAnno]) {
 		covers[pt] = true
 	}
@@ -244,9 +253,9 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 		return false, false, false, false
 	}
 	for pt := range stillMissing {
-		covers[pt] = true
+		opaqueSet[pt] = true
 	}
-	value := portSetString(covers)
+	value := portSetString(opaqueSet)
 	if extra := preservedOpaqueTokens(existing[linkerdOpaquePortsAnno]); len(extra) > 0 {
 		if value != "" {
 			value = value + "," + strings.Join(extra, ",")

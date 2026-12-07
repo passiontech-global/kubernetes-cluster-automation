@@ -753,7 +753,7 @@ func TestKubeProxySurfacesCNIDataplaneConflictNodeCondition(t *testing.T) {
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected cni_dataplane_conflict gauge=1, got %v", m)
 	}
-	evList, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evList, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}

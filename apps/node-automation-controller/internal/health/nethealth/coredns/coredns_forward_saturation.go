@@ -463,6 +463,9 @@ func (p *coreDNSForwardSaturationCheck) auditNdotsAmplification(
 }
 
 func hasNdotsDNSOption(spec corev1.PodSpec) bool {
+	if spec.DNSPolicy == corev1.DNSDefault || spec.DNSPolicy == corev1.DNSNone {
+		return true
+	}
 	if spec.DNSConfig == nil {
 		return false
 	}

@@ -22,10 +22,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -240,12 +237,7 @@ func (c *svcCIDRCheck) svcCIDRDiscoverPrefixes(ctx context.Context, log logr.Log
 	var listErr error
 
 	if c.CS != nil {
-		items, err := kube.ListAll(ctx,
-			metav1.ListOptions{
-				Limit:           kube.DefaultListPageSize,
-				ResourceVersion: "0",
-			},
-			svcCIDRPageFunc(c.CS))
+		items, err := c.AllServiceCIDRs(ctx)
 		switch {
 		case err == nil:
 			for i := range items {
@@ -283,16 +275,6 @@ func (c *svcCIDRCheck) svcCIDRDiscoverPrefixes(ctx context.Context, log logr.Log
 		return out[i].String() < out[j].String()
 	})
 	return out, listErr
-}
-
-func svcCIDRPageFunc(cs kubernetes.Interface) kube.PageFunc[networkingv1.ServiceCIDR] {
-	return func(ctx context.Context, o metav1.ListOptions) ([]networkingv1.ServiceCIDR, string, error) {
-		page, err := cs.NetworkingV1().ServiceCIDRs().List(ctx, o)
-		if err != nil {
-			return nil, "", err
-		}
-		return page.Items, page.GetContinue(), nil
-	}
 }
 
 // svcCIDRUsableCapacity computes usable host addresses for pfx without int64 overflow.
@@ -434,7 +416,7 @@ func (c *svcCIDRCheck) svcCIDREmitWarning(
 		poolType, poolLabel, pct, used, capacity, severity, topNS)
 
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcCIDREventCooldown, now, k8sevents.WarningEvent{
-		Namespace: "kube-system",
+		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

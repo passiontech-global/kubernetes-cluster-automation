@@ -876,4 +876,47 @@ func TestServiceTrafficPolicyWedgedLocalPodHealAndGuards(t *testing.T) {
 			t.Fatalf("TargetBreaker keyed on RS+node must block recreated pod edge-a-2 at +40m, got %v", evicted)
 		}
 	})
+
+	t.Run("booting pod with Started=false is skipped and Deployment pod respects non-node cordon (M16)", func(t *testing.T) {
+		n1 := makeNode("w-1", false)
+		n2 := makeNode("w-2", false)
+		svc := makeLocalService("apps", "boot-lb", corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal)
+		pOK := makeOwnedServicePod("apps", "boot-0", "w-1", true, time.Hour, base)
+		pBoot := makeOwnedServicePod("apps", "boot-1", "w-2", false, time.Hour, base)
+		pBoot.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:    "app",
+			Started: ptr.To(false),
+		}}
+		es := makeEndpointSlice("apps", "boot-lb-1", "boot-lb",
+			discoveryv1.Endpoint{Addresses: []string{"10.3.0.1"}, NodeName: ptr.To("w-1"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "boot-0"}},
+			discoveryv1.Endpoint{Addresses: []string{"10.3.0.2"}, NodeName: ptr.To("w-2"), Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "boot-1"}},
+		)
+		cs := fake.NewSimpleClientset(n1, n2, svc, pOK, pBoot, es)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				ev := act.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evicted = append(evicted, ev.Name)
+			}
+			return false, nil, nil
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewServiceTrafficPolicyGuardCheck(d))
+		if len(evicted) != 0 {
+			t.Fatalf("booting pod (Started=false) must not be evicted, got %v", evicted)
+		}
+
+		// When Started=true, a Deployment pod on w-2 must still be blocked if w-1 (sibling node) is cordoned (ScopeAny, not ScopeNode).
+		pBoot.Status.ContainerStatuses[0].Started = ptr.To(true)
+		_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), pBoot, metav1.UpdateOptions{})
+		n1.Spec.Unschedulable = true
+		_, _ = cs.CoreV1().Nodes().Update(t.Context(), n1, metav1.UpdateOptions{})
+		d2 := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d2, base)
+		_ = probetest.Drive(t, t.Context(), d2, NewServiceTrafficPolicyGuardCheck(d2))
+		if len(evicted) != 0 {
+			t.Fatalf("Deployment pod must use ScopeAny and pause when sibling node w-1 is cordoned, got %v", evicted)
+		}
+	})
 }

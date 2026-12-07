@@ -212,6 +212,32 @@ func strandedNodeReason(nodes map[string]*corev1.Node, name string) string {
 	return ""
 }
 
+// localPVIsLocalOrHostpath reports whether the PV/PVC represents a node-local
+// or hostpath volume (as opposed to replicated/networked CSI storage).
+func localPVIsLocalOrHostpath(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
+	if pv == nil {
+		return false
+	}
+	if pv.Spec.Local != nil || pv.Spec.HostPath != nil {
+		return true
+	}
+	if prov := strings.ToLower(pv.Annotations["pv.kubernetes.io/provisioned-by"]); strings.Contains(prov, "local") || strings.Contains(prov, "hostpath") {
+		return true
+	}
+	if pv.Spec.CSI != nil {
+		drv := strings.ToLower(pv.Spec.CSI.Driver)
+		if strings.Contains(drv, "local") || strings.Contains(drv, "hostpath") {
+			return true
+		}
+	}
+	sc := pv.Spec.StorageClassName
+	if sc == "" && pvc != nil && pvc.Spec.StorageClassName != nil {
+		sc = *pvc.Spec.StorageClassName
+	}
+	scLower := strings.ToLower(sc)
+	return strings.Contains(scLower, "local") || strings.Contains(scLower, "hostpath")
+}
+
 // ephemeralLocalPV reports whether the workload's local volume is
 // disposable: concourse-worker workdirs (rebuilt by the init
 // container on the new node) or anything explicitly annotated
@@ -394,12 +420,24 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 			if pvc == nil {
 				continue
 			}
-			// Branch A — bound local PV on an unavailable node.
+			// Branch A — bound local PV where ALL NodeAffinity hostnames are unavailable.
 			if age >= localPVStrandedMinAge &&
 				pvc.Status.Phase == corev1.ClaimBound &&
 				pvc.Spec.VolumeName != "" {
 				if pv := snap.pvsByName[pvc.Spec.VolumeName]; pv != nil {
-					for _, node := range localPVNodeNames(pv) {
+					nodeNames := localPVNodeNames(pv)
+					hasHealthyNode := false
+					for _, node := range nodeNames {
+						if strandedNodeReason(snap.nodesByName, node) == "" {
+							hasHealthyNode = true
+							break
+						}
+					}
+					if hasHealthyNode {
+						continue
+					}
+					isLocalPV := localPVIsLocalOrHostpath(pv, pvc)
+					for _, node := range nodeNames {
 						reason := strandedNodeReason(snap.nodesByName, node)
 						if reason == "" {
 							continue
@@ -426,7 +464,8 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 						// Confirmed-gone nodes only: NotReady/
 						// cordoned can come back — a missing or
 						// fenced (out-of-service) node cannot.
-						if ephemeralLocalPV(pod, pvc) &&
+						if isLocalPV &&
+							ephemeralLocalPV(pod, pvc) &&
 							(reason == strandedReasonMissingNode ||
 								reason == strandedReasonOutOfService) &&
 							age >= localPVEphemeralHealMinAge {

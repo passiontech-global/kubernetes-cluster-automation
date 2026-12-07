@@ -272,20 +272,10 @@ func (p *ciliumL2LeaseGuardCheck) ciliumAgentStreak(
 	nodeHasAgent := map[string]bool{}
 	for i := range pods {
 		pod := &pods[i]
-		if pod.Namespace != "kube-system" ||
-			pod.Spec.NodeName == "" || !onNode[pod.Spec.NodeName] {
+		if pod.Spec.NodeName == "" || !onNode[pod.Spec.NodeName] {
 			continue
 		}
-		// The agent pod is the DaemonSet pod — `k8s-app=cilium`
-		// (upstream helm) or a `cilium-*` name on installs that drop
-		// the label. `cilium-operator-*` shares the name prefix but
-		// is a DIFFERENT workload: its not-Ready window during an
-		// operator restart/upgrade must not poison the per-node
-		// agent streak into deleting a healthy holder's lease.
-		agent := pod.Labels["k8s-app"] == "cilium" ||
-			(strings.HasPrefix(pod.Name, "cilium-") &&
-				!strings.HasPrefix(pod.Name, "cilium-operator-"))
-		if !agent || pod.DeletionTimestamp != nil {
+		if !isCiliumAgentPod(pod) || pod.DeletionTimestamp != nil {
 			continue
 		}
 		nodeHasAgent[pod.Spec.NodeName] = true

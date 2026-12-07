@@ -157,7 +157,7 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 			rep.InfraErr(fmt.Errorf("list pods: %w", podsErr))
 		}
 	}
-	agentByNode := ciliumEgressGWAgentsByNode(pods)
+	agentByNode := ciliumAgentPodsByNode(pods)
 
 	ciliumNodesByName := map[string]*unstructured.Unstructured{}
 	if cns, cnAvail, cnBlocked := c.ListOptionalCRD(ctx, log, ciliumEgressGWNodeGVR, probefw.OptionalCRDOpts{
@@ -396,31 +396,6 @@ func ciliumEgressGWNodeSchedulableReady(n *corev1.Node) bool {
 		return false
 	}
 	return nodeReady(n)
-}
-
-func ciliumEgressGWAgentsByNode(pods []corev1.Pod) map[string]*corev1.Pod {
-	out := map[string]*corev1.Pod{}
-	for i := range pods {
-		p := &pods[i]
-		if p.Spec.NodeName == "" {
-			continue
-		}
-		if p.Namespace != "kube-system" && p.Namespace != "cilium" {
-			continue
-		}
-		isAgent := p.Labels["k8s-app"] == "cilium" ||
-			p.Labels["app.kubernetes.io/name"] == "cilium-agent" ||
-			(strings.HasPrefix(p.Name, "cilium-") &&
-				!strings.HasPrefix(p.Name, "cilium-operator-") &&
-				!strings.HasPrefix(p.Name, "cilium-envoy-"))
-		if !isAgent {
-			continue
-		}
-		if existing, ok := out[p.Spec.NodeName]; !ok || (kube.PodReadyCond(p) && !kube.PodReadyCond(existing)) {
-			out[p.Spec.NodeName] = p
-		}
-	}
-	return out
 }
 
 func ciliumEgressGWIsWildcardIP(ip string) bool {

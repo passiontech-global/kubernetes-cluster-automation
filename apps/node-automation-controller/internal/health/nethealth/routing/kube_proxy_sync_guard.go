@@ -500,7 +500,7 @@ func (c *kubeProxySyncGuardCheck) auditCNIDataplaneConflict(
 						note += ": " + cond.Message
 					}
 					em.Emit(ctx, "kubeproxy.cniconflict."+n.Name, k8sevents.WarningEvent{
-						Namespace: "kube-system",
+						Namespace: metav1.NamespaceDefault,
 						Regarding: corev1.ObjectReference{
 							APIVersion: "v1",
 							Kind:       "Node",
@@ -744,7 +744,7 @@ func (c *kubeProxySyncGuardCheck) emitSyncWarningEvent(
 		Kind:       "Node",
 		Name:       nodeName,
 	}
-	eventNS := "kube-system"
+	eventNS := metav1.NamespaceDefault
 	if pod != nil {
 		eventNS = pod.Namespace
 		regarding = corev1.ObjectReference{
@@ -819,7 +819,7 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 			c.RefundTarget(ctx, CheckNameKubeProxySyncGuard, targetKey, now)
 			// If dry-run suppressed the mutation, stop this sweep rather than
 			// attempting a second pod.
-			if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) {
 				return
 			}
 			continue

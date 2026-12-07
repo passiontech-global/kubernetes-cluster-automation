@@ -139,6 +139,9 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 					"pod", h.pod.Namespace+"/"+h.pod.Name)
 				continue
 			}
+			if didDelete {
+				p.Census.MarkPodDeleted(h.pod.UID)
+			}
 		}
 		if !mutated && !didDelete {
 			p.RefundGrant(ctx, now)

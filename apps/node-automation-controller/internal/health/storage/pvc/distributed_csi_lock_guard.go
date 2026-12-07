@@ -25,6 +25,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -70,7 +71,9 @@ const (
 	distCSIOldNodeStateUnknown   = "unknown"
 )
 
-var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|watcher|exclusive\s+lock)`)
+var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|rbd:.*\bwatcher\b|\bblacklisted\b.*\bwatcher\b|\bwatcher\b.*\bblacklisted\b|\block(?:ed)?\b.*\bwatcher\b|\bwatcher\b.*\block(?:ed)?\b|\bwatcher=[0-9a-fA-F:.]+|exclusive\s+lock)`)
+
+var distCSIWatcherIPRe = regexp.MustCompile(`(?i)\bwatcher[=\s]+\[?([0-9a-fA-F:.]+)\]?`)
 
 var (
 	distCSILockWedgedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -350,19 +353,99 @@ func distCSIResolveOldNode(
 			}
 		}
 	}
-	// 2. Cross-check watcher IP in RBD lock error against known node addresses.
-	for ip, nName := range nodeByIP {
-		if ip != "" && strings.Contains(msg, ip) && nName != pod.Spec.NodeName {
+	// 2. Cross-check watcher=<ip> / watcher <ip> via netip.ParseAddr, then
+	// deterministic longest-token boundary scan against known node addresses.
+	for _, m := range distCSIWatcherIPRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		if addr, err := netip.ParseAddr(m[1]); err == nil {
+			if nName := nodeByIP[addr.String()]; nName != "" && nName != pod.Spec.NodeName {
+				return nName, distCSIClassifyNode(nodeByName[nName])
+			}
+		}
+	}
+	ips := make([]string, 0, len(nodeByIP))
+	for ip := range nodeByIP {
+		if ip != "" {
+			ips = append(ips, ip)
+		}
+	}
+	slices.SortFunc(ips, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, ip := range ips {
+		nName := nodeByIP[ip]
+		if nName != pod.Spec.NodeName && distCSIContainsIPToken(msg, ip) {
 			return nName, distCSIClassifyNode(nodeByName[nName])
 		}
 	}
-	// 3. Check explicit node annotation/name hint if present in node map.
-	for name, n := range nodeByName {
-		if name != pod.Spec.NodeName && strings.Contains(msg, name) {
-			return name, distCSIClassifyNode(n)
+	// 3. Check explicit node name hint deterministically (longest token first)
+	// with hostname token boundaries.
+	names := make([]string, 0, len(nodeByName))
+	for name := range nodeByName {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, name := range names {
+		if name != pod.Spec.NodeName && distCSIContainsHostToken(msg, name) {
+			return name, distCSIClassifyNode(nodeByName[name])
 		}
 	}
 	return "", distCSIOldNodeStateUnknown
+}
+
+func distCSIContainsIPToken(msg, ip string) bool {
+	isV6 := strings.Contains(ip, ":")
+	isPart := func(b byte) bool {
+		if b >= '0' && b <= '9' {
+			return true
+		}
+		if !isV6 {
+			return b == '.'
+		}
+		return (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':'
+	}
+	return distCSIContainsBoundedToken(msg, ip, isPart)
+}
+
+func distCSIContainsHostToken(msg, host string) bool {
+	isPart := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+	}
+	return distCSIContainsBoundedToken(msg, host, isPart)
+}
+
+func distCSIContainsBoundedToken(s, tok string, isPart func(byte) bool) bool {
+	if tok == "" {
+		return false
+	}
+	for start := 0; start <= len(s)-len(tok); {
+		idx := strings.Index(s[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || !isPart(s[pos-1])
+		rightPos := pos + len(tok)
+		rightOK := rightPos == len(s) || !isPart(s[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 func distCSIClassifyNode(n *corev1.Node) string {
@@ -522,6 +605,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 			c.RefundGrant(ctx, now)
 			continue
 		}
+		c.Census.MarkPodDeleted(pluginPod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDistributedCSILockGuard).Inc()
 		bounced++
 		log.Info("DELETE: bounced csi-rbdplugin pod after confirmed dead old node",

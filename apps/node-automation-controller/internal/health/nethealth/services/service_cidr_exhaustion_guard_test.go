@@ -113,7 +113,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		}); m != nil {
 			t.Fatalf("expected stale warning series pruned, got %v", m)
 		}
-		evs, _ := cs.EventsV1().Events("kube-system").List(context.Background(), metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
 		if len(evs.Items) != 2 || evs.Items[0].Reason != svcCIDREventReason {
 			t.Fatalf("expected 2 ServicePoolExhaustion events (warning then critical), got %+v", evs.Items)
 		}

@@ -119,11 +119,19 @@ func TestPVCAutoExpandPromUnavailableNoOp(t *testing.T) {
 	pvcLowFreeSpaceGauge.Reset()
 	cs := fake.NewSimpleClientset(makeBoundPVC("apps", "data-0", "fast-csi", "10Gi", "10Gi", nil))
 	p := pvcAutoExpandProber(cs)
+	p.Cfg.HTTPContent.URL = ""
 	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
 	res := runAutoExpandSweep(chk, p)
 	if !res.Pass || res.Infra != nil {
-		t.Fatalf("prom unavailable must gracefully pass, got %+v", res)
+		t.Fatalf("unconfigured prom must gracefully pass, got %+v", res)
+	}
+
+	// Configured unreachable Prom endpoint must record InfraErr (M6).
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	resErr := runAutoExpandSweep(chk, p)
+	if resErr.Infra == nil {
+		t.Fatalf("unreachable prom must record InfraErr, got %+v", resErr)
 	}
 }
 
@@ -561,11 +569,11 @@ func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-	// Empty carry on Prom failure -> Pass=true.
+	// Empty carry on Prom failure -> records InfraErr (not silent Pass=true).
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(p, base)
-	if res := runAutoExpandSweep(chk, p); !res.Pass || res.Infra != nil {
-		t.Fatalf("empty carry on Prom failure = %+v, want Pass=true Infra=nil", res)
+	if res := runAutoExpandSweep(chk, p); res.Infra == nil {
+		t.Fatalf("empty carry on Prom failure = %+v, want non-nil Infra", res)
 	}
 
 	// Seed active failure.
@@ -577,12 +585,12 @@ func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
 		t.Fatal("expected FAIL once low free space persisted")
 	}
 
-	// Prom unavailable while carrying held tuple -> stays FAIL and preserves gauge.
+	// Prom unavailable while carrying held tuple -> stays FAIL with InfraErr and preserves gauge.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
 	resCarry := runAutoExpandSweep(chk, p)
-	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
-		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra=nil", resCarry)
+	if resCarry.Pass || resCarry.Infra == nil || resCarry.Why == "" {
+		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra!=nil", resCarry)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_low_free_space",
 		map[string]string{"namespace": "apps", "pvc": "db-data"}); !ok || v != 1 {

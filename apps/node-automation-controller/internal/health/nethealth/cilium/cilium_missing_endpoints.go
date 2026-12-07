@@ -284,14 +284,14 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 }
 
 // ciliumAgentPodOnNode finds the Running cilium agent pod scheduled
-// on node — the k8s-app=cilium DaemonSet member.
+// on node using the shared Cilium agent matcher.
 func ciliumAgentPodOnNode(pods []corev1.Pod, node string) *corev1.Pod {
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil ||
 			pod.Spec.NodeName != node ||
 			pod.Status.Phase != corev1.PodRunning ||
-			pod.Labels["k8s-app"] != "cilium" {
+			!isCiliumAgentPod(pod) {
 			continue
 		}
 		return pod

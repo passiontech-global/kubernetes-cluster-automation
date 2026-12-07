@@ -201,6 +201,12 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	var svcs []corev1.Service
+	if sList, svcErr := c.AllServices(ctx); svcErr == nil {
+		svcs = sList
+	}
+	targetIPs := netpolLockoutCollectTargetIPs(svcs, podsByNS)
+
 	verdictsByNS := make(map[string]map[string][]netpolLockoutPodVerdict)
 	policyMetaByNS := make(map[string][]netpolLockoutPolicyMeta)
 	hasFindings := false
@@ -230,7 +236,7 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 				continue
 			}
 			selected, dnsAllowed, apiAllowed, matchedPolicies := netpolLockoutEvaluatePod(
-				pod, nsNPs, nsCNPs, parsedCCNPs, kubeSystemLabels,
+				pod, nsNPs, nsCNPs, parsedCCNPs, kubeSystemLabels, targetIPs,
 			)
 			if !selected {
 				continue
@@ -435,6 +441,7 @@ func netpolLockoutEvaluatePod(
 	nsCNPs []netpolLockoutParsedCNP,
 	ccnps []netpolLockoutParsedCNP,
 	kubeSystemLabels map[string]string,
+	targets netpolLockoutTargetIPs,
 ) (selected, dnsAllowed, apiAllowed bool, matchedPolicies []string) {
 	podLabels := labels.Set(pod.Labels)
 	hasAllowPolicy := false
@@ -450,10 +457,10 @@ func netpolLockoutEvaluatePod(
 		matchedPolicies = append(matchedPolicies, "NetworkPolicy/"+np.Name)
 		for i := range np.Spec.Egress {
 			rule := &np.Spec.Egress[i]
-			if netpolLockoutNPRuleAllowsDNS(rule, np.Namespace, kubeSystemLabels) {
+			if netpolLockoutNPRuleAllowsDNS(rule, np.Namespace, kubeSystemLabels, targets) {
 				dnsAllowed = true
 			}
-			if netpolLockoutNPRuleAllowsAPIServer(rule) {
+			if netpolLockoutNPRuleAllowsAPIServer(rule, targets) {
 				apiAllowed = true
 			}
 		}
@@ -472,20 +479,20 @@ func netpolLockoutEvaluatePod(
 					hasAllowPolicy = true
 					cnpMatched = true
 					for _, rule := range egressRules {
-						if netpolLockoutCiliumRuleAllowsDNS(rule, cnp.namespace) {
+						if netpolLockoutCiliumRuleAllowsDNS(rule, cnp.namespace, targets) {
 							dnsAllowed = true
 						}
-						if netpolLockoutCiliumRuleAllowsAPIServer(rule, cnp.namespace) {
+						if netpolLockoutCiliumRuleAllowsAPIServer(rule, cnp.namespace, targets) {
 							apiAllowed = true
 						}
 					}
 				}
 				for _, denyRule := range egressDenyRules {
-					if netpolLockoutCiliumDenyRuleBlocksDNS(denyRule, cnp.namespace) {
+					if netpolLockoutCiliumDenyRuleBlocksDNS(denyRule, cnp.namespace, targets) {
 						dnsDenied = true
 						cnpMatched = true
 					}
-					if netpolLockoutCiliumDenyRuleBlocksAPIServer(denyRule, cnp.namespace) {
+					if netpolLockoutCiliumDenyRuleBlocksAPIServer(denyRule, cnp.namespace, targets) {
 						apiDenied = true
 						cnpMatched = true
 					}

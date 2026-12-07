@@ -371,11 +371,15 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 					UID:        pod.UID,
 				}
 			}
+			evNS := ns
+			if ref.Namespace == "" {
+				evNS = metav1.NamespaceDefault
+			}
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
 				probefw.SelfHealKey(CheckNameIstioAmbientEnvoyGuard, "ev/"+key),
 				istioAmbientEventCooldown, now, k8sevents.WarningEvent{
 					Name:      k8sevents.TruncatedEventName("xds-reject-"+target, key, now),
-					Namespace: ns,
+					Namespace: evNS,
 					Reason:    istioAmbientEventXDSReject,
 					Note: fmt.Sprintf("%s %s/%s sustained xDS update rejections (increase=%.2f)",
 						t.component, ns, target, s.Value),

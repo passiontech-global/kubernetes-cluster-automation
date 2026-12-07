@@ -591,3 +591,41 @@ func TestCiliumDatapathHealRespectsDryRunAndMaintenance(t *testing.T) {
 		t.Fatalf("node-scoped maintenance must block delete on w1, got err=%v", err)
 	}
 }
+
+func TestCiliumDatapathMapOpsQueryErrorGatesHeal(t *testing.T) {
+	testutil.CleanupMetric(t, ciliumDatapathDegradedGauge, "bpf_map_ops_fail")
+	testutil.CleanupMetric(t, ciliumDatapathDegradedGauge, "endpoint_regeneration_fail")
+	t.Setenv(EnvCiliumDatapathHealEnabled, "true")
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		if strings.Contains(q, "cilium_bpf_map_ops_total") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(q, "cilium_endpoint_regeneration_total") {
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"node":"w1"},"value":[1,"1"]}]}}`)
+			return
+		}
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer srv.Close()
+
+	objs, _ := makeCiliumWorkersAndAgents(8)
+	cs := fake.NewSimpleClientset(objs...)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewCiliumDatapathMapGuardCheck(d)
+
+	for step := range 3 {
+		probetest.FreezeNow(d, now.Add(time.Duration(step)*5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("mapOpsQueryErr must gate evaluateDatapathHeal (cilium-w1 preserved), got err=%v", err)
+	}
+}

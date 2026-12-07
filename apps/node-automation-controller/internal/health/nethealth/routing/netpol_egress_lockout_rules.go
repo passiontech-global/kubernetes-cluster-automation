@@ -112,7 +112,31 @@ func netpolLockoutCiliumRuleIsAllowAll(rule map[string]any) bool {
 	return true
 }
 
-func netpolLockoutCiliumRuleAllowsDNS(rule map[string]any, policyNS string) bool {
+func netpolLockoutCiliumHasOtherDest(rule map[string]any) bool {
+	for _, key := range []string{"toFQDNs", "toGroups", "icmps"} {
+		if v, exists := rule[key]; exists && v != nil {
+			switch tv := v.(type) {
+			case []any:
+				if len(tv) > 0 {
+					return true
+				}
+			case []string:
+				if len(tv) > 0 {
+					return true
+				}
+			case []map[string]any:
+				if len(tv) > 0 {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumRuleAllowsDNS(rule map[string]any, policyNS string, targets netpolLockoutTargetIPs) bool {
 	if netpolLockoutCiliumRuleIsAllowAll(rule) {
 		return true
 	}
@@ -143,10 +167,16 @@ func netpolLockoutCiliumRuleAllowsDNS(rule map[string]any, policyNS string) bool
 		}
 	}
 	if cidrs, ok := rule["toCIDR"].([]any); ok && len(cidrs) > 0 {
-		return true
+		hasDest = true
+		if netpolLockoutCiliumCIDRsAllowDNS(cidrs, targets) {
+			return true
+		}
 	}
 	if cidrSet, ok := rule["toCIDRSet"].([]any); ok && len(cidrSet) > 0 {
-		return true
+		hasDest = true
+		if netpolLockoutCiliumCIDRSetAllowsDNS(cidrSet, targets) {
+			return true
+		}
 	}
 	if svcs, ok := rule["toServices"].([]any); ok && len(svcs) > 0 {
 		hasDest = true
@@ -161,10 +191,13 @@ func netpolLockoutCiliumRuleAllowsDNS(rule map[string]any, policyNS string) bool
 			}
 		}
 	}
+	if netpolLockoutCiliumHasOtherDest(rule) {
+		hasDest = true
+	}
 	return !hasDest
 }
 
-func netpolLockoutCiliumRuleAllowsAPIServer(rule map[string]any, policyNS string) bool {
+func netpolLockoutCiliumRuleAllowsAPIServer(rule map[string]any, policyNS string, targets netpolLockoutTargetIPs) bool {
 	if netpolLockoutCiliumRuleIsAllowAll(rule) {
 		return true
 	}
@@ -184,10 +217,16 @@ func netpolLockoutCiliumRuleAllowsAPIServer(rule map[string]any, policyNS string
 		}
 	}
 	if cidrs, ok := rule["toCIDR"].([]any); ok && len(cidrs) > 0 {
-		return true
+		hasDest = true
+		if netpolLockoutCiliumCIDRsAllowAPIServer(cidrs, targets) {
+			return true
+		}
 	}
 	if cidrSet, ok := rule["toCIDRSet"].([]any); ok && len(cidrSet) > 0 {
-		return true
+		hasDest = true
+		if netpolLockoutCiliumCIDRSetAllowsAPIServer(cidrSet, targets) {
+			return true
+		}
 	}
 	if svcs, ok := rule["toServices"].([]any); ok && len(svcs) > 0 {
 		hasDest = true
@@ -220,10 +259,13 @@ func netpolLockoutCiliumRuleAllowsAPIServer(rule map[string]any, policyNS string
 			}
 		}
 	}
+	if netpolLockoutCiliumHasOtherDest(rule) {
+		hasDest = true
+	}
 	return !hasDest
 }
 
-func netpolLockoutCiliumDenyRuleBlocksDNS(rule map[string]any, policyNS string) bool {
+func netpolLockoutCiliumDenyRuleBlocksDNS(rule map[string]any, policyNS string, targets netpolLockoutTargetIPs) bool {
 	if netpolLockoutCiliumRuleIsAllowAll(rule) {
 		return true
 	}
@@ -251,13 +293,13 @@ func netpolLockoutCiliumDenyRuleBlocksDNS(rule map[string]any, policyNS string) 
 	}
 	if cidrs, ok := rule["toCIDR"].([]any); ok && len(cidrs) > 0 {
 		hasDest = true
-		if netpolLockoutCiliumCIDRsMatchAny(cidrs, netpolLockoutNodeLocalDNSIP) {
+		if netpolLockoutCiliumCIDRsMatchAny(cidrs, targets.dnsIPs) {
 			return true
 		}
 	}
 	if cidrSet, ok := rule["toCIDRSet"].([]any); ok && len(cidrSet) > 0 {
 		hasDest = true
-		if netpolLockoutCiliumCIDRSetMatchesAny(cidrSet, netpolLockoutNodeLocalDNSIP) {
+		if netpolLockoutCiliumCIDRSetMatchesAny(cidrSet, targets.dnsIPs) {
 			return true
 		}
 	}
@@ -274,10 +316,13 @@ func netpolLockoutCiliumDenyRuleBlocksDNS(rule map[string]any, policyNS string) 
 			}
 		}
 	}
+	if netpolLockoutCiliumHasOtherDest(rule) {
+		hasDest = true
+	}
 	return !hasDest
 }
 
-func netpolLockoutCiliumDenyRuleBlocksAPIServer(rule map[string]any, policyNS string) bool {
+func netpolLockoutCiliumDenyRuleBlocksAPIServer(rule map[string]any, policyNS string, targets netpolLockoutTargetIPs) bool {
 	if netpolLockoutCiliumRuleIsAllowAll(rule) {
 		return true
 	}
@@ -298,13 +343,13 @@ func netpolLockoutCiliumDenyRuleBlocksAPIServer(rule map[string]any, policyNS st
 	}
 	if cidrs, ok := rule["toCIDR"].([]any); ok && len(cidrs) > 0 {
 		hasDest = true
-		if netpolLockoutCiliumCIDRsMatchAny(cidrs, "") {
+		if netpolLockoutCiliumCIDRsMatchAny(cidrs, targets.apiIPs) {
 			return true
 		}
 	}
 	if cidrSet, ok := rule["toCIDRSet"].([]any); ok && len(cidrSet) > 0 {
 		hasDest = true
-		if netpolLockoutCiliumCIDRSetMatchesAny(cidrSet, "") {
+		if netpolLockoutCiliumCIDRSetMatchesAny(cidrSet, targets.apiIPs) {
 			return true
 		}
 	}
@@ -339,35 +384,173 @@ func netpolLockoutCiliumDenyRuleBlocksAPIServer(rule map[string]any, policyNS st
 			}
 		}
 	}
+	if netpolLockoutCiliumHasOtherDest(rule) {
+		hasDest = true
+	}
 	return !hasDest
 }
 
-func netpolLockoutCiliumCIDRsMatchAny(cidrs []any, targetIP string) bool {
-	var target netip.Addr
-	if targetIP != "" {
-		target, _ = netip.ParseAddr(targetIP)
+type netpolLockoutTargetIPs struct {
+	dnsIPs        []netip.Addr
+	hasClusterDNS bool
+	apiIPs        []netip.Addr
+}
+
+func netpolLockoutCollectTargetIPs(svcs []corev1.Service, podsByNS map[string][]*corev1.Pod) netpolLockoutTargetIPs {
+	out := netpolLockoutTargetIPs{}
+	seenDNS := map[netip.Addr]bool{}
+	seenAPI := map[netip.Addr]bool{}
+	addDNS := func(s string, cluster bool) {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.IsValid() && !seenDNS[a] {
+			seenDNS[a] = true
+			out.dnsIPs = append(out.dnsIPs, a)
+			if cluster {
+				out.hasClusterDNS = true
+			}
+		}
 	}
-	for _, raw := range cidrs {
-		s, ok := raw.(string)
-		if !ok {
-			continue
+	addAPI := func(s string) {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.IsValid() && !seenAPI[a] {
+			seenAPI[a] = true
+			out.apiIPs = append(out.apiIPs, a)
 		}
-		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
-		if err != nil {
-			continue
+	}
+
+	addDNS(netpolLockoutNodeLocalDNSIP, false)
+
+	for i := range svcs {
+		svc := &svcs[i]
+		if svc.Namespace == "default" && svc.Name == "kubernetes" {
+			addAPI(svc.Spec.ClusterIP)
+			for _, cip := range svc.Spec.ClusterIPs {
+				addAPI(cip)
+			}
 		}
-		if pfx.Bits() == 0 || (target.IsValid() && pfx.Contains(target)) {
+		if svc.Namespace == "kube-system" && (svc.Name == "kube-dns" || svc.Name == "coredns") {
+			addDNS(svc.Spec.ClusterIP, true)
+			for _, cip := range svc.Spec.ClusterIPs {
+				addDNS(cip, true)
+			}
+		}
+	}
+
+	for _, p := range podsByNS["kube-system"] {
+		if p.Labels["k8s-app"] == "kube-dns" || p.Labels["k8s-app"] == "coredns" ||
+			p.Labels["app.kubernetes.io/name"] == "coredns" || p.Labels["app"] == "coredns" {
+			addDNS(p.Status.PodIP, true)
+			for _, pip := range p.Status.PodIPs {
+				addDNS(pip.IP, true)
+			}
+		}
+		if p.Labels["component"] == "kube-apiserver" {
+			addAPI(p.Status.PodIP)
+			for _, pip := range p.Status.PodIPs {
+				addAPI(pip.IP)
+			}
+		}
+	}
+	for _, nsPods := range podsByNS {
+		for _, p := range nsPods {
+			for _, c := range append(slices.Clone(p.Spec.InitContainers), p.Spec.Containers...) {
+				for _, env := range c.Env {
+					if env.Name == "KUBERNETES_SERVICE_HOST" {
+						addAPI(env.Value)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+var netpolLockoutBroadPrivateRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+func netpolLockoutParsePrefixList(raw []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range raw {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func netpolLockoutPrefixAllowsTarget(pfx netip.Prefix, except []netip.Prefix, target netip.Addr) bool {
+	if !target.IsValid() || !pfx.Contains(target) {
+		return false
+	}
+	for _, ex := range except {
+		if ex.Contains(target) {
+			return false
+		}
+	}
+	return true
+}
+
+func netpolLockoutIsBroadPrivateOrDefault(pfx netip.Prefix, except []netip.Prefix) bool {
+	for _, ex := range except {
+		if ex == pfx || (ex.Bits() <= pfx.Bits() && ex.Contains(pfx.Addr())) {
+			return false
+		}
+	}
+	if pfx.Bits() == 0 {
+		return true
+	}
+	if pfx.Addr().Is4() && pfx.Bits() > 16 {
+		return false
+	}
+	if pfx.Addr().Is6() && pfx.Bits() > 48 {
+		return false
+	}
+	for _, r := range netpolLockoutBroadPrivateRanges {
+		if r.Overlaps(pfx) && pfx.Bits() >= r.Bits() && r.Contains(pfx.Addr()) {
 			return true
 		}
 	}
 	return false
 }
 
-func netpolLockoutCiliumCIDRSetMatchesAny(cidrSet []any, targetIP string) bool {
-	var target netip.Addr
-	if targetIP != "" {
-		target, _ = netip.ParseAddr(targetIP)
+func netpolLockoutPrefixAllowsDNS(pfx netip.Prefix, except []netip.Prefix, targets netpolLockoutTargetIPs) bool {
+	for _, ip := range targets.dnsIPs {
+		if netpolLockoutPrefixAllowsTarget(pfx, except, ip) {
+			return true
+		}
 	}
+	if !targets.hasClusterDNS && netpolLockoutIsBroadPrivateOrDefault(pfx, except) {
+		return true
+	}
+	return false
+}
+
+func netpolLockoutPrefixAllowsAPIServer(pfx netip.Prefix, except []netip.Prefix, targets netpolLockoutTargetIPs) bool {
+	for _, ip := range targets.apiIPs {
+		if netpolLockoutPrefixAllowsTarget(pfx, except, ip) {
+			return true
+		}
+	}
+	return len(targets.apiIPs) == 0 && netpolLockoutIsBroadPrivateOrDefault(pfx, except)
+}
+
+func netpolLockoutCiliumCIDRsAllowDNS(cidrs []any, targets netpolLockoutTargetIPs) bool {
+	for _, raw := range cidrs {
+		s, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil && netpolLockoutPrefixAllowsDNS(pfx, nil, targets) {
+			return true
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumCIDRSetAllowsDNS(cidrSet []any, targets netpolLockoutTargetIPs) bool {
 	for _, item := range cidrSet {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -378,8 +561,87 @@ func netpolLockoutCiliumCIDRSetMatchesAny(cidrSet []any, targetIP string) bool {
 		if err != nil {
 			continue
 		}
-		if pfx.Bits() == 0 || (target.IsValid() && pfx.Contains(target)) {
+		except := netpolLockoutParsePrefixList(netpolLockoutCiliumStringSlice(m["except"]))
+		if netpolLockoutPrefixAllowsDNS(pfx, except, targets) {
 			return true
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumCIDRsAllowAPIServer(cidrs []any, targets netpolLockoutTargetIPs) bool {
+	for _, raw := range cidrs {
+		s, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil && netpolLockoutPrefixAllowsAPIServer(pfx, nil, targets) {
+			return true
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumCIDRSetAllowsAPIServer(cidrSet []any, targets netpolLockoutTargetIPs) bool {
+	for _, item := range cidrSet {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		s, _ := m["cidr"].(string)
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			continue
+		}
+		except := netpolLockoutParsePrefixList(netpolLockoutCiliumStringSlice(m["except"]))
+		if netpolLockoutPrefixAllowsAPIServer(pfx, except, targets) {
+			return true
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumCIDRsMatchAny(cidrs []any, targets []netip.Addr) bool {
+	for _, raw := range cidrs {
+		s, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			continue
+		}
+		if pfx.Bits() == 0 {
+			return true
+		}
+		for _, target := range targets {
+			if target.IsValid() && pfx.Contains(target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func netpolLockoutCiliumCIDRSetMatchesAny(cidrSet []any, targets []netip.Addr) bool {
+	for _, item := range cidrSet {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		s, _ := m["cidr"].(string)
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			continue
+		}
+		except := netpolLockoutParsePrefixList(netpolLockoutCiliumStringSlice(m["except"]))
+		if pfx.Bits() == 0 && !slices.Contains(except, pfx) {
+			return true
+		}
+		for _, target := range targets {
+			if netpolLockoutPrefixAllowsTarget(pfx, except, target) {
+				return true
+			}
 		}
 	}
 	return false
@@ -455,7 +717,7 @@ func netpolLockoutCiliumStringSlice(v any) []string {
 	}
 }
 
-func netpolLockoutNPRuleAllowsDNS(rule *networkingv1.NetworkPolicyEgressRule, policyNS string, kubeSystemLabels map[string]string) bool {
+func netpolLockoutNPRuleAllowsDNS(rule *networkingv1.NetworkPolicyEgressRule, policyNS string, kubeSystemLabels map[string]string, targets netpolLockoutTargetIPs) bool {
 	if !netpolLockoutNPPortsAllowDNS(rule.Ports) {
 		return false
 	}
@@ -463,7 +725,7 @@ func netpolLockoutNPRuleAllowsDNS(rule *networkingv1.NetworkPolicyEgressRule, po
 		return true
 	}
 	for i := range rule.To {
-		if netpolLockoutNPPeerAllowsDNS(&rule.To[i], policyNS, kubeSystemLabels) {
+		if netpolLockoutNPPeerAllowsDNS(&rule.To[i], policyNS, kubeSystemLabels, targets) {
 			return true
 		}
 	}
@@ -493,9 +755,17 @@ func netpolLockoutIPBlockEffective(ib *networkingv1.IPBlock) bool {
 	return !slices.Contains(ib.Except, ib.CIDR)
 }
 
-func netpolLockoutNPPeerAllowsDNS(peer *networkingv1.NetworkPolicyPeer, policyNS string, kubeSystemLabels map[string]string) bool {
+func netpolLockoutNPPeerAllowsDNS(peer *networkingv1.NetworkPolicyPeer, policyNS string, kubeSystemLabels map[string]string, targets netpolLockoutTargetIPs) bool {
 	if peer.IPBlock != nil {
-		return netpolLockoutIPBlockEffective(peer.IPBlock)
+		if !netpolLockoutIPBlockEffective(peer.IPBlock) {
+			return false
+		}
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(peer.IPBlock.CIDR))
+		if err != nil {
+			return false
+		}
+		except := netpolLockoutParsePrefixList(peer.IPBlock.Except)
+		return netpolLockoutPrefixAllowsDNS(pfx, except, targets)
 	}
 	if peer.NamespaceSelector != nil {
 		if !netpolLockoutMatchesKubeSystem(peer.NamespaceSelector, kubeSystemLabels) {
@@ -554,7 +824,7 @@ func netpolLockoutPodSelectorAllowsDNS(podSel *metav1.LabelSelector) bool {
 	return false
 }
 
-func netpolLockoutNPRuleAllowsAPIServer(rule *networkingv1.NetworkPolicyEgressRule) bool {
+func netpolLockoutNPRuleAllowsAPIServer(rule *networkingv1.NetworkPolicyEgressRule, targets netpolLockoutTargetIPs) bool {
 	if !netpolLockoutNPPortsAllowAPIServer(rule.Ports) {
 		return false
 	}
@@ -564,13 +834,12 @@ func netpolLockoutNPRuleAllowsAPIServer(rule *networkingv1.NetworkPolicyEgressRu
 	for i := range rule.To {
 		peer := &rule.To[i]
 		if netpolLockoutIPBlockEffective(peer.IPBlock) {
-			if pfx, err := netip.ParsePrefix(peer.IPBlock.CIDR); err == nil {
-				nodeLocalAddr := netip.MustParseAddr(netpolLockoutNodeLocalDNSIP)
-				if pfx.Bits() == 32 && pfx.Addr() == nodeLocalAddr {
-					continue
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(peer.IPBlock.CIDR)); err == nil {
+				except := netpolLockoutParsePrefixList(peer.IPBlock.Except)
+				if netpolLockoutPrefixAllowsAPIServer(pfx, except, targets) {
+					return true
 				}
 			}
-			return true
 		}
 		if peer.NamespaceSelector != nil {
 			if sel, err := metav1.LabelSelectorAsSelector(peer.NamespaceSelector); err == nil && sel.Empty() {

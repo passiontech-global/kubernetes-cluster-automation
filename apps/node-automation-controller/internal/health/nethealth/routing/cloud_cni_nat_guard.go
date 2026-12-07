@@ -186,34 +186,50 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 		findings = scanIPAMEvents(now, events, podNodeByRef, ipamNodes, subnetNodes, findings)
 	}
 
+	hasCloudCNI := len(awsPodsByNode) > 0
+	if !hasCloudCNI {
+		for i := range nodes {
+			pid := strings.ToLower(strings.TrimSpace(nodes[i].Spec.ProviderID))
+			if strings.HasPrefix(pid, "aws://") || strings.HasPrefix(pid, "gce://") {
+				hasCloudCNI = true
+				break
+			}
+		}
+	}
+
 	carryProm := func(_ string, lv []string) bool {
 		return len(lv) > 2 && (lv[0] == cloudCNIComponentCloudNAT || lv[2] == cloudCNIReasonIPAMHighUtil)
 	}
-	queries := []probefw.PromSweepQuery{
-		{Name: cloudCNIReasonNATPortAllocError, Query: cloudCNIAWSNATPromQL},
-		{Name: cloudCNIReasonNATDroppedPackets, Query: cloudCNIGCPNATPromQL},
-	}
-	if len(awsPodsByNode) > 0 {
-		queries = append(queries,
-			probefw.PromSweepQuery{Name: "assigned", Query: cloudCNIAssignedIPsPromQL},
-			probefw.PromSweepQuery{Name: "total", Query: cloudCNITotalIPsPromQL},
-		)
-	}
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
-		Queries:            queries,
-		Report:             &rep,
-		Ledger:             &c.emitted,
-		CarryPred:          carryProm,
-		UnconfiguredReason: "prometheus unconfigured",
-		QueryErrorReason:   "prometheus unavailable",
-	})
-	promOK := sw.OK()
-	if promOK {
-		findings = c.collectPromMetrics(sw, len(awsPodsByNode) > 0, nodeByName, nodeNameByIP, ipamNodes, findings)
-	} else if sw.Unconfigured {
-		log.V(1).Info("cloud-cni-nat-guard: prometheus unconfigured — skipping PromQL scans")
+	promOK := true
+	if hasCloudCNI || nodeErr != nil || podErr != nil {
+		queries := []probefw.PromSweepQuery{
+			{Name: cloudCNIReasonNATPortAllocError, Query: cloudCNIAWSNATPromQL},
+			{Name: cloudCNIReasonNATDroppedPackets, Query: cloudCNIGCPNATPromQL},
+		}
+		if len(awsPodsByNode) > 0 {
+			queries = append(queries,
+				probefw.PromSweepQuery{Name: "assigned", Query: cloudCNIAssignedIPsPromQL},
+				probefw.PromSweepQuery{Name: "total", Query: cloudCNITotalIPsPromQL},
+			)
+		}
+		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+			Queries:            queries,
+			Report:             &rep,
+			Ledger:             &c.emitted,
+			CarryPred:          carryProm,
+			UnconfiguredReason: "prometheus unconfigured",
+			QueryErrorReason:   "prometheus unavailable",
+		})
+		promOK = sw.OK()
+		if promOK {
+			findings = c.collectPromMetrics(sw, len(awsPodsByNode) > 0, nodeByName, nodeNameByIP, ipamNodes, findings)
+		} else if sw.Unconfigured {
+			log.V(1).Info("cloud-cni-nat-guard: prometheus unconfigured — skipping PromQL scans")
+		} else {
+			log.V(1).Info("cloud-cni-nat-guard: prometheus query failed", "error", sw.Err)
+		}
 	} else {
-		log.V(1).Info("cloud-cni-nat-guard: prometheus query failed", "error", sw.Err)
+		rep.CarryLedgerWhere(&c.emitted, "cloud CNI absent", carryProm)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -362,7 +378,7 @@ func scanIPAMEvents(
 			target:    target,
 			reason:    reason,
 			detail:    fmt.Sprintf("FailedCreatePodSandBox (%s): %s", reason, ev.Message),
-			ns:        cmp.Or(ev.InvolvedObject.Namespace, metav1.NamespaceSystem),
+			ns:        cmp.Or(ev.InvolvedObject.Namespace, metav1.NamespaceDefault),
 			regarding: ev.InvolvedObject,
 		})
 	}
@@ -463,7 +479,7 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 				target:    target,
 				reason:    cloudCNIReasonIPAMHighUtil,
 				detail:    fmt.Sprintf("aws-node IPAM utilization %.0f%% (%.0f/%.0f) >= 90%% on %s", ratio*100, s.Value, tot, target),
-				ns:        metav1.NamespaceSystem,
+				ns:        metav1.NamespaceDefault,
 				regarding: corev1.ObjectReference{APIVersion: "v1", Kind: "Node", Name: target},
 			})
 		}
@@ -486,7 +502,7 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 				target:    target,
 				reason:    reason,
 				detail:    fmt.Sprintf("Cloud NAT %s value=%.2f on %s", reason, s.Value, target),
-				ns:        metav1.NamespaceSystem,
+				ns:        metav1.NamespaceDefault,
 				regarding: corev1.ObjectReference{APIVersion: "v1", Kind: "Namespace", Name: metav1.NamespaceSystem},
 			})
 		}
@@ -496,8 +512,12 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 
 func (c *cloudCNINATGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f cloudCNIFinding) bool {
 	cdKey := "cloudcninat." + f.component + "." + f.target + "." + f.reason
+	evNS := cmp.Or(f.ns, metav1.NamespaceDefault)
+	if f.regarding.Namespace == "" {
+		evNS = metav1.NamespaceDefault
+	}
 	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
-		Namespace: cmp.Or(f.ns, metav1.NamespaceSystem),
+		Namespace: evNS,
 		Regarding: f.regarding,
 		Reason:    cloudCNIEventReason,
 		Note:      f.detail,
@@ -543,7 +563,7 @@ func (c *cloudCNINATGuardCheck) maybeBounceAWSNode(
 			return
 		}
 		c.RefundTarget(ctx, CheckNameCloudCNINATGuard, targetKey, now)
-		if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudCNINATGuard)) {
+		if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudCNINATGuard)) {
 			return
 		}
 	}
@@ -599,11 +619,13 @@ func (c *cloudCNINATGuardCheck) reapTerminalPodsOnIPAMNodes(
 			switch {
 			case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
 				kube.MarkPodDeleted(ctx, pod.UID)
+				c.Census.MarkPodDeleted(pod.UID)
 			case derr != nil:
 				c.IncError(ctx)
 				log.Error(derr, "terminal pod reap failed", "pod", pod.Namespace+"/"+pod.Name)
 			case executed:
 				kube.MarkPodDeleted(ctx, pod.UID)
+				c.Census.MarkPodDeleted(pod.UID)
 				reaped++
 			}
 		}
@@ -639,7 +661,7 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Heals: &c.Heals, Key: healKey, Cooldown: cloudCNITaintCooldown, Now: now})
 			if unverifiable {
 				c.IncError(ctx)
-				return
+				continue
 			}
 			if !proceed {
 				continue

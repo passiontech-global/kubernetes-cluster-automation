@@ -239,7 +239,6 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	})
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err):
-		c.RefundTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now)
 		return false
 	case err != nil:
 		c.IncError(ctx)

@@ -135,8 +135,8 @@ func (p *ciliumNodeIPAMExhaustionCheck) Run(ctx context.Context) probefw.Result 
 	if ciliumClusterPresent(ctx, p.Deps) {
 		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 			Queries: []probefw.PromSweepQuery{
-				{Name: "used", Query: `cilium_operator_ipam_used_ips`},
-				{Name: "avail", Query: `cilium_operator_ipam_available_ips`},
+				{Name: "used", Query: `max by (target_node) (cilium_operator_ipam_used_ips)`},
+				{Name: "avail", Query: `max by (target_node) (cilium_operator_ipam_available_ips)`},
 			},
 		})
 		if sw.OK() && len(sw.At(0).Samples) > 0 {
@@ -282,6 +282,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			// delete was delivered, but tombstone the observed UID
 			// so later sweep readers hide it. No cooldown stamp.
 			kube.MarkPodDeleted(ctx, pod.UID)
+			p.Census.MarkPodDeleted(pod.UID)
 		case err != nil:
 			p.IncError(ctx)
 			log.Error(err, "terminal pod reap failed",
@@ -290,6 +291,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			// heal.DeletePod's tombstone contract, without the
 			// budget/mutex/heal-counter side effects.
 			kube.MarkPodDeleted(ctx, pod.UID)
+			p.Census.MarkPodDeleted(pod.UID)
 			reaped++
 		}
 	}

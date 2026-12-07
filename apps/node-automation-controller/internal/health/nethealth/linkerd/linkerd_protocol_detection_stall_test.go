@@ -633,3 +633,32 @@ func TestParsePortSetRejectsInvalidAndPatchPreservesNamedTokens(t *testing.T) {
 		t.Fatalf("opaque-ports = %q, want %q", updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"], want)
 	}
 }
+
+func TestLinkerdTemplatePatchDoesNotMergeSkipPortsIntoOpaquePorts(t *testing.T) {
+	dep := emptyDeployment("apps", "api", nil, nil)
+	dep.Spec.Template.Annotations = map[string]string{
+		"config.linkerd.io/opaque-ports":        "3306",
+		"config.linkerd.io/skip-inbound-ports":  "8443",
+		"config.linkerd.io/skip-outbound-ports": "443",
+	}
+	pod := meshedPodWithPorts("apps", "api-abc", []int32{5432}, "", "")
+	setPodOwnerDeployment(pod, "api")
+	cs := fake.NewSimpleClientset(dep, pod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
+	if res.Pass {
+		t.Fatalf("unannotated binary port 5432 must fail: %+v", res)
+	}
+	updated, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"]
+	if got != "3306,5432" {
+		t.Fatalf("opaque-ports must not absorb skip-*-ports: got %q, want %q", got, "3306,5432")
+	}
+	if updated.Spec.Template.Annotations["config.linkerd.io/skip-outbound-ports"] != "443" {
+		t.Fatalf("skip-outbound-ports unexpectedly modified: %v", updated.Spec.Template.Annotations)
+	}
+}

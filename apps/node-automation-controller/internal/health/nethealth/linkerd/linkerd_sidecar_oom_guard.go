@@ -211,6 +211,16 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 	// be allowed to mature across sweeps, and pruning against the
 	// fired set would reset it every sweep (dead detector).
 	shape := map[string]bool{}
+	type deadlockCand struct {
+		pod      *corev1.Pod
+		offender corev1.ContainerStatus
+		key      string
+		arm      bool
+		scanIdx  int
+	}
+	var cands []deadlockCand
+	var scanPods []*corev1.Pod
+	var scanOffenders []string
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil {
@@ -231,22 +241,49 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 		// (a first crash whose backoff has not bumped the counter
 		// yet). A log read failure is inconclusive — not a flag.
 		arm := offender.RestartCount >= linkerdInitDeadlockRestarts
+		scanIdx := -1
 		if !arm && offender.Name != "" {
-			matched, err := kube.ReadPodLogTail(ctx, p.CS, pod,
-				kube.PodLogOpts{
-					// offender is an INIT container status — without
-					// Container the read resolves to a regular
-					// container (PodInitializing 400 on a Pending
-					// pod), never seeing the dial-refused line.
-					Container:    offender.Name,
-					TailLines:    probefw.DefaultTailLines,
-					SinceSeconds: 900,
-					MaxBytes:     probefw.LogMaxBytes,
-					Timeout:      probefw.LogTimeout,
-				}, func(line string) bool {
-					return strings.Contains(line, linkerdInitDeadlockRefused)
-				})
-			if err != nil {
+			scanIdx = len(scanPods)
+			scanPods = append(scanPods, pod)
+			scanOffenders = append(scanOffenders, offender.Name)
+		}
+		cands = append(cands, deadlockCand{
+			pod:      pod,
+			offender: offender,
+			key:      key,
+			arm:      arm,
+			scanIdx:  scanIdx,
+		})
+	}
+	var scans []kube.PodLogScan[bool]
+	if len(scanPods) > 0 {
+		offenderByPod := make(map[*corev1.Pod]string, len(scanPods))
+		for i, pod := range scanPods {
+			offenderByPod[pod] = scanOffenders[i]
+		}
+		scans = kube.ScanPodLogs(ctx, scanPods, linkerdH2LogWorkers,
+			func(sctx context.Context, pod *corev1.Pod) (bool, error) {
+				return kube.ReadPodLogTail(sctx, p.CS, pod,
+					kube.PodLogOpts{
+						// offender is an INIT container status — without
+						// Container the read resolves to a regular
+						// container (PodInitializing 400 on a Pending
+						// pod), never seeing the dial-refused line.
+						Container:    offenderByPod[pod],
+						TailLines:    probefw.DefaultTailLines,
+						SinceSeconds: 900,
+						MaxBytes:     probefw.LogMaxBytes,
+						Timeout:      probefw.LogTimeout,
+					}, func(line string) bool {
+						return strings.Contains(line, linkerdInitDeadlockRefused)
+					})
+			})
+	}
+	for _, cand := range cands {
+		pod, offender, key := cand.pod, cand.offender, cand.key
+		if !cand.arm && cand.scanIdx >= 0 {
+			sc := scans[cand.scanIdx]
+			if sc.Err != nil {
 				// Inconclusive, not clean — carry the pod's held
 				// deadlock series so a kubelet log flap cannot
 				// read as recovery. deadlockSince keeps its
@@ -262,7 +299,7 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 				}
 				continue
 			}
-			if !matched {
+			if !sc.Value {
 				continue
 			}
 		}
@@ -373,7 +410,7 @@ func (p *linkerdSidecarOOMCheck) emitDeadlockEvent(
 
 	now := p.Now()
 	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
-		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
+		Name:      k8sevents.TruncatedEventName(pod.Name, pod.Namespace+"/"+pod.Name, now),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -413,7 +450,7 @@ func (p *linkerdSidecarOOMCheck) emitOOMEvent(
 
 	now := p.Now()
 	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
-		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
+		Name:      k8sevents.TruncatedEventName(pod.Name, pod.Namespace+"/"+pod.Name, now),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

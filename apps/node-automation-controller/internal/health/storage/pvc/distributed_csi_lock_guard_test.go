@@ -98,6 +98,7 @@ func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(oldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(p, base)
 	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
@@ -189,6 +190,7 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	cs := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
 
 	p := probetest.NewDeps(cs, dyn)
+	p.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(p, base)
 	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 	if !chk.healEnabled {
@@ -216,6 +218,7 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "false")
 	csDis := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
 	pDis := probetest.NewDeps(csDis, testutil.NewFakeDyn(kinds))
+	pDis.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(pDis, base)
 	chkDis := NewDistributedCSILockGuard(pDis).(*distCSILockGuardCheck)
 	if chkDis.healEnabled {
@@ -796,4 +799,129 @@ func TestDistributedCSILockGuardDaemonSetScopingAndLonghorn403Carry(t *testing.T
 			t.Fatalf("403 on Longhorn Volumes must carry active Volume gauge=1, got %v", g)
 		}
 	})
+}
+
+func TestDistributedCSIRBDAnchoredMatcherAndPrefixIPBoundary(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+
+	// 1. Prefix-overlapping node IPs & names: 10.0.0.1 (fenced/out-of-service, node-1)
+	// vs live holder 10.0.0.10 (node-10). Message references watcher=10.0.0.10:0/12345
+	// on node-10 -> must resolve to alive node-10 and FAIL CLOSED (no csi-rbdplugin bounce).
+	fencedPrefixNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{Key: kube.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}},
+		},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}},
+	}
+	aliveHolderNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-10"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.10"}},
+		},
+	}
+	targetNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-2"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}},
+		},
+	}
+	stuckPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "db", Name: "pg-prefix", UID: "pg-prefix-uid",
+			CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{NodeName: "node-2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "postgres", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	rbdPlugin := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "rook-ceph", Name: "csi-rbdplugin-node2", UID: "rbd-node2-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "csi-rbdplugin", UID: "ds-csi", Controller: ptr.To(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-2"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	rbdEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd-prefix"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-prefix"},
+		Message:        "rbd: image csi-vol-99 is locked: watcher=10.0.0.10:0/12345 on node-10",
+		LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+	}
+
+	// 2. Non-Ceph FailedMount mentioning a volume/secret named "cert-watcher" must NOT trigger ceph_rbd_locked.
+	nonCephPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "app-watcher", UID: "app-watcher-uid",
+			CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{NodeName: "node-2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	nonCephEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-non-ceph"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "app-watcher"},
+		Message:        `MountVolume.SetUp failed for volume "cert-watcher": secret "cert-watcher" not found`,
+		LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(fencedPrefixNode, aliveHolderNode, targetNode, stuckPod, rbdPlugin, rbdEv, nonCephPod, nonCephEv)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(p, base)
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatalf("expected FAIL for pg-prefix RBD lock, got %+v", res)
+	}
+	if _, err := cs.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-node2", metav1.GetOptions{}); err != nil {
+		t.Fatalf("prefix collision 10.0.0.1 vs 10.0.0.10 must fail closed and NOT bounce csi-rbdplugin: %v", err)
+	}
+	if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged", map[string]string{
+		"namespace": "apps", "kind": "Pod", "name": "app-watcher", "reason": distCSIReasonCephRBDLocked,
+	}); g != nil {
+		t.Fatalf("non-Ceph cert-watcher mount failure must NOT trigger ceph_rbd_locked: %v", g)
+	}
+}
+
+func TestDistributedCSICephPromUnconfiguredVsDegraded(t *testing.T) {
+	sc := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "rook-ceph-block"},
+		Provisioner: "rook-ceph.rbd.csi.ceph.com",
+	}
+	cs := fake.NewSimpleClientset(sc)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+
+	// Unconfigured Prometheus must pass cleanly without InfraErr.
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("unconfigured Ceph PromQL must pass cleanly, got %+v", res)
+	}
+
+	// Unreachable configured Prometheus must record InfraErr (M6).
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Infra == nil {
+		t.Fatalf("unreachable Ceph PromQL must record InfraErr, got %+v", res)
+	}
 }

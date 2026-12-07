@@ -487,7 +487,7 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 		}
 		pct := (float64(used) * 100.0) / float64(capacity)
 		key := pool.kind + "/" + pool.ns + "/" + pool.name
-		evNS := cmp.Or(pool.ns, "kube-system")
+		evNS := cmp.Or(pool.ns, "default")
 		apiVer := "metallb.io/v1beta1"
 		if pool.kind == "CiliumLoadBalancerIPPool" {
 			apiVer = "cilium.io/v2"
@@ -558,9 +558,11 @@ func parseCiliumLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
 		}
 		startS, _ := k8smeta.NestedString(bm, "start")
 		stopS, _ := k8smeta.NestedString(bm, "stop")
-		if startS != "" && stopS != "" {
+		if startS != "" {
 			if a, errA := netip.ParseAddr(strings.TrimSpace(startS)); errA == nil {
-				if b, errB := netip.ParseAddr(strings.TrimSpace(stopS)); errB == nil {
+				if stopS == "" {
+					spans = append(spans, lbAddrSpan{start: a, end: a})
+				} else if b, errB := netip.ParseAddr(strings.TrimSpace(stopS)); errB == nil {
 					spans = append(spans, lbAddrSpan{start: a, end: b})
 				}
 			}

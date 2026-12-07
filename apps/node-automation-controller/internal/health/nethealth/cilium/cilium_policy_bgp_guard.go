@@ -343,7 +343,7 @@ func (c *ciliumPolicyBGPGuardCheck) maybeHealSingleNodeGoBGP(
 		log.V(1).Info("skip cilium GoBGP heal: list pods failed", "node", targetNode, "error", err)
 		return
 	}
-	agents := ciliumEgressGWAgentsByNode(pods)
+	agents := ciliumAgentPodsByNode(pods)
 	targetPod := agents[targetNode]
 	if targetPod == nil || targetPod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, targetPod.UID) {
 		return

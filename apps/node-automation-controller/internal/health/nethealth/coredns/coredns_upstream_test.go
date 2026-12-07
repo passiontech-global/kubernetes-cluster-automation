@@ -330,9 +330,12 @@ func TestIsDNSPod(t *testing.T) {
 }
 
 func TestCoreDNSUpstreamDualMetricQueryAndLegacySupport(t *testing.T) {
+	var mu sync.Mutex
 	var seenQueries []string
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		mu.Lock()
 		seenQueries = append(seenQueries, query)
+		mu.Unlock()
 		if strings.Contains(query, `coredns_proxy_healthcheck_failures_total{proxy_name="forward"}`) &&
 			strings.Contains(query, "coredns_forward_healthcheck_failures_total") {
 			return []probetest.PromTestSample{{

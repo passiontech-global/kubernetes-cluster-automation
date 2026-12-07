@@ -267,7 +267,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		carriedKinds[kind] = true
 		c.carryKindTuples(kind, rep)
 		if vsFailedRep != nil {
-			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list forbidden (403)")
+			vsFailedRep.CarryLedgerTo(&c.vsFailedEmitted, kind+" list forbidden (403)", rep, nil)
 		}
 		return 0, 0, nil, nil, false
 	case err != nil:
@@ -275,7 +275,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		carriedKinds[kind] = true
 		c.carryKindTuples(kind, rep)
 		if vsFailedRep != nil {
-			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list error")
+			vsFailedRep.CarryLedgerTo(&c.vsFailedEmitted, kind+" list error", rep, nil)
 		}
 		return 0, 0, nil, nil, false
 	}

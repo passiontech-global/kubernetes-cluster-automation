@@ -10,6 +10,7 @@ package pvc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -122,17 +123,26 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		},
 	})
 	if sw.Skipped() {
-		log.V(1).Info("pvc-auto-expand skipped: prometheus endpoint unavailable", "error", sw.Err)
-		return c.carryForwardResult()
+		if sw.Degraded() {
+			err := sw.Err
+			if err == nil {
+				err = errors.New("prometheus circuit open")
+			}
+			log.V(1).Info("pvc-auto-expand degraded: prometheus unavailable", "error", err)
+			return c.carryForwardResult(err)
+		}
+		log.V(1).Info("pvc-auto-expand skipped: prometheus unconfigured")
+		return c.carryForwardResult(nil)
 	}
 
 	bytesSamples, bytesErr := sw.At(0).Samples, sw.At(0).Err
 	inodeSamples, inodeErr := sw.At(1).Samples, sw.At(1).Err
 
 	if bytesErr != nil && inodeErr != nil {
+		err := errors.Join(bytesErr, inodeErr)
 		log.V(1).Info("pvc-auto-expand skipped: prometheus queries unavailable",
 			"bytesError", bytesErr, "inodesError", inodeErr)
-		return c.carryForwardResult()
+		return c.carryForwardResult(err)
 	}
 
 	var rawBytesBreaches, inodeBreaches map[string]pvcAutoExpandBreach
@@ -156,10 +166,12 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		}
 		if bytesErr != nil {
 			log.V(1).Info("pvc-auto-expand bytes query unavailable", "error", bytesErr)
+			summaryRep.InfraErr(fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
 			bytesRep.CarryLedgerTo(&c.emitted, "prometheus bytes unavailable", &summaryRep, nil)
 		}
 		if inodeErr != nil {
 			log.V(1).Info("pvc-auto-expand inodes query unavailable", "error", inodeErr)
+			summaryRep.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", inodeErr))
 			inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &summaryRep, nil)
 		}
 		bytesRep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)
@@ -171,7 +183,7 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("PVC list skipped (403)", "error", err)
-			return c.carryForwardResult()
+			return c.carryForwardResult(nil)
 		}
 		return probefw.Result{Infra: fmt.Errorf("list pvcs: %w", err)}
 	}
@@ -205,6 +217,7 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 
 	if bytesErr != nil {
 		log.V(1).Info("pvc-auto-expand bytes query unavailable", "error", bytesErr)
+		summaryRep.InfraErr(fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
 		bytesRep.CarryLedgerTo(&c.emitted, "prometheus bytes unavailable", &summaryRep, nil)
 	} else {
 		c.processBreachSet(ctx, log, now, bytesBreaches, pvcByKey, &c.firstSeen,
@@ -213,6 +226,7 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 
 	if inodeErr != nil {
 		log.V(1).Info("pvc-auto-expand inodes query unavailable", "error", inodeErr)
+		summaryRep.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", inodeErr))
 		inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &summaryRep, nil)
 	} else {
 		c.processBreachSet(ctx, log, now, inodeBreaches, pvcByKey, &c.inodeFirstSeen,
@@ -298,8 +312,11 @@ func (c *pvcAutoExpandCheck) processBreachSet(
 	ledger.Prune(func(k string) bool { return liveFirstSeen[k] })
 }
 
-func (c *pvcAutoExpandCheck) carryForwardResult() probefw.Result {
+func (c *pvcAutoExpandCheck) carryForwardResult(infraErr error) probefw.Result {
 	var bytesRep, inodeRep, summaryRep probefw.SweepReport
+	if infraErr != nil {
+		summaryRep.InfraErr(infraErr)
+	}
 	bytesRep.CarryLedgerTo(&c.emitted, "prometheus/pvc unavailable", &summaryRep, nil)
 	inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus/pvc unavailable", &summaryRep, nil)
 	bytesRep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)

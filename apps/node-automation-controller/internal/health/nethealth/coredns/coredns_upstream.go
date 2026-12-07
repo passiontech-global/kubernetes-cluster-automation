@@ -156,7 +156,6 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 				Optional: true,
 			},
 		},
-		Limit: 1,
 	})
 	if sw.Skipped() {
 		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", sw.Err)

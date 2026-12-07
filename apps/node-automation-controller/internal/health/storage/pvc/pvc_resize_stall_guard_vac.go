@@ -154,31 +154,34 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 		return
 	}
 
-	allowed, reason, _ := heal.WithTargetBreaker(CheckNamePVCResizeStallGuard, targetKey, now, func() (bool, error) {
-		deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
-		if derr != nil {
-			p.IncError(ctx)
-			log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
-			if apierrors.IsForbidden(derr) {
-				p.RefundGrant(ctx, now)
-			}
-			return false, derr
-		}
-		if !deleted {
-			p.RefundGrant(ctx, now)
-			log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
-			return false, nil
-		}
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
-		log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
-			"pod", podKey, "target", targetKey)
-		return true, nil
-	})
-	if !allowed {
+	if allowed, reason := p.TryAcquireTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now); !allowed {
 		p.RefundGrant(ctx, now)
 		log.Info("DEFER: csi-resizer bounce target circuit open",
 			"pod", podKey, "target", targetKey, "reason", reason)
+		return
 	}
+	deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
+	if derr != nil {
+		p.IncError(ctx)
+		log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
+		if apierrors.IsForbidden(derr) || apierrors.IsNotFound(derr) || apierrors.IsConflict(derr) {
+			p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
+		}
+		if apierrors.IsForbidden(derr) {
+			p.RefundGrant(ctx, now)
+		}
+		return
+	}
+	if !deleted {
+		p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
+		p.RefundGrant(ctx, now)
+		log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
+		return
+	}
+	p.Census.MarkPodDeleted(target.UID)
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
+	log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
+		"pod", podKey, "target", targetKey)
 }
 
 func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(

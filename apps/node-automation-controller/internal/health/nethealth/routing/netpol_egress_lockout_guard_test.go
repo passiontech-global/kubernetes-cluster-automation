@@ -527,6 +527,112 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 			t.Fatalf("ordinary Helm pod with non-default SA must not flag apiserver_egress_blocked: %q", res.Why)
 		}
 	})
+
+	t.Run("CNP toFQDNs lockout detected and egressDeny toGroups/icmps do not false-positive (H15)", func(t *testing.T) {
+		ctrlPod := netpolLockoutPod("ops", "ctrl-0", map[string]string{"app": "ctrl"})
+		ctrlPod.Spec.ServiceAccountName = "ctrl-sa"
+		ctrlPod.Spec.Containers = []corev1.Container{{
+			Name: "ctrl",
+			Env:  []corev1.EnvVar{{Name: "KUBERNETES_SERVICE_HOST", Value: "10.96.0.1"}},
+		}}
+
+		// CNP allows only toFQDNs on 443 -> does NOT allow kube-apiserver or DNS.
+		fqdnOnly := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumNetworkPolicy",
+			"metadata":   map[string]any{"namespace": "ops", "name": "fqdn-only"},
+			"spec": map[string]any{
+				"endpointSelector": map[string]any{"matchLabels": map[string]any{"app": "ctrl"}},
+				"egress": []any{
+					map[string]any{
+						"toFQDNs": []any{map[string]any{"matchName": "api.github.com"}},
+						"toPorts": []any{map[string]any{"ports": []any{map[string]any{"port": "443"}}}},
+					},
+				},
+			},
+		}}
+		cs := fake.NewSimpleClientset(ctrlPod)
+		p := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(fqdnOnly), now)
+		res := probetest.Drive(t, context.Background(), p, NewNetpolEgressLockoutGuardCheck(p))
+		if res.Pass || !strings.Contains(res.Why, netpolLockoutReasonAPIServer) || !strings.Contains(res.Why, netpolLockoutReasonDNS) {
+			t.Fatalf("toFQDNs-only CNP must flag both DNS and APIServer lockouts, got %+v", res)
+		}
+
+		// egressDeny with toGroups or icmps must NOT false-positive as blocking DNS/APIServer.
+		denyGroupICMP := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumNetworkPolicy",
+			"metadata":   map[string]any{"namespace": "ops", "name": "deny-groups-icmps"},
+			"spec": map[string]any{
+				"endpointSelector": map[string]any{"matchLabels": map[string]any{"app": "ctrl"}},
+				"egressDeny": []any{
+					map[string]any{"toGroups": []any{map[string]any{"aws": map[string]any{}}}},
+					map[string]any{"icmps": []any{map[string]any{"fields": []any{}}}},
+				},
+			},
+		}}
+		p2 := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(denyGroupICMP), now)
+		res2 := probetest.Drive(t, context.Background(), p2, NewNetpolEgressLockoutGuardCheck(p2))
+		if !res2.Pass {
+			t.Fatalf("egressDeny on toGroups/icmps must not false-positive, got %+v", res2)
+		}
+	})
+
+	t.Run("external /32 ipBlock/toCIDR/toCIDRSet does not count as allowing DNS or APIServer (M19)", func(t *testing.T) {
+		ctrlPod := netpolLockoutPod("ops", "ctrl-0", map[string]string{"app": "ctrl"})
+		ctrlPod.Spec.ServiceAccountName = "ctrl-sa"
+		ctrlPod.Spec.Containers = []corev1.Container{{
+			Name: "ctrl",
+			Env:  []corev1.EnvVar{{Name: "KUBERNETES_SERVICE_HOST", Value: "10.96.0.1"}},
+		}}
+		k8sSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"},
+			Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.1"},
+		}
+		dnsSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-dns"},
+			Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.10"},
+		}
+
+		// NP allowing only 203.0.113.5/32 -> locks out BOTH DNS and APIServer.
+		extNP := &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "ext-ipblock"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "ctrl"}},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+				Egress: []networkingv1.NetworkPolicyEgressRule{{
+					To: []networkingv1.NetworkPolicyPeer{{
+						IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.5/32"},
+					}},
+				}},
+			},
+		}
+		cs := fake.NewSimpleClientset(ctrlPod, k8sSvc, dnsSvc, extNP)
+		p := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(), now)
+		res := probetest.Drive(t, context.Background(), p, NewNetpolEgressLockoutGuardCheck(p))
+		if res.Pass || !strings.Contains(res.Why, netpolLockoutReasonDNS) || !strings.Contains(res.Why, netpolLockoutReasonAPIServer) {
+			t.Fatalf("external /32 ipBlock must fail both DNS and APIServer, got %+v", res)
+		}
+
+		// CNP toCIDR matching 10.96.0.1/32 + 169.254.20.10/32 -> PASS.
+		cnpExact := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumNetworkPolicy",
+			"metadata":   map[string]any{"namespace": "ops", "name": "allow-exact"},
+			"spec": map[string]any{
+				"endpointSelector": map[string]any{"matchLabels": map[string]any{"app": "ctrl"}},
+				"egress": []any{
+					map[string]any{"toCIDR": []any{"10.96.0.1/32", "169.254.20.10/32"}},
+				},
+			},
+		}}
+		cs2 := fake.NewSimpleClientset(ctrlPod, k8sSvc, dnsSvc)
+		p2 := netpolLockoutTestProber(t, cs2, testutil.NewDynamicClientWithCRDs(cnpExact), now)
+		res2 := probetest.Drive(t, context.Background(), p2, NewNetpolEgressLockoutGuardCheck(p2))
+		if !res2.Pass {
+			t.Fatalf("CNP covering kubernetes and 169.254.20.10 must pass, got %+v", res2)
+		}
+	})
 }
 
 type netpolLockoutRoundTripFunc func(*http.Request) (*http.Response, error)

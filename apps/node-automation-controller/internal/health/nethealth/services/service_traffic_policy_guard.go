@@ -38,7 +38,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -352,7 +351,8 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			pod.Status.Phase != corev1.PodRunning ||
 			pod.Annotations["kubernetes.io/config.mirror"] != "" ||
 			ctrl == nil || ctrl.Kind == "Job" ||
-			probefw.IsDBQuorumWorkload(pod.Labels) {
+			probefw.IsDBQuorumWorkload(pod.Labels) ||
+			serviceLocalPodBooting(pod) {
 			continue
 		}
 		unreadySince, unready := probefw.PodUnreadySince(pod)
@@ -388,7 +388,7 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			Heals:            &c.Heals,
 			Cooldown:         serviceLocalHealCooldown,
 			Now:              now,
-			Scope:            heal.ScopeNode,
+			Scope:            probefw.ScopeForPodOwner(pod),
 			UseTargetBreaker: true,
 		}) == probefw.EvictApplied {
 			if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
@@ -732,4 +732,20 @@ func collectIngressServiceRefs(ing *networkingv1.Ingress, out map[string]bool) {
 			}
 		}
 	}
+}
+
+// serviceLocalPodBooting reports whether any container in pod is still
+// starting up (Started != nil && !*Started, e.g. startupProbe not yet passed).
+func serviceLocalPodBooting(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		if st := pod.Status.ContainerStatuses[i].Started; st != nil && !*st {
+			return true
+		}
+	}
+	for i := range pod.Status.InitContainerStatuses {
+		if st := pod.Status.InitContainerStatuses[i].Started; st != nil && !*st {
+			return true
+		}
+	}
+	return false
 }

@@ -292,12 +292,17 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 		Now:           now,
 		Policy:        p.Policy,
 		BudgetGranted: true,
+		FluxKind:      "Service",
+		FluxKey:       svc.Namespace + "/" + svc.Name,
 	}, func(pctx context.Context) error {
 		_, perr := p.CS.CoreV1().Services(svc.Namespace).Patch(
 			pctx, svc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return perr
 	})
 	if err != nil {
+		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			p.IncError(ctx)
+		}
 		log.Error(err, "strip conflicting topology-mode annotation failed",
 			"service", svc.Namespace+"/"+svc.Name)
 		return
@@ -331,7 +336,7 @@ func (p *endpointSliceZoneStarvationCheck) emitStarvedEvent(
 		// zones of the same Service, and every emission shares
 		// this sweep's `now` — without the zone in the name the
 		// second Create hits 409 AlreadyExists.
-		Name:      fmt.Sprintf("%s.%s.%x", svc, zone, now.UnixNano()),
+		Name:      k8sevents.TruncatedEventName(svc+"-"+zone, ns+"/"+svc+"/"+zone, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

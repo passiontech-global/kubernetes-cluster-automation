@@ -159,12 +159,17 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	livePods := map[string]bool{}
 	wedgedPods := map[string]*corev1.Pod{}
+	metalLBPodKeys := make(map[string]bool, len(metallbPods))
+	for _, p := range metallbPods {
+		metalLBPodKeys[p.Namespace+"/"+p.Name] = true
+	}
+	metalLBPromUnreadable := false
 
 	if len(kubeVIPPods) > 0 {
 		c.inspectKubeVIP(ctx, log, now, &rep, kubeVIPPods, nodeByName, livePods, wedgedPods)
 	}
 	if len(metallbPods) > 0 {
-		c.inspectMetalLB(ctx, log, now, &rep, metallbPods, nodeByName, livePods, wedgedPods)
+		metalLBPromUnreadable = c.inspectMetalLB(ctx, log, now, &rep, metallbPods, nodeByName, livePods, wedgedPods)
 	}
 
 	var bounceCands []*corev1.Pod
@@ -176,6 +181,9 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 			if c.wedgeStreaks.Hit(podKey) >= vipBGPMinWedgeStreak {
 				bounceCands = append(bounceCands, pod)
 			}
+		} else if metalLBPromUnreadable && metalLBPodKeys[podKey] {
+			// Preserve MetalLB speaker wedge streaks when Prometheus is unreadable.
+			continue
 		} else {
 			c.wedgeStreaks.Reset(podKey)
 		}
@@ -260,7 +268,7 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 	nodeByName map[string]*corev1.Node,
 	livePods map[string]bool,
 	wedgedPods map[string]*corev1.Pod,
-) {
+) (promUnreadable bool) {
 	podByName := make(map[string]*corev1.Pod, len(speakerPods))
 	podByNode := make(map[string]*corev1.Pod, len(speakerPods))
 	for _, p := range speakerPods {
@@ -290,14 +298,25 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 		CarryPred: vipBGPIsPromTuple,
 	})
 	if !promRes.OK() {
-		return
+		return true
 	}
 
 	if q, ok := promRes.ByName("bgp_down"); ok {
+		bgpDownNodes := map[string]bool{}
+		var bgpDownPods []*corev1.Pod
 		for _, s := range q.Samples {
 			nodeLabel, pod := vipBGPResolveSampleSpeaker(s, nodeByName, podByName, podByNode, speakerPods)
+			bgpDownNodes[nodeLabel] = true
 			c.recordDegraded(ctx, log, now, rep, vipBGPComponentMetalLB, nodeLabel, vipBGPReasonBGPDown, pod)
 			if pod != nil && pod.DeletionTimestamp == nil {
+				bgpDownPods = append(bgpDownPods, pod)
+			}
+		}
+		if len(bgpDownNodes) >= 2 {
+			log.Info("VETO: >=2 nodes report MetalLB bgp_session_down — suppressing speaker eviction (correlated TOR/router outage)",
+				"nodeCount", len(bgpDownNodes))
+		} else {
+			for _, pod := range bgpDownPods {
 				wedgedPods[pod.Namespace+"/"+pod.Name] = pod
 			}
 		}
@@ -314,6 +333,7 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 			}
 		}
 	}
+	return false
 }
 
 func (c *vipBGPSpeakerGuardCheck) recordDegraded(

@@ -187,6 +187,11 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 			if pod.UID == newPod.UID && pod.Name == newPod.Name {
 				continue
 			}
+			if pod.DeletionTimestamp != nil ||
+				pod.Status.Phase == corev1.PodSucceeded ||
+				pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
 			if pod.Spec.NodeName == "" || !liveReadyNodes[pod.Spec.NodeName] {
 				continue
 			}
@@ -273,6 +278,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 		c.RefundGrant(ctx, now)
 		return
 	}
+	c.Census.MarkPodDeleted(oldPod.UID)
 	log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
 		"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
 }

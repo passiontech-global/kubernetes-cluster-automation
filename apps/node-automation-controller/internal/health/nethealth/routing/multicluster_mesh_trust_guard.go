@@ -301,7 +301,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	var matchedMeta []metav1.PartialObjectMetadata
 	for i := range metaList {
 		m := &metaList[i]
-		if m.DeletionTimestamp != nil || m.Namespace != "kube-system" {
+		if m.DeletionTimestamp != nil || (m.Namespace != "kube-system" && m.Namespace != "cilium") {
 			continue
 		}
 		if strings.HasPrefix(m.Name, "clustermesh-apiserver-") {
@@ -522,7 +522,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 			cdKey := "mctrust.remote." + clusterName
 			note := fmt.Sprintf("Cilium ClusterMesh remote cluster %s disconnected for >=%s", clusterName, mcTrustSustainMinAge)
 			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
-				Namespace: "kube-system",
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",

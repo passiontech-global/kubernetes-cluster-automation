@@ -75,6 +75,7 @@ type ingressTLSProbeTarget struct {
 	apiVersion     string
 	host           string
 	dialAddr       string
+	secretNS       string
 	secretName     string
 	secretCert     *x509.Certificate
 	controllerPods []*corev1.Pod
@@ -368,7 +369,7 @@ func (p *ingressHealthGuardCheck) auditLiveTLSServingDrift(
 			"%s %s/%s host %q serves TLS cert CN=%q serial=%s (expires %s) while Secret %s/%s holds serial=%s (expires %s) [%s]",
 			t.kind, t.ns, t.name, t.host, t.servedCert.Subject.CommonName, servedSerial,
 			t.servedCert.NotAfter.UTC().Format(time.RFC3339),
-			t.ns, t.secretName, secretSerial, t.secretCert.NotAfter.UTC().Format(time.RFC3339), reason)
+			t.secretNS, t.secretName, secretSerial, t.secretCert.NotAfter.UTC().Format(time.RFC3339), reason)
 
 		f := ingressTLSDriftFinding{
 			kind:       t.kind,
@@ -515,6 +516,7 @@ func (p *ingressHealthGuardCheck) buildIngressTLSProbeTargets(
 				apiVersion:     "networking.k8s.io/v1",
 				host:           host,
 				dialAddr:       dialAddr,
+				secretNS:       ing.Namespace,
 				secretName:     secretName,
 				secretCert:     verdict.leafCert,
 				controllerPods: ctrlPods,
@@ -630,6 +632,7 @@ func (p *ingressHealthGuardCheck) buildGatewayTLSProbeTargets(
 					apiVersion:     "gateway.networking.k8s.io/v1",
 					host:           host,
 					dialAddr:       dialAddr,
+					secretNS:       secNS,
 					secretName:     secName,
 					secretCert:     verdict.leafCert,
 					controllerPods: ctrlPods,

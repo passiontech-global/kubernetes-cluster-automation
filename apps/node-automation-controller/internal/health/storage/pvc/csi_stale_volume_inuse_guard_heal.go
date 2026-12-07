@@ -57,7 +57,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameCSIStaleVolumeInUseGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: csiStaleVolumeHealCooldown, Now: now})
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: f.node.Name, Heals: &c.Heals, Key: ck, Cooldown: csiStaleVolumeHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			c.IncError(ctx)
@@ -92,6 +92,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 			c.RefundGrant(ctx, now)
 			continue
 		}
+		c.Census.MarkPodDeleted(csiPod.UID)
 
 		if c.healedTargets == nil {
 			c.healedTargets = map[string]bool{}

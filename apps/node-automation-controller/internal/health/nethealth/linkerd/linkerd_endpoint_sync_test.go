@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -1129,9 +1130,11 @@ func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing
 		base := time.Now()
 		dual := probetest.ReadyPodWithIP("app", "pod-dual", "10.244.0.6", map[string]string{"app": "x"})
 		dual.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.6"}, {IP: "fd00::6"}}
+		svc := probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"})
+		svc.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
 		cs := fake.NewSimpleClientset(
 			linkerdInjectedNamespace("app"),
-			probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"}),
+			svc,
 			dual,
 			probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.6"),
 		)
@@ -1143,6 +1146,44 @@ func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing
 		probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("missing secondary dual-stack IP fd00::6 must fail desync: %+v", res)
+		}
+	})
+
+	t.Run("dual-stack pods behind SingleStack Service do not false-desync", func(t *testing.T) {
+		base := time.Now()
+		dual := probetest.ReadyPodWithIP("app", "pod-dual", "10.244.0.6", map[string]string{"app": "x"})
+		dual.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.6"}, {IP: "fd00::6"}}
+
+		singleV4 := probetest.HeadlessService("app", "single-v4", map[string]string{"app": "x"})
+		singleV4.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
+		singleV4.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+
+		clusterV4Unset := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "cluster-v4-unset"},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.1.10",
+				Selector:  map[string]string{"app": "x"},
+				Ports:     []corev1.ServicePort{{Port: 80}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(
+			linkerdInjectedNamespace("app"),
+			singleV4,
+			clusterV4Unset,
+			dual,
+			probetest.EndpointSliceForService("app", "single-v4", "10.244.0.6"),
+			probetest.EndpointSliceForService("app", "cluster-v4-unset", "10.244.0.6"),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewLinkerdEndpointSyncCheck(p)
+		testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "single-v4")
+		testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "cluster-v4-unset")
+		probetest.FreezeNow(p, base)
+		probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("dual-stack pod behind SingleStack IPv4 Service must pass: %+v", res)
 		}
 	})
 }

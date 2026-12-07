@@ -126,10 +126,7 @@ func (c *serviceEndpointsHygieneGuardCheck) scanEndpointsOverCapacity(
 	epRep, summaryRep *probefw.SweepReport,
 ) []endpointsOverCapFinding {
 	//nolint:staticcheck // SA1019: check explicitly audits core/v1 Endpoints over-capacity annotation and address truncation.
-	eps, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, kube.Endpoints(c.CS, metav1.NamespaceAll))
+	eps, err := c.AllEndpoints(ctx)
 	if err != nil {
 		switch {
 		case apierrors.IsForbidden(err):

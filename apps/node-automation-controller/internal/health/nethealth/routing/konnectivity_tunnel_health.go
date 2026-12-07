@@ -199,7 +199,7 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	}
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
-			{Name: "open_conns", Query: `konnectivity_network_proxy_agent_open_server_connections`},
+			{Name: "open_conns", Query: `max by (pod) (konnectivity_network_proxy_agent_open_server_connections{namespace="kube-system"})`},
 			{Name: "srv_backend", Query: `konnectivity_network_proxy_server_ready_backend_connections`, Optional: true},
 		},
 	})

@@ -295,26 +295,39 @@ func volsyncSyncSucceeded(obj *unstructured.Unstructured) bool {
 }
 
 func volsyncHasActiveMoverPod(ctx context.Context, cs kubernetes.Interface, ns, srcName string) (bool, error) {
-	pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	pods, err := kube.ListAll(ctx, metav1.ListOptions{
+		Limit:           probefw.HealthListPageSize,
+		ResourceVersion: "0",
+	}, kube.Pods(cs, ns))
 	if err != nil {
 		return false, err
 	}
 	prefix := "volsync-src-" + srcName
-	for i := range pods.Items {
-		p := &pods.Items[i]
+	for i := range pods {
+		p := &pods[i]
 		// Only skip definitively terminated pods; Running, Pending, Unknown, or empty
 		// Phase can still hold or be acquiring a repository lock.
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if strings.HasPrefix(p.Name, prefix) ||
-			strings.HasPrefix(p.Labels["job-name"], prefix) ||
+		if p.Labels["job-name"] == prefix ||
 			p.Labels["app.kubernetes.io/instance"] == prefix ||
-			p.Labels["volsync.backube/source"] == srcName {
+			p.Labels["volsync.backube/source"] == srcName ||
+			volsyncPodOwnedByJob(p, prefix) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func volsyncPodOwnedByJob(p *corev1.Pod, jobName string) bool {
+	for i := range p.OwnerReferences {
+		or := &p.OwnerReferences[i]
+		if or.Kind == "Job" && or.Name == jobName {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(

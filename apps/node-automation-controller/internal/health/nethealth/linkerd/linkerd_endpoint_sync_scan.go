@@ -10,6 +10,7 @@ package linkerd
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -162,15 +163,7 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 				!sel.Matches(labels.Set(pod.Labels)) {
 				continue
 			}
-			var podIPs []string
-			for _, pip := range pod.Status.PodIPs {
-				if pip.IP != "" {
-					podIPs = append(podIPs, pip.IP)
-				}
-			}
-			if len(podIPs) == 0 && pod.Status.PodIP != "" {
-				podIPs = []string{pod.Status.PodIP}
-			}
+			podIPs := linkerdServicePodIPs(svc, pod)
 			if len(podIPs) == 0 {
 				continue
 			}
@@ -219,4 +212,76 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 		}
 	}
 	return scan, nil
+}
+
+// linkerdServicePodIPs extracts the pod's IP addresses matching svc.Spec.IPFamilies
+// (defaulting to the primary IP family when unset on SingleStack/ClusterIP services)
+// so dual-stack pods behind a SingleStack Service do not trigger false desyncs.
+func linkerdServicePodIPs(svc *corev1.Service, pod *corev1.Pod) []string {
+	wantV4, wantV6 := linkerdServiceIPFamilies(svc, pod)
+	var out []string
+	for _, pip := range pod.Status.PodIPs {
+		if pip.IP == "" {
+			continue
+		}
+		if linkerdIPMatchesFamilies(pip.IP, wantV4, wantV6) {
+			out = append(out, pip.IP)
+		}
+	}
+	if len(out) == 0 && len(pod.Status.PodIPs) == 0 && pod.Status.PodIP != "" {
+		if linkerdIPMatchesFamilies(pod.Status.PodIP, wantV4, wantV6) {
+			out = []string{pod.Status.PodIP}
+		}
+	}
+	return out
+}
+
+func linkerdServiceIPFamilies(svc *corev1.Service, pod *corev1.Pod) (wantV4, wantV6 bool) {
+	if len(svc.Spec.IPFamilies) > 0 {
+		for _, fam := range svc.Spec.IPFamilies {
+			switch fam {
+			case corev1.IPv4Protocol:
+				wantV4 = true
+			case corev1.IPv6Protocol:
+				wantV6 = true
+			}
+		}
+		return wantV4, wantV6
+	}
+	if svc.Spec.IPFamilyPolicy != nil &&
+		(*svc.Spec.IPFamilyPolicy == corev1.IPFamilyPolicyPreferDualStack ||
+			*svc.Spec.IPFamilyPolicy == corev1.IPFamilyPolicyRequireDualStack) {
+		return true, true
+	}
+	// IPFamilies unset: infer primary IP family from ClusterIP(s), or from
+	// pod's primary IP when SingleStack is requested on a headless Service.
+	for _, cip := range append([]string{svc.Spec.ClusterIP}, svc.Spec.ClusterIPs...) {
+		if cip == "" || cip == corev1.ClusterIPNone {
+			continue
+		}
+		if addr, err := netip.ParseAddr(cip); err == nil {
+			return addr.Is4(), addr.Is6()
+		}
+	}
+	if svc.Spec.IPFamilyPolicy != nil && *svc.Spec.IPFamilyPolicy == corev1.IPFamilyPolicySingleStack {
+		primary := pod.Status.PodIP
+		if primary == "" && len(pod.Status.PodIPs) > 0 {
+			primary = pod.Status.PodIPs[0].IP
+		}
+		if addr, err := netip.ParseAddr(primary); err == nil {
+			return addr.Is4(), addr.Is6()
+		}
+	}
+	return true, true
+}
+
+func linkerdIPMatchesFamilies(ip string, wantV4, wantV6 bool) bool {
+	if wantV4 && wantV6 {
+		return true
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	return (addr.Is4() && wantV4) || (addr.Is6() && wantV6)
 }

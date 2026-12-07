@@ -50,17 +50,33 @@ const (
 func checkPodAPIServerBlackhole(
 	ctx context.Context, sc *probefw.SweepContext, last map[string][]string,
 ) {
-	kubeSystemPods, err := sc.Deps.PodsIn(ctx, "kube-system")
-	if err != nil {
-		sc.Log.Info("WARN: cilium pod-apiserver blackhole check skipped — kube-system pods list failed",
-			"error", err)
-		sc.Report.InfraErr(err)
+	kubeSystemPods, ksErr := sc.Deps.PodsIn(ctx, "kube-system")
+	ciliumNSPods, cilErr := sc.Deps.PodsIn(ctx, "cilium")
+	if ksErr != nil && cilErr != nil {
+		sc.Log.Info("WARN: cilium pod-apiserver blackhole check skipped — kube-system/cilium pods list failed",
+			"error", ksErr)
+		sc.Report.InfraErr(ksErr)
 		if lv, held := last[ciliumPodAPIServerBlackholeReason]; held {
 			sc.Report.Carry(ciliumPodAPIServerBlackholeReason, lv)
 		}
 		return
 	}
-	if !hasCiliumAgentPod(kubeSystemPods) {
+	agentPods := make([]*corev1.Pod, 0, len(kubeSystemPods)+len(ciliumNSPods))
+	agentPods = append(agentPods, kubeSystemPods...)
+	agentPods = append(agentPods, ciliumNSPods...)
+	if !hasCiliumAgentPod(agentPods) {
+		if ksErr != nil || cilErr != nil {
+			err := ksErr
+			if err == nil {
+				err = cilErr
+			}
+			sc.Log.Info("WARN: cilium pod-apiserver blackhole check skipped — agent namespace list failed",
+				"error", err)
+			sc.Report.InfraErr(err)
+			if lv, held := last[ciliumPodAPIServerBlackholeReason]; held {
+				sc.Report.Carry(ciliumPodAPIServerBlackholeReason, lv)
+			}
+		}
 		return // non-Cilium cluster (e.g. Calico) or empty test fixture
 	}
 
@@ -109,7 +125,7 @@ func checkPodAPIServerBlackhole(
 	}
 
 	for _, nodeName := range flagged {
-		agent := ciliumAgentPodPtrOnNode(kubeSystemPods, nodeName)
+		agent := ciliumAgentPodPtrOnNode(agentPods, nodeName)
 		if agent == nil {
 			continue
 		}
@@ -126,7 +142,7 @@ func checkPodAPIServerBlackhole(
 
 func hasCiliumAgentPod(pods []*corev1.Pod) bool {
 	for _, pod := range pods {
-		if pod != nil && pod.Labels["k8s-app"] == "cilium" {
+		if isCiliumAgentPod(pod) {
 			return true
 		}
 	}
@@ -161,7 +177,7 @@ func ciliumAgentPodPtrOnNode(pods []*corev1.Pod, node string) *corev1.Pod {
 		if pod == nil || pod.DeletionTimestamp != nil ||
 			pod.Spec.NodeName != node ||
 			pod.Status.Phase != corev1.PodRunning ||
-			pod.Labels["k8s-app"] != "cilium" {
+			!isCiliumAgentPod(pod) {
 			continue
 		}
 		return pod

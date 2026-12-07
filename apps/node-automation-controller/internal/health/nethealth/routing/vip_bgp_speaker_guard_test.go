@@ -312,3 +312,89 @@ func TestVIPBGPSpeakerGuardLeaseCarryAndIPv6InstanceMatch(t *testing.T) {
 	}
 	_ = schema.GroupResource{}
 }
+
+func TestVIPBGPSpeakerGuardPreservesStreakOnPromErrAndVetoesMultiNodeBGPDown(t *testing.T) {
+	base := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { vipBGPSpeakerDegradedGauge.Reset() })
+
+	var failProm, twoNodes atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failProm.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = r.ParseForm()
+		if r.FormValue("query") == vipBGPQueryBGPDown {
+			if twoNodes.Load() {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"node":"w-1","pod":"metallb-speaker-1"},"value":[1,"0"]},`+
+					`{"metric":{"node":"w-2","pod":"metallb-speaker-2"},"value":[1,"0"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"node":"w-1","pod":"metallb-speaker-1"},"value":[1,"0"]}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer srv.Close()
+
+	n1 := vipBGPNode("w-1", true)
+	n2 := vipBGPNode("w-2", true)
+	n3 := vipBGPNode("w-3", true)
+	sp1 := vipBGPDSPod("metallb-system", "metallb-speaker-1", "w-1",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp2 := vipBGPDSPod("metallb-system", "metallb-speaker-2", "w-2",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp3 := vipBGPDSPod("metallb-system", "metallb-speaker-3", "w-3",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+
+	cs := fake.NewSimpleClientset(n1, n2, n3, sp1, sp2, sp3)
+	var evictedPods []string
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evictedPods = append(evictedPods, ev.Name)
+			return true, ev, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
+	p.HTTPClient = srv.Client()
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+
+	// Sub-case A: >=2 nodes reporting bgp_session_down vetoes eviction across 3 sweeps.
+	twoNodes.Store(true)
+	for i := range 3 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("multi-node BGP down must still fail the check")
+		}
+	}
+	if len(evictedPods) != 0 {
+		t.Fatalf(">=2 nodes bgp_session_down must veto speaker eviction, got %v", evictedPods)
+	}
+
+	// Sub-case B: single-node BGP down -> Prom error on sweep 2 must preserve streak=1 -> sweep 3 reaches 2 and evicts.
+	twoNodes.Store(false)
+	chk.wedgeStreaks.Clear()
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got := chk.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+		t.Fatalf("streak after sweep 1 = %d, want 1", got)
+	}
+	failProm.Store(true)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got := chk.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+		t.Fatalf("streak must be preserved when !promRes.OK(), got %d", got)
+	}
+	failProm.Store(false)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
+		t.Fatalf("expected eviction on sweep 3 after preserved streak, got %v", evictedPods)
+	}
+}

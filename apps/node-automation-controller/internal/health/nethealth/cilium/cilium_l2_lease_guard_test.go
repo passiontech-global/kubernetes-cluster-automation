@@ -398,3 +398,39 @@ func TestCiliumL2LeaseGuard403AndNodeErrCarryEmitted(t *testing.T) {
 		t.Fatalf("carried gauge dropped on AllNodes error: %v", v)
 	}
 }
+
+func TestCiliumL2LeaseGuardReadyEnvoyAndCiliumNamespace(t *testing.T) {
+	t.Cleanup(ciliumL2StaleLeaseGauge.Reset)
+
+	// Ready cilium-envoy-* alongside NotReady cilium-agent in namespace "cilium"
+	// must NOT reset agentNotReadyStreak; 2 sweeps must flag agent_not_ready.
+	node := l2Node("w-env", false, false, false, false)
+	agent := probetest.PodWithPhase("cilium", "cilium-agent-w-env",
+		corev1.PodRunning, false, time.Hour)
+	agent.Labels = map[string]string{"k8s-app": "cilium"}
+	agent.Spec.NodeName = "w-env"
+	envoy := probetest.PodWithPhase("cilium", "cilium-envoy-abcde",
+		corev1.PodRunning, true, time.Hour)
+	envoy.Spec.NodeName = "w-env"
+	nodeInit := probetest.PodWithPhase("kube-system", "cilium-node-init-12345",
+		corev1.PodRunning, true, time.Hour)
+	nodeInit.Spec.NodeName = "w-env"
+
+	cs := fake.NewSimpleClientset(
+		l2Lease("cilium-l2announce-web_apps", "w-env"),
+		node, agent, envoy, nodeInit)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		t.Fatalf("sweep 1 (<2) must pass: %+v", res)
+	}
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if res.Pass {
+		t.Fatalf("sweep 2 must flag agent_not_ready despite Ready cilium-envoy: %+v", res)
+	}
+	if !ciliumL2StaleLeaseGauge.DeleteLabelValues(
+		"cilium-l2announce-web_apps", "w-env", l2ReasonAgentNotReady) {
+		t.Fatal("missing agent_not_ready series for cilium-namespace agent with Ready envoy")
+	}
+}
