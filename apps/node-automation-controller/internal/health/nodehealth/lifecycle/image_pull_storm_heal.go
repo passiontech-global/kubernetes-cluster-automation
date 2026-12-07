@@ -451,3 +451,140 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 			"deployment", dep.Namespace+"/"+dep.Name)
 	}
 }
+
+const (
+	registryAuthFreezeMinWorkloads  = 2
+	registryAuthFreezeMinNamespaces = 2
+)
+
+type registryAuthPullHit struct {
+	pod      *corev1.Pod
+	registry string
+}
+
+func containerImageFromPodSpec(containers []corev1.Container, cs corev1.ContainerStatus) string {
+	for i := range containers {
+		if containers[i].Name == cs.Name && containers[i].Image != "" {
+			return containers[i].Image
+		}
+	}
+	return cs.Image
+}
+
+func ephemeralContainerImageFromPodSpec(containers []corev1.EphemeralContainer, cs corev1.ContainerStatus) string {
+	for i := range containers {
+		if containers[i].Name == cs.Name && containers[i].Image != "" {
+			return containers[i].Image
+		}
+	}
+	return cs.Image
+}
+
+func isRegistryAuthFailureMessage(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	for _, perm := range permanentPullErrorMarkers {
+		if strings.Contains(lower, perm) {
+			return false
+		}
+	}
+	for _, m := range authPullErrorMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return containsAuthCodeBoundary(lower, "401") || containsAuthCodeBoundary(lower, "403")
+}
+
+func containsAuthCodeBoundary(lower, code string) bool {
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], code)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(code)
+		beforeOK := pos == 0 || isAuthBoundaryChar(lower[pos-1])
+		afterOK := end == len(lower) || isAuthBoundaryChar(lower[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func isAuthBoundaryChar(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '(', ')', '[', ']', ',', ';', ':', '=', '!':
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *imagePullStormCheck) reconcileRegistryAuthFreeze(
+	ctx context.Context,
+	log logr.Logger,
+	hits []registryAuthPullHit,
+	now time.Time,
+) {
+	pol := heal.ResolvePolicy(ctx, p.Policy)
+	var freezeRep probefw.SweepReport
+	if !p.registryAuthFreezeEnabled || len(hits) == 0 {
+		pol.SetRegistryAuthDegraded(nil, now)
+		freezeRep.Close(&p.authFreezeEmitted, registryAuthFreezeGauge.DeleteLabelValues)
+		return
+	}
+
+	var rsOwners map[string]metav1.OwnerReference
+	if rss, err := p.AllReplicaSets(ctx); err == nil {
+		rsOwners = probefw.IndexReplicaSetOwners(rss)
+	}
+
+	workloadsByReg := make(map[string]map[string]bool)
+	nsByReg := make(map[string]map[string]bool)
+	for _, h := range hits {
+		wk := authPullWorkloadKey(h.pod, rsOwners)
+		if workloadsByReg[h.registry] == nil {
+			workloadsByReg[h.registry] = make(map[string]bool)
+			nsByReg[h.registry] = make(map[string]bool)
+		}
+		workloadsByReg[h.registry][wk] = true
+		nsByReg[h.registry][h.pod.Namespace] = true
+	}
+
+	var degraded []string
+	for reg := range workloadsByReg {
+		if len(workloadsByReg[reg]) >= registryAuthFreezeMinWorkloads &&
+			len(nsByReg[reg]) >= registryAuthFreezeMinNamespaces {
+			degraded = append(degraded, reg)
+		}
+	}
+	slices.Sort(degraded)
+
+	pol.SetRegistryAuthDegraded(degraded, now)
+	for _, reg := range degraded {
+		freezeRep.Flag(registryAuthFreezeGauge, reg, []string{reg})
+	}
+	freezeRep.Close(&p.authFreezeEmitted, registryAuthFreezeGauge.DeleteLabelValues)
+
+	if len(degraded) > 0 {
+		log.Info("WARN: cluster-wide 401/403 registry-auth drain freeze active",
+			"registries", degraded)
+	}
+}
+
+func authPullWorkloadKey(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference) string {
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
+		if ref.Kind == "ReplicaSet" && rsOwners != nil {
+			if owner, ok := rsOwners[pod.Namespace+"/"+ref.Name]; ok && owner.Kind == "Deployment" && owner.Name != "" {
+				return pod.Namespace + "/Deployment/" + owner.Name
+			}
+		}
+		return pod.Namespace + "/" + ref.Kind + "/" + ref.Name
+	}
+	return pod.Namespace + "/Pod/" + pod.Name
+}

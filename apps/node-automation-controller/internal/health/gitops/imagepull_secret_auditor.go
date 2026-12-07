@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	json "encoding/json/v2"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,6 +61,11 @@ type imagePullSecretAuditorCheck struct {
 
 	publicPrefixes    []string
 	publicPrefixesSet bool
+
+	liveProbeEnabled  bool
+	allowPrivateHosts privateHostAllowlist
+	liveProbeCache    map[string]cachedLiveProbeResult
+	refresherHeals    state.CooldownSet
 }
 
 type cachedPullSecret struct {
@@ -72,10 +78,14 @@ type cachedPullSecret struct {
 // emitted ledgers are zero-value usable.
 func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
 	prefixes := parsePublicImagePrefixes(envx.LookupString(envImagePullPublicPrefixes, defaultImagePullPublicPrefixes))
+	liveEnabled := envx.Gate(envImagePullLiveProbeEnabled, false)
+	allowPrivate := parseAllowPrivateHosts(envx.LookupString(envImagePullProbeAllowPrivateHosts, ""))
 	return &imagePullSecretAuditorCheck{
 		Deps:              d,
 		publicPrefixes:    prefixes,
 		publicPrefixesSet: true,
+		liveProbeEnabled:  liveEnabled,
+		allowPrivateHosts: allowPrivate,
 		cadence: probefw.HeavyCadence{
 			Cycles:     probefw.HeavyScanCycles,
 			StaggerKey: CheckNameImagePullSecretAuditor,
@@ -127,14 +137,17 @@ type pullSecretRef struct {
 	ns, name string
 }
 
+type dockerAuthEntry struct {
+	Username      string `json:"username,case:ignore"`
+	Auth          string `json:"auth,case:ignore"`
+	IdentityToken string `json:"identitytoken,case:ignore"`
+	Password      string `json:"password,case:ignore"`
+}
+
 // dockerConfig mirrors the .dockerconfigjson document — only the
 // fields the audit reads.
 type dockerConfig struct {
-	Auths map[string]struct {
-		Auth          string `json:"auth,case:ignore"`
-		IdentityToken string `json:"identitytoken,case:ignore"`
-		Password      string `json:"password,case:ignore"`
-	} `json:"auths,case:ignore"`
+	Auths map[string]dockerAuthEntry `json:"auths,case:ignore"`
 }
 
 // Run enumerates every pull secret in use — pod
@@ -151,6 +164,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.eventCooldown.PruneExpired(now, imagePullMissingSecretEventCooldown)
+	p.refresherHeals.PruneExpired(now, imagePullRefresherCooldown)
 	if p.cadence.Cycles == 0 && p.cadence.Interval == 0 {
 		p.cadence.Cycles = probefw.HeavyScanCycles
 	}
@@ -187,6 +201,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		var rep probefw.SweepReport
+		liveProbeKeys := make(map[string]bool)
 		for ref := range census.refs {
 			meta, ok := metaByRef[ref]
 			if !ok {
@@ -240,6 +255,15 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 			reasons := auditPullSecret(sec, now)
+			if p.liveProbeEnabled && !slices.Contains(reasons, "malformed_json") {
+				for _, lr := range p.probeSecretRegistries(ctx, log, sec, now, liveProbeKeys) {
+					if !slices.Contains(reasons, lr) {
+						reasons = append(reasons, lr)
+					}
+				}
+				slices.Sort(reasons)
+			}
+			p.maybeTriggerRefresherCronJob(ctx, log, &rep, sec, reasons, now)
 			if len(reasons) == 0 {
 				continue
 			}
@@ -249,6 +273,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 				[]string{ref.ns, ref.name, reason},
 				fmt.Sprintf("%s/%s(%s)", ref.ns, ref.name, reason))
 		}
+		p.pruneLiveProbeCache(liveProbeKeys, now)
 
 		var missingRep probefw.SweepReport
 		p.auditMissingPullSecrets(ctx, em, census, &rep, &missingRep)

@@ -54,6 +54,9 @@ type Policy struct {
 	escalation           atomic.Pointer[escalationClient]
 	escalationDropHook   atomic.Pointer[func(reason string)]
 	escalationNodeReader atomic.Pointer[EscalationNodeReader]
+
+	registryFreezeMu sync.Mutex
+	registryFreeze   atomic.Pointer[registryFreezeState]
 }
 
 var defaultPolicy Policy
