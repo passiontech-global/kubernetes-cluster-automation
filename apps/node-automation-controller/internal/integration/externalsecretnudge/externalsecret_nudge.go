@@ -50,6 +50,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -176,11 +177,16 @@ type externalSecretNudge struct {
 	syncDegradedSince state.FirstSeenLedger
 	// passStores holds per-pass SecretStore/ClusterSecretStore metadata
 	// and status 429 markers for ratelimit_guard.go; cleared after nudge().
-	passStores            map[string]esoStoreInfo
-	storeRateLimitEmitted state.GaugeLedger[string]
-	shortRefreshEmitted   state.GaugeLedger[string]
-	storeRateLimitEvents  state.CooldownSet
-	shortRefreshEvents    state.CooldownSet
+	passStores             map[string]esoStoreInfo
+	storeRateLimitEmitted  state.GaugeLedger[string]
+	shortRefreshEmitted    state.GaugeLedger[string]
+	storeRateLimitEvents   state.CooldownSet
+	shortRefreshEvents     state.CooldownSet
+	controllerHealDisabled bool
+	controllerHeals        state.CooldownSet
+	deletionRiskEmitted    state.GaugeLedger[esoDeletionRiskKey]
+	staleRefreshEmitted    state.GaugeLedger[string]
+	hardeningEvents        state.CooldownSet
 }
 
 // secretRead is one memoized Secrets().Get result — errors included
@@ -196,16 +202,19 @@ type secretRead struct {
 // gate (opt-in: only "true" registers), resolved by setupModules into
 // Deps.Disabled — clusters without ESO never run the sweep at all.
 func Setup(d shared.Deps) error {
-	return shared.SetupNoConfig(d, func() error {
+	return shared.SetupWithConfig(d, func() bool {
+		return envx.Gate("EXTERNALSECRET_CONTROLLER_TOKEN_HEAL_ENABLED", true)
+	}, func(tokenHealEnabled bool) error {
 		n := &externalSecretNudge{
-			verdict:    d.Maintenance,
-			cs:         d.CS,
-			dyn:        d.Dyn,
-			meta:       d.Meta,
-			census:     d.Census,
-			queue:      d.Name,
-			now:        shared.SystemClock,
-			storeReady: map[string]bool{},
+			verdict:                d.Maintenance,
+			cs:                     d.CS,
+			dyn:                    d.Dyn,
+			meta:                   d.Meta,
+			census:                 d.Census,
+			queue:                  d.Name,
+			now:                    shared.SystemClock,
+			storeReady:             map[string]bool{},
+			controllerHealDisabled: !tokenHealEnabled,
 		}
 		return shared.AddPeriodic(d.Mgr, n.queue, esNudgeInterval, n.run)
 	})
@@ -231,6 +240,11 @@ func (n *externalSecretNudge) resetESOState() {
 	n.storeRateLimitEmitted.Prune(metrics.ESOStoreRateLimited.DeleteLabelValues)
 	n.shortRefreshEmitted.Begin()
 	n.shortRefreshEmitted.Prune(metrics.ESOShortRefreshInterval.DeleteLabelValues)
+	n.deletionRiskEmitted.Begin()
+	n.deletionRiskEmitted.Prune(ESOStoreDeletionPolicyRisk.DeleteLabelValues)
+	n.staleRefreshEmitted.Begin()
+	n.staleRefreshEmitted.Prune(esoStaleRefreshGauge.DeleteLabelValues)
+	n.controllerHeals.Prune(func(string, time.Time) bool { return false })
 }
 
 func (n *externalSecretNudge) run(ctx context.Context) error {
@@ -290,6 +304,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 			statusRateLimited: rtl,
 			statusReason:      rtlMsg,
 			isOnePassword:     storeIsOnePassword(s),
+			expiredToken:      storeConditionExpiredToken(s),
 		}
 	}
 	track := func(kind, ns, name string, isReady bool) {

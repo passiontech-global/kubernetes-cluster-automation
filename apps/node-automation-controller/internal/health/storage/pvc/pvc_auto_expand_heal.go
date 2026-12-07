@@ -36,6 +36,11 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 	if !ok {
 		return
 	}
+	poolGate := c.queryStoragePoolHeadroom(ctx, log)
+	if poolGate.degraded {
+		log.Info("VETO: pvc-auto-expand storage-pool headroom check degraded — skipping expansions")
+		return
+	}
 
 	slices.SortFunc(candidates, func(a, b *corev1.PersistentVolumeClaim) int {
 		if d := cmp.Compare(a.Namespace, b.Namespace); d != 0 {
@@ -61,6 +66,12 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 		if !pvcStorageClassExpandable(pvc, scMap, defaultSC) {
 			log.V(1).Info("skip pvc-auto-expand: StorageClass does not allow expansion", "pvc", key)
+			continue
+		}
+		if vetoed, poolMsg := poolGate.vetoForPVC(pvc, scMap, defaultSC); vetoed {
+			log.Info("VETO: pvc-auto-expand backing storage-pool free ratio <20%", "pvc", key, "pool", poolMsg)
+			c.emitPausedEvent(ctx, log, pvc, pvcPoolHeadroomVetoReason,
+				fmt.Sprintf("PVC %s auto-expansion vetoed: backing storage pool headroom <20%% (%s)", key, poolMsg), now)
 			continue
 		}
 
@@ -359,14 +370,16 @@ func pvcMaxAllowedQuantity(
 	pvc *corev1.PersistentVolumeClaim,
 	baseline resource.Quantity,
 ) (resource.Quantity, bool) {
-	if raw := strings.TrimSpace(kube.EffectiveAnno(ctx, pvc, annoPVCAutoExpandMax)); raw != "" {
-		q, err := resource.ParseQuantity(raw)
-		if err != nil || q.Value() <= 0 {
-			log.Info("WARN: invalid pvc-auto-expand-max annotation — skipping expansion",
-				"pvc", pvc.Namespace+"/"+pvc.Name, "value", raw)
-			return resource.Quantity{}, false
+	for _, annoKey := range []string{annoPVCAutoExpandMaxSize, annoPVCAutoExpandMax} {
+		if raw := strings.TrimSpace(kube.EffectiveAnno(ctx, pvc, annoKey)); raw != "" {
+			q, err := resource.ParseQuantity(raw)
+			if err != nil || q.Value() <= 0 {
+				log.Info("WARN: invalid pvc-auto-expand max annotation — skipping expansion",
+					"pvc", pvc.Namespace+"/"+pvc.Name, "annotation", annoKey, "value", raw)
+				return resource.Quantity{}, false
+			}
+			return q, true
 		}
-		return q, true
 	}
 	bVal := baseline.Value()
 	if bVal <= 0 {
@@ -404,4 +417,131 @@ func computeExpandedStorage(cur, maxQty resource.Quantity) resource.Quantity {
 		roundedBytes = maxQty.Value()
 	}
 	return *resource.NewQuantity(roundedBytes, resource.BinarySI)
+}
+
+type storagePoolHeadroomGate struct {
+	degraded      bool
+	lowByPool     map[string]float64
+	cephLowMsg    string
+	openebsLowMsg string
+	anyLowMsg     string
+}
+
+func (c *pvcAutoExpandCheck) queryStoragePoolHeadroom(ctx context.Context, log logr.Logger) storagePoolHeadroomGate {
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "pool_headroom", Query: pvcPoolHeadroomQuery},
+		},
+	})
+	if sw.Degraded() {
+		log.V(1).Info("pvc-auto-expand pool headroom query degraded", "error", sw.Err)
+		return storagePoolHeadroomGate{degraded: true}
+	}
+	if sw.Skipped() {
+		return storagePoolHeadroomGate{}
+	}
+	gate := storagePoolHeadroomGate{lowByPool: make(map[string]float64)}
+	for _, s := range sw.At(0).Samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 || s.Value >= pvcPoolMinFreeRatio {
+			continue
+		}
+		poolName := s.Label("pool", "ceph_pool", "storage_pool", "pool_name", "openebs_pool", "pool_id")
+		// Ignore PVC-level metrics (e.g. space mocks without any pool label).
+		if poolName == "" && s.Label("persistentvolumeclaim", "pvc") != "" {
+			continue
+		}
+		if poolName != "" {
+			key := strings.ToLower(poolName)
+			if prev, ok := gate.lowByPool[key]; !ok || s.Value < prev {
+				gate.lowByPool[key] = s.Value
+			}
+		}
+		label := poolName
+		if label == "" {
+			label = "storage-pool"
+		}
+		msg := fmt.Sprintf("%s free=%.1f%%", label, s.Value*100)
+		metricName := strings.ToLower(s.Label("__name__"))
+		switch {
+		case s.Label("ceph_pool") != "" || strings.Contains(metricName, "ceph") || strings.Contains(strings.ToLower(poolName), "ceph") || s.Label("pool") != "":
+			if gate.cephLowMsg == "" {
+				gate.cephLowMsg = msg
+			}
+		case s.Label("openebs_pool") != "" || strings.Contains(metricName, "openebs") || strings.Contains(strings.ToLower(poolName), "openebs"):
+			if gate.openebsLowMsg == "" {
+				gate.openebsLowMsg = msg
+			}
+		default:
+			if gate.anyLowMsg == "" {
+				gate.anyLowMsg = msg
+			}
+		}
+	}
+	return gate
+}
+
+func (g storagePoolHeadroomGate) vetoForPVC(
+	pvc *corev1.PersistentVolumeClaim,
+	scMap map[string]*storagev1.StorageClass,
+	defaultSC *storagev1.StorageClass,
+) (bool, string) {
+	if g.degraded {
+		return true, "prometheus degraded"
+	}
+	if len(g.lowByPool) == 0 && g.cephLowMsg == "" && g.openebsLowMsg == "" && g.anyLowMsg == "" {
+		return false, ""
+	}
+	sc := pvcStorageClassFor(pvc, scMap, defaultSC)
+	if sc != nil {
+		for _, paramKey := range []string{"pool", "poolName", "StoragePool", "storagePool", "dataPool"} {
+			if pName := strings.ToLower(strings.TrimSpace(sc.Parameters[paramKey])); pName != "" {
+				if ratio, ok := g.lowByPool[pName]; ok {
+					return true, fmt.Sprintf("%s free=%.1f%%", pName, ratio*100)
+				}
+				if len(g.lowByPool) > 0 {
+					return false, ""
+				}
+			}
+		}
+		prov := strings.ToLower(sc.Provisioner)
+		if (strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd")) && g.cephLowMsg != "" {
+			return true, g.cephLowMsg
+		}
+		if (strings.Contains(prov, "openebs") || strings.Contains(prov, "mayastor")) && g.openebsLowMsg != "" {
+			return true, g.openebsLowMsg
+		}
+		if strings.Contains(prov, "openebs") || strings.Contains(prov, "mayastor") || strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd") {
+			if g.anyLowMsg != "" {
+				return true, g.anyLowMsg
+			}
+			return false, ""
+		}
+	}
+	if g.anyLowMsg != "" {
+		return true, g.anyLowMsg
+	}
+	if g.cephLowMsg != "" {
+		return true, g.cephLowMsg
+	}
+	if g.openebsLowMsg != "" {
+		return true, g.openebsLowMsg
+	}
+	return false, ""
+}
+
+func pvcStorageClassFor(
+	pvc *corev1.PersistentVolumeClaim,
+	scMap map[string]*storagev1.StorageClass,
+	defaultSC *storagev1.StorageClass,
+) *storagev1.StorageClass {
+	if pvc == nil {
+		return nil
+	}
+	if pvc.Spec.StorageClassName == nil {
+		return defaultSC
+	}
+	if *pvc.Spec.StorageClassName == "" {
+		return nil
+	}
+	return scMap[*pvc.Spec.StorageClassName]
 }

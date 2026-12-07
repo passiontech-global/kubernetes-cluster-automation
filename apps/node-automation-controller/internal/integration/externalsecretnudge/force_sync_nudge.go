@@ -132,6 +132,10 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 	// run BEFORE maybeHealConnect so Connect bounces never amplify a 429 storm (H-17).
 	rateLimitedStores := n.auditRateLimitsAndShortRefresh(ctx, list, now)
 
+	// P12d: guarded external-secrets controller bounce on multi-store
+	// ExpiredTokenException + deletionPolicy: Delete risk + silent refresh staleness.
+	n.auditESOHardening(ctx, list, rateLimitedStores, now)
+
 	// externalsecret-storm-guard — connect auto-heal runs on every census, storm or not:
 	// a 1Password ClusterSecretStore down >=15m is itself a trigger.
 	n.maybeHealConnect(ctx, storm, list, rateLimitedStores, now)

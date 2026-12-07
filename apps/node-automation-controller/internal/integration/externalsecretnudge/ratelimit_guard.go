@@ -44,6 +44,7 @@ type esoStoreInfo struct {
 	statusRateLimited bool
 	statusReason      string
 	isOnePassword     bool
+	expiredToken      bool
 }
 
 func storeIsOnePassword(u *unstructured.Unstructured) bool {

@@ -139,6 +139,12 @@ func (a *veleroBackupAuditor) auditDBBackups(ctx context.Context,
 		if skip {
 			continue
 		}
+		if cfg.primaryGVR == cnpgScheduledBackupGVR {
+			if a.cnpgCoveredClusters == nil {
+				a.cnpgCoveredClusters = map[string]bool{}
+			}
+			a.cnpgCoveredClusters[ns+"/"+cluster] = true
+		}
 		clusterBackups := byCluster[ns+"/"+cluster]
 		infreq := cfg.infrequent != nil && cfg.infrequent(obj)
 		reasons := cfg.reasons(clusterBackups, now)

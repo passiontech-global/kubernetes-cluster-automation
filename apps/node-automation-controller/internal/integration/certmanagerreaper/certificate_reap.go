@@ -249,6 +249,9 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 						"issuance still progressing", "cert", key, "order", o.GetName())
 					return false, nil
 				}
+				if !r.acmePreCheckOrder(ctx, log, cert, o, chals.Items) {
+					return false, nil
+				}
 				return true, nil
 			},
 			LogTarget: func(log logr.Logger, o *unstructured.Unstructured) {

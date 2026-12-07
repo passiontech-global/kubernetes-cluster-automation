@@ -402,37 +402,60 @@ func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secre
 	if entry, ok := a.lookupTLSSecretCacheEntry(key, s.UID, s.ResourceVersion); ok {
 		return entry.meta, !entry.invalid
 	}
-	block, _ := pem.Decode(s.Data["tls.crt"])
-	if block == nil {
+	var leafCert *x509.Certificate
+	var earliestNotAfter time.Time
+	rest := s.Data["tls.crt"]
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			if leafCert == nil {
+				log.Error(err, "tls.crt parse failed",
+					"secret", s.Namespace+"/"+s.Name)
+				a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
+				return tlsSecretMeta{}, false
+			}
+			log.V(1).Info("skip: unparseable chain certificate in tls.crt",
+				"secret", s.Namespace+"/"+s.Name, "error", err)
+			continue
+		}
+		if leafCert == nil {
+			leafCert = cert
+			earliestNotAfter = cert.NotAfter
+		} else if cert.NotAfter.Before(earliestNotAfter) {
+			earliestNotAfter = cert.NotAfter
+		}
+	}
+	if leafCert == nil {
 		log.Info("skip: tls secret carries no decodable tls.crt PEM",
 			"secret", s.Namespace+"/"+s.Name)
 		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		log.Error(err, "tls.crt parse failed",
-			"secret", s.Namespace+"/"+s.Name)
-		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
-		return tlsSecretMeta{}, false
-	}
-	if cert.SerialNumber == nil {
+	if leafCert.SerialNumber == nil {
 		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
 	dnsName := ""
-	if len(cert.DNSNames) > 0 {
-		dnsName = cert.DNSNames[0]
+	if len(leafCert.DNSNames) > 0 {
+		dnsName = leafCert.DNSNames[0]
 	}
 	meta := tlsSecretMeta{
 		name:         s.Name,
-		serialHex:    cert.SerialNumber.Text(16),
-		notAfter:     cert.NotAfter,
+		serialHex:    leafCert.SerialNumber.Text(16),
+		notAfter:     earliestNotAfter,
 		creationTime: s.CreationTimestamp.Time,
 		dnsName:      dnsName,
-		dnsNames:     append([]string(nil), cert.DNSNames...),
-		ipNames:      certIPStrings(cert.IPAddresses),
-		commonName:   cert.Subject.CommonName,
+		dnsNames:     append([]string(nil), leafCert.DNSNames...),
+		ipNames:      certIPStrings(leafCert.IPAddresses),
+		commonName:   leafCert.Subject.CommonName,
 	}
 	a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{meta: meta})
 	return meta, true

@@ -186,6 +186,9 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 				"order", liveOrder.GetName())
 			return false
 		}
+		if !r.acmePreCheckOrder(ctx, log, cert, liveOrder, chals.Items) {
+			return false
+		}
 	}
 	// Same budget as an Order reset — a deleted CR re-issues the
 	// request and draws the same ACME rate limit.

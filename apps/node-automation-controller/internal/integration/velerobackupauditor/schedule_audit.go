@@ -42,6 +42,7 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 	bslCache map[string]bool,
 	log logr.Logger) (bool, int, error) {
 	pausedNow := map[string]bool{}
+	a.veleroCoverages = nil
 	if bslCache == nil {
 		bslCache = map[string]bool{}
 	}
@@ -59,6 +60,9 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 				// unpause means a re-pause restarts the clock, and the UID in
 				// the key keeps a delete+recreate from inheriting pause time.
 				isPaused, _ := k8smeta.NestedBool(s.Object, "spec", "paused")
+				if !isPaused {
+					a.veleroCoverages = append(a.veleroCoverages, extractVeleroScheduleCoverage(s))
+				}
 				if isPaused {
 					lk := pausedLedgerKey(string(s.GetUID()), ns, name)
 					pausedNow[lk] = true
