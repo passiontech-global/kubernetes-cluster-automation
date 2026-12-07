@@ -819,7 +819,7 @@ func runTier2Tests(t *testing.T, binPath string, sem chan struct{}) {
 			}
 			waitForLog(t, proc, 15*time.Second, "linkerd delete log", "DELETE: linkerd protocol-detection stall")
 			stderrStr := proc.stderr.String()
-			idxSkip := strings.Index(stderrStr, "SKIP: rollout wedge nudge — Flux Heal-Revert Loop")
+			idxSkip := strings.Index(stderrStr, "SKIP: workload patch — Flux Heal-Revert Loop")
 			idxDel := strings.Index(stderrStr, "DELETE: linkerd protocol-detection stall")
 			if idxSkip < 0 || idxDel < 0 || idxSkip > idxDel {
 				t.Errorf("expected deployment-rollout-wedge FluxPatchGate denial (idx=%d) before linkerd delete (idx=%d) in same sweep:\n%s",
