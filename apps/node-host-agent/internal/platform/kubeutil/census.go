@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 const (
@@ -367,6 +368,26 @@ type ClusterCensus struct {
 	pods   *censusStore[CensusPod]
 	nodes  *censusStore[CensusNode]
 	slices *censusStore[CensusEndpointSlice]
+
+	pressure *APIPressureTracker
+}
+
+// SetPressureTracker attaches an APIPressureTracker so reflector backoff waits
+// stretch 2x while Kubernetes API stress is detected. Safe before Start.
+func (c *ClusterCensus) SetPressureTracker(p *APIPressureTracker) {
+	if c == nil {
+		return
+	}
+	c.ctxMu.Lock()
+	c.pressure = p
+	c.ctxMu.Unlock()
+}
+
+func (c *ClusterCensus) pressureTracker() *APIPressureTracker {
+	c.ctxMu.Lock()
+	p := c.pressure
+	c.ctxMu.Unlock()
+	return p
 }
 
 // NewClusterCensus creates a shared minimal-projection ClusterCensus backed by cs.
@@ -411,7 +432,7 @@ func (c *ClusterCensus) runCtx() context.Context {
 func (c *ClusterCensus) ensurePodsStarted() {
 	c.podsOnce.Do(func() {
 		dctx := c.runCtx()
-		go runReflector(dctx, c.pods, c.listPods,
+		go runReflectorPressureWith(dctx, c.pods, c.listPods,
 			func(ctx context.Context, rv string) (watch.Interface, error) {
 				return c.cs.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
 					ResourceVersion:     rv,
@@ -425,14 +446,14 @@ func (c *ClusterCensus) ensurePodsStarted() {
 				}
 				k, v := projectPod(p)
 				return k, v, true
-			})
+			}, sleepCtx, c.now, c.pressureTracker())
 	})
 }
 
 func (c *ClusterCensus) ensureNodesStarted() {
 	c.nodesOnce.Do(func() {
 		dctx := c.runCtx()
-		go runReflector(dctx, c.nodes, c.listNodes,
+		go runReflectorPressureWith(dctx, c.nodes, c.listNodes,
 			func(ctx context.Context, rv string) (watch.Interface, error) {
 				return c.cs.CoreV1().Nodes().Watch(ctx, metav1.ListOptions{
 					ResourceVersion:     rv,
@@ -446,14 +467,14 @@ func (c *ClusterCensus) ensureNodesStarted() {
 				}
 				k, v := projectNode(n)
 				return k, v, true
-			})
+			}, sleepCtx, c.now, c.pressureTracker())
 	})
 }
 
 func (c *ClusterCensus) ensureSlicesStarted() {
 	c.slicesOnce.Do(func() {
 		dctx := c.runCtx()
-		go runReflector(dctx, c.slices, c.listSlices,
+		go runReflectorPressureWith(dctx, c.slices, c.listSlices,
 			func(ctx context.Context, rv string) (watch.Interface, error) {
 				return c.cs.DiscoveryV1().EndpointSlices("").Watch(ctx, metav1.ListOptions{
 					ResourceVersion:     rv,
@@ -467,7 +488,7 @@ func (c *ClusterCensus) ensureSlicesStarted() {
 				}
 				k, v := projectEndpointSlice(sl)
 				return k, v, true
-			})
+			}, sleepCtx, c.now, c.pressureTracker())
 	})
 }
 
@@ -540,16 +561,6 @@ func (c *ClusterCensus) listSlices(ctx context.Context) (map[string]CensusEndpoi
 	return out, rv, nil
 }
 
-func runReflector[T any](
-	ctx context.Context,
-	store *censusStore[T],
-	listFn func(context.Context) (map[string]T, string, error),
-	watchFn func(context.Context, string) (watch.Interface, error),
-	projectFn func(runtime.Object) (string, T, bool),
-) {
-	runReflectorWith(ctx, store, listFn, watchFn, projectFn, sleepCtx, time.Now)
-}
-
 func runReflectorWith[T any](
 	ctx context.Context,
 	store *censusStore[T],
@@ -559,6 +570,25 @@ func runReflectorWith[T any](
 	sleepFn func(context.Context, time.Duration) bool,
 	nowFn func() time.Time,
 ) {
+	runReflectorPressureWith(ctx, store, listFn, watchFn, projectFn, sleepFn, nowFn, nil)
+}
+
+func runReflectorPressureWith[T any](
+	ctx context.Context,
+	store *censusStore[T],
+	listFn func(context.Context) (map[string]T, string, error),
+	watchFn func(context.Context, string) (watch.Interface, error),
+	projectFn func(runtime.Object) (string, T, bool),
+	sleepFn func(context.Context, time.Duration) bool,
+	nowFn func() time.Time,
+	pressure *APIPressureTracker,
+) {
+	scaleWait := func(d time.Duration) time.Duration {
+		if pressure != nil && pressure.UnderPressure(nowFn()) {
+			return d * 2
+		}
+		return d
+	}
 	retryWait := censusMinRetryWait
 	backoffActive := false
 	shortCleanCloses := 0
@@ -581,7 +611,7 @@ func runReflectorWith[T any](
 				}
 				continue
 			}
-			if !sleepFn(ctx, retryWait) {
+			if !sleepFn(ctx, scaleWait(retryWait)) {
 				return
 			}
 			retryWait = min(retryWait*2, censusMaxRetryWait)
@@ -608,7 +638,7 @@ func runReflectorWith[T any](
 				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 					break
 				}
-				if !sleepFn(ctx, retryWait) {
+				if !sleepFn(ctx, scaleWait(retryWait)) {
 					return
 				}
 				retryWait = min(retryWait*2, censusMaxRetryWait)
@@ -636,7 +666,7 @@ func runReflectorWith[T any](
 					shortCleanCloses = 0
 					relist = true
 				}
-				if !sleepFn(ctx, wait) {
+				if !sleepFn(ctx, scaleWait(wait)) {
 					return
 				}
 				if relist {
@@ -648,7 +678,7 @@ func runReflectorWith[T any](
 			backoffActive = false
 			retryWait = censusMinRetryWait
 			if elapsed < censusMinRetryWait {
-				if !sleepFn(ctx, censusMinRetryWait) {
+				if !sleepFn(ctx, scaleWait(censusMinRetryWait)) {
 					return
 				}
 			}
@@ -721,14 +751,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
+	return timex.Sleep(ctx, d) == nil
 }
 
 // Pods returns the projected Pod snapshot and true when synced and healthy.

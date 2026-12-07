@@ -74,6 +74,7 @@ type wiring struct {
 	censusMu        sync.Mutex
 	census          *kubeutil.ClusterCensus
 	censusStartOnce sync.Once
+	apiPressure     *kubeutil.APIPressureTracker
 	daemonCtxMu     sync.Mutex
 	daemonCtx       context.Context
 
@@ -310,6 +311,7 @@ func (w *wiring) censusOnce(cs kubernetes.Interface) *kubeutil.ClusterCensus {
 	defer w.censusMu.Unlock()
 	if w.census == nil {
 		w.census = kubeutil.NewClusterCensus(cs, w.Clock.Now)
+		w.census.SetPressureTracker(w.apiPressure)
 	}
 	return w.census
 }
@@ -344,7 +346,7 @@ func (w *wiring) descriptors() []Descriptor {
 			Needs:   Needs{Kube: true},
 			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
 				return std(w, sweeper.EnvDeps{Deps: w.Deps, Client: cs,
-					Coord: w.coordOnce(cs)},
+					Coord: w.coordOnce(cs), Pressure: w.apiPressure},
 					sweeper.ConfigFromEnv, sweeper.New)
 			},
 		},

@@ -48,6 +48,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -63,13 +64,17 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
-var version = "dev"
+var (
+	version           = "dev"
+	sharedAPIPressure = kubeutil.NewDefaultAPIPressureTracker()
+)
 
 // kubeClient builds the in-cluster clientset (SA token), falling back
 // to $KUBECONFIG for out-of-cluster runs. A var (not a plain func) so
@@ -105,6 +110,13 @@ var kubeClient = func() (kubernetes.Interface, error) {
 	cfg.Burst = 40
 	cfg.AcceptContentTypes = "application/vnd.kubernetes.protobuf,application/json"
 	cfg.ContentType = "application/vnd.kubernetes.protobuf"
+	prevWrap := cfg.WrapTransport
+	cfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+		if prevWrap != nil {
+			rt = prevWrap(rt)
+		}
+		return sharedAPIPressure.WrapTransport(rt)
+	}
 	return kubernetes.NewForConfig(cfg)
 }
 
@@ -241,11 +253,12 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 	}
 
 	w := &wiring{
-		reg:        reg,
-		csOnce:     csOnce,
-		Deps:       hc,
-		standalone: standalone,
-		defKube:    defKube,
+		reg:         reg,
+		csOnce:      csOnce,
+		Deps:        hc,
+		standalone:  standalone,
+		defKube:     defKube,
+		apiPressure: sharedAPIPressure,
 
 		resolved: map[string]bool{},
 		built:    map[string]bool{},

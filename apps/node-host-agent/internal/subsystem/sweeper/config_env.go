@@ -5,6 +5,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -22,7 +23,8 @@ type EnvDeps struct {
 	// Coord is the optional L1↔L3 nodecoord handle — the caller
 	// (cmd/agent) builds it via nodecoord.NewKube; nil leaves the
 	// maintenance hold disabled.
-	Coord *nodecoord.Coord
+	Coord    *nodecoord.Coord
+	Pressure *kubeutil.APIPressureTracker
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob the orphan-dir
@@ -33,9 +35,10 @@ type EnvDeps struct {
 // the caller.
 func ConfigFromEnv(d EnvDeps) Config {
 	cfg := Config{
-		Base:   subframe.FromDeps(d.Deps),
-		Client: d.Client,
-		Coord:  d.Coord,
+		Base:     subframe.FromDeps(d.Deps),
+		Client:   d.Client,
+		Coord:    d.Coord,
+		Pressure: d.Pressure,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{
