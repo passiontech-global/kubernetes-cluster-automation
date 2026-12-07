@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -212,20 +212,5 @@ func chainMatchesKeyIDs(chain []*x509.Certificate) bool {
 // parseCertificatePEMs decodes every CERTIFICATE PEM block in the
 // bundle into parsed certs — unparseable blocks are skipped.
 func parseCertificatePEMs(bundle []byte) []*x509.Certificate {
-	var out []*x509.Certificate
-	rest := bundle
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-			out = append(out, cert)
-		}
-	}
-	return out
+	return certx.ParsePEMChain(bundle).Certs
 }

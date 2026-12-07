@@ -76,7 +76,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -282,22 +281,21 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	// the same evidence every other deferring module records. A nil
 	// dyn client or a real API failure still errors the reconcile
 	// (fail closed) and is sticky for the TTL window.
-	held, why, err := r.maintVerdict.Active(ctx, r.cs, r.dyn, now)
+	sc, err := r.maintVerdict.Scope(ctx, r.cs, r.dyn, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	// If nodeStormSignals just observed zero actively-cordoned nodes on the
 	// watch-fresh node list, do not let a stale 1m-cached cordon verdict from
 	// the shared maintenance memo mask an immediate uncordon recovery (L14).
-	if len(ev.cordoned) == 0 && held &&
-		strings.HasPrefix(why, "node ") && strings.HasSuffix(why, " actively cordoned") {
-		held, why, err = (&maintenance.Verdict{NodeReader: r.nodeReader}).Active(ctx, r.cs, r.dyn, now)
+	if len(ev.cordoned) == 0 && sc.Held && sc.Signal == maintenance.SignalNodeCordon {
+		sc, err = (&maintenance.Verdict{NodeReader: r.nodeReader}).Scope(ctx, r.cs, r.dyn, now)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if held {
-		ev.maintenance = []string{why}
+	if sc.Held {
+		ev.maintenance = []string{sc.Why}
 	}
 
 	// Skip cluster-wide Event + Pod scans when node/maintenance signals already

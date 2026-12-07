@@ -953,3 +953,52 @@ func TestStampMaintenanceTargetsDegradedCleansExpiredOwnedStampButKeepsActive(t 
 		t.Fatalf("manual stamp touched: %q", gotManual.Annotations["passiontech.dev/cluster-maintenance-until"])
 	}
 }
+
+func TestVerdictScopeSignalKind(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx := t.Context()
+
+	// Clear cluster -> SignalNone.
+	csClear := fake.NewSimpleClientset(stampTestNode("w1", 0, ""))
+	var v0 Verdict
+	sc0, err := v0.Scope(ctx, csClear, maintenanceDynFake(), now)
+	if err != nil || sc0.Held || sc0.Signal != SignalNone {
+		t.Fatalf("clear cluster got (%+v, %v), want SignalNone", sc0, err)
+	}
+
+	// Cordoned node -> SignalNodeCordon.
+	csCordon := fake.NewSimpleClientset(stampTestNode("w1", time.Minute, ""))
+	var v1 Verdict
+	sc1, err := v1.Scope(ctx, csCordon, maintenanceDynFake(), now)
+	if err != nil || !sc1.Held || sc1.Signal != SignalNodeCordon {
+		t.Fatalf("cordoned cluster got (%+v, %v), want SignalNodeCordon", sc1, err)
+	}
+
+	// Kured lock -> SignalKuredLock.
+	kuredDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   kuredDaemonSetNS,
+			Name:        kuredDaemonSetName,
+			Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":"w1"}`},
+		},
+	}
+	csKured := fake.NewSimpleClientset(stampTestNode("w1", 0, ""), kuredDS)
+	var v2 Verdict
+	sc2, err := v2.Scope(ctx, csKured, maintenanceDynFake(), now)
+	if err != nil || !sc2.Held || sc2.Signal != SignalKuredLock {
+		t.Fatalf("kured lock got (%+v, %v), want SignalKuredLock", sc2, err)
+	}
+
+	// Autopilot Plan -> SignalAutopilotPlan.
+	plan := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "autopilot.k0sproject.io/v1beta2",
+		"kind":       "Plan",
+		"metadata":   map[string]any{"name": "autopilot"},
+		"status":     map[string]any{"state": "ApplyingUpdate"},
+	}}
+	var v3 Verdict
+	sc3, err := v3.Scope(ctx, csClear, maintenanceDynFake(plan), now)
+	if err != nil || !sc3.Held || sc3.Signal != SignalAutopilotPlan {
+		t.Fatalf("autopilot plan got (%+v, %v), want SignalAutopilotPlan", sc3, err)
+	}
+}

@@ -36,8 +36,6 @@ package certdriftauditor
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"strings"
 	"time"
@@ -49,6 +47,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -415,27 +414,8 @@ func splitNSName(ref string) (ns, name string, ok bool) {
 // dead as its first-to-expire cert for alerting purposes. ok=false
 // when nothing parses.
 func earliestCertExpiryDays(bundle []byte, now time.Time) (float64, bool) {
-	var earliest *time.Time
-	rest := bundle
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		t := cert.NotAfter
-		if earliest == nil || t.Before(*earliest) {
-			earliest = &t
-		}
-	}
-	if earliest == nil {
+	earliest, ok := certx.EarliestPEMNotAfter(bundle)
+	if !ok {
 		return 0, false
 	}
 	return earliest.Sub(now).Hours() / 24, true

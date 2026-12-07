@@ -454,3 +454,70 @@ func TestEmitEventDefaultsEmptyName(t *testing.T) {
 		t.Fatalf("sanitized name %q is invalid DNS-1123", nsEvs.Items[0].Name)
 	}
 }
+
+func TestCompactedEventCounters(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	win := 10 * time.Minute
+
+	if got := CompactedEventCount(nil); got != 0 {
+		t.Fatalf("CompactedEventCount(nil) = %d, want 0", got)
+	}
+	if got := EventCountInWindow(nil, win, now); got != 0 {
+		t.Fatalf("EventCountInWindow(nil) = %d, want 0", got)
+	}
+
+	// Legacy Event.Count inside window -> full count.
+	legacyIn := &corev1.Event{
+		Count:          7,
+		FirstTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+	}
+	if got := CompactedEventCount(legacyIn); got != 7 {
+		t.Fatalf("CompactedEventCount(legacyIn) = %d, want 7", got)
+	}
+	if got := EventCountInWindow(legacyIn, win, now); got != 7 {
+		t.Fatalf("EventCountInWindow(legacyIn) = %d, want 7", got)
+	}
+
+	// Legacy Event.Count older than window -> returns 1.
+	legacyOld := &corev1.Event{
+		Count:          50,
+		FirstTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+	}
+	if got := EventCountInWindow(legacyOld, win, now); got != 1 {
+		t.Fatalf("EventCountInWindow(legacyOld) = %d, want 1", got)
+	}
+
+	// events.k8s.io Series.Count inside window -> full Series.Count.
+	seriesIn := &corev1.Event{
+		Count:     1,
+		EventTime: metav1.NewMicroTime(now.Add(-4 * time.Minute)),
+		Series: &corev1.EventSeries{
+			Count:            9,
+			LastObservedTime: metav1.NewMicroTime(now.Add(-1 * time.Minute)),
+		},
+	}
+	if got := CompactedEventCount(seriesIn); got != 9 {
+		t.Fatalf("CompactedEventCount(seriesIn) = %d, want 9", got)
+	}
+	if got := EventCountInWindow(seriesIn, win, now); got != 9 {
+		t.Fatalf("EventCountInWindow(seriesIn) = %d, want 9", got)
+	}
+
+	// Series.Count with CreationTimestamp fallback inside window.
+	seriesFallback := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Minute))},
+		Series:     &corev1.EventSeries{Count: 4, LastObservedTime: metav1.NewMicroTime(now.Add(-30 * time.Second))},
+	}
+	if got := EventCountInWindow(seriesFallback, win, now); got != 4 {
+		t.Fatalf("EventCountInWindow(seriesFallback) = %d, want 4", got)
+	}
+
+	// Proportional proration across a 20m span when window is 10m.
+	prorated := &corev1.Event{
+		EventTime: metav1.NewMicroTime(now.Add(-20 * time.Minute)),
+		Series:    &corev1.EventSeries{Count: 10, LastObservedTime: metav1.NewMicroTime(now)},
+	}
+	if got := ProportionalEventCountInWindow(prorated, now, now, win); got != 5 {
+		t.Fatalf("ProportionalEventCountInWindow = %d, want 5", got)
+	}
+}

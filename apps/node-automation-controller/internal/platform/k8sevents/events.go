@@ -74,6 +74,78 @@ func EventTime(e *corev1.Event) time.Time {
 	return e.CreationTimestamp.Time
 }
 
+// CompactedEventCount returns the effective occurrence count carried by e,
+// honoring both legacy corev1.Event.Count and events.k8s.io Series.Count
+// (minimum 1 for a non-nil event, 0 for nil).
+func CompactedEventCount(e *corev1.Event) int {
+	if e == nil {
+		return 0
+	}
+	cnt := max(int(e.Count), 1)
+	if e.Series != nil && int(e.Series.Count) > cnt {
+		cnt = int(e.Series.Count)
+	}
+	return cnt
+}
+
+// EventCountInWindow returns the occurrence count for a compacted Event e
+// inside window of now. Multi-occurrence counts (e.Count > 1 or
+// e.Series.Count > 1) are only credited in full when their start timestamp
+// (FirstTimestamp for legacy events; EventTime with CreationTimestamp fallback
+// for Series events) also falls inside [now-window, now]; long-lived recurring
+// events whose start predates the window return 1 (the latest occurrence).
+func EventCountInWindow(e *corev1.Event, window time.Duration, now time.Time) int {
+	if e == nil {
+		return 0
+	}
+	best := 1
+	if e.Count > 1 && !e.FirstTimestamp.IsZero() {
+		if fd := now.Sub(e.FirstTimestamp.Time); fd >= 0 && fd <= window {
+			best = int(e.Count)
+		}
+	}
+	if e.Series != nil && e.Series.Count > 1 {
+		start := e.EventTime.Time
+		if start.IsZero() {
+			start = e.CreationTimestamp.Time
+		}
+		if !start.IsZero() {
+			if sd := now.Sub(start); sd >= 0 && sd <= window && int(e.Series.Count) > best {
+				best = int(e.Series.Count)
+			}
+		}
+	}
+	return best
+}
+
+// ProportionalEventCountInWindow returns the estimated occurrence count for a
+// compacted Event e inside [now-window, now], linearly prorating cumulative
+// e.Count / e.Series.Count when the event span (first -> last) started before
+// now-window (clamped to >= 1).
+func ProportionalEventCountInWindow(e *corev1.Event, last, now time.Time, window time.Duration) int {
+	count := CompactedEventCount(e)
+	if count <= 1 {
+		return count
+	}
+	first := e.FirstTimestamp.Time
+	if first.IsZero() && !e.EventTime.IsZero() {
+		first = e.EventTime.Time
+	}
+	if first.IsZero() {
+		first = e.CreationTimestamp.Time
+	}
+	if !first.IsZero() && now.Sub(first) > window && last.After(first) {
+		cutoff := now.Add(-window)
+		inWin := last.Sub(cutoff)
+		if inWin <= 0 {
+			return 1
+		}
+		scaled := int(float64(count) * float64(inWin) / float64(last.Sub(first)))
+		return max(scaled, 1)
+	}
+	return count
+}
+
 // CountRecentEvents returns how many corev1.Events with the given
 // reason carry a timestamp inside window of now. The reason rides a
 // field selector so the apiserver does the first cut (reason is a

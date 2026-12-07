@@ -8,8 +8,6 @@ package certdriftauditor
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -21,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -188,22 +187,12 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	log := logf.FromContext(ctx)
 	var serial string
 	for _, key := range linkerdIssuerCertKeys {
-		var serials []string
-		rest := s.Data[key]
-		for len(rest) > 0 {
-			var block *pem.Block
-			block, rest = pem.Decode(rest)
-			if block == nil {
-				break
-			}
-			if block.Type != "CERTIFICATE" {
-				continue
-			}
-			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+		certs := certx.ParsePEMChain(s.Data[key]).Certs
+		if len(certs) > 0 {
+			serials := make([]string, 0, len(certs))
+			for _, cert := range certs {
 				serials = append(serials, cert.SerialNumber.String())
 			}
-		}
-		if len(serials) > 0 {
 			serial = strings.Join(serials, ",")
 			break
 		}

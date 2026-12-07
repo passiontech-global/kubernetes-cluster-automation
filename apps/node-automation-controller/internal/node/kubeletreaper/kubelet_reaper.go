@@ -94,13 +94,6 @@ const (
 	// the old unconditional skip that suppressed the only scenario
 	// the reaper was built to catch.
 	kubeletReaperLeaseFreshGrace = 4 * time.Minute
-	// kubeletReaperLocalRemediationLease is the L1<->L3 protocol's
-	// trust window for the LocalRemediationInProgress heartbeat —
-	// the same 3m heal.localRemediationLease and
-	// nodecoord.LocalRemediationLease carry (duplicated per module
-	// boundary). The agent re-stamps only when it acts, so a frozen
-	// heartbeat means the episode ended or the reporter died.
-	kubeletReaperLocalRemediationLease = 3 * time.Minute
 )
 
 type kubeletReaper struct {

@@ -16,7 +16,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -31,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -402,43 +402,25 @@ func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secre
 	if entry, ok := a.lookupTLSSecretCacheEntry(key, s.UID, s.ResourceVersion); ok {
 		return entry.meta, !entry.invalid
 	}
-	var leafCert *x509.Certificate
-	var earliestNotAfter time.Time
-	rest := s.Data["tls.crt"]
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			if leafCert == nil {
-				log.Error(err, "tls.crt parse failed",
-					"secret", s.Namespace+"/"+s.Name)
-				a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
-				return tlsSecretMeta{}, false
-			}
-			log.V(1).Info("skip: unparseable chain certificate in tls.crt",
-				"secret", s.Namespace+"/"+s.Name, "error", err)
-			continue
-		}
-		if leafCert == nil {
-			leafCert = cert
-			earliestNotAfter = cert.NotAfter
-		} else if cert.NotAfter.Before(earliestNotAfter) {
-			earliestNotAfter = cert.NotAfter
-		}
+	chain := certx.ParsePEMChain(s.Data["tls.crt"])
+	if chain.LeafErr != nil {
+		log.Error(chain.LeafErr, "tls.crt parse failed",
+			"secret", s.Namespace+"/"+s.Name)
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
+		return tlsSecretMeta{}, false
 	}
-	if leafCert == nil {
+	if !chain.HasCert {
 		log.Info("skip: tls secret carries no decodable tls.crt PEM",
 			"secret", s.Namespace+"/"+s.Name)
 		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
+	for _, perr := range chain.ParseErrors {
+		log.V(1).Info("skip: unparseable chain certificate in tls.crt",
+			"secret", s.Namespace+"/"+s.Name, "error", perr)
+	}
+	leafCert := chain.Leaf
+	earliestNotAfter := chain.EarliestNotAfter
 	if leafCert.SerialNumber == nil {
 		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false

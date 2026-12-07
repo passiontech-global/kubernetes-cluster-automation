@@ -172,3 +172,57 @@ func TestLocalRemediationHold(t *testing.T) {
 		}
 	})
 }
+
+func TestNodeInLocalRemediation(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	ctx := t.Context()
+
+	if held, _ := NodeInLocalRemediation(ctx, nil, now); held {
+		t.Fatal("nil node must not report local remediation")
+	}
+
+	annoNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "n-anno",
+			Annotations: map[string]string{
+				nodecond.AnnoLocalRemediationUntil: now.Add(2 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	}
+	if held, sig := NodeInLocalRemediation(ctx, annoNode, now); !held || sig == "" {
+		t.Fatalf("annoNode got (%v, %q), want (true, non-empty)", held, sig)
+	}
+
+	condNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "n-cond"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:              corev1.NodeConditionType(nodecond.CondLocalRemediation),
+				Status:            corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.NewTime(now.Add(-1 * time.Minute)),
+			}},
+		},
+	}
+	if held, sig := NodeInLocalRemediation(ctx, condNode, now); !held || sig == "" {
+		t.Fatalf("condNode got (%v, %q), want (true, non-empty)", held, sig)
+	}
+
+	expiredNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "n-expired",
+			Annotations: map[string]string{
+				nodecond.AnnoLocalRemediationUntil: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:              corev1.NodeConditionType(nodecond.CondLocalRemediation),
+				Status:            corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+			}},
+		},
+	}
+	if held, _ := NodeInLocalRemediation(ctx, expiredNode, now); held {
+		t.Fatal("expired annotation and stale heartbeat must not report local remediation")
+	}
+}

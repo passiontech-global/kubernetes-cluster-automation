@@ -220,7 +220,7 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 func maintenanceStampTargets(ctx context.Context, cs kubernetes.Interface,
 	dyn dynamic.Interface, nodes []corev1.Node, now time.Time) (all bool,
 	names map[string]bool, readErr error) {
-	all, names, _, readErr = maintenanceTargets(ctx, cs, dyn, nodes,
+	all, names, _, _, readErr = maintenanceTargets(ctx, cs, dyn, nodes,
 		now, maintenanceStampCordonMaxAge)
 	return all, names, readErr
 }
@@ -240,7 +240,7 @@ func maintenanceStampTargets(ctx context.Context, cs kubernetes.Interface,
 func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 	dyn dynamic.Interface, nodes []corev1.Node, now time.Time,
 	cordonMaxAge time.Duration) (all bool,
-	names map[string]bool, why string, readErr error) {
+	names map[string]bool, why string, signal SignalKind, readErr error) {
 	names = map[string]bool{}
 	var errs []error
 	var whyCordon, whyKured, whyAutopilot, whyMedik8s string
@@ -331,13 +331,22 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 	}
 	// Canonical a→b→c→d evidence order — the same "first held
 	// signal answers" contract the short-circuit verdict kept.
-	for _, w := range []string{whyCordon, whyKured, whyAutopilot, whyMedik8s} {
-		if w != "" {
-			why = w
+	for _, entry := range []struct {
+		why    string
+		signal SignalKind
+	}{
+		{whyCordon, SignalNodeCordon},
+		{whyKured, SignalKuredLock},
+		{whyAutopilot, SignalAutopilotPlan},
+		{whyMedik8s, SignalMedik8sRemediation},
+	} {
+		if entry.why != "" {
+			why = entry.why
+			signal = entry.signal
 			break
 		}
 	}
-	return all, names, why, errors.Join(errs...)
+	return all, names, why, signal, errors.Join(errs...)
 }
 
 // medik8sTargetNode extracts the node a remediation CR works on:
