@@ -20,10 +20,12 @@ import (
 // promotion.
 type EnvDeps struct {
 	hostctx.Deps
-	Coord    *nodecoord.Coord
-	Client   kubernetes.Interface
-	Census   *kubeutil.ClusterCensus
-	NodeName string
+	Coord        *nodecoord.Coord
+	Client       kubernetes.Interface
+	Census       *kubeutil.ClusterCensus
+	KubeClientFn func() (kubernetes.Interface, error)
+	CensusFn     func(kubernetes.Interface) *kubeutil.ClusterCensus
+	NodeName     string
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob nethealth reads
@@ -36,12 +38,14 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// hostctx already resolved NODE_HOST_AGENT_TEXTFILE_DIR with
 		// the shared hostPath default — the MTU gauge must honor the
 		// same override, not re-derive the dir from HostRoot.
-		TextfileDir: d.TextfileDir,
-		Coord:       d.Coord,
-		Client:      d.Client,
-		Census:      d.Census,
-		NodeName:    d.NodeName,
-		VarsDir:     d.VarsDir,
+		TextfileDir:  d.TextfileDir,
+		Coord:        d.Coord,
+		Client:       d.Client,
+		Census:       d.Census,
+		KubeClientFn: d.KubeClientFn,
+		CensusFn:     d.CensusFn,
+		NodeName:     d.NodeName,
+		VarsDir:      d.VarsDir,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{

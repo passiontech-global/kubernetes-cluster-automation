@@ -1,11 +1,16 @@
 package nethealth
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
@@ -151,5 +156,33 @@ func TestConfigFromEnvStandalonePaths(t *testing.T) {
 	cfg2 := ConfigFromEnv(EnvDeps{HostRoot: "/"})
 	if !cfg2.orphanKubeProxyCleanupEnabled || cfg2.orphanKubeProxyBackupDir != "/tmp/backups" || cfg2.ciliumRuntimeConfig != "/tmp/cilium.json" || !cfg2.NetlinkRouteGuard || !cfg2.NetlinkConntrack {
 		t.Fatalf("env overrides failed: %+v", cfg2)
+	}
+}
+
+func TestNetHealthResolveKubeLazyRecovery(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	var censusBuilt bool
+	attempt := 0
+	cfg := ConfigFromEnv(EnvDeps{
+		KubeClientFn: func() (kubernetes.Interface, error) {
+			attempt++
+			if attempt == 1 {
+				return nil, errors.New("boot timeout")
+			}
+			return cs, nil
+		},
+		CensusFn: func(got kubernetes.Interface) *kubeutil.ClusterCensus {
+			censusBuilt = true
+			return kubeutil.NewClusterCensus(got, nil)
+		},
+	})
+	n := &NetHealth{cfg: cfg}
+	n.resolveKube()
+	if n.cfg.Client != nil || n.cfg.Census != nil || censusBuilt {
+		t.Fatalf("expected nil Client/Census after boot error")
+	}
+	n.resolveKube()
+	if n.cfg.Client != cs || n.cfg.Census == nil || !censusBuilt {
+		t.Fatalf("expected lazy recovery of Client and Census on second attempt")
 	}
 }

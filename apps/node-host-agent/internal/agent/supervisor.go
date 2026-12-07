@@ -95,8 +95,8 @@ func (a *Agent) superviseSubsystem(ctx context.Context, sub Subsystem) {
 	// own beats on exit (cycle.Runner.Run); a genuinely hung loop
 	// — the one case that never exits — still reports stale.
 	sb := &subBeat{}
-	a.beats.Store(name, sb)
-	defer a.beats.Delete(name)
+	a.beats.Store(sb, sb)
+	defer a.beats.Delete(sb)
 	// Restart backoff doubles per early exit (5s → 5m cap) so a
 	// subsystem that returns instantly can't spam a restart + error
 	// log every cycle. The reset to the initial backoff is gated by

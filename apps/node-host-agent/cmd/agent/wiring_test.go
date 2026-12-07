@@ -730,3 +730,41 @@ func TestCensusWiredToOnStart(t *testing.T) {
 	defer cancel()
 	cfg.OnStart(ctx)
 }
+
+func TestNethealthLazyKubeAndCensusRecovery(t *testing.T) {
+	var ok atomic.Bool
+	fk := testutil.FakeKube(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+	calls := stubKubeClient(t, func() (kubernetes.Interface, error) {
+		if !ok.Load() {
+			return nil, errors.New("apiserver transiently down")
+		}
+		return fk, nil
+	})
+	disableAllSubsystems(t)
+	t.Setenv(envnames.EnvEnableNethealth, "true")
+
+	cfg, _ := testBuildAgentConfig("node-a", "p", false)
+	if *calls == 0 {
+		t.Fatal("expected initial kube client attempt during startup wiring")
+	}
+	var nh *nethealth.NetHealth
+	for _, s := range cfg.Subsystems {
+		if n, isNH := s.(*nethealth.NetHealth); isNH {
+			nh = n
+		}
+	}
+	if nh == nil {
+		t.Fatalf("nethealth subsystem missing: %v", subsystemNames(cfg))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.OnStart(ctx)
+	ok.Store(true)
+
+	before := *calls
+	nh.Cycle(ctx)
+	if *calls <= before {
+		t.Fatalf("expected nethealth.Cycle to lazily re-probe KubeClientFn (calls stayed %d)", *calls)
+	}
+}
