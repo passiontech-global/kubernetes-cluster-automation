@@ -1,0 +1,621 @@
+package rebootorchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func workerNode(name, bootID string, condType string, condAge time.Duration, now time.Time) *corev1.Node {
+	n := testutil.Node(name, corev1.ConditionTrue, nil)
+	n.Status.NodeInfo.BootID = bootID
+	if condType != "" {
+		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(condType),
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(-condAge)),
+			LastHeartbeatTime:  metav1.NewTime(now.Add(-30 * time.Second)),
+		})
+	}
+	return n
+}
+
+func cpNode(name, bootID string, ready bool, etcdDegraded bool, condType string, now time.Time) *corev1.Node {
+	status := corev1.ConditionTrue
+	if !ready {
+		status = corev1.ConditionFalse
+	}
+	n := testutil.Node(name, status, map[string]string{
+		"node-role.kubernetes.io/control-plane": "",
+	})
+	n.Status.NodeInfo.BootID = bootID
+	if etcdDegraded {
+		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(nodecond.EtcdQuorumDegraded),
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+			LastHeartbeatTime:  metav1.NewTime(now.Add(-30 * time.Second)),
+		})
+	}
+	if condType != "" {
+		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+			Type:               corev1.NodeConditionType(condType),
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+			LastHeartbeatTime:  metav1.NewTime(now.Add(-30 * time.Second)),
+		})
+	}
+	return n
+}
+
+func podOnNode(ns, name, nodeName string, daemonSet bool) *corev1.Pod {
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			UID:       types.UID("uid-" + ns + "-" + name),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeName,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+		},
+	}
+	if daemonSet {
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds-" + name}}
+	}
+	return p
+}
+
+func dynFake(objs ...runtime.Object) dynamic.Interface {
+	return testutil.NewDynamicClient(objs...)
+}
+
+func newTestOrchestrator(cs *fake.Clientset, dyn dynamic.Interface, clk *fakeClock, hooks Hooks) *Orchestrator {
+	hooks.Now = shared.NewClock(clk.Now)
+	if hooks.Policy == nil {
+		hooks.Policy = heal.NewPolicy()
+	}
+	o := newOrchestrator(shared.Deps{
+		Name: "node-reboot-orchestrator",
+		CS:   cs,
+		Dyn:  dyn,
+	}, configFromEnv(), hooks)
+	o.nonceFn = func() string { return "test-nonce-1234" }
+	return o
+}
+
+func TestRebootOrchestratorFullStateMachine(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	w1 := workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now)
+	w2 := workerNode("w2", "boot-2", "", 0, now)
+	appPod := podOnNode("apps", "web-0", "w1", false)
+	dsPod := podOnNode("kube-system", "cilium-w1", "w1", true)
+
+	cs := fake.NewSimpleClientset(w1, w2, appPod, dsPod)
+	testhelp.EmulateEviction(cs)
+	o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+
+	// Pass 1: ELIGIBLE -> LOCKED_AND_CORDONED -> DRAINING (evicts appPod, keeps dsPod).
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	lease, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected Lease created: %v", err)
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "w1" {
+		t.Fatalf("Lease HolderIdentity = %v, want w1", lease.Spec.HolderIdentity)
+	}
+	if lease.Annotations[leaseAnnoState] != StateDraining {
+		t.Fatalf("Lease state = %q, want %q", lease.Annotations[leaseAnnoState], StateDraining)
+	}
+	n1 := testutil.GetNode(t, cs, "w1")
+	if !n1.Spec.Unschedulable {
+		t.Fatal("w1 was not cordoned")
+	}
+	if n1.Annotations[AnnoRebootOrchestratorLock] == "" {
+		t.Fatal("w1 missing reboot-orchestrator-lock annotation")
+	}
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected non-DaemonSet pod evicted, got err=%v", err)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "cilium-w1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected DaemonSet pod preserved, got err=%v", err)
+	}
+
+	// Pass 2: Drain complete -> REBOOTING (stamps nonce & bootID).
+	clk.Advance(time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	lease, _ = cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+	if lease.Annotations[leaseAnnoState] != StateRebooting {
+		t.Fatalf("Lease state = %q, want %q", lease.Annotations[leaseAnnoState], StateRebooting)
+	}
+	n1 = testutil.GetNode(t, cs, "w1")
+	if n1.Annotations[AnnoRebootRequestNonce] != "test-nonce-1234" {
+		t.Fatalf("nonce = %q, want test-nonce-1234", n1.Annotations[AnnoRebootRequestNonce])
+	}
+	if n1.Annotations[AnnoRebootRequestBootID] != "boot-1" {
+		t.Fatalf("bootID = %q, want boot-1", n1.Annotations[AnnoRebootRequestBootID])
+	}
+
+	// Pass 3: Before BootID changes, stays in REBOOTING.
+	clk.Advance(time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	lease, _ = cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+	if lease.Annotations[leaseAnnoState] != StateRebooting {
+		t.Fatalf("expected still REBOOTING before BootID change, got %q", lease.Annotations[leaseAnnoState])
+	}
+
+	// Simulate node reboot completing: BootID changes, Ready=True, trigger condition cleared.
+	n1 = testutil.GetNode(t, cs, "w1")
+	n1.Status.NodeInfo.BootID = "boot-1-new"
+	n1.Status.Conditions = []corev1.NodeCondition{{
+		Type:               corev1.NodeReady,
+		Status:             corev1.ConditionTrue,
+		LastHeartbeatTime:  metav1.NewTime(clk.Now()),
+		LastTransitionTime: metav1.NewTime(clk.Now()),
+	}}
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, n1, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 4: BootID changed + Ready=True -> SOAKING (clears request nonce, stays cordoned).
+	clk.Advance(time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 4: %v", err)
+	}
+	lease, _ = cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{})
+	if lease.Annotations[leaseAnnoState] != StateSoaking {
+		t.Fatalf("Lease state = %q, want %q", lease.Annotations[leaseAnnoState], StateSoaking)
+	}
+	n1 = testutil.GetNode(t, cs, "w1")
+	if _, ok := n1.Annotations[AnnoRebootRequestNonce]; ok {
+		t.Fatal("expected reboot-request-nonce cleared on entering SOAKING")
+	}
+	if !n1.Spec.Unschedulable {
+		t.Fatal("expected w1 to remain cordoned during 5m soak")
+	}
+
+	// Pass 5 (at +3m soak): still soaking, still cordoned.
+	clk.Advance(3 * time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 5: %v", err)
+	}
+	n1 = testutil.GetNode(t, cs, "w1")
+	if !n1.Spec.Unschedulable {
+		t.Fatal("expected w1 to remain cordoned at 3m < 5m soak")
+	}
+
+	// Pass 6 (at +5m soak): COMPLETE -> uncordoned, annotations cleared, cooldown stamped, Lease deleted.
+	clk.Advance(2 * time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 6: %v", err)
+	}
+	n1 = testutil.GetNode(t, cs, "w1")
+	if n1.Spec.Unschedulable {
+		t.Fatal("expected w1 uncordoned after 5m clean soak")
+	}
+	if _, ok := n1.Annotations[AnnoRebootOrchestratorLock]; ok {
+		t.Fatal("expected reboot-orchestrator-lock cleared after COMPLETE")
+	}
+	if n1.Annotations[AnnoLastRebootOrchestrated] == "" {
+		t.Fatal("expected AnnoLastRebootOrchestrated stamped on COMPLETE")
+	}
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Lease released on COMPLETE, got err=%v", err)
+	}
+
+	// Pass 7 (inside 24h cooldown): even if a trigger reappears, w1 must NOT reboot again.
+	clk.Advance(12 * time.Hour)
+	n1 = testutil.GetNode(t, cs, "w1")
+	n1.Status.Conditions = append(n1.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(nodecond.KernelSlabLeak),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(clk.Now().Add(-5 * time.Minute)),
+		LastHeartbeatTime:  metav1.NewTime(clk.Now().Add(-10 * time.Second)),
+	})
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n1, metav1.UpdateOptions{})
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 7: %v", err)
+	}
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatal("24h cooldown violated: w1 re-acquired Lease within 12h")
+	}
+
+	// Pass 8 (after 24h cooldown): w1 becomes eligible again.
+	clk.Advance(13 * time.Hour)
+	n1 = testutil.GetNode(t, cs, "w1")
+	n1.Status.Conditions[len(n1.Status.Conditions)-1].LastHeartbeatTime = metav1.NewTime(clk.Now().Add(-10 * time.Second))
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n1, metav1.UpdateOptions{})
+	if err := o.run(ctx); err != nil {
+		t.Fatalf("run 8: %v", err)
+	}
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected w1 eligible after 24h cooldown, got err=%v", err)
+	}
+}
+
+func TestRebootOrchestratorSingleNodeLeaseContention(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	w1 := workerNode("w1", "boot-1", nodecond.GPURowRemapPending, 5*time.Minute, now)
+	w2 := workerNode("w2", "boot-2", nodecond.FilesystemReadOnly, 5*time.Minute, now)
+	cs := fake.NewSimpleClientset(w1, w2)
+	o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+
+	if err := o.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n1 := testutil.GetNode(t, cs, "w1")
+	n2 := testutil.GetNode(t, cs, "w2")
+	if !n1.Spec.Unschedulable {
+		t.Fatal("expected w1 cordoned first")
+	}
+	if n2.Spec.Unschedulable {
+		t.Fatal("strictly 1 node at a time: w2 must NOT be cordoned while w1 holds Lease")
+	}
+}
+
+func TestRebootOrchestratorControlPlaneRefusalAndOptIn(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	t.Run("control-plane excluded by default", func(t *testing.T) {
+		t.Setenv("NODE_REBOOT_ORCHESTRATOR_ALLOW_CP", "false")
+		cs := fake.NewSimpleClientset(
+			cpNode("cp1", "b1", true, false, nodecond.NodeRebootRequired, now),
+			cpNode("cp2", "b2", true, false, "", now),
+			cpNode("cp3", "b3", true, false, "", now),
+		)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, cs, "cp1").Spec.Unschedulable {
+			t.Fatal("control-plane node must not reboot when ALLOW_CP=false")
+		}
+	})
+
+	t.Run("ALLOW_CP refused when N < 3 or etcd degraded", func(t *testing.T) {
+		t.Setenv("NODE_REBOOT_ORCHESTRATOR_ALLOW_CP", "true")
+		csSmall := fake.NewSimpleClientset(
+			cpNode("cp1", "b1", true, false, nodecond.NodeRebootRequired, now),
+			cpNode("cp2", "b2", true, false, "", now),
+		)
+		oSmall := newTestOrchestrator(csSmall, dynFake(), clk, Hooks{})
+		if err := oSmall.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, csSmall, "cp1").Spec.Unschedulable {
+			t.Fatal("control-plane must not reboot when N < 3")
+		}
+
+		csDegraded := fake.NewSimpleClientset(
+			cpNode("cp1", "b1", true, false, nodecond.NodeRebootRequired, now),
+			cpNode("cp2", "b2", true, true, "", now),
+			cpNode("cp3", "b3", true, false, "", now),
+		)
+		oDeg := newTestOrchestrator(csDegraded, dynFake(), clk, Hooks{})
+		if err := oDeg.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, csDegraded, "cp1").Spec.Unschedulable {
+			t.Fatal("control-plane must not reboot when healthy_etcd < N")
+		}
+	})
+
+	t.Run("ALLOW_CP succeeds when healthy_etcd == N and N >= 3", func(t *testing.T) {
+		t.Setenv("NODE_REBOOT_ORCHESTRATOR_ALLOW_CP", "true")
+		csOK := fake.NewSimpleClientset(
+			cpNode("cp1", "b1", true, false, nodecond.NodeRebootRequired, now),
+			cpNode("cp2", "b2", true, false, "", now),
+			cpNode("cp3", "b3", true, false, "", now),
+		)
+		oOK := newTestOrchestrator(csOK, dynFake(), clk, Hooks{})
+		if err := oOK.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.GetNode(t, csOK, "cp1").Spec.Unschedulable {
+			t.Fatal("expected cp1 eligible when ALLOW_CP=true and healthy_etcd==3")
+		}
+	})
+}
+
+func TestRebootOrchestratorPDBDrainTimeoutAbortEscalatesAndReleasesLease(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	var (
+		mu   sync.Mutex
+		evts []heal.EscalationEvent
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev heal.EscalationEvent
+		if json.NewDecoder(r.Body).Decode(&ev) == nil {
+			mu.Lock()
+			evts = append(evts, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	pol := heal.NewPolicy()
+	if err := pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	w1 := workerNode("w1", "boot-1", nodecond.DiskPreFail, 5*time.Minute, now)
+	stuckPod := podOnNode("db", "pg-0", "w1", false)
+	cs := fake.NewSimpleClientset(w1, stuckPod)
+	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+			return true, nil, apierrors.NewTooManyRequests("pdb deadlock", 0)
+		}
+		return false, nil, nil
+	})
+	o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+
+	// Pass 1: starts DRAINING, eviction refused by PDB.
+	if err := o.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected Lease held during drain: %v", err)
+	}
+
+	// Pass 2: advance past 15m drain timeout -> abort, RebootDrainBlocked event, release Lease, escalate.
+	clk.Advance(16 * time.Minute)
+	if err := o.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pol.ShutdownEscalation(ctx)
+
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Lease released on drain timeout abort, got err=%v", err)
+	}
+	n1 := testutil.GetNode(t, cs, "w1")
+	if _, ok := n1.Annotations[AnnoRebootOrchestratorLock]; ok {
+		t.Fatal("expected lock annotation cleared on drain timeout abort")
+	}
+
+	events, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundEvent := false
+	for _, ev := range events.Items {
+		if ev.Reason == "RebootDrainBlocked" {
+			foundEvent = true
+		}
+	}
+	if !foundEvent {
+		t.Fatal("expected Warning Event RebootDrainBlocked on drain timeout")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evts) != 1 || evts[0].GuardrailReason != "reboot_drain_blocked" || evts[0].TargetName != "w1" {
+		t.Fatalf("expected reboot_drain_blocked escalation, got %+v", evts)
+	}
+}
+
+func TestRebootOrchestratorSafetyVetoes(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	t.Run("PartitionGuard veto", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigurePartitionGuard(heal.PartitionGuardConfig{
+			Enabled:    true,
+			TripRatio:  0.30,
+			ClearRatio: 0.15,
+			Window:     5 * time.Minute,
+			MinNodes:   2,
+			Now:        clk.Now,
+		})
+		pol.ObserveClusterNodes([]corev1.Node{
+			*workerNode("w1", "b1", "", 0, now),
+			*workerNode("w2", "b2", "", 0, now),
+		}, now)
+		pol.ObserveClusterNodes([]corev1.Node{
+			*workerNode("w1", "b1", nodecond.NebulaIsolated, 5*time.Minute, now.Add(time.Minute)),
+			*workerNode("w2", "b2", nodecond.NebulaIsolated, 5*time.Minute, now.Add(time.Minute)),
+		}, now.Add(time.Minute))
+
+		cs := fake.NewSimpleClientset(workerNode("w1", "b1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("PartitionGuard freeze must block reboot orchestration")
+		}
+	})
+
+	t.Run("StatefulDrainSafe veto", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(workerNode("w1", "b1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{
+			StatefulDrainSafe: func() bool { return false },
+		})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("StatefulDrainSafe=false must block reboot orchestration")
+		}
+	})
+
+	t.Run("kured lock veto", func(t *testing.T) {
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   kuredDaemonSetNS,
+				Name:        kuredDaemonSetName,
+				Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":"w2"}`},
+			},
+		}
+		cs := fake.NewSimpleClientset(
+			workerNode("w1", "b1", nodecond.NodeRebootRequired, 5*time.Minute, now),
+			kuredDS,
+		)
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("active kured lock must block reboot orchestration")
+		}
+	})
+
+	t.Run("autopilot Plan veto", func(t *testing.T) {
+		plan := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "autopilot.k0sproject.io/v1beta2",
+			"kind":       "Plan",
+			"metadata":   map[string]any{"name": "autopilot"},
+			"status":     map[string]any{"state": "ApplyingUpdate"},
+		}}
+		cs := fake.NewSimpleClientset(workerNode("w1", "b1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+		o := newTestOrchestrator(cs, dynFake(plan), clk, Hooks{})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("active autopilot Plan must block reboot orchestration")
+		}
+	})
+}
+
+func TestRebootOrchestratorDryRunAnd403LeaseGraceful(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	t.Run("dry-run simulation", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(true, nil)
+		cs := fake.NewSimpleClientset(workerNode("w1", "boot-1", nodecond.CgroupDyingLeak, 5*time.Minute, now))
+		o := newTestOrchestrator(cs, dynFake(), clk, Hooks{Policy: pol})
+		if err := o.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatal("dry-run must not create Lease")
+		}
+		if testutil.GetNode(t, cs, "w1").Spec.Unschedulable {
+			t.Fatal("dry-run must not cordon node")
+		}
+	})
+
+	t.Run("graceful 403 Lease GET and CREATE", func(t *testing.T) {
+		csGet403 := fake.NewSimpleClientset(workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+		csGet403.PrependReactor("get", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("leases"), defaultLeaseName, context.DeadlineExceeded)
+		})
+		oGet := newTestOrchestrator(csGet403, dynFake(), clk, Hooks{})
+		if err := oGet.run(ctx); err != nil {
+			t.Fatalf("403 Lease GET must degrade gracefully without error, got: %v", err)
+		}
+
+		csCreate403 := fake.NewSimpleClientset(workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+		csCreate403.PrependReactor("create", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("leases"), defaultLeaseName, context.DeadlineExceeded)
+		})
+		oCreate := newTestOrchestrator(csCreate403, dynFake(), clk, Hooks{})
+		if err := oCreate.run(ctx); err != nil {
+			t.Fatalf("403 Lease CREATE must degrade gracefully without error, got: %v", err)
+		}
+		if testutil.GetNode(t, csCreate403, "w1").Spec.Unschedulable {
+			t.Fatal("403 Lease CREATE must not cordon node")
+		}
+	})
+
+	t.Run("Setup Disabled skips runnable registration and SetStatefulDrainSafeHook", func(t *testing.T) {
+		SetStatefulDrainSafeHook(func() bool { return false })
+		defer SetStatefulDrainSafeHook(nil)
+
+		o := newTestOrchestrator(fake.NewSimpleClientset(), dynFake(), clk, Hooks{})
+		if o.isStatefulDrainSafe() {
+			t.Fatal("expected package hook to control isStatefulDrainSafe when instance hook nil")
+		}
+
+		testutil.PeriodicContract(t, Setup, shared.Deps{
+			Name: "node-reboot-orchestrator",
+			CS:   fake.NewSimpleClientset(),
+			Dyn:  testutil.StubDyn(),
+		}, "node-reboot-orchestrator", defaultPollInterval)
+	})
+}
+
+func TestRebootOrchestratorExistingLeaseHolderResumesAndClearsStale(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: now}
+
+	// Lease held by vanished node "w-gone" -> released cleanly so w1 can proceed next.
+	staleLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: defaultLeaseNamespace, Name: defaultLeaseName},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr.To("w-gone")},
+	}
+	cs := fake.NewSimpleClientset(staleLease, workerNode("w1", "boot-1", nodecond.NodeRebootRequired, 5*time.Minute, now))
+	o := newTestOrchestrator(cs, dynFake(), clk, Hooks{})
+	if err := o.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoordinationV1().Leases(defaultLeaseNamespace).Get(ctx, defaultLeaseName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected vanished holder Lease released, got err=%v", err)
+	}
+}
