@@ -121,7 +121,7 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 		return
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(
 			"cleanup: unlinked-open-files SIGHUP held - cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")

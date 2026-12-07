@@ -132,7 +132,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	holdUmount := func() bool {
 		if !umountHoldChecked {
 			umountHoldChecked = true
-			umountHeld = c.d.HoldLocalAction(ctx)
+			umountHeld = c.d.CycleHoldLocalAction(ctx, e)
 		}
 		return umountHeld
 	}
@@ -172,15 +172,14 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				seen["mi-task-seen-"+id] = true
 				marker := "mi-task-seen-" + id
-				if !c.d.StateFileExists(marker) {
-					c.d.State.RateSpend(marker)
-					c.d.State.AppendLog(fmt.Sprintf(
-						"mountinfo-hygiene: orphan task rootfs candidate %.12s - confirm in %dm",
-						id, int(mountinfoOrphanAge.Minutes())))
-					continue
-				}
-				if !c.d.State.RateOK(marker, mountinfoOrphanAge) {
-					continue // inside the 30m confirmation window
+				first, confirmed := c.d.State.ConfirmMarker(marker, mountinfoOrphanAge)
+				if first || !confirmed {
+					if first {
+						c.d.State.AppendLog(fmt.Sprintf(
+							"mountinfo-hygiene: orphan task rootfs candidate %.12s - confirm in %dm",
+							id, int(mountinfoOrphanAge.Minutes())))
+					}
+					continue // awaiting 30m confirmation window
 				}
 				if reaped >= mountinfoMaxReapPerCycle {
 					if !capLogged {
@@ -294,7 +293,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if lines > mountinfoBloatLines {
 		c.emitBloatEvent(ctx, lines)
 	}
-	pressureOK := c.checkMountPressure(ctx, entries, lines)
+	pressureOK := c.checkMountPressure(ctx, e, entries, lines)
 	loopOK := c.reapOrphanLoops(ctx, e, entries, hostPodsDir, podLive, tasksOnce)
 	shimWedgeOK := c.reconcileShimMountWedges(ctx, e, entries, hostPodsDir, podLive, tasksOnce)
 	if !pressureOK || !loopOK || !shimWedgeOK || sawTaskStatErr || sawVolScanErr || sawIncompleteTasks {
@@ -304,7 +303,7 @@ func (c *MountinfoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckMountinfo, "ok")
 }
 
-func (c *MountinfoCheck) checkMountPressure(ctx context.Context, entries []wdeps.MountEntry, totalMounts int) bool {
+func (c *MountinfoCheck) checkMountPressure(ctx context.Context, e *wdeps.CycleEnv, entries []wdeps.MountEntry, totalMounts int) bool {
 	maxShared, maxGroup, maxMount := maxSharedPeerGroup(entries)
 
 	enterRatio := c.d.Cfg.Wave3.MountTableEnterRatio
@@ -350,7 +349,7 @@ func (c *MountinfoCheck) checkMountPressure(ctx context.Context, entries []wdeps
 	if eligible {
 		// Maintenance gate: a local action hold must not be
 		// overridden by a background kernel-tuning write.
-		held = c.d.HoldLocalAction(ctx)
+		held = c.d.CycleHoldLocalAction(ctx, e)
 	}
 	if eligible && !held &&
 		c.d.State.RateTrySpend(mountMaxRaiseBudgetFile, mountMaxRaiseCooldown) {

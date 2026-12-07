@@ -620,7 +620,7 @@ func (c *NetworkMountHungCheck) tryUmountOrphanStaleMounts(
 		return confirmed
 	}
 
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog(wdeps.CheckNetworkMountHung+"-stale-held",
 			"suspect: network-mount-stale orphan umount held — cluster maintenance in progress",
 			mountHungSuspectGap)

@@ -572,6 +572,97 @@ func TestR12GPUGuardAPIOKFalseAndLiveGPUsEACCES(t *testing.T) {
 	})
 }
 
+func TestGPUGuardDetectOnlyNoPodsHoldCooldownEmitEventAndLog(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("detect_only_logs_and_emits_event", func(t *testing.T) {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+		plugin := gpuPluginPod("nvidia-device-plugin-x", "gpu-operator", "uid-gpu")
+		e := gpuEnv(t, node, plugin)
+		mkSysfsGPU(t, filepath.Join(filepath.Dir(e.KubepodsDir), "sys"), "0000:01:00.0")
+		e.H.Cfg.Wave2.GPUGuardMode = envx.ModeOn
+		e.H.Cfg.Wave2.GPUHealEnabled = false
+		e.H.Cfg.Wave2.GPUGuardDesyncMin = 0
+		e.H.Cfg.Wave2.GPUGuardBounceCooldownMin = 15
+
+		chk := e.H.Check(wdeps.CheckGPUGuard)
+		chk.Run(ctx, cycleWithPods(*plugin))
+
+		if _, err := e.CS.CoreV1().Pods("gpu-operator").Get(ctx, "nvidia-device-plugin-x", metav1.GetOptions{}); err != nil {
+			t.Fatalf("detect-only deleted pod: %v", err)
+		}
+		evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "GPUDevicePluginDesync" {
+			t.Fatalf("expected GPUDevicePluginDesync event in detect-only mode, got %+v (err=%v)", evs.Items, err)
+		}
+		logs := e.LogLines(t)
+		if !strings.Contains(logs, "detect-only") {
+			t.Fatalf("expected detect-only skip reason in logs:\n%s", logs)
+		}
+	})
+
+	t.Run("zero_live_pods_logs_and_emits_event", func(t *testing.T) {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+		e := gpuEnv(t, node)
+		mkSysfsGPU(t, filepath.Join(filepath.Dir(e.KubepodsDir), "sys"), "0000:01:00.0")
+		e.H.Cfg.Wave2.GPUGuardMode = envx.ModeOn
+		e.H.Cfg.Wave2.GPUHealEnabled = true
+		e.H.Cfg.Wave2.GPUGuardDesyncMin = 0
+
+		chk := e.H.Check(wdeps.CheckGPUGuard)
+		chk.Run(ctx, cycleWithPods())
+
+		evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "GPUDevicePluginDesync" {
+			t.Fatalf("expected GPUDevicePluginDesync event with 0 plugin pods, got %+v (err=%v)", evs.Items, err)
+		}
+		if logs := e.LogLines(t); !strings.Contains(logs, "no live device-plugin pods") {
+			t.Fatalf("expected no-live-pods skip reason in logs:\n%s", logs)
+		}
+	})
+
+	t.Run("held_and_cooldown_log_skip_and_emit_event", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{Key: "weave.works/kured-node-reboot", Effect: corev1.TaintEffectNoSchedule}},
+			},
+		}
+		plugin := gpuPluginPod("nvidia-device-plugin-x", "gpu-operator", "uid-gpu")
+		e := gpuEnv(t, node, plugin)
+		e.H.Cfg.Coord = nodecoord.NewKube("node-a", e.CS)
+		e.H.Cfg.Coord.Now = func() time.Time { return e.Now }
+		mkSysfsGPU(t, filepath.Join(filepath.Dir(e.KubepodsDir), "sys"), "0000:01:00.0")
+		e.H.Cfg.Wave2.GPUGuardMode = envx.ModeOn
+		e.H.Cfg.Wave2.GPUHealEnabled = true
+		e.H.Cfg.Wave2.GPUGuardDesyncMin = 0
+		e.H.Cfg.Wave2.GPUGuardBounceCooldownMin = 30
+
+		chk := e.H.Check(wdeps.CheckGPUGuard)
+		chk.Run(ctx, cycleWithPods(*plugin))
+
+		evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "GPUDevicePluginDesync" {
+			t.Fatalf("expected GPUDevicePluginDesync event while held, got %+v (err=%v)", evs.Items, err)
+		}
+		if logs := e.LogLines(t); !strings.Contains(logs, "held by maintenance window") {
+			t.Fatalf("expected maintenance hold skip reason in logs:\n%s", logs)
+		}
+
+		// Cooldown case: remove taint, spend bounce budget, advance past nodecoord TTL (<30m cooldown).
+		node.Spec.Taints = nil
+		if _, err := e.CS.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		e.H.State.RateSpend("last-gpu-plugin-bounce")
+		e.Now = e.Now.Add(10 * time.Minute)
+		chk.Run(ctx, cycleWithPods(*plugin))
+		if logs := e.LogLines(t); !strings.Contains(logs, "bounce in cooldown") {
+			t.Fatalf("expected cooldown skip reason in logs:\n%s", logs)
+		}
+	})
+}
+
 func TestCSIGuardBounceErrorDoesNotLogAction(t *testing.T) {
 	cn := &storagev1.CSINode{
 		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},

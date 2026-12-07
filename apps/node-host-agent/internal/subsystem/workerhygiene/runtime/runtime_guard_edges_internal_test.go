@@ -144,6 +144,8 @@ func TestDiskBloatRunScanEvictCooldown(t *testing.T) {
 	d.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 	snap := filepath.Join(snapRoot, "7", "fs")
 	wdepstest.WriteFile(t, filepath.Join(snap, "layer"), strings.Repeat("y", 60))
+	wdepstest.WriteFile(t, d.Cfg.MountinfoFile,
+		"10 1 0:50 / "+d.Cfg.CtrTaskRoot+"/t-7/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/7/fs\n")
 	// (3) pod stdout log dir billed to uid-b via the dir name.
 	logDir := filepath.Join(d.Cfg.Disk.PodLogsDir, "default_web_"+wdepstest.UIDB)
 	wdepstest.WriteFile(t, filepath.Join(logDir, "0.log"), strings.Repeat("z", 80))
@@ -946,6 +948,42 @@ func TestRunTmpfsOpenFDSet(t *testing.T) {
 	d.Proc = procfs.New(filepath.Join(t.TempDir(), "missing-proc"))
 	if _, ok := c.runTmpfsOpenFDs(); ok {
 		t.Fatal("unreadable proc root must report census failure")
+	}
+
+	// MemoPodCgroup path pre-filters non-/run targets and keeps /run & HostRunDir.
+	envProc := t.TempDir()
+	d.Proc = procfs.New(envProc)
+	d.Cfg.Disk.HostRunDir = runDir
+	outside := filepath.Join(t.TempDir(), "other.log")
+	wdepstest.WriteFile(t, outside, "data")
+	envFDDir := filepath.Join(envProc, "5151", "fd")
+	if err := os.MkdirAll(envFDDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(held, filepath.Join(envFDDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(envFDDir, "4")); err != nil {
+		t.Fatal(err)
+	}
+	ofi2, err := os.Stat(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce := &wdeps.CycleEnv{
+		MemoPodCgroup: true,
+		PidsOnce:      func() []int { return []int{5151} },
+		PidsOK:        func() bool { return true },
+	}
+	envSet, envOK := c.runTmpfsOpenFDsWithEnv(ce)
+	if !envOK {
+		t.Fatal("MemoPodCgroup open-fd census failed")
+	}
+	if !runTmpfsFDHeld(hfi, envSet) {
+		t.Fatal("HostRunDir target must be recorded in open-fd set")
+	}
+	if runTmpfsFDHeld(ofi2, envSet) {
+		t.Fatal("non-/run FD target must be filtered out before Stat")
 	}
 }
 

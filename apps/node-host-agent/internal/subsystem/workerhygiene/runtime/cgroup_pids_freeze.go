@@ -133,10 +133,11 @@ func (c *CgroupPidsFreezeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			anyInconclusive = true
 		}
 
-		if hit, inconclusive := c.evalPodFreeze(pod, podDir, scopes, consecNeeded, seenFreeze); inconclusive {
+		if hits, inconclusive := c.evalPodFreeze(pod, podDir, scopes, consecNeeded, seenFreeze); inconclusive {
 			anyInconclusive = true
-		} else if hit != nil {
-			frozenHits = append(frozenHits, *hit)
+			frozenHits = append(frozenHits, hits...)
+		} else if len(hits) > 0 {
+			frozenHits = append(frozenHits, hits...)
 		}
 
 		if offs, inconclusive := c.evalPodPids(pod, podDir, scopes, consecNeeded, seenPids); inconclusive {
@@ -149,8 +150,8 @@ func (c *CgroupPidsFreezeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.freezeStreaks.Prune(func(k string) bool { return seenFreeze[k] })
 	c.pidsStreaks.Prune(func(k string) bool { return seenPids[k] })
 
-	c.applyFreezeVerdict(ctx, frozenHits, anyInconclusive)
-	c.applyPidsVerdict(ctx, pidsOffenders, anyInconclusive)
+	c.applyFreezeVerdict(ctx, e, frozenHits, anyInconclusive)
+	c.applyPidsVerdict(ctx, e, pidsOffenders, anyInconclusive)
 
 	if anyInconclusive && len(frozenHits) == 0 && len(pidsOffenders) == 0 {
 		c.d.CycleResult(wdeps.CheckCgroupPidsFreeze, "abort")
@@ -181,7 +182,7 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 	scopes []string,
 	consecNeeded int,
 	seen map[string]bool,
-) (*frozenPodHit, bool) {
+) ([]frozenPodHit, bool) {
 	frozen, selfFrozen, readErr := readCgroupFrozen(podDir)
 	if readErr {
 		seen[podDir] = true
@@ -190,19 +191,19 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 	if frozen {
 		seen[podDir] = true
 		if c.freezeStreaks.Hit(podDir) >= consecNeeded {
-			return &frozenPodHit{
+			return []frozenPodHit{{
 				pod:        pod,
 				freezeDir:  podDir,
 				target:     "pod",
 				selfFrozen: selfFrozen,
-			}, false
+			}}, false
 		}
 		return nil, false
 	}
 	seen[podDir] = true
 	c.freezeStreaks.Reset(podDir)
 
-	var confirmed *frozenPodHit
+	var confirmed []frozenPodHit
 	inconclusive := false
 	for _, sc := range scopes {
 		scFrozen, scSelfFrozen, scErr := readCgroupFrozen(sc)
@@ -213,13 +214,13 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 		}
 		seen[sc] = true
 		if scFrozen {
-			if c.freezeStreaks.Hit(sc) >= consecNeeded && confirmed == nil {
-				confirmed = &frozenPodHit{
+			if c.freezeStreaks.Hit(sc) >= consecNeeded {
+				confirmed = append(confirmed, frozenPodHit{
 					pod:        pod,
 					freezeDir:  sc,
 					target:     resolveScopeContainerName(pod, sc),
 					selfFrozen: scSelfFrozen,
-				}
+				})
 			}
 		} else {
 			c.freezeStreaks.Reset(sc)
@@ -278,9 +279,13 @@ func (c *CgroupPidsFreezeCheck) evalPodPids(
 	return offenders, inconclusive
 }
 
-func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, hits []frozenPodHit, inconclusive bool) {
+func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, e *wdeps.CycleEnv, hits []frozenPodHit, inconclusive bool) {
 	if c.d.CgroupFrozenWedgedPods != nil {
-		c.d.CgroupFrozenWedgedPods.Set(float64(len(hits)))
+		podSet := make(map[string]struct{}, len(hits))
+		for _, h := range hits {
+			podSet[string(h.pod.UID)] = struct{}{}
+		}
+		c.d.CgroupFrozenWedgedPods.Set(float64(len(podSet)))
 	}
 	if len(hits) == 0 {
 		if !inconclusive {
@@ -318,13 +323,16 @@ func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, hits []f
 	if len(thawHits) == 0 {
 		return
 	}
-	// Check HoldLocalAction BEFORE spending per-pod cooldown budgets.
-	if c.d.HoldLocalAction(ctx) {
+	// Check CycleHoldLocalAction BEFORE spending per-pod cooldown budgets.
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: cgroup-pids-freeze thaw held — cluster maintenance in progress")
 		return
 	}
 	for _, h := range thawHits {
 		key := cgroupThawCooldownPrefix + string(h.pod.UID)
+		if h.target != "pod" {
+			key += "-" + filepath.Base(h.freezeDir)
+		}
 		if !c.d.State.RateTrySpend(key, cgroupThawCooldown) {
 			continue
 		}
@@ -342,7 +350,7 @@ func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, hits []f
 	}
 }
 
-func (c *CgroupPidsFreezeCheck) applyPidsVerdict(ctx context.Context, offenders []pidsOffender, inconclusive bool) {
+func (c *CgroupPidsFreezeCheck) applyPidsVerdict(ctx context.Context, e *wdeps.CycleEnv, offenders []pidsOffender, inconclusive bool) {
 	if c.d.PodCgroupPidsPressureRatio != nil {
 		c.d.PodCgroupPidsPressureRatio.Reset()
 	}
@@ -392,10 +400,10 @@ func (c *CgroupPidsFreezeCheck) applyPidsVerdict(ctx context.Context, offenders 
 	if !c.d.Cfg.Runtime.PidsPressureEvictEnabled || c.d.Cfg.Client == nil {
 		return
 	}
-	c.evictPidsOffenders(ctx, offenders)
+	c.evictPidsOffenders(ctx, e, offenders)
 }
 
-func (c *CgroupPidsFreezeCheck) evictPidsOffenders(ctx context.Context, offenders []pidsOffender) {
+func (c *CgroupPidsFreezeCheck) evictPidsOffenders(ctx context.Context, e *wdeps.CycleEnv, offenders []pidsOffender) {
 	// Never evict kube-system, static/mirror pods, or protected pods; check
 	// HoldLocalAction BEFORE spending cooldown budgets.
 	var candidates []pidsOffender
@@ -414,7 +422,7 @@ func (c *CgroupPidsFreezeCheck) evictPidsOffenders(ctx context.Context, offender
 	if len(candidates) == 0 {
 		return
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: cgroup-pids-freeze evict held — cluster maintenance in progress")
 		return
 	}

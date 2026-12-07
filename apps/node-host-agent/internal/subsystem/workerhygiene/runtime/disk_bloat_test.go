@@ -158,6 +158,10 @@ func TestWLayerSnapshotBloatEmitsEvent(t *testing.T) {
 	wdepstest.WriteFile(t, filepath.Join(big, "huge.log"), strings.Repeat("x", 200))
 	small := filepath.Join(snapRoot, "43", "fs")
 	wdepstest.WriteFile(t, filepath.Join(small, "tiny"), "x")
+	wdepstest.WriteFile(t, filepath.Join(snapRoot, "committed-base", "fs", "huge"), strings.Repeat("y", 500))
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"10 1 0:50 / "+e.CtrDir+"/t-42/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/42/fs\n"+
+			"11 1 0:51 / "+e.CtrDir+"/t-43/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/43/fs\n")
 
 	chk := e.H.Check(wdeps.CheckWritableLayer)
 	chk.Run(context.Background(), &wdeps.CycleEnv{
@@ -201,6 +205,9 @@ func TestWLayerPodScopedEventAndLimitExempt(t *testing.T) {
 		`{"annotations":{"io.kubernetes.pod.uid":"`+limUID+`"}}`)
 	wdepstest.WriteFile(t, filepath.Join(snapRoot, limID, "fs", "big"),
 		strings.Repeat("x", 200))
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"10 1 0:50 / "+e.CtrDir+"/"+id+"/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/"+id+"/fs\n"+
+			"11 1 0:51 / "+e.CtrDir+"/"+limID+"/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/"+limID+"/fs\n")
 
 	pod := wlayerPod("nolimit", uid, false)
 	limPod := wlayerPod("limit", limUID, true)
@@ -248,6 +255,8 @@ func TestWLayerScanIntervalBudgeted(t *testing.T) {
 	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 	wdepstest.WriteFile(t, filepath.Join(snapRoot, "42", "fs", "big"),
 		strings.Repeat("x", 200))
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"10 1 0:50 / "+e.CtrDir+"/t-42/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/42/fs\n")
 	ce := &wdeps.CycleEnv{
 		Pods:  []corev1.Pod{wlayerPod("nolimit", "uid-zzzz", false)},
 		APIOK: true, WorkerActive: true,
@@ -280,6 +289,8 @@ func TestR12WritableLayerSnapshots0000DoesNotBurnCooldown(t *testing.T) {
 	snaps := filepath.Join(e.H.Cfg.K0sDataDir, "containerd", "io.containerd.snapshotter.v1.overlayfs", "snapshots")
 	e.H.Cfg.Disk.WLayerSnapshotsDir = snaps
 	wdepstest.WriteFile(t, filepath.Join(snaps, "99", "fs", "blob"), strings.Repeat("x", 500))
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"10 1 0:50 / "+e.CtrDir+"/t-99/rootfs rw - overlay overlay rw,upperdir="+snaps+"/99/fs\n")
 
 	if err := os.Chmod(snaps, 0o000); err != nil {
 		t.Fatal(err)

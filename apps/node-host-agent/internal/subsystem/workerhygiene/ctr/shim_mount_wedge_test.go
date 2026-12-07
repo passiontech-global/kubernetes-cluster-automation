@@ -717,4 +717,62 @@ func TestShimMountWedgeHostMntNSSafetyAndPerMountMarker(t *testing.T) {
 			t.Fatalf("expected fallback SIGKILL on next cycle after unspent cooldown, got %+v", e.Kills)
 		}
 	})
+
+	t.Run("unrelated_proc_fd_eacces_does_not_poison_shim_wedge", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		e.SDReply.Set("umount", "")
+
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-unrel-eacces", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+
+		// Unrelated process with EACCES on /proc/<pid>/fd.
+		setupPinningProc(t, e, 42050, "chrome", "S",
+			"0::/user.slice/app.scope\n", "Uid:\t1000\t1000\t1000\t1000\n",
+			"", "")
+		unrelFD := filepath.Join(e.ProcDir, "42050", "fd")
+		if err := os.Chmod(unrelFD, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unrelFD, 0o755) })
+
+		// Actual pinning shim has readable /proc/<pid>/fd.
+		setupPinningProc(t, e, 42051, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n",
+			deadMount, "")
+
+		runMountinfoCycle(e, true)
+		if !e.SDRan("umount -l "+deadMount) || !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatalf("unrelated process fd EACCES poisoned shim wedge; sd=%v", e.SDCmds)
+		}
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 0 {
+			t.Fatalf("abort=%v want 0 when only unrelated PID had fd EACCES", got)
+		}
+	})
+
+	t.Run("shim_fd_eacces_still_marks_inconclusive", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.ConsecNeeded = 1
+		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-shim-eacces", "volumes", "kubernetes.io~empty-dir", "c")
+		writeMountinfo(t, e, []string{miLine(deadMount)})
+		setupPinningProc(t, e, 42052, "containerd-shim", "S",
+			"0::/system.slice/k0sworker.service\n", "Uid:\t0\t0\t0\t0\n",
+			"", "")
+		shimFD := filepath.Join(e.ProcDir, "42052", "fd")
+		if err := os.Chmod(shimFD, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(shimFD, 0o755) })
+
+		runMountinfoCycle(e, true)
+		if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1 when containerd-shim fd returned EACCES", got)
+		}
+	})
 }

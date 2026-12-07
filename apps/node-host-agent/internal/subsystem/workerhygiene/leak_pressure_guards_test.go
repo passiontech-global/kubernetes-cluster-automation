@@ -75,9 +75,14 @@ func procRSSProc(t *testing.T, e *env, pid int, uid string, rssKB int) {
 
 // psiPod builds a Running pod on node-a for the eviction tests.
 func psiPod(name, ns, uid string) *corev1.Pod {
+	isCtrl := true
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: ns, UID: types.UID(uid)},
+			Name: name, Namespace: ns, UID: types.UID(uid),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name + "-rs", Controller: &isCtrl,
+			}},
+		},
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}

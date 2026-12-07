@@ -113,7 +113,8 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.xdsInit = false
 	}
 	if c.d.CiliumAgentKilled {
-		if c.killCiliumEnvoyInCycle(ctx, e, tasks, "cilium-agent restarted this cycle") {
+		_, aborted := c.killCiliumEnvoyInCycle(ctx, e, tasks, "cilium-agent restarted this cycle")
+		if aborted {
 			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
 			return
 		}
@@ -158,19 +159,20 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				fmt.Sprintf("update_rejected=%d fails=%d",
 					c.xdsLast, c.xdsFails))
 		}
-		if c.killCiliumEnvoyInCycle(ctx, e, tasks,
+		killed, aborted := c.killCiliumEnvoyInCycle(ctx, e, tasks,
 			fmt.Sprintf("xDS update_rejected deltas %d consecutive cycles",
-				c.xdsFails)) {
+				c.xdsFails))
+		if aborted {
 			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
 			return
 		}
-		// The kill just SIGKILLed envoy — fall through to the /ready
-		// probe and it would probe the corpse, instantly burn a
-		// /ready fail (and risk a second kill next cycle on a streak
-		// the restart was meant to clear). The cycle ends here, same
-		// shape as the agent-restart kill above.
-		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
-		return
+		// Only skip /ready when envoy was actually SIGKILLed — probing a
+		// corpse would burn a false /ready fail, whereas if the kill was
+		// held or in cooldown we still monitor /ready below.
+		if killed {
+			c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")
+			return
+		}
 	}
 	code, err := c.d.Cfg.Seams.Probe.ProbeHTTPStatus(ctx,
 		c.d.Cfg.Cilium.EnvoyReadyURL, "", ciliumProbeTime)
@@ -192,8 +194,9 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumEnvoyDown,
 		fmt.Sprintf("ready_probe_fails=%d", c.fails))
-	if c.killCiliumEnvoyInCycle(ctx, e, tasks,
-		fmt.Sprintf("unready %d consecutive cycles", c.fails)) {
+	_, aborted := c.killCiliumEnvoyInCycle(ctx, e, tasks,
+		fmt.Sprintf("unready %d consecutive cycles", c.fails))
+	if aborted {
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "abort")
 		return
 	}
@@ -206,28 +209,29 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // The xDS bookkeeping resets on a successful kill: the replacement
 // envoy starts its update_rejected counters from zero, so the old
 // baseline sum and streak must not leak into its first reads.
-// Returns aborted=true if ctx was cancelled/expired before acting.
+// Returns (killed, aborted), where aborted=true if ctx was cancelled/expired.
 func (c *CiliumEnvoyCheck) killCiliumEnvoy(ctx context.Context, tasks []wdeps.CtrTask, why string) bool {
-	return c.killCiliumEnvoyInCycle(ctx, nil, tasks, why)
+	_, aborted := c.killCiliumEnvoyInCycle(ctx, nil, tasks, why)
+	return aborted
 }
 
-func (c *CiliumEnvoyCheck) killCiliumEnvoyInCycle(ctx context.Context, e *wdeps.CycleEnv, tasks []wdeps.CtrTask, why string) bool {
+func (c *CiliumEnvoyCheck) killCiliumEnvoyInCycle(ctx context.Context, e *wdeps.CycleEnv, tasks []wdeps.CtrTask, why string) (killed, aborted bool) {
 	if ctx.Err() != nil {
-		return true
+		return false, true
 	}
 	held := c.d.CycleHoldEmergencyHeal(ctx, e)
 	if ctx.Err() != nil {
-		return true
+		return false, true
 	}
 	if held {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-envoy kill held (%s) — maintenance window", why))
-		return false
+		return false, false
 	}
 	if !c.d.State.RateTrySpend("last-cilium-envoy-restart", c.d.Cfg.MinRestartInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-envoy kill skipped (%s) — restart cooldown (<30m)", why))
-		return false
+		return false, false
 	}
 	c.d.StampLocalRemediation(ctx)
 	if killNamedTasks(c.d, tasks, "cilium-envoy") {
@@ -237,11 +241,11 @@ func (c *CiliumEnvoyCheck) killCiliumEnvoyInCycle(ctx context.Context, e *wdeps.
 		c.xdsFails = 0
 		c.xdsInit = false
 		c.d.Actions.WithLabelValues(wdeps.CheckCiliumEnvoy, "sigkill").Inc()
-		return false
+		return true, false
 	}
 	c.d.State.AppendLog(fmt.Sprintf(
 		"suspect: cilium-envoy kill skipped (%s) — no running task to kill", why))
-	return false
+	return false, false
 }
 
 // ParseEnvoyXDSRejected sums the cds/lds/rds update_rejected

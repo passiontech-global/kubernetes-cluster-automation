@@ -377,7 +377,7 @@ func (c *UDPStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 
 	if len(confirmed) > 0 && c.d.Cfg.Wave3.UDPStaleDestroyEnabled {
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			// "ok" is the contract label for a validly-gated cycle —
 			// "held" was never a declared cycles{check,result} value.
 			c.d.CycleResult(wdeps.CheckUDPStale, "ok")

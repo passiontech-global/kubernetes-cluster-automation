@@ -198,7 +198,7 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 		}
 		if !holdChecked {
 			holdChecked = true
-			held = c.d.HoldLocalAction(ctx)
+			held = c.d.CycleHoldLocalAction(ctx, e)
 		}
 		if held {
 			c.d.State.AppendLog(

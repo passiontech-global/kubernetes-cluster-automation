@@ -154,11 +154,11 @@ func (c *ClockJumpCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	logs := konnPodLog(c.d, ctx, konn)
-	if !konnClockErrorRe.MatchString(logs) {
+	if !hasPostStepClockError(logs, stepped) {
 		c.d.CycleResult(wdeps.CheckClockJump, "ok")
 		return
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: clock-jump-session-healer held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckClockJump, "ok")
@@ -170,7 +170,7 @@ func (c *ClockJumpCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckClockJump, "ok")
 		return
 	}
-	if pods.DeleteKonnectivityPod(c.d, ctx, e.Pods) == pods.KonnDeleted {
+	if pods.DeleteKonnectivityPodInCycle(c.d, ctx, e, e.Pods) == pods.KonnDeleted {
 		c.d.State.AppendLog("ACTION: clock-jump-session-healer " +
 			latchdefs.ReasonKonnectivityAgentRecreate +
 			fmt.Sprintf(" %s/%s - fresh clock-step marker + 401/x509 in log",
@@ -178,4 +178,25 @@ func (c *ClockJumpCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.Actions.WithLabelValues(wdeps.CheckClockJump, "pod_delete").Inc()
 	}
 	c.d.CycleResult(wdeps.CheckClockJump, "ok")
+}
+
+// hasPostStepClockError matches konnClockErrorRe on log lines occurring at or
+// after stepped. CRI pod log lines carry a leading RFC3339/RFC3339Nano
+// timestamp; pre-step CRI lines are ignored so historical auth errors never
+// trigger a post-step recreation. Untimestamped lines (e.g. non-CRI fallback)
+// still match.
+func hasPostStepClockError(logs string, stepped time.Time) bool {
+	for line := range strings.SplitSeq(logs, "\n") {
+		if !konnClockErrorRe.MatchString(line) {
+			continue
+		}
+		first, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if ts, err := time.Parse(time.RFC3339Nano, first); err == nil {
+			if ts.Before(stepped) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }

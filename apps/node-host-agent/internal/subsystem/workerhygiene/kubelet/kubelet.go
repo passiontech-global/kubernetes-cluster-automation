@@ -255,6 +255,7 @@ func (c *StallCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.State.Exit(latchdefs.LatchKubeletRuntimeStall, nil)
 	}
 	if restartK0sWorkerGated(c.d, ctx, k0sWorkerRestartGate{
+		env:          e,
 		check:        wdeps.CheckStall,
 		suspectTag:   reason,
 		overloadTag:  reason,
@@ -269,6 +270,7 @@ func (c *StallCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 }
 
 type k0sWorkerRestartGate struct {
+	env          *wdeps.CycleEnv
 	check        string
 	suspectTag   string
 	overloadTag  string
@@ -306,7 +308,7 @@ func restartK0sWorkerGated(d *wdeps.Deps, ctx context.Context, g k0sWorkerRestar
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: %s - k0sworker not settled (<180s), skip restart", g.suspectTag))
 		return false
-	case d.HoldEmergencyHeal(ctx):
+	case d.CycleHoldEmergencyHeal(ctx, g.env):
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: %s - emergency k0sworker restart held by maintenance window, skip", g.suspectTag))
 		return false
@@ -440,6 +442,7 @@ func (c *WatchWedgeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	tag := fmt.Sprintf("kubelet-watch-wedge unseen=%d", missing)
 	if restartK0sWorkerGated(c.d, ctx, k0sWorkerRestartGate{
+		env:          e,
 		check:        wdeps.CheckWatch,
 		suspectTag:   tag,
 		overloadTag:  tag,

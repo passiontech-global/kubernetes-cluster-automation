@@ -65,28 +65,21 @@ func (c *WritableLayerCheck) writableLayerScan(ctx context.Context, e *wdeps.Cyc
 	// emptyDir trees are pod-scoped and small.
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
 	if c.d.DiskUsageAboveWatermark(snapRoot) {
-		snaps, sErr := readDirNamesChecked(snapRoot)
-		if sErr {
-			scanErr = true
-		}
-		if len(snaps) > 0 {
-			mountIDs := snapshotMountIDs(c.d, e)
-			taskUIDs := cycleTaskUIDs(e)
-			for _, snap := range snaps {
-				fsDir := filepath.Join(snap, "fs")
-				size, _ := c.d.WalkBudgeted(e, fsDir)
-				if size <= threshold {
-					continue
-				}
-				var pod *corev1.Pod
-				if uid := snapshotPodUID(c.d, filepath.Base(snap), mountIDs, taskUIDs); uid != "" {
-					pod = podByUID[uid]
-				}
-				if podRegularContainerDeclaresEphemeralStorage(pod) {
-					continue
-				}
-				c.emitWLayerBloatEvent(ctx, pod, fsDir, size)
+		taskUIDs := cycleTaskUIDs(e)
+		if walkActiveOverlayUpperDirs(c.d, e, func(id, fsDir string, size int64, _ bool, mountIDs map[string]string) {
+			if size <= threshold {
+				return
 			}
+			var pod *corev1.Pod
+			if uid := snapshotPodUID(c.d, id, mountIDs, taskUIDs); uid != "" {
+				pod = podByUID[uid]
+			}
+			if podRegularContainerDeclaresEphemeralStorage(pod) {
+				return
+			}
+			c.emitWLayerBloatEvent(ctx, pod, fsDir, size)
+		}) {
+			scanErr = true
 		}
 	}
 	// (b) kubelet pod emptyDir volumes of pods without the limit —

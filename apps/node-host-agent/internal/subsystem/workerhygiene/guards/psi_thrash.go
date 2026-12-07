@@ -386,7 +386,7 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// L1↔L3 hold: check maintenance BEFORE spending the cooldown
 	// budget so a drain does not burn last-psi-evict.
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: psi-memory-thrash evict held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckPSIThrash, "ok")

@@ -170,6 +170,7 @@ func (c *CertCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		c.d.State.Enter(latchdefs.LatchWorkerKubeletCertExpiring, "reload-drift: "+driftEvidence)
 		if restartK0sWorkerGated(c.d, ctx, k0sWorkerRestartGate{
+			env:          e,
 			check:        wdeps.CheckKubeletCert,
 			suspectTag:   "kubelet-cert reload drift",
 			actionDetail: fmt.Sprintf("kubelet-cert-reload-drift (%s, persisted %dx)", driftEvidence, c.DriftFails),

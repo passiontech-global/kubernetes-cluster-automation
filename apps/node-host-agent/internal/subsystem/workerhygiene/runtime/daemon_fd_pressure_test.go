@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -24,6 +28,12 @@ func seedProcDaemonFDs(t *testing.T, procRoot string, pid int, comm string, cmdl
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "status"), []byte("Name:\t"+comm+"\nUid:\t0\t0\t0\t0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte("0::/system.slice/"+comm+".service\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if len(cmdline) > 0 {
@@ -228,5 +238,62 @@ func TestDaemonFDPressureMatchesK0sControllerWithHoistedCmdline(t *testing.T) {
 	}
 	if logs := e.LogLines(t); !strings.Contains(logs, "k0scontroller") {
 		t.Fatalf("expected k0scontroller in STATE-ENTER log, got:\n%s", logs)
+	}
+}
+
+func TestDaemonFDPressureFiltersSpoofedKubepodsNonRootAndRestrictsCiliumAgent(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*runtime.DaemonFDPressureCheck](e.H, wdeps.CheckDaemonFDPressure)
+
+	// (1) containerd running inside kubepods must be ignored.
+	seedProcDaemonFDs(t, e.ProcDir, 501, "containerd", nil, 100, makeTargets(95, "socket:[1]"))
+	_ = os.WriteFile(filepath.Join(e.ProcDir, "501", "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice/cri-containerd-1.scope\n"), 0o644)
+
+	// (2) non-root kubelet in host cgroup must be ignored.
+	seedProcDaemonFDs(t, e.ProcDir, 502, "kubelet", nil, 100, makeTargets(95, "socket:[1]"))
+	_ = os.WriteFile(filepath.Join(e.ProcDir, "502", "status"), []byte("Name:\tkubelet\nUid:\t1000\t1000\t1000\t1000\n"), 0o644)
+
+	// (3) cilium-agent outside kube-system pod UID (e.g. default ns pod) must be ignored.
+	seedProcDaemonFDs(t, e.ProcDir, 503, "cilium-agent", nil, 100, makeTargets(95, "socket:[1]"))
+	_ = os.WriteFile(filepath.Join(e.ProcDir, "503", "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDB, "-", "_")+".slice/cri-containerd-2.scope\n"), 0o644)
+
+	// (4) cilium-agent inside host cgroup must be ignored.
+	seedProcDaemonFDs(t, e.ProcDir, 504, "cilium-agent", nil, 100, makeTargets(95, "socket:[1]"))
+
+	defaultPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fake-cilium", Namespace: "default", UID: types.UID(wdepstest.UIDB)},
+	}
+	kubeSysCilium := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cilium-abc", Namespace: "kube-system", UID: types.UID(wdepstest.UIDC)},
+	}
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{defaultPod, kubeSysCilium},
+		PidsOnce:     func() []int { return []int{501, 502, 503, 504} },
+		PidsOK:       func() bool { return true },
+	}
+	for range 3 {
+		chk.Run(context.Background(), ce)
+	}
+	if e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("spoofed kubepods/non-root/non-kube-system daemons must not latch")
+	}
+
+	// (5) Real Uid:0 cilium-agent inside verified kube-system pod UID MUST latch after 3 ticks.
+	seedProcDaemonFDs(t, e.ProcDir, 505, "cilium-agent", nil, 100, makeTargets(95, "socket:[1]"))
+	_ = os.WriteFile(filepath.Join(e.ProcDir, "505", "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDC, "-", "_")+".slice/cri-containerd-3.scope\n"), 0o644)
+	ce.PidsOnce = func() []int { return []int{501, 502, 503, 504, 505} }
+	for range 3 {
+		chk.Run(context.Background(), ce)
+	}
+	if !e.H.State.Exists(latchdefs.LatchDaemonFDPressure) {
+		t.Fatal("real kube-system root cilium-agent must latch daemon-fd-pressure")
+	}
+	if logs := e.LogLines(t); !strings.Contains(logs, "cilium-agent") {
+		t.Fatalf("expected cilium-agent in log, got:\n%s", logs)
 	}
 }

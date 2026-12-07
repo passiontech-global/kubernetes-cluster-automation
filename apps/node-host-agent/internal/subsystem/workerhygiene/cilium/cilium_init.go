@@ -6,7 +6,7 @@ package cilium
 import (
 	"context"
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -54,7 +54,20 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
 		return
 	}
-	initEps := strings.Count(string(body), "reserved:init")
+	eps, err := ParseCiliumEndpoints(body)
+	if err != nil {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: cilium-init-stuck /v1/endpoint parse failed: %v — inconclusive, keeping state",
+			err))
+		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
+		return
+	}
+	initEps := 0
+	for i := range eps {
+		if slices.Contains(eps[i].IdentityLabels, "reserved:init") {
+			initEps++
+		}
+	}
 	if initEps == 0 {
 		c.Fails = 0
 		c.d.State.Exit(latchdefs.LatchCiliumInitStuck, nil)

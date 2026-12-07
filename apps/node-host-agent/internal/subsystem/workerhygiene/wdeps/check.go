@@ -212,9 +212,12 @@ type CycleEnv struct {
 
 	podByUID map[string]*corev1.Pod
 
-	mountEntries []MountEntry
-	mountLines   int
-	mountParsed  bool
+	mountEntries      []MountEntry
+	mountLines        int
+	mountParsed       bool
+	snapshotUpperDirs []string
+	snapshotMountIDs  map[string]string
+	snapshotMountDone bool
 
 	leases     []CtrLease
 	leasesErr  error

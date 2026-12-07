@@ -165,7 +165,7 @@ func (c *CgroupThrottleCheck) checkVMAPressure(ctx context.Context, e *wdeps.Cyc
 	prevMax := maxMapCount
 	ceiling := c.d.Cfg.Wave3.VMAMaxCeiling
 	if maxMapCount < ceiling {
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.SuspectLog("vma-max-raise-held", fmt.Sprintf(
 				"suspect: vma-pressure vm.max_map_count raise held by maintenance (pid=%d vmas=%d util=%.2f)",
 				worstPID, worstVMACount, util), cgroupSuspectLogCadence)

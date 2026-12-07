@@ -178,6 +178,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 			continue
 		} else {
 			wantPID, wantStart := readWedgedInitIdentity(c.d.State.Dir, id)
+			initHandled := false
 			if err == nil {
 				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidData))); err == nil &&
 					pid > 0 && c.d.PidLive(pid) {
@@ -187,6 +188,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 							"suspect: init pid=%d of %.12s not in a pod cgroup for container — kill refused (recycled pid?)",
 							pid, id))
 					default:
+						initHandled = true
 						comm, startTime, ok := c.d.Proc.Identity(pid)
 						switch {
 						case !ok:
@@ -201,6 +203,20 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 							c.d.State.AppendLog(fmt.Sprintf(
 								"suspect: init pid=%d starttime=%s of %.12s changed from pid=%d starttime=%s — kill refused (recycled pid?)",
 								pid, startTime, id, wantPID, wantStart))
+							initKillFailed = true
+							c.d.State.RateSpend("wedged-seen-" + id)
+						case wantPID == 0 && startTime != "":
+							c.d.State.AppendLog(fmt.Sprintf(
+								"suspect: init pid=%d of %.12s in container cgroup without recorded initial identity — kill refused, refreshing marker",
+								pid, id))
+							initKillFailed = true
+							if c.d.State.Dir != "" {
+								_ = fsx.WriteFileAtomic(
+									filepath.Join(c.d.State.Dir, wedgedInitPrefix+id),
+									fmt.Sprintf("%d %s\n", pid, startTime),
+								)
+							}
+							c.d.State.RateSpend("wedged-seen-" + id)
 						default:
 							if err := c.d.KillPIDVerified(pid, syscall.SIGKILL, comm, startTime); err != nil {
 								if !errors.Is(err, syscall.ESRCH) && !procfs.IsGone(err) {
@@ -214,6 +230,15 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 							}
 						}
 					}
+				}
+			}
+			if !initKillFailed && !initHandled && wantPID == 0 {
+				if livePID := c.liveProcInContainerCgroup(pids, id); livePID > 0 {
+					c.d.State.AppendLog(fmt.Sprintf(
+						"suspect: ctr task %.12s has live pid=%d in container cgroup without recorded init identity — skip rm, refreshing marker",
+						id, livePID))
+					initKillFailed = true
+					c.d.State.RateSpend("wedged-seen-" + id)
 				}
 			}
 		}
@@ -325,6 +350,18 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 			wdeps.CheckCtrTasks, nil)
 	}
 	return taskReadErr
+}
+
+func (c *CtrTasksCheck) liveProcInContainerCgroup(pids []int, id string) int {
+	for _, pid := range pids {
+		if pid <= 1 || !c.d.PidLive(pid) {
+			continue
+		}
+		if c.d.Proc.CgroupContains(pid, podCgroupSubstr) && c.d.Proc.CgroupContains(pid, id) {
+			return pid
+		}
+	}
+	return 0
 }
 
 // mountinfoReadable reports whether mountinfoFile exists and parses at least

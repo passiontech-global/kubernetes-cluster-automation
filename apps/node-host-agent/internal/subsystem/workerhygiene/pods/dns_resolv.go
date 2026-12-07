@@ -559,7 +559,7 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.State.Enter(latchdefs.LatchDNSResolvStale, staleStr)
 	c.fails++
 	switch {
-	case c.fails >= c.d.Cfg.ConsecNeeded && c.d.HoldEmergencyHeal(ctx):
+	case c.fails >= c.d.Cfg.ConsecNeeded && c.d.CycleHoldEmergencyHeal(ctx, e):
 		c.d.State.AppendLog(fmt.Sprintf("suspect: dns-resolv-stale %s — emergency heal held by maintenance window",
 			staleStr))
 	case c.fails >= c.d.Cfg.ConsecNeeded &&

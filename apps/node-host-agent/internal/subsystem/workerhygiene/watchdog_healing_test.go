@@ -309,6 +309,8 @@ func TestCheckDiskBloatSnapshotEvicts(t *testing.T) {
 	}
 	wdepstest.WriteFile(t, filepath.Join(e.CtrDir, "snapctr1", "config.json"),
 		`{"annotations": {"io.kubernetes.pod.uid": "`+wdepstest.UIDA+`"}}`)
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"10 1 0:50 / "+e.CtrDir+"/snapctr1/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/snapctr1/fs\n")
 
 	wdepstest.Check[*runtime.DiskBloatCheck](e.H, wdeps.CheckDiskBloat).Run(context.Background(), &wdeps.CycleEnv{
 		Pods: []corev1.Pod{*victim}, APIOK: true, WorkerActive: true})
@@ -536,15 +538,24 @@ func writeThrashFiles(t *testing.T, e *env, avg60 float64, availKB, totalKB int)
 func TestCheckPSIThrashLatchesAndEvicts(t *testing.T) {
 	e := fixture(t)
 	wdepstest.WriteThrashFiles(t, e.Fixture, 30.0, 50000, 1000000)
+	isCtrl := true
 	hog := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "memhog", Namespace: "app", UID: types.UID(wdepstest.UIDA)},
+			Name: "memhog", Namespace: "app", UID: types.UID(wdepstest.UIDA),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "memhog-rs", Controller: &isCtrl,
+			}},
+		},
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	small := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "tiny", Namespace: "app", UID: types.UID(wdepstest.UIDB)},
+			Name: "tiny", Namespace: "app", UID: types.UID(wdepstest.UIDB),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "tiny-rs", Controller: &isCtrl,
+			}},
+		},
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -637,15 +648,24 @@ func TestCheckPSIThrashNeedsBothSignals(t *testing.T) {
 func TestCheckPSIThrashSystemPodsSafe(t *testing.T) {
 	e := fixture(t)
 	wdepstest.WriteThrashFiles(t, e.Fixture, 30.0, 50000, 1000000)
+	isCtrl := true
 	syspod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "kube-proxy-x1", Namespace: "kube-system", UID: types.UID(wdepstest.UIDA)},
+			Name: "kube-proxy-x1", Namespace: "kube-system", UID: types.UID(wdepstest.UIDA),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", Controller: &isCtrl,
+			}},
+		},
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	work := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "workload", Namespace: "app", UID: types.UID(wdepstest.UIDB)},
+			Name: "workload", Namespace: "app", UID: types.UID(wdepstest.UIDB),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "workload-rs", Controller: &isCtrl,
+			}},
+		},
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}

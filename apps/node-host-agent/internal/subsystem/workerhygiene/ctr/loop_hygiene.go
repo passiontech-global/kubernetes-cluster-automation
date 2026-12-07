@@ -248,7 +248,7 @@ func (c *MountinfoCheck) loopMountedAnywhere(pid1Sources map[string]bool,
 			}
 			data, err := os.ReadFile(c.d.Proc.File(pid, "mountinfo"))
 			if err != nil {
-				if !os.IsNotExist(err) {
+				if !procfs.IsGone(err) {
 					// Unreadable /proc/<pid>/mountinfo (e.g. EACCES) cannot
 					// prove a container mount namespace does not mount dev.
 					scanErr = true

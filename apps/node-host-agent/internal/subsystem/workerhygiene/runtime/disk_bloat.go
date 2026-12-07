@@ -20,9 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // disk-bloat disk-bloat thresholds: above the warn watermark the
@@ -186,29 +184,15 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 			}
 		}
 	}
-	// (2) containerd overlayfs snapshots — <id>/fs is the unpacked
-	// layer content; a leaked snapshot pins real disk. The CRI
-	// plugin uses the container ID (== the task dir name) as the
-	// snapshot key, so a live task dir maps the snapshot back to
-	// its pod's uid for the eviction decision; unresolvable
-	// snapshots stay hits-only. The root is the configured ACTIVE
-	// snapshotter (WLayerSnapshotsDir) — the same knob the
-	// writable-layer scan walks, not a second hardcoded derivation.
-	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
-	mountIDs := snapshotMountIDs(c.d, e)
+	// (2) active containerd overlayfs snapshots — filter via host mountinfo
+	// upperdir= mounts so immutable committed image layers are never walked.
 	taskUIDs := cycleTaskUIDs(e)
-	snaps, sErr := readDirNamesChecked(snapRoot)
-	if sErr {
-		scanErr = true
-	}
-	for _, snap := range snaps {
-		id := filepath.Base(snap)
-		size, trunc := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+	if walkActiveOverlayUpperDirs(c.d, e, func(id, _ string, size int64, trunc bool, mountIDs map[string]string) {
 		if trunc {
 			scanErr = true
 		}
 		if size <= 0 {
-			continue
+			return
 		}
 		uid := snapshotPodUID(c.d, id, mountIDs, taskUIDs)
 		if uid != "" {
@@ -221,6 +205,8 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 			hits = append(hits, bloatHit{
 				label: "snapshot " + id, bytes: size})
 		}
+	}) {
+		scanErr = true
 	}
 	// (3) pod stdout log dirs — <PodLogsDir>/<ns>_<pod>_<uid>/: the
 	// containerd CRI writes container logs here (rotated at 10MiB ×
@@ -271,54 +257,49 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 	return hits, podTotals, podByUID, scanErr
 }
 
-// snapshotMountIDs parses the host /proc/1/mountinfo once and maps
-// each overlayfs snapshot ("<snapRoot>/<id>/fs" used as a mount's
-// upperdir=) to the containerd task id whose rootfs mount consumes
-// it — the mount point is <taskRoot>/<id>/rootfs. containerd names
-// snapshot dirs numerically, so the dir name alone can never key a
-// task dir; the live mount is the only snapshot→container binding.
-// "" map on an unreadable mountinfo (callers fall back to the
-// name-keyed lookup).
+// snapshotMountIDs delegates to (*wdeps.Deps).SnapshotMountIDs.
 func snapshotMountIDs(d *wdeps.Deps, e *wdeps.CycleEnv) map[string]string {
-	entries, _, err := d.MountinfoEntries(e)
-	if err != nil {
-		return nil
+	return d.SnapshotMountIDs(e)
+}
+
+// walkActiveOverlayUpperDirs walks <WLayerSnapshotsDir>/<id>/fs only for
+// snapshot IDs actively mounted as an overlayfs upperdir in mountinfo,
+// skipping immutable committed image layers. Returns true on read error.
+func walkActiveOverlayUpperDirs(
+	d *wdeps.Deps,
+	e *wdeps.CycleEnv,
+	visit func(id, fsDir string, size int64, trunc bool, mountIDs map[string]string),
+) bool {
+	snapRoot := d.Cfg.Disk.WLayerSnapshotsDir
+	if _, err := os.Stat(snapRoot); err != nil {
+		return !os.IsNotExist(err)
 	}
-	hostTaskRoot := fsx.HostSidePath(d.Cfg.CtrTaskRoot)
-	hostSandboxRoot := fsx.HostSidePath(d.Cfg.SandboxCtlRoot)
-	hostSnapRoot := fsx.HostSidePath(d.Cfg.Disk.WLayerSnapshotsDir) + "/"
-	out := map[string]string{}
-	for _, ent := range entries {
-		if !ent.HasMount || !ent.HasSep {
+	ids, mountIDs, ok := d.OverlayUpperDirs(e)
+	if !ok {
+		// Mountinfo unreadable: cannot separate active container upperdirs
+		// from immutable committed image layers.
+		return true
+	}
+	if len(ids) == 0 {
+		return false
+	}
+	readErr := false
+	for _, id := range ids {
+		fsDir := filepath.Join(snapRoot, id, "fs")
+		info, serr := os.Stat(fsDir)
+		if serr != nil {
+			if !os.IsNotExist(serr) {
+				readErr = true
+			}
 			continue
 		}
-		mount := ent.Mountpoint
-		var taskID string
-		for _, root := range []string{hostTaskRoot, hostSandboxRoot} {
-			if strings.HasPrefix(mount, root+"/") &&
-				strings.HasSuffix(mount, "/rootfs") {
-				taskID = filepath.Base(strings.TrimSuffix(mount, "/rootfs"))
-				break
-			}
-		}
-		if taskID == "" {
+		if !info.IsDir() {
 			continue
 		}
-		for opt := range strings.SplitSeq(ent.SuperOpts, ",") {
-			if !strings.HasPrefix(opt, "upperdir=") {
-				continue
-			}
-			up := procfs.UnescapeMountPath(strings.TrimPrefix(opt, "upperdir="))
-			if rel, ok := strings.CutPrefix(up, hostSnapRoot); ok {
-				// rel = "<id>/fs" — the snapshot dir name.
-				if fsDir, ok := strings.CutSuffix(rel, "/fs"); ok &&
-					!strings.Contains(fsDir, "/") {
-					out[fsDir] = taskID
-				}
-			}
-		}
+		size, trunc := d.WalkBudgeted(e, fsDir)
+		visit(id, fsDir, size, trunc, mountIDs)
 	}
-	return out
+	return readErr
 }
 
 // taskDirPodUID resolves a containerd task/sandbox dir id back to
@@ -468,7 +449,7 @@ func (c *DiskBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// L1↔L3 hold: check maintenance BEFORE spending the cooldown
 	// budget so a drain does not burn last-disk-bloat-evict.
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("cleanup: disk-bloat evict held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckDiskBloat, "ok")

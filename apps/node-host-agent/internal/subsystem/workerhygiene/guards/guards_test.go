@@ -598,10 +598,11 @@ func TestGuardsNilClientDoesNotPanic(t *testing.T) {
 			fmt.Sprintf("%d\n", 2<<30))
 		e.MkStatProc(t, 5001, "hog", "S", "")
 		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5001", "cgroup"), "0::/"+cgRel+"/c.scope\n")
+		isCtrl := true
 		victim := corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "hog", Namespace: "default", UID: types.UID(uid),
-				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs"}},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs", Controller: &isCtrl}},
 			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}

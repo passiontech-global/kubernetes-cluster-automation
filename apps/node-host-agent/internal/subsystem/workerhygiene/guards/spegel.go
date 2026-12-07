@@ -93,7 +93,7 @@ func (c *SpegelCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckSpegel, "abort")
 			return
 		}
-		if c.d.HoldLocalAction(ctx) {
+		if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("suspect: spegel-mirror pod delete held — " +
 				"cluster maintenance in progress")
 			c.d.CycleResult(wdeps.CheckSpegel, "ok")
@@ -150,7 +150,7 @@ func (c *SpegelCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckSpegel, "abort")
 		return
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog("suspect: spegel-mirror pod delete held — " +
 			"cluster maintenance in progress")
 		c.d.CycleResult(wdeps.CheckSpegel, "ok")

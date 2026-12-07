@@ -117,11 +117,8 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	c.fails++
-	if c.fails < 2 {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: kubelet-checkpoint worker unhealthy (%d/2) — awaiting confirmation",
-			c.fails))
+	if c.d.StreakPending(&c.fails,
+		"suspect: kubelet-checkpoint worker unhealthy — awaiting confirmation") {
 		c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "ok")
 		return
 	}

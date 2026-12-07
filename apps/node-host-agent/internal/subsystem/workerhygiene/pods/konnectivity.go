@@ -164,9 +164,15 @@ const (
 // recreates the pod with freshly baked env.
 // Anchored name match + namespace pin (see KonnPodRe comment).
 func DeleteKonnectivityPod(d *wdeps.Deps, ctx context.Context, pods []corev1.Pod) KonnDeleteResult {
+	return DeleteKonnectivityPodInCycle(d, ctx, nil, pods)
+}
+
+// DeleteKonnectivityPodInCycle deletes this node's konnectivity-agent pod
+// using CycleHoldLocalAction when e is provided.
+func DeleteKonnectivityPodInCycle(d *wdeps.Deps, ctx context.Context, e *wdeps.CycleEnv, pods []corev1.Pod) KonnDeleteResult {
 	// L1↔L3 hold: deleting the konnectivity agent mid cluster-
 	// maintenance severs the very control path a drain needs.
-	if d.HoldLocalAction(ctx) {
+	if d.CycleHoldLocalAction(ctx, e) {
 		d.State.AppendLog("suspect: konnectivity pod delete held — " +
 			"cluster maintenance in progress")
 		return KonnHeldOrErr
@@ -357,12 +363,12 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			// last-konn-restart, reset Fails, or log KONNECTIVITY-IP-RESTART.
 			c.d.State.AppendLog("suspect: konnectivity stale-id " +
 				"remediation held — apiserver unhealthy, proxy-agent kept")
-		} else if c.d.HoldLocalAction(ctx) {
+		} else if c.d.CycleHoldLocalAction(ctx, e) {
 			c.d.State.AppendLog("suspect: konnectivity pod delete held — cluster maintenance in progress")
 		} else if c.d.State.RateTrySpend("last-konn-restart", c.d.Cfg.MinRestartInterval) {
 			// Budget spent atomically BEFORE acting — a failed action
 			// still consumed it (conservative, rate_spend parity).
-			switch DeleteKonnectivityPod(c.d, ctx, e.Pods) {
+			switch DeleteKonnectivityPodInCycle(c.d, ctx, e, e.Pods) {
 			case KonnDeleted:
 				c.Fails = 0
 				// NPD contract: "recreating konnectivity-agent ..." fires the

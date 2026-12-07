@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -178,14 +179,14 @@ func dzShimScopeChecked(d *wdeps.Deps, pid int) (ns, sid string, ok, inconclusiv
 	fdDir := d.Proc.File(pid, "fd")
 	fds, err := os.ReadDir(fdDir)
 	if err != nil {
-		return "", "", false, !os.IsNotExist(err)
+		return "", "", false, !procfs.IsGone(err)
 	}
 	taskParent := filepath.Dir(hostTaskRoot)
 	fdReadErr := false
 	for _, fd := range fds {
 		target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !procfs.IsGone(err) {
 				fdReadErr = true
 			}
 			continue

@@ -76,12 +76,23 @@ func TestScanBloatAndWLayerShareWalkCache(t *testing.T) {
 		wdepstest.WriteFile(t,
 			filepath.Join(snaps, id, "fs", "layer.bin"), "x")
 	}
+	// Committed image layer without an active overlayfs mount must NOT be walked.
+	wdepstest.WriteFile(t,
+		filepath.Join(snaps, "committed-img-layer", "fs", "blob.bin"), "xxxx")
+
+	mountinfo := strings.Join([]string{
+		"10 1 0:50 / " + cfg.CtrTaskRoot + "/t-1/rootfs rw - overlay overlay rw,upperdir=" + snaps + "/1/fs",
+		"11 1 0:51 / " + cfg.CtrTaskRoot + "/t-2/rootfs rw - overlay overlay rw,upperdir=" + snaps + "/2/fs",
+		"12 1 0:52 / " + cfg.CtrTaskRoot + "/t-3/rootfs rw - overlay overlay rw,upperdir=" + snaps + "/3/fs",
+	}, "\n")
+	wdepstest.WriteFile(t, cfg.MountinfoFile, mountinfo)
 
 	cache := map[string][2]int64{}
 	var walked []string
 	e := &wdeps.CycleEnv{
-		APIOK:        true,
-		WorkerActive: true,
+		APIOK:         true,
+		WorkerActive:  true,
+		MountinfoOnce: func() ([]byte, error) { return []byte(mountinfo), nil },
 		// Mirror the production CycleEnv closure: cache per root,
 		// count only real (uncached) walks.
 		WalkOnce: func(root string) (int64, bool) {

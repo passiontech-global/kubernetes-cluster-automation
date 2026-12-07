@@ -456,7 +456,7 @@ func (c *InotifyPressureCheck) maybeEvictRunaway(ctx context.Context,
 	}
 	// L1↔L3 hold BEFORE the cooldown spend so a drain doesn't burn
 	// last-inotify-evict.
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(
 			"cleanup: inotify-pressure-hygiene evict held - cluster maintenance in progress")
 		return

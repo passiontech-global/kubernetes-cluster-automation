@@ -282,7 +282,7 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	// Remedies run on evidence, not on the latch — a SYN_SENT pile
 	// or a leaking pod is actionable even below the warn ratio.
-	c.reapSynSent(ctx, synSentByRep)
+	c.reapSynSent(ctx, e, synSentByRep)
 	evictOK := c.evictPortLeakers(ctx, e, maxCloseWait, ceiling, reps, pids)
 
 	if cleared {
@@ -329,7 +329,7 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // reapSynSent destroys wedged SYN_SENT sockets per netns — each
 // rep pid's census count gates its own destroy pass inside that
 // netns, bounded by the floor and the kill knob.
-func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, synSentByRep map[int]int) {
+func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, e *wdeps.CycleEnv, synSentByRep map[int]int) {
 	if !c.d.Cfg.Wave2.SynSentKillEnabled {
 		return
 	}
@@ -347,7 +347,7 @@ func (c *EphemeralPortsCheck) reapSynSent(ctx context.Context, synSentByRep map[
 		}
 		if !holdChecked {
 			holdChecked = true
-			held = c.d.HoldLocalAction(ctx)
+			held = c.d.CycleHoldLocalAction(ctx, e)
 		}
 		if held {
 			c.d.State.AppendLog(
@@ -582,7 +582,7 @@ func (c *EphemeralPortsCheck) evictPortLeakers(ctx context.Context,
 	if !confirmed {
 		return true
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(
 			"cleanup: ephemeral-port-pressure evict held - cluster maintenance in progress")
 		return true

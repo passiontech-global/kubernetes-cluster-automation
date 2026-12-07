@@ -224,9 +224,12 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		if !fdSnapLoaded {
 			fdSnap = c.d.CycleProcFDs(e)
 			fdSnapLoaded = true
-			if !fdSnap.OK || fdSnap.NonGone {
+			if !fdSnap.OK {
 				inconclusive = true
 			}
+		}
+		if fdSnap.NonGoneByPID[pid] {
+			inconclusive = true
 		}
 		for _, fd := range fdSnap.ByPID[pid] {
 			cleanTarget := filepath.Clean(strings.TrimSuffix(fd.Target, " (deleted)"))
@@ -408,7 +411,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		fmt.Sprintf("ebusy-mount=%s pid=%d uid=%s",
 			confirmedIncidents[0].mount, confirmedIncidents[0].pid, confirmedIncidents[0].uid))
 
-	held := c.d.HoldLocalAction(ctx)
+	held := c.d.CycleHoldLocalAction(ctx, e)
 	umountResult := map[string]bool{}
 	actions := 0
 	for _, inc := range confirmedIncidents {

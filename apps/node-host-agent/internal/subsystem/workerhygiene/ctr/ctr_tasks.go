@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -64,7 +65,7 @@ func (c *CtrTasksCheck) shimReadInconclusive(pid int) bool {
 func verifyHostRootShim(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 	cgData, err := os.ReadFile(d.Proc.File(pid, "cgroup"))
 	if err != nil {
-		return false, !os.IsNotExist(err)
+		return false, !procfs.IsGone(err)
 	}
 	cg := strings.TrimSpace(string(cgData))
 	if cg == "" || strings.Contains(cg, podCgroupSubstr) {
@@ -72,7 +73,7 @@ func verifyHostRootShim(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 	}
 	ruid, euid, err := d.Proc.StatusUIDs(pid)
 	if err != nil {
-		return false, !os.IsNotExist(err)
+		return false, !procfs.IsGone(err)
 	}
 	return ruid == 0 && euid == 0, false
 }

@@ -352,3 +352,47 @@ func TestPLEGScrapeErrorIsInconclusive(t *testing.T) {
 		t.Fatal("missing PLEG family must keep the latch")
 	}
 }
+
+func TestPLEGZeroFastBucketsAndCounterReset(t *testing.T) {
+	// (1) All-slow histogram with zero fast-bucket count still sets hasFastCum
+	// and flags growing slow tail across scrapes.
+	e := fixture(t)
+	e.SDReply.Set("is-active k0sworker.service", "active")
+	mkZeroFast := func(slow, sum, count float64) string {
+		return fmt.Sprintf(`kubelet_pleg_relist_duration_seconds_bucket{le="0.5"} 0
+kubelet_pleg_relist_duration_seconds_bucket{le="5"} 0
+kubelet_pleg_relist_duration_seconds_bucket{le="10"} %v
+kubelet_pleg_relist_duration_seconds_bucket{le="+Inf"} %v
+kubelet_pleg_relist_duration_seconds_sum %v
+kubelet_pleg_relist_duration_seconds_count %v
+kubelet_pleg_last_seen_seconds %d
+`, slow, slow, sum, count, e.Now.Unix())
+	}
+	e.MetricsBody = mkZeroFast(1, 0.2, 1) // baseline: avg=0.2s (<5s), fastCum=0
+	e.H.Cycle(context.Background())
+	e.MetricsBody = mkZeroFast(2, 0.4, 2) // slow tail grew +1 with fastCum=0 -> fail 1
+	e.H.Cycle(context.Background())
+	e.MetricsBody = mkZeroFast(3, 0.6, 3) // slow tail grew +1 -> fail 2 -> latch!
+	e.H.Cycle(context.Background())
+	if !e.H.State.Exists("kubelet-pleg-unhealthy") {
+		t.Fatal("zero-fast-bucket histogram with growing slow tail must latch")
+	}
+
+	// (2) Counter reset (kubelet restart) resets prevFast instead of leaking stale baseline.
+	e2 := fixture(t)
+	e2.SDReply.Set("is-active k0sworker.service", "active")
+	e2.MetricsBody = plegHistogram(e2.Now, 90, 0, 9.0, 100) // prevCount=100, prevFast=90 (10 slow)
+	e2.H.Cycle(context.Background())
+	// Restarted kubelet with summary metrics (no buckets) at count=5, then healthy histogram count=10.
+	e2.MetricsBody = fmt.Sprintf(`kubelet_pleg_relist_duration_seconds{quantile="0.99"} 0.01
+kubelet_pleg_relist_duration_seconds_sum 0.05
+kubelet_pleg_relist_duration_seconds_count 5
+kubelet_pleg_last_seen_seconds %d
+`, e2.Now.Unix())
+	e2.H.Cycle(context.Background())
+	e2.MetricsBody = plegHistogram(e2.Now, 10, 0, 0.1, 10)
+	e2.H.Cycle(context.Background())
+	if e2.H.State.Exists("kubelet-pleg-unhealthy") {
+		t.Fatal("stale prevFast across counter reset must not cause false latch")
+	}
+}

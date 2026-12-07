@@ -37,7 +37,7 @@ func TestCiliumInitStuckKills(t *testing.T) {
 func TestCiliumInitStuckTransientNoKill(t *testing.T) {
 	e := fixture(t)
 	e.MkCiliumTask(t, 9401)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	e.H.Cycle(context.Background())
 	// Endpoint resolves before the second cycle — transient, reset.
 	e.UnixBody = []byte(`[]`)
@@ -53,7 +53,7 @@ func TestCiliumInitStuckTransientNoKill(t *testing.T) {
 func TestCiliumInitStuckInconclusiveKeepsCounter(t *testing.T) {
 	e := fixture(t)
 	e.MkCiliumTask(t, 9402)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	e.H.Cycle(context.Background())
 	if wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit).Fails != 1 {
 		t.Fatalf("counter=%d want 1", wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit).Fails)
@@ -88,7 +88,7 @@ func TestCiliumInitGatedAndUnreachable(t *testing.T) {
 	e = fixture(t)
 	e.MkCiliumTask(t, 9420)
 	e.H.Cfg.CtrTaskRoot = filepath.Join(e.CtrDir, "gone")
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Fails = 1
 	c.Run(context.Background(), initCycle(true))
@@ -101,7 +101,7 @@ func TestCiliumInitGatedAndUnreachable(t *testing.T) {
 // wedge, the streak and latch clear (L10).
 func TestCiliumInitNoTasksResets(t *testing.T) {
 	e := fixture(t)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	e.H.State.Enter(latchdefs.LatchCiliumInitStuck, "stale")
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Fails = 5
@@ -121,7 +121,7 @@ func TestCiliumInitRemedyGates(t *testing.T) {
 	// API unreachable — the restarted agent could not resync.
 	e := fixture(t)
 	e.MkCiliumTask(t, 9421)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Run(context.Background(), initCycle(false))
 	c.Run(context.Background(), initCycle(false))
@@ -135,7 +135,7 @@ func TestCiliumInitRemedyGates(t *testing.T) {
 	// Node overloaded — the restart gate holds.
 	e = fixture(t)
 	e.MkCiliumTask(t, 9422)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	e.H.State.Enter(latchdefs.LatchNodeOverloaded, "")
 	c = wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Run(context.Background(), initCycle(true))
@@ -150,7 +150,7 @@ func TestCiliumInitRemedyGates(t *testing.T) {
 	// Restart cooldown — the shared budget bounds the kill.
 	e = fixture(t)
 	e.MkCiliumTask(t, 9423)
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	e.H.State.RateSpend("last-cilium-restart")
 	c = wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Run(context.Background(), initCycle(true))
@@ -171,7 +171,7 @@ func TestCiliumInitRemedyGates(t *testing.T) {
 func TestCiliumInitDeadTaskNoKill(t *testing.T) {
 	e := fixture(t)
 	e.MkTask(t, wdepstest.UIDC, "cilium-agent", 9424) // pid never live
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Run(context.Background(), initCycle(true))
 	c.Run(context.Background(), initCycle(true))
@@ -188,7 +188,7 @@ func TestCiliumH11RefusesRecycledPIDAndWrongCgroup(t *testing.T) {
 	e := fixture(t)
 	e.MkCiliumTask(t, 9430)
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9430", "cgroup"), "0::/system.slice/unrelated.service\n")
-	e.UnixBody = []byte(`reserved:init`)
+	e.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
 	c.Run(context.Background(), initCycle(true))
 	c.Run(context.Background(), initCycle(true))
@@ -202,7 +202,7 @@ func TestCiliumH11RefusesRecycledPIDAndWrongCgroup(t *testing.T) {
 	// Starttime changed between BuildTaskMap and kill -> KillPIDVerified refuses SIGKILL.
 	e2 := fixture(t)
 	e2.MkCiliumTask(t, 9431)
-	e2.UnixBody = []byte(`reserved:init`)
+	e2.UnixBody = []byte(`[{"id":1,"status":{"identity":{"labels":["reserved:init"]}}}]`)
 	c2 := wdepstest.Check[*cilium.CiliumInitCheck](e2.H, wdeps.CheckCiliumInit)
 	tasks, _ := e2.H.BuildTaskMap()
 	wdepstest.WriteFile(t, filepath.Join(e2.ProcDir, "9431", "stat"),
@@ -219,5 +219,35 @@ func TestCiliumH11RefusesRecycledPIDAndWrongCgroup(t *testing.T) {
 	})
 	if len(e2.Kills) != 0 {
 		t.Fatalf("SIGKILLed PID whose starttime changed: %+v", e2.Kills)
+	}
+}
+
+func TestCiliumInitIgnoresPolicyLogMentionsAndAbortsMalformedJSON(t *testing.T) {
+	// "reserved:init" in status.policy / status.log must NOT count when
+	// status.identity.labels is normal pod labels.
+	e := fixture(t)
+	e.MkCiliumTask(t, 9440)
+	e.UnixBody = []byte(`[{
+		"id": 10,
+		"status": {
+			"state": "ready",
+			"identity": {"id": 500, "labels": ["k8s:app=web"]},
+			"policy": {"realized": {"l4": {"ingress": [{"derived-from-rules": [["reserved:init"]]}]}}},
+			"log": [{"state": "waiting-for-identity", "message": "transitioned from reserved:init"}]
+		}
+	}]`)
+	c := wdepstest.Check[*cilium.CiliumInitCheck](e.H, wdeps.CheckCiliumInit)
+	c.Run(context.Background(), initCycle(true))
+	c.Run(context.Background(), initCycle(true))
+	if c.Fails != 0 || len(e.Kills) != 0 {
+		t.Fatalf("false positive on policy/log reserved:init mention: fails=%d kills=%v", c.Fails, e.Kills)
+	}
+
+	// Malformed JSON aborts without clearing prior Fails streak.
+	c.Fails = 1
+	e.UnixBody = []byte(`not-json`)
+	c.Run(context.Background(), initCycle(true))
+	if c.Fails != 1 {
+		t.Fatalf("Fails=%d want 1 preserved on malformed /v1/endpoint JSON", c.Fails)
 	}
 }

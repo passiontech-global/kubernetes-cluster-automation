@@ -325,6 +325,60 @@ func TestSATokenTTLHealthy(t *testing.T) {
 	}
 }
 
+func TestSATokenTTLShortLifetimeProportionalFloorAndDotDataVolumeName(t *testing.T) {
+	fakeClaimsJWT := func(claims string) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+		pl := base64.RawURLEncoding.EncodeToString([]byte(claims))
+		return hdr + "." + pl + ".sig"
+	}
+	healthyShort := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "short-ok", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	stalledShort := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "short-stalled", Namespace: "default", UID: types.UID(wdepstest.UIDB)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, healthyShort, stalledShort)
+	ctx := context.Background()
+
+	// 30m (1800s) token at 20% remaining (360s): 0.15*1800 = 270s < 600s default floor -> NOT stalled.
+	okDir := filepath.Join(e.KubepodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~projected", "kube-api-access-ok")
+	wdepstest.WriteFile(t, filepath.Join(okDir, "token"),
+		fakeClaimsJWT(fmt.Sprintf(`{"iat":%d,"exp":%d}`, e.Now.Add(-1440*time.Second).Unix(), e.Now.Add(360*time.Second).Unix())))
+
+	// 30m token via nbf & ..data/token at 200s remaining (< 270s effectiveMin) -> stalled + logs volume name without ..data.
+	badDir := filepath.Join(e.KubepodsDir, wdepstest.UIDB, "volumes", "kubernetes.io~projected", "kube-api-access-short")
+	wdepstest.WriteFile(t, filepath.Join(badDir, "..2026_12_01", "token"),
+		fakeClaimsJWT(fmt.Sprintf(`{"nbf":%d,"exp":%d}`, e.Now.Add(-1600*time.Second).Unix(), e.Now.Add(200*time.Second).Unix())))
+	if err := os.Symlink("..2026_12_01", filepath.Join(badDir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*healthyShort, *stalledShort}}
+	wdepstest.Check[*runtime.SATokenTTLCheck](e.H, wdeps.CheckSATokenTTL).Run(ctx, ce)
+
+	evs, err := e.CS.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 || evs.Items[0].Regarding.Name != "short-stalled" {
+		t.Fatalf("expected only short-stalled event, got %+v", evs.Items)
+	}
+	if !strings.Contains(evs.Items[0].Note, "< 270s floor") {
+		t.Fatalf("expected proportional 270s floor in event note, got %q", evs.Items[0].Note)
+	}
+	logs := e.LogLines(t)
+	if !strings.Contains(logs, "projected token kube-api-access-short ttl=200s") {
+		t.Fatalf("expected stripped volume name (no ..data) in log, got:\n%s", logs)
+	}
+	if strings.Contains(logs, "projected token ..data") {
+		t.Fatalf("volume name still contains ..data:\n%s", logs)
+	}
+}
+
 func TestSATokenTTLExpiredNegativeAndTerminalPods(t *testing.T) {
 	expiredPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "expired", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
