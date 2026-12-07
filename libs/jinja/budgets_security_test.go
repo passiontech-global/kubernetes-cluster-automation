@@ -1123,13 +1123,20 @@ func TestFilterMapNestedBudgetsAndSortMinMaxSharedSteps(t *testing.T) {
 	})
 
 	t.Run("map_from_yaml_nested_elements_capped", func(t *testing.T) {
-		doc := "[" + strings.Repeat("0,", 4999) + "0]"
-		items := make([]any, 250)
+		// Compact anchor/alias tree: 10 * 10 * 10 * 50 = 50,000 leaf ints
+		// (~56,784 decoded elements in ~61k node steps < walkMaxSteps=100k),
+		// so 21 items (>1,000,000 nested elements) hit chargeMapValue's
+		// cumulative element cap without 5k-token YAML parser overhead.
+		doc := "a: &a [0,0,0,0,0,0,0,0,0,0]\n" +
+			"b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n" +
+			"c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n" +
+			"d: [" + strings.Repeat("*c,", 49) + "*c]\n"
+		items := make([]any, 21)
 		for i := range items {
 			items[i] = doc
 		}
 		_, err := renderBounded(t, `{{ items | map('from_yaml') | length }}`, map[string]any{"items": items})
-		if err == nil || !strings.Contains(err.Error(), "exceed") {
+		if err == nil || !strings.Contains(err.Error(), "cumulative nested elements exceed") {
 			t.Fatalf("expected nested element budget error for map('from_yaml'), got %v", err)
 		}
 	})
