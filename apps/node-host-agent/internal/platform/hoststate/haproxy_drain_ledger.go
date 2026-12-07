@@ -11,7 +11,8 @@ package hoststate
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"log/slog"
 	"os"
@@ -604,7 +605,7 @@ func (l *HAProxyDrainLedger) persistOwnersLocked(next map[string]map[string]map[
 	if payload.Owners == nil {
 		payload.Owners = map[string]map[string][]string{}
 	}
-	raw, err := json.MarshalIndent(payload, "", "  ")
+	raw, err := json.Marshal(payload, jsontext.WithIndent("  "))
 	if err != nil {
 		return nil, err
 	}

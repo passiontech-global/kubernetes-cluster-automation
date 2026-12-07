@@ -59,10 +59,7 @@ type probeBatch struct {
 func probeBatchSQL(table string) string {
 	tblIdent := kdeps.SQLIdent(table)
 	tblQ := kdeps.SQLQuote(table)
-	seqByOID := "(SELECT c.relname FROM pg_class c WHERE c.oid = " +
-		"pg_get_serial_sequence(" + tblQ + ", 'id')::regclass)"
-	seqFallbackQ := kdeps.SQLQuote(table + "_id_seq")
-	seqNameExpr := "COALESCE(" + seqByOID + ", " + seqFallbackQ + ")"
+	seqNameExpr := kdeps.SeqNameExpr(table)
 	return "SELECT 'rev', COALESCE((SELECT MAX(id) FROM " + tblIdent + "),0), " +
 		"COALESCE((SELECT MAX(prev_revision) FROM " + tblIdent + " WHERE name=" + kdeps.SQLQuote(kdeps.CompactRevKey) + "),0), " +
 		"COALESCE((SELECT n_live_tup FROM pg_stat_user_tables WHERE relname=" + tblQ + "),0); " +

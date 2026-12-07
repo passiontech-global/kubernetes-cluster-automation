@@ -11,7 +11,7 @@ package escalate
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"io"
 	"log/slog"
 	"net/http"
@@ -51,7 +51,7 @@ type SelfHealPayload struct {
 	TargetName        string                `json:"target_name"`
 	EvidenceSummary   string                `json:"evidence_summary"`
 	ManualRunbookHint string                `json:"manual_runbook_hint"`
-	Forensics         *httpx.ForensicBundle `json:"forensics,omitempty"`
+	Forensics         *httpx.ForensicBundle `json:"forensics,omitzero"`
 }
 
 // Config configures the diagnostic escalation client.

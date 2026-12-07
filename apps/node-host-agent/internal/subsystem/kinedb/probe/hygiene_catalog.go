@@ -63,17 +63,7 @@ func (p *Probe) hygieneCatalogWithBatch(ctx context.Context, pg, user, pass stri
 		return
 	}
 	tblQ := kdeps.SQLQuote(p.d.Cfg.Table)
-	// Resolve the sequence by OID rather than string-parsing
-	// pg_get_serial_sequence — quoted/dotted names survive the regclass
-	// cast. pg_class.relname is the raw pg_sequences.sequencename.
-	seqByOID := "(SELECT c.relname FROM pg_class c WHERE c.oid = " +
-		"pg_get_serial_sequence(" + tblQ + ", 'id')::regclass)"
-	// kine.id may have no OWNED BY link, so pg_get_serial_sequence() returns
-	// NULL. The pg_sequences WHERE must fall back to <table>_id_seq just like
-	// the reported sequence name; otherwise the clause matches zero rows,
-	// MAX(max_value) is 0 and parseSeqCliffLines drops the whole reading.
-	seqFallbackQ := kdeps.SQLQuote(p.d.Cfg.Table + "_id_seq")
-	seqNameExpr := "COALESCE(" + seqByOID + ", " + seqFallbackQ + ")"
+	seqNameExpr := kdeps.SeqNameExpr(p.d.Cfg.Table)
 	// mxid_age(datminmxid), NOT age(datminmxid): age() takes an XID and
 	// returns INT32_MAX (2147483647) when datminmxid < FirstNormalTransactionId (3).
 	sql := "SELECT COALESCE(MAX(mxid_age(datminmxid)),0) FROM pg_database; " +

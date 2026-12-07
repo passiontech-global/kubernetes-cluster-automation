@@ -2,8 +2,7 @@
 
 // sockdiag_linux.go — the NETLINK_SOCK_DIAG half: the 1-pass TCP
 // census (TCPTables — per-state histogram + per-tuple hot-spot
-// table) and the SOCK_DESTROY listener kill
-// (DestroyListenersOnPort — the in-process `ss -K` replacement).
+// table) and the SOCK_DESTROY helpers.
 // Both run for pid's netns through the InNetNS setns scope.
 // Split out of sockstat_linux.go so each file stays under the
 // ~500-LOC bar; the cheap /proc sockstat{,6} aggregate reader

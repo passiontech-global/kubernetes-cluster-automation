@@ -33,18 +33,7 @@ func (m *Maint) checkAndWidenSequence(ctx context.Context, pg, user, pass string
 		return
 	}
 	tblQ := kdeps.SQLQuote(m.d.Cfg.Table)
-	seqFallbackQ := kdeps.SQLQuote(m.d.Cfg.Table + "_id_seq")
-	// Resolve the sequence by OID (regclass cast) instead of parsing the
-	// string from pg_get_serial_sequence — a name with double quotes or a
-	// dot cannot survive that substring. pg_class.relname is the raw name.
-	seqByOID := "(SELECT c.relname FROM pg_class c WHERE c.oid = " +
-		"pg_get_serial_sequence(" + tblQ + ", 'id')::regclass)"
-	// kine.id frequently has no OWNED BY link (manual bigint migrations,
-	// restored dumps), so pg_get_serial_sequence() returns NULL. The SELECT
-	// list already falls back to <table>_id_seq; the pg_sequences WHERE MUST
-	// use the SAME expression or it matches zero rows and MAX(max_value)
-	// parses as a misleading 0 — silently disabling the widen guard.
-	seqNameExpr := "COALESCE(" + seqByOID + ", " + seqFallbackQ + ")"
+	seqNameExpr := kdeps.SeqNameExpr(m.d.Cfg.Table)
 	sql := "SELECT COALESCE((SELECT a.atttypid::bigint FROM pg_attribute a " +
 		"JOIN pg_class c ON c.oid = a.attrelid " +
 		"JOIN pg_namespace n ON n.oid = c.relnamespace " +

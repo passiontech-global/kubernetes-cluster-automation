@@ -193,12 +193,12 @@ func (m *Maint) runRepackIfBloated(
 	}
 	rt0 := m.d.Cfg.Clock.Now()
 	repackEnv := kdeps.WithPGSSLMode(m.d.PsqlMaintEnv(pass, kdeps.AppNameMaint), m.d.DirectSSLMode())
-	if _, err := m.d.ExecLongEnv(ctx, repackEnv, []string{m.d.Cfg.Runtime, "exec",
-		"-e", "PGSSLMODE", "-e", "PGPASSWORD", "-e", "PGOPTIONS", pg, repackBin,
+	if _, err := m.d.ExecLongEnv(ctx, repackEnv, m.d.ExecEnvArgs(pg, false,
+		[]string{"PGSSLMODE", "PGPASSWORD", "PGOPTIONS"}, repackBin,
 		"-h", "127.0.0.1", "-U", user, "-d", "postgres",
-		"-t", "public." + m.d.Cfg.Table,
+		"-t", "public."+m.d.Cfg.Table,
 		"--no-superuser-check", "--no-order",
-		"--wait-timeout=10", "--no-kill-backend"}, ""); err == nil {
+		"--wait-timeout=10", "--no-kill-backend"), ""); err == nil {
 		res.repackState = "done"
 		return
 	} else {

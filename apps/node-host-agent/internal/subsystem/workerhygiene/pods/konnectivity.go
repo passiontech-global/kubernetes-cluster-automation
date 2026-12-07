@@ -7,9 +7,7 @@ package pods
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -19,7 +17,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -129,7 +126,7 @@ func proxyAgentHostWithStat(d *wdeps.Deps, pid int, argv []string, st procfs.Sta
 	canReadEnv := false
 	if stOK {
 		canReadEnv = len(st.Fields) == 0 || !procStateMMUnsafe(st.Fields[0])
-	} else if procFileReadNonENOENT(d.Proc.File(pid, "stat")) {
+	} else if procfs.FileReadNonENOENT(d.Proc.File(pid, "stat")) {
 		return "", true
 	} else {
 		canReadEnv = true // genuine ENOENT stat (synthetic test without stat)
@@ -197,17 +194,6 @@ func DeleteKonnectivityPodInCycle(d *wdeps.Deps, ctx context.Context, e *wdeps.C
 		return KonnHeldOrErr
 	}
 	return KonnNoPod
-}
-
-func procFileReadNonENOENT(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return !procfs.IsGone(err)
-	}
-	var b [1]byte
-	_, rerr := f.Read(b[:])
-	_ = f.Close()
-	return rerr != nil && !errors.Is(rerr, io.EOF) && !procfs.IsGone(rerr)
 }
 
 // KonnCheck is the 30-konnectivity stale-identifier guard as a
@@ -282,7 +268,7 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				continue
 			}
-		} else if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+		} else if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 			procInconclusive = true
 			continue
 		}
@@ -299,8 +285,8 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				if isCandidate && curSt.Fields[0] == "D" {
 					procInconclusive = true
 				}
-			} else if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) ||
-				procFileReadNonENOENT(c.d.Proc.File(pid, "cmdline")) {
+			} else if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) ||
+				procfs.FileReadNonENOENT(c.d.Proc.File(pid, "cmdline")) {
 				procInconclusive = true
 			}
 			continue
@@ -319,8 +305,8 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				if curSt.Fields[0] == "D" {
 					procInconclusive = true
 				}
-			} else if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) ||
-				procFileReadNonENOENT(c.d.Proc.File(pid, "environ")) {
+			} else if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) ||
+				procfs.FileReadNonENOENT(c.d.Proc.File(pid, "environ")) {
 				procInconclusive = true
 			}
 		}
@@ -354,10 +340,13 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	c.Fails++
 	c.d.State.Enter(latchdefs.LatchKonnectivityIPMismatch,
 		fmt.Sprintf("host=%s node-ip=%s", agentHost, nodeIP))
-	if c.Fails >= c.d.Cfg.ConsecNeeded {
+	// NPD contract: "konnectivity stale identifier ..." fires the
+	// same KonnectivityStaleId pattern while accumulating.
+	if !c.d.StreakPending(&c.Fails, fmt.Sprintf(
+		"suspect: "+latchdefs.ReasonKonnectivityStaleID+" host=%s != node-ip=%s",
+		agentHost, nodeIP)) {
 		if !e.APIOK {
 			// A failed pod LIST leaves e.Pods incomplete — do NOT spend
 			// last-konn-restart, reset Fails, or log KONNECTIVITY-IP-RESTART.
@@ -396,14 +385,6 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			default: // KonnHeldOrErr — maintenance hold or delete error; keep the agent
 			}
 		}
-	} else {
-		// NPD contract: "konnectivity stale identifier ..." fires the
-		// same KonnectivityStaleId pattern while accumulating.
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: "+latchdefs.ReasonKonnectivityStaleID+
-				" host=%s != node-ip=%s%s",
-			agentHost, nodeIP,
-			subframe.Progress(c.Fails, c.d.Cfg.ConsecNeeded)))
 	}
 	c.d.CycleResult(wdeps.CheckKonn, "ok")
 }

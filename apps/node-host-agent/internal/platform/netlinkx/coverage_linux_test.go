@@ -56,7 +56,7 @@ func TestListenAddrsAndDestroyListenersNoMatch(t *testing.T) {
 		t.Fatalf("ListenAddrs missing bound listener %s (got %d addrs)", ln.Addr().String(), len(addrs))
 	}
 
-	// Pick an unused ephemeral port (bind+close) so destroyListeners finds 0 matches
+	// Pick an unused ephemeral port (bind+close) so destroyConnectedBySport finds 0 matches
 	// and succeeds without needing CAP_NET_ADMIN.
 	tmpLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -65,9 +65,9 @@ func TestListenAddrsAndDestroyListenersNoMatch(t *testing.T) {
 	unusedPort := uint16(tmpLn.Addr().(*net.TCPAddr).Port)
 	_ = tmpLn.Close()
 
-	killed, err := DestroyListenersOnPort(pid, unusedPort)
+	killed, err := DestroyConnectedBySport(pid, unusedPort)
 	if err != nil || killed != 0 {
-		t.Fatalf("DestroyListenersOnPort(unused=%d) = (%d,%v), want (0,nil)", unusedPort, killed, err)
+		t.Fatalf("DestroyConnectedBySport(unused=%d) = (%d,%v), want (0,nil)", unusedPort, killed, err)
 	}
 }
 

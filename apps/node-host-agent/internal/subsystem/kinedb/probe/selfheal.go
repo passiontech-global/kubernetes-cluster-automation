@@ -323,28 +323,16 @@ func (p *Probe) checkPGBWedge(ctx context.Context, pg, pgb, user, pass string,
 	// past WaitMax or a broken auth path wants the full bounce.
 	if starveFire && !saturated && fails < fires {
 		poolerSSL := p.d.ExplicitPoolerSSLMode()
-		execArgv := []string{p.d.Cfg.Runtime, "exec"}
-		execEnv := kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)
-		if poolerSSL != "" {
-			execArgv = append(execArgv, "-e", "PGSSLMODE")
-			execEnv = kdeps.WithPGSSLMode(execEnv, poolerSSL)
-		}
-		execArgv = append(execArgv, "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
-			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
+		_, err := p.execPoolerPsql(ctx, pg, poolerSSL,
+			kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{"PGPASSWORD", "PGAPPNAME"},
+			"-h", pgb, "-p", p.d.Cfg.PoolerPort,
 			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT")
-		_, err := p.d.ExecEnv(ctx, execEnv, execArgv, "")
 		if err != nil {
 			if u, pw, ok := p.pgbouncerCreds(ctx, pgb, "admin_users"); ok {
-				fbArgv := []string{p.d.Cfg.Runtime, "exec"}
-				fbEnv := []string{"PGPASSWORD=" + pw}
-				if poolerSSL != "" {
-					fbArgv = append(fbArgv, "-e", "PGSSLMODE")
-					fbEnv = append(fbEnv, "PGSSLMODE="+poolerSSL)
-				}
-				fbArgv = append(fbArgv, "-e", "PGPASSWORD", pgb,
-					"psql", "-h", "127.0.0.1", "-p", "5432",
+				_, err = p.execPoolerPsql(ctx, pgb, poolerSSL,
+					[]string{"PGPASSWORD=" + pw}, []string{"PGPASSWORD"},
+					"-h", "127.0.0.1", "-p", "5432",
 					"-U", u, "-d", pgbAdminDB, "-Aqc", "RECONNECT")
-				_, err = p.d.ExecEnv(ctx, fbEnv, fbArgv, "")
 			}
 		}
 		if err == nil {

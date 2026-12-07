@@ -43,24 +43,35 @@ func (d *Deps) PsqlMaintArgsDB(pg, user, db string, interactive bool, extra ...s
 		[]string{"PGPASSWORD", "PGAPPNAME", "PGOPTIONS"}, extra...)
 }
 
+// ExecEnvArgs builds `<runtime> exec [-i] [-e VAR ...] <container> <cmd...>`
+// so every container exec site shares one flag-ordering implementation.
+func (d *Deps) ExecEnvArgs(container string, interactive bool, envVars []string, cmd ...string) []string {
+	argv := make([]string, 0, 4+2*len(envVars)+len(cmd))
+	argv = append(argv, d.Cfg.Runtime, "exec")
+	if interactive {
+		argv = append(argv, "-i")
+	}
+	for _, v := range envVars {
+		argv = append(argv, "-e", v)
+	}
+	argv = append(argv, container)
+	return append(argv, cmd...)
+}
+
 func (d *Deps) psqlExecArgsDB(pg, user, db string, interactive bool,
 	envForward []string, extra ...string) []string {
 	if db == "" {
 		db = "postgres"
 	}
-	argv := []string{d.Cfg.Runtime, "exec"}
-	if interactive {
-		argv = append(argv, "-i")
-	}
-	for _, v := range envForward {
-		argv = append(argv, "-e", v)
-	}
+	var envVars []string
 	if d.explicitPGSSLMode() != "" {
-		argv = append(argv, "-e", "PGSSLMODE")
+		envVars = append(envVars, "PGSSLMODE")
 	}
-	argv = append(argv, pg,
-		"psql", "-h", "127.0.0.1", "-U", user, "-d", db)
-	return append(argv, extra...)
+	envVars = append(envVars, envForward...)
+	cmd := make([]string, 0, 7+len(extra))
+	cmd = append(cmd, "psql", "-h", "127.0.0.1", "-U", user, "-d", db)
+	cmd = append(cmd, extra...)
+	return d.ExecEnvArgs(pg, interactive, envVars, cmd...)
 }
 
 // Per-loop application_name markers every psql session presents in

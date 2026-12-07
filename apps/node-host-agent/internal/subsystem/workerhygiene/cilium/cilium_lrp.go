@@ -273,42 +273,17 @@ func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
 		strings.Join(desynced, " "))) {
 		return true, false
 	}
-	if ctx.Err() != nil {
+	desyncedList := strings.Join(desynced, " ")
+	if killCiliumAgentGated(ctx, c.d, e, agentTasks, &c.svcFails, ciliumAgentKillSpec{
+		checkName:    wdeps.CheckCiliumLRP,
+		actionMetric: "agent_kill",
+		heldLog:      fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s (%dx) — emergency restart held by maintenance window, skip", desyncedList, c.svcFails),
+		cooldownLog:  fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s (%dx) but agent restart in cooldown (<30m), skip", desyncedList, c.svcFails),
+		actionLog:    fmt.Sprintf(latchdefs.ActionCiliumAgentKill+" container - BPF service-map desync %s (0 backends for ready endpoints, persisted %dx)", desyncedList, c.svcFails),
+		noTaskLog:    fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s but no live agent task to kill (kubelet retries itself)", desyncedList),
+		envoyReason:  "cilium-agent restarted for BPF service-map desync",
+	}) {
 		return false, true
-	}
-	held := c.d.CycleHoldEmergencyHeal(ctx, e)
-	if ctx.Err() != nil {
-		return false, true
-	}
-	if held {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) — emergency restart held by maintenance window, skip",
-			strings.Join(desynced, " "), c.svcFails))
-		return true, false
-	}
-	if !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval) {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) but agent restart in cooldown (<30m), skip",
-			strings.Join(desynced, " "), c.svcFails))
-		return true, false
-	}
-	c.d.StampLocalRemediation(ctx)
-	// Budget spent atomically BEFORE acting (rate_spend parity).
-	if killCiliumAgent(c.d, agentTasks) {
-		c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumAgentKill+
-			" container - BPF service-map desync %s (0 backends for ready endpoints, persisted %dx)",
-			strings.Join(desynced, " "), c.svcFails))
-		c.svcFails = 0
-		c.d.Actions.WithLabelValues(wdeps.CheckCiliumLRP, "agent_kill").Inc()
-		// This check runs after CiliumEnvoyCheck in the dispatch —
-		// the shared flag won't be seen until next cycle, so bounce
-		// envoy inline for the xDS resync.
-		restartEnvoyAfterAgentKill(c.d, e, wdeps.CheckCiliumLRP,
-			"cilium-agent restarted for BPF service-map desync")
-	} else {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s but no live agent task to kill (kubelet retries itself)",
-			strings.Join(desynced, " ")))
 	}
 	return true, false
 }

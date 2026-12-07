@@ -3,7 +3,7 @@ package etcd
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"math"
 	"net"

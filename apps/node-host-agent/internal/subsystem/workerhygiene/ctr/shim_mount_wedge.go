@@ -54,13 +54,6 @@ type shimWedgeIncident struct {
 	uid              string
 }
 
-func statStartTime(st procfs.Stat) string {
-	if len(st.Fields) > 19 {
-		return st.Fields[19]
-	}
-	return ""
-}
-
 func extractDeadPodMountsEntries(entries []wdeps.MountEntry, hostPodsDir string, podLive map[string]bool) []deadPodMount {
 	cleanPodsDir := filepath.Clean(hostPodsDir)
 	if cleanPodsDir == "" || cleanPodsDir == "." || cleanPodsDir == "/" {
@@ -206,7 +199,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			st, sok = c.d.Proc.Stat(pid)
 		}
 		if !sok || len(st.Fields) == 0 {
-			if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+			if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 				inconclusive = true
 			}
 			continue
@@ -346,7 +339,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			pid:              pid,
 			comm:             st.Comm,
 			state:            state,
-			startTime:        statStartTime(st),
+			startTime:        procfs.StatStartTime(st),
 			isShim:           isShim,
 			hostRootVerified: hostRootOK,
 			belongsToLivePod: belongsToLivePod,
@@ -556,7 +549,7 @@ func (c *MountinfoCheck) reverifyShimBeforeKill(inc shimWedgeIncident) bool {
 	case "D", "Z", "X", "x":
 		return false
 	}
-	if inc.startTime != "" && statStartTime(st) != inc.startTime {
+	if inc.startTime != "" && procfs.StatStartTime(st) != inc.startTime {
 		return false
 	}
 	hostRootOK, _ := verifyHostRootShim(c.d, inc.pid)

@@ -196,39 +196,14 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		// real wedge, not a flap — delete the calico-node pod so
 		// the DaemonSet rebuilds it (last-calico-restart budget).
 		if c.felixFails >= CalicoFelixRestartFails {
-			switch {
-			case c.d.Cfg.Client == nil:
-				c.d.State.AppendLog(
-					"suspect: calico-felix-down pod delete skipped — kubernetes client nil")
-			case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-				c.d.State.AppendLog(fmt.Sprintf(
-					"suspect: calico-felix-down %dx but node overloaded — skip pod restart", c.felixFails))
-			case c.d.CycleHoldEmergencyHeal(ctx, e):
-				c.d.State.AppendLog(
-					"suspect: calico-felix-down pod delete held — cluster maintenance in progress")
-			case !c.d.State.RateTrySpend("last-calico-restart", c.d.Cfg.MinRestartInterval):
-				c.d.State.AppendLog(fmt.Sprintf(
-					"suspect: calico-felix-down %dx but pod restart in cooldown (<30m), skip", c.felixFails))
-			default:
-				// Budget spent atomically BEFORE the delete.
-				// Preconditions{UID} closes the listing→delete race:
-				// DaemonSet churn recycling the pod name between the
-				// CycleEnv list and this call must 409, not kill the
-				// unrelated replacement pod. The heal stamp rides
-				// BEFORE the delete so attribution survives a
-				// mid-call crash.
-				c.d.State.AppendLog(fmt.Sprintf(
-					"ACTION: calico-hygiene deleted pod %s/%s - felix readiness down %dx",
-					felix.Namespace, felix.Name, c.felixFails))
-				if derr := c.d.DeletePodGraceful(ctx, felix); derr != nil {
-					c.d.State.AppendLog(fmt.Sprintf(
-						"suspect: calico-hygiene delete %s/%s failed: %v",
-						felix.Namespace, felix.Name, derr))
-				} else {
-					c.felixFails = 0
-					c.d.Actions.WithLabelValues(wdeps.CheckCalico, "pod_delete").Inc()
-				}
-			}
+			c.deleteCalicoPodGated(ctx, e, felix, &c.felixFails, calicoPodDeleteSpec{
+				nilClientLog:  "suspect: calico-felix-down pod delete skipped — kubernetes client nil",
+				overloadedLog: fmt.Sprintf("suspect: calico-felix-down %dx but node overloaded — skip pod restart", c.felixFails),
+				heldLog:       "suspect: calico-felix-down pod delete held — cluster maintenance in progress",
+				cooldownLog:   fmt.Sprintf("suspect: calico-felix-down %dx but pod restart in cooldown (<30m), skip", c.felixFails),
+				actionReason:  fmt.Sprintf("felix readiness down %dx", c.felixFails),
+				actionMetric:  "pod_delete",
+			})
 		}
 	}
 	// calico-wireguard-datapath-guard wireguard.cali datapath: Calico's WireGuard backend
@@ -296,29 +271,14 @@ func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.Cycle
 		calicoIP, internalIP)) {
 		return
 	}
-	switch {
-	case c.d.CycleHoldEmergencyHeal(ctx, e):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene ip-drift pod delete held — cluster maintenance in progress")
-	case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene ip-drift but node overloaded — skip pod restart")
-	case !c.d.State.RateTrySpend("last-calico-restart", c.d.Cfg.MinRestartInterval):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene ip-drift but pod restart in cooldown (<30m), skip")
-	default:
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: calico-hygiene deleted pod %s/%s - projectcalico.org/IPv4Address=%s != InternalIP=%s",
-			felix.Namespace, felix.Name, calicoIP, internalIP))
-		if derr := c.d.DeletePodGraceful(ctx, felix); derr != nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: calico-hygiene delete %s/%s failed: %v",
-				felix.Namespace, felix.Name, derr))
-		} else {
-			c.d.Actions.WithLabelValues(wdeps.CheckCalico, "ip_drift_pod_delete").Inc()
-			c.ipDriftFails = 0
-		}
-	}
+	c.deleteCalicoPodGated(ctx, e, felix, &c.ipDriftFails, calicoPodDeleteSpec{
+		nilClientLog:  "suspect: calico-hygiene ip-drift pod delete skipped — kubernetes client nil",
+		overloadedLog: "suspect: calico-hygiene ip-drift but node overloaded — skip pod restart",
+		heldLog:       "suspect: calico-hygiene ip-drift pod delete held — cluster maintenance in progress",
+		cooldownLog:   "suspect: calico-hygiene ip-drift but pod restart in cooldown (<30m), skip",
+		actionReason:  fmt.Sprintf("projectcalico.org/IPv4Address=%s != InternalIP=%s", calicoIP, internalIP),
+		actionMetric:  "ip_drift_pod_delete",
+	})
 }
 
 // checkWireguardCali is the calico-wireguard-datapath-guard WireGuard-backend wedge
@@ -370,30 +330,52 @@ func (c *CalicoCheck) checkWireguardCaliInCycle(ctx context.Context, e *wdeps.Cy
 			"suspect: calico-hygiene wireguard.cali down but no Running calico-node pod — skip restart")
 		return
 	}
+	c.deleteCalicoPodGated(ctx, e, felix, &c.wgFails, calicoPodDeleteSpec{
+		nilClientLog:  "suspect: calico-hygiene wireguard.cali pod delete skipped — kubernetes client nil",
+		overloadedLog: "suspect: calico-hygiene wireguard.cali down but node overloaded — skip pod restart",
+		heldLog:       "suspect: calico-hygiene wireguard.cali pod delete held — cluster maintenance in progress",
+		cooldownLog:   "suspect: calico-hygiene wireguard.cali down but pod restart in cooldown (<30m), skip",
+		actionReason:  "wireguard.cali down/no-carrier",
+		actionMetric:  "pod_delete",
+	})
+}
+
+type calicoPodDeleteSpec struct {
+	nilClientLog  string
+	overloadedLog string
+	heldLog       string
+	cooldownLog   string
+	actionReason  string
+	actionMetric  string
+}
+
+// deleteCalicoPodGated runs the shared Calico pod-delete gate ladder
+// (nil client -> node overloaded -> maintenance hold -> last-calico-restart
+// cooldown -> UID-preconditioned graceful delete + counter/streak reset).
+func (c *CalicoCheck) deleteCalicoPodGated(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod, fails *int, spec calicoPodDeleteSpec) {
 	switch {
 	case c.d.Cfg.Client == nil:
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene wireguard.cali pod delete skipped — kubernetes client nil")
-	case c.d.HoldEmergencyHeal(ctx):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene wireguard.cali pod delete held — cluster maintenance in progress")
+		c.d.State.AppendLog(spec.nilClientLog)
 	case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene wireguard.cali down but node overloaded — skip pod restart")
+		c.d.State.AppendLog(spec.overloadedLog)
+	case c.d.CycleHoldEmergencyHeal(ctx, e):
+		c.d.State.AppendLog(spec.heldLog)
 	case !c.d.State.RateTrySpend("last-calico-restart", c.d.Cfg.MinRestartInterval):
-		c.d.State.AppendLog(
-			"suspect: calico-hygiene wireguard.cali down but pod restart in cooldown (<30m), skip")
+		c.d.State.AppendLog(spec.cooldownLog)
 	default:
+		// Budget spent atomically BEFORE the delete. Preconditions{UID}
+		// closes the listing→delete race; the heal stamp rides BEFORE
+		// the delete so attribution survives a mid-call crash.
 		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: calico-hygiene deleted pod %s/%s - wireguard.cali down/no-carrier",
-			felix.Namespace, felix.Name))
+			"ACTION: calico-hygiene deleted pod %s/%s - %s",
+			felix.Namespace, felix.Name, spec.actionReason))
 		if derr := c.d.DeletePodGraceful(ctx, felix); derr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: calico-hygiene delete %s/%s failed: %v",
 				felix.Namespace, felix.Name, derr))
 		} else {
-			c.wgFails = 0
-			c.d.Actions.WithLabelValues(wdeps.CheckCalico, "pod_delete").Inc()
+			*fails = 0
+			c.d.Actions.WithLabelValues(wdeps.CheckCalico, spec.actionMetric).Inc()
 		}
 	}
 }

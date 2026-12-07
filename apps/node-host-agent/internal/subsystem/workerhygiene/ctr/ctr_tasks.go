@@ -50,12 +50,12 @@ func (c *CtrTasksCheck) commKillable(pid int) bool {
 func (c *CtrTasksCheck) shimReadInconclusive(pid int) bool {
 	st, sok := c.d.Proc.Stat(pid)
 	if !sok || len(st.Fields) == 0 {
-		return procFileReadNonENOENT(c.d.Proc.File(pid, "stat"))
+		return procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat"))
 	}
 	if st.Fields[0] == "D" || st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x" {
 		return false
 	}
-	return procFileReadNonENOENT(c.d.Proc.File(pid, "cmdline"))
+	return procfs.FileReadNonENOENT(c.d.Proc.File(pid, "cmdline"))
 }
 
 // verifyHostRootShim confirms fail-closed that a containerd-shim candidate
@@ -179,12 +179,12 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		var argv []string
 		var origStartTime string
 		if st, ok := c.d.Proc.Stat(pid); !ok || len(st.Fields) == 0 {
-			if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+			if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 				shimScanInconclusive = true
 			}
 			continue
 		} else {
-			origStartTime = statStartTime(st)
+			origStartTime = procfs.StatStartTime(st)
 			switch st.Fields[0] {
 			case "X", "x":
 				continue
@@ -285,7 +285,7 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if curSt, ok := c.d.Proc.Stat(pid); !ok || len(curSt.Fields) == 0 ||
 			curSt.Fields[0] == "D" || curSt.Fields[0] == "Z" ||
 			curSt.Fields[0] == "X" || curSt.Fields[0] == "x" ||
-			(origStartTime != "" && statStartTime(curSt) != origStartTime) ||
+			(origStartTime != "" && procfs.StatStartTime(curSt) != origStartTime) ||
 			!c.commKillable(pid) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: orphan shim candidate pid=%d identity changed before kill — skipped",

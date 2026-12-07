@@ -337,40 +337,19 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumWGPeerWipe,
 		fmt.Sprintf("allowed_ips=%d expected=%d", actual, expected))
-	switch {
-	case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but node overloaded — skip kill",
-			actual, expected, c.Fails))
-	case c.d.CycleHoldEmergencyHeal(ctx, e):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx — emergency restart held by maintenance window, skip",
-			actual, expected, c.Fails))
-	case !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but restart cooldown — skip kill",
-			actual, expected, c.Fails))
-	default:
-		c.d.StampLocalRemediation(ctx)
-		// Budget already spent atomically by the rateTrySpend case.
-		if killCiliumAgent(c.d, tasks) {
-			// NPD contract: the cilium_wg0 line feeds
-			// CiliumWireGuardPeerDrift (events.go).
-			c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumWGKill+
-				" has %d allowed-ip peers while expected %d (kubelet will restart -> wireguard peer resync)",
-				actual, expected))
-			c.Fails = 0
-			c.d.Actions.WithLabelValues(wdeps.CheckCiliumWG, "sigkill").Inc()
-			// This check runs after CiliumEnvoyCheck in the dispatch —
-			// bounce envoy inline for the xDS resync (the shared flag
-			// would only be seen next cycle).
-			restartEnvoyAfterAgentKill(c.d, e, wdeps.CheckCiliumWG,
-				"cilium-agent restarted for wireguard peer drift")
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-wg-peers allowed_ips=%d expected=%d, no running task to kill",
-				actual, expected))
-		}
+	if killCiliumAgentGated(ctx, c.d, e, tasks, &c.Fails, ciliumAgentKillSpec{
+		checkName:       wdeps.CheckCiliumWG,
+		actionMetric:    "sigkill",
+		checkOverloaded: true,
+		overloadedLog:   fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but node overloaded — skip kill", actual, expected, c.Fails),
+		heldLog:         fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx — emergency restart held by maintenance window, skip", actual, expected, c.Fails),
+		cooldownLog:     fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but restart cooldown — skip kill", actual, expected, c.Fails),
+		actionLog:       fmt.Sprintf(latchdefs.ActionCiliumWGKill+" has %d allowed-ip peers while expected %d (kubelet will restart -> wireguard peer resync)", actual, expected),
+		noTaskLog:       fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d, no running task to kill", actual, expected),
+		envoyReason:     "cilium-agent restarted for wireguard peer drift",
+	}) {
+		c.d.CycleResult(wdeps.CheckCiliumWG, "abort")
+		return
 	}
 	c.d.CycleResult(wdeps.CheckCiliumWG, "ok")
 }

@@ -1,7 +1,7 @@
 //go:build linux
 
 // sockdiag_actions_linux.go — NETLINK_SOCK_DIAG destroy and listener-census
-// operations (DestroyListenersOnPort, DestroyStuckSynSent, ListenAddrs) split
+// operations (DestroyConnectedBySport, DestroyStuckSynSent, ListenAddrs) split
 // out of sockdiag_linux.go.
 package netlinkx
 
@@ -55,23 +55,6 @@ type sockMatch struct {
 	id      [sockidLen]byte
 }
 
-// DestroyListenersOnPort kills every TCP LISTEN socket bound to
-// port in pid's netns — the in-process `ss -K` listener helper.
-// Note: Linux kernels reject SOCK_DESTROY on TCP_LISTEN sockets with
-// EOPNOTSUPP; callers needing connected-socket teardown use
-// DestroyConnectedBySport instead.
-// Returns the number of sockets destroyed; a socket that vanished between
-// dump and destroy is not an error (the kernel simply matches nothing).
-func DestroyListenersOnPort(pid int, port uint16) (int, error) {
-	var killed int
-	err := InNetNS(pid, func() error {
-		var err error
-		killed, err = destroyListeners(port)
-		return err
-	})
-	return killed, err
-}
-
 // DestroyConnectedBySport kills connected TCP sockets (ESTABLISHED,
 // CLOSE_WAIT, FIN_WAIT1, FIN_WAIT2, CLOSING, LAST_ACK — explicitly excluding
 // TCP_LISTEN) with source port sport in pid's netns, matching `ss -K sport = :<port>`.
@@ -92,8 +75,8 @@ func DestroyConnectedBySport(pid int, sport uint16) (int, error) {
 // in-flight connect the kernel's own retransmit timer will resolve,
 // while retrans >= 4 means the peer is unreachable and the socket
 // pins an ephemeral port for minutes. maxKills bounds the destroy
-// storm per call. Same dump→sockid→SOCK_DESTROY sequence as
-// destroyListeners, filtered to TCP_SYN_SENT on both families.
+// storm per call. Same dump→sockid→SOCK_DESTROY sequence,
+// filtered to TCP_SYN_SENT on both families.
 // Returns the number of sockets destroyed.
 func DestroyStuckSynSent(pid int, minRetrans uint8, maxKills int) (int, error) {
 	var killed int
@@ -107,9 +90,7 @@ func DestroyStuckSynSent(pid int, minRetrans uint8, maxKills int) (int, error) {
 
 // destroyByState dumps the TCP table filtered to one idiag state
 // and SOCK_DESTROYs every sockid it finds whose idiag_retrans
-// reaches minRetrans — the generalized form of destroyListeners
-// (which is the LISTEN special case with a port filter). Runs
-// inside the caller's (already-scoped) netns.
+// reaches minRetrans. Runs inside the caller's (already-scoped) netns.
 func destroyByState(state uint8, minRetrans uint8,
 	maxKills int) (int, error) {
 	var matches []sockMatch
@@ -249,14 +230,6 @@ func collectStateSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, st
 	return done, err
 }
 
-// destroyListeners runs the dump+destroy sequence inside the
-// caller's (already-scoped) netns.
-func destroyListeners(port uint16) (int, error) {
-	return destroyPortSockets(1<<tcpStateListen, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
-		return collectPortSocketsWithSeq(b, expectedSeq, family, 1<<tcpStateListen, port, matches)
-	})
-}
-
 func destroyConnectedBySport(sport uint16) (int, error) {
 	return destroyPortSockets(connectedTCPStateMask, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
 		return collectPortSocketsWithSeq(b, expectedSeq, family, connectedTCPStateMask, sport, matches)
@@ -315,13 +288,6 @@ func collectPortSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, sta
 		}
 	})
 	return done, err
-}
-
-// collectPortListeners folds one recv batch of the dump into
-// matches — LISTEN-state TCP sockets whose idiag_sport equals port.
-// Returns done=true on NLMSG_DONE (same contract as parseDiagMsgs).
-func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sockMatch) (bool, error) {
-	return collectPortSockets(buf, family, 1<<tcpStateListen, port, matches)
 }
 
 // collectPortConnected folds one recv batch of the dump into matches —

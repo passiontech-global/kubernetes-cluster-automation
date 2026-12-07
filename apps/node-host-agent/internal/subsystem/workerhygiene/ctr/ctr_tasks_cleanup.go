@@ -192,7 +192,7 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 						comm, startTime, ok := c.d.Proc.Identity(pid)
 						switch {
 						case !ok:
-							if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+							if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 								taskReadErr = true
 							}
 							c.d.State.AppendLog(fmt.Sprintf(

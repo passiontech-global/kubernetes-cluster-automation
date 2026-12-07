@@ -15,6 +15,7 @@ package procfs
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,21 @@ func New(root string) FS {
 // (ENOENT or ESRCH) so callers handle /proc races uniformly.
 func IsGone(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// FileReadNonENOENT reports whether path exists (or failed to open/read)
+// for a reason other than ENOENT/ESRCH or an empty EOF read — used by /proc
+// scanners to distinguish vanished-PID races from real read errors (e.g.
+// EACCES/EIO).
+func FileReadNonENOENT(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return !IsGone(err)
+	}
+	var b [1]byte
+	_, rerr := f.Read(b[:])
+	_ = f.Close()
+	return rerr != nil && !errors.Is(rerr, io.EOF) && !IsGone(rerr)
 }
 
 // KillFn delivers a signal to a pid — signal 0 is the kill -0
@@ -179,7 +195,9 @@ func (f FS) Stat(pid int) (Stat, bool) {
 	return parseStat(string(data))
 }
 
-func statStartTime(st Stat) string {
+// StatStartTime extracts the process start time (field 22 / Fields[19])
+// from a parsed /proc/<pid>/stat, returning "" when stat has fewer fields.
+func StatStartTime(st Stat) string {
 	if len(st.Fields) > 19 {
 		return st.Fields[19]
 	}
@@ -193,7 +211,7 @@ func (f FS) Identity(pid int) (comm, startTime string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
-	return st.Comm, statStartTime(st), true
+	return st.Comm, StatStartTime(st), true
 }
 
 // KillPIDVerified re-reads /proc/<pid>/stat immediately before signalling
@@ -215,7 +233,7 @@ func (f FS) KillPIDVerified(killFn KillFn, pid int, sig syscall.Signal, wantComm
 		return fmt.Errorf("procfs: pid %d comm changed (%q != %q) — refusing signal", pid, st.Comm, wantComm)
 	}
 	if wantStartTime != "" {
-		gotStart := statStartTime(st)
+		gotStart := StatStartTime(st)
 		if gotStart != wantStartTime {
 			return fmt.Errorf("procfs: pid %d starttime changed (%q != %q) — refusing signal", pid, gotStart, wantStartTime)
 		}
