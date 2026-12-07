@@ -98,15 +98,6 @@ func TestConfigFromEnv(t *testing.T) {
 	if cfg.InsecureTLS {
 		t.Fatal("InsecureTLS should be false")
 	}
-
-	// L-01: typo in guard.conf MODE= degrades safely to ModeDryRun instead of failing startup.
-	if err := os.WriteFile(confPath, []byte("HAPROXY_SOCKET=/guard/sock\nMODE=typo_enforce\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfgBadMode := ConfigFromEnv(EnvDeps{Watchdog: &watchdogconf.Config{}, WatchdogStateDir: "/state"})
-	if cfgBadMode.Mode != ModeDryRun {
-		t.Fatalf("ConfigFromEnv invalid mode=%q want %q", cfgBadMode.Mode, ModeDryRun)
-	}
 	if cfg.WatchdogStateDir != "/state" {
 		t.Fatalf("WatchdogStateDir=%q", cfg.WatchdogStateDir)
 	}

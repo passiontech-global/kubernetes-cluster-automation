@@ -2337,8 +2337,8 @@ func TestNebulaConfigChangeRetriesFailedReload(t *testing.T) {
 	}
 	loadCyc(t, r1, vars, "node-b").groupNebula()
 
-	// Update ca.crt (same host.crt) and fail systemctl reload once.
-	if err := os.WriteFile(filepath.Join(certs, "ca.crt"), []byte("CA-ROTATED\n"), 0o644); err != nil {
+	// Rotate the CA source (same host.crt) and fail systemctl reload once.
+	if err := os.WriteFile(filepath.Join(certs, "nebula-ca.crt"), []byte("-----BEGIN NEBULA CA-----\nrotated\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sr2 := newScripted(map[string]string{
