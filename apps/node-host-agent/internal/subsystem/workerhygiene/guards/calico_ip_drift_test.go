@@ -41,8 +41,23 @@ func TestCalicoNodeIPDriftDeletesPodAfterStreak(t *testing.T) {
 		Spec:   corev1.PodSpec{NodeName: "w1"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
+	peerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "calico-node-peer2",
+			UID:       types.UID("calico-uid-peer2"),
+		},
+		Spec: corev1.PodSpec{NodeName: "w2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
 
-	e := fixture(t, node, pod)
+	e := fixture(t, node, pod, peerPod)
 	e.H.Deps.Cfg.NodeName = "w1"
 	e.H.Deps.Cfg.ConsecNeeded = 2
 	e.H.Deps.Cfg.Calico.FelixReadyURL = "http://127.0.0.1:9099/readiness"

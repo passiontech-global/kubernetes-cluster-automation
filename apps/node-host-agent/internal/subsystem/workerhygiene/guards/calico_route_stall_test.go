@@ -38,8 +38,23 @@ func setupCalicoRouteTest(t *testing.T, felixAge time.Duration, pods ...runtime.
 			Phase: corev1.PodRunning,
 		},
 	}
-	objs := make([]runtime.Object, 0, len(pods)+1)
-	objs = append(objs, felix)
+	peerFelix := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "calico-node-peer2",
+			UID:       types.UID("calico-uid-peer2"),
+		},
+		Spec: corev1.PodSpec{NodeName: "w2", HostNetwork: true},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	objs := make([]runtime.Object, 0, len(pods)+2)
+	objs = append(objs, felix, peerFelix)
 	objs = append(objs, pods...)
 	e := fixture(t, objs...)
 	now := e.H.Deps.Cfg.Seams.Host.Clock.Now()
@@ -145,8 +160,11 @@ func TestCalicoRouteStallDebounceAndHealWithGuards(t *testing.T) {
 		t.Fatalf("calico-node deleted prematurely on 1st failing cycle: %v", err)
 	}
 
-	// Cycle 2: 2nd consecutive failing sweep -> deletes local calico-node!
+	// Cycle 2: 2nd consecutive failing sweep -> deletes local calico-node and emits local_host active gauge!
 	chk.Run(context.Background(), env)
+	if got := testutil.ToFloat64(e.H.CalicoRouteStallActive.WithLabelValues("w1", "local_host")); got != 1 {
+		t.Fatalf("CalicoRouteStallActive{local_host} = %v, want 1", got)
+	}
 	if _, err := e.CS.CoreV1().Pods("kube-system").Get(context.Background(), felix.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("calico-node pod was not deleted after 2 consecutive route-stall sweeps")
 	}

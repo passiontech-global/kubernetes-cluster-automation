@@ -147,6 +147,9 @@ var customLogRules = []logRule{
 	// wave-2 self-healing ACTION-entry lines (ActionEntryPrefix).
 	{"PortLeakEvicted", latchdefs.ActionEntryRe(latchdefs.ActionPortLeakEvict)},
 	{"CSIRegistrationBounced", latchdefs.ActionEntryRe(latchdefs.ActionCSIRegBounce)},
+	// Calico WireGuard / cross-node dataplane stalls (event-only guards).
+	{"CalicoWireGuardStalled", latchdefs.StateEnterRe(latchdefs.LatchCalicoWireGuardStalled)},
+	{"CalicoCrossNodeRouteMissing", latchdefs.StateEnterRe(latchdefs.LatchCalicoCrossNodeRouteMissing)},
 }
 
 // exitLogRules — STATE-EXIT lines that earn an informational (Normal)
@@ -161,6 +164,9 @@ var customExitLogRules = []logRule{
 	{"CCMLeaseHealthy", latchdefs.StateExitRe(latchdefs.LatchCCMLeaseLoss)},
 	// P0-4 front-proxy trust chain drift recovery: event-only guard.
 	{"FrontProxyTrustChainHealthy", latchdefs.StateExitRe(latchdefs.LatchFrontProxyCADrift)},
+	// Calico WireGuard / cross-node dataplane recovery: event-only guards.
+	{"CalicoWireGuardRecovered", latchdefs.StateExitRe(latchdefs.LatchCalicoWireGuardStalled)},
+	{"CalicoCrossNodeRouteRecovered", latchdefs.StateExitRe(latchdefs.LatchCalicoCrossNodeRouteMissing)},
 }
 
 func buildLogRules() []logRule {

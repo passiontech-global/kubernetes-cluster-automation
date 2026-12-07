@@ -60,6 +60,10 @@ const (
 	reasonRestartStorm        = "restart_storm"
 	reasonCCMLeaseLoss        = "ccm_lease_loss"
 	reasonKineTTL             = "kine_ttl"
+	reasonKonnDupBackend      = "konn_dup_backend"
+	reasonKonnDialCancelled   = "konn_dial_cancelled"
+	reasonKonnPoisoned        = "konn_pod_poisoned"
+	reasonKonnSiteOutage      = "konn_site_outage"
 	reasonPKICertExpiring     = "pki_cert_expiring"
 	reasonPKICertExpired      = "pki_cert_expired"
 	reasonPKISecretMissing    = "pki_secret_missing"
@@ -131,29 +135,37 @@ type cachedClusterClient struct {
 type HCPGuardianCheck struct {
 	*probefw.Deps
 
-	targetNamespaces map[string]bool
-	logTailEnabled   bool
-	wedgeCycles      int
-	healCooldown     time.Duration
-	pkiWarnWindow    time.Duration
-	stallMinAge      time.Duration
+	targetNamespaces   map[string]bool
+	konnDryRunClusters map[string]bool
+	logTailEnabled     bool
+	wedgeCycles        int
+	healCooldown       time.Duration
+	pkiWarnWindow      time.Duration
+	stallMinAge        time.Duration
 
-	probeStates   map[string]*hcpPodProbeState
-	logCursor     map[types.UID]time.Time
-	clientMu      sync.Mutex
-	clusterClient map[string]cachedClusterClient
+	probeStates      map[string]*hcpPodProbeState
+	logCursor        map[types.UID]time.Time
+	konnDiffStreak   map[types.UID]int
+	konnRemovedLogAt map[types.UID]time.Time
+	konnCPCooldown   state.CooldownSet
+	konnBreaker      *heal.TargetBreaker
+	clientMu         sync.Mutex
+	clusterClient    map[string]cachedClusterClient
 
-	firstSeen        state.FirstSeenLedger
-	unhealthyEmitted state.GaugeLedger[string]
-	rvGapEmitted     state.GaugeLedger[string]
-	pkiExpiryEmitted state.GaugeLedger[string]
-	memRatioEmitted  state.GaugeLedger[string]
-	eventCooldown    state.CooldownSet
-	escalateCooldown state.CooldownSet
+	firstSeen           state.FirstSeenLedger
+	unhealthyEmitted    state.GaugeLedger[string]
+	rvGapEmitted        state.GaugeLedger[string]
+	pkiExpiryEmitted    state.GaugeLedger[string]
+	memRatioEmitted     state.GaugeLedger[string]
+	konnPoisonedEmitted state.GaugeLedger[string]
+	eventCooldown       state.CooldownSet
+	escalateCooldown    state.CooldownSet
 
 	// Test seams (nil in production -> standard implementations).
-	podProbeFn func(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config) podRVProbeResult
-	podLogFn   func(ctx context.Context, pod *corev1.Pod, o kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error)
+	podProbeFn      func(ctx context.Context, pod *corev1.Pod, port string, cfg *rest.Config) podRVProbeResult
+	podLogFn        func(ctx context.Context, pod *corev1.Pod, o kube.PodLogOpts, match func(string) bool) (bool, time.Time, time.Time, error)
+	workloadNodesFn func(ctx context.Context, clusterKey string, cfg *rest.Config) ([]corev1.Node, error)
+	konnProbeFn     func(ctx context.Context, pod *corev1.Pod, port, sampleNode string, cfg *rest.Config) error
 }
 
 // NewHCPGuardianCheck constructs the k0smotron-hcp-guardian check and resolves
@@ -161,6 +173,8 @@ type HCPGuardianCheck struct {
 func NewHCPGuardianCheck(d *probefw.Deps) probefw.Check {
 	nsCSV := envx.Getenv("NODE_AUTOMATION_K0SMOTRON_HCP_NAMESPACES", "")
 	nsSet := envx.ParseCommaSet(nsCSV)
+	konnDryRunCSV := envx.Getenv("HCP_KONNECTIVITY_DRY_RUN_CLUSTERS", "")
+	konnDryRunSet := envx.ParseCommaSet(konnDryRunCSV)
 	logEnabled := envx.Gate("NODE_AUTOMATION_K0SMOTRON_HCP_LOG_TAIL_ENABLED", true)
 	wedgeCycles := envx.GetenvIntMin("NODE_AUTOMATION_K0SMOTRON_HCP_WEDGE_CYCLES", defaultWedgeCycles, 1)
 	healCooldown := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_HEAL_COOLDOWN", defaultHealCooldown)
@@ -168,16 +182,20 @@ func NewHCPGuardianCheck(d *probefw.Deps) probefw.Check {
 	stallMinAge := envx.GetenvDuration("NODE_AUTOMATION_K0SMOTRON_HCP_STALL_MIN_AGE", defaultStallMinAge)
 
 	return &HCPGuardianCheck{
-		Deps:             d,
-		targetNamespaces: nsSet,
-		logTailEnabled:   logEnabled,
-		wedgeCycles:      wedgeCycles,
-		healCooldown:     healCooldown,
-		pkiWarnWindow:    time.Duration(pkiDays) * 24 * time.Hour,
-		stallMinAge:      stallMinAge,
-		probeStates:      map[string]*hcpPodProbeState{},
-		logCursor:        map[types.UID]time.Time{},
-		clusterClient:    map[string]cachedClusterClient{},
+		Deps:               d,
+		targetNamespaces:   nsSet,
+		konnDryRunClusters: konnDryRunSet,
+		logTailEnabled:     logEnabled,
+		wedgeCycles:        wedgeCycles,
+		healCooldown:       healCooldown,
+		pkiWarnWindow:      time.Duration(pkiDays) * 24 * time.Hour,
+		stallMinAge:        stallMinAge,
+		probeStates:        map[string]*hcpPodProbeState{},
+		logCursor:          map[types.UID]time.Time{},
+		konnDiffStreak:     map[types.UID]int{},
+		konnRemovedLogAt:   map[types.UID]time.Time{},
+		konnBreaker:        heal.NewTargetBreaker(konnBreakerMaxHeals, konnBreakerWindow),
+		clusterClient:      map[string]cachedClusterClient{},
 	}
 }
 
@@ -191,15 +209,17 @@ func (c *HCPGuardianCheck) matchesNamespace(ns string) bool {
 // Run executes one sweep of k0smotron HCP watch-cache probing, container/log
 // fault detection, PKI certificate audit, and CAPI readiness checks.
 func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
-	var unhealthyRep, rvGapRep, pkiRep, memRatioRep probefw.SweepReport
+	var unhealthyRep, rvGapRep, pkiRep, memRatioRep, konnPoisonedRep probefw.SweepReport
 	closeAll := func() probefw.Result {
 		rvGapRep.Close(&c.rvGapEmitted, hcpRVGapGauge.DeleteLabelValues)
 		pkiRep.Close(&c.pkiExpiryEmitted, hcpPKICertExpirySecondsGauge.DeleteLabelValues)
 		memRatioRep.Close(&c.memRatioEmitted, hcpPodMemoryRatioGauge.DeleteLabelValues)
+		konnPoisonedRep.Close(&c.konnPoisonedEmitted, hcpKonnPodPoisonedGauge.DeleteLabelValues)
 		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
 	}
 	if !c.ClusterTopology(ctx).IsK0smotronManagement {
 		c.firstSeen.Clear()
+		c.clearKonnMemoryState()
 		c.pruneClients(nil)
 		return closeAll()
 	}
@@ -208,15 +228,18 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	}
 	log := logf.FromContext(ctx)
 	now := c.Now()
+	c.ensureKonnState()
 
 	kcps, kcpErr := c.listFirstNonEmptyGVR(ctx, k8smeta.K0smotronControlPlaneGVRs)
 	closeSideReports := func() {
 		rvGapRep.Close(&c.rvGapEmitted, hcpRVGapGauge.DeleteLabelValues)
 		pkiRep.Close(&c.pkiExpiryEmitted, hcpPKICertExpirySecondsGauge.DeleteLabelValues)
 		memRatioRep.Close(&c.memRatioEmitted, hcpPodMemoryRatioGauge.DeleteLabelValues)
+		konnPoisonedRep.Close(&c.konnPoisonedEmitted, hcpKonnPodPoisonedGauge.DeleteLabelValues)
 	}
 	if kube.IsCRDAbsent(kcpErr) {
 		c.firstSeen.Clear()
+		c.clearKonnMemoryState()
 		c.pruneClients(nil)
 		return closeAll()
 	}
@@ -225,6 +248,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
 		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
+		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
 		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list K0smotronControlPlanes: %w", kcpErr)}
@@ -287,6 +311,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
 		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
+		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
 		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list CAPI Clusters: %w", clErr)}
@@ -299,6 +324,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		} else {
 			c.firstSeen.Clear()
 		}
+		c.clearKonnMemoryState()
 		c.pruneClients(nil)
 		closeSideReports()
 		return unhealthyRep.Result(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues, CheckNameHCPGuardian+": ", "; ")
@@ -310,6 +336,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		rvGapRep.CarryLedger(&c.rvGapEmitted, CheckNameHCPGuardian)
 		pkiRep.CarryLedger(&c.pkiExpiryEmitted, CheckNameHCPGuardian)
 		memRatioRep.CarryLedger(&c.memRatioEmitted, CheckNameHCPGuardian)
+		konnPoisonedRep.CarryLedger(&c.konnPoisonedEmitted, CheckNameHCPGuardian)
 		closeSideReports()
 		unhealthyRep.Close(&c.unhealthyEmitted, hcpUnhealthyGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list pods for k0smotron HCP audit: %w", err)}
@@ -336,6 +363,7 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 	activeProbeKeys := map[string]bool{}
 	activeClusters := map[string]bool{}
 	podsToLogScan := make([]logScanTarget, 0)
+	konnTargets := make([]hcpKonnClusterTarget, 0, len(filteredKCPs))
 
 	for _, kcp := range filteredKCPs {
 		ns := kcp.GetNamespace()
@@ -411,12 +439,22 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 			unhealthyRep.CarryLedgerWhere(&c.unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
-				return len(lv) >= 3 && lv[0] == clusterKey && lv[2] == reasonWatchCacheWedged
+				return len(lv) >= 3 && lv[0] == clusterKey &&
+					(lv[2] == reasonWatchCacheWedged || lv[2] == reasonKonnPoisoned || lv[2] == reasonKonnSiteOutage)
 			})
+			c.carryKonnPoisonedForCluster(clusterKey, &konnPoisonedRep)
 		} else {
 			port := kcpAPIPort(kcp)
 			outcomes := c.probeClusterPods(ctx, log, clusterKey, hcpPods, port, restCfg, activeProbeKeys, &rvGapRep)
 			c.reconcileWedgeHeals(ctx, log, clusterKey, hcpPods, outcomes, now, &unhealthyRep, emitter)
+			konnTargets = append(konnTargets, hcpKonnClusterTarget{
+				kcp:         kcp,
+				clusterKey:  clusterKey,
+				clusterName: clusterName,
+				port:        port,
+				restCfg:     restCfg,
+				hcpPods:     hcpPods,
+			})
 		}
 
 		for _, pod := range hcpPods {
@@ -451,10 +489,14 @@ func (c *HCPGuardianCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	// 4. Bounded parallel log-tail signature scan for ccm-lease-loss & kine TTL.
+	// 4. Bounded parallel log-tail signature scan for ccm-lease-loss, kine TTL,
+	// and Konnectivity backend churn corroboration.
 	if len(podsToLogScan) > 0 {
 		c.scanHCPLogs(ctx, log, podsToLogScan, now, &unhealthyRep, emitter)
 	}
+
+	// 4b. Direct per-pod Konnectivity tunnel health probe + fenced recovery.
+	c.reconcileKonnectivityHealth(ctx, log, konnTargets, pausedClusters, activePodUIDs, now, &unhealthyRep, &konnPoisonedRep, emitter)
 
 	// 5. RemoteMachine readiness stall persistence check.
 	for _, rm := range filteredRMs {

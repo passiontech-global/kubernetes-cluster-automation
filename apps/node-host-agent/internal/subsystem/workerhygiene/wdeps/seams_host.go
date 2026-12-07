@@ -87,6 +87,12 @@ type Host struct {
 	// CalicoHostRoutesFn reads IPv4 /32 main-table host routes mapped from
 	// destination IP string to outgoing interface name in pid's netns. Seam.
 	CalicoHostRoutesFn func(pid int) (map[string]string, error)
+	// CalicoMainRoutesFn reads IPv4 routes in RT_TABLE_MAIN resolved with
+	// outgoing interface name in pid's netns (cross-node CIDR check). Seam.
+	CalicoMainRoutesFn func(pid int) ([]netlinkx.MainRoute, error)
+	// CalicoWGPeersFn dumps WireGuard peers for iface in pid's netns via
+	// NETLINK_GENERIC WG_CMD_GET_DEVICE. Seam.
+	CalicoWGPeersFn func(pid int, iface string) ([]netlinkx.WGPeer, error)
 	// Wave-3 #3: connected-UDP socket dump + SOCK_DESTROY seams.
 	// DestroyUDPSocketFn's bool is "kernel actually destroyed it" —
 	// ENOENT returns (false, nil) and must not be counted as a kill.
@@ -226,6 +232,12 @@ func (s *Host) applyDefaults(c *Config) {
 	}
 	if s.CalicoHostRoutesFn == nil {
 		s.CalicoHostRoutesFn = netlinkx.MainHostRouteIfaces
+	}
+	if s.CalicoMainRoutesFn == nil {
+		s.CalicoMainRoutesFn = netlinkx.MainIPv4Routes
+	}
+	if s.CalicoWGPeersFn == nil {
+		s.CalicoWGPeersFn = netlinkx.WGDevicePeers
 	}
 	if s.DumpConnectedUDPFn == nil {
 		s.DumpConnectedUDPFn = netlinkx.DumpConnectedUDP

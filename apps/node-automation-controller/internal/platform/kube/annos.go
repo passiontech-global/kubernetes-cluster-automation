@@ -295,6 +295,11 @@ const (
 	// AnnoHealState stores the compact JSON snapshot of heal.Budget and
 	// heal.TargetBreaker on the dedicated sibling heal-state Lease.
 	AnnoHealState = "passiontech.dev/heal-state"
+
+	// AnnoLastHCPKonnHeal records the RFC3339 timestamp of the last
+	// hub-side k0smotron-hcp-guardian Konnectivity pod delete per
+	// K0smotronControlPlane for durable 30m per-CP cooldown enforcement.
+	AnnoLastHCPKonnHeal = "passiontech.dev/hcp-konn-heal-last"
 )
 
 // ---------------------------------------------------------------------------

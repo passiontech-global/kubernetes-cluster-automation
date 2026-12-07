@@ -140,6 +140,92 @@ func mainHostRouteIfacesFromHandle(h routeHandleOps) (map[string]string, error) 
 	return out, nil
 }
 
+// MainIPv4Routes returns all read-only IPv4 RTN_UNICAST routes in RT_TABLE_MAIN
+// plus non-reserved tables carrying dev wireguard.cali, resolved with their
+// outgoing interface name in pid's network namespace. Reserved non-main tables,
+// non-unicast routes (RTN_THROW/RTN_BLACKHOLE/etc.), IPv6 routes, nil
+// destinations, and loopback routes are ignored.
+func MainIPv4Routes(pid int) ([]MainRoute, error) {
+	var out []MainRoute
+	err := WithRouteSession(pid, func(s *RouteSession) error {
+		var rerr error
+		out, rerr = s.MainIPv4Routes()
+		return rerr
+	})
+	return out, err
+}
+
+// MainIPv4Routes returns all read-only IPv4 RTN_UNICAST routes in RT_TABLE_MAIN
+// plus non-reserved tables carrying dev wireguard.cali, resolved with their
+// outgoing interface name in this session's network namespace.
+func (s *RouteSession) MainIPv4Routes() ([]MainRoute, error) {
+	h, err := s.handle()
+	if err != nil {
+		return nil, err
+	}
+	return mainIPv4RoutesFromHandle(h)
+}
+
+func mainIPv4RoutesFromHandle(h routeHandleOps) ([]MainRoute, error) {
+	links, lerr := h.LinkList()
+	if lerr != nil {
+		return nil, lerr
+	}
+	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
+		&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
+		netlink.RT_FILTER_TABLE)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return filterMainIPv4Routes(links, routes), nil
+}
+
+func filterMainIPv4Routes(links []netlink.Link, routes []netlink.Route) []MainRoute {
+	byIdx := make(map[int]string, len(links))
+	for _, l := range links {
+		if attrs := l.Attrs(); attrs != nil && attrs.Name != "" {
+			byIdx[attrs.Index] = attrs.Name
+		}
+	}
+	out := make([]MainRoute, 0, len(routes))
+	for _, r := range routes {
+		if r.Type != unix.RTN_UNICAST || r.Dst == nil {
+			continue
+		}
+		_, bits := r.Dst.Mask.Size()
+		ip4 := r.Dst.IP.To4()
+		if bits != 32 || ip4 == nil {
+			continue
+		}
+		ifName := byIdx[r.LinkIndex]
+		if ifName == "" || ifName == "lo" {
+			continue
+		}
+		if r.Table != unix.RT_TABLE_MAIN && (IsReservedRouteTable(r.Table) || ifName != "wireguard.cali") {
+			continue
+		}
+		var via net.IP
+		if r.Gw != nil {
+			via = r.Gw.To4()
+		}
+		var src net.IP
+		if r.Src != nil {
+			src = r.Src.To4()
+		}
+		mask := make(net.IPMask, net.IPv4len)
+		copy(mask, r.Dst.Mask)
+		out = append(out, MainRoute{
+			Dst:   net.IPNet{IP: ip4.Mask(mask), Mask: mask},
+			Dev:   ifName,
+			Via:   via,
+			Src:   src,
+			Proto: int(r.Protocol),
+			Table: r.Table,
+		})
+	}
+	return out
+}
+
 func validateRuleAdd(rule netlink.Rule) error {
 	if IsProtectedKernelRule(rule) {
 		return fmt.Errorf("rule add: refusing to add kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)

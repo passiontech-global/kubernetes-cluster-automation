@@ -39,6 +39,12 @@ func LinkSetTxQLen(int, string, int) error { return errNotLinux }
 // MainHostRouteIfaces refuses off Linux.
 func MainHostRouteIfaces(int) (map[string]string, error) { return nil, errNotLinux }
 
+// MainIPv4Routes refuses off Linux.
+func MainIPv4Routes(int) ([]MainRoute, error) { return nil, errNotLinux }
+
+// WGDevicePeers refuses off Linux.
+func WGDevicePeers(int, string) ([]WGPeer, error) { return nil, errNotLinux }
+
 // Sockstat reads refuse off Linux.
 func Sockstat(int) (SockstatV4, SockstatV6, error) {
 	return SockstatV4{}, SockstatV6{}, errNotLinux
@@ -138,6 +144,9 @@ func (*RouteSession) LinkIndex(string) (int, error) { return 0, errNotLinux }
 
 // Routes refuses off Linux.
 func (*RouteSession) Routes() ([]netlink.Route, error) { return nil, errNotLinux }
+
+// MainIPv4Routes refuses off Linux.
+func (*RouteSession) MainIPv4Routes() ([]MainRoute, error) { return nil, errNotLinux }
 
 // RuleAdd refuses off Linux.
 func (*RouteSession) RuleAdd(netlink.Rule) error { return errNotLinux }

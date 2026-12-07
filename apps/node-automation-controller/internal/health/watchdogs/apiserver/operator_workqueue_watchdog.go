@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // operatorWorkqueueCheck is the operator-workqueue-watchdog lease-holding zombie detector
@@ -58,6 +59,11 @@ type operatorWorkqueueCheck struct {
 	csiObjFirstSeen  state.FirstSeenLedger
 	csiEventCooldown state.CooldownSet
 
+	fluxProgState   map[string]*fluxProgTrack
+	fluxProgEmitted state.GaugeLedger[string]
+	fluxProgDryRun  bool
+	apiHealthzFn    func(ctx context.Context) error
+
 	// gwClassCtlr caches GatewayClass name → spec.controllerName for
 	// ~a minute so the gateway-API ownership filter doesn't LIST the
 	// class set once per stuck object (serial sweep — unguarded).
@@ -69,7 +75,10 @@ type operatorWorkqueueCheck struct {
 // arm lazily on first use (gwClassCtlr stays lazily populated on
 // first resolve).
 func NewOperatorWorkqueueCheck(d *probefw.Deps) probefw.Check {
-	return &operatorWorkqueueCheck{Deps: d}
+	return &operatorWorkqueueCheck{
+		Deps:           d,
+		fluxProgDryRun: envx.Gate("OPERATOR_WATCHDOG_FLUX_PROGRESSING_DRY_RUN", false),
+	}
 }
 
 // operator-workqueue-watchdog — operator-workqueue-watchdog knobs. The signature-side
@@ -175,6 +184,10 @@ func (p *operatorWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	p.scanCSISidecarLeases(ctx, log, now, &rep)
+
+	var fluxProgRep probefw.SweepReport
+	liveFluxObjs := p.scanFluxProgressingStuck(ctx, log, now, &rep, &fluxProgRep)
+	fluxProgRep.Close(&p.fluxProgEmitted, fluxProgPruneAction(liveFluxObjs))
 
 	// Sweep-end gauge hygiene: every "operator/reason" tuple held at
 	// 1 last sweep that no operator re-emitted this sweep flips back

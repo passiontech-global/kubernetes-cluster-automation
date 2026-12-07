@@ -686,3 +686,54 @@ func TestMainHostRouteIfacesFromHandle(t *testing.T) {
 		t.Errorf("10.244.1.12 = %q, want eth0", got["10.244.1.12"])
 	}
 }
+
+func TestMainIPv4RoutesFromHandle(t *testing.T) {
+	_, cidr1, _ := net.ParseCIDR("10.244.2.0/26")
+	_, cidr2, _ := net.ParseCIDR("10.244.3.5/26") // unmasked host bits
+	_, cidrWG, _ := net.ParseCIDR("10.244.4.0/26")
+	_, hostLo, _ := net.ParseCIDR("127.0.0.1/32")
+	_, ip6, _ := net.ParseCIDR("fd00::/64")
+
+	fh := &fakeRouteHandle{
+		links: map[string]netlink.Link{
+			"lo":             fakeRouteLink{attrs: netlink.LinkAttrs{Index: 1, Name: "lo"}},
+			"wireguard.cali": fakeRouteLink{attrs: netlink.LinkAttrs{Index: 10, Name: "wireguard.cali"}},
+			"vxlan.calico":   fakeRouteLink{attrs: netlink.LinkAttrs{Index: 11, Name: "vxlan.calico"}},
+			"eth0":           fakeRouteLink{attrs: netlink.LinkAttrs{Index: 2, Name: "eth0"}},
+		},
+		routes: []netlink.Route{
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 10, Src: net.ParseIP("10.244.1.1").To4(), Protocol: 80},
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: cidr2, LinkIndex: 11, Gw: net.ParseIP("10.244.3.0").To4()},
+			{Table: 1, Type: unix.RTN_UNICAST, Dst: cidrWG, LinkIndex: 10, Protocol: 80},      // Calico WG policy table 1
+			{Table: 1, Type: unix.RTN_UNICAST, Dst: cidrWG, LinkIndex: 2},                     // non-WG dev in custom table excluded
+			{Table: 1, Type: unix.RTN_THROW, Dst: cidrWG, LinkIndex: 10},                      // RTN_THROW excluded
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_BLACKHOLE, Dst: cidr1, LinkIndex: 10},  // RTN_BLACKHOLE excluded
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: hostLo, LinkIndex: 1},    // lo excluded
+			{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 2},    // local(255) excluded
+			{Table: unix.RT_TABLE_DEFAULT, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 2},  // default(253) excluded
+			{Table: unix.RT_TABLE_UNSPEC, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 2},   // unspec(0) excluded
+			{Table: unix.RT_TABLE_COMPAT, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 2},   // compat(252) excluded
+			{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_UNICAST, Dst: cidrWG, LinkIndex: 10},  // reserved table even on wireguard.cali excluded
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: ip6, LinkIndex: 10},      // IPv6 excluded
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: nil, LinkIndex: 2},       // default nil Dst excluded
+			{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Dst: cidr1, LinkIndex: 99999}, // unknown ifindex excluded
+		},
+	}
+
+	got, err := mainIPv4RoutesFromHandle(fh)
+	if err != nil {
+		t.Fatalf("mainIPv4RoutesFromHandle: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(got)=%d want 3 (%+v)", len(got), got)
+	}
+	if got[0].Dst.String() != "10.244.2.0/26" || got[0].Dev != "wireguard.cali" || got[0].Proto != 80 || got[0].Table != unix.RT_TABLE_MAIN {
+		t.Errorf("got[0] = %+v, want 10.244.2.0/26 dev wireguard.cali proto 80 table main", got[0])
+	}
+	if got[1].Dst.String() != "10.244.3.0/26" || got[1].Dev != "vxlan.calico" || !got[1].Via.Equal(net.ParseIP("10.244.3.0")) || got[1].Table != unix.RT_TABLE_MAIN {
+		t.Errorf("got[1] = %+v, want canonical 10.244.3.0/26 dev vxlan.calico via 10.244.3.0 table main", got[1])
+	}
+	if got[2].Dst.String() != "10.244.4.0/26" || got[2].Dev != "wireguard.cali" || got[2].Table != 1 {
+		t.Errorf("got[2] = %+v, want 10.244.4.0/26 dev wireguard.cali table 1", got[2])
+	}
+}

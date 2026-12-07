@@ -585,9 +585,26 @@ func TestCalicoRunFelixDownRestart(t *testing.T) {
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	if _, err := f.CS.CoreV1().Pods("kube-system").Create(
-		ctx, &felix, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	peerFelix := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "calico-node-peer1",
+			Namespace: "kube-system",
+			UID:       types.UID("uid-felix-peer"),
+		},
+		Spec: corev1.PodSpec{NodeName: "node-b"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	for _, seed := range []*corev1.Pod{&felix, &peerFelix} {
+		if _, err := f.CS.CoreV1().Pods("kube-system").Create(
+			ctx, seed, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The remedy delete must carry the pod's UID as its precondition
 	// — a name-recycling DaemonSet churn would otherwise let the
@@ -1014,7 +1031,7 @@ func TestCalicoWireguardCaliUnreadablePreservesWGFails(t *testing.T) {
 	notDir := filepath.Join(t.TempDir(), "not-a-dir")
 	wdepstest.WriteFile(t, notDir, "x")
 	d.Cfg.SysClassNet = notDir
-	c.checkWireguardCali(ctx, nil)
+	c.checkWireguardCali(ctx, nil, nil)
 	if c.wgFails != 1 {
 		t.Fatalf("wgFails=%d want 1 preserved on ENOTDIR", c.wgFails)
 	}
