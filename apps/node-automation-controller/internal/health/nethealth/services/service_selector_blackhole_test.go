@@ -77,10 +77,10 @@ func TestServiceSelectorBlackholeZeroMatchAndPortMismatch(t *testing.T) {
 	cs := fake.NewSimpleClientset(headless, portMismatch, scaledZeroDep, scaledZeroSvc, extSvc, k8sSvc, apiDep, webPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
+	chk := NewServiceSelectorBlackholeCheck(p)
 
 	// Sweep 1 (T=0): first seen -> Pass=true, no metrics yet.
-	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass before 10m persistence window, got %+v", res1)
 	}
@@ -88,7 +88,7 @@ func TestServiceSelectorBlackholeZeroMatchAndPortMismatch(t *testing.T) {
 	// Sweep 2 (T+10m): both blackholes persist >=10m -> flagged + Events emitted.
 	now = now.Add(10 * time.Minute)
 	p.InvalidatePods(t.Context())
-	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure after >=10m blackhole")
 	}
@@ -166,12 +166,12 @@ func TestServiceSelectorBlackholeArgoRolloutScaledZeroAndNativeSidecar(t *testin
 	cs := fake.NewSimpleClientset(rolled, zeroRS, sideSvc, sidePod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewServiceSelectorBlackholeCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("unexpected finding: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("a parked Rollout / native sidecar must not be flagged: %+v", res)
 	}
 	for _, name := range []string{"rollout-svc", "sidecar-svc"} {
@@ -224,12 +224,12 @@ func TestServiceSelectorBlackholeOnlyLatestRolloutRevision(t *testing.T) {
 	cs := fake.NewSimpleClientset(svc, oldRS, latestRS, otherPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewServiceSelectorBlackholeCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("T=0: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("parked Rollout must not be flagged: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(serviceBlackholeGauge.WithLabelValues("apps", "rollout-svc", "selector_zero_match")); v != 0 {

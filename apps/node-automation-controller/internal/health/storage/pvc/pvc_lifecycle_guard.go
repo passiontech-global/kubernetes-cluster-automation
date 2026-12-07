@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -190,7 +189,7 @@ type pvcLifecycleGuardCheck struct {
 	rwoHeals             state.CooldownSet
 	csiHeals             state.CooldownSet
 	orphanSTSHeals       state.CooldownSet
-	eventCooldown        state.CooldownSet
+	eventCooldown        *state.CooldownSet
 	postureEventCooldown state.CooldownSet
 	g9EscalateCooldown   state.CooldownSet
 }
@@ -198,7 +197,7 @@ type pvcLifecycleGuardCheck struct {
 // NewPVCLifecycleGuardCheck builds the pvc-lifecycle-guard check, resolving
 // its env knobs once at construction.
 func NewPVCLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
-	return &pvcLifecycleGuardCheck{
+	c := &pvcLifecycleGuardCheck{
 		Deps:                  d,
 		pvReleasedMaxAge:      envx.GetenvDuration("NODE_AUTOMATION_PV_RELEASED_MAX_AGE", pvcLifecycleDefaultReleasedMaxAge),
 		rwoHealEnabled:        envx.Gate("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", false),
@@ -209,11 +208,18 @@ func NewPVCLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNamePVCLifecycleGuard + "-posture",
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNamePVCLifecycleGuard,
+		WhyPrefix: "pvc lifecycle guard: ",
+		Run:       c.run,
+	})
 }
 
-func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
+func (c *pvcLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
+	c.eventCooldown = sc.Check.EventCooldown()
+	log := sc.Log
+	now := sc.Now
 	c.eventCooldown.PruneExpired(now, pvcExtEventCooldown)
 	c.postureEventCooldown.PruneExpired(now, pvcPostureEventCooldown)
 	c.rwoHeals.PruneExpired(now, rwoDeadlockHealCooldown)
@@ -221,18 +227,19 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
 	c.g9EscalateCooldown.PruneExpired(now, pvcScaledDownSTSEscalateCool)
 
-	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep, summaryRep probefw.SweepReport
+	var pendingRep, fsgroupRep, runtimeFSGroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, scaledDownSTSRep, populatorRep, capacityRep, zoneAffinityRep, fsgroupPostureRep, csiSELinuxRep probefw.SweepReport
+	summaryRep := &sc.Report
 
-	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &runtimeFSGroupRep, &summaryRep)
-	c.scanReleasedPVs(ctx, log, now, &pvRep, &summaryRep)
-	c.scanDefaultStorageClasses(ctx, log, now, &scDefaultRep, &summaryRep)
-	c.scanRWORollingUpdateDeadlocks(ctx, log, now, &rwoRep, &summaryRep)
-	c.scanCSINodeVolumePressure(ctx, log, now, &csiRep, &summaryRep)
-	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &scaledDownSTSRep, &summaryRep)
-	c.scanVolumePopulators(ctx, log, now, &populatorRep, &summaryRep)
-	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, &summaryRep)
-	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, &summaryRep)
-	c.scanPostureAudit(ctx, log, now, &fsgroupPostureRep, &csiSELinuxRep, &summaryRep)
+	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &runtimeFSGroupRep, summaryRep)
+	c.scanReleasedPVs(ctx, log, now, &pvRep, summaryRep)
+	c.scanDefaultStorageClasses(ctx, log, now, &scDefaultRep, summaryRep)
+	c.scanRWORollingUpdateDeadlocks(ctx, log, now, &rwoRep, summaryRep)
+	c.scanCSINodeVolumePressure(ctx, log, now, &csiRep, summaryRep)
+	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &scaledDownSTSRep, summaryRep)
+	c.scanVolumePopulators(ctx, log, now, &populatorRep, summaryRep)
+	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, summaryRep)
+	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, summaryRep)
+	c.scanPostureAudit(ctx, log, now, &fsgroupPostureRep, &csiSELinuxRep, summaryRep)
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
@@ -248,5 +255,5 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	zoneAffinityRep.Close(&c.zoneAffinityEmitted, pvZoneAffinityStrandedGauge.DeleteLabelValues)
 	fsgroupPostureRep.Close(&c.fsgroupPostureEmitted, pvcFSGroupPostureRiskGauge.DeleteLabelValues)
 	csiSELinuxRep.Close(&c.csiSELinuxEmitted, csiSELinuxMountPostureRiskGauge.DeleteLabelValues)
-	return summaryRep.Verdict("pvc lifecycle guard: ", ", ")
+	return sc.Finish()
 }

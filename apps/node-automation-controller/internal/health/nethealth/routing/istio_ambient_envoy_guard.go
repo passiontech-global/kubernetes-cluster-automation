@@ -89,44 +89,41 @@ type istioAmbientEnvoyGuardCheck struct {
 
 	probeDropSeen state.FirstSeenLedger
 	xdsRejectSeen state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewIstioAmbientEnvoyGuardCheck constructs the istio-ambient-envoy-guard check.
+// NewIstioAmbientEnvoyGuardCheck constructs the istio-ambient-envoy-guard
+// check backed by probefw.NewManagedCheck.
 func NewIstioAmbientEnvoyGuardCheck(d *probefw.Deps) probefw.Check {
-	return &istioAmbientEnvoyGuardCheck{Deps: d}
+	c := &istioAmbientEnvoyGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameIstioAmbientEnvoyGuard,
+		Gauge:     istioAmbientIssueGauge,
+		WhyPrefix: "istio ambient/envoy issues: ",
+		Run:       c.run,
+	})
 }
 
-func (c *istioAmbientEnvoyGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *istioAmbientEnvoyGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, istioAmbientEventCooldown)
 
 	nss, err := c.AllNamespaces(ctx)
 	if err != nil {
-		var rep probefw.SweepReport
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "namespace list forbidden (403)")
-			return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-				"istio ambient/envoy issues: ", ", ")
+			return sc.CarryFinish("namespace list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "namespace list error", fmt.Errorf("list namespaces: %w", err))
-		return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-			"istio ambient/envoy issues: ", ", ")
+		return sc.CarryInfraFinish("namespace list error", fmt.Errorf("list namespaces: %w", err))
 	}
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		var rep probefw.SweepReport
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "pod list forbidden (403)")
-			return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-				"istio ambient/envoy issues: ", ", ")
+			return sc.CarryFinish("pod list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-			"istio ambient/envoy issues: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 
 	ambientNS := make(map[string]bool)
@@ -160,29 +157,26 @@ func (c *istioAmbientEnvoyGuardCheck) Run(ctx context.Context) probefw.Result {
 	hasAmbient := len(ambientNS) > 0 || hasIstioCNI || hasZtunnel
 	hasXDS := hasEnvoyGW || hasIstiod
 
-	var rep probefw.SweepReport
 	// Strictly presence-gated: no Istio Ambient / Envoy Gateway / istiod -> clean Pass, zero PromQL.
 	if !hasAmbient && !hasXDS {
 		c.probeDropSeen.Prune(func(string) bool { return false })
 		c.xdsRejectSeen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-			"istio ambient/envoy issues: ", ", ")
+		return sc.Finish()
 	}
 
 	if hasAmbient {
-		c.auditAmbientProbeDrops(ctx, log, now, ambientNS, pods, cniPodByNode, &rep)
+		c.auditAmbientProbeDrops(ctx, log, now, ambientNS, pods, cniPodByNode, &sc.Report)
 	} else {
 		c.probeDropSeen.Prune(func(string) bool { return false })
 	}
 
 	if hasXDS {
-		c.auditXDSRejects(ctx, log, now, hasEnvoyGW, hasIstiod, podByNSName, &rep)
+		c.auditXDSRejects(ctx, log, now, hasEnvoyGW, hasIstiod, podByNSName, sc)
 	} else {
 		c.xdsRejectSeen.Prune(func(string) bool { return false })
 	}
 
-	return rep.Result(&c.emitted, istioAmbientIssueGauge.DeleteLabelValues,
-		"istio ambient/envoy issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
@@ -288,8 +282,9 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 	now time.Time,
 	hasEnvoyGW, hasIstiod bool,
 	podByNSName map[string]*corev1.Pod,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 ) {
+	rep := &sc.Report
 	type xdsTarget struct {
 		component string
 		query     string
@@ -320,7 +315,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 	}
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
 	if sw.Skipped() {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[3] == istioAmbientReasonXDSReject
 		})
 		return
@@ -332,7 +327,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 		res := sw.At(i)
 		if res.Err != nil {
 			failedComponents = append(failedComponents, t.component)
-			rep.CarryLedgerWhere(&c.emitted, "prometheus xds query failed", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("prometheus xds query failed", func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[0] == t.component && lv[3] == istioAmbientReasonXDSReject
 			})
 			rep.InfraErr(fmt.Errorf("prometheus %s xds reject query: %w", t.component, res.Err))

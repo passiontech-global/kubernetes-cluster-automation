@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -122,9 +123,9 @@ func TestCiliumL2LeaseGuardFlagsAndDeletes(t *testing.T) {
 		l2Lease("cilium-l2announce-web_ok", "w-ok"),
 		healthy)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("stale holder must fail the check: %+v", res)
 	}
@@ -153,7 +154,7 @@ func TestCiliumL2LeaseGuardFlagsAndDeletes(t *testing.T) {
 	}
 	// The ledger reconciled: after the heal the flagged tuple no
 	// longer re-asserts, so a second sweep passes (lease gone).
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("post-heal sweep must pass: %+v", res)
 	}
 	ciliumL2StaleLeaseGauge.DeleteLabelValues("cilium-l2announce-web_dead",
@@ -172,10 +173,10 @@ func TestCiliumL2LeaseGuardAgentStreak(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		l2Lease("cilium-l2announce-web_apps", "w-ag"), node, agent)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
 	for cycle := 1; cycle <= 3; cycle++ {
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		flagged := ciliumL2StaleLeaseGauge.DeleteLabelValues(
 			"cilium-l2announce-web_apps", "w-ag", l2ReasonAgentNotReady)
 		if cycle == 1 && flagged {
@@ -197,7 +198,7 @@ func TestCiliumL2LeaseGuardAgentStreak(t *testing.T) {
 				UpdateStatus(t.Context(), agent, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 				t.Fatalf("ready agent sweep must pass: %+v", res)
 			}
 			agent.Status.Conditions = nil
@@ -205,7 +206,7 @@ func TestCiliumL2LeaseGuardAgentStreak(t *testing.T) {
 				UpdateStatus(t.Context(), agent, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if flagged := ciliumL2StaleLeaseGauge.DeleteLabelValues(
 				"cilium-l2announce-web_apps", "w-ag", l2ReasonAgentNotReady); flagged || !res.Pass {
 				t.Fatalf("reset streak: one not-Ready cycle must not flag (res=%+v)", res)
@@ -228,12 +229,12 @@ func TestCiliumL2LeaseGuardOperatorNotReadyNeverFlags(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		l2Lease("cilium-l2announce-web_apps", "w-op"), node, operator)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
 	// Well past the streak threshold — an operator not-Ready never
 	// accumulates, so agent_not_ready never flags on a healthy node.
 	for range 4 {
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if flagged := ciliumL2StaleLeaseGauge.DeleteLabelValues(
 			"cilium-l2announce-web_apps", "w-op", l2ReasonAgentNotReady); flagged || !res.Pass {
 			t.Fatalf("operator not-Ready must never flag agent_not_ready (res=%+v)", res)
@@ -260,14 +261,20 @@ func TestCiliumL2LeaseGuardAgentStreakPrunesGoneNodes(t *testing.T) {
 		l2Lease("cilium-l2announce-web_apps", "w-keep"),
 		gone, keep, agent("w-gone"), agent("w-keep"))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	st := &ciliumL2LeaseGuardCheck{Deps: p}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameCiliumL2LeaseGuard,
+		Gauge:     ciliumL2StaleLeaseGauge,
+		WhyPrefix: "cilium L2 announce leases with stale holders: ",
+		Run:       st.run,
+	})
 
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	if chk.agentNotReadyStreak.Count("w-gone") != 1 ||
-		chk.agentNotReadyStreak.Count("w-keep") != 1 {
+	probetest.Drive(t, t.Context(), p, chk)
+	if st.agentNotReadyStreak.Count("w-gone") != 1 ||
+		st.agentNotReadyStreak.Count("w-keep") != 1 {
 		t.Fatalf("streaks after one not-Ready sweep = %d/%d, want both 1",
-			chk.agentNotReadyStreak.Count("w-gone"),
-			chk.agentNotReadyStreak.Count("w-keep"))
+			st.agentNotReadyStreak.Count("w-gone"),
+			st.agentNotReadyStreak.Count("w-keep"))
 	}
 
 	// w-gone leaves the cluster; its streak must not outlive it.
@@ -275,11 +282,11 @@ func TestCiliumL2LeaseGuardAgentStreakPrunesGoneNodes(t *testing.T) {
 		metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	if got := chk.agentNotReadyStreak.Count("w-gone"); got != 0 {
+	probetest.Drive(t, t.Context(), p, chk)
+	if got := st.agentNotReadyStreak.Count("w-gone"); got != 0 {
 		t.Fatalf("streak for a deleted node must be pruned, got %d", got)
 	}
-	if got := chk.agentNotReadyStreak.Count("w-keep"); got != 2 {
+	if got := st.agentNotReadyStreak.Count("w-keep"); got != 2 {
 		t.Fatalf("present node streak must survive and accumulate, got %d", got)
 	}
 }
@@ -311,13 +318,19 @@ func TestCiliumL2LeaseGuardMaxSurgeDeterminism(t *testing.T) {
 				makeAgent(tc.surgePod, false),
 			)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+			st := &ciliumL2LeaseGuardCheck{Deps: p}
+			chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+				Name:      CheckNameCiliumL2LeaseGuard,
+				Gauge:     ciliumL2StaleLeaseGauge,
+				WhyPrefix: "cilium L2 announce leases with stale holders: ",
+				Run:       st.run,
+			})
 			for range 3 {
-				res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				res := probetest.Drive(t, t.Context(), p, chk)
 				if !res.Pass {
 					t.Fatalf("maxSurge node with ready agent flagged: %+v", res)
 				}
-				if got := chk.agentNotReadyStreak.Count("w-surge"); got != 0 {
+				if got := st.agentNotReadyStreak.Count("w-surge"); got != 0 {
 					t.Fatalf("maxSurge streak = %d, want 0", got)
 				}
 			}
@@ -332,11 +345,11 @@ func TestCiliumL2LeaseGuardDeleteErrorIncrementsIncError(t *testing.T) {
 		return true, nil, errors.New("apiserver delete failed")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
-	before := testutil.QueueErrorCount(t, chk.Name)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	if got := testutil.QueueErrorCount(t, chk.Name) - before; got != 1 {
+	before := testutil.QueueErrorCount(t, p.Name)
+	probetest.Drive(t, t.Context(), p, chk)
+	if got := testutil.QueueErrorCount(t, p.Name) - before; got != 1 {
 		t.Fatalf("Lease delete error incremented IncError by %v, want 1", got)
 	}
 }
@@ -345,10 +358,10 @@ func TestCiliumL2LeaseGuard403AndNodeErrCarryEmitted(t *testing.T) {
 	t.Cleanup(ciliumL2StaleLeaseGauge.Reset)
 	cs := fake.NewSimpleClientset(l2Lease("cilium-l2announce-web_apps", "w-gone"))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
 	// Sweep 1: emits stale lease gauge for node_missing.
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("expected missing holder node to fail: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(ciliumL2StaleLeaseGauge.WithLabelValues(
@@ -374,7 +387,7 @@ func TestCiliumL2LeaseGuard403AndNodeErrCarryEmitted(t *testing.T) {
 	})
 
 	leasesForbidden = true
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Infra != nil {
 		t.Fatalf("403 AllLeases must not set Infra: %v", res.Infra)
 	}
@@ -389,7 +402,7 @@ func TestCiliumL2LeaseGuard403AndNodeErrCarryEmitted(t *testing.T) {
 	// Sweep 3: transient AllNodes error carries gauge AND sets InfraErr.
 	leasesForbidden = false
 	nodesErr = true
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Infra == nil {
 		t.Fatal("non-403 AllNodes error must set Infra")
 	}
@@ -420,12 +433,12 @@ func TestCiliumL2LeaseGuardReadyEnvoyAndCiliumNamespace(t *testing.T) {
 		l2Lease("cilium-l2announce-web_apps", "w-env"),
 		node, agent, envoy, nodeInit)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+	chk := NewCiliumL2LeaseGuardCheck(p)
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("sweep 1 (<2) must pass: %+v", res)
 	}
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("sweep 2 must flag agent_not_ready despite Ready cilium-envoy: %+v", res)
 	}

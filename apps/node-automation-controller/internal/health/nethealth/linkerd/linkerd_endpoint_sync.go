@@ -13,7 +13,6 @@ package linkerd
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -21,7 +20,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -56,9 +54,8 @@ type linkerdEndpointSyncCheck struct {
 	//     stops the never-converging bounce loop (F: a desync caused
 	//     by a slice no managed-by deletion can ever touch would
 	//     otherwise bounce destination every cooldown forever).
-	linkerdDesyncSince   state.FirstSeenLedger
-	linkerdDesyncEmitted state.GaugeLedger[string]
-	linkerdDesyncHealed  state.CooldownSet
+	linkerdDesyncSince  state.FirstSeenLedger
+	linkerdDesyncHealed state.CooldownSet
 	// linkerdDesyncBounceFails is in-RAM only: the Service annotation
 	// carries the cooldown (the durable half) while the ladder count
 	// itself restarting at zero after a controller restart merely
@@ -158,9 +155,10 @@ func init() {
 // corrected data. Only managed-by=endpointslice-controller.k8s.io
 // slices are delete candidates: mirror/third-party slices are not
 // ours to reap.
-func (p *linkerdEndpointSyncCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *linkerdEndpointSyncCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 
 	// The census (namespaces → audited services → pod/slice IP
 	// sets → per-service desync + stale-slice verdicts) lives in
@@ -171,8 +169,6 @@ func (p *linkerdEndpointSyncCheck) Run(ctx context.Context) probefw.Result {
 	}
 	desynced, staleSlices := scan.desynced, scan.staleSlices
 
-	var rep probefw.SweepReport
-
 	// socket-lb-vs-linkerd — Cilium socket-LB vs Linkerd compatibility audit:
 	// when Cilium's bpf-lb-sock rewrites connect() inside the pod
 	// netns, packets reach linkerd-proxy already resolved to a
@@ -182,7 +178,7 @@ func (p *linkerdEndpointSyncCheck) Run(ctx context.Context) probefw.Result {
 	// cni-exclusive="false" (Cilium respects linkerd-init's iptables
 	// rules) or bpf-lb-sock-hostns-only="true" (socket-LB stays in
 	// the host netns — enough for the node-local-dns LRPs).
-	p.auditCiliumLinkerdSockLB(ctx, log, scan.linkerdInstalled, &rep)
+	p.auditCiliumLinkerdSockLB(ctx, log, scan.linkerdInstalled, &sc.Report)
 
 	p.linkerdDesyncSince.Prune(func(k string) bool { _, ok := desynced[k]; return ok })
 	// The bounce-failure streak resets wherever the desync itself
@@ -216,12 +212,10 @@ func (p *linkerdEndpointSyncCheck) Run(ctx context.Context) probefw.Result {
 			}
 			detail = k + " (stale EndpointSlices: " + strings.Join(names, ", ") + ")"
 		}
-		rep.Emit(linkerdEndpointDesyncGauge, k,
-			[]string{svc.Namespace, svc.Name}, detail)
+		sc.Emit(k, []string{svc.Namespace, svc.Name}, detail)
 		emitted = append(emitted, k)
 	}
-	rep.Close(&p.linkerdDesyncEmitted,
-		linkerdEndpointDesyncGauge.DeleteLabelValues)
+	res := sc.Finish()
 
 	// Past the window: bounce the oldest linkerd-destination pod so
 	// its endpoint table rebuilds from the current EndpointSlices.
@@ -234,9 +228,7 @@ func (p *linkerdEndpointSyncCheck) Run(ctx context.Context) probefw.Result {
 		p.healLinkerdDestination(ctx, log, desynced[k], k, now, staleSlices[k])
 	}
 
-	return rep.Verdict(fmt.Sprintf(
-		"meshed services with EndpointSlice desync >=%s: ",
-		linkerdEndpointDesyncMinAge), ", ")
+	return res
 }
 
 // linkerdSvcPatch closes over the Service the persisted first-seen

@@ -47,10 +47,6 @@ import (
 type endpointSliceZoneStarvationCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// evented dedupes the EndpointSliceZoneHintStarved K8s Event so
 	// a persistently starved zone emits once per episode, not once
 	// per sweep; entries prune when the zone is covered again so a
@@ -58,11 +54,16 @@ type endpointSliceZoneStarvationCheck struct {
 	evented state.SeenSet
 }
 
-// NewEndpointSliceZoneStarvationCheck builds the zone-starvation check —
-// its only state is the emitted-gauge ledger and the event dedup
-// set.
+// NewEndpointSliceZoneStarvationCheck builds the zone-starvation check backed by
+// probefw.NewManagedCheck.
 func NewEndpointSliceZoneStarvationCheck(d *probefw.Deps) probefw.Check {
-	return &endpointSliceZoneStarvationCheck{Deps: d}
+	c := &endpointSliceZoneStarvationCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameEndpointSliceZoneStarvation,
+		Gauge:     serviceTopologyZoneStarvedGauge,
+		WhyPrefix: "topology-routed services starving an active zone: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -134,17 +135,14 @@ func topologyAuditedService(ctx context.Context, svc *corev1.Service) bool {
 // Findings emit the gauge plus a deduped Warning Event on the
 // Service; a Service with zero ready endpoints cluster-wide is an
 // outage, not a starvation, and is skipped.
-func (p *endpointSliceZoneStarvationCheck) Run(ctx context.Context) probefw.Result {
+func (p *endpointSliceZoneStarvationCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
-	var rep probefw.SweepReport
 	carryOnErr := func(reason string, err error) probefw.Result {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&p.emitted, reason)
-		} else {
-			rep.CarryAsInfra(&p.emitted, reason, err)
+			return sc.CarryFinish(reason)
 		}
-		return rep.Result(&p.emitted, serviceTopologyZoneStarvedGauge.DeleteLabelValues,
-			"topology-routed services starving an active zone: ", ", ")
+		return sc.CarryInfraFinish(reason, err)
 	}
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
@@ -251,7 +249,7 @@ func (p *endpointSliceZoneStarvationCheck) Run(ctx context.Context) probefw.Resu
 			}
 			k := key.ns + "/" + key.name + "/" + z
 			live[k] = true
-			rep.Emit(serviceTopologyZoneStarvedGauge, k,
+			sc.Emit(k,
 				[]string{key.ns, key.name, z},
 				fmt.Sprintf("%s/%s zone=%s", key.ns, key.name, z))
 			if p.evented.Add(k) {
@@ -260,8 +258,7 @@ func (p *endpointSliceZoneStarvationCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 	p.evented.Prune(func(k string) bool { return live[k] })
-	return rep.Result(&p.emitted, serviceTopologyZoneStarvedGauge.DeleteLabelValues,
-		"topology-routed services starving an active zone: ", ", ")
+	return sc.Finish()
 }
 
 // stripConflictingTopologyMode removes the legacy

@@ -47,13 +47,11 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -92,18 +90,26 @@ func init() {
 type ciliumEgressGWGuardCheck struct {
 	*probefw.Deps
 
-	healEnabled   bool
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	healEnabled bool
+}
+
+func loadCiliumEgressGWHealEnabled() bool {
+	return envx.Gate("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", true)
 }
 
 // NewCiliumEgressGatewayGuardCheck constructs the cilium-egress-gateway-guard
 // check, resolving NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED once at construction.
 func NewCiliumEgressGatewayGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumEgressGWGuardCheck{
+	c := &ciliumEgressGWGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", true),
+		healEnabled: loadCiliumEgressGWHealEnabled(),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumEgressGatewayGuard,
+		Gauge:     ciliumEgressGWDegradedGauge,
+		WhyPrefix: "cilium egress gateway degraded: ",
+		Run:       c.run,
+	})
 }
 
 type ciliumEgressGWEntry struct {
@@ -118,43 +124,38 @@ type ciliumEgressGWHealCand struct {
 	pod    *corev1.Pod
 }
 
-func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *ciliumEgressGWGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	if r := c.RequireDyn("cilium egress gateway guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, ciliumEgressGWEventCooldown)
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, ciliumEgressGWEventCooldown)
 
-	var rep probefw.SweepReport
 	policies, polAvail, polBlocked := c.ListOptionalCRD(ctx, log, ciliumEgressGWPolicyGVR, probefw.OptionalCRDOpts{
 		Kind:       "CiliumEgressGatewayPolicy",
-		Rep:        &rep,
-		SummaryRep: &rep,
-		Ledger:     &c.emitted,
+		Rep:        &sc.Report,
+		SummaryRep: &sc.Report,
+		Ledger:     sc.Check.Emitted(),
 	})
 	if !polAvail || polBlocked || len(policies) == 0 {
-		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-			"cilium egress gateway degraded: ", ", ")
+		return sc.Finish()
 	}
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "node list forbidden (403)")
-			return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-				"cilium egress gateway degraded: ", ", ")
+			return sc.CarryFinish("node list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
-		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-			"cilium egress gateway degraded: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 
 	pods, podsErr := c.AllPods(ctx)
 	if podsErr != nil {
 		log.V(1).Info("cilium-egress-gateway-guard pod list unavailable", "error", podsErr)
 		if !apierrors.IsForbidden(podsErr) {
-			rep.InfraErr(fmt.Errorf("list pods: %w", podsErr))
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podsErr))
 		}
 	}
 	agentByNode := ciliumAgentPodsByNode(pods)
@@ -162,7 +163,7 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 	ciliumNodesByName := map[string]*unstructured.Unstructured{}
 	if cns, cnAvail, cnBlocked := c.ListOptionalCRD(ctx, log, ciliumEgressGWNodeGVR, probefw.OptionalCRDOpts{
 		Kind:       "CiliumNode",
-		SummaryRep: &rep,
+		SummaryRep: &sc.Report,
 	}); cnAvail && !cnBlocked {
 		for i := range cns {
 			ciliumNodesByName[cns[i].GetName()] = &cns[i]
@@ -244,9 +245,9 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 
 		for _, reason := range reasons {
 			key := polLabel + "/" + reason
-			rep.Emit(ciliumEgressGWDegradedGauge, key, []string{polLabel, reason},
+			sc.Emit(key, []string{polLabel, reason},
 				fmt.Sprintf("%s (%s)", polLabel, reason))
-			c.emitWarning(ctx, log, now, pol, polLabel, reason)
+			c.emitWarning(ctx, sc, pol, polLabel, reason)
 		}
 
 		// Collect wedged cilium-agent pods on gateway nodes ONLY when >=1 healthy
@@ -274,14 +275,12 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.healWedgedAgents(ctx, log, healCands, now)
 	}
 
-	return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-		"cilium egress gateway degraded: ", ", ")
+	return sc.Finish()
 }
 
 func (c *ciliumEgressGWGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pol *unstructured.Unstructured,
 	polLabel, reason string,
 ) {
@@ -289,10 +288,10 @@ func (c *ciliumEgressGWGuardCheck) emitWarning(
 	if evNs == "" {
 		evNs = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(),
 		probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, "ev/"+polLabel+"/"+reason),
-		ciliumEgressGWEventCooldown, now, k8sevents.WarningEvent{
-			Name:      k8sevents.TruncatedEventName("cilium-egress-gw-"+pol.GetName(), pol.GetName()+"/"+reason, now),
+		ciliumEgressGWEventCooldown, sc.Now, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("cilium-egress-gw-"+pol.GetName(), pol.GetName()+"/"+reason, sc.Now),
 			Namespace: evNs,
 			Reason:    ciliumEgressGWEventReason,
 			Note: fmt.Sprintf("CiliumEgressGatewayPolicy %s degraded: %s",

@@ -121,7 +121,7 @@ func TestVolSyncDRRPOGuardPresenceGate(t *testing.T) {
 				return true, nil, tc.err
 			})
 			p := probetest.NewDeps(cs, dyn)
-			chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
+			chk := NewVolSyncDRRPOGuardCheck(p)
 
 			res := probetest.Drive(t, t.Context(), p, chk)
 			if !res.Pass || res.Infra != nil {
@@ -196,7 +196,7 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 	dyn := volsyncTestFakeDyn(rsBreach, rdOK, rsPaused, rdFail)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
+	chk := NewVolSyncDRRPOGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {

@@ -26,12 +26,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -65,20 +63,29 @@ type csiStaleVolumeInUseGuardCheck struct {
 	*probefw.Deps
 
 	bounceEnabled bool
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	healedTargets map[string]bool
+}
+
+func loadCSIStaleVolumeBounceEnabled() bool {
+	return envx.Gate("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", true)
 }
 
 // NewCSIStaleVolumeInUseGuard constructs the csi-stale-volume-inuse-guard check,
 // resolving NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED once at construction.
 func NewCSIStaleVolumeInUseGuard(d *probefw.Deps) probefw.Check {
-	return &csiStaleVolumeInUseGuardCheck{
+	c := &csiStaleVolumeInUseGuardCheck{
 		Deps:          d,
-		bounceEnabled: envx.Gate("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", true),
+		bounceEnabled: loadCSIStaleVolumeBounceEnabled(),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameCSIStaleVolumeInUseGuard,
+		Gauge:           csiStaleVolumeInUseGauge,
+		WhyPrefix:       "csi stale volume in-use >=15m: ",
+		EventCooldown:   csiStaleVolumeEventCooldown,
+		EventMaxSweep:   csiStaleVolumeMaxEventsPerSweep,
+		FirstSeenMinAge: csiStaleVolumeMinAge,
+		Run:             c.run,
+	})
 }
 
 type csiStaleVolumeFinding struct {
@@ -93,10 +100,10 @@ type csiStaleVolumeFinding struct {
 	l1TeardownWedge bool
 }
 
-func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, csiStaleVolumeEventCooldown, csiStaleVolumeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCSIStaleVolumeInUseGuard), now)
+func (c *csiStaleVolumeInUseGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -115,13 +122,12 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 		return probefw.Result{Infra: fmt.Errorf("list pvcs: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	vas, vaErr := c.AllVolumeAttachments(ctx)
 	vaUnknown := false
 	if vaErr != nil {
 		vaUnknown = !kube.IsCRDAbsent(vaErr)
 		if !apierrors.IsForbidden(vaErr) && !kube.IsCRDAbsent(vaErr) {
-			rep.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
+			sc.Report.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
 		}
 		vas = nil
 	}
@@ -131,7 +137,6 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 	liveVolsByNode, liveInlineDrivers := indexLivePodVolumesByNode(ctx, pods, pvcToPV, pvByName)
 	vaByNodePV := indexVolumeAttachments(vas)
 
-	liveFirstSeen := map[string]bool{}
 	var findings []csiStaleVolumeFinding
 
 	for i := range nodes {
@@ -198,8 +203,7 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 			}
 
 			fsKey := node.Name + "/" + uniqueVol
-			liveFirstSeen[fsKey] = true
-			if !probefw.Persisted(&c.firstSeen, fsKey, now, csiStaleVolumeMinAge, log) {
+			if !sc.Persisted(fsKey) {
 				continue
 			}
 
@@ -239,8 +243,6 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-
 	slices.SortFunc(findings, func(a, b csiStaleVolumeFinding) int {
 		if x := cmp.Compare(a.node.Name, b.node.Name); x != 0 {
 			return x
@@ -254,7 +256,7 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 	activeTargets := map[string]bool{}
 	for _, f := range findings {
 		tupleKey := f.node.Name + "/" + f.driver + "/" + f.volume
-		rep.Emit(csiStaleVolumeInUseGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{f.node.Name, f.driver, f.volume},
 			formatCSIStaleFinding(f))
 		if f.driver != "" && f.driver != "local-volume" && f.driver != "unknown" {
@@ -268,14 +270,13 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 		}
 	}
 
-	c.emitCSIStaleEvents(ctx, em, findings)
+	c.emitCSIStaleEvents(ctx, sc.Events, findings)
 
 	if c.bounceEnabled && len(findings) > 0 {
 		c.maybeBounceCSINodePlugins(ctx, log, now, pods, findings)
 	}
 
-	return rep.Result(&c.emitted, csiStaleVolumeInUseGauge.DeleteLabelValues,
-		"csi stale volume in-use >=15m: ", ", ")
+	return sc.Finish()
 }
 
 func indexPVsForVolumeInUse(pvs []corev1.PersistentVolume) (map[string]*corev1.PersistentVolume, map[string]*corev1.PersistentVolume) {

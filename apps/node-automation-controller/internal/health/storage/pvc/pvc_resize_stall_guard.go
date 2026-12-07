@@ -30,7 +30,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -65,31 +64,26 @@ type pvcResizeStallGuardCheck struct {
 	cnpgPrimaryRecycleEnabled bool
 	cnpgPrimaryBreaker        *heal.TargetBreaker
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted    state.GaugeLedger[string]
 	modEmitted state.GaugeLedger[string]
-	// seen: "ns/pvc/condition" → first sweep a resize condition
-	// held — the persistence clock for conditions whose
-	// lastTransitionTime never landed (a can't-tell timestamp reads
-	// as fresh observation, never as stalled-on-arrival); pruned on
-	// resolve so a flap re-arms.
-	seen          state.FirstSeenLedger
-	eventCooldown state.CooldownSet
 }
 
 // NewPVCResizeStallGuardCheck builds the pvc-resize check — resolves
 // HEALTH_PVC_RESIZE_STALL_MIN_AGE, NODE_AUTOMATION_PVC_RESIZE_BOUNCE_ENABLED,
 // and NODE_AUTOMATION_CNPG_PRIMARY_RESIZE_RECYCLE_ENABLED.
 func NewPVCResizeStallGuardCheck(d *probefw.Deps) probefw.Check {
-	return &pvcResizeStallGuardCheck{
+	chk := &pvcResizeStallGuardCheck{
 		Deps:                      d,
 		minAge:                    envx.GetenvDuration("HEALTH_PVC_RESIZE_STALL_MIN_AGE", pvcResizeStallDefaultMinAge),
 		bounceEnabled:             envx.Gate("NODE_AUTOMATION_PVC_RESIZE_BOUNCE_ENABLED", false),
 		cnpgPrimaryRecycleEnabled: envx.Gate(EnvCNPGPrimaryResizeRecycleEnabled, false),
 		cnpgPrimaryBreaker:        heal.NewTargetBreaker(cnpgPrimaryRecycleBreakerLimit, cnpgPrimaryRecycleWindow),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNamePVCResizeStallGuard,
+		Gauge:     pvcResizeStalledGauge,
+		WhyPrefix: "pvc resize stalled: ",
+		Run:       chk.run,
+	})
 }
 
 const (
@@ -126,10 +120,11 @@ var pvcResizeStallConditions = map[corev1.PersistentVolumeClaimConditionType]boo
 // that carries none falls back to the first-seen ledger — mixing
 // them on one key would let an old ledger entry outrank a fresh
 // transition.
-func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, pvcModifyEventCooldown)
+func (p *pvcResizeStallGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, pvcModifyEventCooldown)
 	minAge := p.minAge
 	if minAge <= 0 {
 		minAge = pvcResizeStallDefaultMinAge
@@ -140,9 +135,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: fmt.Errorf("list pvcs: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	var modRep probefw.SweepReport
-	live := map[string]bool{} // zero-timestamp ledger keys still holding
 	var fsResizeStalled []*corev1.PersistentVolumeClaim
 	for i := range pvcs {
 		pvc := &pvcs[i]
@@ -163,8 +156,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 			if !c.LastTransitionTime.IsZero() {
 				persisted = now.Sub(c.LastTransitionTime.Time) >= minAge
 			} else {
-				live[lk] = true
-				persisted = probefw.Persisted(&p.seen, lk, now, minAge, log)
+				persisted = sc.Persisted(lk, minAge)
 			}
 			if !persisted {
 				continue
@@ -172,7 +164,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 			if c.Type == corev1.PersistentVolumeClaimFileSystemResizePending {
 				fsStalled = true
 			}
-			rep.Emit(pvcResizeStalledGauge, lk,
+			sc.Emit(lk,
 				[]string{ns, name, string(c.Type)},
 				fmt.Sprintf("%s/%s %s=True held >=%s",
 					ns, name, c.Type, minAge))
@@ -183,8 +175,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 			fsResizeStalled = append(fsResizeStalled, pvc)
 		}
 	}
-	p.checkModifyVolumeStatus(ctx, log, pvcs, now, minAge, live, &rep, &modRep)
-	p.seen.Prune(func(k string) bool { return live[k] })
+	p.checkModifyVolumeStatus(ctx, sc, pvcs, now, minAge, &modRep)
 
 	if len(fsResizeStalled) > 0 {
 		p.bounceStalledFSResizePods(ctx, log, fsResizeStalled, now)
@@ -194,8 +185,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	modRep.Close(&p.modEmitted, pvcModifyVolumeStuckGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, pvcResizeStalledGauge.DeleteLabelValues,
-		"pvc resize stalled: ", ", ")
+	return sc.Finish()
 }
 
 func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(

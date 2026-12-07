@@ -357,7 +357,7 @@ func TestLinkerdOpaquePortsSecondStalledPodSpendsOneToken(t *testing.T) {
 	setPodOwnerDeployment(podB, "web")
 	cs := fake.NewSimpleClientset(dep, podA, podB)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := NewLinkerdProtocolDetectionStallCheck(p)
 
 	// Under a sweep snapshot the Deployment census memoizes — the
 	// serial sweep reads no apiserver echo of pod A's patch, exactly
@@ -375,7 +375,7 @@ func TestLinkerdOpaquePortsSecondStalledPodSpendsOneToken(t *testing.T) {
 	if patches != 1 {
 		t.Fatalf("deployment patches = %d, want exactly 1 — the second pod must ride the stamped cooldown", patches)
 	}
-	if _, ok := chk.Heals.Last(probefw.SelfHealKey(
+	if _, ok := p.Heals.Last(probefw.SelfHealKey(
 		CheckNameLinkerdOpaqueStall, "apps/web")); !ok {
 		t.Fatal("patched path must stamp the controller-keyed cooldown")
 	}
@@ -581,18 +581,18 @@ func TestLinkerdOpaquePortsUncoveredTemplateNoCooldownStamp(t *testing.T) {
 	setPodOwnerDeployment(pod, "missing-web")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := NewLinkerdProtocolDetectionStallCheck(p)
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("stalled pod must fail: %+v", res)
 	}
 	key := probefw.SelfHealKey(CheckNameLinkerdOpaqueStall, "apps/missing-web")
-	if _, ok := chk.Heals.Last(key); ok {
+	if _, ok := p.Heals.Last(key); ok {
 		t.Fatal("uncovered template refusal stamped the controller cooldown — drift alerts would be suppressed")
 	}
 	// The grant was refunded: a second sweep re-evaluates instead of
 	// being budget-starved by the first refusal.
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("second sweep must still fail (re-evaluated, not cooled down): %+v", res)
 	}
 }

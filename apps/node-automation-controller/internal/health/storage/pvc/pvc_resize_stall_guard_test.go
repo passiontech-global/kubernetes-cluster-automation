@@ -24,6 +24,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -129,14 +130,14 @@ func TestPVCResizeZeroTimestampLedger(t *testing.T) {
 		corev1.PersistentVolumeClaimResizing, -1)
 	cs := fake.NewSimpleClientset(pvc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+	chk := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass {
 		t.Fatalf("zero-timestamp condition must arm, not flag: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(31*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatal("zero-timestamp condition held past the window must fail")
 	}
@@ -153,9 +154,9 @@ func TestPVCResizeResolvedPrunesSeries(t *testing.T) {
 		corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
 	cs := fake.NewSimpleClientset(pvc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+	chk := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); res.Pass {
 		t.Fatal("stalled condition must fail first")
 	}
 	if _, ok := pvcStalledSeries(t, "db", "heals",
@@ -174,7 +175,7 @@ func TestPVCResizeResolvedPrunesSeries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass {
 		t.Fatalf("resolved condition must pass: %+v", res)
 	}
 	if pvcResizeStalledGauge.DeleteLabelValues("db", "heals",
@@ -277,10 +278,10 @@ func TestPVCResizeBounceEnvAndAnnotationOptIn(t *testing.T) {
 			return false, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if res.Pass {
 			t.Fatal("stalled PVC must still fail check")
 		}
@@ -309,10 +310,10 @@ func TestPVCResizeBounceEnvAndAnnotationOptIn(t *testing.T) {
 		cs := fake.NewSimpleClientset(pvcAnno, pod1, pvcPlain, pod2)
 		evicted := capturePVCStallEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 2 {
 			t.Fatalf("evicted = %v, want 2 pods via PVC and Pod annotations", *evicted)
 		}
@@ -347,11 +348,11 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 			return false, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
 		// Sweep 1: a-0 gets 429 and refunds budget -> b-0 receives the single grant!
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "db/b-0" {
 			t.Fatalf("evicted = %v, want [db/b-0] (429 did not refund budget)", *evicted)
 		}
@@ -362,15 +363,15 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 		// Re-create b-0 without 429 on a-0 -> only a-0 should bounce, b-0 cooled down!
 		cs2 := fake.NewSimpleClientset(pvcB, podB)
 		ev2 := capturePVCStallEvictions(cs2, nil)
-		chk.Deps.CS = cs2
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk.Deps().CS = cs2
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*ev2) != 0 {
 			t.Fatalf("30m per-PVC cooldown did not suppress repeat bounce: %v", *ev2)
 		}
 
 		// Sweep 3 (+31m): cooldown expired -> b-0 bounces again.
 		probetest.FreezeNow(p, base.Add(31*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*ev2) != 1 || (*ev2)[0] != "db/b-0" {
 			t.Fatalf("post-cooldown bounce = %v, want [db/b-0]", *ev2)
 		}
@@ -394,10 +395,10 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 		)
 		evicted := capturePVCStallEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 0 {
 			t.Fatalf("maintenance hold allowed eviction: %v", *evicted)
 		}
@@ -418,10 +419,10 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 		cs := fake.NewSimpleClientset(pvcJob, jobPod, pvcFalse, stsPodTrue)
 		evicted := capturePVCStallEvictions(cs, nil)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 0 {
 			t.Fatalf("expected Job pod and PVC false-vetoed pod skipped, got evicted=%v", *evicted)
 		}
@@ -460,17 +461,17 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPPvcResizeStallGuardCheck
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 0 {
 			t.Fatalf("expected 0 evictions on first sweep (mon/quorum skipped, app 403), got %v", *evicted)
 		}
 
 		// With target breaker limit=1, a non-refunded 403 would block apps/app-pvc on sweep 2.
 		probetest.FreezeNow(p, base.Add(31*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/web-0" {
 			t.Fatalf("expected refunded target breaker to allow apps/web-0 on sweep 2, got %v", *evicted)
 		}

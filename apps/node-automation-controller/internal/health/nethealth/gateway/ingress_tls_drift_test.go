@@ -135,6 +135,24 @@ func TestSSRFGuardrailBlocksExternalAndAllowsInternalIPs(t *testing.T) {
 	}
 }
 
+func newIngressTLSDriftTestCheck(p *probefw.Deps, dialFn ingressTLSDialFunc) probefw.Check {
+	c := &ingressHealthGuardCheck{
+		Deps:                p,
+		tlsDriftHealEnabled: loadIngressTLSDriftHealEnabled(),
+		tlsDialFn:           dialFn,
+		tlsDriftCadence: probefw.HeavyCadence{
+			Interval:   ingressTLSDriftInterval,
+			StaggerKey: CheckNameIngressHealthGuard + "-tls-drift",
+		},
+	}
+	return probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameIngressHealthGuard,
+		Gauge:     ingressUnhealthyGauge,
+		WhyPrefix: "ingress unhealthy: ",
+		Run:       c.run,
+	})
+}
+
 func TestIngressTLSServingDriftFakeAndStaleDetection(t *testing.T) {
 	t.Cleanup(ingressTLSServingDriftGauge.Reset)
 	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -168,12 +186,10 @@ func TestIngressTLSServingDriftFakeAndStaleDetection(t *testing.T) {
 	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ingFake, ingStale, secFake, secStale, backendSvc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-
 	var mu sync.Mutex
 	var dialed []string
 	var dialCalls atomic.Int32
-	chk.tlsDialFn = func(_ context.Context, addr, sni string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(_ context.Context, addr, sni string) (*x509.Certificate, error) {
 		dialCalls.Add(1)
 		mu.Lock()
 		dialed = append(dialed, addr+"@"+sni)
@@ -182,7 +198,7 @@ func TestIngressTLSServingDriftFakeAndStaleDetection(t *testing.T) {
 			return fakeCert, nil
 		}
 		return oldCert, nil
-	}
+	})
 
 	// Sweep 1 (t=0): fake_certificate detected immediately; serving_cert_stale waits for 2nd sweep.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -318,13 +334,12 @@ func TestIngressTLSServingDriftOptInHealReloadGatedAndGatewaySupport(t *testing.
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-	chk.tlsDialFn = func(_ context.Context, addr, sni string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(_ context.Context, addr, sni string) (*x509.Certificate, error) {
 		if !strings.HasPrefix(addr, "10.96.") {
 			return nil, fmt.Errorf("unexpected non-ClusterIP dial %s", addr)
 		}
 		return oldCert, nil
-	}
+	})
 
 	// Sweep 1 (t=0): arms streak=1.
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -385,13 +400,11 @@ func TestIngressTLSServingDriftMax20HostsAnd403Handling(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-
 	var dialCount atomic.Int32
-	chk.tlsDialFn = func(_ context.Context, _, _ string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(_ context.Context, _, _ string) (*x509.Certificate, error) {
 		dialCount.Add(1)
 		return fakeCert, nil
-	}
+	})
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if dialCount.Load() != ingressTLSProbeMaxHosts {
 		t.Fatalf("expected max %d TLS dials per sweep, got %d", ingressTLSProbeMaxHosts, dialCount.Load())
@@ -479,16 +492,14 @@ func TestIngressTLSServingDriftGatewayOnlyBlockedPreservesSeriesAndStreaks(t *te
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-
 	var dialCalls atomic.Int32
-	chk.tlsDialFn = func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
 		dialCalls.Add(1)
 		if sni == "fake.gw.example.com" {
 			return fakeCert, nil
 		}
 		return oldCert, nil
-	}
+	})
 
 	// Sweep 1 (t=0, due): gw-fake emits immediately; gw-stale arms streak=1.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -586,10 +597,8 @@ func TestIngressTLSServingDriftMixedClusterGatewayBlockedPreservesGatewayAndUpda
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-
 	var ingHealthy atomic.Bool
-	chk.tlsDialFn = func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(_ context.Context, _ string, sni string) (*x509.Certificate, error) {
 		switch sni {
 		case "ing.example.com":
 			if ingHealthy.Load() {
@@ -601,7 +610,7 @@ func TestIngressTLSServingDriftMixedClusterGatewayBlockedPreservesGatewayAndUpda
 		default:
 			return oldCert, nil
 		}
-	}
+	})
 
 	// Sweep 1 (t=0, due): both ing-bad and gw-fake emit; gw-stale arms streak=1.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -698,18 +707,16 @@ func TestIngressTLSDriftContextCanceledCarriesActiveGauge(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(ic, ctrlSvc, ctrlPod, ing, sec, svcExt)
 	p := probetest.NewDeps(cs, gwOpDyn(t))
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
-
 	scanCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cancelOnDial := false
-	chk.tlsDialFn = func(context.Context, string, string) (*x509.Certificate, error) {
+	chk := newIngressTLSDriftTestCheck(p, func(context.Context, string, string) (*x509.Certificate, error) {
 		if cancelOnDial {
 			cancel()
 			return nil, context.Canceled
 		}
 		return fakeCert, nil
-	}
+	})
 
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

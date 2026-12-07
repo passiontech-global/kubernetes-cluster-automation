@@ -27,6 +27,16 @@ import (
 
 // konnCPNode builds a Ready control-plane node — the expectedCPCount
 // census member.
+func newKonnTestCheck(p *probefw.Deps, podLogFn func(context.Context, *corev1.Pod) (string, error)) probefw.Check {
+	c := &konnectivityTunnelHealthCheck{Deps: p, podLogFn: podLogFn}
+	return probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameKonnectivityTunnelHealth,
+		Gauge:     konnAgentHalfOpenGauge,
+		WhyPrefix: "konnectivity-agent pods with half-open tunnels: ",
+		Run:       c.run,
+	})
+}
+
 func konnCPNode(name string) *corev1.Node {
 	n := probetest.ReadyWorkerNode(name, "", 0, false)
 	n.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
@@ -89,12 +99,12 @@ func TestKonnectivityHalfOpenHealsPastWindow(t *testing.T) {
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	check := NewKonnectivityTunnelHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("first sight is inside the window — must pass: %+v", res)
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("half-open tunnel past the window must FAIL")
 	}
@@ -131,10 +141,10 @@ func TestKonnectivityAllHalfOpenNeverHeals(t *testing.T) {
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewKonnectivityTunnelHealthCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("all-agents half-open must still FAIL the check")
 	}
@@ -167,11 +177,11 @@ func TestKonnectivityHealCapAndPerNodeCooldown(t *testing.T) {
 	}...)
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
+	check := NewKonnectivityTunnelHealthCheck(p)
 
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 
 	candidates := []string{"konnectivity-agent-a", "konnectivity-agent-b", "konnectivity-agent-d"}
 	deleted, leftover := 0, ""
@@ -196,7 +206,7 @@ func TestKonnectivityHealCapAndPerNodeCooldown(t *testing.T) {
 	// delivered deletes. The remaining agent is on a DIFFERENT node
 	// and must not inherit their per-node cooldown stamps.
 	probetest.FreezeNow(p, base.Add(12*time.Minute))
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	if _, err := cs.CoreV1().Pods("kube-system").
 		Get(t.Context(), leftover, metav1.GetOptions{}); err == nil {
 		t.Fatalf("remaining agent %s must heal next sweep — per-node cooldown key", leftover)
@@ -214,7 +224,7 @@ func TestKonnectivityFullyConnectedPasses(t *testing.T) {
 		konnAgentPod("konnectivity-agent-b", "w2"),
 	}...)
 	p := konnProber(cs, srv)
-	if res := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck).
+	if res := NewKonnectivityTunnelHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("fully-connected agents must pass: %+v", res)
 	}
@@ -228,7 +238,7 @@ func TestKonnectivityFullyConnectedPasses(t *testing.T) {
 func TestKonnectivityNoReadyControlPlanePasses(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(
 		konnAgentPod("konnectivity-agent-a", "w1")), probetest.OpDyn())
-	if res := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck).
+	if res := NewKonnectivityTunnelHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("no ready CP must pass: %+v", res)
 	}
@@ -253,12 +263,12 @@ func TestKonnectivityHubSpokePeerMaxHeals(t *testing.T) {
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	check := NewKonnectivityTunnelHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("first sight is inside the window — must pass: %+v", res)
 	}
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("hub-spoke half-open tunnel past the window must FAIL")
 	}
@@ -291,10 +301,10 @@ func TestKonnectivityHubSpokeAllZeroFiresGaugeNoHeal(t *testing.T) {
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
 
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	check := NewKonnectivityTunnelHealthCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("all-agents-at-zero tunnel loss must FAIL — the gauge is the alerting contract")
 	}
@@ -314,7 +324,7 @@ func TestKonnectivityNoPrometheusPasses(t *testing.T) {
 		konnAgentPod("konnectivity-agent-a", "w1"),
 	}...)
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // HTTPContent.URL points at a dead address
-	if res := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck).
+	if res := NewKonnectivityTunnelHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("no prometheus endpoint must pass: %+v", res)
 	}
@@ -442,19 +452,17 @@ func TestKonnectivitySplitBrainRollingDeleteCapCooldownAndUID(t *testing.T) {
 
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-
 	dup5 := strings.Repeat("E1127 duplicate server connection attempt from agent\n", 5)
 	dup4 := strings.Repeat("E1127 duplicate server connection attempt from agent\n", 4)
-	check.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+	check := newKonnTestCheck(p, func(_ context.Context, pod *corev1.Pod) (string, error) {
 		if pod.Name == "konnectivity-agent-d" {
 			return dup4, nil // below threshold
 		}
 		return dup5, nil
-	}
+	})
 
 	// Sweep 1: 3 split-brain pods (a, b, c) — cap 2 deletes exactly 2.
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("split-brain agents must FAIL the sweep")
 	}
@@ -480,7 +488,7 @@ func TestKonnectivitySplitBrainRollingDeleteCapCooldownAndUID(t *testing.T) {
 
 	// Sweep 2 (5m later): leftover 3rd pod heals on its own node.
 	probetest.FreezeNow(p, base.Add(5*time.Minute))
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), leftover, metav1.GetOptions{}); err == nil {
 		t.Fatalf("remaining split-brain pod %s must be healed on next sweep", leftover)
 	}
@@ -513,12 +521,11 @@ func TestKonnectivitySplitBrainPerNodeCooldown(t *testing.T) {
 	}...)
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	check.podLogFn = func(_ context.Context, _ *corev1.Pod) (string, error) {
+	check := newKonnTestCheck(p, func(_ context.Context, _ *corev1.Pod) (string, error) {
 		return strings.Repeat("duplicate server connection attempt\n", 5), nil
-	}
+	})
 
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "konnectivity-agent-a", metav1.GetOptions{}); err == nil {
 		t.Fatal("sweep 1 must delete split-brain DaemonSet pod")
 	}
@@ -529,14 +536,14 @@ func TestKonnectivitySplitBrainPerNodeCooldown(t *testing.T) {
 		t.Fatalf("create replacement pod: %v", err)
 	}
 	probetest.FreezeNow(p, base.Add(5*time.Minute))
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), reborn.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("replacement pod on w1 must not be deleted inside 30m cooldown: %v", err)
 	}
 
 	// Past 30m cooldown -> allowed to delete again.
 	probetest.FreezeNow(p, base.Add(31*time.Minute))
-	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	_ = probetest.Drive(t, t.Context(), p, check)
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), reborn.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("replacement pod on w1 must be healed after 30m cooldown expires")
 	}
@@ -560,15 +567,14 @@ func TestKonnectivitySplitBrainTriggeredByDeficit(t *testing.T) {
 	}...)
 	p := konnProber(cs, srv)
 	probetest.FreezeNow(p, base)
-	check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-	check.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+	check := newKonnTestCheck(p, func(_ context.Context, pod *corev1.Pod) (string, error) {
 		if pod.Name == "konnectivity-agent-a" {
 			return strings.Repeat("duplicate server connection attempt\n", 5), nil
 		}
 		return "normal log\n", nil
-	}
+	})
 
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatal("split-brain agent must fail sweep")
 	}
@@ -596,21 +602,19 @@ func TestKonnectivityTimedLogPreventsStaleRetriggerAndPresenceGate(t *testing.T)
 		}...)
 		p := konnProber(cs, srv)
 		probetest.FreezeNow(p, base)
-		check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-
 		oldTS := base.Add(-1 * time.Minute).Format(time.RFC3339Nano)
 		staleLogs := strings.Repeat(oldTS+" duplicate server connection attempt\n", 5)
-		check.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+		check := newKonnTestCheck(p, func(_ context.Context, pod *corev1.Pod) (string, error) {
 			if pod.Name == "konnectivity-agent-a" {
 				return staleLogs, nil
 			}
 			return oldTS + " normal log\n", nil
-		}
+		})
 
 		// Sweep 1 detects stale-timed lines and advances logScanAt watermark,
 		// triggering heal on pod-a (suppressed by dry-run or first heal -> here pod deleted;
 		// recreate with same namespace/name and OLD log timestamps must NOT trigger again).
-		res1 := probetest.Drive(t, t.Context(), check.Deps, check)
+		res1 := probetest.Drive(t, t.Context(), p, check)
 		if res1.Pass {
 			t.Fatal("sweep 1 must fail on split-brain")
 		}
@@ -621,7 +625,7 @@ func TestKonnectivityTimedLogPreventsStaleRetriggerAndPresenceGate(t *testing.T)
 
 		// Past 30m cooldown, same old log timestamps still in buffer -> must NOT trigger split-brain delete!
 		probetest.FreezeNow(p, base.Add(35*time.Minute))
-		_ = probetest.Drive(t, t.Context(), check.Deps, check)
+		_ = probetest.Drive(t, t.Context(), p, check)
 		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "konnectivity-agent-a", metav1.GetOptions{}); err != nil {
 			t.Fatalf("stale pre-scan log lines must NOT re-trigger pod deletion after cooldown: %v", err)
 		}
@@ -638,8 +642,8 @@ func TestKonnectivityTimedLogPreventsStaleRetriggerAndPresenceGate(t *testing.T)
 
 		cs := fake.NewSimpleClientset(konnCPNode("cp-1"))
 		p := konnProber(cs, srv)
-		check := NewKonnectivityTunnelHealthCheck(p).(*konnectivityTunnelHealthCheck)
-		res := probetest.Drive(t, t.Context(), check.Deps, check)
+		check := NewKonnectivityTunnelHealthCheck(p)
+		res := probetest.Drive(t, t.Context(), p, check)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected clean Pass without konnectivity agents, got %+v", res)
 		}

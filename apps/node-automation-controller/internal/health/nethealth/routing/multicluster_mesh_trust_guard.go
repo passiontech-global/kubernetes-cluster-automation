@@ -24,8 +24,6 @@ package routing
 import (
 	"cmp"
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"math"
 	"slices"
@@ -120,36 +118,43 @@ type multiClusterMeshTrustGuardCheck struct {
 	meshEmitted       state.GaugeLedger[string]
 	trustEmitted      state.GaugeLedger[string]
 	eventCooldown     state.CooldownSet
+	x509Cache         probefw.X509Cache
 }
 
 // NewMultiClusterMeshTrustGuardCheck constructs the multicluster-mesh-trust-guard
-// check, resolving NODE_AUTOMATION_CLUSTERMESH_HEAL_ENABLED (default true) once
-// at construction.
+// check backed by probefw.NewManagedCheck, resolving
+// NODE_AUTOMATION_CLUSTERMESH_HEAL_ENABLED (default true) once at construction.
 func NewMultiClusterMeshTrustGuardCheck(d *probefw.Deps) probefw.Check {
-	return &multiClusterMeshTrustGuardCheck{
+	c := &multiClusterMeshTrustGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate(mcTrustHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameMultiClusterMeshTrustGuard,
+		WhyPrefix: "multicluster mesh/trust degraded: ",
+		Run:       c.run,
+	})
 }
 
-func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *multiClusterMeshTrustGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameMultiClusterMeshTrustGuard)
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, mcTrustEventCooldown, mcTrustMaxEvents, cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard), now)
 
-	var meshRep, trustRep, summaryRep probefw.SweepReport
+	var meshRep, trustRep probefw.SweepReport
 	liveRemoteFS := map[string]bool{}
 	liveTrustFS := map[string]bool{}
 
 	pods, podsErr := c.AllPods(ctx)
 	if podsErr != nil {
-		meshRep.CarryLedgerTo(&c.meshEmitted, "pod list error", &summaryRep, nil)
-		trustRep.CarryLedgerTo(&c.trustEmitted, "pod list error", &summaryRep, nil)
+		meshRep.CarryLedgerTo(&c.meshEmitted, "pod list error", &sc.Report, nil)
+		trustRep.CarryLedgerTo(&c.trustEmitted, "pod list error", &sc.Report, nil)
 		meshRep.Close(&c.meshEmitted, mcTrustClusterMeshDegradedGauge.DeleteLabelValues)
 		trustRep.Close(&c.trustEmitted, mcTrustBundleUnhealthyGauge.DeleteLabelValues)
-		summaryRep.InfraErr(fmt.Errorf("list pods: %w", podsErr))
-		return summaryRep.Verdict("multicluster mesh/trust degraded: ", ", ")
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", podsErr))
+		return sc.Finish()
 	}
 
 	var meshPods []*corev1.Pod
@@ -167,9 +172,9 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	// Scan kube-system clustermesh-apiserver-* TLS secrets (<14d expiry) and
 	// trust-manager/SPIRE CRDs BEFORE firing any PromQL queries so clusters
 	// without ClusterMesh or SPIRE pay zero PromQL calls.
-	meshSecretsPresent := c.scanClusterMeshSecrets(ctx, log, now, &meshRep, &summaryRep, em)
-	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, em)
-	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, em)
+	meshSecretsPresent := c.scanClusterMeshSecrets(ctx, log, now, &meshRep, &sc.Report, em)
+	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &sc.Report, em)
+	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &sc.Report, em)
 
 	hasClusterMesh := len(meshPods) > 0 || meshSecretsPresent
 	hasSPIRE := spirePodsExist || spireCRDPresent
@@ -217,7 +222,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 
 	remoteSyncDegraded := c.evaluateClusterMeshRemote(
 		ctx, log, now, hasClusterMesh, promConfigured,
-		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, em,
+		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &sc.Report, em,
 	)
 	if promConfigured && remoteErr == nil {
 		c.remoteFirstSeen.Prune(func(k string) bool { return liveRemoteFS[k] })
@@ -234,7 +239,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	c.evaluateSPIREProm(
 		ctx, log, now, hasSPIRE, promConfigured,
 		spireAttestSample, spireAttestErr, spireUpSample, spireUpErr,
-		&trustRep, &summaryRep, em,
+		&trustRep, &sc.Report, em,
 	)
 	c.trustFirstSeen.Prune(func(k string) bool {
 		if bundleScanFailed && strings.HasPrefix(k, "Bundle/") {
@@ -248,7 +253,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 
 	meshRep.Close(&c.meshEmitted, mcTrustClusterMeshDegradedGauge.DeleteLabelValues)
 	trustRep.Close(&c.trustEmitted, mcTrustBundleUnhealthyGauge.DeleteLabelValues)
-	return summaryRep.Verdict("multicluster mesh/trust degraded: ", ", ")
+	return sc.Finish()
 }
 
 func mcTrustIsClusterMeshPod(p *corev1.Pod) bool {
@@ -346,7 +351,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	}
 
 	for _, s := range matched {
-		soonest, ok := mcTrustEarliestSecretCertNotAfter(s)
+		soonest, ok := c.mcTrustEarliestSecretCertNotAfter(s)
 		if !ok {
 			continue
 		}
@@ -380,7 +385,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	return true
 }
 
-func mcTrustEarliestSecretCertNotAfter(s *corev1.Secret) (time.Time, bool) {
+func (c *multiClusterMeshTrustGuardCheck) mcTrustEarliestSecretCertNotAfter(s *corev1.Secret) (time.Time, bool) {
 	var earliest time.Time
 	has := false
 	for _, key := range []string{"tls.crt", "ca.crt"} {
@@ -388,7 +393,7 @@ func mcTrustEarliestSecretCertNotAfter(s *corev1.Secret) (time.Time, bool) {
 		if len(pemBytes) == 0 {
 			continue
 		}
-		if t, ok := mcTrustEarliestPEMNotAfter(pemBytes); ok {
+		if t, ok := c.x509Cache.EarliestNotAfter(s.Namespace+"/"+s.Name+"/"+key, s, pemBytes); ok {
 			if !has || t.Before(earliest) {
 				earliest = t
 				has = true
@@ -407,36 +412,11 @@ func mcTrustEarliestSecretCertNotAfter(s *corev1.Secret) (time.Time, bool) {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		if t, ok := mcTrustEarliestPEMNotAfter(s.Data[k]); ok {
+		if t, ok := c.x509Cache.EarliestNotAfter(s.Namespace+"/"+s.Name+"/"+k, s, s.Data[k]); ok {
 			if !has || t.Before(earliest) {
 				earliest = t
 				has = true
 			}
-		}
-	}
-	return earliest, has
-}
-
-func mcTrustEarliestPEMNotAfter(pemData []byte) (time.Time, bool) {
-	var earliest time.Time
-	has := false
-	rest := pemData
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		if !has || cert.NotAfter.Before(earliest) {
-			earliest = cert.NotAfter
-			has = true
 		}
 	}
 	return earliest, has

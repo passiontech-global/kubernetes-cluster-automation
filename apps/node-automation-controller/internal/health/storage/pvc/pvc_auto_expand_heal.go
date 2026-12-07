@@ -28,10 +28,11 @@ import (
 
 func (c *pvcAutoExpandCheck) expandCandidates(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	candidates []*corev1.PersistentVolumeClaim,
 	now time.Time,
 ) {
+	log := sc.Log
 	scMap, defaultSC, ok := c.loadStorageClasses(ctx, log)
 	if !ok {
 		return
@@ -70,7 +71,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 		if vetoed, poolMsg := poolGate.vetoForPVC(pvc, scMap, defaultSC); vetoed {
 			log.Info("VETO: pvc-auto-expand backing storage-pool free ratio <20%", "pvc", key, "pool", poolMsg)
-			c.emitPausedEvent(ctx, log, pvc, pvcPoolHeadroomVetoReason,
+			c.emitPausedEvent(ctx, sc, pvc, pvcPoolHeadroomVetoReason,
 				fmt.Sprintf("PVC %s auto-expansion vetoed: backing storage pool headroom <20%% (%s)", key, poolMsg), now)
 			continue
 		}
@@ -92,7 +93,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		if c.isRunawayPaused(key, now) {
 			reasonMsg := fmt.Sprintf("PVC %s auto-expansion paused: >= %d expansions in %s while free space stayed <15%%",
 				key, pvcAutoExpandRunawayMax, pvcAutoExpandRunawayWindow)
-			c.emitPausedEvent(ctx, log, pvc, pvcAutoExpandRunawayReason, reasonMsg, now)
+			c.emitPausedEvent(ctx, sc, pvc, pvcAutoExpandRunawayReason, reasonMsg, now)
 			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNamePVCAutoExpand,
 				Severity:          "warning",
@@ -112,7 +113,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 		targetQty := computeExpandedStorage(effectiveCur, maxQty)
 		if targetQty.Cmp(effectiveCur) <= 0 {
-			c.emitPausedEvent(ctx, log, pvc, pvcAutoExpandCapReason,
+			c.emitPausedEvent(ctx, sc, pvc, pvcAutoExpandCapReason,
 				fmt.Sprintf("PVC %s reached max auto-expand cap (%s); manual review required",
 					key, maxQty.String()),
 				now)

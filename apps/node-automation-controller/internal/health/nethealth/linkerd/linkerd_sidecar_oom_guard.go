@@ -21,7 +21,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -34,10 +33,6 @@ import (
 type linkerdSidecarOOMCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// evented dedupes the LinkerdSidecarOOMKilled K8s Event per pod
 	// per termination count — a new OOM kill (restart bump) re-fires
 	// while a repeating status is reported once.
@@ -55,9 +50,15 @@ type linkerdSidecarOOMCheck struct {
 }
 
 // NewLinkerdSidecarOOMGuardCheck builds the linkerd-sidecar-oom-guard
-// check — its only state is the emitted-gauge ledger + event dedup.
+// check backed by probefw.NewManagedCheck.
 func NewLinkerdSidecarOOMGuardCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdSidecarOOMCheck{Deps: d}
+	c := &linkerdSidecarOOMCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdSidecarOOMGuard,
+		Gauge:     linkerdSidecarOOMGauge,
+		WhyPrefix: "linkerd-proxy OOMKilled inside 30m: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -129,14 +130,14 @@ func init() {
 // nativeSidecar pods report the proxy under initContainerStatuses,
 // classic sidecars under containerStatuses; scanning only one shape
 // blinds the check to the other half of the fleet.
-func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *linkerdSidecarOOMCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	var rep probefw.SweepReport
 	live := map[string]bool{}
 	for i := range pods {
 		pod := &pods[i]
@@ -149,7 +150,7 @@ func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
 		}
 		key := pod.Namespace + "/" + pod.Name
 		live[key] = true
-		rep.Emit(linkerdSidecarOOMGauge, key,
+		sc.Emit(key,
 			[]string{pod.Namespace, pod.Name},
 			fmt.Sprintf("%s (restarts=%d)", key, hits))
 		if p.evented.Add(fmt.Sprintf("%s/%s/%d", key, pod.UID, hits)) {
@@ -164,8 +165,7 @@ func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
 		}
 		return false
 	})
-	res := rep.Result(&p.emitted, linkerdSidecarOOMGauge.DeleteLabelValues,
-		"linkerd-proxy OOMKilled inside 30m: ", ", ")
+	res := sc.Finish()
 
 	// linkerd-init-deadlock — the init-order deadlock detector rides the same pod
 	// census as its own gauge/window/event (the oom emitted ledger

@@ -9,6 +9,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // oomPod builds a Running pod whose linkerd-proxy (init or classic
@@ -46,9 +47,9 @@ func TestLinkerdSidecarOOMGuard(t *testing.T) {
 		oomPod("apps", "web-3", true, 2*time.Hour, 9), // stale — passes
 		probetest.PodWithPhase("apps", "web-4", corev1.PodRunning, true, time.Hour))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
+	chk := NewLinkerdSidecarOOMGuardCheck(p)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("OOM pods must fail the check: %+v", res)
 	}
@@ -171,12 +172,18 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 	healthy := deadlockPod("apps", "web-ok", 0) // no restarts, no log → quiet
 	cs := fake.NewSimpleClientset(old, young, healthy)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
+	st := &linkerdSidecarOOMCheck{Deps: p}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameLinkerdSidecarOOMGuard,
+		Gauge:     linkerdSidecarOOMGauge,
+		WhyPrefix: "linkerd-proxy OOMKilled inside 30m: ",
+		Run:       st.run,
+	})
 
 	// Seed the old pod's signature past the 5m window (the young one
 	// stays unstamped → first sight).
-	chk.deadlockSince.Seed("apps/web-old", time.Now().Add(-10*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	st.deadlockSince.Seed("apps/web-old", time.Now().Add(-10*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("deadlocked pod must fail the check: %+v", res)
 	}
@@ -197,8 +204,8 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 	}
 
 	// The young pod crosses the window on its next sweep.
-	chk.deadlockSince.Seed("apps/web-young", time.Now().Add(-6*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass ||
+	st.deadlockSince.Seed("apps/web-young", time.Now().Add(-6*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass ||
 		!linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web-young") {
 		t.Fatalf("young pod must flag once persisted: %+v", res)
 	}
@@ -211,7 +218,7 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 		metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass ||
 		linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web-old") {
 		t.Fatalf("healed pod's series must be reconciled away: %+v", res)
@@ -229,11 +236,11 @@ func TestLinkerdInitDeadlockWindowMaturesAcrossSweeps(t *testing.T) {
 	pod := deadlockPod("apps", "web", 2)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
+	chk := NewLinkerdSidecarOOMGuardCheck(p)
 
 	base := time.Now()
-	probetest.FreezeNow(chk.Deps, base)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sweep stamps the signature — must stay quiet: %+v", res)
 	}
 	if linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web") {
@@ -242,8 +249,8 @@ func TestLinkerdInitDeadlockWindowMaturesAcrossSweeps(t *testing.T) {
 
 	// A later sweep with the shape still holding crosses the window
 	// on the stamp laid by the FIRST sweep — no seeding allowed.
-	probetest.FreezeNow(chk.Deps, base.Add(6*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(6*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("deadlock must flag once the window matured: %+v", res)
 	}

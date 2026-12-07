@@ -22,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -95,7 +96,7 @@ func TestCloudCNINATGuardBouncesWedgedAWSNodePod(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	p.Now = func() time.Time { return now }
-	chk := NewCloudCNINATGuardCheck(p).(*cloudCNINATGuardCheck)
+	chk := NewCloudCNINATGuardCheck(p)
 
 	// Sweep 1: arms persistence, must pass.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -148,10 +149,17 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	p.Now = func() time.Time { return now }
-	chk := NewCloudCNINATGuardCheck(p).(*cloudCNINATGuardCheck)
-	if !chk.taintEnabled {
+	bounce, taint := loadCloudCNIConfig()
+	if !taint {
 		t.Fatalf("expected %s default true", cloudCNITaintEnv)
 	}
+	st := &cloudCNINATGuardCheck{Deps: p, bounceEnabled: bounce, taintEnabled: taint}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameCloudCNINATGuard,
+		Gauge:     cloudCNINATDegradedGauge,
+		WhyPrefix: "cloud CNI/NAT degraded: ",
+		Run:       st.run,
+	})
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -173,7 +181,7 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 
 	// Once event clears (even if taintEnabled flipped false), taint must be removed.
 	_ = cs.CoreV1().Events("default").Delete(t.Context(), ev.Name, metav1.DeleteOptions{})
-	chk.taintEnabled = false
+	st.taintEnabled = false
 	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("recovered cluster must pass: %+v", res2)
@@ -191,10 +199,10 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 	pOptOut := probetest.NewDeps(csOptOut, probetest.OpDyn())
 	pOptOut.Cfg.HTTPContent.URL = ""
 	pOptOut.Now = func() time.Time { return now }
-	chkOptOut := NewCloudCNINATGuardCheck(pOptOut).(*cloudCNINATGuardCheck)
-	if chkOptOut.taintEnabled {
+	if _, taintOptOut := loadCloudCNIConfig(); taintOptOut {
 		t.Fatalf("expected taintEnabled=false when %s=false", cloudCNITaintEnv)
 	}
+	chkOptOut := NewCloudCNINATGuardCheck(pOptOut)
 	resOptOut := probetest.Drive(t, t.Context(), pOptOut, chkOptOut)
 	if resOptOut.Pass {
 		t.Fatal("subnet exhaustion event must fail check even when taint opted out")

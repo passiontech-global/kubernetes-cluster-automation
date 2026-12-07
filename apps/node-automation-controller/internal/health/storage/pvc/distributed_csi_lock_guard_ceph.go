@@ -53,12 +53,13 @@ type cephDegradedFinding struct {
 
 func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pods []corev1.Pod,
-	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) bool {
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	var cephRep probefw.SweepReport
 	findings := make(map[string]cephDegradedFinding)
 	clusterRefs := make(map[string]corev1.ObjectReference)
@@ -191,7 +192,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			}
 		}
 		cdKey := "distcsi.ceph." + f.ns + "." + f.cluster + "." + f.reason
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         ref,
 			Reason:            distCSICephEventReason,

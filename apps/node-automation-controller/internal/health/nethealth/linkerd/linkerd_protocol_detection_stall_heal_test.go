@@ -377,7 +377,7 @@ func TestRestartStalePod(t *testing.T) {
 			cs, target, pods, sctxFn := tc.setup()
 			p := probetest.NewDeps(cs, probetest.OpDyn())
 			probetest.FreezeNow(p, now)
-			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+			chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 			var runCtx context.Context
 			if sctxFn != nil {
@@ -470,7 +470,7 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				chkPLinkerdProtocolDetectionStallCheck := &linkerdProtocolDetectionStallCheck{Deps: p}
 				probetest.FreezeNow(p, now)
 				chk := chkPLinkerdProtocolDetectionStallCheck
 				ck := probefw.SelfHealKey(CheckNameLinkerdOpaqueStall, kube.PodControllerKey(pod))
@@ -487,7 +487,7 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 				kured.Annotations = map[string]string{"weave.works/kured-node-lock": `{"nodeID":"w1"}`}
 				cs := fake.NewSimpleClientset(sts, pod, kured)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				chkPLinkerdProtocolDetectionStallCheck := &linkerdProtocolDetectionStallCheck{Deps: p}
 				probetest.FreezeNow(p, now)
 				chk := chkPLinkerdProtocolDetectionStallCheck
 				return p, chk, pod, []corev1.Pod{*pod}, cs
@@ -500,7 +500,7 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				chkPLinkerdProtocolDetectionStallCheck := &linkerdProtocolDetectionStallCheck{Deps: p}
 				p.Dyn = nil // triggers unverifiable maintenance mutex
 				probetest.FreezeNow(p, now)
 				chk := chkPLinkerdProtocolDetectionStallCheck
@@ -517,7 +517,7 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				chkPLinkerdProtocolDetectionStallCheck := &linkerdProtocolDetectionStallCheck{Deps: p}
 				probetest.FreezeNow(p, now)
 				chk := chkPLinkerdProtocolDetectionStallCheck
 				// Spend the sole grant upfront.

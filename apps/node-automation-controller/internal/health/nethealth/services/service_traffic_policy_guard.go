@@ -104,15 +104,22 @@ type serviceTrafficPolicyGuardCheck struct {
 	prestopEmitted state.GaugeLedger[string]
 }
 
-// NewServiceTrafficPolicyGuardCheck builds the service-traffic-policy-guard check.
+// NewServiceTrafficPolicyGuardCheck builds the service-traffic-policy-guard check
+// backed by probefw.NewManagedCheck.
 func NewServiceTrafficPolicyGuardCheck(d *probefw.Deps) probefw.Check {
-	return &serviceTrafficPolicyGuardCheck{
+	c := &serviceTrafficPolicyGuardCheck{
 		Deps:             d,
 		localHealEnabled: envx.Gate(EnvServiceTrafficLocalHealEnabled, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameServiceTrafficPolicyGuard,
+		WhyPrefix: "service traffic policy guard: ",
+		Run:       c.run,
+	})
 }
 
-func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *serviceTrafficPolicyGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 
@@ -129,7 +136,7 @@ func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
-	var policyRep, stuckRep, prestopRep, summaryRep probefw.SweepReport
+	var policyRep, stuckRep, prestopRep probefw.SweepReport
 
 	slicesBySvc := make(map[string][]*discoveryv1.EndpointSlice)
 	for i := range slices {
@@ -151,14 +158,14 @@ func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result
 		nodeByName[n.Name] = n
 	}
 
-	c.auditLocalTrafficPolicy(ctx, log, now, svcs, slicesBySvc, nodeByName, &policyRep, &summaryRep)
-	c.auditStuckTerminatingSlices(ctx, log, now, slices, &stuckRep, &summaryRep)
-	c.auditMissingPreStop(ctx, log, svcs, &prestopRep, &summaryRep)
+	c.auditLocalTrafficPolicy(ctx, log, now, svcs, slicesBySvc, nodeByName, &policyRep, &sc.Report)
+	c.auditStuckTerminatingSlices(ctx, log, now, slices, &stuckRep, &sc.Report)
+	c.auditMissingPreStop(ctx, log, svcs, &prestopRep, &sc.Report)
 
 	policyRep.Close(&c.policyEmitted, serviceTrafficPolicyDegradedGauge.DeleteLabelValues)
 	stuckRep.Close(&c.stuckEmitted, endpointSliceTerminatingStuckGauge.DeleteLabelValues)
 	prestopRep.Close(&c.prestopEmitted, workloadMissingPreStopGauge.DeleteLabelValues)
-	return summaryRep.Verdict("service traffic policy guard: ", ", ")
+	return sc.Finish()
 }
 
 func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(

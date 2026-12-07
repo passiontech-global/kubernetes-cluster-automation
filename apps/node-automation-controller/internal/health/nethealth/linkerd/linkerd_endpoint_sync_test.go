@@ -80,7 +80,7 @@ func TestCheckLinkerdEndpointSyncDesyncHeal(t *testing.T) {
 		older, newer,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 
 	// First sighting: tracked, still passing.
@@ -136,7 +136,7 @@ func TestCheckLinkerdEndpointSyncResyncClears(t *testing.T) {
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"), // stale
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
@@ -177,7 +177,7 @@ func TestLinkerdEndpointSyncBounceRefusedWithoutSibling(t *testing.T) {
 		dest,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(5 * time.Minute) }
@@ -454,7 +454,7 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-a-222", time.Hour), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	at := base.Add(linkerdEndpointDesyncMinAge + time.Minute)
@@ -494,7 +494,7 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-b-333", 30*time.Minute), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
-	chkP2LinkerdEndpointSyncCheck := NewLinkerdEndpointSyncCheck(p2).(*linkerdEndpointSyncCheck)
+	chkP2LinkerdEndpointSyncCheck := NewLinkerdEndpointSyncCheck(p2)
 	p2.Now = func() time.Time { return at.Add(30 * time.Minute) }
 	if res := probetest.Drive(t, t.Context(), p2, chkP2LinkerdEndpointSyncCheck); res.Pass {
 		t.Fatal("desync stopped failing across the restart")
@@ -638,7 +638,7 @@ func TestLinkerdEndpointSyncKeepsHealthySlice(t *testing.T) {
 		slice,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
@@ -889,7 +889,7 @@ func linkerdDestinationPod(name string, age time.Duration) *corev1.Pod {
 // TestCheckLinkerdEndpointSyncDesyncHeal — returning the final
 // probefw.Result.
 func driveEndpointDesync(t *testing.T, p *probefw.Deps, base time.Time) probefw.Result {
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	t.Helper()
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
@@ -979,7 +979,7 @@ func TestLinkerdSockLBNoCiliumNoMesh(t *testing.T) {
 		linkerdNamespace(),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no cilium-config must pass: %+v", res)
 	}
@@ -988,7 +988,7 @@ func TestLinkerdSockLBNoCiliumNoMesh(t *testing.T) {
 		ciliumConfig(map[string]string{"bpf-lb-sock": "true"}),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p = probetest.NewDeps(cs, probetest.OpDyn())
-	chk = NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk = NewLinkerdEndpointSyncCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no linkerd namespace must pass: %+v", res)
 	}

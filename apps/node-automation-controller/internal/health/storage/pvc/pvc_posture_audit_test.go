@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -133,7 +134,18 @@ func TestPVCLifecycleFSGroupAndSELinuxPostureAudit(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	st := &pvcLifecycleGuardCheck{
+		Deps: p,
+		postureCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNamePVCLifecycleGuard + "-posture",
+		},
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNamePVCLifecycleGuard,
+		WhyPrefix: "pvc lifecycle guard: ",
+		Run:       st.run,
+	})
 
 	// Sweep 1: HeavyCadence due -> detects risky workloads + CSIDrivers missing seLinuxMount.
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -243,7 +255,18 @@ func TestPVCLifecycleCSIDriverForbiddenIsCleanNoOp(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewPVCLifecycleGuardCheck(p)
+	st := &pvcLifecycleGuardCheck{
+		Deps: p,
+		postureCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNamePVCLifecycleGuard + "-posture",
+		},
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNamePVCLifecycleGuard,
+		WhyPrefix: "pvc lifecycle guard: ",
+		Run:       st.run,
+	})
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -315,7 +338,18 @@ func TestPVCLifecyclePostureTransient403PreservesCarriedGaugesAndCache(t *testin
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	st := &pvcLifecycleGuardCheck{
+		Deps: p,
+		postureCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNamePVCLifecycleGuard + "-posture",
+		},
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNamePVCLifecycleGuard,
+		WhyPrefix: "pvc lifecycle guard: ",
+		Run:       st.run,
+	})
 
 	// Sweep 1 (t=0, due): emit both fsGroup and CSIDriver posture gauges.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -330,8 +364,8 @@ func TestPVCLifecyclePostureTransient403PreservesCarriedGaugesAndCache(t *testin
 	if res2.Pass || res2.Infra != nil {
 		t.Fatalf("sweep 2 (sts 403): expected carried FAIL without Infra, got %+v", res2)
 	}
-	if len(chk.lastFSGroupPosture) != 1 {
-		t.Fatalf("sweep 2: expected lastFSGroupPosture preserved (len 1), got %d", len(chk.lastFSGroupPosture))
+	if len(st.lastFSGroupPosture) != 1 {
+		t.Fatalf("sweep 2: expected lastFSGroupPosture preserved (len 1), got %d", len(st.lastFSGroupPosture))
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_fsgroup_posture_risk", map[string]string{
 		"namespace": "prod", "kind": "Deployment", "name": "web-big", "pvc": "data-big",
@@ -347,8 +381,8 @@ func TestPVCLifecyclePostureTransient403PreservesCarriedGaugesAndCache(t *testin
 	if res3.Pass || res3.Infra != nil {
 		t.Fatalf("sweep 3 (csi 403): expected carried FAIL without Infra, got %+v", res3)
 	}
-	if len(chk.lastCSISELinuxPosture) != 1 {
-		t.Fatalf("sweep 3: expected lastCSISELinuxPosture preserved (len 1), got %d", len(chk.lastCSISELinuxPosture))
+	if len(st.lastCSISELinuxPosture) != 1 {
+		t.Fatalf("sweep 3: expected lastCSISELinuxPosture preserved (len 1), got %d", len(st.lastCSISELinuxPosture))
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_csi_selinux_mount_posture_risk", map[string]string{
 		"driver": "cephfs.csi.ceph.com",

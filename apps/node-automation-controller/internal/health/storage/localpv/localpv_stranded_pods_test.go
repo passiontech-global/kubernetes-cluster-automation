@@ -489,7 +489,7 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 
 	// No stamp: the heal fires and stamps the Deployment on delivery.
 	cs2, p2 := build(time.Now(), time.Time{})
-	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2).(*localPVStrandedCheck)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL")
 	}
 	if _, err := cs2.CoreV1().Pods("openebs").
@@ -507,7 +507,7 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 
 	// Healed 2h ago: window cleared, the bounce resumes.
 	cs3, p3 := build(time.Now(), time.Now().Add(-2*time.Hour))
-	if res := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3).(*localPVStrandedCheck)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL past the expired stamp")
 	}
 	if _, err := cs3.CoreV1().Pods("openebs").

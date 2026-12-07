@@ -53,11 +53,11 @@ func TestCiliumMissingCEPDeletesPodAfterPersistence(t *testing.T) {
 	*pod.OwnerReferences[0].Controller = true
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // no CEP seeded -> missing endpoint
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewCiliumMissingEndpointsCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside streak window must pass: %+v", res)
 	}
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("persistent missing CEP must fail: %+v", res)
 	}
@@ -73,9 +73,9 @@ func TestCiliumMissingCEPOwnerlessPodSurvives(t *testing.T) {
 	pod.Spec.NodeName = "w1"
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // no CEP seeded -> missing endpoint
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	chk := NewCiliumMissingEndpointsCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persistent missing CEP must still fail (signature)")
 	}
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "app-bare", metav1.GetOptions{}); err != nil {
@@ -98,9 +98,9 @@ func TestCiliumMissingCEPAgentBounceOnNodeMassMiss(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewCiliumMissingEndpointsCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("mass missing CEP must fail: %+v", res)
 	}
@@ -131,9 +131,9 @@ func TestCiliumReservedWorldIdentityIsUnprogrammed(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod)
 	cep := cepObj("apps", "app-world", 2) // reserved:world
 	p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewCiliumMissingEndpointsCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("reserved:world identity must fail: %+v", res)
 	}
@@ -151,9 +151,9 @@ func TestCiliumMissingCEPForbiddenSkipsAndCarries(t *testing.T) {
 	// tuple stays held into the forbidden sweep.
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	chk := NewCiliumMissingEndpointsCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persistent missing CEP must fail to seed the held tuple")
 	}
 	dynBlocked := probetest.OpDyn()
@@ -163,8 +163,8 @@ func TestCiliumMissingCEPForbiddenSkipsAndCarries(t *testing.T) {
 				schema.GroupResource{Group: "cilium.io", Resource: "ciliumendpoints"},
 				"", errors.New("forbidden"))
 		})
-	chk.Dyn = dynBlocked
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass || res.Infra != nil || res.Why == "" {
+	p.Dyn = dynBlocked
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra != nil || res.Why == "" {
 		t.Fatalf("403 census with held tuple must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cilium_missing_cep_pods",
@@ -177,8 +177,8 @@ func TestCiliumMissingCEPForbiddenSkipsAndCarries(t *testing.T) {
 		func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
-	chk.Dyn = dynErr
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Infra == nil {
+	p.Dyn = dynErr
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Infra == nil {
 		t.Fatalf("transient census failure must report Infra, got %+v", res)
 	}
 	ciliumMissingCEPPodsGauge.DeleteLabelValues("apps", "app-bare", "w1")
@@ -230,12 +230,12 @@ func TestCiliumStaleCEPMismatchDetectionAndHeal(t *testing.T) {
 		cep := cepObjFull("apps", "adapter-1", 4242, "10.0.0.74", "172.29.0.16", "pod-uid-live")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
+		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p)
 		chk := chkPCiliumMissingEndpointsCheck
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("first sighting inside streak window must pass: %+v", res)
 		}
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("stale CEP PodIP mismatch must fail on 2nd sweep: %+v", res)
 		}
@@ -250,10 +250,10 @@ func TestCiliumStaleCEPMismatchDetectionAndHeal(t *testing.T) {
 		cep := cepObjFull("apps", "adapter-2", 4242, "10.0.0.89", "172.29.0.15", "pod-uid-2")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
+		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p)
 		chk := chkPCiliumMissingEndpointsCheck
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("stale CEP networking.node mismatch must fail on 2nd sweep: %+v", res)
 		}
@@ -268,10 +268,10 @@ func TestCiliumStaleCEPMismatchDetectionAndHeal(t *testing.T) {
 		cep := cepObjFull("apps", "adapter-3", 4242, "10.0.0.89", "172.29.0.16", "pod-uid-old")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
+		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p)
 		chk := chkPCiliumMissingEndpointsCheck
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("stale CEP ownerReference Pod UID mismatch must fail on 2nd sweep: %+v", res)
 		}
@@ -286,10 +286,10 @@ func TestCiliumStaleCEPMismatchDetectionAndHeal(t *testing.T) {
 		cep := cepObjFull("apps", "adapter-ok", 4242, "10.0.0.89", "172.29.0.16", "pod-uid-ok")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
+		chkPCiliumMissingEndpointsCheck := NewCiliumMissingEndpointsCheck(p)
 		chk := chkPCiliumMissingEndpointsCheck
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		probetest.Drive(t, t.Context(), p, chk)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("matching CEP must pass cleanly: %+v", res)
 		}
 		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "adapter-ok", metav1.GetOptions{}); err != nil {

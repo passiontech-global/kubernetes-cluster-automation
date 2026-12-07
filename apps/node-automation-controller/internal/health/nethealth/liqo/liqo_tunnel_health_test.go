@@ -358,10 +358,10 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 	cs := fake.NewSimpleClientset(gw)
 	dyn := probetest.OpDyn(buildCR("10.9.0.1"))
 	p := probetest.NewDeps(cs, dyn)
-	check := NewLiqoTunnelHealthCheck(p).(*liqoTunnelHealthCheck)
+	check := NewLiqoTunnelHealthCheck(p)
 
 	// Sweep 1: endpoint arms the ledger — connected peer, no bounce.
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("first sighting must pass: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(t.Context(), "liqo-gateway-peer-b-0", metav1.GetOptions{}); err != nil {
@@ -379,7 +379,7 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 		Namespace("liqo-tenant").Update(t.Context(), moved, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update gatewayclient: %v", err)
 	}
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatalf("endpoint move must be a finding: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(t.Context(), "liqo-gateway-peer-b-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -392,7 +392,7 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 	// Sweep 3: the ledger now holds the new endpoint — no repeat
 	// bounce (the cooldown key would suppress it anyway, but the
 	// finding must not re-fire either).
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); !res.Pass {
 		t.Fatalf("unchanged endpoint must pass: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(liqoEndpointChangedTotal.WithLabelValues("peer-b")); v != 1 {
@@ -410,8 +410,8 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(conn)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewLiqoTunnelHealthCheck(p).(*liqoTunnelHealthCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	chk := NewLiqoTunnelHealthCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("dead peer must fail to seed the held tuple")
 	}
 	forbidden := func(resource string) func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -425,8 +425,8 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 	for _, r := range []string{"connections", "gatewayclients", "gatewayservers"} {
 		dynBlocked.PrependReactor("list", r, forbidden(r))
 	}
-	chk.Dyn = dynBlocked
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass || res.Infra != nil || res.Why == "" {
+	p.Dyn = dynBlocked
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass || res.Infra != nil || res.Why == "" {
 		t.Fatalf("403 families with held tuple must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_liqo_peer_unhealthy",
@@ -439,8 +439,8 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 		func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
-	chk.Dyn = dynErr
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Infra == nil {
+	p.Dyn = dynErr
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Infra == nil {
 		t.Fatalf("transient family failure must report Infra, got %+v", res)
 	}
 	liqoPeerUnhealthyGauge.DeleteLabelValues("peer-b", "connection_disconnected")

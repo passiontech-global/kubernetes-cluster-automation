@@ -27,6 +27,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -106,10 +107,10 @@ func TestCiliumPolicyErrorPersistenceAndRecovery(t *testing.T) {
 
 	dyn := probetest.OpDyn(badCNP, badCCNPValid, badCCNPDeriv, healthyCNP)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewCiliumPolicyBGPGuardCheck(p).(*ciliumPolicyBGPGuardCheck)
+	chk := NewCiliumPolicyBGPGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("t=0s must arm inside 10m window, got %+v", res)
 	}
 	if _, ok := policyErrorSeries(t, "CiliumNetworkPolicy", "apps", "bad-fqdn"); ok {
@@ -117,12 +118,12 @@ func TestCiliumPolicyErrorPersistenceAndRecovery(t *testing.T) {
 	}
 
 	probetest.FreezeNow(p, now.Add(9*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("t=9m must still pass inside 10m window, got %+v", res)
 	}
 
 	probetest.FreezeNow(p, now.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=11m expected failure after 10m persistence")
 	}
@@ -141,9 +142,9 @@ func TestCiliumPolicyErrorPersistenceAndRecovery(t *testing.T) {
 
 	// Recover all policies -> stale gauge tuples must be deleted.
 	cleanDyn := probetest.OpDyn(healthyCNP)
-	chk.Dyn = cleanDyn
+	p.Dyn = cleanDyn
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range [][3]string{
@@ -181,15 +182,15 @@ func TestCiliumBGPPeerDownV2AndV2Alpha1Fallback(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewCiliumPolicyBGPGuardCheck(p).(*ciliumPolicyBGPGuardCheck)
+	chk := NewCiliumPolicyBGPGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("t=0s must arm inside 5m window, got %+v", res)
 	}
 
 	probetest.FreezeNow(p, now.Add(6*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=6m expected failure for non-established BGP peers")
 	}
@@ -220,9 +221,9 @@ func TestCiliumBGPPeerDownV2AndV2Alpha1Fallback(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	chk.Dyn = dyn2
+	p.Dyn = dyn2
 	probetest.FreezeNow(p, now.Add(10*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered BGP sweep must pass: %+v", res)
 	}
 	for _, peer := range []string{"10.0.0.2", "tor-b", "unknown"} {
@@ -249,12 +250,12 @@ func TestCiliumPolicyBGPGuard404PrunesAnd403CarriesWithoutFail(t *testing.T) {
 
 	dyn := probetest.OpDyn(badCNP, badCCNP, badBGP)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewCiliumPolicyBGPGuardCheck(p).(*ciliumPolicyBGPGuardCheck)
+	chk := NewCiliumPolicyBGPGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, now.Add(11*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected initial failure to populate held tuples")
 	}
 
@@ -274,9 +275,9 @@ func TestCiliumPolicyBGPGuard404PrunesAnd403CarriesWithoutFail(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(
 			schema.GroupResource{Group: "cilium.io", Resource: "ciliumbgpnodeconfigs"}, "", errors.New("forbidden"))
 	})
-	chk.Dyn = dynBlocked
+	p.Dyn = dynBlocked
 	probetest.FreezeNow(p, now.Add(15*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil || res.Why == "" {
 		t.Fatalf("403 sweep with held tuples must FAIL with Why and nil Infra, got %+v", res)
 	}
@@ -297,8 +298,8 @@ func TestCiliumPolicyBGPGuard404PrunesAnd403CarriesWithoutFail(t *testing.T) {
 	dynErr.PrependReactor("list", "ciliumnetworkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver timeout")
 	})
-	chk.Dyn = dynErr
-	resErr := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	p.Dyn = dynErr
+	resErr := probetest.Drive(t, t.Context(), p, chk)
 	if resErr.Infra == nil || !strings.Contains(resErr.Infra.Error(), "apiserver timeout") {
 		t.Fatalf("expected Infra error on transient failure, got %+v", resErr)
 	}
@@ -374,10 +375,15 @@ func TestCiliumPolicyBGPGuardPreExistingTimestampsAndRecovery(t *testing.T) {
 
 	dyn := probetest.OpDyn(cnpOld, ccnpOld, cnpMultiOld, cnpRecent, cnpNoTS, bgpCfg, bgpNoTS)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewCiliumPolicyBGPGuardCheck(p).(*ciliumPolicyBGPGuardCheck)
+	st := &ciliumPolicyBGPGuardCheck{Deps: p, bgpHealEnabled: true}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameCiliumPolicyBGPGuard,
+		WhyPrefix: "cilium policy/bgp guard: ",
+		Run:       st.run,
+	})
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=0s expected failure for pre-existing >=10m policy and >=5m BGP errors")
 	}
@@ -419,11 +425,11 @@ func TestCiliumPolicyBGPGuardPreExistingTimestampsAndRecovery(t *testing.T) {
 		"CiliumNetworkPolicy/apps/cnp-multi",
 		"CiliumNetworkPolicy/apps/cnp-recent",
 	} {
-		if _, tracked := chk.policySeen.Seen(k, now); tracked {
+		if _, tracked := st.policySeen.Seen(k, now); tracked {
 			t.Fatalf("timestamped policy %s must not enter policySeen", k)
 		}
 	}
-	if _, tracked := chk.policySeen.Seen("CiliumNetworkPolicy/apps/cnp-no-ts", now); !tracked {
+	if _, tracked := st.policySeen.Seen("CiliumNetworkPolicy/apps/cnp-no-ts", now); !tracked {
 		t.Fatal("untimestamped policy cnp-no-ts must enter policySeen fallback")
 	}
 	for _, k := range []string{
@@ -431,18 +437,18 @@ func TestCiliumPolicyBGPGuardPreExistingTimestampsAndRecovery(t *testing.T) {
 		"worker-1/65001/10.0.0.2",
 		"worker-1/65001/10.0.0.3",
 	} {
-		if _, tracked := chk.bgpSeen.Seen(k, now); tracked {
+		if _, tracked := st.bgpSeen.Seen(k, now); tracked {
 			t.Fatalf("timestamped BGP peer %s must not enter bgpSeen", k)
 		}
 	}
-	if _, tracked := chk.bgpSeen.Seen("worker-2/65001/10.0.0.4", now); !tracked {
+	if _, tracked := st.bgpSeen.Seen("worker-2/65001/10.0.0.4", now); !tracked {
 		t.Fatal("untimestamped BGP peer worker-2/65001/10.0.0.4 must enter bgpSeen fallback")
 	}
 
 	// Advance +6m: recent timestamped entries (cnp-recent=11m, 10.0.0.2=8m) and
 	// untimestamped BGP peer (6m) now flag, while cnp-no-ts (6m < 10m) still holds.
 	probetest.FreezeNow(p, now.Add(6*time.Minute))
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=6m expected failure")
 	}
@@ -473,9 +479,9 @@ func TestCiliumPolicyBGPGuardPreExistingTimestampsAndRecovery(t *testing.T) {
 			},
 		},
 	})
-	chk.Dyn = probetest.OpDyn(healthyCNP, healthyBGP)
+	p.Dyn = probetest.OpDyn(healthyCNP, healthyBGP)
 	probetest.FreezeNow(p, now.Add(8*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range [][3]string{

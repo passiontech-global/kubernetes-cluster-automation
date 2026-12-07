@@ -59,7 +59,7 @@ func TestPVCAutoExpandInodesUsedBurnRateMaxSizeAndPoolHeadroomVeto(t *testing.T)
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		chk := NewPVCAutoExpandCheck(p)
 
 		probetest.FreezeNow(p, base)
 		if res := runAutoExpandSweep(chk, p); !res.Pass {
@@ -124,7 +124,7 @@ func TestPVCAutoExpandInodesUsedBurnRateMaxSizeAndPoolHeadroomVeto(t *testing.T)
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		chk := NewPVCAutoExpandCheck(p)
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -166,7 +166,7 @@ func TestPVCAutoExpandInodesUsedBurnRateMaxSizeAndPoolHeadroomVeto(t *testing.T)
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		chk := NewPVCAutoExpandCheck(p)
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)

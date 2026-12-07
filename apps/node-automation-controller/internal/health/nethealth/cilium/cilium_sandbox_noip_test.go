@@ -40,11 +40,11 @@ func TestCiliumStaleCEPDetectedWhenPodSandboxHasNoIP(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cep))
-	chk := NewCiliumMissingEndpointsCheck(p).(*ciliumMissingEndpointsCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewCiliumMissingEndpointsCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside streak window must pass: %+v", res)
 	}
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("stale CEP with PodSandboxNotReady IP-less pod must fail on 2nd sweep: %+v", res)
 	}

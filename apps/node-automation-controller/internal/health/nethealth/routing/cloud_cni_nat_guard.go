@@ -106,55 +106,66 @@ type cloudCNINATGuardCheck struct {
 	bounceEnabled bool
 	taintEnabled  bool
 	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewCloudCNINATGuardCheck constructs the cloud-cni-nat-guard check, resolving
-// NODE_AUTOMATION_AWS_CNI_BOUNCE_ENABLED (default true) and
-// NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED (default true) once at startup.
-func NewCloudCNINATGuardCheck(d *probefw.Deps) probefw.Check {
-	return &cloudCNINATGuardCheck{
-		Deps:          d,
-		bounceEnabled: envx.Gate(cloudCNIBounceEnv, true),
-		taintEnabled:  envx.Gate(cloudCNITaintEnv, true),
-	}
+func loadCloudCNIConfig() (bounceEnabled, taintEnabled bool) {
+	return envx.Gate(cloudCNIBounceEnv, true), envx.Gate(cloudCNITaintEnv, true)
 }
 
-func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
+// NewCloudCNINATGuardCheck constructs the cloud-cni-nat-guard check backed by
+// probefw.NewManagedCheck, resolving NODE_AUTOMATION_AWS_CNI_BOUNCE_ENABLED
+// (default true) and NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED (default true) once
+// at startup.
+func NewCloudCNINATGuardCheck(d *probefw.Deps) probefw.Check {
+	bounce, taint := loadCloudCNIConfig()
+	c := &cloudCNINATGuardCheck{
+		Deps:          d,
+		bounceEnabled: bounce,
+		taintEnabled:  taint,
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCloudCNINATGuard,
+		Gauge:     cloudCNINATDegradedGauge,
+		WhyPrefix: "cloud CNI/NAT degraded: ",
+		Run:       c.run,
+	})
+}
+
+func (c *cloudCNINATGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudCNIEventCooldown, cloudCNIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudCNINATGuard), now)
 
-	var rep probefw.SweepReport
 	var findings []cloudCNIFinding
 	liveFirstSeen := map[string]bool{}
 
 	nodes, nodeErr := c.AllNodes(ctx)
 	if nodeErr != nil {
 		if !apierrors.IsForbidden(nodeErr) {
-			rep.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
+			sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
 		}
-		rep.CarryLedgerWhere(&c.emitted, "node list skipped", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("node list skipped", func(_ string, lv []string) bool {
 			return len(lv) > 2 && (lv[2] == cloudCNIReasonPodUnready || lv[2] == cloudCNIReasonSubnetExhausted)
 		})
 	}
 	pods, podErr := c.AllPods(ctx)
 	if podErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "pod list skipped", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("pod list skipped", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == cloudCNIComponentAWSNode
 		})
 		if !apierrors.IsForbidden(podErr) {
-			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 		}
 	}
 	events, evErr := c.AllEvents(ctx)
 	if evErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "event list skipped", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("event list skipped", func(_ string, lv []string) bool {
 			return len(lv) > 2 && (lv[2] == cloudCNIReasonIPAMExhausted || lv[2] == cloudCNIReasonSubnetExhausted)
 		})
 		if !apierrors.IsForbidden(evErr) {
-			rep.InfraErr(fmt.Errorf("list events: %w", evErr))
+			sc.Report.InfraErr(fmt.Errorf("list events: %w", evErr))
 		}
 	}
 
@@ -212,10 +223,8 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 				probefw.PromSweepQuery{Name: "total", Query: cloudCNITotalIPsPromQL},
 			)
 		}
-		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 			Queries:            queries,
-			Report:             &rep,
-			Ledger:             &c.emitted,
 			CarryPred:          carryProm,
 			UnconfiguredReason: "prometheus unconfigured",
 			QueryErrorReason:   "prometheus unavailable",
@@ -229,7 +238,7 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 			log.V(1).Info("cloud-cni-nat-guard: prometheus query failed", "error", sw.Err)
 		}
 	} else {
-		rep.CarryLedgerWhere(&c.emitted, "cloud CNI absent", carryProm)
+		sc.CarryLedgerWhere("cloud CNI absent", carryProm)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -257,7 +266,7 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		key := f.component + "/" + f.target + "/" + f.reason
-		rep.Emit(cloudCNINATDegradedGauge, key, []string{f.component, f.target, f.reason}, f.detail)
+		sc.Emit(key, []string{f.component, f.target, f.reason}, f.detail)
 		if !em.Capped() {
 			c.emitWarning(ctx, em, f)
 		}
@@ -271,8 +280,7 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.reconcileSubnetTaints(ctx, log, now, nodes, subnetNodes)
 	}
 
-	return rep.Result(&c.emitted, cloudCNINATDegradedGauge.DeleteLabelValues,
-		"cloud CNI/NAT degraded: ", ", ")
+	return sc.Finish()
 }
 
 func indexCloudCNIPods(pods []corev1.Pod) (awsPodsByNode map[string]*corev1.Pod, podNodeByRef map[string]string) {
@@ -583,54 +591,16 @@ func (c *cloudCNINATGuardCheck) reapTerminalPodsOnIPAMNodes(
 		nodeNames = append(nodeNames, n)
 	}
 	slices.Sort(nodeNames)
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameCloudCNINATGuard)
 	for _, node := range nodeNames {
-		key := probefw.SelfHealKey(CheckNameCloudCNINATGuard, "reap/"+node)
-		if c.Heals.CooledDown(key, cloudCNIHealCooldown, now) {
-			continue
-		}
-		pods, err := c.PodsOnNode(ctx, node)
-		if err != nil {
-			c.IncError(ctx)
-			log.Info("WARN: list pods failed — aws-cni terminal reap deferred", "node", node, "error", err)
-			continue
-		}
-		reaped := 0
-		for _, pod := range pods {
-			if pod.DeletionTimestamp != nil ||
-				(pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed) {
-				continue
-			}
-			if reaped >= cloudCNIMaxReaps {
-				break
-			}
-			var rawErr error
-			executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
-				CS:     c.CS,
-				Obj:    pod,
-				Action: "reap-terminal-pod",
-				Now:    now,
-				Policy: c.Policy,
-			}, func(dctx context.Context) error {
-				rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name,
-					kube.UIDDeleteOptions(pod.UID, ""))
-				return rawErr
-			})
-			switch {
-			case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
-				kube.MarkPodDeleted(ctx, pod.UID)
-				c.Census.MarkPodDeleted(pod.UID)
-			case derr != nil:
-				c.IncError(ctx)
-				log.Error(derr, "terminal pod reap failed", "pod", pod.Namespace+"/"+pod.Name)
-			case executed:
-				kube.MarkPodDeleted(ctx, pod.UID)
-				c.Census.MarkPodDeleted(pod.UID)
-				reaped++
-			}
-		}
-		if reaped > 0 {
-			c.Heals.Stamp(key, now)
+		if reaped := c.ReapTerminalPodsOnNode(ctx, log, probefw.ReapTerminalPodsOpts{
+			CheckName: CheckNameCloudCNINATGuard,
+			Node:      node,
+			Heals:     &c.Heals,
+			Cooldown:  cloudCNIHealCooldown,
+			MaxReaps:  cloudCNIMaxReaps,
+			Now:       now,
+			LogReason: "aws-cni IP-exhausted node",
+		}); reaped > 0 {
 			log.Info("REAP: deleted terminal pods on aws-cni IP-exhausted node", "node", node, "count", reaped)
 		}
 	}

@@ -68,7 +68,7 @@ func (p *coreDNSForwardSaturationCheck) auditConntrackAAAARace(
 		return
 	}
 
-	rate := sumSamples(insertFailedQ.Samples)
+	rate := probefw.SumPromSamples(insertFailedQ.Samples)
 	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
 		return
 	}

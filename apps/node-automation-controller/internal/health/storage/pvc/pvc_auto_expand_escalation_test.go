@@ -55,7 +55,7 @@ func TestPVCAutoExpandRunawayEscalatesWarning(t *testing.T) {
 	p.Policy = pol
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+	chk := NewPVCAutoExpandCheck(p)
 
 	probetest.FreezeNow(p, base)
 	_ = runAutoExpandSweep(chk, p)

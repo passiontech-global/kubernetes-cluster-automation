@@ -130,9 +130,9 @@ func TestEndpointSliceZoneStarvedEventDeduped(t *testing.T) {
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
+	chk := NewEndpointSliceZoneStarvationCheck(p)
 	for i := 0; i < 3; i++ {
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("sweep %d: starved zone must fail", i)
 		}
 	}
@@ -257,8 +257,8 @@ func TestEndpointSliceZoneStarvedGaugeClears(t *testing.T) {
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	chk := NewEndpointSliceZoneStarvationCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("starved zone must fail")
 	}
 	if m := probetest.FindMetric(t, "node_automation_service_topology_zone_starved",
@@ -277,7 +277,7 @@ func TestEndpointSliceZoneStarvedGaugeClears(t *testing.T) {
 		Update(t.Context(), slice, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update slice: %v", err)
 	}
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("re-covered zones must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_service_topology_zone_starved",
@@ -305,8 +305,8 @@ func TestEndpointSliceStripsConflictingTopologyMode(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, conflict, legacyOnly, s1, s2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewEndpointSliceZoneStarvationCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("covered services must pass: %+v", res)
 	}
 
@@ -358,7 +358,7 @@ func TestStripConflictingTopologyModeInvalidatesServicesAndUsesSelfHealKey(t *te
 	cs := fake.NewSimpleClientset(svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
+	chk := &endpointSliceZoneStarvationCheck{Deps: p}
 
 	sctx := probetest.SweepCtx(t.Context(), p)
 	// Warm the AllServices memo first.
@@ -371,7 +371,7 @@ func TestStripConflictingTopologyModeInvalidatesServicesAndUsesSelfHealKey(t *te
 
 	// Verify SelfHealKey cooldown was stamped.
 	wantKey := probefw.SelfHealKey(CheckNameEndpointSliceZoneStarvation, "topology-mode-strip:apps/pref-svc")
-	if _, ok := chk.Heals.Last(wantKey); !ok {
+	if _, ok := p.Heals.Last(wantKey); !ok {
 		t.Fatalf("expected cooldown stamped under SelfHealKey %q", wantKey)
 	}
 	// Verify InvalidateServices caused AllServices to re-list and see the stripped annotation.

@@ -50,8 +50,7 @@ func strandedFixture(ns, name string) (*corev1.Pod, *corev1.PersistentVolumeClai
 
 func strandedProber(cs *fake.Clientset) (*probefw.Deps, *localPVStrandedCheck) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLocalPVStrandedCheck(p)
-	return p, chk.(*localPVStrandedCheck)
+	return p, &localPVStrandedCheck{deps: p}
 }
 
 func strandedRunErrors(t *testing.T, p *probefw.Deps) float64 {
@@ -417,8 +416,9 @@ func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
 		testPVC("concourse", "concourse-work-dir-concourse-worker-0",
 			"pvc-aaa", "", corev1.ClaimBound),
 		nodePinnedPV("pvc-aaa", "dead-node"))
-	p, chk := strandedProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
+	chk := NewLocalPVStrandedCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",

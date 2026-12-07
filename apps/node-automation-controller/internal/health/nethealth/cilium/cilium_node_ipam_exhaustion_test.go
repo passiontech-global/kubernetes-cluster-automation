@@ -367,7 +367,7 @@ func TestCiliumIPAMReapSameControllerDoesNotSpendHealBudget(t *testing.T) {
 	}
 	before := healCounter()
 
-	res := NewCiliumNodeIPAMExhaustionCheck(p).(*ciliumNodeIPAMExhaustionCheck).
+	res := NewCiliumNodeIPAMExhaustionCheck(p).
 		Run(probetest.SweepCtx(t.Context(), p))
 	if res.Pass {
 		t.Fatal("exhausted node must fail")

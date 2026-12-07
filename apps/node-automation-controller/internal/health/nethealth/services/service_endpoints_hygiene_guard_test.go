@@ -116,7 +116,7 @@ func TestServiceEndpointsHygieneGuardDetectionAndPruning(t *testing.T) {
 	)
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewServiceEndpointsHygieneGuard(p).(*serviceEndpointsHygieneGuardCheck)
+	chk := NewServiceEndpointsHygieneGuard(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -194,7 +194,7 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 		}}
 	})
 	pEmpty := probetest.NewDeps(csEmpty, probetest.OpDyn())
-	chkEmpty := NewServiceEndpointsHygieneGuard(pEmpty).(*serviceEndpointsHygieneGuardCheck)
+	chkEmpty := NewServiceEndpointsHygieneGuard(pEmpty)
 	probetest.FreezeNow(pEmpty, base)
 	resEmpty := probetest.Drive(t, t.Context(), pEmpty, chkEmpty)
 	if !resEmpty.Pass || resEmpty.Infra != nil {
@@ -211,7 +211,7 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(epAnno)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewServiceEndpointsHygieneGuard(p).(*serviceEndpointsHygieneGuardCheck)
+	chk := NewServiceEndpointsHygieneGuard(p)
 	probetest.FreezeNow(p, base)
 
 	if r1 := probetest.Drive(t, t.Context(), p, chk); r1.Pass {

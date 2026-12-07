@@ -98,7 +98,7 @@ func TestVIPBGPSpeakerGuardAbsentNoOp(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
 	p.HTTPClient = srv.Client()
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -134,7 +134,7 @@ func TestVIPBGPSpeakerGuardKubeVIPLeaseDeadNode(t *testing.T) {
 	cs := fake.NewSimpleClientset(n1, n2, kv1, kv2, lease, missingLease)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -192,7 +192,7 @@ func TestVIPBGPSpeakerGuardMetalLBPromAndStreakHeal(t *testing.T) {
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	// Sweep 1: streak=1 -> detects BGP down & k8s errors, must NOT bounce yet.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -242,7 +242,7 @@ func TestVIPBGPSpeakerGuardSingletonNeverBounced(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	for i := range 3 {
 		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
@@ -291,7 +291,7 @@ func TestVIPBGPSpeakerGuardLeaseCarryAndIPv6InstanceMatch(t *testing.T) {
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL, URLExplicit: true}
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
@@ -363,7 +363,16 @@ func TestVIPBGPSpeakerGuardPreservesStreakOnPromErrAndVetoesMultiNodeBGPDown(t *
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
 	p.HTTPClient = srv.Client()
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	st := &vipBGPSpeakerGuardCheck{
+		Deps:        p,
+		healEnabled: true,
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameVIPBGPSpeakerGuard,
+		Gauge:     vipBGPSpeakerDegradedGauge,
+		WhyPrefix: "vip/bgp speaker degraded: ",
+		Run:       st.run,
+	})
 
 	// Sub-case A: >=2 nodes reporting bgp_session_down vetoes eviction across 3 sweeps.
 	twoNodes.Store(true)
@@ -380,16 +389,16 @@ func TestVIPBGPSpeakerGuardPreservesStreakOnPromErrAndVetoesMultiNodeBGPDown(t *
 
 	// Sub-case B: single-node BGP down -> Prom error on sweep 2 must preserve streak=1 -> sweep 3 reaches 2 and evicts.
 	twoNodes.Store(false)
-	chk.wedgeStreaks.Clear()
+	st.wedgeStreaks.Clear()
 	probetest.FreezeNow(p, base.Add(10*time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if got := chk.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+	if got := st.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
 		t.Fatalf("streak after sweep 1 = %d, want 1", got)
 	}
 	failProm.Store(true)
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	if got := chk.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+	if got := st.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
 		t.Fatalf("streak must be preserved when !promRes.OK(), got %d", got)
 	}
 	failProm.Store(false)
@@ -440,7 +449,7 @@ func TestVIPBGPSpeakerGuardFleetFaultCorrelatorVetoes(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	// SharedNetworkFault active -> 2 sweeps hit streak=2, but eviction is vetoed.
 	for i := range 2 {

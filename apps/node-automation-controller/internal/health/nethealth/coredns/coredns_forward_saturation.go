@@ -46,7 +46,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -58,8 +57,6 @@ type coreDNSForwardSaturationCheck struct {
 	// seen tracks the reject signature's first-seen sweep — the
 	// persistence window; pruned on recovery.
 	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger.
-	emitted state.GaugeLedger[string]
 	// eventHealed dedupes the cluster Event per window.
 	eventHealed state.CooldownSet
 	// ndotsEventCooldown dedupes CoreDNSNdotsAmplification events per workload (6h).
@@ -81,11 +78,18 @@ type coreDNSForwardSaturationCheck struct {
 	marshalFn func(any) ([]byte, error)
 }
 
-// NewCoreDNSForwardSaturationCheck builds the check.
+// NewCoreDNSForwardSaturationCheck builds the check backed by probefw.NewManagedCheck.
 func NewCoreDNSForwardSaturationCheck(d *probefw.Deps) probefw.Check {
-	return &coreDNSForwardSaturationCheck{Deps: d,
-		boostReplicas: int32(envx.GetenvIntMin(
-			"COREDNS_SATURATION_BOOST_REPLICAS", 2, 0))}
+	c := &coreDNSForwardSaturationCheck{
+		Deps:          d,
+		boostReplicas: int32(envx.GetenvIntMin("COREDNS_SATURATION_BOOST_REPLICAS", 2, 0)),
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCoreDNSForwardSaturation,
+		Gauge:     coreDNSForwardSaturationGauge,
+		WhyPrefix: "coredns forward saturation: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -122,26 +126,25 @@ const coreDNSFwdSatRejectsQuery = `sum(rate(coredns_forward_max_concurrent_rejec
 
 // Run evaluates forward saturation and the ndots amplification audit
 // on every sweep, then reconciles the emitted gauge and returns the verdict.
-func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result {
+func (p *coreDNSForwardSaturationCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, coreDNSFwdSatEventCooldown)
 	p.ndotsEventCooldown.PruneExpired(now, coreDNSNdotsEventCooldown)
 	p.corefileEventCooldown.PruneExpired(now, coreDNSCorefileEventCool)
 	p.conntrackEventCooldown.PruneExpired(now, coreDNSConntrackEventCooldown)
-	var rep, corefileRep, conntrackAAAARep probefw.SweepReport
+	var corefileRep, conntrackAAAARep probefw.SweepReport
 
-	p.auditCorefilePosture(ctx, log, now, &rep, &corefileRep)
+	p.auditCorefilePosture(ctx, log, now, &sc.Report, &corefileRep)
 
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "rejects", Query: coreDNSFwdSatRejectsQuery, Optional: true},
 			{Name: "nxdomain_ratio", Query: coreDNSNXDOMAINRatioQuery, Optional: true},
 			{Name: "qps", Query: coreDNSQPSQuery, Optional: true},
 			{Name: "conntrack_insert_failed", Query: coreDNSConntrackInsertFailedQuery, Optional: true},
 		},
-		Report: &rep,
-		Ledger: &p.emitted,
 	})
 	if sw.Skipped() || sw.Err != nil {
 		reason := "prometheus unavailable"
@@ -152,37 +155,33 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 			reason = "prometheus unconfigured"
 		}
 		corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
-		conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, reason, &rep, nil)
+		conntrackAAAARep.CarryLedgerTo(&p.conntrackAAAAEmitted, reason, &sc.Report, nil)
 		conntrackAAAARep.Close(&p.conntrackAAAAEmitted, coreDNSConntrackAAAARiskGauge.DeleteLabelValues)
-		return rep.Result(&p.emitted,
-			coreDNSForwardSaturationGauge.DeleteLabelValues,
-			"coredns forward saturation: ", ", ")
+		return sc.Finish()
 	}
 
-	p.evalForwardSaturation(ctx, log, now, &rep, sw.At(0))
-	p.auditNdotsAmplification(ctx, log, now, &rep, sw.At(1), sw.At(2))
-	p.auditConntrackAAAARace(ctx, log, now, &rep, &conntrackAAAARep, sw.At(3))
+	p.evalForwardSaturation(ctx, log, now, sc, sw.At(0))
+	p.auditNdotsAmplification(ctx, log, now, &sc.Report, sw.At(1), sw.At(2))
+	p.auditConntrackAAAARace(ctx, log, now, &sc.Report, &conntrackAAAARep, sw.At(3))
 
 	corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
 	conntrackAAAARep.Close(&p.conntrackAAAAEmitted, coreDNSConntrackAAAARiskGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted,
-		coreDNSForwardSaturationGauge.DeleteLabelValues,
-		"coredns forward saturation: ", ", ")
+	return sc.Finish()
 }
 
 func (p *coreDNSForwardSaturationCheck) evalForwardSaturation(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport, q probefw.PromQueryResult) {
+	log logr.Logger, now time.Time, sc *probefw.SweepContext, q probefw.PromQueryResult) {
 
 	if q.Err != nil {
 		// Inconclusive, not clear — carry held tuples forward so a
 		// scrape flap cannot flap a live saturation off.
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
+		for k, lv := range sc.Last() {
+			sc.Report.Carry(k, lv)
 		}
-		rep.InfraErr(fmt.Errorf("coredns forward saturation query: %w", q.Err))
+		sc.Report.InfraErr(fmt.Errorf("coredns forward saturation query: %w", q.Err))
 		return
 	}
-	saturated := sumSamples(q.Samples) > 0
+	saturated := probefw.SumPromSamples(q.Samples) > 0
 	if !saturated {
 		p.seen.Forget("coredns")
 		return
@@ -193,9 +192,8 @@ func (p *coreDNSForwardSaturationCheck) evalForwardSaturation(ctx context.Contex
 	}
 
 	key := "kube-system/coredns"
-	rep.Flag(coreDNSForwardSaturationGauge, key,
-		[]string{"kube-system", "coredns"})
-	rep.Find(key)
+	sc.Flag(key, "kube-system", "coredns")
+	sc.Report.Find(key)
 	p.emitSaturationEvent(ctx, log, now)
 	p.boostCoreDNS(ctx, log, now)
 }
@@ -325,18 +323,6 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	p.InvalidateDeployments(ctx)
 }
 
-// sumSamples totals a PromQuery result — the scalar query returns
-// at most one sample, but summing keeps a multi-series surprise
-// from silently under-reading. (Local copy: the watchdogs helper
-// is package-private.)
-func sumSamples(samples []promq.Sample) float64 {
-	total := 0.0
-	for _, s := range samples {
-		total += s.Value
-	}
-	return total
-}
-
 const (
 	coreDNSNXDOMAINRatioQuery = `sum(rate(coredns_dns_responses_total{rcode="NXDOMAIN"}[10m])) / sum(rate(coredns_dns_responses_total[10m]))`
 	coreDNSQPSQuery           = `sum(rate(coredns_dns_responses_total[10m]))`
@@ -374,8 +360,8 @@ func (p *coreDNSForwardSaturationCheck) auditNdotsAmplification(
 		return
 	}
 
-	ratio := sumSamples(ratioQ.Samples)
-	qps := sumSamples(qpsQ.Samples)
+	ratio := probefw.SumPromSamples(ratioQ.Samples)
+	qps := probefw.SumPromSamples(qpsQ.Samples)
 	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
 		ratio = 0
 	}

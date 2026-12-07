@@ -37,6 +37,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -183,7 +184,20 @@ func TestIngressHealthGuardTLSBackendsDownscalerAndMemo(t *testing.T) {
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+	st := &ingressHealthGuardCheck{
+		Deps:                p,
+		tlsDriftHealEnabled: loadIngressTLSDriftHealEnabled(),
+		tlsDriftCadence: probefw.HeavyCadence{
+			Interval:   ingressTLSDriftInterval,
+			StaggerKey: CheckNameIngressHealthGuard + "-tls-drift",
+		},
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameIngressHealthGuard,
+		Gauge:     ingressUnhealthyGauge,
+		WhyPrefix: "ingress unhealthy: ",
+		Run:       st.run,
+	})
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -214,10 +228,10 @@ func TestIngressHealthGuardTLSBackendsDownscalerAndMemo(t *testing.T) {
 		t.Fatal("downscaled backend svc-sleep must be exempt from backend_unhealthy")
 	}
 
-	// Verify Secret UID+RV memoization populated secretCache and survives corrupting data in place only if RV changes.
-	cached, ok := chk.secretCache[types.NamespacedName{Namespace: "apps", Name: "tls-ok"}]
-	if !ok || !cached.valid || cached.resourceVersion != "10" {
-		t.Fatalf("expected valid cached secret entry for tls-ok, got %+v (ok=%v)", cached, ok)
+	// Verify Secret UID+RV memoization populated x509Cache and survives corrupting data in place when UID+RV match.
+	cached := st.x509Cache.GetOrParse("apps/tls-ok", secOK, []byte("corrupted-pem"))
+	if !cached.HasCert || cached.Leaf == nil {
+		t.Fatalf("expected valid cached X509 entry for tls-ok, got %+v", cached)
 	}
 
 	// Verify Events created.
@@ -419,7 +433,7 @@ func TestIngressHealthGuard403TLSSecretAndSkippedPromCarryActiveGauges(t *testin
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewIngressHealthGuardCheck(p).(*ingressHealthGuardCheck)
+	chk := NewIngressHealthGuardCheck(p)
 
 	// Sweep 1 + 2 (+11m) trigger tls_invalid and sustained config_reload_failed (>=10m).
 	probetest.FreezeNow(p, base)

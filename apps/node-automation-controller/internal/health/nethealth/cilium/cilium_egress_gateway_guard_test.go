@@ -120,7 +120,7 @@ func TestCiliumEgressGatewayGuardPresenceGate(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewDynamicClient() // CiliumEgressGatewayPolicy not registered
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
@@ -135,7 +135,7 @@ func TestCiliumEgressGatewayGuardPresenceGate(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewFakeDyn(egressGWListKinds())
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
@@ -170,7 +170,7 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -192,7 +192,7 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -221,7 +221,7 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -249,7 +249,7 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -288,10 +288,10 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
-		if chk.healEnabled {
+		if loadCiliumEgressGWHealEnabled() {
 			t.Fatal("expected healEnabled=false when opted out")
 		}
 
@@ -326,10 +326,10 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
-		if !chk.healEnabled {
+		if !loadCiliumEgressGWHealEnabled() {
 			t.Fatal("expected NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED default true")
 		}
 
@@ -368,7 +368,7 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -401,7 +401,7 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -439,7 +439,7 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
 		p := probetest.NewDeps(cs, dyn)
-		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPCiliumEgressGWGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -473,7 +473,7 @@ func TestCiliumEgressGatewayGuardAnnotationIPTokenMatch(t *testing.T) {
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
 		p := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(p, base)
-		chk := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chk := NewCiliumEgressGatewayGuardCheck(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {

@@ -74,7 +74,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 
 		res := probetest.Drive(t, context.Background(), p, chk)
 
@@ -133,7 +133,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 				})
 
 				p := svcCIDRTestProber(t, cs, now)
-				chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+				chk := NewServiceCIDRExhaustionGuardCheck(p)
 				res := probetest.Drive(t, context.Background(), p, chk)
 
 				if res.Pass || res.Infra != nil {
@@ -166,7 +166,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(cidrObj, svc)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 
 		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
@@ -210,7 +210,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 
 		res := probetest.Drive(t, context.Background(), p, chk)
 
@@ -244,10 +244,11 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(svc)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
-		if chk.warnPct != 85 || chk.critPct != 85 {
-			t.Fatalf("expected critPct clamped to warnPct=85, got warn=%d crit=%d", chk.warnPct, chk.critPct)
+		warnPct, critPct := loadSvcCIDRThresholds()
+		if warnPct != 85 || critPct != 85 {
+			t.Fatalf("expected critPct clamped to warnPct=85, got warn=%d crit=%d", warnPct, critPct)
 		}
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
 			t.Fatalf("single shared TCP+UDP NodePort (10%%) must pass, got %+v", res)
@@ -268,7 +269,7 @@ func TestServiceCIDRExhaustionGuardCarryOnErrors(t *testing.T) {
 		objs = append(objs, svcCIDRMakeClusterIPServices("ns", 1, 230, "10.96.0")...)
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected critical CIDR exhaustion fail, got %+v", res)
@@ -295,7 +296,7 @@ func TestServiceCIDRExhaustionGuardCarryOnErrors(t *testing.T) {
 		objs = append(objs, svcCIDRMakeClusterIPServices("ns", 1, 230, "10.96.0")...)
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+		chk := NewServiceCIDRExhaustionGuardCheck(p)
 
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected critical CIDR exhaustion fail, got %+v", res)

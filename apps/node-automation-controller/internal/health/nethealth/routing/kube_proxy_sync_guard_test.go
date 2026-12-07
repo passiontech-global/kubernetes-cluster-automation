@@ -340,12 +340,17 @@ func TestKubeProxySyncGuardStreaksPruneAndPodPreferAndSelfHealContinue(t *testin
 		cs := fake.NewSimpleClientset(w1, wGone, term, running, kpGone)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-		chk := NewKubeProxySyncGuardCheck(p).(*kubeProxySyncGuardCheck)
+		st := &kubeProxySyncGuardCheck{Deps: p, healEnabled: true}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNameKubeProxySyncGuard,
+			WhyPrefix: "kube-proxy sync degraded: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, now)
 		_ = probetest.Drive(t, t.Context(), p, chk)
-		if chk.syncStreaks.Count("w-gone") != 1 {
-			t.Fatalf("expected w-gone streak=1, got %d", chk.syncStreaks.Count("w-gone"))
+		if st.syncStreaks.Count("w-gone") != 1 {
+			t.Fatalf("expected w-gone streak=1, got %d", st.syncStreaks.Count("w-gone"))
 		}
 
 		// Delete w-gone + its pod + clear stale metric -> syncStreaks must prune w-gone.
@@ -354,8 +359,8 @@ func TestKubeProxySyncGuardStreaksPruneAndPodPreferAndSelfHealContinue(t *testin
 		_ = cs.CoreV1().Nodes().Delete(t.Context(), wGone.Name, metav1.DeleteOptions{})
 		probetest.FreezeNow(p, now.Add(5*time.Minute))
 		_ = probetest.Drive(t, t.Context(), p, chk)
-		if chk.syncStreaks.Len() != 0 {
-			t.Fatalf("expected syncStreaks pruned for deleted node w-gone, got len=%d", chk.syncStreaks.Len())
+		if st.syncStreaks.Len() != 0 {
+			t.Fatalf("expected syncStreaks pruned for deleted node w-gone, got len=%d", st.syncStreaks.Len())
 		}
 	})
 
@@ -630,15 +635,23 @@ func TestKubeProxyNFTSegfaultSuppressesBounceAndRateLimitsLogs(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	rawChk := NewKubeProxySyncGuardCheck(p).(*kubeProxySyncGuardCheck)
 	var logCalls atomic.Int32
-	rawChk.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
-		logCalls.Add(1)
-		if pod.Name == kp1.Name {
-			return "E1201 12:00:00.123 proxier.go:512] failed to run nft: signal: segmentation fault\n", nil
-		}
-		return "normal sync logs\n", nil
+	st := &kubeProxySyncGuardCheck{
+		Deps:        p,
+		healEnabled: true,
+		podLogFn: func(_ context.Context, pod *corev1.Pod) (string, error) {
+			logCalls.Add(1)
+			if pod.Name == kp1.Name {
+				return "E1201 12:00:00.123 proxier.go:512] failed to run nft: signal: segmentation fault\n", nil
+			}
+			return "normal sync logs\n", nil
+		},
 	}
+	rawChk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameKubeProxySyncGuard,
+		WhyPrefix: "kube-proxy sync degraded: ",
+		Run:       st.run,
+	})
 
 	// Sweep 1 at t=0: inspects kp1 log once, emits nft_segfault + Warning Event, does not bounce yet.
 	probetest.FreezeNow(p, now)

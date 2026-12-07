@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -100,7 +101,7 @@ func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(p, base)
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -192,8 +193,8 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(p, base)
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
-	if !chk.healEnabled {
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
+	if !loadDistCSIHealEnabled() {
 		t.Fatal("expected NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED default true")
 	}
 
@@ -220,8 +221,8 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	pDis := probetest.NewDeps(csDis, testutil.NewFakeDyn(kinds))
 	pDis.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(pDis, base)
-	chkDis := NewDistributedCSILockGuard(pDis).(*distCSILockGuardCheck)
-	if chkDis.healEnabled {
+	chkDis := NewDistributedCSILockGuard(pDis)
+	if loadDistCSIHealEnabled() {
 		t.Fatal("expected healEnabled=false when NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED=false")
 	}
 	resDis := probetest.Drive(t, t.Context(), pDis, chkDis)
@@ -269,7 +270,7 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	// Sweep 1 at base: pod <10m old -> seeds firstSeen["rbd/db/pg-0"] = base.
 	probetest.FreezeNow(p, base)
@@ -315,7 +316,7 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 func TestDistributedCSILockGuardCephClusterHealthCleanNoOpWhenAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
-	res := probetest.Drive(t, t.Context(), p, NewDistributedCSILockGuard(p).(*distCSILockGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewDistributedCSILockGuard(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when CephCluster CRD and Prom metrics absent, got %+v", res)
 	}
@@ -378,7 +379,7 @@ func TestDistributedCSILockGuardCephClusterHealthAndPromQL(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	// Sweep 1 at base: HEALTH_ERR + PromQL signals fire immediately; HEALTH_WARN only seeds 15m timer.
 	probetest.FreezeNow(p, base)
@@ -443,7 +444,7 @@ func TestDistributedCSICephWarnFirstSeenPreservedOnCRScanError(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	// Sweep 1 at base: seeds ceph-warn/rook-ceph/ceph-warn timer.
 	probetest.FreezeNow(p, base)
@@ -488,7 +489,7 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 
 		cs := fake.NewSimpleClientset(sc)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		probetest.FreezeNow(p, base)
@@ -538,8 +539,13 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
-		chk := chkPDistCSILockGuardCheck
+		st := &distCSILockGuardCheck{Deps: p, healEnabled: true}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNameDistributedCSILockGuard,
+			Gauge:     distCSILockWedgedGauge,
+			WhyPrefix: "distributed csi lock wedged: ",
+			Run:       st.run,
+		})
 		// Sweep 1 (seed firstSeen), Sweep 2 (+16m -> emits rbd/ gauge).
 		probetest.FreezeNow(p, base)
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -561,7 +567,7 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 			map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-b15-0", "reason": distCSIReasonCephRBDLocked}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("403 on AllEvents must carry held rbd/ gauge=1, got %v", g)
 		}
-		if !slices.Contains(probetest.LedgerKeys(&chk.firstSeen), "rbd/db/pg-b15-0") {
+		if !slices.Contains(probetest.LedgerKeys(&st.firstSeen), "rbd/db/pg-b15-0") {
 			t.Fatalf("403 on AllEvents must preserve rbd/ key in firstSeen")
 		}
 	})
@@ -577,7 +583,7 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		chk := chkPDistCSILockGuardCheck
@@ -637,7 +643,7 @@ func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testin
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -733,7 +739,7 @@ func TestDistributedCSILockGuardDaemonSetScopingAndLonghorn403Carry(t *testing.T
 		cs := fake.NewSimpleClientset(fencedOldNode, unrelatedCordoned, newNode, pvcObj, va, stuckPod, ev, spoofUntrusted, spoofUnowned, realPlugin)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if _, err := cs.CoreV1().Pods("app-ns").Get(t.Context(), "csi-rbdplugin-spoof", metav1.GetOptions{}); err != nil {
@@ -771,7 +777,7 @@ func TestDistributedCSILockGuardDaemonSetScopingAndLonghorn403Carry(t *testing.T
 		})
 		cs := fake.NewSimpleClientset(fencedOldNode)
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 		probetest.FreezeNow(p, base)
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -888,7 +894,7 @@ func TestDistributedCSIRBDAnchoredMatcherAndPrefixIPBoundary(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(p, base)
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -912,7 +918,7 @@ func TestDistributedCSICephPromUnconfiguredVsDegraded(t *testing.T) {
 	cs := fake.NewSimpleClientset(sc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = ""
-	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+	chk := NewDistributedCSILockGuard(p).(*probefw.ManagedCheck)
 
 	// Unconfigured Prometheus must pass cleanly without InfraErr.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {

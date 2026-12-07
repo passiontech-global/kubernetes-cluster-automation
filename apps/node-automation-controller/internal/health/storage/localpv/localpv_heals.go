@@ -40,9 +40,9 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		if p.localPVHealed.CooledDown(pvcKey, localPVEphemeralHealCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.localPVHealed, Key: pvcKey, Cooldown: localPVEphemeralHealCooldown, Now: now})
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.localPVHealed, Key: pvcKey, Cooldown: localPVEphemeralHealCooldown, Now: now})
 		if unverifiable {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -56,13 +56,13 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		mutated := false
 		var pvcErr error
 		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     p.deps.CS,
 			Obj:    h.pvc,
 			Action: "delete-stranded-localpv-pvc",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: p.deps.Policy,
 		}, func(dctx context.Context) error {
-			pvcErr = p.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
+			pvcErr = p.deps.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
 				Delete(dctx, h.pvc.Name, metav1.DeleteOptions{
 					Preconditions: &metav1.Preconditions{UID: &pvcUID},
 				})
@@ -77,25 +77,25 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			// release half is already done, still free the pod.
 			kube.MarkPVCDeleted(ctx, pvcUID)
 		case apierrors.IsConflict(pvcErr):
-			p.RefundGrant(ctx, now)
+			p.deps.RefundGrant(ctx, now)
 			log.Info("SKIP: ephemeral localpv pvc delete raced (UID changed) — retry next sweep",
 				"pvc", pvcKey)
 			continue
 		case apierrors.IsForbidden(pvcErr):
-			p.RefundGrant(ctx, now)
-			p.IncError(ctx)
+			p.deps.RefundGrant(ctx, now)
+			p.deps.IncError(ctx)
 			log.Error(pvcErr, "ephemeral localpv pvc delete forbidden — RBAC scope blocks the heal; stamping cooldown",
 				"pvc", pvcKey)
 			p.localPVHealed.Stamp(pvcKey, now)
 			continue
 		case derr != nil:
-			p.RefundGrant(ctx, now)
-			p.IncError(ctx)
+			p.deps.RefundGrant(ctx, now)
+			p.deps.IncError(ctx)
 			log.Error(derr, "ephemeral localpv pvc delete failed", "pvc", pvcKey)
 			continue
 		default:
 			// Dry-run suppressed the PVC delete — refund grant and skip pod delete.
-			p.RefundGrant(ctx, now)
+			p.deps.RefundGrant(ctx, now)
 			continue
 		}
 		// Re-confirm the POD itself on the live apiserver before the
@@ -109,16 +109,16 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		proceed, gone, err := p.strandedPodStillVetted(ctx, log, h)
 		if err != nil {
 			if !mutated {
-				p.RefundGrant(ctx, now)
+				p.deps.RefundGrant(ctx, now)
 			}
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "stranded pod live confirm failed — keeping pod (fail closed)",
 				"pod", h.pod.Namespace+"/"+h.pod.Name)
 			continue
 		}
 		if !proceed && !gone {
 			if !mutated {
-				p.RefundGrant(ctx, now)
+				p.deps.RefundGrant(ctx, now)
 			}
 			continue
 		}
@@ -129,22 +129,22 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		// rather than riding heal.DeletePod's delivered-delete stamp.
 		if !gone {
 			var err error
-			didDelete, err = heal.DeletePod(ctx, p.CS, nil, "", h.pod, now)
+			didDelete, err = heal.DeletePod(ctx, p.deps.CS, nil, "", h.pod, now)
 			if err != nil && !apierrors.IsNotFound(err) {
 				if !mutated {
-					p.RefundGrant(ctx, now)
+					p.deps.RefundGrant(ctx, now)
 				}
-				p.IncError(ctx)
+				p.deps.IncError(ctx)
 				log.Error(err, "stranded pod delete failed",
 					"pod", h.pod.Namespace+"/"+h.pod.Name)
 				continue
 			}
 			if didDelete {
-				p.Census.MarkPodDeleted(h.pod.UID)
+				p.deps.Census.MarkPodDeleted(h.pod.UID)
 			}
 		}
 		if !mutated && !didDelete {
-			p.RefundGrant(ctx, now)
+			p.deps.RefundGrant(ctx, now)
 			continue
 		}
 		p.localPVHealed.Stamp(pvcKey, now)
@@ -181,9 +181,9 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	// to the ledger-only gate, an unreadable census defers
 	// fail-closed.
 	var obj metav1.Object
-	dep, err := p.Deployment(ctx, openebsProvisionerNS, openebsProvisionerName)
+	dep, err := p.deps.Deployment(ctx, openebsProvisionerNS, openebsProvisionerName)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: read localpv provisioner deployment failed — heal deferred",
 			"error", err)
 		return
@@ -211,7 +211,7 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	// caps the bounce at ONE controller-owned pod — the old loop
 	// deleted every prefix match, including stray pods no
 	// controller would recreate.
-	deleted := p.BounceOperatorPod(ctx, log, CheckNameLocalPVStranded,
+	deleted := p.deps.BounceOperatorPod(ctx, log, CheckNameLocalPVStranded,
 		openebsProvisionerNS,
 		func(pods []corev1.Pod) []*corev1.Pod {
 			for i := range pods {
@@ -248,13 +248,13 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	// this heal, not the pre-patch snapshot.
 	if err := heal.StampPersisted(ctx, obj,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().Deployments(openebsProvisionerNS).
+			_, err := p.deps.CS.AppsV1().Deployments(openebsProvisionerNS).
 				Patch(ctx, openebsProvisionerName, types.MergePatchType, data,
 					metav1.PatchOptions{})
 			return err
 		},
 		pvcProvHealAnno, nil, "", now); err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Error(err, "persist localpv provisioner heal stamp failed",
 			"deployment", openebsProvisionerNS+"/"+openebsProvisionerName)
 	}
@@ -275,7 +275,7 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 func (p *localPVStrandedCheck) strandedPodStillVetted(ctx context.Context,
 	log logr.Logger, h *strandedHeal) (vetted, gone bool, err error) {
 
-	live, err := p.CS.CoreV1().Pods(h.pod.Namespace).
+	live, err := p.deps.CS.CoreV1().Pods(h.pod.Namespace).
 		Get(ctx, h.pod.Name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {

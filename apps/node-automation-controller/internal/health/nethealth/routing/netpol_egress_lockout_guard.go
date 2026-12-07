@@ -72,13 +72,19 @@ func init() {
 type netpolLockoutCheck struct {
 	*probefw.Deps
 
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewNetpolEgressLockoutGuardCheck constructs the netpol-egress-lockout-guard check.
+// NewNetpolEgressLockoutGuardCheck constructs the netpol-egress-lockout-guard
+// check backed by probefw.NewManagedCheck.
 func NewNetpolEgressLockoutGuardCheck(d *probefw.Deps) probefw.Check {
-	return &netpolLockoutCheck{Deps: d}
+	c := &netpolLockoutCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameNetpolEgressLockoutGuard,
+		Gauge:     netpolLockoutGauge,
+		WhyPrefix: "networkpolicy egress lockout: ",
+		Run:       c.run,
+	})
 }
 
 type netpolLockoutPodVerdict struct {
@@ -105,14 +111,15 @@ type netpolLockoutParsedCNP struct {
 	specs       []map[string]any
 }
 
-func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
+func (c *netpolLockoutCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, netpolLockoutEventCooldown)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		return netpolLockoutCarryOnErr(&c.emitted, fmt.Errorf("list pods: %w", err))
+		return sc.CarryInfraFinish("policy list error", fmt.Errorf("list pods: %w", err))
 	}
 
 	podsByNS := make(map[string][]*corev1.Pod)
@@ -124,34 +131,28 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 		podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
 	}
 	if len(podsByNS) == 0 {
-		var empty probefw.SweepReport
-		return empty.Result(&c.emitted, netpolLockoutGauge.DeleteLabelValues,
-			"networkpolicy egress lockout: ", ", ")
+		return sc.Finish()
 	}
-
-	var rep probefw.SweepReport
 
 	nps, npBlocked, npErr := c.netpolLockoutListNetworkPolicies(ctx, log)
 	if npErr != nil {
-		return netpolLockoutCarryOnErr(&c.emitted, npErr)
+		return sc.CarryInfraFinish("policy list error", npErr)
 	}
 
 	cnps, cnpBlocked, cnpErr := c.netpolLockoutListCiliumPolicies(ctx, log,
 		k8smeta.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy")
 	if cnpErr != nil {
-		return netpolLockoutCarryOnErr(&c.emitted, cnpErr)
+		return sc.CarryInfraFinish("policy list error", cnpErr)
 	}
 
 	ccnps, ccnpBlocked, ccnpErr := c.netpolLockoutListCiliumPolicies(ctx, log,
 		k8smeta.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy")
 	if ccnpErr != nil {
-		return netpolLockoutCarryOnErr(&c.emitted, ccnpErr)
+		return sc.CarryInfraFinish("policy list error", ccnpErr)
 	}
 
 	if npBlocked || cnpBlocked || ccnpBlocked {
-		rep.CarryLedger(&c.emitted, "policy list skipped (403)")
-		return rep.Result(&c.emitted, netpolLockoutGauge.DeleteLabelValues,
-			"networkpolicy egress lockout: ", ", ")
+		return sc.CarryFinish("policy list skipped (403)")
 	}
 
 	var kubeSystemLabels map[string]string
@@ -320,7 +321,7 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 				tupleKey := ns + "/" + v.pod.Name + "/" + reason
 				detail := fmt.Sprintf("%s/%s (%s; policies=%s%s)",
 					ns, v.pod.Name, reason, strings.Join(v.selectingPolicies, ","), corrNote)
-				rep.Emit(netpolLockoutGauge, tupleKey, []string{ns, v.pod.Name, reason}, detail)
+				sc.Emit(tupleKey, []string{ns, v.pod.Name, reason}, detail)
 			}
 
 			policies := make([]string, 0, len(policySet))
@@ -333,16 +334,7 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	return rep.Result(&c.emitted, netpolLockoutGauge.DeleteLabelValues,
-		"networkpolicy egress lockout: ", ", ")
-}
-
-func netpolLockoutCarryOnErr(ledger *state.GaugeLedger[string], err error) probefw.Result {
-	var rep probefw.SweepReport
-	rep.CarryLedger(ledger, "policy list error")
-	rep.InfraErr(err)
-	return rep.Result(ledger, netpolLockoutGauge.DeleteLabelValues,
-		"networkpolicy egress lockout: ", ", ")
+	return sc.Finish()
 }
 
 func (c *netpolLockoutCheck) netpolLockoutListNetworkPolicies(

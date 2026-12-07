@@ -56,7 +56,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -74,10 +73,6 @@ type linkerdOutlierGuardCheck struct {
 
 	evictEnabled bool
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// seen is the outlier persistence ledger — the 5m window the
 	// evict side requires so a one-sweep blip never kills a pod
 	// (in-RAM only: the pod is the delete target, so a persisted
@@ -87,12 +82,18 @@ type linkerdOutlierGuardCheck struct {
 }
 
 // NewLinkerdOutlierGuardCheck builds the linkerd-outlier check — resolves
-// LINKERD_OUTLIER_EVICT_ENABLED and initializes the check ledgers.
+// LINKERD_OUTLIER_EVICT_ENABLED and returns a ManagedCheck.
 func NewLinkerdOutlierGuardCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdOutlierGuardCheck{
+	c := &linkerdOutlierGuardCheck{
 		Deps:         d,
 		evictEnabled: envx.Gate("LINKERD_OUTLIER_EVICT_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdOutlierGuard,
+		Gauge:     linkerdOutlierPodsGauge,
+		WhyPrefix: "linkerd inbound 5xx outlier pods (>=80% err at >=1rps, siblings <5% median): ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -245,15 +246,10 @@ func siblingErrRatios(group []outlierSample, pod string,
 // with a WARN like every metrics-backed sibling (http-content-check
 // owns Prometheus liveness) but the emitted ledger still
 // reconciles so a recovered sweep never inherits a phantom series.
-func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	var rep probefw.SweepReport
-	const why = "linkerd inbound 5xx outlier pods (>=80% err at >=1rps, siblings <5% median): "
-	done := func() probefw.Result {
-		return rep.Result(&p.emitted, linkerdOutlierPodsGauge.DeleteLabelValues,
-			why, ", ")
-	}
+func (p *linkerdOutlierGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 	// doneFresh is the CONCLUSIVE early-exit tail — an empty
 	// candidate list after successful queries still reconciles BOTH
 	// ledgers: the emitted gauge closes and the persistence window
@@ -261,7 +257,7 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 	// series or a stale 5m persistence stamp.
 	doneFresh := func() probefw.Result {
 		p.seen.Prune(func(string) bool { return false })
-		return done()
+		return sc.Finish()
 	}
 	// doneInconclusive is the early-exit tail for sweeps that could
 	// not evaluate at all (Prometheus outage): last sweep's emitted
@@ -269,11 +265,7 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 	// stamp — "can't tell" is not "resolved", or one scrape flap
 	// would prune live outlier series and re-arm every 5m window.
 	doneInconclusive := func() probefw.Result {
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-			rep.Find(k + " (carried — prometheus inconclusive)")
-		}
-		return done()
+		return sc.CarryFinish("carried — prometheus inconclusive")
 	}
 
 	pods, err := p.AllPods(ctx)
@@ -296,7 +288,7 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 	// aggregates, so linkerdOutlierSamples never sees the label the
 	// rollout fallback reads — Argo Rollouts cohorts would silently
 	// lose outlier protection.
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "rps", Query: `sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound"}[5m]))`},
 			{Name: "fail", Query: `sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound",classification="failure"}[5m]))`},
@@ -372,12 +364,12 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		live[s.ns+"/"+s.pod+"/"+string(pod.UID)] = true
 		key := s.ns + "/" + s.deploy + "/" + s.pod
-		rep.Emit(linkerdOutlierPodsGauge, key,
+		sc.Emit(key,
 			[]string{s.ns, s.deploy, s.pod},
 			fmt.Sprintf("%s/%s pod=%s err=%.2f rps=%.2f",
 				s.ns, s.deploy, s.pod, c.errRatio, s.value))
 		p.maybeEvictOutlier(ctx, log, now, s, pod, readyByOwner)
 	}
 	p.seen.Prune(func(k string) bool { return live[k] })
-	return done()
+	return sc.Finish()
 }

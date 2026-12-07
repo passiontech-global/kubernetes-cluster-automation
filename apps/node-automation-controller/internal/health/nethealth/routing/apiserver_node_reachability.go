@@ -72,10 +72,6 @@ type apiserverNodeReachabilityCheck struct {
 	// (state.FirstSeenLedger): a restart re-arms the window, the
 	// safe direction.
 	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — tuples that stop being
-	// reported get DeleteLabelValues'd (zero value usable; the
-	// serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// probeFn is the per-node healthz probe — r.probe in production
 	// (kube.KubeletHealthz through the apiserver REST client, which
 	// the fake clientset cannot serve); a field so tests stub the
@@ -85,11 +81,17 @@ type apiserverNodeReachabilityCheck struct {
 	probeGap time.Duration
 }
 
-// NewApiserverNodeReachabilityCheck builds the apiserver-node-reachability check.
+// NewApiserverNodeReachabilityCheck builds the apiserver-node-reachability check
+// backed by probefw.NewManagedCheck.
 func NewApiserverNodeReachabilityCheck(d *probefw.Deps) probefw.Check {
 	c := &apiserverNodeReachabilityCheck{Deps: d}
 	c.probeFn = c.probe
-	return c
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameApiserverNodeReachability,
+		Gauge:     apiserverNodeDarkGauge,
+		WhyPrefix: "apiserver-dark nodes: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -178,21 +180,17 @@ func (c *apiserverNodeReachabilityCheck) probe(ctx context.Context, node string)
 // non-control-plane node still carrying TaintApiserverUnreachable so
 // recovery untaint runs even if Ready is currently False), fence
 // persisted-dark nodes, then evacuate their Fail-policy webhook backends.
-func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result {
+func (c *apiserverNodeReachabilityCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 
-	var rep probefw.SweepReport
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "node list forbidden (403)")
-		} else {
-			rep.CarryAsInfra(&c.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
+			return sc.CarryFinish("node list forbidden (403)")
 		}
-		return rep.Result(&c.emitted,
-			apiserverNodeDarkGauge.DeleteLabelValues,
-			"apiserver-dark nodes: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 	var candidates []corev1.Node
 	for i := range nodes {
@@ -213,13 +211,11 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	// census fails. probeAll on an empty candidate set is a cheap
 	// no-op, so the no-worker early return below stays honest.
 	dark := c.probeAll(ctx, candidates)
-	c.untaintRecovered(ctx, &rep, nodes, dark)
+	c.untaintRecovered(ctx, &sc.Report, nodes, dark)
 
 	if len(candidates) == 0 {
 		c.seen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted,
-			apiserverNodeDarkGauge.DeleteLabelValues,
-			"apiserver-dark nodes: ", ", ")
+		return sc.Finish()
 	}
 
 	// Lease gate: only a FRESH kube-node-lease proves the kubelet is
@@ -230,13 +226,9 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	leases, err := c.AllLeases(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "lease list forbidden (403)")
-		} else {
-			rep.CarryAsInfra(&c.emitted, "lease list error", fmt.Errorf("list leases: %w", err))
+			return sc.CarryFinish("lease list forbidden (403)")
 		}
-		return rep.Result(&c.emitted,
-			apiserverNodeDarkGauge.DeleteLabelValues,
-			"apiserver-dark nodes: ", ", ")
+		return sc.CarryInfraFinish("lease list error", fmt.Errorf("list leases: %w", err))
 	}
 	// LeasesFetchedAt, not now: the census was fetched earlier in the
 	// sweep and a late-running check would overstate renewTime age —
@@ -278,7 +270,7 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 			continue
 		}
 		persistedDark[name] = true
-		rep.Emit(apiserverNodeDarkGauge, name, []string{name},
+		sc.Emit(name, []string{name},
 			name+"(apiserver proxy probe failing, lease fresh)")
 	}
 
@@ -304,11 +296,10 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	// no finding and no action — the sweep passes cleanly.
 	if len(darkCandidates) > 0 &&
 		(len(candidates) <= 1 || len(darkCandidates)*2 >= len(candidates)) {
-		rep.Find(fmt.Sprintf("apiserver-dark on %d/%d workers (fresh lease) — "+
+		sc.Report.Find(fmt.Sprintf("apiserver-dark on %d/%d workers (fresh lease) — "+
 			"mesh-wide fault or single-worker cluster, no fencing",
 			len(darkCandidates), len(candidates)))
-		return rep.Result(&c.emitted, apiserverNodeDarkGauge.DeleteLabelValues,
-			"apiserver-dark nodes: ", ", ")
+		return sc.Finish()
 	}
 
 	// Fencing: taint persisted-dark nodes. Untaint of recovered
@@ -351,7 +342,7 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 		// could never deliver.
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Heals: &c.Heals, Key: CheckNameApiserverNodeReachability + "/fence/" + n.Name, Cooldown: darkHealCool, Now: now})
 		if unverifiable {
-			rep.InfraErr(fmt.Errorf(
+			sc.Report.InfraErr(fmt.Errorf(
 				"maintenance verdict unverifiable — fence %s deferred", n.Name))
 			continue
 		}
@@ -382,7 +373,7 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 		})
 		if err != nil {
 			c.RefundTarget(ctx, CheckNameApiserverNodeReachability, n.Name, now)
-			rep.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
+			sc.Report.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
 			continue
 		}
 		if !executed {
@@ -395,7 +386,7 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 		// window this grant already spent.
 		c.Heals.Stamp(CheckNameApiserverNodeReachability+"/fence/"+n.Name, now)
 		c.InvalidateNodes(ctx) // taint census is stale — next sweep must see it
-		rep.Find("ACTION: fenced apiserver-dark node " + n.Name)
+		sc.Report.Find("ACTION: fenced apiserver-dark node " + n.Name)
 		log.Info("ACTION: fenced apiserver-dark node",
 			"node", n.Name, "taint", kube.TaintApiserverUnreachable)
 	}
@@ -404,11 +395,10 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	// least one node is fenced-dark; a dark node hosting no Fail-
 	// policy webhook backend needs no pod churn.
 	if len(fencedDark) > 0 {
-		c.evictWebhookBackends(ctx, &rep, fencedDark, now, log)
+		c.evictWebhookBackends(ctx, &sc.Report, fencedDark, now, log)
 	}
 
-	return rep.Result(&c.emitted, apiserverNodeDarkGauge.DeleteLabelValues,
-		"apiserver-dark nodes: ", ", ")
+	return sc.Finish()
 }
 
 // probeAll runs the per-node healthz probe on a fixed worker pool —

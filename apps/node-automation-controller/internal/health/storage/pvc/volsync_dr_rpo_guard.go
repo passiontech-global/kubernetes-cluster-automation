@@ -41,7 +41,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -106,51 +105,52 @@ type volsyncDRRPOGuardCheck struct {
 
 	unlockEnabled   bool
 	unlockBreaker   *heal.TargetBreaker
-	syncFailSeen    state.FirstSeenLedger
-	emitted         state.GaugeLedger[string]
-	eventCooldown   state.CooldownSet
 	escalateCooling state.CooldownSet
 }
 
 // NewVolSyncDRRPOGuardCheck constructs the volsync-dr-rpo-guard check.
 func NewVolSyncDRRPOGuardCheck(d *probefw.Deps) probefw.Check {
-	return &volsyncDRRPOGuardCheck{
+	c := &volsyncDRRPOGuardCheck{
 		Deps:          d,
 		unlockEnabled: envx.Gate(EnvVolSyncUnlockEnabled, true),
 		unlockBreaker: heal.NewTargetBreaker(volsyncUnlockBreakerLimit, volsyncUnlockBreakerWindow),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameVolSyncDRRPOGuard,
+		Gauge:     volsyncDRIssueGauge,
+		WhyPrefix: "volsync dr/rpo issues: ",
+		Run:       c.run,
+	})
 }
 
-func (c *volsyncDRRPOGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, volsyncEventCooldown)
+func (c *volsyncDRRPOGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, volsyncEventCooldown)
 	c.escalateCooling.PruneExpired(now, volsyncUnlockCooldown)
 
 	if r := c.RequireDyn("volsync dr rpo guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
-	srcs, srcAbsent, srcOK := c.listVolSyncKind(ctx, log, volsyncReplicationSourceGVR, volsyncKindRepSource, &rep)
-	dsts, dstAbsent, dstOK := c.listVolSyncKind(ctx, log, volsyncReplicationDestGVR, volsyncKindRepDest, &rep)
+	srcs, srcAbsent, srcOK := c.listVolSyncKind(ctx, sc, volsyncReplicationSourceGVR, volsyncKindRepSource)
+	dsts, dstAbsent, dstOK := c.listVolSyncKind(ctx, sc, volsyncReplicationDestGVR, volsyncKindRepDest)
 
 	// Strictly presence-gated: if both VolSync CRDs are absent, return Pass=true
 	// immediately without listing Jobs or Pods.
 	if srcAbsent && dstAbsent {
-		c.syncFailSeen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted, volsyncDRIssueGauge.DeleteLabelValues,
-			"volsync dr/rpo issues: ", ", ")
+		sc.Check.FirstSeen().Prune(func(string) bool { return false })
+		return sc.Finish()
 	}
 
 	liveSyncFail := make(map[string]bool)
 	if srcOK {
-		c.auditVolSyncObjects(ctx, log, now, volsyncKindRepSource, srcs, liveSyncFail, &rep)
+		c.auditVolSyncObjects(ctx, sc, volsyncKindRepSource, srcs, liveSyncFail)
 	}
 	if dstOK {
-		c.auditVolSyncObjects(ctx, log, now, volsyncKindRepDest, dsts, liveSyncFail, &rep)
+		c.auditVolSyncObjects(ctx, sc, volsyncKindRepDest, dsts, liveSyncFail)
 	}
-	c.syncFailSeen.Prune(func(k string) bool {
+	sc.Check.FirstSeen().Prune(func(k string) bool {
 		if liveSyncFail[k] {
 			return true
 		}
@@ -163,18 +163,16 @@ func (c *volsyncDRRPOGuardCheck) Run(ctx context.Context) probefw.Result {
 		return false
 	})
 
-	c.auditMoverJobs(ctx, log, now, &rep)
+	c.auditMoverJobs(ctx, sc)
 
-	return rep.Result(&c.emitted, volsyncDRIssueGauge.DeleteLabelValues,
-		"volsync dr/rpo issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *volsyncDRRPOGuardCheck) listVolSyncKind(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	gvr schema.GroupVersionResource,
 	kind string,
-	rep *probefw.SweepReport,
 ) (items []unstructured.Unstructured, absent, ok bool) {
 	items, err := c.AllUnstructured(ctx, gvr)
 	switch {
@@ -183,29 +181,30 @@ func (c *volsyncDRRPOGuardCheck) listVolSyncKind(
 	case kube.IsCRDAbsent(err):
 		return nil, true, false
 	case apierrors.IsForbidden(err):
-		log.V(1).Info("volsync CRD list skipped (403)", "kind", kind, "error", err)
-		rep.CarryLedgerWhere(&c.emitted, "volsync list forbidden (403)", func(_ string, lv []string) bool {
+		sc.Log.V(1).Info("volsync CRD list skipped (403)", "kind", kind, "error", err)
+		sc.CarryLedgerWhere("volsync list forbidden (403)", func(_ string, lv []string) bool {
 			return len(lv) >= 2 && lv[1] == kind
 		})
 		return nil, false, false
 	default:
-		rep.CarryLedgerWhere(&c.emitted, "volsync list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("volsync list error", func(_ string, lv []string) bool {
 			return len(lv) >= 2 && lv[1] == kind
 		})
-		rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+		sc.Report.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 		return nil, false, false
 	}
 }
 
 func (c *volsyncDRRPOGuardCheck) auditVolSyncObjects(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	defaultKind string,
 	objs []unstructured.Unstructured,
 	liveSyncFail map[string]bool,
-	rep *probefw.SweepReport,
 ) {
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	for i := range objs {
 		obj := &objs[i]
 		if obj.GetDeletionTimestamp() != nil {
@@ -249,15 +248,15 @@ func (c *volsyncDRRPOGuardCheck) auditVolSyncObjects(
 			gk := kind + "/" + ns + "/" + name + "/" + volsyncReasonRPOBreach
 			rep.Emit(volsyncDRIssueGauge, gk,
 				[]string{ns, kind, name, volsyncReasonRPOBreach}, rpoDetail)
-			c.emitVolSyncWarning(ctx, log, now, obj, kind, volsyncEventRPOBreach, rpoDetail)
+			c.emitVolSyncWarning(ctx, sc, obj, kind, volsyncEventRPOBreach, rpoDetail)
 		}
 
 		// 2. Synchronizing=False / failed sync sustained >=30m.
-		if failed, failDetail := volsyncDetectSustainedSyncFailure(obj, kind, now, &c.syncFailSeen, liveSyncFail, log); failed {
+		if failed, failDetail := volsyncDetectSustainedSyncFailure(obj, kind, now, sc.Check.FirstSeen(), liveSyncFail, log); failed {
 			gk := kind + "/" + ns + "/" + name + "/" + volsyncReasonSyncFailed
 			rep.Emit(volsyncDRIssueGauge, gk,
 				[]string{ns, kind, name, volsyncReasonSyncFailed}, failDetail)
-			c.emitVolSyncWarning(ctx, log, now, obj, kind, volsyncEventRPOBreach, failDetail)
+			c.emitVolSyncWarning(ctx, sc, obj, kind, volsyncEventRPOBreach, failDetail)
 
 			if c.unlockEnabled && kind == volsyncKindRepSource && volsyncSyncRepoLocked(obj) {
 				c.maybeUnlockResticRepo(ctx, log, now, obj)
@@ -474,23 +473,23 @@ func (c *volsyncDRRPOGuardCheck) maybeUnlockResticRepo(
 
 func (c *volsyncDRRPOGuardCheck) auditMoverJobs(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 ) {
+	log := sc.Log
+	now := sc.Now
 	jobs, err := c.AllJobs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("volsync mover job list skipped (403)", "error", err)
-			rep.CarryLedgerWhere(&c.emitted, "job list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("job list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[3] == volsyncReasonMoverStuck
 			})
 			return
 		}
-		rep.CarryLedgerWhere(&c.emitted, "job list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("job list error", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[3] == volsyncReasonMoverStuck
 		})
-		rep.InfraErr(fmt.Errorf("list jobs: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list jobs: %w", err))
 		return
 	}
 
@@ -516,9 +515,9 @@ func (c *volsyncDRRPOGuardCheck) auditMoverJobs(
 		gk := "Job/" + j.Namespace + "/" + j.Name + "/" + volsyncReasonMoverStuck
 		detail := fmt.Sprintf("Job %s/%s active %s (>=%s, possible stale Restic lock)",
 			j.Namespace, j.Name, age.Truncate(time.Minute), volsyncMoverStuckMinAge)
-		rep.Emit(volsyncDRIssueGauge, gk,
+		sc.Emit(gk,
 			[]string{j.Namespace, "Job", j.Name, volsyncReasonMoverStuck}, detail)
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(),
 			probefw.SelfHealKey(CheckNameVolSyncDRRPOGuard, "ev/"+gk),
 			volsyncEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("volsync-mover-"+j.Name, gk, now),
@@ -539,8 +538,7 @@ func (c *volsyncDRRPOGuardCheck) auditMoverJobs(
 
 func (c *volsyncDRRPOGuardCheck) emitVolSyncWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	obj *unstructured.Unstructured,
 	kind, reason, note string,
 ) {
@@ -550,8 +548,8 @@ func (c *volsyncDRRPOGuardCheck) emitVolSyncWarning(
 		apiVer = volsyncReplicationSourceGVR.Group + "/" + volsyncReplicationSourceGVR.Version
 	}
 	ck := probefw.SelfHealKey(CheckNameVolSyncDRRPOGuard, "ev/"+reason+"/"+kind+"/"+ns+"/"+name)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, volsyncEventCooldown, now, k8sevents.WarningEvent{
-		Name:      k8sevents.TruncatedEventName("volsync-"+name, ck, now),
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), ck, volsyncEventCooldown, sc.Now, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("volsync-"+name, ck, sc.Now),
 		Namespace: ns,
 		Reason:    reason,
 		Note:      note,

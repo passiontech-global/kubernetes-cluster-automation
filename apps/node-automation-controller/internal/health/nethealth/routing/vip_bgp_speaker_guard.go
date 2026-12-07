@@ -93,35 +93,37 @@ type vipBGPSpeakerGuardCheck struct {
 
 	healEnabled   bool
 	wedgeStreaks  state.StreakLedger
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewVIPBGPSpeakerGuardCheck constructs the vip-bgp-speaker-guard check,
-// resolving NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED (default true) once at construction.
+// NewVIPBGPSpeakerGuardCheck constructs the vip-bgp-speaker-guard check backed
+// by probefw.NewManagedCheck, resolving NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED
+// (default true) once at construction.
 func NewVIPBGPSpeakerGuardCheck(d *probefw.Deps) probefw.Check {
-	return &vipBGPSpeakerGuardCheck{
+	c := &vipBGPSpeakerGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate("NODE_AUTOMATION_VIP_SPEAKER_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameVIPBGPSpeakerGuard,
+		Gauge:     vipBGPSpeakerDegradedGauge,
+		WhyPrefix: "vip/bgp speaker degraded: ",
+		Run:       c.run,
+	})
 }
 
-func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *vipBGPSpeakerGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, vipBGPEventCooldown)
 
-	var rep probefw.SweepReport
 	pods, err := c.AllPods(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "pod list forbidden (403)")
-			return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-				"vip/bgp speaker degraded: ", ", ")
+			return sc.CarryFinish("pod list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-			"vip/bgp speaker degraded: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 
 	var kubeVIPPods, metallbPods []*corev1.Pod
@@ -138,20 +140,15 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 	// Strictly presence-gated: neither kube-vip nor metallb-speaker present -> clean Pass, zero PromQL/Lease calls.
 	if len(kubeVIPPods) == 0 && len(metallbPods) == 0 {
 		c.wedgeStreaks.Clear()
-		return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-			"vip/bgp speaker degraded: ", ", ")
+		return sc.Finish()
 	}
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "node list forbidden (403)")
-			return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-				"vip/bgp speaker degraded: ", ", ")
+			return sc.CarryFinish("node list forbidden (403)")
 		}
-		rep.CarryAsInfra(&c.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
-		return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-			"vip/bgp speaker degraded: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
@@ -167,10 +164,10 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 	metalLBPromUnreadable := false
 
 	if len(kubeVIPPods) > 0 {
-		c.inspectKubeVIP(ctx, log, now, &rep, kubeVIPPods, nodeByName, livePods, wedgedPods)
+		c.inspectKubeVIP(ctx, log, now, sc, kubeVIPPods, nodeByName, livePods, wedgedPods)
 	}
 	if len(metallbPods) > 0 {
-		metalLBPromUnreadable = c.inspectMetalLB(ctx, log, now, &rep, metallbPods, nodeByName, livePods, wedgedPods)
+		metalLBPromUnreadable = c.inspectMetalLB(ctx, log, now, sc, metallbPods, nodeByName, livePods, wedgedPods)
 	}
 
 	var bounceCands []*corev1.Pod
@@ -211,20 +208,20 @@ func (c *vipBGPSpeakerGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	return rep.Result(&c.emitted, vipBGPSpeakerDegradedGauge.DeleteLabelValues,
-		"vip/bgp speaker degraded: ", ", ")
+	return sc.Finish()
 }
 
 func (c *vipBGPSpeakerGuardCheck) inspectKubeVIP(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	kvPods []*corev1.Pod,
 	nodeByName map[string]*corev1.Node,
 	livePods map[string]bool,
 	wedgedPods map[string]*corev1.Pod,
 ) {
+	rep := &sc.Report
 	podByName := make(map[string]*corev1.Pod, len(kvPods))
 	podByNode := make(map[string]*corev1.Pod, len(kvPods))
 	for _, p := range kvPods {
@@ -247,7 +244,7 @@ func (c *vipBGPSpeakerGuardCheck) inspectKubeVIP(
 	leases, err := c.AllLeases(ctx)
 	if err != nil {
 		log.V(1).Info("vip-bgp-speaker-guard lease list unavailable", "error", err)
-		rep.CarryLedgerWhere(&c.emitted, "lease list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("lease list error", func(_ string, lv []string) bool {
 			return len(lv) == 3 && lv[0] == vipBGPComponentKubeVIP && lv[2] == vipBGPReasonLeaseUnhealthy
 		})
 		if !apierrors.IsForbidden(err) {
@@ -279,12 +276,13 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	speakerPods []*corev1.Pod,
 	nodeByName map[string]*corev1.Node,
 	livePods map[string]bool,
 	wedgedPods map[string]*corev1.Pod,
 ) (promUnreadable bool) {
+	rep := &sc.Report
 	podByName := make(map[string]*corev1.Pod, len(speakerPods))
 	podByNode := make(map[string]*corev1.Pod, len(speakerPods))
 	for _, p := range speakerPods {
@@ -304,13 +302,11 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 		}
 	}
 
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := sc.PromSweepManaged(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "bgp_down", Query: vipBGPQueryBGPDown},
 			{Name: "k8s_errors", Query: vipBGPQueryK8sErr},
 		},
-		Report:    rep,
-		Ledger:    &c.emitted,
 		CarryPred: vipBGPIsPromTuple,
 	})
 	if !promRes.OK() {

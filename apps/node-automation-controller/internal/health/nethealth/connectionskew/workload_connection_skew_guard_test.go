@@ -109,7 +109,7 @@ func TestConnectionSkewUnder15mTracksOnlyNoDelete(t *testing.T) {
 		}
 	})
 
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	// First sight: t0 -> tracks first-seen, passes, no delete.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must pass while tracking: %+v", res)
@@ -150,7 +150,7 @@ func TestConnectionSkewAllowlistedDeletesSingleHottestAndRespectsCooldown(t *tes
 		workloadConnectionSkewGauge.DeleteLabelValues(ns, deploy, deploy+"-warm")
 	})
 
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	// t0: track first-seen
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("t0 must pass: %+v", res)
@@ -238,7 +238,7 @@ func TestConnectionSkewNonAllowlistedFailsWithoutDeleting(t *testing.T) {
 		workloadConnectionSkewGauge.DeleteLabelValues(ns, deploy, deploy+"-hot")
 	})
 
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, t0.Add(16*time.Minute))
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -277,7 +277,7 @@ func TestConnectionSkewRebalanceGateOffDoesNotDelete(t *testing.T) {
 		workloadConnectionSkewGauge.DeleteLabelValues(ns, deploy, deploy+"-hot")
 	})
 
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, t0.Add(16*time.Minute))
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -324,7 +324,7 @@ func TestConnectionSkewSkipsStatefulSetsAndLowMedian(t *testing.T) {
 			skewSample("apps", "idle", "idle-3", 500),
 		}
 	})
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, t0.Add(20*time.Minute))
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -358,7 +358,7 @@ func TestConnectionSkewHottestPodRotationDeletesOldGaugeSeries(t *testing.T) {
 		workloadConnectionSkewGauge.DeleteLabelValues(ns, deploy, "pod-b")
 	})
 
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	// t0: arm firstSeen for apps/rotator.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight must pass: %+v", res)
@@ -411,7 +411,7 @@ func TestConnectionSkewTwoReplicaDeploymentSkipped(t *testing.T) {
 			skewSample(ns, deploy, deploy+"-2", 2000),
 		}
 	})
-	chk := NewWorkloadConnectionSkewGuardCheck(p).(*workloadConnectionSkewGuardCheck)
+	chk := NewWorkloadConnectionSkewGuardCheck(p)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, t0.Add(20*time.Minute))
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {

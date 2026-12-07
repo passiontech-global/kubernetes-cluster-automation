@@ -68,14 +68,14 @@ func TestLinkerdBalancerPartialRecoveryKeepsGauge(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
+	chk := NewLinkerdH2StreamGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen wedges must pass (inside window): %+v", res)
 	}
 	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("two persisted wedges must fail")
 	}
 	m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
@@ -90,7 +90,7 @@ func TestLinkerdBalancerPartialRecoveryKeepsGauge(t *testing.T) {
 	// One of the two targets recovers: the still-wedged target must
 	// keep the pod's series — the ledger prune must not delete it.
 	targets = targets[:1]
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("the surviving wedge must still fail")
 	}
@@ -139,7 +139,7 @@ func TestLinkerdBalancerHealSuppressedDuringNebulaPartition(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
+	chk := NewLinkerdH2StreamGuardCheck(p)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 	})
@@ -149,14 +149,14 @@ func TestLinkerdBalancerHealSuppressedDuringNebulaPartition(t *testing.T) {
 	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), isolatedNode, metav1.UpdateOptions{})
 
 	probetest.FreezeNow(p, base)
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	later := base.Add(linkerdBalancerWedgeMinAge + time.Minute)
 	isolatedNode.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(later)
 	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), isolatedNode, metav1.UpdateOptions{})
 	probetest.FreezeNow(p, later)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("persisted wedge must still report FAIL for visibility during partition")
 	}

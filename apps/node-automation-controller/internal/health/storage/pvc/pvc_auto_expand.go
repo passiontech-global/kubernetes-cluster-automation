@@ -17,11 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -108,29 +106,34 @@ type pvcAutoExpandCheck struct {
 	firstSeen      state.FirstSeenLedger
 	inodeFirstSeen state.FirstSeenLedger
 	burnFirstSeen  state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
 	inodeEmitted   state.GaugeLedger[string]
 	burnEmitted    state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
 	expandHistory  map[string]*pvcExpandRecord
 }
 
 // NewPVCAutoExpandCheck constructs the pvc-auto-expand check, resolving
 // NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED once at construction.
 func NewPVCAutoExpandCheck(d *probefw.Deps) probefw.Check {
-	return &pvcAutoExpandCheck{
+	c := &pvcAutoExpandCheck{
 		Deps:          d,
 		healEnabled:   envx.Gate("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", false),
 		expandHistory: map[string]*pvcExpandRecord{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNamePVCAutoExpand,
+		Gauge:     pvcLowFreeSpaceGauge,
+		WhyPrefix: "pvc low free space: ",
+		Run:       c.run,
+	})
 }
 
-func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, pvcAutoExpandEventCooldown)
+func (c *pvcAutoExpandCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, pvcAutoExpandEventCooldown)
 
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "bytes", Query: pvcAutoExpandQuery, Optional: true},
 			{Name: "inodes", Query: pvcInodeExpandQuery, Optional: true},
@@ -145,10 +148,10 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 				err = errors.New("prometheus circuit open")
 			}
 			log.V(1).Info("pvc-auto-expand degraded: prometheus unavailable", "error", err)
-			return c.carryForwardResult(err)
+			return c.carryForwardResult(sc, err)
 		}
 		log.V(1).Info("pvc-auto-expand skipped: prometheus unconfigured")
-		return c.carryForwardResult(nil)
+		return c.carryForwardResult(sc, nil)
 	}
 
 	bytesSamples, bytesErr := sw.At(0).Samples, sw.At(0).Err
@@ -164,7 +167,7 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		err := errors.Join(bytesErr, inodeErr, inodesUsedErr, burnErr)
 		log.V(1).Info("pvc-auto-expand skipped: prometheus queries unavailable",
 			"bytesError", bytesErr, "inodesError", inodeErr)
-		return c.carryForwardResult(err)
+		return c.carryForwardResult(sc, err)
 	}
 
 	var rawBytesBreaches, inodeBreaches, burnBreaches map[string]pvcAutoExpandBreach
@@ -182,7 +185,7 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		burnBreaches = parsePVCBurnRateBreaches(burnSamples)
 	}
 
-	var bytesRep, inodeRep, burnRep, summaryRep probefw.SweepReport
+	var inodeRep, burnRep probefw.SweepReport
 	if bytesErr == nil && len(rawBytesBreaches) == 0 {
 		c.firstSeen.Prune(func(string) bool { return false })
 	}
@@ -198,30 +201,28 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		}
 		if bytesErr != nil {
 			log.V(1).Info("pvc-auto-expand bytes query unavailable", "error", bytesErr)
-			summaryRep.InfraErr(fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
-			bytesRep.CarryLedgerTo(&c.emitted, "prometheus bytes unavailable", &summaryRep, nil)
+			sc.CarryAsInfra("prometheus bytes unavailable", fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
 		}
 		if effectiveInodeErr != nil {
 			log.V(1).Info("pvc-auto-expand inodes query unavailable", "error", effectiveInodeErr)
-			summaryRep.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", effectiveInodeErr))
-			inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &summaryRep, nil)
+			sc.Report.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", effectiveInodeErr))
+			inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &sc.Report, nil)
 		}
 		if burnErr != nil {
 			log.V(1).Info("pvc-auto-expand burn-rate query unavailable", "error", burnErr)
-			summaryRep.InfraErr(fmt.Errorf("pvc burn-rate PromQL: %w", burnErr))
-			burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus burn-rate unavailable", &summaryRep, nil)
+			sc.Report.InfraErr(fmt.Errorf("pvc burn-rate PromQL: %w", burnErr))
+			burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus burn-rate unavailable", &sc.Report, nil)
 		}
-		bytesRep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)
 		inodeRep.Close(&c.inodeEmitted, pvcLowFreeInodesGauge.DeleteLabelValues)
 		burnRep.Close(&c.burnEmitted, pvcBurnRateGauge.DeleteLabelValues)
-		return summaryRep.Verdict("pvc low free space: ", ", ")
+		return sc.Finish()
 	}
 
 	pvcs, err := c.AllPVCs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("PVC list skipped (403)", "error", err)
-			return c.carryForwardResult(nil)
+			return c.carryForwardResult(sc, nil)
 		}
 		return probefw.Result{Infra: fmt.Errorf("list pvcs: %w", err)}
 	}
@@ -255,39 +256,37 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 
 	if bytesErr != nil {
 		log.V(1).Info("pvc-auto-expand bytes query unavailable", "error", bytesErr)
-		summaryRep.InfraErr(fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
-		bytesRep.CarryLedgerTo(&c.emitted, "prometheus bytes unavailable", &summaryRep, nil)
+		sc.CarryAsInfra("prometheus bytes unavailable", fmt.Errorf("pvc bytes PromQL: %w", bytesErr))
 	} else {
-		c.processBreachSet(ctx, log, now, bytesBreaches, pvcByKey, &c.firstSeen,
-			pvcLowFreeSpaceGauge, &bytesRep, &summaryRep, addCandidate, pvcBreachSpace)
+		c.processBreachSet(ctx, sc, bytesBreaches, pvcByKey, &c.firstSeen,
+			pvcLowFreeSpaceGauge, &sc.Report, &sc.Report, addCandidate, pvcBreachSpace)
 	}
 
 	if effectiveInodeErr != nil {
 		log.V(1).Info("pvc-auto-expand inodes query unavailable", "error", effectiveInodeErr)
-		summaryRep.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", effectiveInodeErr))
-		inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &summaryRep, nil)
+		sc.Report.InfraErr(fmt.Errorf("pvc inodes PromQL: %w", effectiveInodeErr))
+		inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus inodes unavailable", &sc.Report, nil)
 	} else {
-		c.processBreachSet(ctx, log, now, inodeBreaches, pvcByKey, &c.inodeFirstSeen,
-			pvcLowFreeInodesGauge, &inodeRep, &summaryRep, addCandidate, pvcBreachInodes)
+		c.processBreachSet(ctx, sc, inodeBreaches, pvcByKey, &c.inodeFirstSeen,
+			pvcLowFreeInodesGauge, &inodeRep, &sc.Report, addCandidate, pvcBreachInodes)
 	}
 
 	if burnErr != nil {
 		log.V(1).Info("pvc-auto-expand burn-rate query unavailable", "error", burnErr)
-		summaryRep.InfraErr(fmt.Errorf("pvc burn-rate PromQL: %w", burnErr))
-		burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus burn-rate unavailable", &summaryRep, nil)
+		sc.Report.InfraErr(fmt.Errorf("pvc burn-rate PromQL: %w", burnErr))
+		burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus burn-rate unavailable", &sc.Report, nil)
 	} else {
-		c.processBreachSet(ctx, log, now, burnBreaches, pvcByKey, &c.burnFirstSeen,
-			pvcBurnRateGauge, &burnRep, &summaryRep, addCandidate, pvcBreachBurnRate)
+		c.processBreachSet(ctx, sc, burnBreaches, pvcByKey, &c.burnFirstSeen,
+			pvcBurnRateGauge, &burnRep, &sc.Report, addCandidate, pvcBreachBurnRate)
 	}
 
 	if len(expandCandidates) > 0 {
-		c.expandCandidates(ctx, log, expandCandidates, now)
+		c.expandCandidates(ctx, sc, expandCandidates, now)
 	}
 
-	bytesRep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)
 	inodeRep.Close(&c.inodeEmitted, pvcLowFreeInodesGauge.DeleteLabelValues)
 	burnRep.Close(&c.burnEmitted, pvcBurnRateGauge.DeleteLabelValues)
-	return summaryRep.Verdict("pvc low free space: ", ", ")
+	return sc.Finish()
 }
 
 func parsePVCAutoExpandBreaches(samples []promq.Sample, threshold float64) map[string]pvcAutoExpandBreach {
@@ -388,8 +387,7 @@ const (
 
 func (c *pvcAutoExpandCheck) processBreachSet(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	breachMap map[string]pvcAutoExpandBreach,
 	pvcByKey map[string]*corev1.PersistentVolumeClaim,
 	ledger *state.FirstSeenLedger,
@@ -399,6 +397,8 @@ func (c *pvcAutoExpandCheck) processBreachSet(
 	addCandidate func(*corev1.PersistentVolumeClaim),
 	kind pvcBreachKind,
 ) {
+	log := sc.Log
+	now := sc.Now
 	keys := make([]string, 0, len(breachMap))
 	for k := range breachMap {
 		keys = append(keys, k)
@@ -421,13 +421,13 @@ func (c *pvcAutoExpandCheck) processBreachSet(
 		switch kind {
 		case pvcBreachInodes:
 			summaryRep.Find(fmt.Sprintf("%s (inodes_free=%.1f%%)", key, b.freeRatio*100))
-			c.emitLowInodesEvent(ctx, log, pvc, b, now)
+			c.emitLowInodesEvent(ctx, sc, pvc, b, now)
 		case pvcBreachBurnRate:
 			summaryRep.Find(fmt.Sprintf("%s (burn_rate_4h=%.0fB)", key, b.freeRatio))
-			c.emitBurnRateEvent(ctx, log, pvc, b, now)
+			c.emitBurnRateEvent(ctx, sc, pvc, b, now)
 		default:
 			summaryRep.Find(fmt.Sprintf("%s (free=%.1f%%)", key, b.freeRatio*100))
-			c.emitLowFreeEvent(ctx, log, pvc, b, now)
+			c.emitLowFreeEvent(ctx, sc, pvc, b, now)
 		}
 		if c.isAutoExpandEligible(ctx, pvc) {
 			addCandidate(pvc)
@@ -436,18 +436,18 @@ func (c *pvcAutoExpandCheck) processBreachSet(
 	ledger.Prune(func(k string) bool { return liveFirstSeen[k] })
 }
 
-func (c *pvcAutoExpandCheck) carryForwardResult(infraErr error) probefw.Result {
-	var bytesRep, inodeRep, burnRep, summaryRep probefw.SweepReport
+func (c *pvcAutoExpandCheck) carryForwardResult(sc *probefw.SweepContext, infraErr error) probefw.Result {
+	var inodeRep, burnRep probefw.SweepReport
 	if infraErr != nil {
-		summaryRep.InfraErr(infraErr)
+		sc.CarryAsInfra("prometheus/pvc unavailable", infraErr)
+	} else {
+		sc.CarryLedger("prometheus/pvc unavailable")
 	}
-	bytesRep.CarryLedgerTo(&c.emitted, "prometheus/pvc unavailable", &summaryRep, nil)
-	inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus/pvc unavailable", &summaryRep, nil)
-	burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus/pvc unavailable", &summaryRep, nil)
-	bytesRep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)
+	inodeRep.CarryLedgerTo(&c.inodeEmitted, "prometheus/pvc unavailable", &sc.Report, nil)
+	burnRep.CarryLedgerTo(&c.burnEmitted, "prometheus/pvc unavailable", &sc.Report, nil)
 	inodeRep.Close(&c.inodeEmitted, pvcLowFreeInodesGauge.DeleteLabelValues)
 	burnRep.Close(&c.burnEmitted, pvcBurnRateGauge.DeleteLabelValues)
-	return summaryRep.Verdict("pvc low free space: ", ", ")
+	return sc.Finish()
 }
 
 func (c *pvcAutoExpandCheck) isAutoExpandEligible(ctx context.Context, pvc *corev1.PersistentVolumeClaim) bool {
@@ -511,7 +511,7 @@ func pvcIsPostgresWAL(pvc *corev1.PersistentVolumeClaim) bool {
 
 func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pvc *corev1.PersistentVolumeClaim,
 	b pvcAutoExpandBreach,
 	now time.Time,
@@ -523,7 +523,7 @@ func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 	cdKey := "lowspace." + b.ns + "." + b.name
 	note := fmt.Sprintf("PVC %s/%s has %.1f%% free space (<%.0f%%) sustained >=%s",
 		b.ns, b.name, b.freeRatio*100, thresholdPct, pvcAutoExpandMinDuration)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -540,7 +540,7 @@ func (c *pvcAutoExpandCheck) emitLowFreeEvent(
 
 func (c *pvcAutoExpandCheck) emitLowInodesEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pvc *corev1.PersistentVolumeClaim,
 	b pvcAutoExpandBreach,
 	now time.Time,
@@ -548,7 +548,7 @@ func (c *pvcAutoExpandCheck) emitLowInodesEvent(
 	cdKey := "lowinodes." + b.ns + "." + b.name
 	note := fmt.Sprintf("PVC %s/%s has %.1f%% free inodes (<10%%) sustained >=%s",
 		b.ns, b.name, b.freeRatio*100, pvcAutoExpandMinDuration)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -565,7 +565,7 @@ func (c *pvcAutoExpandCheck) emitLowInodesEvent(
 
 func (c *pvcAutoExpandCheck) emitBurnRateEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pvc *corev1.PersistentVolumeClaim,
 	b pvcAutoExpandBreach,
 	now time.Time,
@@ -573,7 +573,7 @@ func (c *pvcAutoExpandCheck) emitBurnRateEvent(
 	cdKey := "burnrate." + b.ns + "." + b.name
 	note := fmt.Sprintf("PVC %s/%s predict_linear 4h projected available bytes < 0 (%.0fB) sustained >=%s",
 		b.ns, b.name, b.freeRatio, pvcAutoExpandMinDuration)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: b.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -590,14 +590,14 @@ func (c *pvcAutoExpandCheck) emitBurnRateEvent(
 
 func (c *pvcAutoExpandCheck) emitPausedEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pvc *corev1.PersistentVolumeClaim,
 	reason string,
 	note string,
 	now time.Time,
 ) {
 	cdKey := "pvc-expand-pause." + reason + "." + pvc.Namespace + "." + pvc.Name
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), cdKey, pvcAutoExpandEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: pvc.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
