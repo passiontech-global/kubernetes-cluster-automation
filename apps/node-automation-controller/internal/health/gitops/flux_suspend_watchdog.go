@@ -44,11 +44,6 @@ const (
 	// CheckNameFluxSuspendWatchdog is the check's kuberhealthy_check label.
 	CheckNameFluxSuspendWatchdog = "flux-suspend-watchdog"
 
-	// Annotation keys kept package-local until Sprint 2B promotes them to
-	// internal/platform/kube/annos.go + testdata/opscontract.json.
-	annoFluxSuspendExemptUntil = "passiontech.dev/suspend-exempt-until"
-	annoFluxAutoResumeAt       = "passiontech.dev/auto-resume-at"
-
 	fluxSuspendWarnAge        = 2 * time.Hour
 	fluxSuspendCritAge        = 24 * time.Hour
 	fluxSuspendResumeCooldown = 15 * time.Minute
@@ -178,7 +173,7 @@ func isGuardedByOwnCircuitBreaker(ctx context.Context, u *unstructured.Unstructu
 }
 
 func isSuspendExempt(ctx context.Context, u *unstructured.Unstructured, now time.Time) bool {
-	raw := strings.TrimSpace(kube.EffectiveAnno(ctx, u, annoFluxSuspendExemptUntil))
+	raw := strings.TrimSpace(kube.EffectiveAnno(ctx, u, kube.AnnoFluxSuspendExemptUntil))
 	if raw == "" {
 		return false
 	}
@@ -198,7 +193,7 @@ func tryAutoResumeGitOps(
 	ns, name string,
 	now time.Time,
 ) bool {
-	raw := strings.TrimSpace(kube.EffectiveAnno(ctx, u, annoFluxAutoResumeAt))
+	raw := strings.TrimSpace(kube.EffectiveAnno(ctx, u, kube.AnnoFluxAutoResumeAt))
 	if raw == "" {
 		return false
 	}
@@ -224,7 +219,7 @@ func tryAutoResumeGitOps(
 	}
 
 	patchBytes, err := kube.MergePatchAnnosWithFields(
-		map[string]any{annoFluxAutoResumeAt: nil},
+		map[string]any{kube.AnnoFluxAutoResumeAt: nil},
 		map[string]any{"spec": map[string]any{"suspend": false}},
 	)
 	if err != nil {
@@ -352,6 +347,6 @@ func escalateForgottenSuspend(ctx context.Context, sc *probefw.SweepContext, kin
 		TargetNamespace:   ns,
 		TargetName:        name,
 		EvidenceSummary:   fmt.Sprintf("%s %s/%s has remained spec.suspend=true for %s (>= %s)", kind, ns, name, age.Round(time.Minute), fluxSuspendCritAge),
-		ManualRunbookHint: fmt.Sprintf("Verify whether %s %s/%s should stay suspended; resume it or annotate %s / %s", kind, ns, name, annoFluxAutoResumeAt, annoFluxSuspendExemptUntil),
+		ManualRunbookHint: fmt.Sprintf("Verify whether %s %s/%s should stay suspended; resume it or annotate %s / %s", kind, ns, name, kube.AnnoFluxAutoResumeAt, kube.AnnoFluxSuspendExemptUntil),
 	})
 }

@@ -735,6 +735,10 @@
     {
       "name": "csi-readonly-volume-guard",
       "group": "health"
+    },
+    {
+      "name": "flux-suspend-watchdog",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -888,7 +892,8 @@
     "fence-readiness-guard",
     "stale-mount-evict-guard",
     "apiserver-audit-pipeline-guard",
-    "csi-readonly-volume-guard"
+    "csi-readonly-volume-guard",
+    "flux-suspend-watchdog"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -901,6 +906,7 @@
     "node_automation_apf_shield_degraded",
     "node_automation_api_object_count",
     "node_automation_api_object_sprawl_count",
+    "node_automation_api_pressure_active",
     "node_automation_apiserver_admission_token_anomaly",
     "node_automation_apiserver_audit_degraded",
     "node_automation_apiserver_cluster_events_total",
@@ -1022,6 +1028,8 @@
     "node_automation_flux_source_git_lock_stale",
     "node_automation_flux_source_lock_actions_total",
     "node_automation_flux_source_reconciles_triggered_total",
+    "node_automation_flux_suspend_auto_resumes_total",
+    "node_automation_flux_suspend_watchdog",
     "node_automation_front_proxy_ca_drift",
     "node_automation_gatekeeper_unhealthy",
     "node_automation_gateway_route_conflict",
@@ -1056,6 +1064,7 @@
     "node_automation_image_pull_ratelimit",
     "node_automation_image_pull_recovery_deletes_total",
     "node_automation_imagepull_missing_secret",
+    "node_automation_imagepull_refresher_triggers_total",
     "node_automation_imagepull_secret_unhealthy",
     "node_automation_inference_pool_degraded",
     "node_automation_ingress_nginx_retirement_detected",
@@ -1165,6 +1174,7 @@
     "node_automation_postgres_wal_archive_unhealthy",
     "node_automation_postgres_xid_pressure",
     "node_automation_preemption_loop_active",
+    "node_automation_probe_shed_total",
     "node_automation_prometheus_cardinality_culprit",
     "node_automation_prometheus_head_series",
     "node_automation_psa_drift_violations",
@@ -1186,6 +1196,7 @@
     "node_automation_rabbitmq_quorum_unhealthy",
     "node_automation_rabbitmq_suspended_heals_total",
     "node_automation_reconcile_errors_total",
+    "node_automation_registry_auth_freeze",
     "node_automation_registry_pull_outage",
     "node_automation_replicated_secret_drift",
     "node_automation_root_ca_drift",
@@ -1605,6 +1616,18 @@
     {
       "key": "AnnoHealState",
       "value": "passiontech.dev/heal-state"
+    },
+    {
+      "key": "AnnoFluxSuspendExemptUntil",
+      "value": "passiontech.dev/suspend-exempt-until"
+    },
+    {
+      "key": "AnnoFluxAutoResumeAt",
+      "value": "passiontech.dev/auto-resume-at"
+    },
+    {
+      "key": "AnnoImagePullRefresherCronJob",
+      "value": "passiontech.dev/refresher-cronjob"
     },
     {
       "key": "TaintKubeletUnresponsive",

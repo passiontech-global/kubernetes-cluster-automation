@@ -182,21 +182,21 @@ func TestFluxSuspendWatchdogExemptionsAndCircuitBreakerSkip(t *testing.T) {
 	// 1. Valid future exempt-until -> skipped.
 	validExempt := withSuspendedCondition(
 		suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "exempt-ok", true, map[string]string{
-			annoFluxSuspendExemptUntil: now.Add(2 * time.Hour).Format(time.RFC3339),
+			kube.AnnoFluxSuspendExemptUntil: now.Add(2 * time.Hour).Format(time.RFC3339),
 		}),
 		now.Add(-5*time.Hour),
 	)
 	// 2. Expired exempt-until -> ignored -> alerts warn.
 	expiredExempt := withSuspendedCondition(
 		suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "exempt-expired", true, map[string]string{
-			annoFluxSuspendExemptUntil: now.Add(-1 * time.Minute).Format(time.RFC3339),
+			kube.AnnoFluxSuspendExemptUntil: now.Add(-1 * time.Minute).Format(time.RFC3339),
 		}),
 		now.Add(-5*time.Hour),
 	)
 	// 3. Invalid exempt-until -> ignored -> alerts warn.
 	invalidExempt := withSuspendedCondition(
 		suspendedGitOpsObj(k8smeta.GVRFluxGitRepository, "GitRepository", "apps", "exempt-invalid", true, map[string]string{
-			annoFluxSuspendExemptUntil: "tomorrow-ish",
+			kube.AnnoFluxSuspendExemptUntil: "tomorrow-ish",
 		}),
 		now.Add(-3*time.Hour),
 	)
@@ -242,7 +242,7 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 	t.Run("before resumeAt does not resume; after resumeAt resumes and clears annotation", func(t *testing.T) {
 		ks := withSuspendedCondition(
 			suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "ttl-ks", true, map[string]string{
-				annoFluxAutoResumeAt: now.Add(30 * time.Minute).Format(time.RFC3339),
+				kube.AnnoFluxAutoResumeAt: now.Add(30 * time.Minute).Format(time.RFC3339),
 			}),
 			now.Add(-3*time.Hour),
 		)
@@ -272,8 +272,8 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 		if susp, _, _ := unstructured.NestedBool(got2.Object, "spec", "suspend"); susp {
 			t.Fatal("expected spec.suspend=false after auto-resume")
 		}
-		if _, exists := got2.GetAnnotations()[annoFluxAutoResumeAt]; exists {
-			t.Fatalf("expected %s annotation cleared after auto-resume, got %v", annoFluxAutoResumeAt, got2.GetAnnotations())
+		if _, exists := got2.GetAnnotations()[kube.AnnoFluxAutoResumeAt]; exists {
+			t.Fatalf("expected %s annotation cleared after auto-resume, got %v", kube.AnnoFluxAutoResumeAt, got2.GetAnnotations())
 		}
 		if m := probetest.FindMetric(t, "node_automation_flux_suspend_auto_resumes_total",
 			map[string]string{"kind": "Kustomization", "namespace": "apps"}); m == nil || m.GetCounter().GetValue() < 1 {
@@ -284,14 +284,14 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 	t.Run("dry-run and self-heal=false suppress auto-resume", func(t *testing.T) {
 		ksDry := withSuspendedCondition(
 			suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "dry-ks", true, map[string]string{
-				annoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+				kube.AnnoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
 			}),
 			now.Add(-3*time.Hour),
 		)
 		ksOptOut := withSuspendedCondition(
 			suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "optout-ks", true, map[string]string{
-				annoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
-				kube.AnnoSelfHeal:    heal.SelfHealModeDisabled,
+				kube.AnnoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+				kube.AnnoSelfHeal:         heal.SelfHealModeDisabled,
 			}),
 			now.Add(-3*time.Hour),
 		)
@@ -330,7 +330,7 @@ func TestFluxSuspendWatchdogAutoResumeTTLAndGates(t *testing.T) {
 	t.Run("partition guard and cluster-wide maintenance mutex block auto-resume", func(t *testing.T) {
 		ks := withSuspendedCondition(
 			suspendedGitOpsObj(k8smeta.GVRFluxKustomization, "Kustomization", "apps", "gated-ks", true, map[string]string{
-				annoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+				kube.AnnoFluxAutoResumeAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
 			}),
 			now.Add(-3*time.Hour),
 		)

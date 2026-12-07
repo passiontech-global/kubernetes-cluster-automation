@@ -295,6 +295,18 @@ const (
 	// AnnoHealState stores the compact JSON snapshot of heal.Budget and
 	// heal.TargetBreaker on the dedicated sibling heal-state Lease.
 	AnnoHealState = "passiontech.dev/heal-state"
+	// AnnoFluxSuspendExemptUntil records an RFC3339 timestamp until which
+	// a suspended Flux/ArgoCD GitOps resource is exempted from
+	// flux-suspend-watchdog findings.
+	AnnoFluxSuspendExemptUntil = "passiontech.dev/suspend-exempt-until"
+	// AnnoFluxAutoResumeAt records an explicit RFC3339 TTL timestamp after
+	// which flux-suspend-watchdog clears spec.suspend=false and removes the
+	// annotation.
+	AnnoFluxAutoResumeAt = "passiontech.dev/auto-resume-at"
+	// AnnoImagePullRefresherCronJob references "<ns>/<name>" of the CronJob
+	// that imagepull-secret-auditor instantiates as a one-shot Job when the
+	// annotated pull Secret expires or fails live auth.
+	AnnoImagePullRefresherCronJob = "passiontech.dev/refresher-cronjob"
 )
 
 // ---------------------------------------------------------------------------

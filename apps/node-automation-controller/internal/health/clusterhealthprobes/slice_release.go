@@ -90,4 +90,5 @@ var checkSliceConsumers = map[string][]probefw.SweepSliceKind{
 	"k0smotron-hcp-guardian":             {probefw.SliceUnstructReads},
 	"fence-readiness-guard":              {probefw.SliceUnstructReads},
 	"cilium-datapath-map-guard":          {probefw.SliceUnstructReads},
+	"flux-suspend-watchdog":              {probefw.SliceUnstructReads},
 }

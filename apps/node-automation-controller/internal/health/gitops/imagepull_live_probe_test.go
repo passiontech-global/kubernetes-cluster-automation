@@ -320,7 +320,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 	t.Run("triggers one-shot Job on expired JWT and enforces 30m cooldown", func(t *testing.T) {
 		sec := dockerSecret("apps", "regcred", dockerDocWithAuth(jwtFor(now.Add(-time.Hour))))
 		sec.Annotations = map[string]string{
-			annoImagePullRefresherCronJob: "ops/ecr-token-refresh",
+			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "regcred"), sec, cj)
@@ -367,7 +367,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 	t.Run("dry-run suppresses refresher Job creation", func(t *testing.T) {
 		sec := dockerSecret("apps", "web-cred", dockerDocWithAuth(jwtFor(now.Add(24*time.Hour))))
 		sec.Annotations = map[string]string{
-			annoImagePullRefresherCronJob: "ops/ecr-token-refresh",
+			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "web-cred"), sec, cj)
@@ -388,7 +388,7 @@ func TestImagePullRefresherCronJobTrigger(t *testing.T) {
 		t.Setenv(envImagePullLiveProbeEnabled, "true")
 		sec := dockerSecret("apps", "opaque-cred", `{"auths":{"registry.example.com":{"auth":"dXNlcjpwYXNz"}}}`)
 		sec.Annotations = map[string]string{
-			annoImagePullRefresherCronJob: "ops/ecr-token-refresh",
+			kube.AnnoImagePullRefresherCronJob: "ops/ecr-token-refresh",
 		}
 		cj := makeCronJob("ops", "ecr-token-refresh", false)
 		cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "opaque-cred"), sec, cj)

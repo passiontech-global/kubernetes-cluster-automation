@@ -256,4 +256,7 @@ var healthRows = []shared.Module{
 	// execution ordering stays byte-identical.
 	{Name: "apiserver-audit-pipeline-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_AUDIT_PIPELINE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerAuditPipelineGuard, New: apiserver.NewAPIServerAuditPipelineGuardCheck}},
 	{Name: "csi-readonly-volume-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CSI_READONLY_VOLUME_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameCSIReadonlyVolumeGuard, New: pvc.NewCSIReadonlyVolumeGuardCheck}},
+	// Sprint 2 P05 standalone check — appended at end so existing check
+	// execution ordering stays byte-identical.
+	{Name: "flux-suspend-watchdog", Group: groupHealth, GateEnv: "NODE_AUTOMATION_FLUX_SUSPEND_WATCHDOG_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameFluxSuspendWatchdog, New: gitops.NewFluxSuspendWatchdog}},
 }

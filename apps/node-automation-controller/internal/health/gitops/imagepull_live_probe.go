@@ -39,7 +39,6 @@ import (
 const (
 	envImagePullLiveProbeEnabled        = "NODE_AUTOMATION_IMAGEPULL_LIVE_PROBE_ENABLED"
 	envImagePullProbeAllowPrivateHosts  = "NODE_AUTOMATION_IMAGEPULL_PROBE_ALLOW_PRIVATE_HOSTS"
-	annoImagePullRefresherCronJob       = "passiontech.dev/refresher-cronjob" // promote to annos.go in Sprint 2B
 	imagePullLiveProbeTimeout           = 5 * time.Second
 	imagePullLiveProbeCooldown          = 30 * time.Minute
 	imagePullRefresherCooldown          = 30 * time.Minute
@@ -584,7 +583,7 @@ func (p *imagePullSecretAuditorCheck) maybeTriggerRefresherCronJob(
 	if sec == nil || !hasRefresherTriggerReason(reasons) {
 		return
 	}
-	rawAnno := strings.TrimSpace(kube.EffectiveAnno(ctx, sec, annoImagePullRefresherCronJob))
+	rawAnno := strings.TrimSpace(kube.EffectiveAnno(ctx, sec, kube.AnnoImagePullRefresherCronJob))
 	if rawAnno == "" {
 		return
 	}

@@ -195,6 +195,7 @@ var (
 		"etcd_server_quota_backend_bytes":             true,
 		"etcd_disk_wal_fsync_duration_seconds_bucket": true,
 		"etcd_server_leader_changes_seen_total":       true,
+		"etcd_server_has_leader":                      true,
 		"etcd_server_is_learner":                      true,
 		"etcd_server_has_alarm":                       true,
 	}
