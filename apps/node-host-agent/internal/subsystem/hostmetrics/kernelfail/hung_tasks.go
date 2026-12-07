@@ -46,6 +46,8 @@ func (r *Runner) updateHungTasks(ctx context.Context) {
 		if !r.hungTasks.escalated {
 			r.hungTasks.escalated = true
 			r.captureAndEscalateHungTasks(ctx, "")
+		} else {
+			_, _, _ = r.persistHungTaskWchanMeta()
 		}
 		return
 	}
@@ -54,15 +56,37 @@ func (r *Runner) updateHungTasks(ctx context.Context) {
 	}
 }
 
+func (r *Runner) classifyDStateTasks() (procfs.DStateWchanReport, string, error) {
+	pfs := r.procFS()
+	pids, err := pfs.PIDs()
+	if err != nil {
+		return procfs.DStateWchanReport{}, procfs.WchanClassKernelOther, err
+	}
+	sort.Ints(pids)
+	rep := pfs.ClassifyDStateWchan(pids)
+	wchanClass := rep.DominantClass
+	if wchanClass == "" {
+		wchanClass = procfs.WchanClassKernelOther
+	}
+	return rep, wchanClass, nil
+}
+
+func (r *Runner) persistHungTaskWchanMeta() (procfs.DStateWchanReport, string, error) {
+	rep, wchanClass, err := r.classifyDStateTasks()
+	if r.deps.Store != nil && r.deps.Store.Exists(latchdefs.LatchDStateStorm) {
+		if len(rep.Tasks) > 0 || r.deps.Store.LatchMeta(latchdefs.LatchDStateStorm) == "" {
+			r.deps.Store.SetLatchMeta(latchdefs.LatchDStateStorm, "wchan_class="+wchanClass)
+		}
+	}
+	return rep, wchanClass, err
+}
+
 func (r *Runner) captureAndEscalateHungTasks(ctx context.Context, kmsgEvidence string) {
+	rep, wchanClass, pidErr := r.persistHungTaskWchanMeta()
 	if r.deps.Escalate == nil || !r.deps.Escalate.Enabled() {
 		return
 	}
 	pfs := r.procFS()
-	var (
-		rep        procfs.DStateWchanReport
-		wchanClass = procfs.WchanClassKernelOther
-	)
 	now := time.Now()
 	if r.deps.Clock != nil {
 		now = r.deps.Clock.Now()
@@ -72,15 +96,9 @@ func (r *Runner) captureAndEscalateHungTasks(ctx context.Context, kmsgEvidence s
 			if kmsgEvidence != "" {
 				fb.AddSnippet("kmsg", escalate.RedactMultiline(logx.TruncateUTF8(kmsgEvidence, 1024)))
 			}
-			pids, err := pfs.PIDs()
-			if err != nil {
-				fb.AddSnippet("proc-error", escalate.RedactMultiline(err.Error()))
+			if pidErr != nil {
+				fb.AddSnippet("proc-error", escalate.RedactMultiline(pidErr.Error()))
 				return
-			}
-			sort.Ints(pids)
-			rep = pfs.ClassifyDStateWchan(pids)
-			if rep.DominantClass != "" {
-				wchanClass = rep.DominantClass
 			}
 			limit := len(rep.Tasks)
 			if limit > hungTaskMaxPIDs {

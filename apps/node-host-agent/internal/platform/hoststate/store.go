@@ -112,12 +112,12 @@ type sharedState struct {
 	// and budgets keep working in-RAM until the disk recovers;
 	// a successful disk write clears the entry so a stale RAM
 	// value can never shadow newer disk state.
-	ramEpochs map[string]int64
-	// rebootNonces is the in-RAM mirror of executed reboot request
-	// nonces so ENOSPC/EROFS cannot permit duplicate nonce execution
-	// within the same process.
+	ramEpochs    map[string]int64
+	ramMeta      map[string]string
 	rebootNonces map[string]bool
 }
+
+const latchMetaPrefix = "latch-meta-"
 
 // New returns a Store for dir/logFile. now and log may be nil. The
 // Store carries its OWN private sync core — cross-subsystem sharing
@@ -204,6 +204,88 @@ func (s *Store) Path(name string) string {
 		return ""
 	}
 	return filepath.Join(s.Dir, latchdefs.LatchFilePrefix+name)
+}
+
+// MetaPath returns Dir/latch-meta-<name> — the non-state-* metadata file
+// path paired with state-<name>.
+func (s *Store) MetaPath(name string) string {
+	if s == nil {
+		return ""
+	}
+	return filepath.Join(s.Dir, latchMetaPrefix+name)
+}
+
+// SetLatchMeta persists optional latch metadata (such as wchan_class=...)
+// alongside state-<name> in a non-state-* sidecar file (with RAM fallback on
+// disk write failure) so nodereporter can include it in NodeCondition.Message.
+func (s *Store) SetLatchMeta(name, meta string) {
+	if s == nil || s.shared == nil || name == "" {
+		return
+	}
+	meta = strings.TrimSpace(meta)
+	p := s.MetaPath(name)
+	key := filepath.Clean(p)
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if meta == "" {
+		if s.Dir != "" {
+			_ = os.Remove(p)
+		}
+		s.shared.ramMu.Lock()
+		delete(s.shared.ramMeta, key)
+		s.shared.ramMu.Unlock()
+		return
+	}
+	if s.Dir == "" {
+		s.shared.ramMu.Lock()
+		if s.shared.ramMeta == nil {
+			s.shared.ramMeta = map[string]string{}
+		}
+		s.shared.ramMeta[key] = meta
+		s.shared.ramMu.Unlock()
+		return
+	}
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		s.shared.ramMu.Lock()
+		if s.shared.ramMeta == nil {
+			s.shared.ramMeta = map[string]string{}
+		}
+		s.shared.ramMeta[key] = meta
+		s.shared.ramMu.Unlock()
+		return
+	}
+	if err := fsx.WriteFileAtomic(p, meta+"\n"); err != nil {
+		s.shared.ramMu.Lock()
+		if s.shared.ramMeta == nil {
+			s.shared.ramMeta = map[string]string{}
+		}
+		s.shared.ramMeta[key] = meta
+		s.shared.ramMu.Unlock()
+		return
+	}
+	s.shared.ramMu.Lock()
+	delete(s.shared.ramMeta, key)
+	s.shared.ramMu.Unlock()
+}
+
+// LatchMeta reads the persisted metadata paired with state-<name>, returning
+// "" when absent.
+func (s *Store) LatchMeta(name string) string {
+	if s == nil || s.shared == nil || name == "" {
+		return ""
+	}
+	p := s.MetaPath(name)
+	if s.Dir != "" {
+		if data, err := os.ReadFile(p); err == nil {
+			if m := strings.TrimSpace(strings.ToValidUTF8(string(data), "")); m != "" {
+				return m
+			}
+		}
+	}
+	s.shared.ramMu.RLock()
+	m := s.shared.ramMeta[filepath.Clean(p)]
+	s.shared.ramMu.RUnlock()
+	return m
 }
 
 // Exists reports whether state-<name> is present (e.g. the
@@ -367,6 +449,14 @@ func (s *Store) Exit(name string, cleanup func()) bool {
 // exitLocked removes the state-<name> latch file — the caller HOLDS
 // s.shared.mu. true only when the file existed and was removed.
 func (s *Store) exitLocked(name string) bool {
+	mp := s.MetaPath(name)
+	if s.Dir != "" {
+		_ = os.Remove(mp)
+	}
+	s.shared.ramMu.Lock()
+	delete(s.shared.ramMeta, filepath.Clean(mp))
+	s.shared.ramMu.Unlock()
+
 	p := s.Path(name)
 	if _, err := os.Lstat(p); err != nil {
 		// RAM-only latch (ENOSPC/EROFS write): clear the fallback

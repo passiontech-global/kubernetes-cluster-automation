@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -163,6 +164,23 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("RCH-07: d-state-storm includes persisted wchan_class metadata in KernelHungTasks message", func(t *testing.T) {
+		e := fixture(t)
+		if err := os.WriteFile(filepath.Join(e.dir, "state-d-state-storm"),
+			[]byte("1700000009\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.r.state.(*hoststate.Store).SetLatchMeta("d-state-storm", "wchan_class=remote_storage")
+		got := condEvalFor(t, e.r, "KernelHungTasks")
+		if got.status != corev1.ConditionTrue || got.reason != "KernelHungTasksDetected" {
+			t.Fatalf("KernelHungTasks=%v/%s want True/KernelHungTasksDetected", got.status, got.reason)
+		}
+		wantMsg := "watchdog state d-state-storm active since 1700000009 (wchan_class=remote_storage)"
+		if got.message != wantMsg {
+			t.Fatalf("message=%q want %q", got.message, wantMsg)
+		}
+	})
 }
 
 // TestCiliumLatchConditions covers the newest tail entries: the

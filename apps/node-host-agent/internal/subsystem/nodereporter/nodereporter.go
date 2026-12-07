@@ -67,6 +67,7 @@ type stateStore interface {
 	ReconcileBoot(currentBootID string) hoststate.BootReconcileResult
 	IsRebootPending(currentBootID string) bool
 	ClearRebootPending()
+	LatchMeta(name string) string
 }
 
 var _ stateStore = (*hoststate.Store)(nil)

@@ -100,6 +100,7 @@ func (c *DstateCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	if wchanClass == "" {
 		wchanClass = procfs.WchanClassKernelOther
 	}
+	c.d.State.SetLatchMeta(latchdefs.LatchDStateStorm, "wchan_class="+wchanClass)
 	if c.d.State.EnterFresh(latchdefs.LatchDStateStorm,
 		fmt.Sprintf("count=%d runtime=%d wchan_class=%s", total, runtime, wchanClass)) {
 		// NPD contract: nodereporter maps this line to the

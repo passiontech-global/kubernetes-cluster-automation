@@ -1130,6 +1130,8 @@ func (f *fakeRAMStateStore) IsRebootPending(string) bool { return false }
 
 func (f *fakeRAMStateStore) ClearRebootPending() {}
 
+func (f *fakeRAMStateStore) LatchMeta(string) string { return "" }
+
 func TestRAMEpochsLatchSetsAndClearsCondition(t *testing.T) {
 	e := fixture(t)
 	ram := &fakeRAMStateStore{

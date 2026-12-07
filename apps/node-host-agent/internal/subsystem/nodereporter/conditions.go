@@ -424,6 +424,9 @@ func (r *Reporter) evalConditions() []condEval {
 			res.reason = d.problemReason
 			// check-watchdog-state.sh echo verbatim.
 			res.message = fmt.Sprintf("watchdog state %s active since %s", key, since)
+			if meta := r.latchMeta(key); meta != "" {
+				res.message += " (" + meta + ")"
+			}
 		}
 		out = append(out, res)
 	}
@@ -487,6 +490,23 @@ func (r *Reporter) firstLatchIdx(present map[string]bool,
 		}
 	}
 	return "", "", false
+}
+
+func (r *Reporter) latchMeta(key string) string {
+	if key == "" {
+		return ""
+	}
+	if r.state != nil {
+		return r.state.LatchMeta(key)
+	}
+	if r.cfg.WatchdogStateDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(r.cfg.WatchdogStateDir, "latch-meta-"+key))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(string(data), ""))
 }
 
 func (r *Reporter) latchPath(key string) string {

@@ -106,4 +106,36 @@ func TestKernelHungTasksCapturesTop5DStateAndWchanClass(t *testing.T) {
 	if got := p.Forensics.Snippets["pid-101-worker-101"]; !strings.Contains(got, "nfs_wait_on_request") {
 		t.Fatalf("unexpected snippet pid-101-worker-101: %q", got)
 	}
+	if meta := f.r.deps.Store.LatchMeta(latchdefs.LatchDStateStorm); meta != "wchan_class=remote_storage" {
+		t.Fatalf("LatchMeta = %q, want wchan_class=remote_storage", meta)
+	}
+}
+
+func TestKernelHungTasksPersistsWchanClassWithoutEscalateAndClearsOnExit(t *testing.T) {
+	f := kfixture(t)
+	procRoot := t.TempDir()
+	f.r.deps.ProcRoot = procRoot
+	f.r.deps.Escalate = nil
+
+	dir := filepath.Join(procRoot, "201")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte("201 (worker) D 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "wchan"), []byte("rpc_wait_bit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f.r.deps.Store.Enter(latchdefs.LatchDStateStorm, "")
+	f.r.updateHungTasks(context.Background())
+
+	if meta := f.r.deps.Store.LatchMeta(latchdefs.LatchDStateStorm); meta != "wchan_class=remote_storage" {
+		t.Fatalf("LatchMeta without Escalate = %q, want wchan_class=remote_storage", meta)
+	}
+	f.r.deps.Store.Exit(latchdefs.LatchDStateStorm, nil)
+	if meta := f.r.deps.Store.LatchMeta(latchdefs.LatchDStateStorm); meta != "" {
+		t.Fatalf("LatchMeta after Exit = %q, want empty", meta)
+	}
 }
