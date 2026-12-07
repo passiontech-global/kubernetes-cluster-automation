@@ -56,9 +56,12 @@ func connectVirtualizor(ctx context.Context, opts map[string]string) (fencing.Se
 	if err != nil {
 		return nil, err
 	}
-	if err := client.CheckAuth(ctx); err != nil {
-		_ = client.Close()
-		return nil, err
+	act := strings.ToLower(strings.TrimSpace(opts["action"]))
+	if act == "" || act == "monitor" {
+		if err := client.CheckAuth(ctx); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
 	}
 	return &virtualizorSession{
 		client:  client,

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/fence-agents/internal/fencing"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fenceprobe"
@@ -47,9 +48,12 @@ func connectDatahub(ctx context.Context, opts map[string]string) (fencing.Sessio
 	if err != nil {
 		return nil, err
 	}
-	if err := client.CheckAuth(ctx); err != nil {
-		_ = client.Close()
-		return nil, err
+	act := strings.ToLower(strings.TrimSpace(opts["action"]))
+	if act == "" || act == "monitor" {
+		if err := client.CheckAuth(ctx); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
 	}
 	return &datahubSession{client: client, token: token}, nil
 }

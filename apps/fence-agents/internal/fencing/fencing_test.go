@@ -306,3 +306,80 @@ func TestPowerUnknownStatusFailsClosedAndWaitAndPollRetries(t *testing.T) {
 		t.Fatalf("expected ExitError with last=unknown on timeout, got code=%d err=%q", code, errBuf.String())
 	}
 }
+
+type failingReader struct {
+	prefix string
+	sent   bool
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.prefix)
+		return n, nil
+	}
+	return 0, context.Canceled
+}
+
+type slowThenOffSession struct {
+	fakeSession
+	delay  time.Duration
+	states []PowerState
+	calls  int
+}
+
+func (s *slowThenOffSession) GetPowerStatus(ctx context.Context, _ string) (PowerState, error) {
+	if s.delay > 0 && s.calls == 0 {
+		time.Sleep(s.delay)
+	}
+	idx := s.calls
+	if idx >= len(s.states) {
+		idx = len(s.states) - 1
+	}
+	s.calls++
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.states[idx], nil
+}
+
+func TestRegressionFA1AndFA2(t *testing.T) {
+	// FA-1: --power-timeout=0 performs one bounded poll instead of failing immediately.
+	zeroTimeoutSess := &fakeSession{state: PowerOff}
+	var out, errBuf bytes.Buffer
+	code := Run(t.Context(), testSpec(zeroTimeoutSess), []string{
+		"--api-key=k", "--plug=n1", "-o", "off",
+		"--power-wait=0", "--power-timeout=0", "--shell-timeout=2",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitOK || zeroTimeoutSess.statusCalls != 1 {
+		t.Fatalf("FA-1 power-timeout=0 got code=%d calls=%d err=%q", code, zeroTimeoutSess.statusCalls, errBuf.String())
+	}
+
+	// FA-1: when first poll leaves <1s (>250ms), waitAndPoll runs one final poll before deadline.
+	finalPollSess := &slowThenOffSession{
+		fakeSession: fakeSession{state: PowerOn},
+		delay:       400 * time.Millisecond,
+		states:      []PowerState{PowerOn, PowerOff},
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run(t.Context(), testSpec(finalPollSess), []string{
+		"--api-key=k", "--plug=n1", "-o", "off",
+		"--power-wait=0", "--power-timeout=1.1",
+	}, "v1.0.0", nil, &out, &errBuf)
+	if code != ExitOK || finalPollSess.calls != 2 {
+		t.Fatalf("FA-1 final <1s poll got code=%d calls=%d err=%q", code, finalPollSess.calls, errBuf.String())
+	}
+
+	// FA-2: ParseStdin propagates scanner errors (e.g. read error or >64KiB line).
+	if _, err := ParseStdin(&failingReader{prefix: "api_key=k\n"}); err == nil {
+		t.Fatal("FA-2 expected ParseStdin error on failing reader")
+	}
+	oversize := "api_key=" + strings.Repeat("x", 70*1024) + "\naction=off\n"
+	out.Reset()
+	errBuf.Reset()
+	code = Run(t.Context(), testSpec(&fakeSession{state: PowerOn}), nil, "v1.0.0", strings.NewReader(oversize), &out, &errBuf)
+	if code != ExitError {
+		t.Fatalf("FA-2 expected ExitError on oversized stdin line, got code=%d", code)
+	}
+}
