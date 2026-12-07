@@ -291,27 +291,17 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 		}
 	}
 
-	// Volume pressure: the data volume a postgres pod mounts above
-	// 60% is the pg_wal runaway we CAN see without exec — the WAL dir
-	// lives on that volume and no other signal reaches inside it.
+	// Volume pressure: dedicated PVCs above 60% fire directly, while
+	// hostpath-backed PVCs (openebs-hostpath / local-path) report the
+	// shared host rootfs via kubelet_volume_stats_* and therefore require
+	// corroborating WAL backlog or archiver/slot failure evidence.
 	volRes := sw.At(2)
 	if volRes.Err != nil {
 		s.log.Info("WARN: volume stats query failed — volume evidence incomplete",
 			"error", volRes.Err)
 		s.promVolumeDegraded = true
 	} else {
-		for _, series := range volRes.Samples {
-			ns := series.Namespace()
-			pvc := series.Label("persistentvolumeclaim")
-			// The finding's entity is the CLUSTER, not the PVC —
-			// the gauge series are per operator cluster, and the
-			// claim name is an implementation detail of the
-			// operator's volume layout (heal-budget: emitting the PVC name
-			// produced series that match no alert label set).
-			if cluster := s.pgPVCs[ns+"/"+pvc]; cluster != "" {
-				s.emit(ns, cluster, "wal_volume_pressure")
-			}
-		}
+		s.processPromVolumePressure(ctx, volRes)
 	}
 
 	s.processPromXIDWraparound(ctx, sw.At(3))
@@ -455,4 +445,144 @@ func (s *walGuardSweep) processPromIdleInTransaction(ctx context.Context, res pr
 			Now:               s.now,
 		})
 	}
+}
+
+var hostpathStorageClassNames = map[string]bool{
+	"openebs-hostpath": true,
+	"local-path":       true,
+}
+
+func (s *walGuardSweep) processPromVolumePressure(ctx context.Context, volRes probefw.PromQueryResult) {
+	type volHit struct {
+		ns, pvc, cluster string
+	}
+	var hits []volHit
+	for _, series := range volRes.Samples {
+		ns := series.Namespace()
+		pvc := series.Label("persistentvolumeclaim")
+		if cluster := s.pgPVCs[ns+"/"+pvc]; cluster != "" {
+			hits = append(hits, volHit{ns: ns, pvc: pvc, cluster: cluster})
+		}
+	}
+	if len(hits) == 0 {
+		return
+	}
+
+	var (
+		pvcByKey          map[string]*corev1.PersistentVolumeClaim
+		scProvisioners    map[string]string
+		walBacklogLookup  map[string]bool
+		walBacklogQueried bool
+		walBacklogErr     bool
+	)
+
+	if pvcs, err := s.p.AllPVCs(ctx); err == nil {
+		pvcByKey = make(map[string]*corev1.PersistentVolumeClaim, len(pvcs))
+		needSC := false
+		for i := range pvcs {
+			key := pvcs[i].Namespace + "/" + pvcs[i].Name
+			pvcByKey[key] = &pvcs[i]
+			if scName := pvcStorageClassName(&pvcs[i]); scName != "" && !hostpathStorageClassNames[scName] {
+				needSC = true
+			}
+		}
+		if needSC {
+			if scs, scErr := s.p.AllStorageClasses(ctx); scErr == nil {
+				scProvisioners = make(map[string]string, len(scs))
+				for i := range scs {
+					scProvisioners[scs[i].Name] = scs[i].Provisioner
+				}
+			}
+		}
+	} else if !apierrors.IsForbidden(err) {
+		s.log.V(1).Info("postgres volume pressure: list pvcs skipped", "error", err)
+	}
+
+	isHostpath := func(ns, pvcName string) bool {
+		pvc := pvcByKey[ns+"/"+pvcName]
+		if pvc == nil {
+			return false
+		}
+		return isHostpathStorageClass(pvcStorageClassName(pvc), scProvisioners)
+	}
+
+	for _, h := range hits {
+		if isHostpath(h.ns, h.pvc) {
+			if !s.hasWALFindingForCluster(h.ns, h.cluster) {
+				if !walBacklogQueried {
+					walBacklogQueried = true
+					walBacklogLookup, walBacklogErr = s.queryWALReadyBacklog(ctx)
+				}
+				if walBacklogErr {
+					s.promVolumeDegraded = true
+					continue
+				}
+				if !walBacklogLookup[h.ns+"/"+h.cluster] {
+					if s.promSlotDegraded {
+						s.promVolumeDegraded = true
+					}
+					s.log.V(1).Info("skip wal_volume_pressure on healthy hostpath PVC",
+						"namespace", h.ns, "cluster", h.cluster, "pvc", h.pvc)
+					continue
+				}
+			}
+		}
+		// The finding's entity is the CLUSTER, not the PVC —
+		// the gauge series are per operator cluster, and the
+		// claim name is an implementation detail of the
+		// operator's volume layout.
+		s.emit(h.ns, h.cluster, "wal_volume_pressure")
+	}
+}
+
+func (s *walGuardSweep) hasWALFindingForCluster(ns, cluster string) bool {
+	prefix := ns + "/" + cluster + "/"
+	for k := range s.findings {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *walGuardSweep) queryWALReadyBacklog(ctx context.Context) (map[string]bool, bool) {
+	const walReadyQuery = `(cnpg_collector_pg_wal_archive_status{value="ready"} > 0) or (pg_wal_archive_status{value="ready"} > 0)`
+	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "pg_wal_ready", Query: walReadyQuery, Optional: true},
+		},
+	})
+	if sw.Skipped() || sw.Err != nil || sw.At(0).Err != nil {
+		return nil, true
+	}
+	out := map[string]bool{}
+	for _, sample := range sw.At(0).Samples {
+		ns := sample.Namespace()
+		cluster := resolvePromPostgresCluster(ns, sample, s.podCluster)
+		out[ns+"/"+cluster] = true
+	}
+	return out, false
+}
+
+func pvcStorageClassName(pvc *corev1.PersistentVolumeClaim) string {
+	if pvc == nil {
+		return ""
+	}
+	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+		return *pvc.Spec.StorageClassName
+	}
+	return pvc.Annotations[corev1.BetaStorageClassAnnotation]
+}
+
+func isHostpathStorageClass(scName string, provisioners map[string]string) bool {
+	if hostpathStorageClassNames[scName] {
+		return true
+	}
+	prov := provisioners[scName]
+	if prov == "" {
+		return false
+	}
+	return prov == "openebs.io/local" ||
+		prov == "rancher.io/local-path" ||
+		strings.Contains(strings.ToLower(prov), "hostpath")
 }

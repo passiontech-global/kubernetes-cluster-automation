@@ -404,6 +404,8 @@ func scaleMarksForTarget(cfg Config, curTotal, target uint64) Config {
 	cfg.TurboLowMark = scaleMark(cfg.TurboLowMark, target, curTotal)
 	cfg.GoPathHighMark = scaleMark(cfg.GoPathHighMark, target, curTotal)
 	cfg.GoPathLowMark = scaleMark(cfg.GoPathLowMark, target, curTotal)
+	cfg.BunHighMark = scaleMark(cfg.BunHighMark, target, curTotal)
+	cfg.BunLowMark = scaleMark(cfg.BunLowMark, target, curTotal)
 	cfg.NodeDepsHighMark = scaleMark(cfg.NodeDepsHighMark, target, curTotal)
 	cfg.NodeDepsLowMark = scaleMark(cfg.NodeDepsLowMark, target, curTotal)
 	cfg.NodeDepsManifestsHighMark = scaleMark(cfg.NodeDepsManifestsHighMark, target, curTotal)
@@ -428,6 +430,8 @@ func prPartitionLimits(cfg Config) Config {
 	cfg.TurboLowMark = halfMark(cfg.TurboLowMark)
 	cfg.GoPathHighMark = halfMark(cfg.GoPathHighMark)
 	cfg.GoPathLowMark = halfMark(cfg.GoPathLowMark)
+	cfg.BunHighMark = halfMark(cfg.BunHighMark)
+	cfg.BunLowMark = halfMark(cfg.BunLowMark)
 	cfg.NodeDepsHighMark = halfMark(cfg.NodeDepsHighMark)
 	cfg.NodeDepsLowMark = halfMark(cfg.NodeDepsLowMark)
 	cfg.NodeDepsManifestsHighMark = halfMark(cfg.NodeDepsManifestsHighMark)
@@ -533,9 +537,15 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 	}
 	p.reclaimSlab()
 
-	// Scanner/tool/package caches: 15d files + empty dirs.
+	// Scanner/tool/package caches: 15d files + empty dirs (bun uses its
+	// dedicated LRU + companion-symlink pruner with a 5->3 GiB cap).
+	sz, ok = p.pruneBunRoot(ctx, root, eff, log)
+	record("bun", sz, ok)
+	if stepHeartbeat(ctx) {
+		return 0, nil
+	}
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
-		"uv", "pip", "bin", "py-tools", "bun", "uv-tools",
+		"uv", "pip", "bin", "py-tools", "uv-tools",
 		"npm", "pnpm", "cargo"} {
 		if stepHeartbeat(ctx) {
 			return 0, nil
@@ -883,6 +893,7 @@ func applyPressureLimits(eff Config, crit bool) Config {
 	ages := []*time.Duration{
 		&eff.GoBuildMaxAge, &eff.ArtifactMaxAge, &eff.StaleMaxAge,
 		&eff.GraphMaxAge, &eff.ToolMaxAge, &eff.GoPathMaxAge,
+		&eff.BunMaxAge, &eff.BunGraceAge,
 		&eff.NodeDepsDirMaxAge, &eff.NodeDepsLockAge,
 	}
 	for _, d := range ages {
@@ -917,6 +928,7 @@ func applyPressureLimits(eff Config, crit bool) Config {
 	eff.BuildHighMark = eff.BuildLowMark
 	eff.TurboHighMark = eff.TurboLowMark
 	eff.GoPathHighMark = eff.GoPathLowMark
+	eff.BunHighMark = eff.BunLowMark
 	eff.NodeDepsHighMark = eff.NodeDepsLowMark
 	eff.NodeDepsManifestsHighMark = eff.NodeDepsManifestsLowMark
 	eff.NodeDepsOverlaysHighMark = eff.NodeDepsOverlaysLowMark
