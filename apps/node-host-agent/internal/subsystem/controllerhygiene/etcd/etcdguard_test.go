@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -125,7 +126,7 @@ func (e *env) wireEtcdGuard(t *testing.T, g *etcdGuardFake) {
 	t.Helper()
 	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 	e.H.Cfg.EtcdBackupDir = filepath.Join(filepath.Dir(e.State), "etcd-backups")
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cfg.EtcdctlFn = g.ctl
 	e.H.Cfg.EtcdMetricsFn = func(context.Context, string) (string, error) {
 		return "", nil
@@ -229,8 +230,9 @@ func TestEtcdGuardNospaceTriggers(t *testing.T) {
 	}
 	e.wireEtcdGuard(t, g)
 	e.H.Cycle(context.Background())
-	// The alarm alone triggers even below the size threshold.
-	if g.purges != 1 || len(g.rescues) != 1 {
+	// Under NOSPACE (C-01), EtcdRescueFn runs first to disarm NOSPACE,
+	// then EvpurgeRunFn, then a follow-up online rescue (2 rescues total).
+	if g.purges != 1 || len(g.rescues) != 2 {
 		t.Fatalf("nospace alarm did not trigger: purges=%d rescues=%d",
 			g.purges, len(g.rescues))
 	}
@@ -293,19 +295,19 @@ func TestEtcdGuardRateLimitSuppressesSecondRun(t *testing.T) {
 	}
 	e.wireEtcdGuard(t, g)
 	e.H.Cycle(context.Background()) // run 1: spends the budget
-	if g.purges != 1 || len(g.rescues) != 1 {
+	if g.purges != 1 || len(g.rescues) != 2 {
 		t.Fatalf("first guard run missing: purges=%d rescues=%d",
 			g.purges, len(g.rescues))
 	}
 	e.H.Cycle(context.Background()) // still tripped but in cooldown
-	if g.purges != 1 || len(g.rescues) != 1 {
+	if g.purges != 1 || len(g.rescues) != 2 {
 		t.Fatalf("cooldown did not suppress second run: purges=%d rescues=%d",
 			g.purges, len(g.rescues))
 	}
 	// Past the 1h window the guard fires again.
 	e.Now = e.Now.Add(2 * time.Hour)
 	e.H.Cycle(context.Background())
-	if g.purges != 2 || len(g.rescues) != 2 {
+	if g.purges != 2 || len(g.rescues) != 4 {
 		t.Fatalf("post-window run missing: purges=%d rescues=%d",
 			g.purges, len(g.rescues))
 	}
@@ -381,8 +383,9 @@ func TestEtcdGuardStatusErrorNoop(t *testing.T) {
 }
 
 func TestEtcdGuardRunCtxBounded(t *testing.T) {
-	// Both remediation steps must run under a bounded ctx — the
-	// guard budget (~10m), never the process-lifetime ctx.
+	// Both remediation steps must run under a bounded ctx — evpurge
+	// gets a dedicated sub-budget min(2m, rem/3) so it cannot starve
+	// rescue, which gets the full guard budget (~10m).
 	e := fixture(t)
 	g := &etcdGuardFake{
 		status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
@@ -414,57 +417,84 @@ func TestEtcdGuardRunCtxBounded(t *testing.T) {
 		return nil
 	}
 	e.H.Cycle(context.Background())
-	for _, d := range []time.Time{purgeDL, rescueDL} {
-		rem := time.Until(d)
-		if rem > cdeps.DefaultEtcdGuardBudget || rem < cdeps.DefaultEtcdGuardBudget-time.Minute {
-			t.Fatalf("remediation ctx deadline in %s — want ~%s out",
-				rem, cdeps.DefaultEtcdGuardBudget)
-		}
+	wantPurge := min(2*time.Minute, cdeps.DefaultEtcdGuardBudget/3)
+	if rem := time.Until(purgeDL); rem > wantPurge || rem < wantPurge-30*time.Second {
+		t.Fatalf("evpurge ctx deadline in %s — want ~%s out", rem, wantPurge)
+	}
+	if rem := time.Until(rescueDL); rem > cdeps.DefaultEtcdGuardBudget || rem < cdeps.DefaultEtcdGuardBudget-time.Minute {
+		t.Fatalf("rescue ctx deadline in %s — want ~%s out",
+			rem, cdeps.DefaultEtcdGuardBudget)
 	}
 }
 
 func TestEtcdGuardBudgetExhaustedDefers(t *testing.T) {
-	// evpurge stalls until its ctx dies: the 80ms parent deadline
-	// stands in for the guard budget (gctx inherits the earlier of
-	// the two, and its Err() is still DeadlineExceeded). The guard
-	// must abort cleanly — budget stays spent, the rescue is not
-	// spawned on a dead ctx, and the deferral is logged.
-	e := fixture(t)
-	g := &etcdGuardFake{
-		status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
-	}
-	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
-	e.H.Cfg.EtcdBackupDir = filepath.Join(filepath.Dir(e.State), "etcd-backups")
-	e.H.Cfg.EtcdctlFn = g.ctl
-	e.H.Cfg.EvpurgeRunFn = func(ctx context.Context, _ eventpurge.Config,
-		_ time.Time, _ io.Writer) error {
-		g.purges++
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	e.H.Cfg.EtcdRescueFn = func(context.Context,
-		etcdmaint.Config, io.Writer) error {
-		g.rescues = append(g.rescues, etcdmaint.Config{})
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer cancel()
-	e.H.Cycle(ctx)
-	if g.purges != 1 {
-		t.Fatalf("evpurge runs=%d want 1", g.purges)
-	}
-	if len(g.rescues) != 0 {
-		t.Fatal("rescue spawned on an already-dead guard ctx")
-	}
-	// The rate budget stays spent — a timeout defers to the next
-	// window, it does not refund.
-	if v := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); v == 0 {
-		t.Fatal("last-etcd-guard budget not spent")
-	}
-	if log := e.LogLines(); !strings.Contains(log, "budget") ||
-		!strings.Contains(log, "deferred") {
-		t.Fatalf("exhausted budget not logged clearly:\n%s", log)
-	}
+	// Sub-budget isolation: evpurge stalling until its sub-budget
+	// dies must NOT starve EtcdRescueFn. And when EtcdRescueFn itself
+	// exhausts the 80ms guard budget, the guard aborts cleanly, keeps
+	// the budget spent, and logs the deferral.
+	t.Run("evpurge_subbudget_expiry_does_not_starve_rescue", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+		}
+		e.H.Cfg.K0sDir = e.MkEtcdHost(t)
+		e.H.Cfg.EtcdBackupDir = filepath.Join(filepath.Dir(e.State), "etcd-backups")
+		e.H.Cfg.EtcdctlFn = g.ctl
+		e.H.Cfg.EvpurgeRunFn = func(ctx context.Context, _ eventpurge.Config,
+			_ time.Time, _ io.Writer) error {
+			g.purges++
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		e.H.Cfg.EtcdRescueFn = func(ctx context.Context,
+			cfg etcdmaint.Config, _ io.Writer) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			g.rescues = append(g.rescues, cfg)
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		e.H.Cycle(ctx)
+		if g.purges != 1 || len(g.rescues) != 1 {
+			t.Fatalf("purges=%d rescues=%d want 1/1 (evpurge sub-budget should not starve rescue)",
+				g.purges, len(g.rescues))
+		}
+	})
+
+	t.Run("rescue_budget_exhausted_logs_deferral", func(t *testing.T) {
+		e := fixture(t)
+		g := &etcdGuardFake{
+			status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+		}
+		e.H.Cfg.K0sDir = e.MkEtcdHost(t)
+		e.H.Cfg.EtcdBackupDir = filepath.Join(filepath.Dir(e.State), "etcd-backups")
+		e.H.Cfg.EtcdctlFn = g.ctl
+		e.H.Cfg.EvpurgeRunFn = func(context.Context, eventpurge.Config,
+			time.Time, io.Writer) error {
+			g.purges++
+			return nil
+		}
+		e.H.Cfg.EtcdRescueFn = func(ctx context.Context,
+			_ etcdmaint.Config, _ io.Writer) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		e.H.Cycle(ctx)
+		if g.purges != 1 || len(g.rescues) != 0 {
+			t.Fatalf("purges=%d rescues=%d want 1/0", g.purges, len(g.rescues))
+		}
+		if v := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateEtcdGuard)); v == 0 {
+			t.Fatal("last-etcd-guard budget not spent")
+		}
+		if log := e.LogLines(); !strings.Contains(log, "budget") ||
+			!strings.Contains(log, "deferred") {
+			t.Fatalf("exhausted budget not logged clearly:\n%s", log)
+		}
+	})
 }
 
 // --- pre-maintenance snapshot (1.5) ---
@@ -475,7 +505,7 @@ func TestEtcdGuardPreMaintSnapshot(t *testing.T) {
 	e.H.Cfg.EtcdBackupDir = snapDir
 	// Pin the headroom gate — real statfs on the host tempdir makes
 	// the 30%-free ratio host-dependent.
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	snapSaved := false
 	var order []string
 	g := &etcdGuardFake{
@@ -538,7 +568,7 @@ func TestEtcdGuardSnapshotInvalidAbortsRescue(t *testing.T) {
 	e.H.Cfg.EtcdBackupDir = t.TempDir()
 	// Pin the headroom gate so the abort is attributable to the
 	// invalid snapshot, not the host's tempdir occupancy.
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	g := &etcdGuardFake{
 		status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
 	}
@@ -579,20 +609,24 @@ func TestEtcdGuardSnapshotInvalidAbortsRescue(t *testing.T) {
 	}
 }
 
-// The pre-maintenance snapshot refuses to write onto a backup fs
-// without headroom (kine backup-gate parity) — with a previous
-// premaint snapshot pinning the byte estimate, free < 1.1x its size
-// aborts; parity with the ratio gate otherwise.
+// M-17: when st.dbSize > 0, savePreMaintSnapshot requires max(st.dbSize*2, minFloor)
+// free bytes; only when st.dbSize <= 0 does it fall back to 1.1x newest existing
+// snapshot or 30% of disk capacity.
 func TestEtcdGuardSnapshotHeadroom(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		dbSize      int64
+		alarms      string
 		free, total int64
 		seed        int64 // byte size of a seeded premaint-*.db, 0 = none
 		wantSave    bool
 	}{
-		{"ratio-gate-blocks-no-prev", 10, 1000, 0, false},
-		{"byte-gate-blocks-prev", 1099, 1 << 30, 1000, false},
-		{"byte-gate-passes-prev", 1100, 1 << 30, 1000, true},
+		{"fallback-ratio-gate-blocks-no-prev", 0, "memberID:1 alarm:NOSPACE\n", 10, 1000, 0, false},
+		{"fallback-byte-gate-blocks-prev", 0, "memberID:1 alarm:NOSPACE\n", 1099, 1 << 30, 1000, false},
+		{"fallback-byte-gate-passes-prev", 0, "memberID:1 alarm:NOSPACE\n", 1100, 1 << 30, 1000, true},
+		{"dbsize-200GiB-disk-40GiB-free-2GiB-db-passes", 2 << 30, "", 40 << 30, 200 << 30, 0, true},
+		{"dbsize-4GiB-db-100MiB-prev-500MiB-free-blocks", 4 << 30, "", 500 << 20, 200 << 30, 100 << 20, false},
+		{"dbsize-4GiB-db-8GiB-free-passes", 4 << 30, "", 8 << 30, 200 << 30, 100 << 20, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := fixture(t)
@@ -605,7 +639,8 @@ func TestEtcdGuardSnapshotHeadroom(t *testing.T) {
 				}
 			}
 			g := &etcdGuardFake{
-				status: etcdStatusJSON(cdeps.DefaultEtcdDBSizeLimit+1, 1<<30),
+				status: etcdStatusJSON(tc.dbSize, tc.dbSize/2),
+				alarms: tc.alarms,
 			}
 			e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 			e.H.Cfg.EtcdctlFn = g.ctl
@@ -646,7 +681,7 @@ func TestEtcdGuardSnapshotRetention(t *testing.T) {
 	}
 	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 	e.H.Cfg.EtcdctlFn = g.ctl
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cycle(context.Background())
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -689,7 +724,7 @@ func TestEtcdGuardSnapshotFallbackVerifiesNewest(t *testing.T) {
 	}
 	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 	e.H.Cfg.EtcdctlFn = g.ctl
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cfg.EvpurgeRunFn = func(context.Context, eventpurge.Config,
 		time.Time, io.Writer) error {
 		return nil
@@ -738,7 +773,7 @@ func TestEtcdGuardSnapshotFallbackRejectsNonPremaint(t *testing.T) {
 	}
 	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 	e.H.Cfg.EtcdctlFn = g.ctl
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cycle(context.Background())
 	for _, c := range g.ctlCalls {
 		if strings.Contains(strings.Join(c, " "), "snapshot status") {
@@ -1106,7 +1141,7 @@ func TestEtcdGuardSnapshotFallbackEmptyNewestAborts(t *testing.T) {
 	}
 	e.H.Cfg.K0sDir = e.MkEtcdHost(t)
 	e.H.Cfg.EtcdctlFn = g.ctl
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cycle(context.Background())
 	for _, c := range g.ctlCalls {
 		if strings.Contains(strings.Join(c, " "), "snapshot status") {
@@ -1149,7 +1184,7 @@ func TestEtcdGuardSnapshotFallbackVerifyFailAborts(t *testing.T) {
 		}
 		return nil, fmt.Errorf("fake: unexpected etcdctl args %q", j)
 	}
-	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	e.H.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	e.H.Cycle(context.Background())
 	if g.purges != 0 || len(g.rescues) != 0 {
 		t.Fatalf("remediation ran on a corrupt fallback: purges=%d rescues=%d",
@@ -1614,7 +1649,7 @@ func TestEtcdGuardHANospaceSlotStaggerNoLeaseBlock(t *testing.T) {
 		e.wireEtcdGuard(t, g)
 		e.H.Cfg.KubeClient = failingCS
 		e.H.Cycle(context.Background())
-		if len(g.rescues) != 1 {
+		if len(g.rescues) != 2 {
 			t.Fatalf("slot 0 NOSPACE rescue did not run immediately: rescues=%d", len(g.rescues))
 		}
 	})
@@ -1644,7 +1679,7 @@ func TestEtcdGuardHANospaceSlotStaggerNoLeaseBlock(t *testing.T) {
 		// T=185s -> past 180s stagger -> rescues cleanly!
 		e.Now = e.Now.Add(65 * time.Second)
 		e.H.Cycle(context.Background())
-		if len(g.rescues) != 1 {
+		if len(g.rescues) != 2 {
 			t.Fatalf("slot 2 NOSPACE did not run after 180s stagger: rescues=%d", len(g.rescues))
 		}
 	})
@@ -2059,7 +2094,7 @@ func TestEtcdGuardMaintenanceHold(t *testing.T) {
 		mode.Store(2)
 		e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
 		e.H.Cycle(context.Background())
-		if g.purges != 1 || len(g.rescues) != 1 {
+		if g.purges != 1 || len(g.rescues) != 2 {
 			t.Fatalf("emergency rescue did not run after maintenance cleared: purges=%d rescues=%d", g.purges, len(g.rescues))
 		}
 
@@ -2077,7 +2112,7 @@ func TestEtcdGuardMaintenanceHold(t *testing.T) {
 		}
 		e2.wireEtcdGuard(t, g2)
 		e2.H.Cycle(context.Background())
-		if g2.purges != 1 || len(g2.rescues) != 1 {
+		if g2.purges != 1 || len(g2.rescues) != 2 {
 			t.Fatalf("HoldEmergencyHeal failed closed on Coord error: purges=%d rescues=%d", g2.purges, len(g2.rescues))
 		}
 	})
@@ -2148,3 +2183,88 @@ func TestEtcdGuardMaintenanceHold(t *testing.T) {
 		}
 	})
 }
+
+// C-01 realistic-fixture regression: under NOSPACE, real eventpurge.Run
+// hits HTTP 500 "etcdserver: mvcc: database space exceeded" if run before
+// compact/defrag/alarm-disarm. Verify EtcdRescueFn runs FIRST to disarm
+// NOSPACE, then bounded eventpurge.Run deletes stale events, then a
+// follow-up EtcdRescueFn compacts the freed event revisions.
+func TestEtcdGuardC01NospaceRescuesBeforeRealEvpurge(t *testing.T) {
+	e := fixture(t)
+	g := &etcdGuardFake{
+		status: etcdStatusJSON(100<<20, 90<<20),
+		alarms: "memberID:8845123669947417847 alarm:NOSPACE\n",
+	}
+	e.wireEtcdGuard(t, g)
+
+	var nospaceDisarmed atomic.Bool
+	var order []string
+	var deletedCount atomic.Int32
+	staleTS := e.Now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+
+	apiRT := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/api/v1/events"):
+			body := fmt.Sprintf(`{"apiVersion":"v1","kind":"EventList","metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"ev-1","namespace":"default","uid":"uid-1","creationTimestamp":%q},"lastTimestamp":%q}]}`, staleTS, staleTS)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		case req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/events/"):
+			if !nospaceDisarmed.Load() {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"message":"etcdserver: mvcc: database space exceeded"}`)),
+					Request:    req,
+				}, nil
+			}
+			deletedCount.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"Success"}`)),
+				Request:    req,
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       http.NoBody,
+				Request:    req,
+			}, nil
+		}
+	})}
+	e.H.Cfg.HTTPClient = apiRT
+	e.H.Client = apiRT
+
+	e.H.Cfg.EtcdRescueFn = func(_ context.Context, cfg etcdmaint.Config, _ io.Writer) error {
+		order = append(order, "rescue")
+		nospaceDisarmed.Store(true)
+		g.rescues = append(g.rescues, cfg)
+		return nil
+	}
+	e.H.Cfg.EvpurgeRunFn = func(ctx context.Context, cfg eventpurge.Config, cutoff time.Time, out io.Writer) error {
+		order = append(order, "evpurge")
+		g.purges++
+		return eventpurge.Run(ctx, cfg, cutoff, out)
+	}
+
+	e.H.Cycle(context.Background())
+
+	if !slices.Equal(order, []string{"rescue", "evpurge", "rescue"}) {
+		t.Fatalf("execution order = %v, want [rescue evpurge rescue]", order)
+	}
+	if deletedCount.Load() != 1 {
+		t.Fatalf("deleted events = %d, want 1 after NOSPACE disarmed", deletedCount.Load())
+	}
+	if got := promtest.ToFloat64(e.H.Cycles.WithLabelValues(cdeps.CheckEtcd, "ok")); got != 1 {
+		t.Fatalf("cycles{ok} = %v, want 1", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

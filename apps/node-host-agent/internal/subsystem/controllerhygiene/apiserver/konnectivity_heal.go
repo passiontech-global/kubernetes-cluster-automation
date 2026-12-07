@@ -19,6 +19,7 @@ package apiserver
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
 	"io"
@@ -27,7 +28,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -268,57 +268,77 @@ func ParseKonnectivityGoroutines(body string) (float64, bool) {
 
 // ParseKonnectivityReadyBackends reads the
 // konnectivity_network_proxy_server_ready_backend_connections
-// sample out of a metrics body — the metric is unlabeled; comment
-// and HELP/TYPE lines never match. ok=false when the series is
-// absent (a build that exports no metric is inconclusive, not
-// "zero backends").
+// sample out of a metrics body — checks the metric-name boundary
+// (' ', '\t', or '{'), parses the sample value (ignoring any trailing
+// millisecond timestamp), and rejects NaN/Inf/<0. ok=false when the
+// series is absent or unparseable.
 func ParseKonnectivityReadyBackends(body string) (float64, bool) {
 	for ln := range strings.SplitSeq(body, "\n") {
 		ln = strings.TrimSpace(ln)
-		if strings.HasPrefix(ln, "#") || !strings.HasPrefix(ln, konnReadyMetric) {
+		if strings.HasPrefix(ln, "#") {
 			continue
 		}
-		f := strings.Fields(ln)
-		if len(f) < 2 {
+		rest, ok := strings.CutPrefix(ln, konnReadyMetric)
+		if !ok || rest == "" {
 			continue
 		}
-		if v, err := strconv.ParseFloat(f[len(f)-1], 64); err == nil {
+		switch rest[0] {
+		case ' ', '\t':
+		case '{':
+			end := findClosingPromLabelBrace(rest)
+			if end < 0 {
+				continue
+			}
+			rest = rest[end+1:]
+			if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+				continue
+			}
+		default:
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) == 0 {
+			continue
+		}
+		if v, err := strconv.ParseFloat(f[0], 64); err == nil &&
+			!math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 			return v, true
 		}
 	}
 	return 0, false
 }
 
-// konnectivityPID locates the supervisor's konnectivity-server child
-// — lowest pid whose cmdline basename is konnectivity-server. comm
-// would truncate at 15 chars ("konnectivity-se") so the cmdline is
-// the reliable name; a pod-side konnectivity-agent argv contains
-// "konnectivity-agent", never the server binary.
-func (c *FreezeCheck) konnectivityPID() (int, string) {
-	pids, err := c.d.Proc.PIDs()
-	if err != nil {
-		return 0, ""
-	}
-	slices.Sort(pids)
-	for _, pid := range pids {
-		args := c.d.Proc.Cmdline(pid)
-		if len(args) == 0 {
+func findClosingPromLabelBrace(s string) int {
+	inQuote := false
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
 			continue
 		}
-		base := args[0]
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
-		}
-		if base == "konnectivity-server" &&
-			c.d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) {
-			var startTime string
-			if st, ok := c.d.Proc.Stat(pid); ok && len(st.Fields) > 19 {
-				startTime = st.Fields[19]
+		if inQuote {
+			if s[i] == '\\' {
+				escaped = true
+			} else if s[i] == '"' {
+				inQuote = false
 			}
-			return pid, startTime
+			continue
+		}
+		switch s[i] {
+		case '"':
+			inQuote = true
+		case '}':
+			return i
 		}
 	}
-	return 0, ""
+	return -1
+}
+
+// konnectivityPID locates the supervisor's konnectivity-server child
+// — lowest pid whose cmdline basename is konnectivity-server, using the
+// cycle-scoped D-state-safe /proc cache.
+func (c *FreezeCheck) konnectivityPID() (int, string) {
+	return c.d.FindKonnectivityServer()
 }
 
 func (c *FreezeCheck) verifyKonnectivityPID(pid int, origStart string) bool {
@@ -380,9 +400,11 @@ func (c *FreezeCheck) readyWorkers(ctx context.Context) int {
 	n := 0
 	cont := ""
 	for {
-		u := "https://" + endpoint + "/api/v1/nodes?limit=500&resourceVersion=0"
+		u := "https://" + endpoint + "/api/v1/nodes?limit=500"
 		if cont != "" {
 			u += "&continue=" + url.QueryEscape(cont)
+		} else {
+			u += "&resourceVersion=0"
 		}
 		qctx, cancel := context.WithTimeout(ctx, c.d.Cfg.QueryTimeout)
 		req, err := http.NewRequestWithContext(qctx, http.MethodGet, u, nil)
@@ -414,7 +436,8 @@ func (c *FreezeCheck) readyWorkers(ctx context.Context) int {
 		statusOK := resp.StatusCode/100 == 2
 		var decErr error
 		if statusOK {
-			decErr = json.UnmarshalRead(io.LimitReader(resp.Body, 8<<20), &list)
+			dec := jsontext.NewDecoder(io.LimitReader(resp.Body, 8<<20))
+			decErr = json.UnmarshalDecode(dec, &list)
 		}
 		httpx.DrainAndClose(resp.Body, 64<<10)
 		_ = resp.Body.Close()

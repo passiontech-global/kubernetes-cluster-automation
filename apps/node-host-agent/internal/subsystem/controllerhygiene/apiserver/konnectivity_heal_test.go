@@ -626,11 +626,20 @@ func TestKonnectivityReadyWorkersDrainsBody(t *testing.T) {
 			// Drive 3 bad cycles; on cycle 3 readyWorkers runs on tb.
 			calls := 0
 			e.H.Client = &http.Client{Transport: konnRTFunc(func(req *http.Request) (*http.Response, error) {
-				calls++
-				if calls == 1 {
-					return (&konnTrackRT{status: tc.status, body: tb}).RoundTrip(req)
+				if strings.HasSuffix(req.URL.Path, "/api/v1/nodes") {
+					calls++
+					if calls == 1 {
+						return (&konnTrackRT{status: tc.status, body: tb}).RoundTrip(req)
+					}
+					return rawTransport{body: "{}"}.RoundTrip(req)
 				}
-				return rawTransport{body: "{}"}.RoundTrip(req)
+				return &http.Response{
+					Status:     "404 Not Found",
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       http.NoBody,
+					Request:    req,
+				}, nil
 			})}
 			for range 3 {
 				e.H.Cycle(context.Background())
@@ -925,5 +934,128 @@ func TestKonnectivityNodesListUsesRV0AndTransientKillFailureDoesNotBurnBudget(t 
 	e.H.Cycle(context.Background())
 	if len(e.Kills) != 1 || e.Kills[0].PID != 4242 {
 		t.Fatalf("expected kill after transient failure without waiting 30m, got kills=%v", e.Kills)
+	}
+}
+
+// H-08: page 1 carries resourceVersion=0, while page 2+ with continue=
+// strips resourceVersion=0 so kube-apiserver does not reject with 400.
+func TestKonnectivityPaginationStripsRV0OnContinue(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.K0sRunDir = t.TempDir()
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, url string) (string, error) {
+		if url == "http://127.0.0.1:8091/metrics" {
+			return "konnectivity_network_proxy_server_ready_backend_connections 0\n", nil
+		}
+		return "", errors.New("unexpected scrape " + url)
+	}
+	var seenQueries []string
+	e.H.Client = &http.Client{Transport: konnRTFunc(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/api/v1/nodes") {
+			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+		}
+		seenQueries = append(seenQueries, req.URL.RawQuery)
+		cont := req.URL.Query().Get("continue")
+		if cont == "" {
+			if req.URL.Query().Get("resourceVersion") != "0" {
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+			}
+			return rawTransport{body: `{"metadata":{"continue":"tok2"},"items":[{"metadata":{"labels":{"node-role.kubernetes.io/control-plane":""}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`}.RoundTrip(req)
+		}
+		if req.URL.Query().Has("resourceVersion") {
+			return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("resourceVersion and continue mutually exclusive")), Request: req}, nil
+		}
+		return rawTransport{body: `{"metadata":{"continue":""},"items":[{"metadata":{"labels":{"kubernetes.io/hostname":"w-page2"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`}.RoundTrip(req)
+	})}
+	e.MkProc(t, 4242, "konnectivity-se", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+	for range 3 {
+		e.H.Cycle(context.Background())
+	}
+	if len(seenQueries) != 2 {
+		t.Fatalf("seenQueries = %v, want 2 pages", seenQueries)
+	}
+	if !strings.Contains(seenQueries[0], "resourceVersion=0") || strings.Contains(seenQueries[0], "continue=") {
+		t.Fatalf("page 1 query wrong: %q", seenQueries[0])
+	}
+	if strings.Contains(seenQueries[1], "resourceVersion") || !strings.Contains(seenQueries[1], "continue=tok2") {
+		t.Fatalf("page 2 query wrong (must strip resourceVersion): %q", seenQueries[1])
+	}
+	if len(e.Kills) != 1 || e.Kills[0].PID != 4242 {
+		t.Fatalf("expected kill after multi-page ready worker on page 2, got kills=%v", e.Kills)
+	}
+}
+
+// M-18: ParseKonnectivityReadyBackends rejects same-prefix metrics, handles
+// trailing millisecond timestamps and labels, and rejects NaN/Inf/negative.
+func TestParseKonnectivityReadyBackendsHardened(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		wantV  float64
+		wantOK bool
+	}{
+		{
+			name:   "trailing_timestamp_ignored",
+			body:   "konnectivity_network_proxy_server_ready_backend_connections 7 1700000000123\n",
+			wantV:  7,
+			wantOK: true,
+		},
+		{
+			name:   "same_prefix_metric_ignored",
+			body:   "konnectivity_network_proxy_server_ready_backend_connections_total 99\nkonnectivity_network_proxy_server_ready_backend_connections 3\n",
+			wantV:  3,
+			wantOK: true,
+		},
+		{
+			name:   "same_prefix_only_absent",
+			body:   "konnectivity_network_proxy_server_ready_backend_connections_bucket{le=\"1\"} 5\n",
+			wantOK: false,
+		},
+		{
+			name:   "labeled_with_braces_in_quotes_and_timestamp",
+			body:   "konnectivity_network_proxy_server_ready_backend_connections{note=\"a } b\"} 4 1700000000123\n",
+			wantV:  4,
+			wantOK: true,
+		},
+		{name: "nan_rejected", body: "konnectivity_network_proxy_server_ready_backend_connections NaN\n", wantOK: false},
+		{name: "inf_rejected", body: "konnectivity_network_proxy_server_ready_backend_connections +Inf\n", wantOK: false},
+		{name: "negative_rejected", body: "konnectivity_network_proxy_server_ready_backend_connections -1\n", wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, ok := apiserver.ParseKonnectivityReadyBackends(tc.body)
+			if ok != tc.wantOK || (tc.wantOK && v != tc.wantV) {
+				t.Fatalf("got (%v, %v), want (%v, %v)", v, ok, tc.wantV, tc.wantOK)
+			}
+		})
+	}
+}
+
+// M-19: D-state/Z-state tasks in /proc are skipped before reading cmdline.
+func TestKonnectivityPIDSkipsDStateBeforeCmdline(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.K0sRunDir = t.TempDir()
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, url string) (string, error) {
+		if url == "http://127.0.0.1:8091/metrics" {
+			return "konnectivity_network_proxy_server_ready_backend_connections 0\n", nil
+		}
+		return "", errors.New("unexpected scrape " + url)
+	}
+	e.H.Client = &http.Client{Transport: nodesTransport{readyWorkers: 1}}
+
+	// Lower PID 4100 is in D-state (simulating mmap_lock wedge): even if it
+	// shares cgroup + konnectivity-server cmdline, D-state must be skipped.
+	e.MkProc(t, 4100, "konnectivity-se", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+	if err := os.WriteFile(filepath.Join(e.Proc, "4100", "stat"),
+		[]byte("4100 (konnectivity-se) D 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Higher PID 4242 is healthy S-state and must be selected.
+	e.MkProc(t, 4242, "konnectivity-se", []string{"/var/lib/k0s/bin/konnectivity-server"}, 600)
+
+	for range 3 {
+		e.H.Cycle(context.Background())
+	}
+	if len(e.Kills) != 1 || e.Kills[0].PID != 4242 {
+		t.Fatalf("kills=%v want PID 4242 (skipping D-state 4100)", e.Kills)
 	}
 }

@@ -64,6 +64,10 @@ type Deps struct {
 	journalMu    sync.Mutex
 	journalCache map[journalCacheKey]journalCacheEntry
 
+	// procMu guards procCache for the active Hygiene.Cycle (Wave 2.5).
+	procMu    sync.Mutex
+	procCache *procCycleCache
+
 	// WdApplied records the watchdogconf parse the conf-derived knobs
 	// were last refreshed from — BUG-H9's "only move fields that
 	// still carry the previous conf value" rule needs the previous

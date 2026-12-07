@@ -58,7 +58,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 	// cgroup-scoped lookup: a same-named process outside
 	// k0scontroller.service (foreign daemon, recycled pid) must
 	// never inherit the kill trust.
-	kpid := c.d.Proc.FindByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
+	kpid := c.d.FindProcByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
 	if kpid == 0 {
 		// Phase-3 split hosts (kine_service_hosts) run kine as the
 		// standalone kine.service unit — its cgroup is not
@@ -66,7 +66,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 		// shape there. Detect it by cgroup, not by a config knob, so
 		// the verdict stays right if the split is re-enabled without
 		// a controllerhygiene config change.
-		if c.d.Proc.FindByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr) != 0 {
+		if c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr) != 0 {
 			c.d.StateExit(cdeps.StateKineDown)
 			c.exitTTLLatches()
 			c.d.Cycles.WithLabelValues(cdeps.CheckKineTTL, "ok").Inc()
@@ -333,7 +333,7 @@ func (c *TTLCheck) exitTTLLatches() {
 // artifacts when no live etcd PID is found, so a crashed kine on a
 // kine host still latches StateKineDown.
 func (c *TTLCheck) isEmbeddedEtcd() bool {
-	if c.d.Proc.FindByCommInCgroup("etcd", cdeps.K0sControllerCgroupSubstr) != 0 {
+	if c.d.FindProcByCommInCgroup("etcd", cdeps.K0sControllerCgroupSubstr) != 0 {
 		return true
 	}
 	if c.d.Cfg.Hub.KineDBProbe != "" {

@@ -191,17 +191,11 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 // kine.service (Phase-3 split standalone unit), returning its pid,
 // whether it is standalone, and its /proc/<pid>/stat starttime field.
 func (c *PoolCheck) findKineForRSS() (pid int, standalone bool, startTime string) {
-	if kpid := c.d.Proc.FindByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr); kpid != 0 {
-		if st, ok := c.d.Proc.Stat(kpid); ok && len(st.Fields) > 19 {
-			startTime = st.Fields[19]
-		}
-		return kpid, false, startTime
+	if kpid, start := c.d.FindProcByCommInCgroupWithStart("kine", cdeps.K0sControllerCgroupSubstr); kpid != 0 {
+		return kpid, false, start
 	}
-	if kpid := c.d.Proc.FindByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr); kpid != 0 {
-		if st, ok := c.d.Proc.Stat(kpid); ok && len(st.Fields) > 19 {
-			startTime = st.Fields[19]
-		}
-		return kpid, true, startTime
+	if kpid, start := c.d.FindProcByCommInCgroupWithStart("kine", cdeps.KineServiceCgroupSubstr); kpid != 0 {
+		return kpid, true, start
 	}
 	return 0, false, ""
 }

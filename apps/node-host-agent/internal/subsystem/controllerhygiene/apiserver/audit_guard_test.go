@@ -225,3 +225,31 @@ func TestAuditGuardOptInReliefDeletesOldestKeepsTwoTruncatesHugeAndRespectsBudge
 		t.Fatal("EnvAuditLogRelief defaulted true, want false")
 	}
 }
+
+// M-20: --audit-log-path=- means stdout; RotationUnbounded must stay 0 and
+// file confinement/growth checks must be skipped without suspect log spam.
+func TestAuditGuardStdoutDashSkipsRotationAndConfine(t *testing.T) {
+	f := apiserver.ParseAPIServerAuditFlags([]string{
+		"kube-apiserver",
+		"--audit-log-path=-",
+	})
+	if f.RotationUnbounded {
+		t.Fatalf("expected RotationUnbounded=false for stdout '-', got %+v", f)
+	}
+
+	e := fixture(t)
+	plantAuditAPIServerProc(t, e.Proc, "404",
+		"kube-apiserver",
+		"--audit-log-path=-",
+	)
+	chk := cdepstest.Check[*apiserver.AuditGuardCheck](e.H, cdeps.CheckAuditGuard)
+	chk.Run(context.Background())
+
+	if got := promtest.ToFloat64(e.H.AuditRotationUnbounded); got != 0 {
+		t.Fatalf("AuditRotationUnbounded = %v, want 0", got)
+	}
+	logs := e.LogLines()
+	if strings.Contains(logs, "audit-log") || strings.Contains(logs, "rotation unbounded") {
+		t.Fatalf("unexpected audit suspect logs for stdout '-':\n%s", logs)
+	}
+}

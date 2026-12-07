@@ -96,7 +96,7 @@ func ParseAPIServerAuditFlags(argv []string) AuditFlagFindings {
 			}
 		}
 	}
-	if f.AuditLogPath != "" {
+	if f.AuditLogPath != "" && f.AuditLogPath != "-" {
 		f.RotationUnbounded = !f.HasMaxSize || f.MaxSizeMB <= 0 || !f.HasMaxBackup || f.MaxBackup <= 0
 	}
 	return f
@@ -145,7 +145,7 @@ func (c *AuditGuardCheck) Run(ctx context.Context) {
 			c.d.Cfg.SuspectLogCadence)
 	}
 
-	if flags.AuditLogPath == "" {
+	if flags.AuditLogPath == "" || flags.AuditLogPath == "-" {
 		c.d.Cycles.WithLabelValues(cdeps.CheckAuditGuard, "ok").Inc()
 		return
 	}
