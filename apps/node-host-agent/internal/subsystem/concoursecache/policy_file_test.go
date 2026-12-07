@@ -63,6 +63,10 @@ buckets:
     high_gib: 3
     low_gib: 2
     max_age: "96h"
+  bun:
+    high_gib: 7
+    low_gib: 4
+    max_age: "240h"
   ci_tool:
     keep_count: 5
     min_age: "45m"
@@ -114,6 +118,9 @@ buckets:
 		if c.GoPathHighMark != 3<<30 || c.GoPathLowMark != 2<<30 || c.GoPathMaxAge != 96*time.Hour {
 			t.Fatalf("go_path = (%d, %d, %v)", c.GoPathHighMark, c.GoPathLowMark, c.GoPathMaxAge)
 		}
+		if c.BunHighMark != 7<<30 || c.BunLowMark != 4<<30 || c.BunMaxAge != 240*time.Hour {
+			t.Fatalf("bun = (%d, %d, %v)", c.BunHighMark, c.BunLowMark, c.BunMaxAge)
+		}
 		if c.CiToolKeepCount != 5 || c.CiToolMinAge != 45*time.Minute {
 			t.Fatalf("ci_tool = (%d, %v)", c.CiToolKeepCount, c.CiToolMinAge)
 		}
@@ -135,6 +142,7 @@ buckets:
 			"turbo": {"high_gib": 5, "low_gib": 3},
 			"node_deps": {"high_gib": 7, "low_gib": 4, "manifests_high_mib": 320, "manifests_low_mib": 160, "overlays_high_mib": 2048, "overlays_low_mib": 768, "max_age": "120h"},
 			"go_path": {"high_gib": 3, "low_gib": 2, "max_age": "96h"},
+			"bun": {"high_gib": 7, "low_gib": 4, "max_age": "240h"},
 			"ci_tool": {"keep_count": 5, "min_age": "45m"},
 			"ctrf_ledger_max_mib": 16
 		}

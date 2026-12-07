@@ -1,0 +1,235 @@
+package concoursecache
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+func TestBunPrunerDefaultsPRHalfAndPressureEscalation(t *testing.T) {
+	var cfg Config
+	cfg.applyDefaults()
+	if cfg.BunHighMark != 5<<30 || cfg.BunLowMark != 3<<30 {
+		t.Fatalf("default bun marks = (%d, %d), want (5GiB, 3GiB)", cfg.BunHighMark, cfg.BunLowMark)
+	}
+	if cfg.BunMaxAge != 15*24*time.Hour || cfg.BunGraceAge != 15*time.Minute {
+		t.Fatalf("default bun ages = (%v, %v), want (15d, 15m)", cfg.BunMaxAge, cfg.BunGraceAge)
+	}
+
+	prCfg := prPartitionLimits(cfg)
+	if prCfg.BunHighMark != (5<<30)/2 || prCfg.BunLowMark != (3<<30)/2 {
+		t.Fatalf("pr bun marks = (%d, %d), want (2.5GiB, 1.5GiB)", prCfg.BunHighMark, prCfg.BunLowMark)
+	}
+
+	pHigh := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(76, 10) })
+	effHigh := pHigh.escalatedLimits("/tmp", logger())
+	if effHigh.BunHighMark != effHigh.BunLowMark || effHigh.BunMaxAge != (15*24*time.Hour)/2 {
+		t.Fatalf("DiskHigh bun = (high=%d low=%d age=%v)", effHigh.BunHighMark, effHigh.BunLowMark, effHigh.BunMaxAge)
+	}
+
+	pCrit := ccPruner(t, func(c *Config) { c.statfsFn = ccStatfs(86, 10) })
+	effCrit := pCrit.escalatedLimits("/tmp", logger())
+	if effCrit.BunHighMark != effCrit.BunLowMark || effCrit.BunMaxAge != ccCritFloorAge || effCrit.BunGraceAge != ccCritFloorAge {
+		t.Fatalf("DiskCrit bun = (high=%d low=%d age=%v grace=%v)",
+			effCrit.BunHighMark, effCrit.BunLowMark, effCrit.BunMaxAge, effCrit.BunGraceAge)
+	}
+}
+
+func TestBunPrunerLayoutSymlinksTmpBunxRuntimeAndExt4DirAccounting(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("bun")
+	sc := mkSharedCache(t, root, pvc)
+	bunDir := filepath.Join(sc, "bun")
+
+	// Unscoped packages + companion container-path symlinks.
+	oldPkgDir := filepath.Join(bunDir, "oldpkg@1.0.0@@@1")
+	ccFile(t, filepath.Join(oldPkgDir, "index.js"), 64*1024, 5*time.Hour)
+	ccDir(t, oldPkgDir, 5*time.Hour)
+	oldSym := filepath.Join(bunDir, "oldpkg", "1.0.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(oldSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/oldpkg@1.0.0@@@1", oldSym); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh unscoped package within 15m grace -> must survive even over cap.
+	newPkgDir := filepath.Join(bunDir, "newpkg@2.0.0@@@1")
+	ccFile(t, filepath.Join(newPkgDir, "index.js"), 64*1024, 2*time.Minute)
+	ccDir(t, newPkgDir, 2*time.Minute)
+	newSym := filepath.Join(bunDir, "newpkg", "2.0.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(newSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/newpkg@2.0.0@@@1", newSym); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scoped packages: older @acme/ui (evicted + companion symlink + empty @acme/ui dir),
+	// newer @acme/core (kept, preserving @acme/).
+	oldScopedPkg := filepath.Join(bunDir, "@acme", "ui@1.0.0@@@1")
+	ccFile(t, filepath.Join(oldScopedPkg, "ui.js"), 64*1024, 4*time.Hour)
+	ccDir(t, oldScopedPkg, 4*time.Hour)
+	oldScopedSym := filepath.Join(bunDir, "@acme", "ui", "1.0.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(oldScopedSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/@acme/ui@1.0.0@@@1", oldScopedSym); err != nil {
+		t.Fatal(err)
+	}
+
+	keepScopedPkg := filepath.Join(bunDir, "@acme", "core@2.0.0@@@1")
+	ccFile(t, filepath.Join(keepScopedPkg, "core.js"), 32*1024, 30*time.Minute)
+	ccDir(t, keepScopedPkg, 30*time.Minute)
+	keepScopedSym := filepath.Join(bunDir, "@acme", "core", "2.0.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(keepScopedSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/@acme/core@2.0.0@@@1", keepScopedSym); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tarball SHA dir (oldest -> evicted).
+	tarballDir := filepath.Join(bunDir, "@T@sha512-abcdef@@@1")
+	ccFile(t, filepath.Join(tarballDir, "pkg.json"), 64*1024, 6*time.Hour)
+	ccDir(t, tarballDir, 6*time.Hour)
+
+	// .tmp staging dir: dir itself must survive, fresh file survives, stale dir removed.
+	tmpKeep := ccFile(t, filepath.Join(bunDir, ".tmp", "inflight.tgz"), 4096, 5*time.Minute)
+	tmpStale := filepath.Join(bunDir, ".tmp", "crashed-extract")
+	ccFile(t, filepath.Join(tmpStale, "part"), 4096, 2*time.Hour)
+	ccDir(t, tmpStale, 2*time.Hour)
+
+	// .bunx-0: active tool@latest + lock stays, orphan lock >61m removed.
+	bunxActiveDir := filepath.Join(bunDir, ".bunx-0", "tool@latest")
+	ccFile(t, filepath.Join(bunxActiveDir, "bin.js"), 4096, 20*time.Minute)
+	ccDir(t, bunxActiveDir, 20*time.Minute)
+	bunxActiveLock := ccFile(t, filepath.Join(bunDir, ".bunx-0", "tool@latest.lock"), 0, 5*time.Minute)
+	bunxOrphanLock := ccFile(t, filepath.Join(bunDir, ".bunx-0", "dead@latest.lock"), 0, 2*time.Hour)
+
+	// Cached Bun runtime binaries: newest (v1.4.5) protected, older (v1.4.4) trimmed.
+	oldRuntime := ccFile(t, filepath.Join(bunDir, "bun-linux-x64-musl-v1.4.4"), 64*1024, 3*time.Hour)
+	keepRuntime := ccFile(t, filepath.Join(bunDir, "bun-linux-x64-musl-v1.4.5"), 64*1024, 2*time.Hour)
+
+	// Registry metadata *.npm file (old -> trimmed under cap).
+	oldNPM := ccFile(t, filepath.Join(bunDir, "01b3033f1e6a383a.npm"), 32*1024, 4*time.Hour)
+
+	// Compute dynamic ext4-safe cap that preserves newpkg, @acme/core, .tmp/inflight,
+	// .bunx-0/tool@latest, keepRuntime, while forcing eviction of the older entries.
+	keepSz := int64(diskUsage(context.Background(), newPkgDir)) +
+		int64(diskUsage(context.Background(), keepScopedPkg)) +
+		int64(diskUsage(context.Background(), filepath.Join(bunDir, ".tmp"))) +
+		int64(diskUsage(context.Background(), bunxActiveDir)) +
+		64*1024 + // keepRuntime
+		16*1024 // ext4 directory metadata slack (bun/, @acme/, newpkg/, .bunx-0/)
+	totalBefore := int64(diskUsage(context.Background(), bunDir))
+	if totalBefore <= keepSz {
+		t.Fatalf("test setup expected totalBefore (%d) > keepSz (%d)", totalBefore, keepSz)
+	}
+
+	p := ccPruner(t, func(c *Config) {
+		c.BunHighMark = keepSz
+		c.BunLowMark = keepSz
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+
+	ccMissing(t, oldPkgDir)
+	ccSymlinkMissing(t, oldSym)
+	ccMissing(t, filepath.Join(bunDir, "oldpkg"))
+	ccMissing(t, oldScopedPkg)
+	ccSymlinkMissing(t, oldScopedSym)
+	ccMissing(t, filepath.Join(bunDir, "@acme", "ui"))
+	ccMissing(t, tarballDir)
+	ccMissing(t, tmpStale)
+	ccMissing(t, bunxOrphanLock)
+	ccMissing(t, oldRuntime)
+	ccMissing(t, oldNPM)
+
+	ccPresent(t, newPkgDir)
+	ccSymlinkPresent(t, newSym)
+	ccPresent(t, keepScopedPkg)
+	ccSymlinkPresent(t, keepScopedSym)
+	ccPresent(t, filepath.Join(bunDir, ".tmp"))
+	ccPresent(t, tmpKeep)
+	ccPresent(t, bunxActiveDir)
+	ccPresent(t, bunxActiveLock)
+	ccPresent(t, keepRuntime)
+
+	wantBytes := float64(diskUsage(context.Background(), bunDir))
+	gotBytes := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("bun"))
+	if gotBytes != wantBytes {
+		t.Fatalf("sharedCacheBucketBytes{bucket=bun} = %v, want exact post-prune diskUsage %v", gotBytes, wantBytes)
+	}
+}
+
+func TestBunPrunerAgePrunesAllScopedAndCollapsesParentAndDanglingSymlink(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bun-age"))
+	bunDir := filepath.Join(sc, "bun")
+
+	// Scoped package aged past 15d -> deleted, companion symlink deleted, @dead/pkg and @dead collapse.
+	agedScoped := filepath.Join(bunDir, "@dead", "ui@1.0.0@@@1")
+	ccFile(t, filepath.Join(agedScoped, "index.js"), 4096, 20*24*time.Hour)
+	ccDir(t, agedScoped, 20*24*time.Hour)
+	agedSym := filepath.Join(bunDir, "@dead", "ui", "1.0.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(agedSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/@dead/ui@1.0.0@@@1", agedSym); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling unscoped symlink aged >5m -> unlinked + ghost dir collapsed.
+	ghostSym := filepath.Join(bunDir, "ghost", "0.1.0@@@1")
+	if err := os.MkdirAll(filepath.Dir(ghostSym), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/shared-cache/bun/ghost@0.1.0@@@1", ghostSym); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	p := ccPruner(t, nil)
+	// Advance clock by 10m so symlink mtime (now) exceeds ccCritFloorAge (5m) while still within 15d.
+	p.cfg.Clock.Set(func() time.Time { return now.Add(10 * time.Minute) })
+
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+
+	ccMissing(t, agedScoped)
+	ccSymlinkMissing(t, agedSym)
+	ccMissing(t, filepath.Join(bunDir, "@dead"))
+	ccSymlinkMissing(t, ghostSym)
+	ccMissing(t, filepath.Join(bunDir, "ghost"))
+
+	wantBytes := float64(diskUsage(context.Background(), bunDir))
+	gotBytes := testutil.ToFloat64(p.sharedCacheBucketBytes.WithLabelValues("bun"))
+	if gotBytes != wantBytes {
+		t.Fatalf("sharedCacheBucketBytes{bucket=bun} = %v, want %v", gotBytes, wantBytes)
+	}
+}
+
+func ccSymlinkPresent(t *testing.T, p string) {
+	t.Helper()
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatalf("%s symlink missing: %v", p, err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%s is not a symlink", p)
+	}
+}
+
+func ccSymlinkMissing(t *testing.T, p string) {
+	t.Helper()
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("%s symlink still exists (err=%v)", p, err)
+	}
+}
