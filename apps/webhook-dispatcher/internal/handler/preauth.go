@@ -176,9 +176,6 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer h.release()
-	if h.isDuplicateDelivery(w, r, delivery, rawGUID, event, eventMetric) {
-		return
-	}
 	deliveriesTotal.WithLabelValues(eventMetric, "ignored").Inc()
 	logger().Info("webhook delivery ignored: unhandled event",
 		"remote_addr", r.RemoteAddr,
