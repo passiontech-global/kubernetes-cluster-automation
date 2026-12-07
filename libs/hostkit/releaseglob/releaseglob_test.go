@@ -98,6 +98,51 @@ jobs:
 			t.Fatal("expected error for missing lib_paths, got nil")
 		}
 	})
+
+	t.Run("rejects_bare_dir_without_glob_suffix", func(t *testing.T) {
+		ymlPaths := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/envx/**"
+`
+		if _, _, err := parseReleaseWorkflowLibs(ymlPaths); err == nil {
+			t.Fatal("expected error for bare directory in on.push.paths without /**")
+		}
+		ymlLibPaths := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx/**"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/envx"
+`
+		if _, _, err := parseReleaseWorkflowLibs(ymlLibPaths); err == nil {
+			t.Fatal("expected error for bare directory in with.lib_paths without /**")
+		}
+	})
+
+	t.Run("rejects_glob_suffix_on_module_files", func(t *testing.T) {
+		yml := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/go.mod/**"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/go.mod"
+`
+		if _, _, err := parseReleaseWorkflowLibs(yml); err == nil {
+			t.Fatal("expected error for /** on libs/hostkit/go.mod")
+		}
+	})
 }
 
 func TestAllAppDockerfilesHostkitCopies(t *testing.T) {

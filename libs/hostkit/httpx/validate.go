@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,23 +12,56 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+)
+
+var (
+	// Non-public IPv4 ranges not covered by netip.Addr's IsPrivate/IsLoopback/
+	// IsLinkLocal/IsUnspecified/IsMulticast helpers.
+	ssrfV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),      // RFC 6598 Shared Address Space / CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),       // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("198.18.0.0/15"),      // RFC 2544 benchmarking
+		netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
+	}
+	ipv4CompatPrefix     = netip.MustParsePrefix("::/96")          // Deprecated IPv4-compatible IPv6
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")   // RFC 6052 well-known NAT64
+	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48") // RFC 8215 local-use NAT64
 )
 
 // IsPrivateOrLinkLocalIP reports whether addr (after unmapping IPv4-mapped
-// IPv6 forms like ::ffff:127.0.0.1 or ::ffff:169.254.169.254) is a private,
-// loopback, link-local, unspecified, or multicast address that outbound SSRF
-// guards should reject.
+// IPv6 forms like ::ffff:127.0.0.1 or ::ffff:169.254.169.254 and inspecting
+// embedded-IPv4 IPv6 forms like ::/96 and NAT64) is a private, loopback,
+// link-local, unspecified, multicast, or reserved non-public address that
+// outbound SSRF guards should reject.
 func IsPrivateOrLinkLocalIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
-	return addr.IsPrivate() ||
+	// Strip zone ID so Prefix.Contains cannot be bypassed by zoned literals.
+	addr = addr.WithZone("").Unmap()
+	if addr.IsPrivate() ||
 		addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsUnspecified() ||
-		addr.IsMulticast()
+		addr.IsMulticast() {
+		return true
+	}
+	if addr.Is4() {
+		for _, pfx := range ssrfV4Prefixes {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	if ipv4CompatPrefix.Contains(addr) || nat64WellKnownPrefix.Contains(addr) || nat64LocalPrefix.Contains(addr) {
+		b := addr.As16()
+		return IsPrivateOrLinkLocalIP(netip.AddrFrom4([4]byte(b[12:16])))
+	}
+	return false
 }
 
 type urlValidateConfig struct {
@@ -105,11 +139,11 @@ func ValidateHTTPURL(raw string, opts ...URLOption) (*url.URL, error) {
 	if cfg.rejectUserinfo && u.User != nil {
 		return nil, fmt.Errorf("httpx: URL %q must not embed userinfo", u.Redacted())
 	}
-	if cfg.rejectQueryFrag && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "") {
+	if cfg.rejectQueryFrag && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || strings.Contains(trimmed, "#")) {
 		return nil, fmt.Errorf("httpx: URL %q must not include query parameters or a fragment", u.Redacted())
 	}
 	if cfg.rejectPrivateIPs {
-		lowHost := strings.ToLower(host)
+		lowHost := strings.TrimRight(strings.ToLower(host), ".")
 		if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
 			return nil, fmt.Errorf("httpx: URL %q resolves to localhost", u.Redacted())
 		}
@@ -188,6 +222,11 @@ func SplitHostPortIPv6Safe(addr, defaultPort string) (host, port string, err err
 		if h == "" {
 			return "", "", fmt.Errorf("httpx: empty host in address %q", addr)
 		}
+		if strings.HasPrefix(trimmed, "[") {
+			if ip, perr := netip.ParseAddr(h); perr != nil || !ip.Is6() {
+				return "", "", fmt.Errorf("httpx: invalid bracketed host %q", addr)
+			}
+		}
 		if p == "" {
 			p = defaultPort
 		}
@@ -198,4 +237,81 @@ func SplitHostPortIPv6Safe(addr, defaultPort string) (host, port string, err err
 
 	// Bare hostname without port.
 	return trimmed, defaultPort, nil
+}
+
+// NewSSRFSafeDialContext returns a DialContext function that resolves DNS once
+// per dial attempt, rejects any private, loopback, link-local, metadata, or
+// reserved non-public IP (unless allowPrivate != nil and allowPrivate(host)
+// returns true), and dials the validated IP literal directly so DNS rebinding
+// TOCTOU windows are eliminated.
+//
+// When dialer is nil, a default &net.Dialer{Timeout: 30 * time.Second,
+// KeepAlive: 30 * time.Second} is used. When dialer.Resolver is nil,
+// net.DefaultResolver is used.
+func NewSSRFSafeDialContext(dialer *net.Dialer, allowPrivate func(host string) bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := dialer
+	if d == nil {
+		d = &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("httpx: invalid dial address %q: %w", addr, err)
+		}
+		if allowPrivate != nil && allowPrivate(host) {
+			return d.DialContext(ctx, network, addr)
+		}
+		lowHost := strings.TrimRight(strings.ToLower(host), ".")
+		if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
+			return nil, fmt.Errorf("httpx: dial to localhost %q rejected", host)
+		}
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			if IsPrivateOrLinkLocalIP(ip) {
+				return nil, fmt.Errorf("httpx: dial to private or link-local IP %s rejected", ip.String())
+			}
+			return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		resolver := d.Resolver
+		if resolver == nil {
+			resolver = net.DefaultResolver
+		}
+		ips, err := resolver.LookupNetIP(ctx, lookupIPNetwork(network), host)
+		if err != nil {
+			return nil, fmt.Errorf("httpx: resolve %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("httpx: resolve %q returned no addresses", host)
+		}
+		for _, ip := range ips {
+			if IsPrivateOrLinkLocalIP(ip) {
+				return nil, fmt.Errorf("httpx: host %q resolved to private or link-local IP %s", host, ip.String())
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
+func lookupIPNetwork(network string) string {
+	switch network {
+	case "tcp4", "udp4":
+		return "ip4"
+	case "tcp6", "udp6":
+		return "ip6"
+	default:
+		return "ip"
+	}
 }

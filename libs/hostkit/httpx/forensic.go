@@ -70,6 +70,10 @@ func (b *ForensicBundle) AddSnippet(key, val string) {
 		b.Truncated = true
 		val = truncateUTF8Bytes(val, remaining)
 		if val == "" {
+			delete(b.Snippets, key)
+			if len(b.Snippets) == 0 {
+				b.Snippets = nil
+			}
 			return
 		}
 	}
@@ -141,25 +145,47 @@ func (b *ForensicBundle) sortedKeys() []string {
 	return keys
 }
 
+func collapseWS(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func maxBacktickRun(s string) int {
+	best, cur := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > best {
+				best = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return best
+}
+
 // FormatPrompt renders b as a clean, deterministic Markdown block suitable for
 // LLM root-cause triage prompts. Returns "" when b is nil or empty.
 func (b *ForensicBundle) FormatPrompt() string {
 	if b == nil {
 		return ""
 	}
-	if b.Kind == "" && b.Target == "" && b.Node == "" && b.CapturedAt.IsZero() && len(b.Snippets) == 0 {
+	kind := collapseWS(b.Kind)
+	target := collapseWS(b.Target)
+	node := collapseWS(b.Node)
+	if kind == "" && target == "" && node == "" && b.CapturedAt.IsZero() && len(b.Snippets) == 0 {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString("### Forensic Bundle\n")
-	if b.Kind != "" {
-		fmt.Fprintf(&sb, "- Kind: %s\n", b.Kind)
+	if kind != "" {
+		fmt.Fprintf(&sb, "- Kind: %s\n", kind)
 	}
-	if b.Target != "" {
-		fmt.Fprintf(&sb, "- Target: %s\n", b.Target)
+	if target != "" {
+		fmt.Fprintf(&sb, "- Target: %s\n", target)
 	}
-	if b.Node != "" {
-		fmt.Fprintf(&sb, "- Node: %s\n", b.Node)
+	if node != "" {
+		fmt.Fprintf(&sb, "- Node: %s\n", node)
 	}
 	if !b.CapturedAt.IsZero() {
 		fmt.Fprintf(&sb, "- CapturedAt: %s\n", b.CapturedAt.UTC().Format(time.RFC3339))
@@ -172,11 +198,12 @@ func (b *ForensicBundle) FormatPrompt() string {
 		if v == "" {
 			continue
 		}
-		fence := "```"
-		if strings.Contains(v, "```") {
-			fence = "~~~"
+		cleanKey := collapseWS(k)
+		if cleanKey == "" {
+			continue
 		}
-		fmt.Fprintf(&sb, "\n#### %s\n%s\n%s\n%s\n", k, fence, v, fence)
+		fence := strings.Repeat("`", max(3, maxBacktickRun(v)+1))
+		fmt.Fprintf(&sb, "\n#### %s\n%s\n%s\n%s\n", cleanKey, fence, v, fence)
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
@@ -194,14 +221,15 @@ func (b *ForensicBundle) SummaryLines(maxLines int) []string {
 		if len(lines) >= maxLines {
 			break
 		}
-		compact := strings.Join(strings.Fields(b.Snippets[k]), " ")
-		if compact == "" {
+		cleanKey := collapseWS(k)
+		compact := collapseWS(b.Snippets[k])
+		if cleanKey == "" || compact == "" {
 			continue
 		}
 		if len(compact) > summaryLineMaxBytes {
 			compact = truncateUTF8Bytes(compact, summaryLineMaxBytes-3) + "..."
 		}
-		lines = append(lines, k+": "+compact)
+		lines = append(lines, cleanKey+": "+compact)
 	}
 	if len(lines) == 0 {
 		return nil

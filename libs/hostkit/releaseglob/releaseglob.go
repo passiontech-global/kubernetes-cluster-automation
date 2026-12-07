@@ -193,7 +193,11 @@ func parseReleaseWorkflowLibs(src string) (pathsGlobs, libPathsGlobs map[string]
 			return nil, nil, fmt.Errorf("on.push.paths[%d] (line %d): unexpected negated libs glob %q", i, item.line, item.scalar)
 		}
 		if strings.HasPrefix(item.scalar, "libs/") {
-			pathsGlobs[strings.TrimSuffix(item.scalar, "/**")] = true
+			norm, nerr := normalizeReleaseLibGlob(item.scalar)
+			if nerr != nil {
+				return nil, nil, fmt.Errorf("on.push.paths[%d] (line %d): %w", i, item.line, nerr)
+			}
+			pathsGlobs[norm] = true
 		}
 	}
 
@@ -215,9 +219,26 @@ func parseReleaseWorkflowLibs(src string) (pathsGlobs, libPathsGlobs map[string]
 	}
 	libPathsGlobs = map[string]bool{}
 	for g := range strings.FieldsSeq(lpNode.scalar) {
-		libPathsGlobs[strings.TrimSuffix(g, "/**")] = true
+		norm, nerr := normalizeReleaseLibGlob(g)
+		if nerr != nil {
+			return nil, nil, fmt.Errorf("jobs.release.with.lib_paths (line %d): %w", lpNode.line, nerr)
+		}
+		libPathsGlobs[norm] = true
 	}
 	return pathsGlobs, libPathsGlobs, nil
+}
+
+func normalizeReleaseLibGlob(raw string) (string, error) {
+	if slices.Contains(moduleFiles, raw) {
+		return raw, nil
+	}
+	if base, ok := strings.CutSuffix(raw, "/**"); ok {
+		if slices.Contains(moduleFiles, base) {
+			return "", fmt.Errorf("module file %q must not carry /** suffix", raw)
+		}
+		return base, nil
+	}
+	return "", fmt.Errorf("lib directory glob %q must end with /**", raw)
 }
 
 // CheckDockerfileHostkitCopies asserts that apps/<app>/Dockerfile copies

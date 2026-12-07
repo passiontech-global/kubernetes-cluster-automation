@@ -1,11 +1,18 @@
 package httpx
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -25,10 +32,29 @@ func TestIsPrivateOrLinkLocalIP(t *testing.T) {
 		{"::ffff:169.254.169.254", true},
 		{"fe80::1", true},
 		{"0.0.0.0", true},
+		{"0.0.0.1", true},
+		{"0.255.255.254", true},
+		{"100.64.0.1", true},
+		{"100.127.255.254", true},
+		{"192.0.0.1", true},
+		{"198.18.0.1", true},
+		{"198.19.255.254", true},
+		{"255.255.255.255", true},
 		{"::", true},
+		{"::127.0.0.1", true},
+		{"::127.0.0.1%eth0", true},
+		{"::169.254.169.254", true},
+		{"::100.64.0.1", true},
+		{"::ffff:100.64.0.1", true},
+		{"64:ff9b::127.0.0.1", true},
+		{"64:ff9b::169.254.169.254", true},
+		{"64:ff9b:1::10.0.0.1", true},
 		{"224.0.0.1", true},
 		{"1.1.1.1", false},
 		{"8.8.8.8", false},
+		{"::8.8.8.8", false},
+		{"::ffff:8.8.8.8", false},
+		{"64:ff9b::8.8.8.8", false},
 		{"2606:4700:4700::1111", false},
 	}
 	for _, tc := range cases {
@@ -59,7 +85,17 @@ func TestValidateHTTPURL(t *testing.T) {
 		"http://169.254.169.254/latest/meta-data",
 		"http://10.0.0.5:8080",
 		"http://localhost:8080",
+		"http://localhost.:8080",
+		"http://localhost../api",
 		"http://sub.localhost/test",
+		"http://sub.localhost./test",
+		"http://0.0.0.1/api",
+		"http://100.64.0.1/api",
+		"http://192.0.0.1/api",
+		"http://198.18.0.1/api",
+		"http://255.255.255.255/api",
+		"http://[::127.0.0.1]/api",
+		"http://[64:ff9b::169.254.169.254]/latest/meta-data",
 	} {
 		if _, err := ValidateHTTPURL(bad, WithRejectPrivateIPs()); err == nil {
 			t.Fatalf("expected WithRejectPrivateIPs to reject %q", bad)
@@ -72,6 +108,15 @@ func TestValidateHTTPURL(t *testing.T) {
 	// Query/fragment, userinfo, and HTTPS-only options + error redaction.
 	if _, err := ValidateHTTPURL("https://user:supersecret@example.com/path?q=1", WithRejectQueryOrFragment()); err == nil || strings.Contains(err.Error(), "supersecret") {
 		t.Fatalf("expected redacted query rejection, got %v", err)
+	}
+	for _, frag := range []string{
+		"http://concourse-web:8080#",
+		"http://concourse-web:8080/?",
+		"http://concourse-web:8080/#frag",
+	} {
+		if _, err := ValidateHTTPURL(frag, WithRejectQueryOrFragment()); err == nil {
+			t.Fatalf("expected WithRejectQueryOrFragment to reject %q", frag)
+		}
 	}
 	if _, err := ValidateHTTPURL("https://user:supersecret@example.com/path", WithRejectUserinfo()); err == nil || strings.Contains(err.Error(), "supersecret") {
 		t.Fatalf("expected redacted userinfo rejection, got %v", err)
@@ -163,7 +208,10 @@ func TestSplitHostPortIPv6Safe(t *testing.T) {
 		":5432",
 		"[::1",
 		"[not-an-ip]",
+		"[not-an-ip]:5432",
 		"[127.0.0.1]",
+		"[127.0.0.1]:5432",
+		"[]:5432",
 		"a:b:c",
 	}
 	for _, in := range bad {
@@ -171,4 +219,153 @@ func TestSplitHostPortIPv6Safe(t *testing.T) {
 			t.Fatalf("SplitHostPortIPv6Safe(%q) succeeded with (%q, %q), want error", in, h, p)
 		}
 	}
+}
+
+// buildTestDNSReply builds a minimal DNS UDP response packet containing one
+// A record for a single-question DNS query.
+func buildTestDNSReply(query []byte, ip4 [4]byte) []byte {
+	resp := make([]byte, 0, len(query)+16)
+	resp = append(resp, query[0], query[1]) // Transaction ID
+	resp = append(resp, 0x81, 0x80)         // Standard query response, NoError
+	resp = append(resp, 0x00, 0x01)         // QDCOUNT = 1
+	resp = append(resp, 0x00, 0x01)         // ANCOUNT = 1
+	resp = append(resp, 0x00, 0x00, 0x00, 0x00)
+	// Echo Question section up through QTYPE+QCLASS.
+	pos := 12
+	for pos < len(query) && query[pos] != 0 {
+		pos += 1 + int(query[pos])
+	}
+	if pos+5 <= len(query) {
+		pos += 5
+	}
+	resp = append(resp, query[12:pos]...)
+	// Answer: pointer to name at offset 12, Type A, Class IN, TTL 60, RDLENGTH 4, IP.
+	resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04)
+	resp = append(resp, ip4[:]...)
+	return resp
+}
+
+func startFakeDNS(t *testing.T, onQuery func(qname string, count int32) [4]byte) (*net.Resolver, *atomic.Int32) {
+	t.Helper()
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var count atomic.Int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			c := count.Add(1)
+			pkt := append([]byte(nil), buf[:n]...)
+			ip := onQuery("", c)
+			_, _ = pc.WriteTo(buildTestDNSReply(pkt, ip), addr)
+		}
+	}()
+
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", pc.LocalAddr().String())
+		},
+	}
+	return resolver, &count
+}
+
+func TestNewSSRFSafeDialContext(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("rejects_literal_private_and_localhost", func(t *testing.T) {
+		dialCtx := NewSSRFSafeDialContext(nil, nil)
+		for _, target := range []string{
+			"127.0.0.1:80",
+			"[::1]:80",
+			"169.254.169.254:80",
+			"100.64.0.1:80",
+			"0.0.0.1:80",
+			"[64:ff9b::169.254.169.254]:80",
+			"localhost:80",
+			"localhost.:80",
+			"sub.localhost.:80",
+		} {
+			if conn, err := dialCtx(ctx, "tcp", target); err == nil {
+				_ = conn.Close()
+				t.Fatalf("expected rejection for %q", target)
+			}
+		}
+	})
+
+	t.Run("allowPrivate_allows_loopback_server", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: NewSSRFSafeDialContext(nil, func(host string) bool {
+					return host == "127.0.0.1"
+				}),
+			},
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		if rerr != nil {
+			t.Fatalf("NewRequestWithContext: %v", rerr)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("expected allowPrivate loopback request to succeed, got %v", err)
+		}
+		_ = resp.Body.Close()
+	})
+
+	t.Run("rejects_dns_resolving_to_private_ip", func(t *testing.T) {
+		resolver, _ := startFakeDNS(t, func(_ string, _ int32) [4]byte {
+			return [4]byte{169, 254, 169, 254}
+		})
+		dialCtx := NewSSRFSafeDialContext(&net.Dialer{Resolver: resolver}, nil)
+		if conn, err := dialCtx(ctx, "tcp4", "rebind.example.com:80"); err == nil {
+			_ = conn.Close()
+			t.Fatal("expected rejection when DNS resolves to 169.254.169.254")
+		}
+	})
+
+	t.Run("resolves_once_and_dials_validated_ip_literal", func(t *testing.T) {
+		// First DNS answer is public (93.184.216.34); any second lookup would
+		// rebind to 127.0.0.1. Verify exactly 1 DNS query and Control receives
+		// the validated IP literal directly.
+		resolver, queries := startFakeDNS(t, func(_ string, c int32) [4]byte {
+			if c == 1 {
+				return [4]byte{93, 184, 216, 34}
+			}
+			return [4]byte{127, 0, 0, 1}
+		})
+		errSentinel := errors.New("intercepted-after-validation")
+		var dialedAddr string
+		dialer := &net.Dialer{
+			Resolver: resolver,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				dialedAddr = address
+				return errSentinel
+			},
+		}
+		dialCtx := NewSSRFSafeDialContext(dialer, nil)
+		_, err := dialCtx(ctx, "tcp4", "public.example.com:443")
+		if !errors.Is(err, errSentinel) {
+			t.Fatalf("expected errSentinel from dialer.Control, got %v", err)
+		}
+		if dialedAddr != "93.184.216.34:443" {
+			t.Fatalf("dialed address = %q, want 93.184.216.34:443", dialedAddr)
+		}
+		if got := queries.Load(); got != 1 {
+			t.Fatalf("DNS query count = %d, want 1 (single-lookup TOCTOU elimination)", got)
+		}
+	})
 }

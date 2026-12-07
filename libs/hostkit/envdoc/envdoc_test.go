@@ -643,3 +643,31 @@ func main() {
 		t.Fatalf("ScanTree missed PPROF_ADDR via envx.LookupString: %v", res.Referenced)
 	}
 }
+
+func TestScanTreeRangeReassignWithTokenAssign(t *testing.T) {
+	root := t.TempDir()
+	envxDir := filepath.Join(root, "envxlib")
+	fixtureEnvx(t, envxDir)
+	modRoot := filepath.Join(root, "mod")
+	writeFile(t, filepath.Join(modRoot, "main.go"), `package main
+
+import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+
+func dynamicSlice() []string { return nil }
+
+func main() {
+	for _, k := range []string{"OUTER_STATIC_KEY"} {
+		for _, k = range dynamicSlice() {
+		}
+		_ = envx.Getenv(k, "")
+	}
+}
+`)
+	res, err := ScanTree(Options{Root: modRoot, EnvxDir: envxDir})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	if len(res.Unresolved) != 1 {
+		t.Fatalf("Unresolved = %v, want 1 unresolved site after inner for = range reassignment", res.Unresolved)
+	}
+}

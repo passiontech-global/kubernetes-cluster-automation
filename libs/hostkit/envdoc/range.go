@@ -324,6 +324,19 @@ func scanRangeBodyReassigns(body *ast.BlockStmt, names map[string]bindPos) (dynK
 		}
 		return false
 	}
+	taintIfBound := func(expr ast.Expr) {
+		id, ok := expr.(*ast.Ident)
+		if !ok || id.Name == "_" || isShadowed(id.Name) {
+			return
+		}
+		if pos, bound := names[id.Name]; bound {
+			if pos == bindKey {
+				dynKey = true
+			} else {
+				dynValue = true
+			}
+		}
+	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
 			if len(pushed) > 0 {
@@ -357,6 +370,9 @@ func scanRangeBodyReassigns(body *ast.BlockStmt, names map[string]bindPos) (dynK
 				if id, ok := x.Value.(*ast.Ident); ok {
 					declare(id.Name)
 				}
+			} else if x.Tok == token.ASSIGN {
+				taintIfBound(x.Key)
+				taintIfBound(x.Value)
 			}
 		case *ast.AssignStmt:
 			if x.Tok == token.DEFINE {
@@ -367,17 +383,7 @@ func scanRangeBodyReassigns(body *ast.BlockStmt, names map[string]bindPos) (dynK
 				}
 			} else {
 				for _, lhs := range x.Lhs {
-					id, ok := lhs.(*ast.Ident)
-					if !ok || id.Name == "_" || isShadowed(id.Name) {
-						continue
-					}
-					if pos, bound := names[id.Name]; bound {
-						if pos == bindKey {
-							dynKey = true
-						} else {
-							dynValue = true
-						}
-					}
+					taintIfBound(lhs)
 				}
 			}
 		case *ast.ValueSpec:
