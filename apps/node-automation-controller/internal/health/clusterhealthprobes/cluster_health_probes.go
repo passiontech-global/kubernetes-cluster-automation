@@ -55,7 +55,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/ported"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -124,7 +126,13 @@ type clusterHealthProber struct {
 	// FirstSeenLedger: this is an informational success clock for
 	// the seconds_since_success gauge, not a suppression window —
 	// there is no cooldown to gate and no streak to mature.
-	lastPass map[string]time.Time
+	lastPass    map[string]time.Time
+	lastOutcome map[string]bool
+
+	// pressureSweepSeq counts consecutive sweeps under API pressure so
+	// Tier1Core checks stretch to a 2x staggered cadence while Tier2Posture
+	// checks are shed and Tier0Emergency checks always run.
+	pressureSweepSeq int
 
 	// checks is the run() roster — built once at construction from
 	// the collected CheckRegs in the order SetupModules collected
@@ -169,6 +177,7 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 		Deps:        deps,
 		boot:        deps.Now(),
 		lastPass:    map[string]time.Time{},
+		lastOutcome: map[string]bool{},
 		parallelism: defaultCheckParallelism,
 	}
 	p.appendCheckRegs(d.CheckRegs)
@@ -287,11 +296,34 @@ func clampCheckParallelism(v int) int {
 type checkOutcome struct {
 	name     string
 	ran      bool
+	shed     bool
 	pass     bool
 	why      string
 	infra    error
 	stack    string
 	timedOut bool
+}
+
+var (
+	apiPressureActiveGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_automation_api_pressure_active",
+		Help: "1 while the operator adaptive API self-throttling tracker reports apiserver pressure.",
+	})
+	probeShedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_automation_probe_shed_total",
+		Help: "Total health-check executions shed or cadence-stretched due to apiserver pressure.",
+	}, []string{"check", "tier"})
+)
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(apiPressureActiveGauge, probeShedTotal)
+}
+
+func (p *clusterHealthProber) priorOutcomeOrTrue(name string) bool {
+	if prev, ok := p.lastOutcome[name]; ok {
+		return prev
+	}
+	return true
 }
 
 func (p *clusterHealthProber) run(ctx context.Context) error {
@@ -318,6 +350,21 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 		topo := p.Deps.ClusterTopology(ctx)
 		probefw.ObserveTopologyMetric(topo)
 	}
+	underPressure := false
+	if tracker := p.Deps.APIPressureTracker(); tracker != nil {
+		var snap kube.PressureSnapshot
+		underPressure, snap = tracker.UnderPressure(p.Now())
+		if underPressure {
+			apiPressureActiveGauge.Set(1)
+			p.pressureSweepSeq++
+			log.Info("API pressure active — shedding Tier2Posture checks and stretching Tier1Core cadence",
+				"reason", snap.Reason, "count429", snap.Count429, "count503", snap.Count503,
+				"p99", snap.P99Latency, "sweepSeq", p.pressureSweepSeq)
+		} else {
+			apiPressureActiveGauge.Set(0)
+			p.pressureSweepSeq = 0
+		}
+	}
 	// Deps.Heals accumulates one stamp per healed target under keys
 	// that outlive the object (pod/controller names) — bound the
 	// shared ledger once per sweep at the widest cooldown it serves.
@@ -327,8 +374,33 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	// live set (the stateful-masterless pattern: prune the ledger
 	// against the pass's seen keys).
 	seen := make(map[string]bool, len(p.checks))
-	for _, c := range p.checks {
+	shedMask := make([]bool, len(p.checks))
+	outcomes := make([]checkOutcome, len(p.checks))
+	tier1Ord := 0
+	for i, c := range p.checks {
 		seen[c.name] = true
+		if !underPressure {
+			continue
+		}
+		tier := probefw.ResolveShedTier(c.name, c.check)
+		switch tier {
+		case probefw.Tier2Posture:
+			shedMask[i] = true
+		case probefw.Tier1Core:
+			if (p.pressureSweepSeq+tier1Ord)%2 == 0 {
+				shedMask[i] = true
+			}
+			tier1Ord++
+		}
+		if shedMask[i] {
+			probeShedTotal.WithLabelValues(c.name, tier.String()).Inc()
+			outcomes[i] = checkOutcome{
+				name: c.name,
+				ran:  true,
+				shed: true,
+				pass: p.priorOutcomeOrTrue(c.name),
+			}
+		}
 	}
 
 	// Bounded worker pool: each check runs under its own PerCheck
@@ -338,10 +410,13 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	// fixed worker pool so the main goroutine never blocks on
 	// g.SetLimit and immediately begins streaming completed prefix
 	// slots to p.report.
-	outcomes := make([]checkOutcome, len(p.checks))
 	finished := make(chan int, len(p.checks))
 	jobs := make(chan int, len(p.checks))
 	for i := range p.checks {
+		if shedMask[i] {
+			finished <- i
+			continue
+		}
 		jobs <- i
 	}
 	close(jobs)
@@ -414,6 +489,9 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 					log.Info("health check exceeded per-check timeout",
 						"check", o.name)
 				}
+				if !o.shed {
+					p.lastOutcome[o.name] = o.pass
+				}
 				p.report(o.name, o.pass)
 				// A check FAIL is the product — it is reported via
 				// metrics and logged, never as a run error. Only
@@ -477,6 +555,11 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	for name := range p.lastPass {
 		if !seen[name] {
 			delete(p.lastPass, name)
+		}
+	}
+	for name := range p.lastOutcome {
+		if !seen[name] {
+			delete(p.lastOutcome, name)
 		}
 	}
 	return nil

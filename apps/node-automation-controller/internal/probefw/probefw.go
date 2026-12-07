@@ -162,6 +162,10 @@ type Deps struct {
 	// nil falls back to heal.DefaultPolicy().
 	Policy *heal.Policy
 
+	// APIPressure optionally injects an isolated APIPressureTracker for
+	// adaptive check shedding; nil falls back to kube.DefaultAPIPressureTracker().
+	APIPressure *kube.APIPressureTracker
+
 	// Prom is the shared Prometheus instant-query client the
 	// metrics-backed checks run through PromQuery; Timeout bounds
 	// each query below the check's own deadline.
@@ -219,6 +223,15 @@ func NewDeps(name string, cs kubernetes.Interface, dyn dynamic.Interface,
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 	})
 	return deps
+}
+
+// APIPressureTracker returns d.APIPressure when non-nil, else the
+// process-wide kube.DefaultAPIPressureTracker().
+func (d *Deps) APIPressureTracker() *kube.APIPressureTracker {
+	if d != nil && d.APIPressure != nil {
+		return d.APIPressure
+	}
+	return kube.DefaultAPIPressureTracker()
 }
 
 // ObserveTopologyMetric exports the active 2D cluster topology gauge pair.
