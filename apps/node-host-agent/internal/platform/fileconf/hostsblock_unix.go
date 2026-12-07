@@ -13,6 +13,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// acquireHostsFlock serializes updates across both host-side callers (sibling
+// lockFile -> targetPath) and DaemonSet bind-mount/read-only-dir callers (direct
+// targetPath lock only). Acquiring targetPath inside the sibling lock when
+// targetPath exists guarantees mutual exclusion between both paths on the same
+// inode while maintaining a strict lock order (no cycle possible).
 func acquireHostsFlock(ctx context.Context, targetPath, lockPath string) (func(), error) {
 	if isFileBindMount(targetPath) {
 		return acquireDirectHostsFlock(ctx, targetPath)
@@ -34,9 +39,21 @@ func acquireHostsFlock(ctx context.Context, targetPath, lockPath string) (func()
 		_ = f.Close()
 		return nil, err
 	}
-	return func() {
+	unlockSibling := func() {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		_ = f.Close()
+	}
+	unlockTarget, err := acquireDirectHostsFlock(ctx, targetPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return unlockSibling, nil
+		}
+		unlockSibling()
+		return nil, err
+	}
+	return func() {
+		unlockTarget()
+		unlockSibling()
 	}, nil
 }
 

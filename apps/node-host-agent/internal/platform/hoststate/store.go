@@ -269,23 +269,27 @@ func (s *Store) SetLatchMeta(name, meta string) {
 }
 
 // LatchMeta reads the persisted metadata paired with state-<name>, returning
-// "" when absent.
+// "" when absent. Checks the ENOSPC/EROFS RAM fallback table first so a
+// RAM-fallback update is never shadowed by older metadata on disk.
 func (s *Store) LatchMeta(name string) string {
 	if s == nil || s.shared == nil || name == "" {
 		return ""
 	}
 	p := s.MetaPath(name)
-	if s.Dir != "" {
-		if data, err := os.ReadFile(p); err == nil {
-			if m := strings.TrimSpace(strings.ToValidUTF8(string(data), "")); m != "" {
-				return m
-			}
-		}
-	}
 	s.shared.ramMu.RLock()
 	m := s.shared.ramMeta[filepath.Clean(p)]
 	s.shared.ramMu.RUnlock()
-	return m
+	if m != "" {
+		return m
+	}
+	if s.Dir != "" {
+		if data, err := os.ReadFile(p); err == nil {
+			if dm := strings.TrimSpace(strings.ToValidUTF8(string(data), "")); dm != "" {
+				return dm
+			}
+		}
+	}
+	return ""
 }
 
 // Exists reports whether state-<name> is present (e.g. the
