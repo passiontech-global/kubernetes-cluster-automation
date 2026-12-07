@@ -47,6 +47,7 @@ type fakePGServer struct {
 	mu        sync.Mutex
 	appName   []string
 	queries   []string
+	conns     atomic.Int64
 	tlsConfig *tls.Config
 	requireTL bool
 	handler   func(app, sql string) fakePGReply
@@ -95,6 +96,7 @@ func startFakePGWithTLS(t *testing.T, tlsCfg *tls.Config, requireTLS bool, handl
 }
 
 func (s *fakePGServer) serveConn(c net.Conn) {
+	s.conns.Add(1)
 	defer func() { _ = c.Close() }()
 	wireConn := c
 	r := bufio.NewReader(wireConn)
@@ -1426,5 +1428,63 @@ func TestWirePoolQueryStaleConnRetryBoundsCloseDeadline(t *testing.T) {
 	}
 	if !canceled {
 		t.Fatalf("expected closeCtx timeout to cancel stalled Close(Terminate) write (conns=%d)", len(snapshot))
+	}
+}
+
+// H-10: WireDirectLockedScript opens a fresh dedicated direct pgx
+// connection and closes it on return so TEMP tables, SET timeouts, and
+// advisory locks never leak back into a shared pool.
+func TestWireDirectLockedScriptDedicatedConnIsolation(t *testing.T) {
+	ctx := context.Background()
+	srv := startFakePG(t, func(_, _ string) fakePGReply {
+		return fakePGReply{tag: "OK"}
+	})
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
+		WireAddr:       srv.lis.Addr().String(),
+		DirectWireAddr: srv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     2 * time.Second,
+		LongCmdTimeout: 2 * time.Second,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	locked := WrapAdvisoryLockScript(20260921, "kcg_locked", "CREATE TEMP TABLE kcg_deleted(n int);\nSELECT 1;\n")
+	if _, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, locked); serr != nil {
+		t.Fatalf("first PsqlScript failed: %v", serr)
+	}
+	if _, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, locked); serr != nil {
+		t.Fatalf("second PsqlScript failed: %v", serr)
+	}
+	if fr.Count() != 0 {
+		t.Fatalf("expected direct wire without CLI fallback, got %v", fr.Cmds())
+	}
+	// Each locked script call must dial and close its own dedicated connection (>= 2 connections).
+	if got := srv.conns.Load(); got < 2 {
+		t.Fatalf("conns=%d want >= 2 (each locked script must use a dedicated conn, never reuse pooled session)", got)
+	}
+}
+
+// M-30: splitSQLStatements treats SQL double-quoted identifiers and
+// "" escapes atomically so embedded ;, --, /*, $, or ' never split.
+func TestSplitSQLStatementsDoubleQuotedIdentifier(t *testing.T) {
+	sql := `SELECT "my;weird""--/*$'ident" FROM "kine"; SELECT 2;`
+	stmts := splitSQLStatements(sql)
+	if len(stmts) != 2 {
+		t.Fatalf("got %d statements %q, want 2", len(stmts), stmts)
+	}
+	if stmts[0] != `SELECT "my;weird""--/*$'ident" FROM "kine"` || stmts[1] != "SELECT 2" {
+		t.Fatalf("stmts = %q", stmts)
 	}
 }

@@ -366,44 +366,22 @@ func TestGuardCycleStatsReadFailures(t *testing.T) {
 	}
 }
 
-// The marker-off-by-one hold: head-Tail at or under compact_rev
-// holds the marker at crev (zero chunk windows — only the vacuum
-// runs). The head <= Tail overshoot is covered by
-// TestGuardCycleHeadWithinTailSkips.
+// When crev >= target and nothing exists below crev (min_id >= crev),
+// the guard skips without opening a 0-chunk VACUUM session.
 func TestGuardCycleTargetHoldAndNeverCompacted(t *testing.T) {
-	cases := []struct {
-		name           string
-		stats          string
-		wantPrevTarget string // "prev_revision = N" in the chunk window
-		wantChunks     int
-	}{
-		// head=5000, crev=4900, Tail=1000 → target 4000 <= crev →
-		// hold at crev: no DO block, only the vacuum round.
-		{"hold at crev", "5000|4900|500000|4900\n", "", 0},
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "MAX(id)", Out: "5000|4900|500000|4900\n"},
+	})
+	res := k.Cycle(context.Background())
+	if res.fired || !res.ok {
+		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	for _, tc := range cases {
-		k, fr, _ := fixture(t, []testutil.ExecRule{
-			{Substr: "inspect", Out: "true"},
-			{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=7\n"},
-			guardAfterRule,
-			{Substr: "MAX(id)", Out: tc.stats},
-		})
-		res := k.Cycle(context.Background())
-		if !res.fired || !res.ok {
-			t.Fatalf("%s: res=%+v notes=%v", tc.name, res, res.notes)
-		}
-		var script string
-		for _, argv := range fr.Cmds() {
-			if s := strings.Join(argv, " "); strings.Contains(s, "pg_try_advisory_lock(20260921)") {
-				script = s
-			}
-		}
-		got := strings.Count(script, "DO $$")
-		if got != tc.wantChunks ||
-			(tc.wantPrevTarget != "" && !strings.Contains(script, tc.wantPrevTarget)) {
-			t.Fatalf("%s: chunks=%d want %d, prevTarget %q in:\n%s",
-				tc.name, got, tc.wantChunks, tc.wantPrevTarget, script)
-		}
+	if strings.Contains(fr.Joined(), "pg_try_advisory_lock(20260921)") || strings.Contains(fr.Joined(), "VACUUM") {
+		t.Fatalf("0-chunk cycle unexpectedly ran VACUUM:\n%s", fr.Joined())
+	}
+	if !strings.Contains(strings.Join(res.notes, ";"), "compact skipped: compact_rev=4900 already >= target=4900") {
+		t.Fatalf("notes=%v want compact skipped", res.notes)
 	}
 }
 
@@ -442,23 +420,20 @@ func TestGuardCycleBelowHorizonSweep(t *testing.T) {
 	}
 }
 
-// The same hold-at-crev shape WITHOUT the rows-debt backlog (min_id
-// already at the marker) keeps the vacuum-only session — no sweep
-// chunks, no marker move.
+// The same hold-at-crev shape WITHOUT dead-row backlog below crev
+// (min_id already at the marker) skips cleanly without a 0-chunk VACUUM.
 func TestGuardCycleHoldAtCrevNoBacklog(t *testing.T) {
 	k, fr, _ := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=7\n"},
-		guardAfterRule,
 		// min_id == crev → nothing below the horizon to sweep.
 		{Substr: "MAX(id)", Out: "5000|4900|500000|4900\n"},
 	})
 	res := k.Cycle(context.Background())
-	if !res.fired || !res.ok {
+	if res.fired || !res.ok {
 		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	if got := strings.Count(fr.Joined(), "DO $$"); got != 0 {
-		t.Fatalf("chunks=%d want 0:\n%s", got, fr.Joined())
+	if strings.Contains(fr.Joined(), "DO $$") || strings.Contains(fr.Joined(), "VACUUM") {
+		t.Fatalf("0-chunk cycle unexpectedly ran DO/VACUUM:\n%s", fr.Joined())
 	}
 }
 
@@ -624,5 +599,46 @@ func TestGuardAbortsWhenMaintLockReReadFails(t *testing.T) {
 	}
 	if strings.Contains(fr.Joined(), "pg_try_advisory_lock") {
 		t.Fatalf("compact script ran with unclamped pre-lock target despite re-read failure:\n%s", fr.Joined())
+	}
+}
+
+// H-09: when min_id=1 sits tens of millions below compact_rev, the
+// below-horizon sweep starts at compact_rev and steps downward via
+// sweep-cursor instead of rescanning already-empty [1..3M] forever.
+func TestGuardCycleSweepStartsFromCrevDownward(t *testing.T) {
+	k, fr, dir := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=120\n"},
+		guardAfterRule,
+		{Substr: "MAX(id)", Out: "50000500|50000000|500000|1\n"},
+	})
+	// Cycle 1: sweep [47000000, 50000000] (MaxChunks*ChunkRevisions = 3,000,000).
+	res := k.Cycle(context.Background())
+	if !res.ok || !res.fired || res.deleted != 120 {
+		t.Fatalf("cycle 1: res=%+v notes=%v", res, res.notes)
+	}
+	j1 := fr.Joined()
+	if !strings.Contains(j1, "kp.id >= 47000000 AND kp.id <= 47150000") {
+		t.Fatalf("cycle 1 sweep did not start top-down at 47000000:\n%s", j1)
+	}
+	if cur, cerr := kdeps.ReadIntFile(filepath.Join(dir, "guard", guardFileSweepCursor)); cerr != nil || cur != 47000000 {
+		t.Fatalf("cycle 1 sweep-cursor = (%d, %v), want 47000000", cur, cerr)
+	}
+
+	// Cycle 2 continues downward from cursor: [44000000, 47000000].
+	fr.ClearLog()
+	res2 := k.Cycle(context.Background())
+	if !res2.ok || !res2.fired {
+		t.Fatalf("cycle 2: res=%+v notes=%v", res2, res2.notes)
+	}
+	j2 := fr.Joined()
+	if !strings.Contains(j2, "kp.id >= 44000000 AND kp.id <= 44150000") {
+		t.Fatalf("cycle 2 sweep did not step down to 44000000:\n%s", j2)
+	}
+	if strings.Contains(j2, "kp.id <= 50000000") {
+		t.Fatalf("cycle 2 re-swept top window:\n%s", j2)
+	}
+	if cur, cerr := kdeps.ReadIntFile(filepath.Join(dir, "guard", guardFileSweepCursor)); cerr != nil || cur != 44000000 {
+		t.Fatalf("cycle 2 sweep-cursor = (%d, %v), want 44000000", cur, cerr)
 	}
 }

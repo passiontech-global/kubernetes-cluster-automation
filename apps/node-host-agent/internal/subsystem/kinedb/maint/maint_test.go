@@ -559,31 +559,40 @@ func TestMaintFallbackVacuumFail(t *testing.T) {
 	}
 }
 
-// The advisory-lock probe failing is best-effort: note, then the
-// repack still runs this cycle.
-func TestMaintLockProbeFailContinues(t *testing.T) {
+// HoldAdvisoryLock error fails repack safely without running pg_repack.
+func TestMaintLockHoldFailSkipsRepack(t *testing.T) {
 	k, fr, _ := fixture(t, maintBloatRules)
-	fr.FailOn("-d postgres -v ON_ERROR_STOP=1", errors.New("psql died"))
+	fr.FailOn("pg_sleep(86400)", errors.New("psql died"))
+	fr.On("pg_locks", "0\n")
 	res := k.Cycle(context.Background())
-	if res.repackState != "done" || !res.okRepack {
-		t.Fatalf("res=%+v", res)
+	if res.repackState != "fail" || res.okRepack {
+		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	if !containsNote(res.notes, "repack-lock-probe-fail") {
-		t.Fatalf("notes=%v want repack-lock-probe-fail", res.notes)
+	if strings.Contains(fr.Joined(), "--no-superuser-check") {
+		t.Fatalf("pg_repack ran when advisory lock hold failed:\n%s", fr.Joined())
+	}
+	if !containsNote(res.notes, "repack-lock-hold-fail") {
+		t.Fatalf("notes=%v want repack-lock-hold-fail", res.notes)
 	}
 }
 
 // A busy compact-guard lock skips ONLY the repack — heavy script
-// untouched, repack state skipped-lock-busy, okRepack stays true.
+// untouched, repack state skipped-lock-busy, okRepack stays true, and
+// Wave 2.5 eliminates any separate pre-lock km_probe query.
 func TestMaintLockBusySkipsRepack(t *testing.T) {
 	k, fr, _ := fixture(t, maintBloatRules)
-	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
+	fr.On("pg_try_advisory_lock(20260921)", kdeps.LockBusyMarker+"\n")
+	fr.On("pg_locks", "0\n")
 	res := k.Cycle(context.Background())
 	if res.repackState != "skipped-lock-busy" || !res.okRepack {
 		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	if strings.Contains(fr.Joined(), "--no-superuser-check") {
-		t.Fatalf("pg_repack ran while the guard lock was busy:\n%s", fr.Joined())
+	j := fr.Joined()
+	if strings.Contains(j, "--no-superuser-check") {
+		t.Fatalf("pg_repack ran while the guard lock was busy:\n%s", j)
+	}
+	if strings.Contains(j, "km_probe") {
+		t.Fatalf("redundant pre-lock km_probe query should be removed:\n%s", j)
 	}
 	if !containsNote(res.notes, "compact-guard advisory lock busy") {
 		t.Fatalf("notes=%v", res.notes)
@@ -1116,5 +1125,66 @@ func TestMaintRepackPropagatesPGSSLMODE(t *testing.T) {
 	}
 	if !sawRequire {
 		t.Fatalf("pg_repack missing PGSSLMODE=require propagation: envs=%v", fr.Envs())
+	}
+}
+
+// H-11: reapInvalidIndexes excludes active pg_stat_progress_create_index
+// builds, runs under MaintMu, executes DROP INDEX CONCURRENTLY under
+// advisory lock 20260921, and skips cleanly when the lock is busy.
+func TestMaintReaperExcludesInProgressAndLocks(t *testing.T) {
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "indisvalid", Out: "kine_name_idx_ccnew\n"},
+		{Substr: "DROP INDEX CONCURRENTLY", Out: kdeps.LockBusyMarker + "\n"},
+	})
+	// Hold MaintMu externally: Cycle must block before indisvalid / DROP INDEX.
+	k.d.MaintMu.Lock()
+	done := make(chan *Result, 1)
+	go func() {
+		done <- k.Cycle(context.Background())
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if fr.Ran("indisvalid") || fr.Ran("DROP INDEX CONCURRENTLY") {
+		k.d.MaintMu.Unlock()
+		t.Fatalf("reapInvalidIndexes ran while MaintMu was held:\n%s", fr.Joined())
+	}
+	k.d.MaintMu.Unlock()
+	cRes := <-done
+	if cRes.invalidDropped != 0 || !containsNote(cRes.notes, "drop-index-kine_name_idx_ccnew-skipped: compact-guard advisory lock busy") {
+		t.Fatalf("expected busy lock skip on drop, dropped=%d notes=%v", cRes.invalidDropped, cRes.notes)
+	}
+	j := fr.Joined()
+	if !strings.Contains(j, "pg_stat_progress_create_index") {
+		t.Fatalf("invalid index query must exclude pg_stat_progress_create_index:\n%s", j)
+	}
+	if !strings.Contains(j, "pg_try_advisory_lock(20260921)") || !strings.Contains(j, `DROP INDEX CONCURRENTLY IF EXISTS "kine_name_idx_ccnew"`) {
+		t.Fatalf("invalid index drop must hold advisory lock 20260921:\n%s", j)
+	}
+}
+
+// L-03: CREATE EXTENSION IF NOT EXISTS pg_repack uses PsqlQueryEnv so
+// PGSSLMODE is propagated consistently.
+func TestMaintCreateExtensionPropagatesPGSSLMODE(t *testing.T) {
+	t.Setenv("PGSSLMODE", "require")
+	k, fr, _ := fixture(t, maintBloatRules)
+	res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+	k.runRepackIfBloated(context.Background(), "pg", "postgres", "secret", res, func(string) {})
+	if res.repackState != "done" {
+		t.Fatalf("repackState=%q notes=%v", res.repackState, res.notes)
+	}
+	var sawExtArg, sawExtEnv bool
+	for i, argv := range fr.Cmds() {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "CREATE EXTENSION IF NOT EXISTS pg_repack") {
+			sawExtArg = strings.Contains(joined, "-e PGSSLMODE")
+			for _, kv := range fr.Envs()[i] {
+				if kv == "PGSSLMODE=require" {
+					sawExtEnv = true
+				}
+			}
+		}
+	}
+	if !sawExtArg || !sawExtEnv {
+		t.Fatalf("CREATE EXTENSION missing PGSSLMODE=require: sawExtArg=%v sawExtEnv=%v cmds=%v", sawExtArg, sawExtEnv, fr.Cmds())
 	}
 }

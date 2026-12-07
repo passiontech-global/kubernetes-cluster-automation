@@ -120,3 +120,12 @@ func TestCooldownActive(t *testing.T) {
 		t.Fatal("self-healed cooldown must expire after one window")
 	}
 }
+
+func TestEnvValueLastAssignmentWins(t *testing.T) {
+	data := "POSTGRES_PASSWORD=first\n" +
+		"# POSTGRES_PASSWORD=commented\n" +
+		"export POSTGRES_PASSWORD='second-secret'\n"
+	if got := EnvValue(data, "POSTGRES_PASSWORD"); got != "second-secret" {
+		t.Fatalf("EnvValue(duplicate) = %q, want second-secret", got)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,10 +81,15 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 	if err := os.Chmod(g.d.Cfg.BackupDir, 0o700); err != nil {
 		note(fmt.Sprintf("backup-dir-chmod-fail: %v", err))
 	}
-	// Stale/absent: only create when the fs has headroom.
+	// Stale/absent: only create when the host backup fs AND container /tmp
+	// have headroom (pg_dump -Fc stages inside container /tmp before cp).
 	if st, err := g.d.Cfg.StatFSFn(g.d.Cfg.BackupDir); err != nil ||
 		st <= backupMinFreeRatio {
 		note("backup-skipped-low-free")
+		return
+	}
+	if low, ratio, ok := g.containerTmpLowFree(ctx, pg); ok && low {
+		note(fmt.Sprintf("backup-skipped-container-tmp-low-free (free=%.1f%%)", ratio*100))
 		return
 	}
 	// Dump inside a private 0700 temp dir inside the container with
@@ -184,6 +190,30 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 		// would fill the backup fs — keep only the newest few.
 		pruneDumps(g.d.Cfg.BackupDir)
 	}
+}
+
+// containerTmpLowFree checks container /tmp free ratio via POSIX `df -P /tmp`.
+// Returns (low, freeRatio, parsedOK); if df is unavailable or unparseable,
+// parsedOK=false so callers do not fail closed on non-standard containers/mocks.
+func (g *Guard) containerTmpLowFree(ctx context.Context, pg string) (low bool, ratio float64, ok bool) {
+	out, err := g.d.Exec(ctx, []string{g.d.Cfg.Runtime, "exec", pg, "df", "-P", "/tmp"}, "")
+	if err != nil {
+		return false, 0, false
+	}
+	for ln := range strings.SplitSeq(out, "\n") {
+		f := strings.Fields(ln)
+		if len(f) < 6 || f[1] == "1024-blocks" {
+			continue
+		}
+		used, uerr := strconv.ParseInt(f[2], 10, 64)
+		avail, aerr := strconv.ParseInt(f[3], 10, 64)
+		if uerr != nil || aerr != nil || used < 0 || avail < 0 || used+avail <= 0 {
+			continue
+		}
+		ratio = float64(avail) / float64(used+avail)
+		return ratio <= backupMinFreeRatio, ratio, true
+	}
+	return false, 0, false
 }
 
 // pruneDumps deletes all but the newest backupKeepDumps *.dump

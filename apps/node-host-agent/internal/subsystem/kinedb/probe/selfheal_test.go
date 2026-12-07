@@ -262,8 +262,8 @@ func TestPGBStarveHalfOpenSvActive(t *testing.T) {
 		t.Fatalf("RECONNECT fired on the FIRST half-open probe:\n%s", fr.Joined())
 	}
 	k.Cycle(context.Background())
-	if !strings.Contains(fr.Joined(), "-d pgbouncer -Aqc RECONNECT") {
-		t.Fatalf("RECONNECT did not fire on the second half-open probe:\n%s", fr.Joined())
+	if !strings.Contains(fr.Joined(), "-e PGPASSWORD -e PGAPPNAME") || !strings.Contains(fr.Joined(), "-d pgbouncer -Aqc RECONNECT") {
+		t.Fatalf("RECONNECT did not fire with PGAPPNAME on the second half-open probe:\n%s", fr.Joined())
 	}
 	if v, err := kdeps.ReadIntFile(filepath.Join(
 		k.d.Cfg.GuardStateDir, pgbStarveFile)); err != nil || v != 2 {

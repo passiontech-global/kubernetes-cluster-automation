@@ -446,30 +446,17 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 	}
 
 	// onDone must only be called after <-done has fired so reading
-	// holdOut/holdErr is race-free.
+	// holdOut/holdErr is race-free. Because the hold session has already
+	// exited, onDone NEVER returns held=true (H-12).
 	onDone := func() (func(), bool, error) {
+		cancel()
+		<-done
 		if err := ctx.Err(); err != nil {
-			cancel()
-			<-done
 			if holdErr != nil || !strings.Contains(holdOut, "advisory-lock-busy") {
 				terminateHold()
 			}
 			return nil, false, err
 		}
-		heldNow := lockHeld()
-		if err := ctx.Err(); err != nil {
-			cancel()
-			<-done
-			if heldNow || holdErr != nil || !strings.Contains(holdOut, "advisory-lock-busy") {
-				terminateHold()
-			}
-			return nil, false, err
-		}
-		if heldNow {
-			return releaseFn, true, nil
-		}
-		cancel()
-		<-done
 		if holdErr == nil && strings.Contains(holdOut, "advisory-lock-busy") {
 			return nil, false, nil
 		}

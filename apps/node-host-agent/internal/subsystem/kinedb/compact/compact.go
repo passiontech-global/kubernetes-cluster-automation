@@ -30,6 +30,7 @@ package compact
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -45,6 +46,7 @@ const (
 	guardFileLastCompactRev = "last-compact-rev"
 	guardFileFreeze         = "freeze-cycles"
 	guardFileCompactTS      = "last-compact-ts"
+	guardFileSweepCursor    = "sweep-cursor"
 )
 
 // reDeleted matches the `deleted=N` notices the compact script's
@@ -95,6 +97,19 @@ func (g *Guard) writeGuardCompactTS(ts int64) {
 	kdeps.WriteIntFile(filepath.Join(g.d.Cfg.GuardStateDir, guardFileCompactTS), ts)
 }
 
+func (g *Guard) readSweepCursor() int64 {
+	v, _ := kdeps.ReadIntFile(filepath.Join(g.d.Cfg.GuardStateDir, guardFileSweepCursor))
+	return v
+}
+
+func (g *Guard) writeSweepCursor(v int64) {
+	kdeps.WriteIntFile(filepath.Join(g.d.Cfg.GuardStateDir, guardFileSweepCursor), v)
+}
+
+func (g *Guard) clearSweepCursor() {
+	_ = os.Remove(filepath.Join(g.d.Cfg.GuardStateDir, guardFileSweepCursor))
+}
+
 // guardTrigger is the pure trigger predicate — separated for tests.
 func (g *Guard) guardTrigger(head, compactRev, rows, retained, freeze int64, prev guardState) (bool, string) {
 	switch {
@@ -138,8 +153,16 @@ func (g *Guard) buildCompactScript(cur, target int64) string {
 	return g.buildChunkDeleteScript(cur, target, true)
 }
 
+// buildSweepScript sweeps dead/shadowed rows in [minID, crev] in bounded
+// chunks without advancing compact_rev_key. When crev - minID exceeds one
+// session's MaxChunks * ChunkRevisions span, it sweeps downward from crev
+// (latest history first) rather than pinning at MIN(id) = 1 (H-09).
 func (g *Guard) buildSweepScript(minID, crev int64) string {
-	return g.buildChunkDeleteScript(minID, crev, false)
+	start := minID
+	if maxSpan := int64(g.d.Cfg.MaxChunks) * g.d.Cfg.ChunkRevisions; maxSpan > 0 && crev-start > maxSpan {
+		start = crev - maxSpan
+	}
+	return g.buildChunkDeleteScript(start, crev, false)
 }
 
 func (g *Guard) buildChunkDeleteScript(cur, target int64, advanceMarker bool) string {

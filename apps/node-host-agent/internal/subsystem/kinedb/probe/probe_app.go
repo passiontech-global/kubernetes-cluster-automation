@@ -43,7 +43,7 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	out, used, err := p.d.WirePoolQuery(ctx, "postgres", user, pass, kdeps.AppNameProbe, "select 1", false)
 	if !used {
 		out, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-			"-e", "PGPASSWORD", pg,
+			"-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
 			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
 			"-U", user, "-d", "postgres", "-tAc", "select 1"), "")
 	}
@@ -76,7 +76,7 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	pools, poolsUsed, err := p.d.WirePoolQuery(ctx, pgbAdminDB, user, pass, kdeps.AppNameProbe, "SHOW POOLS", true)
 	if !poolsUsed {
 		pools, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-			"-e", "PGPASSWORD", pg,
+			"-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
 			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
 			"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"), "")
 	}

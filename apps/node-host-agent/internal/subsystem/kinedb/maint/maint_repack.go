@@ -28,9 +28,6 @@ func (m *Maint) maintRun(ctx context.Context, pg, user, pass string,
 		}
 	}()
 
-	// (a0) invalid-index-reaper — BEFORE the reindex.
-	m.reapInvalidIndexes(ctx, pg, user, pass, res, note)
-
 	// Wave-3 #1: check/auto-widen narrow sequence before heavy maintenance.
 	m.checkAndWidenSequence(ctx, pg, user, pass, res, note)
 
@@ -53,13 +50,16 @@ func (m *Maint) maintRun(ctx context.Context, pg, user, pass string,
 		return
 	}
 
-	// Serialize the whole heavy window (reindex → freeze → sizes →
-	// urgent reindex → repack) against the compact guard's
+	// Serialize the whole heavy window (invalid-index-reaper → reindex →
+	// freeze → sizes → urgent reindex → repack) against the compact guard's
 	// advisory-locked session — MaintMu is the local half; the pg
 	// advisory lock (and the repack hold session) stays the
 	// cross-session arbiter.
 	m.d.MaintMu.Lock()
 	defer m.d.MaintMu.Unlock()
+
+	// (a0) invalid-index-reaper — inside MaintMu + advisory lock, BEFORE the reindex (H-11).
+	m.reapInvalidIndexes(ctx, pg, user, pass, res, note)
 
 	stampEpoch = m.runHeavyReindexAndFreeze(ctx, pg, user, pass, freeze, res, note)
 
@@ -149,14 +149,6 @@ func (m *Maint) runRepackIfBloated(
 		}
 		return
 	}
-	if pout, perr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, m.buildLockProbe()); perr != nil {
-		note(fmt.Sprintf("repack-lock-probe-fail: %v", perr))
-	} else if strings.Contains(pout, kdeps.LockBusyMarker) {
-		res.repackState = "skipped-lock-busy"
-		note("repack skipped: compact-guard advisory lock busy")
-		logger().Warn("kinedb: pg_repack skipped — compact-guard advisory lock busy")
-		return
-	}
 	repackBin, rerr := repackBinPath(ctx, m.d, pg)
 	if rerr != nil {
 		note(fmt.Sprintf("repack-lookup-fail: %v", rerr))
@@ -184,7 +176,7 @@ func (m *Maint) runRepackIfBloated(
 	}
 	if !held {
 		res.repackState = "skipped-lock-busy"
-		note("repack skipped: advisory lock taken between probe and hold")
+		note("repack skipped: compact-guard advisory lock busy")
 		return
 	}
 	defer release()
@@ -192,7 +184,7 @@ func (m *Maint) runRepackIfBloated(
 	// before recreating the extension, so a concurrent pg_repack or
 	// lock holder is never disrupted.
 	m.dropRepackLeftovers(ctx, pg, user, pass, note)
-	if _, err := m.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameMaint), m.d.PsqlArgs(pg, user, false,
+	if _, err := m.d.ExecEnv(ctx, m.d.PsqlQueryEnv(pass, kdeps.AppNameMaint), m.d.PsqlArgs(pg, user, false,
 		"-qc", "CREATE EXTENSION IF NOT EXISTS pg_repack"), ""); err != nil {
 		res.okRepack = false
 		res.repackState = "fail"

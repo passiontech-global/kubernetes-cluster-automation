@@ -89,16 +89,6 @@ func (m *Maint) urgentReindex(ctx context.Context, pg, user, pass string,
 	// shape (try-lock → REINDEX TABLE CONCURRENTLY → unlock); a busy
 	// lock skips WITHOUT stamping the cooldown — the compact ends in
 	// VACUUM anyway and the bloat persists (heavy-block parity).
-	if pout, perr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, m.buildLockProbe()); perr != nil {
-		note(fmt.Sprintf("urgent-reindex-lock-probe-fail: %v", perr))
-		res.urgentState = "skipped-lock-busy"
-		return
-	} else if strings.Contains(pout, kdeps.LockBusyMarker) {
-		res.urgentState = "skipped-lock-busy"
-		note("urgent reindex skipped: compact-guard advisory lock busy")
-		logger().Warn("kinedb: urgent reindex skipped — compact-guard advisory lock busy")
-		return
-	}
 	t0 := m.d.Cfg.Clock.Now()
 	sout, serr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint,
 		m.buildHeavyScript(false))

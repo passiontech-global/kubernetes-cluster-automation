@@ -380,4 +380,33 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 			t.Fatalf("busy exit took %v, expected <250ms (no 500ms sleep fall-through)", elapsed)
 		}
 	})
+
+	// H-12: if <-done fires after pg_try_advisory_lock returned non-busy
+	// (e.g. a spurious exit or peer row race), onDone must never return held=true
+	// even if pg_locks somehow returns "1".
+	t.Run("done_never_reports_held_even_if_pglocks_nonzero", func(t *testing.T) {
+		d, _, _ := fixture(t, nil)
+		var termRan atomic.Bool
+		d.Cfg.Run = func(_ context.Context, _ []string, _ []string, stdin string) (string, error) {
+			if strings.Contains(stdin, "pg_try_advisory_lock") {
+				return "\n", nil // exits immediately without busy marker
+			}
+			if strings.Contains(stdin, "pg_locks") {
+				return "1\n", nil
+			}
+			if strings.Contains(stdin, "pg_terminate_backend") {
+				termRan.Store(true)
+				return "t\n", nil
+			}
+			return "", nil
+		}
+		rel, held, err := d.holdAdvisoryLock(context.Background(), "pg", "u", "p", AppNameMaint, 50*time.Millisecond,
+			func(done <-chan struct{}) { <-done })
+		if rel != nil || held || err != nil {
+			t.Fatalf("got (%v, %v, %v), want (nil, false, nil)", rel != nil, held, err)
+		}
+		if !termRan.Load() {
+			t.Fatal("expected pg_terminate_backend cleanup after unexpected exit")
+		}
+	})
 }

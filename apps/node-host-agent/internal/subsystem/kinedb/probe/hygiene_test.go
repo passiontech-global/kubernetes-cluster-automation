@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdepstest"
@@ -772,6 +773,60 @@ func TestDeadTupleVacuumScriptFailure(t *testing.T) {
 	}
 	if len(notes) != 1 || !strings.Contains(notes[0], "dead-tuple-vacuum-fail") {
 		t.Fatalf("notes=%v", notes)
+	}
+}
+
+// H-13: busy advisory lock does NOT consume the 30m dead-tuple cooldown
+// (next cycle retries immediately once compact finishes), and exceeding
+// LongCmdTimeout reaps orphaned nha_probe backends.
+func TestDeadTupleVacuumLockBusyAndTimeoutReaps(t *testing.T) {
+	k, fr, dir := fixture(t, hygieneRules)
+	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
+	var notes1 []string
+	if k.deadTupleVacuum(context.Background(), "pg", "postgres", "secret",
+		func(s string) { notes1 = append(notes1, s) }) {
+		t.Fatal("busy lock must not report vacuum fired")
+	}
+	if !strings.Contains(strings.Join(notes1, ";"), "dead-tuple-vacuum lock busy") {
+		t.Fatalf("notes1=%v want lock busy", notes1)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "guard", deadTupleVacuumFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("busy lock unexpectedly stamped cooldown file: err=%v", err)
+	}
+
+	// Next call without busy lock fires immediately and spends cooldown.
+	fr.On("-d postgres -v ON_ERROR_STOP=1", "VACUUM\n")
+	if !k.deadTupleVacuum(context.Background(), "pg", "postgres", "secret", func(string) {}) {
+		t.Fatal("subsequent unlocked call should fire after busy skip")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "guard", deadTupleVacuumFile)); err != nil {
+		t.Fatalf("cooldown file not written after successful vacuum: %v", err)
+	}
+
+	// LongBudgetExceeded triggers orphaned nha_probe backend reap.
+	now := time.Unix(kdepstest.TestNow, 0)
+	rules2 := append(append([]testutil.ExecRule(nil), hygieneRules...), testutil.ExecRule{Substr: "pg_terminate_backend", Out: "t\n"})
+	k2, fr2, _ := fixture(t, rules2)
+	k2.d.Cfg.LongCmdTimeout = 10 * time.Second
+	k2.d.Cfg.Clock.Set(func() time.Time { return now })
+	origRun := k2.d.Cfg.Run
+	k2.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(stdin, "pg_try_advisory_lock") {
+			now = now.Add(11 * time.Second)
+			return "", context.DeadlineExceeded
+		}
+		return origRun(ctx, env, argv, stdin)
+	}
+	var notes2 []string
+	if k2.deadTupleVacuum(context.Background(), "pg", "postgres", "secret",
+		func(s string) { notes2 = append(notes2, s) }) {
+		t.Fatal("timed-out vacuum must not report fired")
+	}
+	if !strings.Contains(strings.Join(notes2, ";"), "terminated 1 orphaned probe vacuum backend(s)") {
+		t.Fatalf("notes2=%v want orphan reap note", notes2)
+	}
+	if !fr2.Ran("pg_terminate_backend") {
+		t.Fatalf("orphan reaper did not run: %s", fr2.Joined())
 	}
 }
 

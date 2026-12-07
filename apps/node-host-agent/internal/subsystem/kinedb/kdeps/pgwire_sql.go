@@ -179,14 +179,16 @@ func hasPsqlMetaCommand(script string) bool {
 }
 
 // splitSQLStatements splits sql into top-level statements separated by
-// semicolons, honoring single quotes, dollar-quoted blocks ($$...$$,
-// $tag$...$tag$), -- line comments, and /* ... */ block comments.
+// semicolons, honoring single quotes, double-quoted identifiers ("..." with ""
+// escapes), dollar-quoted blocks ($$...$$, $tag$...$tag$), -- line comments,
+// and /* ... */ block comments.
 func splitSQLStatements(sql string) []string {
 	var stmts []string
 	start := 0
 	n := len(sql)
 	var dollarTag string
 	inSingle := false
+	inDouble := false
 	inLineComment := false
 	blockCommentDepth := 0
 
@@ -225,9 +227,21 @@ func splitSQLStatements(sql string) []string {
 			}
 			continue
 		}
+		if inDouble {
+			if c == '"' {
+				if i+1 < n && sql[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
 		switch c {
 		case '\'':
 			inSingle = true
+		case '"':
+			inDouble = true
 		case '-':
 			if i+1 < n && sql[i+1] == '-' {
 				inLineComment = true

@@ -329,7 +329,7 @@ func (p *Probe) checkPGBWedge(ctx context.Context, pg, pgb, user, pass string,
 			execArgv = append(execArgv, "-e", "PGSSLMODE")
 			execEnv = kdeps.WithPGSSLMode(execEnv, poolerSSL)
 		}
-		execArgv = append(execArgv, "-e", "PGPASSWORD", pg,
+		execArgv = append(execArgv, "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
 			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
 			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT")
 		_, err := p.d.ExecEnv(ctx, execEnv, execArgv, "")
