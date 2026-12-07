@@ -126,6 +126,12 @@ const (
 	// while preemptive image/log cleanup reclaims contiguous extents.
 	nodeXFSFragmentationCordonAge = 15 * time.Minute
 
+	// host-network-problems-precordon (P14) — isolated HostNetworkProblems
+	// (NIC TX timeout / sustained CRC) gets a 2-minute fuse, strictly gated
+	// behind FleetFaultCorrelator.SharedNetworkFault so single-node dying NICs
+	// are cordoned while multi-node/TOR outages are vetoed.
+	nodeHostNetworkProblemsCordonAge = 2 * time.Minute
+
 	// Local condition types defined here rather than libs/hostkit/nodecond
 	// because libs/hostkit is outside Wave 6 module ownership.
 	condKubeletCheckpointMismatch = corev1.NodeConditionType("KubeletCheckpointMismatch")
@@ -203,6 +209,7 @@ var nodeOverloadedConds = kube.CondTypes(nodecond.NodeOverloadedPreCordonNames)
 var (
 	nodeKubeletCheckpointMismatchConds = []corev1.NodeConditionType{condKubeletCheckpointMismatch}
 	nodeXFSFragmentationConds          = []corev1.NodeConditionType{condXFSFragmentationPressure}
+	nodeHostNetworkProblemsConds       = []corev1.NodeConditionType{corev1.NodeConditionType(nodecond.HostNetworkProblems)}
 )
 
 var (
@@ -331,6 +338,7 @@ func nodeHangLatch(n *corev1.Node, now time.Time, opts nodeHangSuppressOpts) (la
 		{nodeOverloadedConds, nodeOverloadedCordonAge},
 		{nodeKubeletCheckpointMismatchConds, nodeKubeletCheckpointMismatchCordonAge},
 		{nodeXFSFragmentationConds, nodeXFSFragmentationCordonAge},
+		{nodeHostNetworkProblemsConds, nodeHostNetworkProblemsCordonAge},
 	}
 	for _, b := range bands {
 		if match := checkBand(b.conds, b.fuse); match != "" {
@@ -359,6 +367,7 @@ func nodeHangLatchActive(n *corev1.Node, opts nodeHangSuppressOpts) bool {
 		nodeOverloadedConds,
 		nodeKubeletCheckpointMismatchConds,
 		nodeXFSFragmentationConds,
+		nodeHostNetworkProblemsConds,
 	}
 	for _, conds := range bands {
 		for _, t := range conds {
@@ -420,7 +429,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
-	corr, _ := p.FleetFaultCorrelator(ctx)
+	corr, corrErr := p.FleetFaultCorrelator(ctx)
 	pol := heal.ResolvePolicy(ctx, p.Policy)
 	workers, cordoned, nebulaIsolated, nodeOverloaded, storageFabric := 0, 0, 0, 0, 0
 	for i := range nodes {
@@ -542,7 +551,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		storageFabric:  smallFleetStorageFabric || fleetWideStorageFabric,
 		sharedStorage:  corr.SharedStorageFault,
 		upstreamNTP:    corr.UpstreamNTPFault,
-		sharedNetwork:  corr.SharedNetworkFault,
+		sharedNetwork:  corr.SharedNetworkFault || corrErr != nil,
 	}
 	var rep probefw.SweepReport
 	var uncordon, staleStamp []string
