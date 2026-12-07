@@ -259,7 +259,6 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 	if j.verdict != nil || j.dyn != nil {
 		held, why, merr := j.verdict.Active(ctx, j.cs, j.dyn, now)
 		if merr != nil {
-			metrics.IncError(j.queue)
 			return fmt.Errorf("maintenance verdict: %w", merr)
 		}
 		if held {

@@ -257,7 +257,8 @@ func TestH17ExternalSecretNudgeScopesOnePasswordAndSuppresses429Bounce(t *testin
 		t.Fatal(err)
 	}
 	for _, act := range cs1.Actions() {
-		if act.GetVerb() == "create" && act.GetSubresource() == "eviction" {
+		if (act.GetVerb() == "delete" && act.GetResource().Resource == "pods") ||
+			(act.GetVerb() == "create" && act.GetSubresource() == "eviction") {
 			t.Fatal("non-1Password ClusterSecretStore down must not bounce onepassword-connect")
 		}
 	}
@@ -277,7 +278,8 @@ func TestH17ExternalSecretNudgeScopesOnePasswordAndSuppresses429Bounce(t *testin
 		t.Fatal(err)
 	}
 	for _, act := range cs2.Actions() {
-		if act.GetVerb() == "create" && act.GetSubresource() == "eviction" {
+		if (act.GetVerb() == "delete" && act.GetResource().Resource == "pods") ||
+			(act.GetVerb() == "create" && act.GetSubresource() == "eviction") {
 			t.Fatal("429 rate-limited 1Password store must suppress onepassword-connect bounce")
 		}
 	}

@@ -271,10 +271,14 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 		return
 	}
 	var candidates []*corev1.Pod
+	readyCount := 0
 	for i := range pods {
 		p := &pods[i]
 		if isESOControllerPod(p) {
 			candidates = append(candidates, p)
+			if kube.PodReadyCond(p) {
+				readyCount++
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -290,6 +294,15 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 		return cmp.Compare(a.Name, b.Name)
 	})
 	pod := candidates[0]
+	readySiblings := readyCount
+	if kube.PodReadyCond(pod) {
+		readySiblings--
+	}
+	if readySiblings < 1 {
+		log.Info("DEFER: external-secrets controller pod bounce skipped — fewer than 1 ready sibling",
+			"pod", pod.Namespace+"/"+pod.Name, "readySiblings", readySiblings)
+		return
+	}
 
 	ctx = heal.WithModuleIfUnset(ctx, n.queue)
 	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
@@ -315,19 +328,19 @@ func (n *externalSecretNudge) maybeHealESOControllerPod(
 		return
 	}
 
-	deleted, derr := heal.DeletePod(ctx, n.cs, &n.controllerHeals, esoControllerHealKey, pod, now)
-	if derr != nil {
+	evicted, refused, eerr := heal.EvictPod(ctx, n.cs, &n.controllerHeals, esoControllerHealKey, pod, now)
+	if eerr != nil {
 		metrics.IncError(n.queue)
-		log.Error(derr, "external-secrets controller pod delete failed", "pod", pod.Namespace+"/"+pod.Name)
+		log.Error(eerr, "external-secrets controller pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
 		return
 	}
-	if !deleted {
+	if refused || !evicted {
 		pol.RefundGrant(now)
 		pol.RefundTarget(n.queue, esoControllerHealKey, now)
 		return
 	}
 	metrics.ControlPlanePodHealsTotal.WithLabelValues(n.queue).Inc()
-	log.Info("ACTION: bounced external-secrets controller pod on multi-store ExpiredTokenException",
+	log.Info("ACTION: evicted external-secrets controller pod on multi-store ExpiredTokenException",
 		"pod", pod.Namespace+"/"+pod.Name, "expiredTokenStores", expiredCount)
 }
 

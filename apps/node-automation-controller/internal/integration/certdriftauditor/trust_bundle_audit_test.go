@@ -345,3 +345,68 @@ func TestM30M31LinkerdIntermediateChainAndTLSCrtBundleExpiry(t *testing.T) {
 		t.Fatalf("TrustBundleDaysToExpiry with tls.crt+ca.crt = %v, want ~2", got)
 	}
 }
+
+func TestVerifyLinkerdIssuerChainSingleRootAndExpiredCert(t *testing.T) {
+	// 1. Single-cert self-signed root used directly as issuer -> valid 1-cert chain (no skew).
+	_, _, rootPEM := chainCA(t, "single-root", []byte{1, 2, 3, 4})
+	if skew, checked := verifyLinkerdIssuerChain(rootPEM, rootPEM); !checked || skew {
+		t.Fatalf("single-cert self-signed root = (skew=%v, checked=%v), want (false, true)", skew, checked)
+	}
+
+	// 2. Expired issuer chaining to root -> not misclassified as trust-anchor skew.
+	expRootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(9000),
+		Subject:               pkix.Name{CommonName: "old-trust-root"},
+		NotBefore:             time.Now().Add(-72 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		SubjectKeyId:          []byte{4, 3, 2, 1},
+	}
+	expRootDER, err := x509.CreateCertificate(rand.Reader, expRootTmpl, expRootTmpl, &expRootKey.PublicKey, expRootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRootCert, err := x509.ParseCertificate(expRootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expRootDER})
+
+	expKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(9001),
+		Subject:      pkix.Name{CommonName: "expired-issuer"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-1 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	expDER, err := x509.CreateCertificate(rand.Reader, expTmpl, expRootCert, &expKey.PublicKey, expRootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER})
+	if skew, checked := verifyLinkerdIssuerChain(expRootPEM, expPEM); !checked || skew {
+		t.Fatalf("expired valid chain = (skew=%v, checked=%v), want (false, true)", skew, checked)
+	}
+
+	// 3. Expired issuer signed by an unrelated root -> still reports skew=true.
+	otherKey, otherCert, _ := chainCA(t, "other-root", []byte{5, 6, 7, 8})
+	expWrongDER, err := x509.CreateCertificate(rand.Reader, expTmpl, otherCert, &expKey.PublicKey, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expWrongPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expWrongDER})
+	if skew, checked := verifyLinkerdIssuerChain(expRootPEM, expWrongPEM); !checked || !skew {
+		t.Fatalf("expired wrong-root chain = (skew=%v, checked=%v), want (true, true)", skew, checked)
+	}
+}

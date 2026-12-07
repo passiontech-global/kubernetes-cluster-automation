@@ -13,6 +13,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -28,6 +30,58 @@ const (
 	acmePreCheckMaxBodyBytes = 4096
 )
 
+func noHTTPRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+var acmePreCheckTransport = func() *http.Transport {
+	tr := httpx.PooledTransport(8, nil)
+	dialer := &net.Dialer{
+		Timeout:   acmePreCheckTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	tr.DialContext = httpx.NewSSRFSafeDialContext(dialer, nil)
+	return tr
+}()
+
+var acmePreCheckHTTPClient = &http.Client{
+	Timeout:       acmePreCheckTimeout,
+	Transport:     acmePreCheckTransport,
+	CheckRedirect: noHTTPRedirect,
+}
+
+func isValidACMEDNSName(dnsName string) bool {
+	host := strings.TrimSuffix(dnsName, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *certManagerReaper) acmePreCheckOrder(
 	ctx context.Context,
 	log logr.Logger,
@@ -41,6 +95,12 @@ func (r *certManagerReaper) acmePreCheckOrder(
 	for i := range chals {
 		ch := &chals[i]
 		if !challengeLinkedToOrder(ch, order) {
+			continue
+		}
+		state, _ := k8smeta.NestedString(ch.Object, "status", "state")
+		presented, _ := k8smeta.NestedBool(ch.Object, "status", "presented")
+		processing, _ := k8smeta.NestedBool(ch.Object, "status", "processing")
+		if state == "valid" || !presented || !processing {
 			continue
 		}
 		if !r.acmePreCheckChallenge(ctx, log, cert, ch) {
@@ -86,6 +146,11 @@ func (r *certManagerReaper) preCheckHTTP01(
 	log logr.Logger,
 	certKey, dnsName, token, keyAuth string,
 ) bool {
+	if !isValidACMEDNSName(dnsName) {
+		log.V(1).Info("SKIP: ACME HTTP-01 pre-check invalid dnsName — proceeding gracefully",
+			"cert", certKey, "dnsName", dnsName)
+		return true
+	}
 	lookupHost := r.lookupHostFn
 	if lookupHost == nil {
 		lookupHost = (&net.Resolver{}).LookupHost
@@ -107,15 +172,19 @@ func (r *certManagerReaper) preCheckHTTP01(
 			"cert", certKey, "dnsName", dnsName)
 		return false
 	}
-	if token == "" {
+	if token == "" || strings.Contains(token, "/") {
 		return true
 	}
 
 	client := r.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: acmePreCheckTimeout}
+		client = acmePreCheckHTTPClient
+	} else if client.CheckRedirect == nil {
+		c := *client
+		c.CheckRedirect = noHTTPRedirect
+		client = &c
 	}
-	targetURL := "http://" + dnsName + "/.well-known/acme-challenge/" + token
+	targetURL := "http://" + dnsName + "/.well-known/acme-challenge/" + url.PathEscape(token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return true
@@ -150,11 +219,15 @@ func (r *certManagerReaper) preCheckDNS01(
 	log logr.Logger,
 	certKey, dnsName, keyAuth string,
 ) bool {
+	trimmed := strings.TrimPrefix(dnsName, "*.")
+	if !isValidACMEDNSName(trimmed) {
+		return true
+	}
 	lookupTXT := r.lookupTXTFn
 	if lookupTXT == nil {
 		lookupTXT = (&net.Resolver{}).LookupTXT
 	}
-	fqdn := "_acme-challenge." + strings.TrimPrefix(dnsName, "*.")
+	fqdn := "_acme-challenge." + trimmed
 	txts, err := lookupTXT(ctx, fqdn)
 	if err != nil {
 		if isDefinitiveDNSNotFound(err) {

@@ -315,10 +315,10 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 			}
 			return nil
 		})
-	a.cepOrphanFirstSeen.Prune(func(k string) bool { return cepOrphanSet[k] })
 	if err != nil {
 		return fmt.Errorf("list ciliumendpoints: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
+	a.cepOrphanFirstSeen.Prune(func(k string) bool { return cepOrphanSet[k] })
 
 	// CiliumEndpointSlice is cluster-scoped in upstream cilium.io/v2alpha1:
 	// list without .Namespace(...) and read top-level endpoints[].id (C1).

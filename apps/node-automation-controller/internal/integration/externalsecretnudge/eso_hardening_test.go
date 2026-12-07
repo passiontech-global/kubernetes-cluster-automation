@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -29,7 +32,13 @@ func makeESOCtrlPod(name string, created time.Time) *corev1.Pod {
 			Labels:            map[string]string{"app.kubernetes.io/name": "external-secrets", "app.kubernetes.io/component": "controller"},
 			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "eso-rs", Controller: ptr.To(true)}},
 		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
 	}
 }
 
@@ -113,7 +122,13 @@ func TestESOHardeningControllerBounceDeletionPolicyAndStaleRefresh(t *testing.T)
 			CreationTimestamp: metav1.NewTime(now.Add(-5 * time.Hour)),
 			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "wh-rs", Controller: ptr.To(true)}},
 		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
 	}
 
 	// Dry-run suppresses bounce, still emits gauges.
@@ -121,9 +136,16 @@ func TestESOHardeningControllerBounceDeletionPolicyAndStaleRefresh(t *testing.T)
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 
 	cs := fake.NewSimpleClientset(podOldest, podNewer, podWebhook)
+	testhelp.EmulateEviction(cs)
 	var deletedPods atomic.Int32
+	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+			deletedPods.Add(1)
+		}
+		return false, nil, nil
+	})
 	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
-		deletedPods.Add(1)
+		t.Fatal("maybeHealESOControllerPod must use EvictPod, not raw DeletePod")
 		return false, nil, nil
 	})
 	dyn := testutil.NewDynamicClient(storeA, storeB, storeHealthy, esDelRisk, esStale, esSafe)
@@ -218,4 +240,76 @@ func TestESOHardeningControllerBounceDeletionPolicyAndStaleRefresh(t *testing.T)
 	if deletedPods.Load() != 1 {
 		t.Fatalf("single-store ExpiredTokenException must NOT trigger controller bounce, got %d", deletedPods.Load())
 	}
+}
+
+func TestESOHardeningReadySiblingsAndPDBRefusal(t *testing.T) {
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	storeA := makeStoreObj("ClusterSecretStore", "", "aws-a", "False", "ExpiredTokenException: token expired")
+	storeB := makeStoreObj("ClusterSecretStore", "", "aws-b", "False", "ExpiredTokenException: token expired")
+
+	t.Run("skips bounce when ReadySiblings < 1 (sole controller pod)", func(t *testing.T) {
+		solePod := makeESOCtrlPod("external-secrets-ctrl-0", now.Add(-time.Hour))
+		solePod.UID = "uid-sole"
+		cs := fake.NewSimpleClientset(solePod)
+		testhelp.EmulateEviction(cs)
+		var evictions atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				evictions.Add(1)
+			}
+			return false, nil, nil
+		})
+		n := &externalSecretNudge{
+			cs:         cs,
+			dyn:        testutil.NewDynamicClient(storeA, storeB),
+			queue:      "externalsecret-nudge",
+			now:        func() time.Time { return now },
+			storeReady: map[string]bool{},
+		}
+		if err := n.run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if evictions.Load() != 0 {
+			t.Fatalf("expected 0 evictions with ReadySiblings < 1, got %d", evictions.Load())
+		}
+	})
+
+	t.Run("PDB 429 refusal refunds grant and target without stamping cooldown", func(t *testing.T) {
+		pod1 := makeESOCtrlPod("external-secrets-ctrl-0", now.Add(-2*time.Hour))
+		pod1.UID = "uid-1"
+		pod2 := makeESOCtrlPod("external-secrets-ctrl-1", now.Add(-1*time.Hour))
+		pod2.UID = "uid-2"
+		cs := fake.NewSimpleClientset(pod1, pod2)
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if ca, ok := a.(ktesting.CreateAction); ok && ca.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewTooManyRequests("pdb active", 0)
+			}
+			return false, nil, nil
+		})
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		ctx := heal.WithPolicy(t.Context(), pol)
+		n := &externalSecretNudge{
+			cs:         cs,
+			dyn:        testutil.NewDynamicClient(storeA, storeB),
+			queue:      "externalsecret-nudge",
+			now:        func() time.Time { return now },
+			storeReady: map[string]bool{},
+		}
+		if err := n.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n.controllerHeals.CooledDown(esoControllerHealKey, esoControllerHealCooldown, now) {
+			t.Fatal("PDB 429 refusal must NOT stamp controllerHeals cooldown")
+		}
+		// Grant and target breaker slot were refunded so budget=1 is still available.
+		if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Policy: pol, CS: cs, Dyn: n.dyn, Key: "other-grant-check", Now: now,
+		}); !ok {
+			t.Fatal("expected fleet budget grant refunded on PDB 429 eviction refusal")
+		}
+		if ok, why := pol.TryAcquireTarget("externalsecret-nudge", esoControllerHealKey, now); !ok {
+			t.Fatalf("expected target breaker slot refunded on PDB 429 eviction refusal, got reason=%q", why)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package velerobackupauditor
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -8,7 +9,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -160,4 +163,93 @@ func TestAuditUnbackedStatefulPVCs(t *testing.T) {
 		map[string]string{"namespace": "apps", "pvc": "vol-orders-db-0"}); ok {
 		t.Fatalf("expected pruned gauge after backup-exempt, got %v", v)
 	}
+}
+
+func TestAuditUnbackedStatefulPVCsFailClosedOnBadSchedulesAndCNPGError(t *testing.T) {
+	statefulPVCUnbackedGauge.Reset()
+	t.Cleanup(statefulPVCUnbackedGauge.Reset)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unparseable selector, FailedValidation, and terminating Schedules do not cover PVCs", func(t *testing.T) {
+		statefulPVCUnbackedGauge.Reset()
+		sts := makeSTSWithVCT("apps", "db", "data", map[string]string{"app": "db"}, nil)
+		pvc := makeBoundSTSPVC("apps", "data-db-0", map[string]string{"app": "db"}, nil)
+
+		badSelSched := testutil.Unstructured(
+			veleroScheduleGVR.GroupVersion().WithKind("Schedule"), "velero", "bad-selector",
+			map[string]any{
+				"spec": map[string]any{
+					"template": map[string]any{
+						"includedNamespaces": []any{"apps"},
+						"labelSelector": map[string]any{
+							"matchExpressions": []any{map[string]any{
+								"key": "app", "operator": "BogusOperator", "values": []any{"db"},
+							}},
+						},
+					},
+				},
+			},
+		)
+		failedValSched := testutil.Unstructured(
+			veleroScheduleGVR.GroupVersion().WithKind("Schedule"), "velero", "failed-validation",
+			map[string]any{
+				"spec": map[string]any{
+					"template": map[string]any{"includedNamespaces": []any{"apps"}},
+				},
+				"status": map[string]any{"phase": "FailedValidation"},
+			},
+		)
+		termSched := testutil.Unstructured(
+			veleroScheduleGVR.GroupVersion().WithKind("Schedule"), "velero", "terminating",
+			map[string]any{
+				"spec": map[string]any{
+					"template": map[string]any{"includedNamespaces": []any{"apps"}},
+				},
+			},
+		)
+		delTS := metav1.NewTime(now.Add(-time.Minute))
+		termSched.SetDeletionTimestamp(&delTS)
+		termSched.SetFinalizers([]string{"test/finalizer"})
+
+		cs := fake.NewSimpleClientset(sts, pvc)
+		dyn := testutil.NewDynamicClient(badSelSched, failedValSched, termSched)
+		a := &veleroBackupAuditor{
+			cs:    cs,
+			dyn:   dyn,
+			now:   func() time.Time { return now },
+			queue: "velero-backup-auditor",
+		}
+		if err := a.run(ctx); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_stateful_pvc_unbacked",
+			map[string]string{"namespace": "apps", "pvc": "data-db-0"}); !ok || v != 1 {
+			t.Fatalf("expected unbacked=1 when only malformed/failed/terminating schedules exist, got (%v, %v)", v, ok)
+		}
+	})
+
+	t.Run("CNPG list failure skips auditUnbackedStatefulPVCs without false positives", func(t *testing.T) {
+		statefulPVCUnbackedGauge.Reset()
+		stsCNPG := makeSTSWithVCT("db", "pg-sts", "pgdata", map[string]string{"cnpg.io/cluster": "pg-main"}, nil)
+		pvcCNPG := makeBoundSTSPVC("db", "pgdata-pg-sts-0", map[string]string{"cnpg.io/cluster": "pg-main"}, nil)
+
+		cs := fake.NewSimpleClientset(stsCNPG, pvcCNPG)
+		dyn := testutil.NewDynamicClient()
+		dyn.PrependReactor("list", "scheduledbackups", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, fmt.Errorf("apiserver unavailable")
+		})
+		a := &veleroBackupAuditor{
+			cs:    cs,
+			dyn:   dyn,
+			now:   func() time.Time { return now },
+			queue: "velero-backup-auditor",
+		}
+		if err := a.run(ctx); err == nil {
+			t.Fatal("expected error from CNPG list failure")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_stateful_pvc_unbacked",
+			map[string]string{"namespace": "db", "pvc": "pgdata-pg-sts-0"}); ok {
+			t.Fatalf("CNPG list error must NOT emit false-positive stateful_pvc_unbacked=1, got %v", v)
+		}
+	})
 }

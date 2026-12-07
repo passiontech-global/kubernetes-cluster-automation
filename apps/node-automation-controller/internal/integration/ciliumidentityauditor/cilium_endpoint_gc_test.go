@@ -172,3 +172,46 @@ func TestCiliumEndpointGCLiveConfirmVetoesStalePodList(t *testing.T) {
 		t.Fatal("live quorum Pods.Get confirm must veto CEP delete when pod exists with matching UID")
 	}
 }
+
+func TestCiliumEndpointGCListErrorPreservesFirstSeenTimers(t *testing.T) {
+	now := time.Date(2026, 12, 1, 19, 0, 0, 0, time.UTC)
+	ep := cepWithOwner("apps", "orphan-1", "cep-1", "orphan-pod", "uid-gone", 1020)
+	dyn := testutil.NewDynamicClient(ep)
+	cs := fake.NewSimpleClientset(readyNode("n1"))
+	a := newGCAuditor(cs, dyn, now)
+
+	// Sweep 1 observes orphan-1 at now.
+	if err := a.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.cepOrphanFirstSeen.Seen("apps/orphan-1", now); !ok {
+		t.Fatal("expected apps/orphan-1 tracked in cepOrphanFirstSeen")
+	}
+
+	// Transient CiliumEndpoint list error at +8m must NOT wipe cepOrphanFirstSeen!
+	a.now = func() time.Time { return now.Add(8 * time.Minute) }
+	failCEP := true
+	dyn.PrependReactor("list", "ciliumendpoints", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if failCEP {
+			return true, nil, fmt.Errorf("transient apiserver timeout")
+		}
+		return false, nil, nil
+	})
+	if err := a.run(ctx); err == nil {
+		t.Fatal("expected error when ciliumendpoints list fails")
+	}
+	age, ok := a.cepOrphanFirstSeen.Seen("apps/orphan-1", now.Add(8*time.Minute))
+	if !ok || age != 8*time.Minute {
+		t.Fatalf("expected cepOrphanFirstSeen preserved at age=8m across list error, got (age=%v, ok=%v)", age, ok)
+	}
+
+	// Recover at +10m: orphan-1 is reaped immediately on its original grace timer.
+	failCEP = false
+	a.now = func() time.Time { return now.Add(ciliumEndpointOrphanGrace) }
+	if err := a.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cepExists(t, dyn, "apps", "orphan-1") {
+		t.Fatal("expected orphan-1 reaped at original grace expiry after transient error")
+	}
+}

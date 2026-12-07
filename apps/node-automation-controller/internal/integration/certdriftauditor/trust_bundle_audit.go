@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -179,11 +181,21 @@ func verifyLinkerdIssuerChain(trustRootsPEM, issuerPEM []byte) (skew bool, check
 	for _, inter := range issuers[1:] {
 		interPool.AddCert(inter)
 	}
-	chains, err := issuers[0].Verify(x509.VerifyOptions{
+	opts := x509.VerifyOptions{
 		Roots:         rootPool,
 		Intermediates: interPool,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-	})
+	}
+	chains, err := issuers[0].Verify(opts)
+	var invErr x509.CertificateInvalidError
+	if errors.As(err, &invErr) && invErr.Reason == x509.Expired {
+		verifyAt := issuers[0].NotBefore
+		if issuers[0].NotAfter.Sub(verifyAt) > time.Second {
+			verifyAt = verifyAt.Add(time.Second)
+		}
+		opts.CurrentTime = verifyAt
+		chains, err = issuers[0].Verify(opts)
+	}
 	if err != nil {
 		return true, true
 	}
@@ -196,7 +208,7 @@ func verifyLinkerdIssuerChain(trustRootsPEM, issuerPEM []byte) (skew bool, check
 }
 
 func chainMatchesKeyIDs(chain []*x509.Certificate) bool {
-	if len(chain) < 2 {
+	if len(chain) == 0 {
 		return false
 	}
 	for i := 0; i < len(chain)-1; i++ {

@@ -470,7 +470,10 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 		a.seenDataMovement.Prune(metrics.VeleroDataMovementWedged.DeleteLabelValues)
 		a.firstSeenPaused.Prune(func(string) bool { return false })
 		a.firstSeenRepoNotReady.Prune(func(string) bool { return false })
-		pvcErr := a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+		var pvcErr error
+		if cnpgErr == nil {
+			pvcErr = a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+		}
 		log.Info("skip: velero CRDs not installed")
 		return errors.Join(dbErr, restoreErr, pvcErr)
 	}
@@ -494,7 +497,10 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 	// cnpg-backup-audit — the data-mover half of the in-flight audit: mark-only
 	// scan of DataUpload/DataDownload wedges.
 	dmErr := a.auditDataMovement(ctx)
-	pvcErr := a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+	var pvcErr error
+	if cnpgErr == nil {
+		pvcErr = a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+	}
 
 	log.Info("sweep done", "schedules", scheduleCount,
 		"paused", len(a.seenPaused.Last()), "badBackups", len(a.seenBad.Last()),

@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -269,4 +270,36 @@ func TestEvictedPodJanitorHardeningM25M26R14(t *testing.T) {
 			t.Fatalf("M17: evictionTime = %v, want %v (PodReady=False transition)", got, evictedAt)
 		}
 	})
+}
+
+func TestEvictedPodJanitorDoesNotDoubleCountMaintenanceVerdictError(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	queue := "evicted-pod-janitor-maint-err-test"
+	metrics.PredeclareQueue(queue)
+	before := testutil.ReconcileErrorCount(t, queue)
+
+	cs := fake.NewSimpleClientset(
+		epjNode("w1", true),
+		epjUnknownPod("ns-a", "owned-unknown", "w1", true, corev1.PodFailed, "ContainerStatusUnknown"),
+	)
+	dyn := testutil.NewDynamicClient()
+	dyn.PrependReactor("list", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("maintenance crd read failed")
+	})
+	j := &evictedPodJanitor{
+		cs:      cs,
+		dyn:     dyn,
+		verdict: &maintenance.Verdict{},
+		queue:   queue,
+		now:     func() time.Time { return now },
+	}
+	j.unknownSeen.Observe("ns-a/owned-unknown/uid-owned-unknown", now.Add(-unknownPodMinAge-time.Minute))
+	err := j.run(t.Context())
+	if err == nil {
+		t.Fatal("expected maintenance verdict error from run()")
+	}
+	after := testutil.ReconcileErrorCount(t, queue)
+	if after != before {
+		t.Fatalf("run() must not call metrics.IncError when returning error (shared.Periodic counts once): before=%v after=%v", before, after)
+	}
 }

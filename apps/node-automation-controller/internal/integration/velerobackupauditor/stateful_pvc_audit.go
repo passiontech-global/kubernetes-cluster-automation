@@ -88,7 +88,9 @@ func extractVeleroScheduleCoverage(s *unstructured.Unstructured) veleroScheduleC
 		}
 	}
 
+	hadSelectorSpec := false
 	if selMap, ok := k8smeta.NestedMap(s.Object, "spec", "template", "labelSelector"); ok && len(selMap) > 0 {
+		hadSelectorSpec = true
 		if sel := parseUnstructuredLabelSelector(selMap); sel != nil {
 			cov.selectors = append(cov.selectors, sel)
 		}
@@ -96,13 +98,14 @@ func extractVeleroScheduleCoverage(s *unstructured.Unstructured) veleroScheduleC
 	if orList, ok := k8smeta.NestedSlice(s.Object, "spec", "template", "orLabelSelectors"); ok {
 		for _, item := range orList {
 			if m, ok := item.(map[string]any); ok && len(m) > 0 {
+				hadSelectorSpec = true
 				if sel := parseUnstructuredLabelSelector(m); sel != nil {
 					cov.selectors = append(cov.selectors, sel)
 				}
 			}
 		}
 	}
-	if len(cov.selectors) == 0 {
+	if !hadSelectorSpec && len(cov.selectors) == 0 {
 		cov.hasEmptySelector = true
 	}
 	return cov

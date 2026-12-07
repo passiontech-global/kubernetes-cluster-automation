@@ -60,7 +60,8 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 				// unpause means a re-pause restarts the clock, and the UID in
 				// the key keeps a delete+recreate from inheriting pause time.
 				isPaused, _ := k8smeta.NestedBool(s.Object, "spec", "paused")
-				if !isPaused {
+				phase, _ := k8smeta.NestedString(s.Object, "status", "phase")
+				if !isPaused && s.GetDeletionTimestamp() == nil && phase != "FailedValidation" {
 					a.veleroCoverages = append(a.veleroCoverages, extractVeleroScheduleCoverage(s))
 				}
 				if isPaused {
