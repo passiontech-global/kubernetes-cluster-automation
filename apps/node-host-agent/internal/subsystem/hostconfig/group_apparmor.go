@@ -1,6 +1,7 @@
-// group_apparmor.go — gated Ubuntu 24.04 AppArmor named profile for
-// rootless BuildKit (buildkit_rootless_apparmor_enabled). Grants userns
-// inside profile "buildkit-rootless" without disabling host-wide
+// group_apparmor.go — gated Ubuntu 24.04 AppArmor named profiles for
+// rootless BuildKit (buildkit_rootless_apparmor_enabled) and NativeLink
+// bubblewrap action sandboxing (nativelink_sandbox_apparmor_enabled).
+// Grants userns inside the scoped profile without disabling host-wide
 // kernel.apparmor_restrict_unprivileged_userns.
 package hostconfig
 
@@ -42,6 +43,58 @@ profile buildkit-rootless flags=(attach_disconnected,mediate_deleted) {
   deny @{PROC}/kcore r,
 }
 `
+	nativelinkSandboxAppArmorPath = "/etc/apparmor.d/nativelink-sandbox"
+	nativelinkSandboxProfileName  = "nativelink-sandbox"
+	nativelinkSandboxAppArmorBody = managedDropInPrefix + ` - NativeLink bubblewrap sandbox AppArmor profile (Ubuntu 24.04 userns).
+abi <abi/4.0>,
+#include <tunables/global>
+
+profile nativelink-sandbox flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  userns,
+
+  capability,
+  network,
+  mount,
+  umount,
+  remount,
+  pivot_root,
+  unix,
+  ptrace,
+  signal,
+  file,
+
+  deny @{PROC}/sys/kernel/core_pattern w,
+  deny @{PROC}/sys/kernel/modprobe w,
+  deny @{PROC}/sysrq-trigger rw,
+  deny @{PROC}/kcore r,
+  deny @{PROC}/kallsyms r,
+  deny /sys/kernel/security/** rw,
+}
+`
+)
+
+type apparmorProfile struct {
+	varName string
+	name    string
+	path    string
+	body    string
+}
+
+var (
+	buildkitRootlessAppArmor = apparmorProfile{
+		varName: "buildkit_rootless_apparmor_enabled",
+		name:    buildkitRootlessProfileName,
+		path:    buildkitRootlessAppArmorPath,
+		body:    buildkitRootlessAppArmorBody,
+	}
+	nativelinkSandboxAppArmor = apparmorProfile{
+		varName: "nativelink_sandbox_apparmor_enabled",
+		name:    nativelinkSandboxProfileName,
+		path:    nativelinkSandboxAppArmorPath,
+		body:    nativelinkSandboxAppArmorBody,
+	}
 )
 
 func (r *Reconciler) apparmorParserAvailable() bool {
@@ -50,44 +103,58 @@ func (r *Reconciler) apparmorParserAvailable() bool {
 		r.fileExists("/usr/bin/apparmor_parser")
 }
 
+func (c *cyc) convergeAppArmor() {
+	c.convergeBuildkitAppArmor()
+	c.convergeNativelinkSandboxAppArmor()
+}
+
 func (c *cyc) convergeBuildkitAppArmor() {
+	c.convergeAppArmorProfile(buildkitRootlessAppArmor)
+}
+
+func (c *cyc) convergeNativelinkSandboxAppArmor() {
+	c.convergeAppArmorProfile(nativelinkSandboxAppArmor)
+}
+
+func (c *cyc) convergeAppArmorProfile(p apparmorProfile) {
 	r, ctx := c.r, c.ctx
-	if c.vb("buildkit_rootless_apparmor_enabled") {
+	if c.vb(p.varName) {
 		if _, err := os.Stat(filepath.Join(r.cfg.ProcRoot, apparmorUsernsRestrictRel)); err != nil {
-			logger().Debug("security: apparmor_restrict_unprivileged_userns absent — skipping buildkit-rootless profile",
-				"path", filepath.Join(r.cfg.ProcRoot, apparmorUsernsRestrictRel))
+			logger().Debug("security: apparmor_restrict_unprivileged_userns absent — skipping AppArmor profile",
+				"profile", p.name, "path", filepath.Join(r.cfg.ProcRoot, apparmorUsernsRestrictRel))
 			return
 		}
 		if !r.apparmorParserAvailable() {
-			logger().Debug("security: apparmor_parser unavailable — skipping buildkit-rootless profile")
+			logger().Debug("security: apparmor_parser unavailable — skipping AppArmor profile",
+				"profile", p.name)
 			return
 		}
 		_ = r.ensureDir("/etc/apparmor.d", 0o755)
-		ch, err := r.writeManaged(buildkitRootlessAppArmorPath, []byte(buildkitRootlessAppArmorBody), 0o644)
+		ch, err := r.writeManaged(p.path, []byte(p.body), 0o644)
 		if err == nil && ch {
-			r.actions.WithLabelValues("apparmor_parser -r " + buildkitRootlessAppArmorPath).Inc()
-			if out, rerr := r.run(ctx, "apparmor_parser", "-r", buildkitRootlessAppArmorPath); rerr != nil {
+			r.actions.WithLabelValues("apparmor_parser -r " + p.path).Inc()
+			if out, rerr := r.run(ctx, "apparmor_parser", "-r", p.path); rerr != nil {
 				c.err("security: apparmor_parser -r failed",
-					"path", buildkitRootlessAppArmorPath, "out", out, "error", rerr)
+					"profile", p.name, "path", p.path, "out", out, "error", rerr)
 			}
 		}
 		return
 	}
-	if _, u := c.t.Vars.Get("buildkit_rootless_apparmor_enabled").(jinja.Undefined); !u {
-		if b, err := os.ReadFile(r.hp(buildkitRootlessAppArmorPath)); err == nil &&
+	if _, u := c.t.Vars.Get(p.varName).(jinja.Undefined); !u {
+		if b, err := os.ReadFile(r.hp(p.path)); err == nil &&
 			strings.HasPrefix(string(b), managedDropInPrefix) {
 			// Unload the kernel profile using its file path BEFORE removing
 			// the file from /etc/apparmor.d (apparmor_parser -R requires a
 			// file path or stdin, not a bare profile name).
 			if r.apparmorParserAvailable() {
-				if out, rerr := r.run(ctx, "apparmor_parser", "-R", buildkitRootlessAppArmorPath); rerr != nil {
+				if out, rerr := r.run(ctx, "apparmor_parser", "-R", p.path); rerr != nil {
 					c.err("security: apparmor_parser -R failed",
-						"path", buildkitRootlessAppArmorPath, "out", out, "error", rerr)
+						"profile", p.name, "path", p.path, "out", out, "error", rerr)
 				} else {
-					r.actions.WithLabelValues("apparmor_parser -R " + buildkitRootlessAppArmorPath).Inc()
+					r.actions.WithLabelValues("apparmor_parser -R " + p.path).Inc()
 				}
 			}
-			_, _ = r.removeManaged(buildkitRootlessAppArmorPath)
+			_, _ = r.removeManaged(p.path)
 		}
 	}
 }
