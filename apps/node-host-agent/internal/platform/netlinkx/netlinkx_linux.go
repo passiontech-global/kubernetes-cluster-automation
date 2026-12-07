@@ -216,6 +216,7 @@ const defaultRouteHandleTimeout = 5 * time.Second
 
 type routeHandleOps interface {
 	LinkByName(name string) (netlink.Link, error)
+	LinkList() ([]netlink.Link, error)
 	LinkDel(link netlink.Link) error
 	LinkSetTxQLen(link netlink.Link, txqlen int) error
 	AddrList(link netlink.Link, family int) ([]netlink.Addr, error)

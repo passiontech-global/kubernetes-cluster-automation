@@ -214,6 +214,10 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_cilium_kpr_stale_backend",
 		Help: "1 when Cilium KPR BPF service map contains a backend IP removed from a critical Service's Ready EndpointSlices (detect-only).",
 	}, []string{"namespace", "service"})
+	d.CalicoRouteStalledPods = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_workerhygiene_calico_route_stalled_pods",
+		Help: "Count of local non-hostNetwork Pods >=2m old with a PodIP missing a /32 cali* host route in the main routing table.",
+	})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
@@ -223,7 +227,8 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.CSIGlobalMountStaleCount,
 		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders,
 		d.CgroupFrozenWedgedPods, d.PodCgroupPidsPressureRatio,
-		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend); err != nil {
+		d.PodEmptyDirMemoryBytes, d.CiliumKPRStaleBackend,
+		d.CalicoRouteStalledPods); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()
