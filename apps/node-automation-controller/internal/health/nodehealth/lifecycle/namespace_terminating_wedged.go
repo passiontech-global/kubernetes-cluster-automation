@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -37,20 +36,21 @@ import (
 // namespaceTerminatingWedgedCheck is the namespace-terminating-wedged
 // watchdog with the finalizer sweep.
 type namespaceTerminatingWedgedCheck struct {
-	*probefw.Deps
-
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted           state.GaugeLedger[string]
+	deps              *probefw.Deps
 	emptyScanCooldown state.CooldownSet
 }
 
-// newNamespaceTerminatingWedgedCheck builds the namespace-terminating-wedged check — its
-// only state is the emitted-gauge ledger; sweep cooldowns ride the
-// shared Deps.Heals set.
+// NewNamespaceTerminatingWedgedCheck builds the namespace-terminating-wedged check.
 func NewNamespaceTerminatingWedgedCheck(d *probefw.Deps) probefw.Check {
-	return &namespaceTerminatingWedgedCheck{Deps: d}
+	c := &namespaceTerminatingWedgedCheck{deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameNamespaceWedged,
+		Gauge:     namespaceTerminatingWedgedGauge,
+		Delete:    namespaceTerminatingWedgedGauge.DeleteLabelValues,
+		WhyPrefix: "namespaces wedged Terminating >" + nsTerminatingMinAge.String() + ": ",
+		JoinSep:   " | ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -84,19 +84,18 @@ func init() {
 // conservative dead-owner finalizer sweep: CRs in the namespace
 // whose controller ownerRef resolves to a workload that no longer
 // exists get their non-protected finalizers stripped.
-func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *namespaceTerminatingWedgedCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	p.emptyScanCooldown.PruneExpired(now, nsFinalizerEmptyScanCooldown)
-	if p.Policy != nil {
-		ctx = heal.WithPolicy(ctx, p.Policy)
+	if p.deps.Policy != nil {
+		ctx = heal.WithPolicy(ctx, p.deps.Policy)
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
-	nss, err := p.AllNamespaces(ctx)
+	nss, err := p.deps.AllNamespaces(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list namespaces: %w", err)}
 	}
-	var rep probefw.SweepReport
 	var discCache nsDiscoveryCache
 	for i := range nss {
 		ns := &nss[i]
@@ -109,11 +108,9 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 		if orphaned := p.attributeOrphanedOperators(ctx, log, ns, stuckDomains); len(orphaned) > 0 {
 			diag += " orphaned_operator=" + strings.Join(orphaned, ",")
 		}
-		rep.Emit(namespaceTerminatingWedgedGauge, ns.Name,
-			[]string{ns.Name}, diag)
+		sc.Emit(ns.Name, []string{ns.Name}, diag)
 	}
-	return rep.Result(&p.emitted, namespaceTerminatingWedgedGauge.DeleteLabelValues,
-		"namespaces wedged Terminating >"+nsTerminatingMinAge.String()+": ", " | ")
+	return sc.Finish()
 }
 
 // nsStuckDiagnostic renders one wedged namespace's blocking state
@@ -218,21 +215,21 @@ type nsDiscoveryCache struct {
 func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	log logr.Logger, ns *corev1.Namespace, now time.Time, discCache *nsDiscoveryCache) []string {
 
-	if p.Dyn == nil || ns == nil {
+	if p.deps.Dyn == nil || ns == nil {
 		return nil
 	}
 	nsName := ns.Name
 	ck := probefw.SelfHealKey(CheckNameNamespaceWedged, "finalsweep/"+nsName)
-	if p.Heals.CooledDown(ck, nsFinalizerSweepCooldown, now) ||
+	if p.deps.Heals.CooledDown(ck, nsFinalizerSweepCooldown, now) ||
 		p.emptyScanCooldown.CooledDown(nsName, nsFinalizerEmptyScanCooldown, now) {
 		return nil
 	}
 	// Finalizer stripping is a live-object mutation — it rides the
 	// same maintenance mutex + heal budget every destructive sweep
 	// does (fail closed: unverifiable counts as held).
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: nsFinalizerSweepCooldown, Now: now})
+	proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.deps.Heals, Key: ck, Cooldown: nsFinalizerSweepCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		return nil
 	}
 	if !proceed {
@@ -244,7 +241,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	}
 	firstLoad := !discCache.loaded
 	if firstLoad {
-		discCache.lists, discCache.err = p.CS.Discovery().ServerPreferredResources()
+		discCache.lists, discCache.err = p.deps.CS.Discovery().ServerPreferredResources()
 		discCache.loaded = true
 	}
 	lists, err := discCache.lists, discCache.err
@@ -259,13 +256,13 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		var groupErr *discovery.ErrGroupDiscoveryFailed
 		if !errors.As(err, &groupErr) || len(lists) == 0 {
 			ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
-			p.RefundGrant(ctx, now)
+			p.deps.RefundGrant(ctx, now)
 			log.Info("WARN: namespace finalizer sweep — discovery failed, skipping",
 				"namespace", nsName, "error", err)
 			return nil
 		}
 		if firstLoad {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 		}
 		log.Info("WARN: partial discovery failure — sweeping the resolved groups",
 			"namespace", nsName, "error", err)
@@ -310,7 +307,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			// nil-client / 406 / unregistered-scheme fall back to the
 			// typed or dynamic client, never on a real API failure.
 			items, lerr := k8smeta.ListPartialOrFallback(ctx,
-				p.Meta, p.CS, p.Dyn, gvr, nsName,
+				p.deps.Meta, p.deps.CS, p.deps.Dyn, gvr, nsName,
 				metav1.ListOptions{
 					Limit:           kube.DefaultListPageSize,
 					ResourceVersion: "0",
@@ -326,7 +323,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 					continue
 				}
 				hadListErr = true
-				p.IncError(ctx)
+				p.deps.IncError(ctx)
 				log.Info("WARN: namespace finalizer sweep — resource list failed",
 					"namespace", nsName, "gvr", gvr.String(), "error", lerr)
 				continue
@@ -354,7 +351,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 				}
 				stripped++
 				if stripped >= nsFinalizerMaxStrips {
-					p.Heals.Stamp(ck, now)
+					p.deps.Heals.Stamp(ck, now)
 					log.Info("namespace finalizer sweep — strip cap reached",
 						"namespace", nsName, "stripped", stripped)
 					return slices.Sorted(maps.Keys(stuckDomainSet))
@@ -370,11 +367,11 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	// "nothing to do" from "tried and failed": only the former gets
 	// a refund; a 409/404 race or a real patch failure spent it.
 	if stripped > 0 {
-		p.Heals.Stamp(ck, now)
+		p.deps.Heals.Stamp(ck, now)
 		log.Info("namespace finalizer sweep done",
 			"namespace", nsName, "stripped", stripped)
 	} else if !attempted {
-		p.RefundGrant(ctx, now)
+		p.deps.RefundGrant(ctx, now)
 		if !hadListErr {
 			p.emptyScanCooldown.Stamp(nsName, now)
 		}
@@ -555,16 +552,16 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 	var rawErr error
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:     p.CS,
+		CS:     p.deps.CS,
 		Obj:    obj,
 		Action: "strip-dead-owner-finalizer",
-		Now:    p.Now(),
-		Policy: p.Policy,
+		Now:    p.deps.Now(),
+		Policy: p.deps.Policy,
 	}, func(pctx context.Context) error {
 		// Past this point a mutation IS attempted — the heal budget's
 		// token is spent whether or not the apiserver accepts the patch.
 		attempted = true
-		_, rawErr = p.Dyn.Resource(gvr).Namespace(obj.GetNamespace()).Patch(pctx,
+		_, rawErr = p.deps.Dyn.Resource(gvr).Namespace(obj.GetNamespace()).Patch(pctx,
 			obj.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
 		return rawErr
 	})
@@ -589,7 +586,7 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 			return false, false
 		case perr != nil:
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(perr, "finalizer strip failed",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 		}
@@ -611,7 +608,7 @@ func (p *namespaceTerminatingWedgedCheck) ownerGone(ctx context.Context,
 	obj metav1.Object) bool {
 
 	ref := metav1.GetControllerOf(obj)
-	gone, resolved := p.OwnerGone(ctx, obj.GetNamespace(), ref,
+	gone, resolved := p.deps.OwnerGone(ctx, obj.GetNamespace(), ref,
 		"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob")
 	// A nil ref resolves (gone=false): "no owner" is not a dead
 	// owner — and the RS chain needs ref non-nil below.
@@ -623,11 +620,11 @@ func (p *namespaceTerminatingWedgedCheck) ownerGone(ctx context.Context,
 	// finalizers are just as dead.
 	ns := obj.GetNamespace()
 	var rs metav1.Object
-	if hit, lerr := p.ReplicaSet(ctx, ns, ref.Name); lerr == nil && hit != nil {
+	if hit, lerr := p.deps.ReplicaSet(ctx, ns, ref.Name); lerr == nil && hit != nil {
 		rs = hit
 	}
 	if rs == nil {
-		fetched, err := p.CS.AppsV1().ReplicaSets(ns).Get(ctx, ref.Name, metav1.GetOptions{})
+		fetched, err := p.deps.CS.AppsV1().ReplicaSets(ns).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return false
 		}
@@ -636,7 +633,7 @@ func (p *namespaceTerminatingWedgedCheck) ownerGone(ctx context.Context,
 	if dref := metav1.GetControllerOf(rs); dref != nil {
 		switch dref.Kind {
 		case "Deployment":
-			gone, _ := p.OwnerGone(ctx, ns, dref, "Deployment")
+			gone, _ := p.deps.OwnerGone(ctx, ns, dref, "Deployment")
 			return gone
 		case "Rollout":
 			// argo-rollout-gates — a Rollout-owned ReplicaSet whose argoproj.io
@@ -648,7 +645,7 @@ func (p *namespaceTerminatingWedgedCheck) ownerGone(ctx context.Context,
 			// incarnation — the referenced one IS gone (the
 			// OwnerGone UID-match contract, applied to the dynamic
 			// read the typed whitelist cannot reach).
-			o, err := p.Unstructured(ctx, k8smeta.GVRArgoRollout, ns, dref.Name)
+			o, err := p.deps.Unstructured(ctx, k8smeta.GVRArgoRollout, ns, dref.Name)
 			switch {
 			case err != nil:
 				return false

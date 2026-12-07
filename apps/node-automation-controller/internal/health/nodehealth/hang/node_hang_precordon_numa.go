@@ -87,12 +87,12 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 	p.numaEventCooldown.PruneExpired(now, numaEventCooldown)
 	var rep probefw.SweepReport
 
-	pods, err := p.AllPods(ctx)
+	pods, err := p.deps.AllPods(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("list pods forbidden (numa topology check)", "err", err)
 		} else {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "list pods for NUMA topology burst check failed")
 		}
 		rep.CarryLedger(&p.numaEmitted, "pod_list_failed")
@@ -132,8 +132,8 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 		}
 	}
 
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.numaEventCooldown, numaEventCooldown,
-		numaMaxEventsPerSweep, cmp.Or(p.Name, CheckNameNodeHang), now)
+	em := k8sevents.NewEventEmitter(p.deps.CS, log, &p.numaEventCooldown, numaEventCooldown,
+		numaMaxEventsPerSweep, cmp.Or(p.deps.Name, CheckNameNodeHang), now)
 
 	// Step 1: auto-untaint any node whose burst cleared or whose TTL expired.
 	untaintedNow := p.reconcileNUMAUntaints(ctx, log, em, nodes, burstNodes, now)
@@ -194,7 +194,7 @@ func (p *nodeHangCheck) reconcileNUMATopologyTaints(
 	}
 
 	if nodesDirty {
-		p.InvalidateNodes(ctx)
+		p.deps.InvalidateNodes(ctx)
 	}
 	if len(rep.Findings()) == 0 {
 		return ""
@@ -226,7 +226,7 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 		}
 
 		breakerKey := "numa-taint/" + n.Name
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
 			Scope:              heal.ScopeAny,
 			NodeName:           n.Name,
 			Obj:                n,
@@ -235,7 +235,7 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 			Now:                now,
 		})
 		if unverifiable {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 		}
 		if unverifiable || !proceed {
 			log.Info("DEFER: maintenance hold deferred NUMA topology untaint",
@@ -244,13 +244,13 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 		}
 
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     p.deps.CS,
 			Obj:    n,
 			Action: action,
 			Now:    now,
-			Policy: p.Policy,
+			Policy: p.deps.Policy,
 		}, func(pctx context.Context) error {
-			if err := kube.UntaintNode(pctx, p.CS, n.Name, numaTopologyTaintKey); err != nil {
+			if err := kube.UntaintNode(pctx, p.deps.CS, n.Name, numaTopologyTaintKey); err != nil {
 				return err
 			}
 			patch, mErr := json.Marshal(map[string]any{
@@ -264,14 +264,14 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 			if mErr != nil {
 				return mErr
 			}
-			_, pErr := p.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+			_, pErr := p.deps.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 			return pErr
 		})
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("untaint node forbidden (numa topology)", "node", n.Name, "err", err)
 			} else if !apierrors.IsNotFound(err) {
-				p.IncError(ctx)
+				p.deps.IncError(ctx)
 				log.Error(err, "NUMA topology untaint failed", "node", n.Name)
 			}
 			continue
@@ -283,7 +283,7 @@ func (p *nodeHangCheck) reconcileNUMAUntaints(
 		untainted[n.Name] = true
 		nodeHangNUMATaintsTotal.WithLabelValues(action).Inc()
 		if !hasBurst {
-			p.RecordTargetHealthy(ctx, CheckNameNodeHang, breakerKey)
+			p.deps.RecordTargetHealthy(ctx, CheckNameNodeHang, breakerKey)
 		} else if expired {
 			// Prevent immediate same-window re-taint right after TTL expiry.
 			p.numaTaintCooldown.Stamp(probefw.SelfHealKey(CheckNameNodeHang, breakerKey), now)
@@ -303,7 +303,7 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 	ctx context.Context, log logr.Logger, em *k8sevents.EventEmitter,
 	n *corev1.Node, ownerSummary string, eligibleCount, taintedCount int, now time.Time,
 ) int {
-	if frozen, freezeReason := heal.ResolvePolicy(ctx, p.Policy).PartitionFrozen(); frozen {
+	if frozen, freezeReason := heal.ResolvePolicy(ctx, p.deps.Policy).PartitionFrozen(); frozen {
 		log.Info("DEFER: PartitionGuard froze NUMA topology taint",
 			"node", n.Name, "reason", freezeReason)
 		return taintedCount
@@ -316,7 +316,7 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 
 	breakerKey := "numa-taint/" + n.Name
 	cooldownKey := probefw.SelfHealKey(CheckNameNodeHang, breakerKey)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:    heal.ScopeAny,
 		NodeName: n.Name,
 		Obj:      n,
@@ -326,13 +326,13 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		Now:      now,
 	})
 	if unverifiable {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 	}
 	if unverifiable || !proceed {
 		return taintedCount
 	}
-	if allowed, reason := p.TryAcquireTarget(ctx, CheckNameNodeHang, breakerKey, now); !allowed {
-		p.RefundGrant(ctx, now)
+	if allowed, reason := p.deps.TryAcquireTarget(ctx, CheckNameNodeHang, breakerKey, now); !allowed {
+		p.deps.RefundGrant(ctx, now)
 		log.Info("DEFER: heal target circuit open — NUMA topology taint skipped",
 			"node", n.Name, "reason", reason)
 		return taintedCount
@@ -340,14 +340,14 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 
 	until := now.Add(numaTaintTTL).UTC().Format(time.RFC3339)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            p.deps.CS,
 		Obj:           n,
 		Action:        "numa-topology-taint",
 		Now:           now,
 		BudgetGranted: true,
 		TargetModule:  CheckNameNodeHang,
 		TargetKey:     breakerKey,
-		Policy:        p.Policy,
+		Policy:        p.deps.Policy,
 	}, func(pctx context.Context) error {
 		patch, mErr := json.Marshal(map[string]any{
 			"metadata": map[string]any{
@@ -360,17 +360,17 @@ func (p *nodeHangCheck) tryApplyNUMATaint(
 		if mErr != nil {
 			return mErr
 		}
-		if _, pErr := p.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{}); pErr != nil {
+		if _, pErr := p.deps.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{}); pErr != nil {
 			return pErr
 		}
-		return kube.TaintNode(pctx, p.CS, n.Name, numaTopologyTaintKey, numaTopologyTaintValue,
+		return kube.TaintNode(pctx, p.deps.CS, n.Name, numaTopologyTaintKey, numaTopologyTaintValue,
 			corev1.TaintEffectPreferNoSchedule)
 	})
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("taint node forbidden (numa topology)", "node", n.Name, "err", err)
 		} else if !apierrors.IsNotFound(err) {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "NUMA topology taint failed", "node", n.Name)
 		}
 		return taintedCount

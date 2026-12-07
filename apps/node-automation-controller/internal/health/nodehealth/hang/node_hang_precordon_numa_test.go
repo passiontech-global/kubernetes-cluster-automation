@@ -110,13 +110,14 @@ func TestNodeHangNUMATopologyBurstOptInDefaultFalseObserveOnly(t *testing.T) {
 		return false, nil, nil
 	})
 
-	chk := NewNodeHangCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*nodeHangCheck)
-	if chk.numaTaintEnabled {
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(d)
+	if _, numaTaint := resolveNodeHangOpts(); numaTaint {
 		t.Fatal("numaTaintEnabled must default to false (opt-in)")
 	}
-	probetest.FreezeNow(chk.Deps, now)
+	probetest.FreezeNow(d, now)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass || !strings.Contains(res.Why, "NUMA TopologyAffinityError") {
 		t.Fatalf("expected FAIL reporting NUMA TopologyAffinityError burst, got %+v", res)
 	}
@@ -168,14 +169,15 @@ func TestNodeHangNUMATopologyTaintAndAutoUntaintRecoveryAndExpiry(t *testing.T) 
 		return false, nil, nil
 	})
 
-	chk := NewNodeHangCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*nodeHangCheck)
-	if !chk.numaTaintEnabled {
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(d)
+	if _, numaTaint := resolveNodeHangOpts(); !numaTaint {
 		t.Fatal("expected numaTaintEnabled=true when env gate set")
 	}
-	probetest.FreezeNow(chk.Deps, now)
+	probetest.FreezeNow(d, now)
 
 	// Sweep 1: taints w1 (1/4 = 25% < 30%) with PreferNoSchedule + expiry annotation, never evicts running pod.
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL finding for active NUMA burst, got %+v", res)
 	}
@@ -217,9 +219,9 @@ func TestNodeHangNUMATopologyTaintAndAutoUntaintRecoveryAndExpiry(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	chk.InvalidateNodes(t.Context())
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(d, now.Add(31*time.Minute))
+	d.InvalidateNodes(t.Context())
+	_ = probetest.Drive(t, t.Context(), d, chk)
 	gotW1Exp, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if kube.HasTaint(gotW1Exp.Spec.Taints, numaTopologyTaintKey) {
 		t.Fatalf("expected auto-untaint on TTL expiry, taints=%+v", gotW1Exp.Spec.Taints)
@@ -232,16 +234,16 @@ func TestNodeHangNUMATopologyTaintAndAutoUntaintRecoveryAndExpiry(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	probetest.FreezeNow(chk.Deps, now.Add(45*time.Minute))
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(d, now.Add(45*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
 	gotW1Re, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if !kube.HasTaint(gotW1Re.Spec.Taints, numaTopologyTaintKey) {
 		t.Fatalf("expected re-taint after cooldown + fresh burst, taints=%+v", gotW1Re.Spec.Taints)
 	}
 
 	// Advance 20m so all burst pods exceed the 15m window -> burst cleared -> recovery auto-untaint.
-	probetest.FreezeNow(chk.Deps, now.Add(65*time.Minute))
-	resClear := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(d, now.Add(65*time.Minute))
+	resClear := probetest.Drive(t, t.Context(), d, chk)
 	if !resClear.Pass {
 		t.Fatalf("expected PASS after burst window cleared, got %+v", resClear)
 	}
@@ -280,9 +282,10 @@ func TestNodeHangNUMATopologyTaintGuardsPoolCapPartitionMaintenanceDryRun(t *tes
 		objs = append(objs, makeNUMABurstPods("ml", "w2-p", "w2", "Job", "j2", 3, 2*time.Minute, now)...)
 
 		cs := fake.NewSimpleClientset(objs...)
-		chk := NewNodeHangCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*nodeHangCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(d)
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		gotW2, _ := cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
 		if kube.HasTaint(gotW2.Spec.Taints, numaTopologyTaintKey) {
@@ -324,9 +327,9 @@ func TestNodeHangNUMATopologyTaintGuardsPoolCapPartitionMaintenanceDryRun(t *tes
 			t.Fatal("test setup: PartitionGuard expected frozen")
 		}
 		d.Policy = pol
-		chk := NewNodeHangCheck(d).(*nodeHangCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewNodeHangCheck(d)
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		gotW1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 		if kube.HasTaint(gotW1.Spec.Taints, numaTopologyTaintKey) {
@@ -354,9 +357,9 @@ func TestNodeHangNUMATopologyTaintGuardsPoolCapPartitionMaintenanceDryRun(t *tes
 		}
 		csMaint := fake.NewSimpleClientset(append(objs, kuredDS)...)
 		dMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
-		chkMaint := NewNodeHangCheck(dMaint).(*nodeHangCheck)
-		probetest.FreezeNow(chkMaint.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
+		chkMaint := NewNodeHangCheck(dMaint)
+		probetest.FreezeNow(dMaint, now)
+		_ = probetest.Drive(t, t.Context(), dMaint, chkMaint)
 		gotMaint, _ := csMaint.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 		if kube.HasTaint(gotMaint.Spec.Taints, numaTopologyTaintKey) {
 			t.Fatal("d.Maintenance must block NUMA taint")
@@ -368,9 +371,9 @@ func TestNodeHangNUMATopologyTaintGuardsPoolCapPartitionMaintenanceDryRun(t *tes
 		polDry := heal.NewPolicy()
 		polDry.ConfigureDryRun(false, map[string]bool{CheckNameNodeHang: true})
 		dDry.Policy = polDry
-		chkDry := NewNodeHangCheck(dDry).(*nodeHangCheck)
-		probetest.FreezeNow(chkDry.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkDry.Deps, chkDry)
+		chkDry := NewNodeHangCheck(dDry)
+		probetest.FreezeNow(dDry, now)
+		_ = probetest.Drive(t, t.Context(), dDry, chkDry)
 		gotDry, _ := csDry.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 		if kube.HasTaint(gotDry.Spec.Taints, numaTopologyTaintKey) {
 			t.Fatal("dry-run must block NUMA taint mutation")

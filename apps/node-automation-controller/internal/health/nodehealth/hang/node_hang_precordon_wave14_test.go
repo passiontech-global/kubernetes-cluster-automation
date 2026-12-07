@@ -22,7 +22,7 @@ func TestNodeHangPrecordonKernelModulesMissing(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	chk := NewNodeHangCheck(p)
 
 	// Sustained KernelModulesMissing (>= 2m) with fresh heartbeat precordons w1.
 	res := probetest.Drive(t, t.Context(), p, chk)

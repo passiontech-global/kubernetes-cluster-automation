@@ -53,7 +53,7 @@ func TestCPUThermalApplyAndBelowThreshold(t *testing.T) {
 	cs := fake.NewSimpleClientset(wShort, wSustained, wHealthy1, wHealthy2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 
@@ -100,7 +100,7 @@ func TestCPUThermalDryRunAndSelfHealSuppression(t *testing.T) {
 		t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPCpuStealTaintSyncCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -146,7 +146,7 @@ func TestCPUThermalDryRunAndSelfHealSuppression(t *testing.T) {
 		t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPCpuStealTaintSyncCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -180,7 +180,7 @@ func TestCPUThermalMaintenanceHoldDefersTaint(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 
@@ -207,7 +207,7 @@ func TestCPUThermalFrozenHeartbeatIgnored(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 
@@ -246,7 +246,7 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(w1, w2, w3)
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPCpuStealTaintSyncCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -270,7 +270,7 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(w1, w2, w3, w4, w5)
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPCpuStealTaintSyncCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -297,7 +297,7 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(w1, w2, w3, w4)
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPCpuStealTaintSyncCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -333,7 +333,7 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chk := NewCPUStealTaintSyncCheck(p)
 
 		sctx := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx); res.Pass {
@@ -414,7 +414,7 @@ func TestCPUThermalAndStealReconcileTogether(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 
@@ -461,7 +461,7 @@ func TestCPUThermalDryRunSuppressesUntaint(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
@@ -490,7 +490,7 @@ func TestCPUThermalDefersUnderOpenCircuit(t *testing.T) {
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -516,7 +516,7 @@ func TestCPUThermalUntaintRestartResume(t *testing.T) {
 	cs := fake.NewSimpleClientset(w1)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	chk := NewCPUStealTaintSyncCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {

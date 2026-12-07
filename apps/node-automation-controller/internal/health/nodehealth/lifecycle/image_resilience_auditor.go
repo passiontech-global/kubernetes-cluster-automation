@@ -25,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -79,7 +78,7 @@ type emptyDirAuditRisk struct {
 }
 
 type imageResilienceAuditorCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 
 	auditNamespaces            map[string]bool
 	failOnRisk                 bool
@@ -87,7 +86,6 @@ type imageResilienceAuditorCheck struct {
 	cadence                    probefw.HeavyCadence
 	lastWorkloadRisks          []imageAuditRisk
 	lastEmptyDirRisks          []emptyDirAuditRisk
-	emitted                    state.GaugeLedger[string]
 	emptyDirEmitted            state.GaugeLedger[string]
 	ghostEphemeralEmitted      state.GaugeLedger[string]
 	emptyDirEvents             state.CooldownSet
@@ -98,8 +96,8 @@ type imageResilienceAuditorCheck struct {
 // eviction gate once at construction.
 func NewImageResilienceAuditorCheck(d *probefw.Deps) probefw.Check {
 	nsRaw := envx.Getenv("NODE_AUTOMATION_IMAGE_AUDIT_NAMESPACES", defaultImageAuditNamespaces)
-	return &imageResilienceAuditorCheck{
-		Deps:                       d,
+	c := &imageResilienceAuditorCheck{
+		deps:                       d,
 		auditNamespaces:            kube.ParseCommaSet(nsRaw),
 		failOnRisk:                 envx.Gate("NODE_AUTOMATION_IMAGE_RESILIENCE_FAIL_ON_RISK", false),
 		ephemeralBloatEvictEnabled: envx.Gate("NODE_AUTOMATION_EPHEMERAL_BLOAT_EVICT_ENABLED", false),
@@ -108,11 +106,18 @@ func NewImageResilienceAuditorCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameImageResilienceAuditor,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameImageResilienceAuditor,
+		Gauge:     workloadImageResilienceRiskGauge,
+		Delete:    workloadImageResilienceRiskGauge.DeleteLabelValues,
+		WhyPrefix: "workload image resilience risk: ",
+		Run:       c.run,
+	})
 }
 
-func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
-	now := c.Now()
-	log := logf.FromContext(ctx)
+func (c *imageResilienceAuditorCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	now := sc.Now
+	log := sc.Log
 	c.emptyDirEvents.PruneExpired(now, 2*emptyDirEventCooldown)
 	if c.cadence.Interval == 0 && c.cadence.Cycles == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
@@ -135,20 +140,19 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		c.cadence.Record(now, probefw.Result{Pass: true})
 	} else {
 		var err error
-		pods, err = c.AllPods(ctx)
+		pods, err = c.deps.AllPods(ctx)
 		if err != nil {
 			return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 		}
 	}
 
-	var rep probefw.SweepReport
 	var emptyDirRep probefw.SweepReport
 	var ghostEphemeralRep probefw.SweepReport
 	flagged := map[string]bool{}
 	emptyDirFlagged := map[string]bool{}
 
 	for _, r := range c.lastWorkloadRisks {
-		c.recordRisk(&rep, flagged, r.ns, r.workload, r.reason)
+		c.recordRisk(&sc.Report, flagged, r.ns, r.workload, r.reason)
 	}
 	for _, r := range c.lastEmptyDirRisks {
 		key := r.ns + "/" + r.workload + "/" + r.medium
@@ -158,16 +162,15 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		emptyDirFlagged[key] = true
 		emptyDirRep.Flag(unboundedEmptyDirGauge, key, []string{r.ns, r.workload, r.medium})
 		if c.failOnRisk {
-			rep.Find(fmt.Sprintf("%s/%s (unbounded_emptydir_%s)", r.ns, r.workload, r.medium))
+			sc.Report.Find(fmt.Sprintf("%s/%s (unbounded_emptydir_%s)", r.ns, r.workload, r.medium))
 		}
 	}
 
-	c.auditGhostEphemeralStorage(ctx, log, now, pods, &rep, &ghostEphemeralRep)
+	c.auditGhostEphemeralStorage(ctx, log, now, pods, &sc.Report, &ghostEphemeralRep)
 
 	ghostEphemeralRep.Close(&c.ghostEphemeralEmitted, ghostEphemeralStorageGauge.DeleteLabelValues)
 	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, workloadImageResilienceRiskGauge.DeleteLabelValues,
-		"workload image resilience risk: ", ", ")
+	return sc.Finish()
 }
 
 func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
@@ -175,19 +178,19 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 	log logr.Logger,
 	now time.Time,
 ) ([]corev1.Pod, []imageAuditRisk, []emptyDirAuditRisk, error) {
-	deps, err := c.AllDeployments(ctx)
+	deps, err := c.deps.AllDeployments(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("list deployments: %w", err)
 	}
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := c.deps.AllStatefulSets(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("list statefulsets: %w", err)
 	}
-	dss, err := c.AllDaemonSets(ctx)
+	dss, err := c.deps.AllDaemonSets(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("list daemonsets: %w", err)
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := c.deps.AllPods(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("list pods: %w", err)
 	}
@@ -196,8 +199,8 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 	var emptyDirRisks []emptyDirAuditRisk
 	seenRisk := map[string]bool{}
 	seenEmptyDir := map[string]bool{}
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.emptyDirEvents, emptyDirEventCooldown,
-		imageResilienceMaxEventsSweep, cmp.Or(c.Name, CheckNameImageResilienceAuditor), now)
+	em := k8sevents.NewEventEmitter(c.deps.CS, log, &c.emptyDirEvents, emptyDirEventCooldown,
+		imageResilienceMaxEventsSweep, cmp.Or(c.deps.Name, CheckNameImageResilienceAuditor), now)
 
 	auditImages := func(ns, kind, name string, spec corev1.PodSpec) {
 		workload := kind + "/" + name
@@ -414,8 +417,8 @@ func (c *imageResilienceAuditorCheck) auditGhostEphemeralStorage(
 	ghostRep *probefw.SweepReport,
 ) {
 	var offenders []*corev1.Pod
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.emptyDirEvents, ghostEphemeralEventCooldown,
-		imageResilienceMaxEventsSweep, cmp.Or(c.Name, CheckNameImageResilienceAuditor), now)
+	em := k8sevents.NewEventEmitter(c.deps.CS, log, &c.emptyDirEvents, ghostEphemeralEventCooldown,
+		imageResilienceMaxEventsSweep, cmp.Or(c.deps.Name, CheckNameImageResilienceAuditor), now)
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) {
@@ -453,7 +456,7 @@ func (c *imageResilienceAuditorCheck) auditGhostEphemeralStorage(
 			Reason: ghostEphemeralEventReason,
 			Note: fmt.Sprintf("Pod %s/%s sets limits.ephemeral-storage=%s without any emptyDir volume (K8s #127642: /tmp writes bypass kubelet eviction in containerd overlayfs)",
 				pod.Namespace, pod.Name, maxLimit.String()),
-			ReportingInstance: cmp.Or(c.Name, CheckNameImageResilienceAuditor),
+			ReportingInstance: cmp.Or(c.deps.Name, CheckNameImageResilienceAuditor),
 			Now:               now,
 		})
 	}
@@ -533,9 +536,9 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 		return
 	}
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := c.deps.AllNodes(ctx)
 	if err != nil {
-		c.IncError(ctx)
+		c.deps.IncError(ctx)
 		log.Info("WARN: list nodes failed — ghost ephemeral bloat eviction skipped", "error", err)
 		return
 	}
@@ -566,7 +569,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 		}
 		targetKey := "ephemeral-bloat/" + kube.PodControllerKey(pod)
 		ck := probefw.SelfHealKey(CheckNameImageResilienceAuditor, targetKey)
-		switch c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		switch c.deps.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameImageResilienceAuditor,
 			HealKey:          ck,
 			TargetKey:        targetKey,

@@ -110,13 +110,11 @@ func TestGPUFleetStragglerXidOptInDefaultFalseObserveOnly(t *testing.T) {
 	pod := xidGPUPod("ml", "nccl-0", "gpu-1", "Job", "nccl-job", "8", nil)
 
 	cs := fake.NewSimpleClientset(n1, n2, pod)
-	chk := NewGPUFleetStragglerGuardCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*gpuFleetStragglerGuardCheck)
-	if chk.xidRemediateEnabled {
-		t.Fatal("xidRemediateEnabled must default to false")
-	}
-	probetest.FreezeNow(chk.Deps, now)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGPUFleetStragglerGuardCheck(d)
+	probetest.FreezeNow(d, now)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL observation for Xid signals, got %+v", res)
 	}
@@ -179,10 +177,10 @@ func TestGPUFleetStragglerFatalXidFastEvictPodsAndGuards(t *testing.T) {
 	pol.ConfigureBudget(10, time.Hour)
 	pol.ConfigureTargetBreaker(2, time.Hour)
 	d.Policy = pol
-	chk := NewGPUFleetStragglerGuardCheck(d).(*gpuFleetStragglerGuardCheck)
-	probetest.FreezeNow(chk.Deps, now)
+	chk := NewGPUFleetStragglerGuardCheck(d)
+	probetest.FreezeNow(d, now)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL verdict, got %+v", res)
 	}
@@ -220,8 +218,8 @@ func TestGPUFleetStragglerFatalXidFastEvictPodsAndGuards(t *testing.T) {
 	}
 
 	// Sweep 2 immediately: gpu-a is on cooldown, so gpu-b fast-evicts next!
-	probetest.FreezeNow(chk.Deps, now.Add(time.Minute))
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(d, now.Add(time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
 	evictedB := false
 	for _, act := range cs.Actions() {
 		if act.GetVerb() == "create" && act.GetResource().Resource == "pods" && act.GetSubresource() == "eviction" {
@@ -284,9 +282,10 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 		},
 	}
 	csHold := fake.NewSimpleClientset(n1, kuredDS)
-	chkHold := NewGPUFleetStragglerGuardCheck(probetest.NewDeps(csHold, probetest.OpDyn())).(*gpuFleetStragglerGuardCheck)
-	probetest.FreezeNow(chkHold.Deps, now)
-	_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
+	dHold := probetest.NewDeps(csHold, probetest.OpDyn())
+	chkHold := NewGPUFleetStragglerGuardCheck(dHold)
+	probetest.FreezeNow(dHold, now)
+	_ = probetest.Drive(t, t.Context(), dHold, chkHold)
 	gotHold, _ := csHold.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
 	if gotHold.Spec.Unschedulable {
 		t.Fatal("maintenance lock must block Xid 63 cordon")
@@ -300,10 +299,10 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	pol.ConfigureTargetBreaker(3, time.Hour)
 	pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
 	d.Policy = pol
-	chk := NewGPUFleetStragglerGuardCheck(d).(*gpuFleetStragglerGuardCheck)
-	probetest.FreezeNow(chk.Deps, now)
+	chk := NewGPUFleetStragglerGuardCheck(d)
+	probetest.FreezeNow(d, now)
 
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	gotA, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
 	if !gotA.Spec.Unschedulable || gotA.Annotations[gpuXidRebootRequestedAnno] == "" || gotA.Annotations[gpuXidRebootBootIDAnno] != "boot-1" {
@@ -353,9 +352,9 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 		if _, err := cs.CoreV1().Nodes().Update(t.Context(), nWait, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		probetest.FreezeNow(chk.Deps, tWait)
-		chk.InvalidateNodes(t.Context())
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(d, tWait)
+		d.InvalidateNodes(t.Context())
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		nCheck, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
 		if nCheck.Annotations[gpuXidRMARequiredAnno] != "" {
 			t.Fatalf("sweep %d on same BootID must NOT trigger false RMA: annos=%+v", i, nCheck.Annotations)
@@ -382,9 +381,9 @@ func TestGPUFleetStragglerXid63CordonRebootEscalateAndRMARecurrence(t *testing.T
 	}
 	time.Sleep(5 * time.Millisecond)
 
-	probetest.FreezeNow(chk.Deps, tRec)
-	chk.InvalidateNodes(t.Context())
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(d, tRec)
+	d.InvalidateNodes(t.Context())
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	gotRMA, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-x63-a", metav1.GetOptions{})
 	if !gotRMA.Spec.Unschedulable || gotRMA.Annotations[gpuXidRMARequiredAnno] == "" {
@@ -443,10 +442,10 @@ func TestGPUFleetStragglerXidStaleHeartbeatIgnored(t *testing.T) {
 	cs := fake.NewSimpleClientset(n1, n2, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	chk := NewGPUFleetStragglerGuardCheck(p).(*gpuFleetStragglerGuardCheck)
-	probetest.FreezeNow(chk.Deps, now)
+	chk := NewGPUFleetStragglerGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("stale >10m Xid heartbeats must pass cleanly, got %+v", res)
 	}
@@ -512,9 +511,9 @@ func TestGPUFatalXidPerPodSelfHealDisabledOrDeferredContinuesToNextPod(t *testin
 		pol.ConfigureTargetBreaker(5, time.Hour)
 		p.Policy = pol
 
-		chk := NewGPUFleetStragglerGuardCheck(p).(*gpuFleetStragglerGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewGPUFleetStragglerGuardCheck(p)
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(evicted) != 1 || evicted[0] != "ml/zzz-evict" {
 			t.Fatalf("expected [ml/zzz-evict] evicted when 1st pod skipped, got %v", evicted)

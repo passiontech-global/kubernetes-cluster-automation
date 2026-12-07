@@ -46,12 +46,12 @@ func (p *namespaceTerminatingWedgedCheck) attributeOrphanedOperators(
 		return nil
 	}
 
-	deps, depErr := p.AllDeployments(ctx)
-	stss, stsErr := p.AllStatefulSets(ctx)
+	deps, depErr := p.deps.AllDeployments(ctx)
+	stss, stsErr := p.deps.AllStatefulSets(ctx)
 	if depErr != nil || stsErr != nil {
 		return nil
 	}
-	crds, crdErr := p.AllCRDs(ctx)
+	crds, crdErr := p.deps.AllCRDs(ctx)
 
 	orphanedSet := map[string]bool{}
 	for _, cand := range candidates {
@@ -71,7 +71,7 @@ func (p *namespaceTerminatingWedgedCheck) attributeOrphanedOperators(
 	joined := strings.Join(orphaned, ",")
 	log.Info("WARN: terminating namespace blocked by orphaned operator finalizer",
 		"namespace", ns.Name, "orphaned_operator", joined)
-	heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+	heal.ResolvePolicy(ctx, p.deps.Policy).Escalate(ctx, heal.EscalationEvent{
 		SourceModule:      CheckNameNamespaceWedged,
 		Severity:          "warning",
 		GuardrailReason:   "orphaned_operator_finalizer",

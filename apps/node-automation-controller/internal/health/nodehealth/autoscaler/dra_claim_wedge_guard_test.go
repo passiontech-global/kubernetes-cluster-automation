@@ -130,9 +130,9 @@ func TestDRAClaimWedgeGuardAutoSkipAnd403AndEmpty(t *testing.T) {
 				})
 
 				p := probetest.NewDeps(cs, dyn)
-				chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+				chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 				chk := chkPDraClaimWedgeGuardCheck
-				res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				res := probetest.Drive(t, t.Context(), p, chk)
 				if !res.Pass || res.Infra != nil {
 					t.Fatalf("CRD absent Run = %+v, want Pass=true Infra=nil", res)
 				}
@@ -150,9 +150,9 @@ func TestDRAClaimWedgeGuardAutoSkipAnd403AndEmpty(t *testing.T) {
 			return true, nil, errors.New("AllNodes must not be called when claims empty")
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		chk := chkPDraClaimWedgeGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("empty claims Run = %+v, want Pass=true Infra=nil", res)
 		}
@@ -164,10 +164,10 @@ func TestDRAClaimWedgeGuardAutoSkipAnd403AndEmpty(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "gpu-unalloc", "rc-1", "1", &old, nil, false, ""))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
-		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), p)
 		if res1 := chk.Run(sctx1); res1.Pass {
 			t.Fatal("initial unallocated aged claim must FAIL")
 		}
@@ -181,10 +181,10 @@ func TestDRAClaimWedgeGuardAutoSkipAnd403AndEmpty(t *testing.T) {
 		dyn403.PrependReactor("list", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "", errors.New("forbidden"))
 		})
-		chk.CS = cs403
-		chk.Dyn = dyn403
+		p.CS = cs403
+		p.Dyn = dyn403
 		before := probetest.CounterSnapshot(t, p.Name)
-		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		probetest.AssertCounterDelta(t, p.Name, before, 0)
 		if res2.Pass || res2.Infra != nil || res2.Why == "" {
 			t.Fatalf("403 Run with held series = %+v, want Pass=false Why!=empty Infra=nil", res2)
@@ -336,18 +336,18 @@ func TestDRAClaimWedgeGuardDetectionAndSharedSafety(t *testing.T) {
 				return false, nil, nil
 			})
 			p := probetest.NewDeps(cs, dyn)
-			chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+			chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 			chk := chkPDraClaimWedgeGuardCheck
 			firstSeenTwoPass := tc.wantReason == draReasonZombieReserved || tc.name == "dead node allocation missing node flagged"
 			if firstSeenTwoPass {
 				probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
-				firstRes := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				firstRes := probetest.Drive(t, t.Context(), p, chk)
 				if !firstRes.Pass || firstRes.Infra != nil {
 					t.Fatalf("T0 first-seen warmup Run = %+v, want Pass=true Infra=nil", firstRes)
 				}
 			}
 			probetest.FreezeNow(p, now)
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
 			}
@@ -373,22 +373,22 @@ func TestDRAClaimWedgeGuardDetectionAndSharedSafety(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "rec-rc", "rc-rec", "1", &old, nil, false, ""))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
-		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx1); res.Pass {
 			t.Fatal("expected initial FAIL")
 		}
 		probetest.VerifySweep(sctx1)
 
-		chk.Dyn = probetest.OpDyn(makeResourceClaim("gpu-ns", "rec-rc", "rc-rec", "2", &old, nil, true, "",
+		p.Dyn = probetest.OpDyn(makeResourceClaim("gpu-ns", "rec-rc", "rc-rec", "2", &old, nil, true, "",
 			resourcev1.ResourceClaimConsumerReference{Resource: "pods", Name: "live", UID: "live-u"}))
-		chk.CS = fake.NewSimpleClientset(&corev1.Pod{
+		p.CS = fake.NewSimpleClientset(&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "gpu-ns", Name: "live", UID: "live-u"},
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		})
-		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx2); !res.Pass {
 			t.Fatalf("recovered Run = %+v, want Pass=true", res)
 		}
@@ -416,15 +416,15 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		chk := chkPDraClaimWedgeGuardCheck
 		probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
-		if warmup := probetest.Drive(t, t.Context(), chk.Deps, chk); !warmup.Pass || warmup.Infra != nil {
+		if warmup := probetest.Drive(t, t.Context(), p, chk); !warmup.Pass || warmup.Infra != nil {
 			t.Fatalf("warmup Run = %+v, want Pass=true", warmup)
 		}
 		probetest.FreezeNow(p, now)
 		before := ptestutil.ToFloat64(draClaimHealsTotal.WithLabelValues("clear_reserved_for"))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -468,7 +468,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chk := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now.Add(-draClaimDefaultMinAge))
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		probetest.FreezeNow(p, now)
@@ -478,7 +478,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		if patched != 0 {
 			t.Fatalf("live Pods.Get race must abort patch, got %d patches", patched)
 		}
-		if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "after-race-refund", Cooldown: time.Minute, Now: now}); !proceed {
+		if proceed, _ := p.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "after-race-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("aborted Pods.Get race did not refund heal budget grant")
 		}
 	})
@@ -500,11 +500,11 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return false, nil, nil
 		})
 		pHold := probetest.NewDeps(csHold, dynHold)
-		chkHold := NewDRAClaimWedgeGuardCheck(pHold).(*draClaimWedgeGuardCheck)
+		chkHold := NewDRAClaimWedgeGuardCheck(pHold)
 		probetest.FreezeNow(pHold, now.Add(-draClaimDefaultMinAge))
-		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
+		_ = probetest.Drive(t, t.Context(), pHold, chkHold)
 		probetest.FreezeNow(pHold, now)
-		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
+		_ = probetest.Drive(t, t.Context(), pHold, chkHold)
 		if patchedHold != 0 {
 			t.Fatalf("maintenance hold must defer patch, got %d", patchedHold)
 		}
@@ -519,7 +519,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "z-404")
 		})
 		p404 := probetest.NewDeps(cs404, dyn404)
-		chk404 := NewDRAClaimWedgeGuardCheck(p404).(*draClaimWedgeGuardCheck)
+		chk404 := NewDRAClaimWedgeGuardCheck(p404)
 		probetest.FreezeNow(p404, now.Add(-draClaimDefaultMinAge))
 		_ = probetest.Drive(t, t.Context(), p404, chk404)
 		probetest.FreezeNow(p404, now)
@@ -528,7 +528,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		_ = chk404.Run(sctx404)
 		probetest.VerifySweep(sctx404)
 		probetest.AssertCounterDelta(t, p404.Name, beforeErr, 0)
-		if proceed, _ := chk404.HealAllowed(sctx404, logr.Discard(), heal.GateOpts{Key: "after-404-refund", Cooldown: time.Minute, Now: now}); !proceed {
+		if proceed, _ := p404.HealAllowed(sctx404, logr.Discard(), heal.GateOpts{Key: "after-404-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("404 on /status patch did not refund heal budget grant")
 		}
 
@@ -541,7 +541,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "z-409", errors.New("rv mismatch"))
 		})
 		p409 := probetest.NewDeps(cs409, dyn409)
-		chk409 := NewDRAClaimWedgeGuardCheck(p409).(*draClaimWedgeGuardCheck)
+		chk409 := NewDRAClaimWedgeGuardCheck(p409)
 		probetest.FreezeNow(p409, now.Add(-draClaimDefaultMinAge))
 		_ = probetest.Drive(t, t.Context(), p409, chk409)
 		probetest.FreezeNow(p409, now)
@@ -550,7 +550,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		_ = chk409.Run(sctx409)
 		probetest.VerifySweep(sctx409)
 		probetest.AssertCounterDelta(t, p409.Name, before409, 0)
-		if proceed, _ := chk409.HealAllowed(sctx409, logr.Discard(), heal.GateOpts{Key: "after-409-refund", Cooldown: time.Minute, Now: now}); !proceed {
+		if proceed, _ := p409.HealAllowed(sctx409, logr.Discard(), heal.GateOpts{Key: "after-409-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("409 on /status patch did not refund heal budget grant")
 		}
 	})
@@ -586,11 +586,11 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		})
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "term-drv", "rc-tdrv", "1", &old, &old, true, "gpu-node-1"))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
 		before := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDRAClaimWedgeGuard))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected terminating claim to FAIL")
 		}
@@ -608,17 +608,17 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "no-ct", "rc-noct", "1", nil, nil, false, ""))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		chk := chkPDraClaimWedgeGuardCheck
 		probetest.FreezeNow(p, now)
-		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx1); !res.Pass {
 			t.Fatalf("T=0 Run = %+v, want Pass", res)
 		}
 		probetest.VerifySweep(sctx1)
 
 		probetest.FreezeNow(p, now.Add(16*time.Minute))
-		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx2); res.Pass {
 			t.Fatal("T+16m Run must FAIL")
 		}
@@ -628,15 +628,15 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 	t.Run("env knobs resolve minAge and remediateEnabled", func(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_DRA_CLAIM_MIN_AGE", "5m")
 		t.Setenv("NODE_AUTOMATION_DRA_CLAIM_REMEDIATE_ENABLED", "false")
-		chk := NewDRAClaimWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*draClaimWedgeGuardCheck)
-		if chk.minAge != 5*time.Minute || chk.remediateEnabled {
-			t.Fatalf("env knobs = (%v, %v), want (5m, false)", chk.minAge, chk.remediateEnabled)
+		minAge, rem, _ := resolveDRAClaimGuardOpts()
+		if minAge != 5*time.Minute || rem {
+			t.Fatalf("env knobs = (%v, %v), want (5m, false)", minAge, rem)
 		}
 
 		t.Setenv("NODE_AUTOMATION_DRA_CLAIM_MIN_AGE", "0s")
-		chk2 := NewDRAClaimWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*draClaimWedgeGuardCheck)
-		if chk2.minAge != 15*time.Minute {
-			t.Fatalf("fallback minAge = %v, want 15m", chk2.minAge)
+		minAge2, _, _ := resolveDRAClaimGuardOpts()
+		if minAge2 != 15*time.Minute {
+			t.Fatalf("fallback minAge = %v, want 15m", minAge2)
 		}
 	})
 }
@@ -816,10 +816,10 @@ func TestDRAClaimWedgeGuardDoesNotDeleteUnrelatedDaemonSetPods(t *testing.T) {
 		})
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "term-drv", "rc-tdrv", "1", &old, &old, true, "gpu-node-1"))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -841,10 +841,10 @@ func TestDRAClaimWedgeGuardDoesNotDeleteUnrelatedDaemonSetPods(t *testing.T) {
 		})
 		dyn := probetest.OpDyn(makeResourceClaim("gpu-ns", "term-no-drv", "rc-tndrv", "1", &old, &old, true, "gpu-node-1"))
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPDraClaimWedgeGuardCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -872,7 +872,7 @@ func TestDRAClaimWedgeGuardH7DeathGraceIgnoresOldAllocationTimestamp(t *testing.
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+	chk := NewDRAClaimWedgeGuardCheck(p)
 
 	// Sweep 1 at death observation: even with 2h-old AllocationTimestamp, neither should fire or patch yet.
 	probetest.FreezeNow(p, now)

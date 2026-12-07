@@ -28,13 +28,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -64,21 +62,28 @@ func init() {
 }
 
 type clusterHygieneGuardCheck struct {
-	*probefw.Deps
-
 	gcEnabled bool
+}
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+func resolveClusterHygieneOpts() bool {
+	return envx.Gate("NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED", true)
 }
 
 // NewClusterHygieneGuardCheck constructs the cluster-hygiene-guard check.
 func NewClusterHygieneGuardCheck(d *probefw.Deps) probefw.Check {
-	return &clusterHygieneGuardCheck{
-		Deps:      d,
-		gcEnabled: envx.Gate("NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED", true),
+	c := &clusterHygieneGuardCheck{
+		gcEnabled: resolveClusterHygieneOpts(),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameClusterHygieneGuard,
+		Gauge:           clusterHygieneIssueGauge,
+		Delete:          clusterHygieneIssueGauge.DeleteLabelValues,
+		WhyPrefix:       "cluster hygiene issue: ",
+		EventCooldown:   clusterHygieneEventCooldown,
+		EventMaxSweep:   clusterHygieneMaxEventsSweep,
+		FirstSeenMinAge: clusterHygieneMinAge,
+		Run:             c.run,
+	})
 }
 
 type clusterHygieneFinding struct {
@@ -90,23 +95,20 @@ type clusterHygieneFinding struct {
 	gcPod     *corev1.Pod
 }
 
-func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, clusterHygieneEventCooldown, clusterHygieneMaxEventsSweep, cmp.Or(c.Name, CheckNameClusterHygieneGuard), now)
+func (c *clusterHygieneGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	var findings []clusterHygieneFinding
-	liveFirstSeen := map[string]bool{}
 
 	for i := range nodes {
 		n := &nodes[i]
@@ -118,9 +120,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 		if ok {
 			aged = k8sevents.AgeAtLeast(cordonAt, now, clusterHygieneMinAge)
 		} else {
-			fsKey := "cordon/" + n.Name
-			liveFirstSeen[fsKey] = true
-			aged = probefw.Persisted(&c.firstSeen, fsKey, now, clusterHygieneMinAge, log)
+			aged = sc.Persisted("cordon/" + n.Name)
 		}
 		if !aged {
 			continue
@@ -155,9 +155,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !pod.CreationTimestamp.IsZero() {
 			aged = k8sevents.AgeAtLeast(pod.CreationTimestamp.Time, now, clusterHygieneMinAge)
 		} else {
-			fsKey := "pod/" + pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
-			liveFirstSeen[fsKey] = true
-			aged = probefw.Persisted(&c.firstSeen, fsKey, now, clusterHygieneMinAge, log)
+			aged = sc.Persisted("pod/" + pod.Namespace + "/" + pod.Name + "/" + string(pod.UID))
 		}
 		if !aged {
 			continue
@@ -184,8 +182,6 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 		})
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-
 	slices.SortFunc(findings, func(a, b clusterHygieneFinding) int {
 		if x := cmp.Compare(a.reason, b.reason); x != 0 {
 			return x
@@ -195,19 +191,18 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		tupleKey := f.target + "/" + f.reason
-		rep.Emit(clusterHygieneIssueGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{f.target, f.reason},
 			fmt.Sprintf("%s (%s)", f.target, f.reason))
 	}
 
-	c.emitEvents(ctx, em, findings)
+	c.emitEvents(ctx, sc.Events, findings)
 
 	if c.gcEnabled && len(findings) > 0 {
-		c.gcTerminalDebugPods(ctx, log, now, findings)
+		c.gcTerminalDebugPods(ctx, sc.Deps, log, now, findings)
 	}
 
-	return rep.Result(&c.emitted, clusterHygieneIssueGauge.DeleteLabelValues,
-		"cluster hygiene issue: ", ", ")
+	return sc.Finish()
 }
 
 func hygieneCordonTime(n *corev1.Node) (time.Time, bool) {
@@ -267,7 +262,7 @@ func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, em *k8sevents
 	}
 }
 
-func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log logr.Logger, now time.Time, findings []clusterHygieneFinding) {
+func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, d *probefw.Deps, log logr.Logger, now time.Time, findings []clusterHygieneFinding) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameClusterHygieneGuard)
 	deleted := 0
 	for _, f := range findings {
@@ -281,13 +276,13 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 		}
 		pod := f.gcPod
 		ck := probefw.SelfHealKey(CheckNameClusterHygieneGuard, "gc/"+f.target)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
-			Heals: &c.Heals,
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+			Heals: &d.Heals,
 			Key:   ck,
 			Now:   now,
 		})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -295,28 +290,28 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 		}
 		var rawErr error
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           pod,
 			Action:        "gc-terminal-debug-pod",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(dctx context.Context) error {
-			rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
+			rawErr = d.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
 			return rawErr
 		})
 		switch {
 		case apierrors.IsNotFound(rawErr):
 			kube.MarkPodDeleted(ctx, pod.UID)
-			c.Census.MarkPodDeleted(pod.UID)
+			d.Census.MarkPodDeleted(pod.UID)
 		case apierrors.IsConflict(rawErr):
 			// Recreated with different UID — skip cleanly.
 		case err != nil:
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "orphan terminal debug pod GC failed", "pod", f.target)
 		case executed:
 			kube.MarkPodDeleted(ctx, pod.UID)
-			c.Census.MarkPodDeleted(pod.UID)
+			d.Census.MarkPodDeleted(pod.UID)
 			deleted++
 			log.Info("GC: deleted terminal orphan debug pod", "pod", f.target, "phase", pod.Status.Phase)
 		}

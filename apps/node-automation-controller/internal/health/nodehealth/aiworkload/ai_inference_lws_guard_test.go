@@ -127,7 +127,7 @@ func TestAIInferenceLWSGuardStrictPresenceGate(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+	chk := NewAIInferenceLWSGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -182,7 +182,7 @@ func TestAIInferenceLWSGuardDetectionAndVLLM(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, now)
-	chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+	chk := NewAIInferenceLWSGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -234,12 +234,8 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lws))
-		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		chk := NewAIInferenceLWSGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPAiInfGuardCheck
-		if !chk.healEnabled {
-			t.Fatalf("expected %s default true", aiInfHealEnv)
-		}
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 1 {
@@ -267,12 +263,8 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lws))
-		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		chk := NewAIInferenceLWSGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPAiInfGuardCheck
-		if chk.healEnabled {
-			t.Fatalf("expected healEnabled=false when %s=false", aiInfHealEnv)
-		}
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
@@ -306,7 +298,7 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lwsSingle, lwsSys))
-		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPAiInfGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -331,7 +323,7 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 		})
 		p2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(aiInfListKinds(), lwsOK))
 		probetest.FreezeNow(p2, now)
-		chk2 := NewAIInferenceLWSGuardCheck(p2).(*aiInfGuardCheck)
+		chk2 := NewAIInferenceLWSGuardCheck(p2)
 		_ = probetest.Drive(t, t.Context(), p2, chk2)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
@@ -358,8 +350,8 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 		})
 		p403 := probetest.NewDeps(cs403, testutil.NewFakeDyn(aiInfListKinds(), lws))
 		probetest.FreezeNow(p403, now)
-		chk403 := NewAIInferenceLWSGuardCheck(p403).(*aiInfGuardCheck)
-		sctx := probetest.SweepCtx(t.Context(), chk403.Deps)
+		chk403 := NewAIInferenceLWSGuardCheck(p403)
+		sctx := probetest.SweepCtx(t.Context(), p403)
 		_ = chk403.Run(sctx)
 		if !kube.TryReserveWorkloadDisruption(sctx, g0L) {
 			t.Fatal("403 Forbidden eviction must release workload disruption slot")
@@ -391,7 +383,7 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 		})
 		pOpt := probetest.NewDeps(csOpt, testutil.NewFakeDyn(aiInfListKinds(), lwsA, lwsB))
 		probetest.FreezeNow(pOpt, now)
-		_ = probetest.Drive(t, t.Context(), pOpt, NewAIInferenceLWSGuardCheck(pOpt).(*aiInfGuardCheck))
+		_ = probetest.Drive(t, t.Context(), pOpt, NewAIInferenceLWSGuardCheck(pOpt))
 		if len(evictedNS) != 1 || evictedNS[0] != "ml-b" {
 			t.Fatalf("expected opt-out in ml-a to continue and evict ml-b leader, got %v", evictedNS)
 		}
@@ -431,7 +423,7 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 
 		cur := now
 		p.Now = func() time.Time { return cur }
-		chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		chk := NewAIInferenceLWSGuardCheck(p)
 
 		// Sweep 1: leader g0L unready -> breaker must NOT be reset; g1W arms firstSeen at t0.
 		_ = probetest.Drive(t, t.Context(), p, chk)

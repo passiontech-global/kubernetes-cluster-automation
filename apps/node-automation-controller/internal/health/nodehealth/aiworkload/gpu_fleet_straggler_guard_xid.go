@@ -65,11 +65,11 @@ func init() {
 
 func (c *gpuFleetStragglerGuardCheck) reconcileGPUXidRemediations(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	nodes []corev1.Node,
 	gpuPodsByNode map[string][]*corev1.Pod,
-	stragglerRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) {
@@ -96,18 +96,19 @@ func (c *gpuFleetStragglerGuardCheck) reconcileGPUXidRemediations(
 			cond.Status == corev1.ConditionTrue && kube.CondHeartbeatLive(cond, gpuXidCondHeartbeatTTL, now) {
 			detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, nodecond.GPUHardwareError, cmp.Or(cond.Reason, cond.Message, "fatal Xid"))
 			key := "strag/" + n.Name + "/" + gpuXidReasonHardwareError
-			stragglerRep.Flag(gpuStragglerNodeGauge, key, []string{n.Name, gpuXidReasonHardwareError})
-			summaryRep.Find(detail)
-			_ = em.Emit(ctx, "xid-fatal/"+n.Name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("gpu-xid-fatal", n.Name, now),
-				Namespace: corev1.NamespaceDefault,
-				Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
-				Reason:    "GPUHardwareError",
-				Note:      detail,
-			})
+			summaryRep.Emit(gpuStragglerNodeGauge, key, []string{n.Name, gpuXidReasonHardwareError}, detail)
+			if em != nil {
+				_ = em.Emit(ctx, "xid-fatal/"+n.Name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("gpu-xid-fatal", n.Name, now),
+					Namespace: corev1.NamespaceDefault,
+					Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
+					Reason:    "GPUHardwareError",
+					Note:      detail,
+				})
+			}
 
 			if c.xidRemediateEnabled && !fatalEvictedNode && n.Spec.Unschedulable {
-				if c.fastEvictFatalXidNode(ctx, log, now, n, gpuPodsByNode[n.Name], em) {
+				if c.fastEvictFatalXidNode(ctx, d, log, now, n, gpuPodsByNode[n.Name], em) {
 					fatalEvictedNode = true
 				}
 			}
@@ -117,18 +118,19 @@ func (c *gpuFleetStragglerGuardCheck) reconcileGPUXidRemediations(
 			cond.Status == corev1.ConditionTrue && kube.CondHeartbeatLive(cond, gpuXidCondHeartbeatTTL, now) {
 			detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, nodecond.GPURowRemapPending, cmp.Or(cond.Reason, cond.Message, "Xid 63 row remap pending"))
 			key := "strag/" + n.Name + "/" + gpuXidReasonRowRemapPending
-			stragglerRep.Flag(gpuStragglerNodeGauge, key, []string{n.Name, gpuXidReasonRowRemapPending})
-			summaryRep.Find(detail)
-			_ = em.Emit(ctx, "xid63/"+n.Name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("gpu-xid63", n.Name, now),
-				Namespace: corev1.NamespaceDefault,
-				Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
-				Reason:    "GPURowRemapPending",
-				Note:      detail,
-			})
+			summaryRep.Emit(gpuStragglerNodeGauge, key, []string{n.Name, gpuXidReasonRowRemapPending}, detail)
+			if em != nil {
+				_ = em.Emit(ctx, "xid63/"+n.Name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("gpu-xid63", n.Name, now),
+					Namespace: corev1.NamespaceDefault,
+					Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
+					Reason:    "GPURowRemapPending",
+					Note:      detail,
+				})
+			}
 
 			if c.xidRemediateEnabled && !xid63CordonedNode {
-				if c.handleXid63Node(ctx, log, now, n, em) {
+				if c.handleXid63Node(ctx, d, log, now, n, em) {
 					xid63CordonedNode = true
 				}
 			}
@@ -138,6 +140,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileGPUXidRemediations(
 
 func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	n *corev1.Node,
@@ -179,9 +182,9 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 	})
 
 	breakerKey := "xid-evict/" + n.Name
-	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
+	if allowed, reason := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
 		log.Info("DEFER: fatal-Xid target breaker open", "node", n.Name, "reason", reason)
-		heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+		heal.ResolvePolicy(ctx, d.Policy).Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNameGPUFleetStragglerGuard,
 			Severity:          "critical",
 			GuardrailReason:   cmp.Or(reason, "target_circuit_open"),
@@ -196,7 +199,7 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 	evicted := 0
 	for _, pod := range candidates {
 		allowUnowned := metav1.GetControllerOf(pod) == nil && isExplicitGPUJobPod(pod)
-		out := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		out := d.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameGPUFleetStragglerGuard,
 			HealKey:          fmt.Sprintf("xid-evict-pod/%s/%s", pod.Namespace, pod.Name),
 			TargetKey:        breakerKey,
@@ -212,13 +215,15 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 		if out == probefw.EvictApplied {
 			evicted++
 			gpuXidActionsTotal.WithLabelValues("fatal_xid_evict").Inc()
-			_ = em.Emit(ctx, "xid-evict/"+pod.Namespace+"/"+pod.Name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("gpu-xid-evict", pod.Name, now),
-				Namespace: pod.Namespace,
-				Regarding: corev1.ObjectReference{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID},
-				Reason:    "GPUFatalXidFastEvict",
-				Note:      fmt.Sprintf("Fast-evicted GPU pod %s/%s from cordoned fatal-Xid node %s", pod.Namespace, pod.Name, n.Name),
-			})
+			if em != nil {
+				_ = em.Emit(ctx, "xid-evict/"+pod.Namespace+"/"+pod.Name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("gpu-xid-evict", pod.Name, now),
+					Namespace: pod.Namespace,
+					Regarding: corev1.ObjectReference{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID},
+					Reason:    "GPUFatalXidFastEvict",
+					Note:      fmt.Sprintf("Fast-evicted GPU pod %s/%s from cordoned fatal-Xid node %s", pod.Namespace, pod.Name, n.Name),
+				})
+			}
 		} else {
 			log.Info("GPU fatal Xid pod eviction non-applied", "node", n.Name, "pod", pod.Namespace+"/"+pod.Name, "outcome", out)
 			if out == probefw.EvictUnverifiable || out == probefw.EvictDryRun {
@@ -228,7 +233,7 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 	}
 
 	if evicted == 0 {
-		c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now)
+		d.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now)
 		return false
 	}
 
@@ -238,6 +243,7 @@ func (c *gpuFleetStragglerGuardCheck) fastEvictFatalXidNode(
 
 func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	n *corev1.Node,
@@ -252,7 +258,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		(prevBootID != "" && curBootID != "" && prevBootID != curBootID)
 
 	if recurredAfterReboot {
-		return c.handleXid63RMARecurrence(ctx, log, now, n, prevBootID, curBootID, em)
+		return c.handleXid63RMARecurrence(ctx, d, log, now, n, prevBootID, curBootID, em)
 	}
 
 	// Already cordoned and reboot-requested on the SAME boot -> wait for kured/operator reboot
@@ -263,7 +269,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 
 	breakerKey := "xid63/" + n.Name
 	cooldownKey := probefw.SelfHealKey(CheckNameGPUFleetStragglerGuard, breakerKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:    heal.ScopeAny,
 		NodeName: n.Name,
 		Obj:      n,
@@ -273,28 +279,28 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		Now:      now,
 	})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 	}
 	if unverifiable || !proceed {
 		return false
 	}
 
-	if allowed, _ := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
-		c.RefundGrant(ctx, now)
-		return c.handleXid63RMARecurrence(ctx, log, now, n, prevBootID, curBootID, em)
+	if allowed, _ := d.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, breakerKey, now); !allowed {
+		d.RefundGrant(ctx, now)
+		return c.handleXid63RMARecurrence(ctx, d, log, now, n, prevBootID, curBootID, em)
 	}
 
 	bootStamp := cmp.Or(curBootID, "unknown-boot")
 	ts := now.UTC().Format(time.RFC3339)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            c.CS,
+		CS:            d.CS,
 		Obj:           n,
 		Action:        "gpu-xid63-cordon-reboot",
 		Now:           now,
 		BudgetGranted: true,
 		TargetModule:  CheckNameGPUFleetStragglerGuard,
 		TargetKey:     breakerKey,
-		Policy:        c.Policy,
+		Policy:        d.Policy,
 	}, func(pctx context.Context) error {
 		patch, mErr := json.Marshal(map[string]any{
 			"spec": map[string]any{"unschedulable": true},
@@ -309,14 +315,14 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 		if mErr != nil {
 			return mErr
 		}
-		_, pErr := c.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		_, pErr := d.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return pErr
 	})
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("Xid 63 cordon+reboot patch forbidden", "node", n.Name, "err", err)
 		} else if !apierrors.IsNotFound(err) {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "Xid 63 cordon+reboot patch failed", "node", n.Name)
 		}
 		return false
@@ -326,16 +332,18 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 	}
 
 	c.xidCordonCooldown.Stamp(cooldownKey, now)
-	c.InvalidateNodes(ctx)
+	d.InvalidateNodes(ctx)
 	gpuXidActionsTotal.WithLabelValues("xid63_cordon_reboot").Inc()
-	_ = em.Emit(ctx, "xid63-cordon/"+n.Name, k8sevents.WarningEvent{
-		Name:      k8sevents.TruncatedEventName("gpu-xid63-reboot", n.Name, now),
-		Namespace: corev1.NamespaceDefault,
-		Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
-		Reason:    "GPURowRemapRebootRequested",
-		Note:      fmt.Sprintf("Cordoned GPU node %s and marked for reboot due to GPURowRemapPending (Xid 63, bootID=%s)", n.Name, bootStamp),
-	})
-	heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+	if em != nil {
+		_ = em.Emit(ctx, "xid63-cordon/"+n.Name, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("gpu-xid63-reboot", n.Name, now),
+			Namespace: corev1.NamespaceDefault,
+			Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
+			Reason:    "GPURowRemapRebootRequested",
+			Note:      fmt.Sprintf("Cordoned GPU node %s and marked for reboot due to GPURowRemapPending (Xid 63, bootID=%s)", n.Name, bootStamp),
+		})
+	}
+	heal.ResolvePolicy(ctx, d.Policy).Escalate(ctx, heal.EscalationEvent{
 		SourceModule:      CheckNameGPUFleetStragglerGuard,
 		Severity:          "warning",
 		GuardrailReason:   "gpu_row_remap_pending_reboot",
@@ -349,6 +357,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63Node(
 
 func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	n *corev1.Node,
@@ -361,7 +370,7 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 	needPatch := !n.Spec.Unschedulable || kube.EffectiveAnno(ctx, n, gpuXidRMARequiredAnno) == ""
 	mutated := false
 	if needPatch {
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
 			Scope:              heal.ScopeAny,
 			NodeName:           n.Name,
 			Obj:                n,
@@ -370,20 +379,20 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 			Now:                now,
 		})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 		}
 		if unverifiable || !proceed {
 			log.Info("DEFER: maintenance hold deferred Xid 63 RMA cordon patch", "node", n.Name)
 		} else {
 			ts := now.UTC().Format(time.RFC3339)
 			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:           c.CS,
+				CS:           d.CS,
 				Obj:          n,
 				Action:       "gpu-xid63-rma-cordon",
 				Now:          now,
 				TargetModule: CheckNameGPUFleetStragglerGuard,
 				TargetKey:    "xid63-rma/" + n.Name,
-				Policy:       c.Policy,
+				Policy:       d.Policy,
 			}, func(pctx context.Context) error {
 				patch, mErr := json.Marshal(map[string]any{
 					"spec": map[string]any{"unschedulable": true},
@@ -396,17 +405,17 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 				if mErr != nil {
 					return mErr
 				}
-				_, pErr := c.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+				_, pErr := d.CS.CoreV1().Nodes().Patch(pctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 				return pErr
 			})
 			if err != nil {
 				if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) {
-					c.IncError(ctx)
+					d.IncError(ctx)
 				}
 				log.Error(err, "Xid 63 RMA cordon patch failed", "node", n.Name)
 			} else if executed {
 				mutated = true
-				c.InvalidateNodes(ctx)
+				d.InvalidateNodes(ctx)
 			}
 		}
 	}
@@ -414,14 +423,16 @@ func (c *gpuFleetStragglerGuardCheck) handleXid63RMARecurrence(
 	if !c.xidRMACooldown.CooledDown("xid63-rma/"+n.Name, gpuXidRMAEscalateCool, now) {
 		c.xidRMACooldown.Stamp("xid63-rma/"+n.Name, now)
 		gpuXidActionsTotal.WithLabelValues("xid63_rma_escalate").Inc()
-		_ = em.Emit(ctx, "xid63-rma/"+n.Name, k8sevents.WarningEvent{
-			Name:      k8sevents.TruncatedEventName("gpu-xid63-rma", n.Name, now),
-			Namespace: corev1.NamespaceDefault,
-			Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
-			Reason:    "GPURowRemapRMARequired",
-			Note:      fmt.Sprintf("GPURowRemapPending (Xid 63) recurred after reboot on node %s (prevBoot=%s curBoot=%s); keeping cordoned & escalating RMA", n.Name, prevBootID, curBootID),
-		})
-		heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+		if em != nil {
+			_ = em.Emit(ctx, "xid63-rma/"+n.Name, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("gpu-xid63-rma", n.Name, now),
+				Namespace: corev1.NamespaceDefault,
+				Regarding: corev1.ObjectReference{Kind: "Node", Name: n.Name, UID: n.UID},
+				Reason:    "GPURowRemapRMARequired",
+				Note:      fmt.Sprintf("GPURowRemapPending (Xid 63) recurred after reboot on node %s (prevBoot=%s curBoot=%s); keeping cordoned & escalating RMA", n.Name, prevBootID, curBootID),
+			})
+		}
+		heal.ResolvePolicy(ctx, d.Policy).Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNameGPUFleetStragglerGuard,
 			Severity:          "critical",
 			GuardrailReason:   "gpu_row_remap_rma_required",

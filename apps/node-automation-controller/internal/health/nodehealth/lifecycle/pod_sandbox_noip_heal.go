@@ -88,7 +88,7 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 	getPodEvents := func(pod *corev1.Pod) []corev1.Event {
 		if !eventsLoaded {
 			eventsLoaded = true
-			if evs, err := c.AllEvents(ctx); err == nil {
+			if evs, err := c.deps.AllEvents(ctx); err == nil {
 				podEvents = make(map[string][]corev1.Event, len(evs))
 				for _, ev := range evs {
 					if ev.InvolvedObject.Kind != "" && ev.InvolvedObject.Kind != "Pod" {
@@ -131,12 +131,7 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 		fsKey := "sandbox-noip/" + pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
 		liveFS[fsKey] = true
 
-		var condAged bool
-		if !cond.LastTransitionTime.IsZero() {
-			condAged = k8sevents.AgeAtLeast(cond.LastTransitionTime.Time, now, podSandboxNoIPMinAge)
-		} else {
-			condAged = probefw.Persisted(&c.sandboxNoIPFirstSeen, fsKey, now, podSandboxNoIPMinAge, log)
-		}
+		condAged := probefw.ConditionAgeOrPersisted(&c.sandboxNoIPFirstSeen, fsKey, cond.LastTransitionTime.Time, now, podSandboxNoIPMinAge, liveFS, log)
 
 		if terminating {
 			pastGrace := now.Sub(pod.DeletionTimestamp.Time)
@@ -272,7 +267,7 @@ func (c *podTerminatingSigkillGuardCheck) reconcilePodSandboxNoIP(
 			continue
 		}
 		healedWorkloads[cand.workloadKey] = true
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+		if c.deps.DeletePodHeal(ctx, log, probefw.PodHealOpts{
 			Check:     CheckNamePodTerminatingSigkillGuard,
 			TargetKey: "sandbox-noip/" + cand.controllerK,
 			Pod:       pod,
@@ -297,8 +292,8 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 	podKey := pod.Namespace + "/" + pod.Name
 	targetKey := "sandbox-noip-term/" + cand.controllerK
 	ck := probefw.SelfHealKey(CheckNamePodTerminatingSigkillGuard, targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
-		Heals:    &c.Heals,
+	proceed, unverifiable := c.deps.HealAllowed(ctx, log, heal.GateOpts{
+		Heals:    &c.deps.Heals,
 		Key:      ck,
 		Cooldown: podSandboxNoIPHealCooldown,
 		Now:      now,
@@ -306,37 +301,37 @@ func (c *podTerminatingSigkillGuardCheck) forceDeleteSandboxNoIPPod(
 		NodeName: pod.Spec.NodeName,
 	})
 	if unverifiable {
-		c.IncError(ctx)
+		c.deps.IncError(ctx)
 		return false
 	}
 	if !proceed {
 		return false
 	}
-	if allowed, reason := c.TryAcquireTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now); !allowed {
-		c.RefundGrant(ctx, now)
+	if allowed, reason := c.deps.TryAcquireTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now); !allowed {
+		c.deps.RefundGrant(ctx, now)
 		log.Info("DEFER: sandbox-noip terminating heal target circuit open",
 			"pod", podKey, "target", targetKey, "reason", reason)
 		return false
 	}
 
-	deleted, err := heal.ForceDeletePod(heal.WithPolicy(ctx, c.Policy), c.CS, &c.Heals, ck, pod, now)
+	deleted, err := heal.ForceDeletePod(heal.WithPolicy(ctx, c.deps.Policy), c.deps.CS, &c.deps.Heals, ck, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			c.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
-			c.RefundGrant(ctx, now)
+			c.deps.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
+			c.deps.RefundGrant(ctx, now)
 		}
 		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			c.IncError(ctx)
+			c.deps.IncError(ctx)
 			log.Error(err, "force-delete PodSandboxNotReady terminating pod failed", "pod", podKey)
 		}
 		return false
 	}
 	if !deleted {
-		c.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
-		c.RefundGrant(ctx, now)
+		c.deps.RefundTarget(ctx, CheckNamePodTerminatingSigkillGuard, targetKey, now)
+		c.deps.RefundGrant(ctx, now)
 		return false
 	}
-	c.Census.MarkPodDeleted(pod.UID)
+	c.deps.Census.MarkPodDeleted(pod.UID)
 	log.Info("FORCE_DELETE: unblocked Terminating controller pod stuck with IP-less PodSandboxNotReady",
 		"pod", podKey, "node", cand.node.Name, "reason", cand.stuckReason, "terminatingAge", cand.terminatingD.Round(time.Second))
 	return true

@@ -71,13 +71,15 @@ type draSliceFinding struct {
 
 func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	minAge time.Duration,
 	sliceRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	rawSlices, avail, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRResourceSlice, probefw.OptionalCRDOpts{
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
+	rawSlices, avail, blocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRResourceSlice, probefw.OptionalCRDOpts{
 		Kind:       "ResourceSlice",
 		Rep:        sliceRep,
 		SummaryRep: summaryRep,
@@ -92,7 +94,7 @@ func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 		return
 	}
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := d.AllNodes(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list nodes for resourceslice: %w", err))
@@ -100,7 +102,7 @@ func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 		sliceRep.CarryLedgerTo(&c.sliceEmitted, "node list error", summaryRep, nil)
 		return
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list pods for resourceslice: %w", err))
@@ -178,7 +180,7 @@ func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 		sliceRep.Flag(draResourceSliceStaleGauge, tupleKey, []string{f.driver, f.node, f.reason})
 		summaryRep.Find(fmt.Sprintf("resourceslice:%s(driver=%s,node=%s,reason=%s)",
 			f.slice.Name, f.driver, f.node, f.reason))
-		c.emitDRASliceEvent(ctx, log, now, &f)
+		c.emitDRASliceEvent(ctx, sc, &f)
 
 		if f.reason == draSliceReasonDriverPod {
 			bounceCands = append(bounceCands, f)
@@ -197,7 +199,7 @@ func (c *draClaimWedgeGuardCheck) scanDRAResourceSlices(
 	if !c.sliceRemediateEnabled {
 		return
 	}
-	c.remediateStaleResourceSlices(ctx, log, now, deleteCands, bounceCands)
+	c.remediateStaleResourceSlices(ctx, d, log, now, deleteCands, bounceCands)
 }
 
 func nodeOutOfServicePastAge(
@@ -244,12 +246,14 @@ func oldestUnreadyDRADriverPod(pods []*corev1.Pod, now time.Time, minAge time.Du
 
 func (c *draClaimWedgeGuardCheck) emitDRASliceEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	f *draSliceFinding,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	cdKey := "draslice." + f.slice.Name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, draClaimEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "resource.k8s.io/v1",
@@ -260,12 +264,13 @@ func (c *draClaimWedgeGuardCheck) emitDRASliceEvent(
 		Reason: draSliceEventReason,
 		Note: fmt.Sprintf("DRA ResourceSlice %s (driver=%s node=%s) is stale: %s",
 			f.slice.Name, f.driver, f.node, f.reason),
-		ReportingInstance: cmp.Or(c.Name, CheckNameDRAClaimWedgeGuard),
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameDRAClaimWedgeGuard),
 	})
 }
 
 func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	deleteCands []draSliceFinding,
@@ -278,36 +283,36 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			break
 		}
 		ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "slice-delete/"+f.slice.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.sliceHeals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
 		if unverifiable {
 			if deleted > 0 {
-				c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
+				d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
 			}
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
-		if !c.confirmSliceNodeStillStale(ctx, log, f.node, f.reason) {
-			c.RefundGrant(ctx, now)
+		if !confirmSliceNodeStillStale(ctx, d, log, f.node, f.reason) {
+			d.RefundGrant(ctx, now)
 			continue
 		}
 		sliceObj := f.slice
 		delOpts := kube.UIDDeleteOptions(sliceObj.UID, "")
 		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           &sliceObj,
 			Action:        "delete-stale-resourceslice",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(k8smeta.GVRResourceSlice).Delete(dctx, sliceObj.Name, delOpts)
+			return d.Dyn.Resource(k8smeta.GVRResourceSlice).Delete(dctx, sliceObj.Name, delOpts)
 		})
 		if derr != nil {
 			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 				log.Error(derr, "delete stale ResourceSlice failed", "slice", sliceObj.Name)
 			}
 			continue
@@ -315,14 +320,14 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 		if !executed {
 			continue
 		}
-		c.sliceHeals.Stamp(ck, now)
+		d.Heals.Stamp(ck, now)
 		draClaimHealsTotal.WithLabelValues("delete_stale_slice").Inc()
 		deleted++
 		log.Info("DELETE: removed stale DRA ResourceSlice",
 			"slice", sliceObj.Name, "driver", f.driver, "node", f.node, "reason", f.reason)
 	}
 	if deleted > 0 {
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceSlice)
 	}
 
 	bouncedNodes := map[string]bool{}
@@ -339,19 +344,20 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			continue
 		}
 		targetKey := "slice-driver/" + f.pod.Namespace + "/" + ctrl.Name + "/" + f.node
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: f.pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
+		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: f.pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			bouncedNodes[f.node] = true
 			bounces++
 		}
 	}
 }
 
-func (c *draClaimWedgeGuardCheck) confirmSliceNodeStillStale(
+func confirmSliceNodeStillStale(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	nodeName, reason string,
 ) bool {
-	liveNode, err := c.CS.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	liveNode, err := d.CS.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if reason == draSliceReasonNodeMissing {
 		if apierrors.IsNotFound(err) {
 			return true

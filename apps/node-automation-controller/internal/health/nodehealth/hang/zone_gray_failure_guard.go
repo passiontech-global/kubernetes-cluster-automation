@@ -37,7 +37,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -120,38 +119,46 @@ var zoneGrayAgentDegradedCondTypes = []corev1.NodeConditionType{
 }
 
 type zoneGrayFailureGuardCheck struct {
-	*probefw.Deps
-
 	holdDuration    time.Duration
 	recoverDuration time.Duration
 	shedEnabled     bool
 
-	degradedSince       state.FirstSeenLedger
 	recoverSince        state.FirstSeenLedger
 	allHealthySince     state.FirstSeenLedger
-	emitted             state.GaugeLedger[string]
 	shedEmitted         state.GaugeLedger[string]
 	stickyEmitted       state.GaugeLedger[string]
-	eventCooldown       state.CooldownSet
 	stickyEventCooldown state.CooldownSet
+}
+
+func resolveZoneGrayOpts() (hold, recoverDur time.Duration, shedEnabled bool) {
+	hold = envx.GetenvDuration("NODE_AUTOMATION_ZONE_GRAY_HOLD_DURATION", zoneGrayDefaultHoldDuration)
+	if hold <= 0 {
+		hold = zoneGrayDefaultHoldDuration
+	}
+	recoverDur = envx.GetenvDuration("NODE_AUTOMATION_ZONE_GRAY_RECOVER_DURATION", zoneGrayDefaultRecoverDuration)
+	if recoverDur <= 0 {
+		recoverDur = zoneGrayDefaultRecoverDuration
+	}
+	return hold, recoverDur, envx.Gate("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", true)
 }
 
 // NewZoneGrayFailureGuardCheck constructs the zone-gray-failure-guard check.
 func NewZoneGrayFailureGuardCheck(d *probefw.Deps) probefw.Check {
-	hold := envx.GetenvDuration("NODE_AUTOMATION_ZONE_GRAY_HOLD_DURATION", zoneGrayDefaultHoldDuration)
-	if hold <= 0 {
-		hold = zoneGrayDefaultHoldDuration
-	}
-	recoverDur := envx.GetenvDuration("NODE_AUTOMATION_ZONE_GRAY_RECOVER_DURATION", zoneGrayDefaultRecoverDuration)
-	if recoverDur <= 0 {
-		recoverDur = zoneGrayDefaultRecoverDuration
-	}
-	return &zoneGrayFailureGuardCheck{
-		Deps:            d,
+	hold, recoverDur, shedEnabled := resolveZoneGrayOpts()
+	c := &zoneGrayFailureGuardCheck{
 		holdDuration:    hold,
 		recoverDuration: recoverDur,
-		shedEnabled:     envx.Gate("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", true),
+		shedEnabled:     shedEnabled,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameZoneGrayFailureGuard,
+		Gauge:           zoneGrayFailureGauge,
+		Delete:          zoneGrayFailureGauge.DeleteLabelValues,
+		WhyPrefix:       "zone gray failure detected: ",
+		EventCooldown:   zoneGrayEventCooldown,
+		FirstSeenMinAge: hold,
+		Run:             c.run,
+	})
 }
 
 type zoneGrayZoneBucket struct {
@@ -162,15 +169,14 @@ type zoneGrayZoneBucket struct {
 	ratio           float64
 }
 
-func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, zoneGrayEventCooldown)
+func (c *zoneGrayFailureGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	c.stickyEventCooldown.PruneExpired(now, stickyZoneImbalanceEventCooldown)
 
-	var rep, shedRep, stickyRep probefw.SweepReport
+	var shedRep, stickyRep probefw.SweepReport
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
@@ -199,21 +205,19 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if len(distinctZones) < zoneGrayMinZonesForAlert || len(workerZoneMap) < zoneGrayMinZonesForAlert {
-		c.degradedSince.Prune(func(string) bool { return false })
 		c.recoverSince.Prune(func(string) bool { return false })
 		c.allHealthySince.Forget("all_zones_healthy")
 		shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
 		stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
-		return rep.Result(&c.emitted, zoneGrayFailureGauge.DeleteLabelValues,
-			"zone gray failure detected: ", ", ")
+		return sc.Finish()
 	}
 
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 	unhealthyPodsByNode := zoneGrayPodHealthByNode(pods)
-	promErrNodes := c.zoneGrayPromNodeErrors(ctx, log)
+	promErrNodes := c.zoneGrayPromNodeErrors(ctx, sc.Deps, log)
 
 	zoneNames := make([]string, 0, len(workerZoneMap))
 	for z, b := range workerZoneMap {
@@ -241,19 +245,17 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	liveDegraded := map[string]bool{}
 	liveRecover := map[string]bool{}
 	var confirmedGrayZones []*zoneGrayZoneBucket
 
 	for _, z := range zoneNames {
 		b := workerZoneMap[z]
 		if b.ratio >= zoneGrayDegradedRatioThreshold && healthyZones >= zoneGrayMinHealthyZones {
-			liveDegraded[z] = true
-			if probefw.Persisted(&c.degradedSince, z, now, c.holdDuration, log) {
+			if sc.Persisted(z, c.holdDuration) {
 				confirmedGrayZones = append(confirmedGrayZones, b)
-				rep.Emit(zoneGrayFailureGauge, z, []string{z},
+				sc.Emit(z, []string{z},
 					fmt.Sprintf("%s (%d/%d workers degraded)", z, len(b.degradedWorkers), len(b.workers)))
-				c.zoneGrayEmitEvent(ctx, log, now, b)
+				c.zoneGrayEmitEvent(ctx, sc, b)
 			}
 		}
 
@@ -261,7 +263,7 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 			if b.ratio < zoneGrayHealthyRatioThreshold {
 				liveRecover[z] = true
 				if probefw.Persisted(&c.recoverSince, z, now, c.recoverDuration, log) {
-					if c.zoneGrayUntaintZone(ctx, log, b) {
+					if c.zoneGrayUntaintZone(ctx, sc.Deps, log, b) {
 						delete(taintedZones, z)
 						liveRecover[z] = false
 					}
@@ -273,7 +275,6 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	c.degradedSince.Prune(func(k string) bool { return liveDegraded[k] })
 	c.recoverSince.Prune(func(k string) bool { return liveRecover[k] })
 
 	if c.shedEnabled && len(confirmedGrayZones) > 0 && len(distinctZones) >= zoneGrayMinZonesForShed {
@@ -299,7 +300,7 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 				continue
 			}
 
-			if c.zoneGrayShedZone(ctx, log, now, b) {
+			if c.zoneGrayShedZone(ctx, sc.Deps, log, now, b) {
 				taintedZones[b.zone] = true
 				shedRep.Flag(zoneGrayShedGauge, b.zone, []string{b.zone})
 			}
@@ -308,7 +309,7 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	if len(zoneNames) >= stickyZoneImbalanceMinZones && healthyZones == len(zoneNames) {
 		if probefw.Persisted(&c.allHealthySince, "all_zones_healthy", now, stickyZoneImbalanceHoldDuration, log) {
-			c.scanStickyZoneImbalance(ctx, log, now, nodes, pods, &rep, &stickyRep)
+			c.scanStickyZoneImbalance(ctx, sc.Deps, log, now, nodes, pods, &sc.Report, &stickyRep)
 		}
 	} else {
 		c.allHealthySince.Forget("all_zones_healthy")
@@ -316,8 +317,7 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
 	shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, zoneGrayFailureGauge.DeleteLabelValues,
-		"zone gray failure detected: ", ", ")
+	return sc.Finish()
 }
 
 func zoneGrayIsControlPlane(n *corev1.Node) bool {
@@ -403,10 +403,10 @@ func zoneGrayWorkerDegraded(n *corev1.Node, np zoneGrayNodePods, promErr bool, n
 	return promErr
 }
 
-func (c *zoneGrayFailureGuardCheck) zoneGrayPromNodeErrors(ctx context.Context, log logr.Logger) map[string]bool {
+func (c *zoneGrayFailureGuardCheck) zoneGrayPromNodeErrors(ctx context.Context, d *probefw.Deps, log logr.Logger) map[string]bool {
 	qctx, cancel := context.WithTimeout(ctx, zoneGrayPromQueryTimeout)
 	defer cancel()
-	sw := probefw.PromSweep(qctx, c.Deps, probefw.PromSweepOpts{
+	sw := probefw.PromSweep(qctx, d, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "zone_gray", Query: zoneGrayPromQuery}},
 	})
 	if sw.Skipped() {
@@ -434,6 +434,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayPromNodeErrors(ctx context.Context, 
 
 func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	b *zoneGrayZoneBucket,
@@ -456,9 +457,9 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	})
 
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: zoneGrayShedCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -470,19 +471,19 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	attempted := false
 	for _, w := range untainted {
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     c.CS,
+			CS:     d.CS,
 			Obj:    w,
 			Action: "taint-zone-gray-failure",
 			Now:    now,
-			Policy: c.Policy,
+			Policy: d.Policy,
 		}, func(pctx context.Context) error {
-			return kube.TaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
+			return kube.TaintNode(pctx, d.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
 				corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
 			if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 				attempted = true
-				c.IncError(ctx)
+				d.IncError(ctx)
 				log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
 			}
 			continue
@@ -494,13 +495,13 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		patched++
 	}
 	if !attempted {
-		c.RefundGrant(ctx, now)
+		d.RefundGrant(ctx, now)
 	}
 	if patched == 0 {
 		return false
 	}
-	c.Heals.Stamp(healKey, now)
-	c.InvalidateNodes(ctx)
+	d.Heals.Stamp(healKey, now)
+	d.InvalidateNodes(ctx)
 	log.Info("TAINT: zone gray-failure shed applied PreferNoSchedule to zone workers",
 		"zone", b.zone, "degraded", len(b.degradedWorkers), "totalWorkers", len(b.workers))
 	return true
@@ -508,6 +509,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 
 func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	b *zoneGrayZoneBucket,
 ) bool {
@@ -515,8 +517,8 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 		return true
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
-	now := c.Now()
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+	now := d.Now()
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:              heal.ScopeClusterWideOnly,
 		SkipBudget:         true,
 		SkipPartitionGuard: true,
@@ -524,7 +526,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 		Now:                now,
 	})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 		log.Info("WARN: maintenance verdict unverifiable — zone gray-failure untaint deferred",
 			"zone", b.zone)
 		return false
@@ -541,17 +543,17 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 			continue
 		}
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     c.CS,
+			CS:     d.CS,
 			Obj:    w,
 			Action: "untaint-zone-gray-failure",
 			Now:    now,
-			Policy: c.Policy,
+			Policy: d.Policy,
 		}, func(pctx context.Context) error {
-			return kube.UntaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey)
+			return kube.UntaintNode(pctx, d.CS, w.Name, zoneGrayTaintKey)
 		})
 		if err != nil {
 			allUntainted = false
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
 			continue
 		}
@@ -562,10 +564,10 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 		untaintedAny = true
 	}
 	if untaintedAny {
-		c.InvalidateNodes(ctx)
+		d.InvalidateNodes(ctx)
 	}
 	if allUntainted {
-		c.Heals.Forget(probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone))
+		d.Heals.Forget(probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone))
 		log.Info("UNTAINT: zone gray-failure recovered — removed PreferNoSchedule from zone workers",
 			"zone", b.zone)
 	}
@@ -574,8 +576,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 
 func (c *zoneGrayFailureGuardCheck) zoneGrayEmitEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	b *zoneGrayZoneBucket,
 ) {
 	cooldownKey := "zonegray." + b.zone
@@ -602,17 +603,18 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayEmitEvent(
 	slices.Sort(names)
 	note := fmt.Sprintf("Zone %s exhibits sustained gray failure (%d/%d workers degraded: %s)",
 		b.zone, len(b.degradedWorkers), len(b.workers), strings.Join(names, ", "))
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, zoneGrayEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace:         "default",
 		Regarding:         ref,
 		Reason:            zoneGrayEventReason,
 		Note:              note,
-		ReportingInstance: c.Name,
+		ReportingInstance: sc.Deps.Name,
 	})
 }
 
 func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	nodes []corev1.Node,
@@ -620,7 +622,7 @@ func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
 	rep *probefw.SweepReport,
 	stickyRep *probefw.SweepReport,
 ) {
-	deploys, err := c.AllDeployments(ctx)
+	deploys, err := d.AllDeployments(ctx)
 	if err != nil {
 		stickyRep.CarryLedgerTo(&c.stickyEmitted, "deployment list error", rep, nil)
 		if !apierrors.IsForbidden(err) {
@@ -630,7 +632,7 @@ func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
 	}
 
 	var rsOwners map[string]metav1.OwnerReference
-	if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
+	if rss, rsErr := d.AllReplicaSets(ctx); rsErr == nil {
 		rsOwners = probefw.IndexReplicaSetOwners(rss)
 	}
 
@@ -698,7 +700,7 @@ func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
 		stickyRep.Flag(stickyZoneImbalanceGauge, gaugeKey, []string{dep.Namespace, dep.Name, topZone})
 		rep.Find(fmt.Sprintf("sticky zone imbalance %s/%s (%d/%d Ready pods in %s)",
 			dep.Namespace, dep.Name, topCount, total, topZone))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.stickyEventCooldown,
+		probefw.EmitWarningDeduped(ctx, d.CS, log, &c.stickyEventCooldown,
 			"sticky."+dep.Namespace+"."+dep.Name, stickyZoneImbalanceEventCooldown, now,
 			k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("sticky-zone."+dep.Name, gaugeKey, now),
@@ -713,7 +715,7 @@ func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
 				Reason: stickyZoneImbalanceEventReason,
 				Note: fmt.Sprintf("Deployment %s/%s has %d/%d Ready pods (%.0f%%) pinned in zone %s despite all zones healthy >=%s",
 					dep.Namespace, dep.Name, topCount, total, 100*float64(topCount)/float64(total), topZone, stickyZoneImbalanceHoldDuration),
-				ReportingInstance: c.Name,
+				ReportingInstance: d.Name,
 			})
 	}
 }

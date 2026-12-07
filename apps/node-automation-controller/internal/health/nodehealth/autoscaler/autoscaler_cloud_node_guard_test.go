@@ -164,10 +164,7 @@ func TestCloudNodeLifecycleDetections(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
-	if chk.staleCATaintReapEnabled {
-		t.Fatal("expected NODE_AUTOMATION_STALE_CA_TAINT_REAP_ENABLED default false")
-	}
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -261,7 +258,7 @@ func TestCloudNodeFirstSeenLedgerFallbackForTimelessCATaint(t *testing.T) {
 	cs := fake.NewSimpleClientset(timelessNode)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	// t=0 -> observed in FirstSeenLedger, PASS.
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -300,7 +297,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, caPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chk := NewAutoscalerNodeClaimGuard(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
@@ -333,7 +330,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, n2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chk := NewAutoscalerNodeClaimGuard(p)
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
@@ -380,7 +377,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		cs := fake.NewSimpleClientset(n1, caPod, appPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chk := NewAutoscalerNodeClaimGuard(p)
 
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
@@ -418,7 +415,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		p := probetest.NewDeps(cs, dyn)
 		p.Policy = pol
 		probetest.FreezeNow(p, base)
-		chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chk := NewAutoscalerNodeClaimGuard(p)
 		_ = probetest.Drive(t, heal.WithPolicy(t.Context(), pol), p, chk)
 
 		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
@@ -456,7 +453,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		csFresh := fake.NewSimpleClientset(n1, freshCM)
 		pFresh := probetest.NewDeps(csFresh, probetest.OpDyn())
 		probetest.FreezeNow(pFresh, base)
-		_ = probetest.Drive(t, t.Context(), pFresh, NewAutoscalerNodeClaimGuard(pFresh).(*nodeClaimGuardCheck))
+		_ = probetest.Drive(t, t.Context(), pFresh, NewAutoscalerNodeClaimGuard(pFresh))
 		gotFresh, _ := csFresh.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
 		if !kube.HasTaint(gotFresh.Spec.Taints, cloudNodeCATaintToBeDeleted) {
 			t.Fatal("fresh cluster-autoscaler-status ConfigMap must block 45m untaint")
@@ -473,7 +470,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		csStale := fake.NewSimpleClientset(n1.DeepCopy(), staleCM)
 		pStale := probetest.NewDeps(csStale, probetest.OpDyn())
 		probetest.FreezeNow(pStale, base)
-		_ = probetest.Drive(t, t.Context(), pStale, NewAutoscalerNodeClaimGuard(pStale).(*nodeClaimGuardCheck))
+		_ = probetest.Drive(t, t.Context(), pStale, NewAutoscalerNodeClaimGuard(pStale))
 		gotStale, _ := csStale.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
 		if kube.HasTaint(gotStale.Spec.Taints, cloudNodeCATaintToBeDeleted) {
 			t.Fatal("stale cluster-autoscaler-status ConfigMap on self-hosted cluster should allow 45m untaint")
@@ -510,7 +507,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		cs := fake.NewSimpleClientset(n45, n150, appPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
+		_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p))
 
 		got45, _ := cs.CoreV1().Nodes().Get(t.Context(), "n45", metav1.GetOptions{})
 		if !kube.HasTaint(got45.Spec.Taints, cloudNodeCATaintToBeDeleted) {

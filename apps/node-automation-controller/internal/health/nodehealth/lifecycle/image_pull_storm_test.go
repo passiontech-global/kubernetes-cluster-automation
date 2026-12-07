@@ -30,7 +30,7 @@ func TestImagePullStormSingleNamespace(t *testing.T) {
 		"Back-off pulling image \"registry.example.com/app:v1\"", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -53,7 +53,7 @@ func TestImagePullStormMultiNamespaceIsOutage(t *testing.T) {
 	p2 := imagePullWaitingPod("team-b", "api-1", "ErrImagePull", "manifest unknown", 20*time.Minute)
 	cs := fake.NewSimpleClientset(p1, p2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -78,7 +78,7 @@ func TestImagePullStormRegistryMarkerIsOutage(t *testing.T) {
 		"failed to pull: 429 Too Many Requests", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -109,7 +109,7 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+			chk := NewImagePullStormCheck(p)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
 			probetest.Drive(t, t.Context(), p, chk)
@@ -140,7 +140,7 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+			chk := NewImagePullStormCheck(p)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
 			probetest.Drive(t, t.Context(), p, chk)
@@ -164,7 +164,7 @@ func TestImagePullStormOldPodNewStormInsideWindow(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -184,7 +184,7 @@ func TestImagePullStormRecoveredContainerReArms(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -429,7 +429,7 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	cs := fake.NewSimpleClientset(depOptIn, depNoOptIn, rsOptIn, rsNoOptIn, podAPI, podWorker)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
@@ -507,7 +507,7 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	csFlux := fake.NewSimpleClientset(depFlux, rsFlux, podFlux)
 	pFlux := probetest.NewDeps(csFlux, probetest.OpDyn())
 	pFlux.Now = func() time.Time { return base }
-	chkFlux := NewImagePullStormCheck(pFlux).(*imagePullStormCheck)
+	chkFlux := NewImagePullStormCheck(pFlux)
 	// Sweep 1 pauses depFlux (records FluxPatchGate sighting #1).
 	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
 	// M9: inside imagePullRecoveryCooldown, reverting spec.paused=false must NOT thrash a re-pause.
@@ -543,7 +543,7 @@ func TestImagePullStormM9RateLimitedPodNotDeletedAsTransient(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, now)
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, now.Add(15*time.Minute))

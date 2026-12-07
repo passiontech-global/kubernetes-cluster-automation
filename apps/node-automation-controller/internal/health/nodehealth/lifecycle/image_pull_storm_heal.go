@@ -117,7 +117,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 
 	// Lazily load events & cache Secrets only when recoverable candidates exist.
 	latestFailedPullByPod := map[string]time.Time{}
-	events, evErr := p.AllEvents(ctx)
+	events, evErr := p.deps.AllEvents(ctx)
 	eventsOK := evErr == nil
 	if !eventsOK {
 		log.V(1).Info("WARN: event list failed — skipping transient_cleared image-pull recovery (fail closed)",
@@ -156,7 +156,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 			if ref.Name == "" {
 				continue
 			}
-			if sec, err := p.GetSecret(ctx, pod.Namespace, ref.Name); err == nil && sec != nil && secretUpdatedSince(sec, cand.baseline) {
+			if sec, err := p.deps.GetSecret(ctx, pod.Namespace, ref.Name); err == nil && sec != nil && secretUpdatedSince(sec, cand.baseline) {
 				reason = "secret_rotated"
 				break
 			}
@@ -172,32 +172,32 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameImagePullStorm, kube.PodControllerKey(pod))
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
 		if unverifiable {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
-		deleted, err := heal.DeletePod(heal.WithPolicy(ctx, p.Policy), p.CS, &p.recoveryHeals, ck, pod, now)
+		deleted, err := heal.DeletePod(heal.WithPolicy(ctx, p.deps.Policy), p.deps.CS, &p.recoveryHeals, ck, pod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
-				p.RefundGrant(ctx, now)
+				p.deps.RefundGrant(ctx, now)
 				kube.ReleaseWorkloadDisruption(ctx, pod)
 				log.V(1).Info("WARN: image-pull recovery pod delete forbidden",
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "image-pull recovery pod delete failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
 		if !deleted {
-			p.RefundGrant(ctx, now)
+			p.deps.RefundGrant(ctx, now)
 			continue
 		}
-		p.Census.MarkPodDeleted(pod.UID)
+		p.deps.Census.MarkPodDeleted(pod.UID)
 		deletes++
 		imagePullRecoveryDeletesTotal.WithLabelValues(pod.Namespace, reason).Inc()
 		log.Info("ACTION: deleted ImagePullBackOff pod for fast recovery",
@@ -252,10 +252,10 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 	var rssErr error
 
 	if len(rateLimitPods) > 0 || p.recoveryEnabled {
-		deps, depsErr = p.AllDeployments(ctx)
+		deps, depsErr = p.deps.AllDeployments(ctx)
 		if depsErr != nil {
 			if !apierrors.IsForbidden(depsErr) {
-				p.IncError(ctx)
+				p.deps.IncError(ctx)
 				log.Error(depsErr, "list deployments for 429 image-pull guard failed")
 			}
 		} else {
@@ -267,11 +267,11 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 	}
 
 	if len(rateLimitPods) > 0 {
-		rss, err := p.AllReplicaSets(ctx)
+		rss, err := p.deps.AllReplicaSets(ctx)
 		rssErr = err
 		if err != nil {
 			if !apierrors.IsForbidden(err) {
-				p.IncError(ctx)
+				p.deps.IncError(ctx)
 				log.Error(err, "list replicasets for 429 image-pull guard failed")
 			}
 		} else {
@@ -323,7 +323,7 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 				UID:        ownerDep.UID,
 			}
 		}
-		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.rateLimitEvents,
+		probefw.EmitWarningDeduped(ctx, p.deps.CS, log, &p.rateLimitEvents,
 			"ratelimit/"+wk, rateLimitEventCooldown, now, k8sevents.WarningEvent{
 				Name:              k8sevents.TruncatedEventName("image-ratelimit."+workload, wk, now),
 				Namespace:         pod.Namespace,
@@ -393,9 +393,9 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		ck = probefw.SelfHealKey(CheckNameImagePullStorm, fluxKey)
 		pausedAtVal = now.UTC().Format(time.RFC3339)
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
+	proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -412,27 +412,27 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		},
 	})
 	if err != nil {
-		p.RefundGrant(ctx, now)
-		p.IncError(ctx)
+		p.deps.RefundGrant(ctx, now)
+		p.deps.IncError(ctx)
 		return
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            p.deps.CS,
 		Obj:           dep,
 		Action:        action,
 		Now:           now,
 		BudgetGranted: true,
 		FluxKind:      "deployment",
 		FluxKey:       fluxKey,
-		Policy:        p.Policy,
+		Policy:        p.deps.Policy,
 	}, func(ctx context.Context) error {
-		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
+		_, err := p.deps.CS.AppsV1().Deployments(dep.Namespace).Patch(
 			ctx, dep.Name, types.MergePatchType, payload, metav1.PatchOptions{})
 		return err
 	})
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 		}
 		log.Error(perr, "deployment 429 pause/unpause patch failed",
 			"deployment", dep.Namespace+"/"+dep.Name, "pause", pause)
@@ -442,7 +442,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		return
 	}
 	p.recoveryHeals.Stamp(ck, now)
-	p.InvalidateDeployments(ctx)
+	p.deps.InvalidateDeployments(ctx)
 	if pause {
 		log.Info("ACTION: paused Deployment rollout due to registry 429 rate-limit",
 			"deployment", dep.Namespace+"/"+dep.Name)
@@ -531,7 +531,7 @@ func (p *imagePullStormCheck) reconcileRegistryAuthFreeze(
 	hits []registryAuthPullHit,
 	now time.Time,
 ) {
-	pol := heal.ResolvePolicy(ctx, p.Policy)
+	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
 	var freezeRep probefw.SweepReport
 	if !p.registryAuthFreezeEnabled || len(hits) == 0 {
 		pol.SetRegistryAuthDegraded(nil, now)
@@ -540,7 +540,7 @@ func (p *imagePullStormCheck) reconcileRegistryAuthFreeze(
 	}
 
 	var rsOwners map[string]metav1.OwnerReference
-	if rss, err := p.AllReplicaSets(ctx); err == nil {
+	if rss, err := p.deps.AllReplicaSets(ctx); err == nil {
 		rsOwners = probefw.IndexReplicaSetOwners(rss)
 	}
 

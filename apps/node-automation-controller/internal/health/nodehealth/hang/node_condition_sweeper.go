@@ -29,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -48,7 +47,6 @@ type bootSnapshot struct {
 // node's last observed BootID in RAM so OS reboots can clear
 // pre-reboot KernelDeadlock / stale hang latches on Ready nodes.
 type nodeCondSweepCheck struct {
-	*probefw.Deps
 	mu            sync.Mutex
 	lastBootID    map[string]bootSnapshot
 	counterLedger state.CounterSeriesLedger
@@ -56,7 +54,12 @@ type nodeCondSweepCheck struct {
 
 // NewNodeConditionSweeperCheck builds the check.
 func NewNodeConditionSweeperCheck(d *probefw.Deps) probefw.Check {
-	return &nodeCondSweepCheck{Deps: d}
+	c := &nodeCondSweepCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameNodeCondSweeper,
+		WhyPrefix: "zombie node conditions cleared: ",
+		Run:       c.run,
+	})
 }
 
 const CheckNameNodeCondSweeper = "node-condition-sweeper"
@@ -181,15 +184,14 @@ func (p *nodeCondSweepCheck) pruneBootIDs(present map[string]bool) {
 // re-asserts KernelDeadlock until the agent itself is boot-ID aware;
 // if the controller sweeps first or the agent is down/slow after
 // reboot, clearing here unblocks node-hang-precordon auto-uncordon.
-func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	nodes, err := p.AllNodes(ctx)
+func (p *nodeCondSweepCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeCondSweeper)
-	var rep probefw.SweepReport
 	nodesDirty := false
 	present := make(map[string]bool, len(nodes))
 	for i := range nodes {
@@ -315,23 +317,23 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			"status": map[string]any{"conditions": conds},
 		})
 		if err != nil {
-			p.IncError(ctx)
+			sc.Deps.IncError(ctx)
 			log.Error(err, "condition sweeper patch marshal failed", "node", n.Name)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     sc.Deps.CS,
 			Obj:    n,
 			Action: "clear-zombie-node-condition",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: sc.Deps.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+			_, err := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "status")
 			return err
 		})
 		if perr != nil {
-			p.IncError(ctx)
+			sc.Deps.IncError(ctx)
 			log.Error(perr, "condition sweeper patch failed", "node", n.Name)
 			continue
 		}
@@ -347,7 +349,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			p.counterLedger.Mark(n.Name, n.Name, string(s.cond.Type))
 			switch {
 			case s.fail:
-				rep.Find(n.Name + ":" + string(s.cond.Type))
+				sc.Report.Find(n.Name + ":" + string(s.cond.Type))
 				log.Info("CONDITION CLEARED: zombie True with frozen heartbeat",
 					"node", n.Name, "condition", s.cond.Type)
 			case s.reboot:
@@ -360,14 +362,14 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 	p.pruneBootIDs(present)
-	if p.sweepStaleKuredAnnotations(ctx, log, nodes, now) {
+	if p.sweepStaleKuredAnnotations(ctx, sc.Deps, log, nodes, now) {
 		nodesDirty = true
 	}
 	p.counterLedger.Reconcile(present, nodeCondSweepsTotal.DeleteLabelValues)
 	if nodesDirty {
-		p.InvalidateNodes(ctx) // node status/annotations changed — drop the node census, arm a CS re-read
+		sc.Deps.InvalidateNodes(ctx) // node status/annotations changed — drop the node census, arm a CS re-read
 	}
-	return rep.Verdict("zombie node conditions cleared: ", ", ")
+	return sc.Finish()
 }
 
 // sweepStaleKuredAnnotations clears weave.works/kured-reboot-in-progress
@@ -377,7 +379,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 // errors or unparseable/unscoped locks, and silently auto-heals without
 // failing the node-condition-sweeper check.
 func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
-	ctx context.Context, log logr.Logger, nodes []corev1.Node, now time.Time,
+	ctx context.Context, d *probefw.Deps, log logr.Logger, nodes []corev1.Node, now time.Time,
 ) bool {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeCondSweeper)
 	var (
@@ -403,12 +405,12 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			continue
 		}
 		if !dsChecked {
-			ds, err := p.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
+			ds, err := d.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
 			switch {
 			case err != nil:
 				log.Info("WARN: kured DaemonSet lookup failed — skipping stale kured annotation sweep",
 					"error", err)
-				p.IncError(ctx)
+				d.IncError(ctx)
 				return nodesDirty
 			case ds == nil:
 				dsLockRaw = ""
@@ -424,24 +426,24 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			nodecond.KuredRebootInProgressAnno: nil,
 		})
 		if err != nil {
-			p.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "kured-reboot-in-progress annotation patch marshal failed",
 				"node", n.Name)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     d.CS,
 			Obj:    n,
 			Action: "clear-stale-kured-anno",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+			_, err := d.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
-			p.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(perr, "kured-reboot-in-progress annotation patch failed",
 				"node", n.Name)
 			continue

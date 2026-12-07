@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -89,14 +88,10 @@ func init() {
 }
 
 type nodeClaimGuardCheck struct {
-	*probefw.Deps
-
 	gcEnabled               bool
 	antiThrashEnabled       bool
 	staleCATaintReapEnabled bool
 
-	firstSeen          state.FirstSeenLedger
-	emitted            state.GaugeLedger[string]
 	emittedPoolSat     state.GaugeLedger[string]
 	emittedThrash      state.GaugeLedger[string]
 	emittedCAPIPaused  state.GaugeLedger[string]
@@ -104,19 +99,24 @@ type nodeClaimGuardCheck struct {
 	emittedCloudQuota  state.GaugeLedger[string]
 	emittedNodeClass   state.GaugeLedger[string]
 	emittedCloudNode   state.GaugeLedger[string]
-	eventCooldown      state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
 // resolving NODE_AUTOMATION_NODECLAIM_GC_ENABLED and
 // NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED once at construction.
 func NewAutoscalerNodeClaimGuard(d *probefw.Deps) probefw.Check {
-	return &nodeClaimGuardCheck{
-		Deps:                    d,
+	c := &nodeClaimGuardCheck{
 		gcEnabled:               envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
 		antiThrashEnabled:       envx.Gate("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", false),
 		staleCATaintReapEnabled: envx.Gate("NODE_AUTOMATION_STALE_CA_TAINT_REAP_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAutoscalerNodeClaimGuard,
+		Gauge:         nodeClaimStuckGauge,
+		WhyPrefix:     "autoscaler nodeclaim/machine issues: ",
+		EventCooldown: nodeClaimEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type nodeClaimGCCandidate struct {
@@ -124,12 +124,11 @@ type nodeClaimGCCandidate struct {
 	gvr schema.GroupVersionResource
 }
 
-func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, nodeClaimEventCooldown)
+func (c *nodeClaimGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	var capiPausedRep probefw.SweepReport
 	var capiControlRep probefw.SweepReport
 	var cloudQuotaRep probefw.SweepReport
@@ -143,25 +142,25 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	var capiControlFailedKinds map[string]bool
 	var nodeClassFailedKinds map[string]bool
 
-	if c.Dyn != nil {
+	if d.Dyn != nil {
 		var claims []unstructured.Unstructured
-		gcCandidates, claims, ncOK = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
+		gcCandidates, claims, ncOK = c.scanNodeClaims(ctx, sc, liveFirstSeen)
 		var hasMachines bool
-		hasMachines, machinesOK = c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
-		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
+		hasMachines, machinesOK = c.scanCAPIMachines(ctx, sc, liveFirstSeen)
+		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, sc, claims)
 		var hasCAPIObjs bool
-		hasCAPIObjs, capiPausedFailedKinds = c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
+		hasCAPIObjs, capiPausedFailedKinds = c.scanCAPIPausedForgotten(ctx, sc, &capiPausedRep, liveFirstSeen)
 		var hasCAPIControlObjs bool
-		hasCAPIControlObjs, capiControlFailedKinds = c.scanCAPIControlHealth(ctx, log, now, &rep, &capiControlRep, liveFirstSeen)
+		hasCAPIControlObjs, capiControlFailedKinds = c.scanCAPIControlHealth(ctx, sc, &capiControlRep, liveFirstSeen)
 		var hasNodeClassObjs bool
-		hasNodeClassObjs, nodeClassFailedKinds = c.scanKarpenterNodeClassAndDrift(ctx, log, now, claims, ncOK, &rep, &nodeClassRep, liveFirstSeen)
+		hasNodeClassObjs, nodeClassFailedKinds = c.scanKarpenterNodeClassAndDrift(ctx, sc, claims, ncOK, &nodeClassRep, liveFirstSeen)
 		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs || hasCAPIControlObjs || hasNodeClassObjs
 	}
-	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
-	casOK := c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
-	cloudNodesOK := c.scanCloudNodeLifecycle(ctx, log, now, &rep, liveFirstSeen)
+	c.scanCloudNetworkQuotaEvents(ctx, sc, hasAutoscalerObjects, &cloudQuotaRep)
+	casOK := c.scanClusterAutoscalerStatus(ctx, sc, liveFirstSeen)
+	cloudNodesOK := c.scanCloudNodeLifecycle(ctx, sc, liveFirstSeen)
 
-	c.firstSeen.Prune(func(k string) bool {
+	sc.Check.FirstSeen().Prune(func(k string) bool {
 		if liveFirstSeen[k] {
 			return true
 		}
@@ -174,7 +173,7 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !machinesOK && strings.HasPrefix(k, "machine/") {
 			return true
 		}
-		if c.Dyn == nil && (strings.HasPrefix(k, "capi-paused/") || strings.HasPrefix(k, "capi-ctrl/") || strings.HasPrefix(k, "nodeclass/") || strings.HasPrefix(k, "nodepool/")) {
+		if d.Dyn == nil && (strings.HasPrefix(k, "capi-paused/") || strings.HasPrefix(k, "capi-ctrl/") || strings.HasPrefix(k, "nodeclass/") || strings.HasPrefix(k, "nodepool/")) {
 			return true
 		}
 		for kind := range capiPausedFailedKinds {
@@ -202,43 +201,40 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	})
 
 	if c.gcEnabled && len(gcCandidates) > 0 {
-		c.gcOrphanNodeClaims(ctx, log, now, gcCandidates)
+		gcOrphanNodeClaims(ctx, d, log, now, gcCandidates)
 	}
 
 	capiPausedRep.Close(&c.emittedCAPIPaused, capiPausedForgottenGauge.DeleteLabelValues)
 	capiControlRep.Close(&c.emittedCAPIControl, capiControlDegradedGauge.DeleteLabelValues)
 	cloudQuotaRep.Close(&c.emittedCloudQuota, cloudNetworkQuotaExhaustedGauge.DeleteLabelValues)
 	nodeClassRep.Close(&c.emittedNodeClass, nodeClaimNodeClassDriftGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, nodeClaimStuckGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), nodeClaimStuckGauge.DeleteLabelValues,
 		"autoscaler nodeclaim/machine issues: ", ", ")
-}
-
-func (c *nodeClaimGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
-	return c.SafeAllUnstructured(ctx, gvr)
 }
 
 func (c *nodeClaimGuardCheck) scanNodeClaims(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) ([]nodeClaimGCCandidate, []unstructured.Unstructured, bool) {
-	claims, gvr, err := kube.ListFirstGVR(ctx, k8smeta.KarpenterNodeClaimGVRs, c.SafeAllUnstructured)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	claims, gvr, err := kube.ListFirstGVR(ctx, k8smeta.KarpenterNodeClaimGVRs, d.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil, true
 		}
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "nodeclaim list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("nodeclaim list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "NodeClaim"
 			})
 			return nil, nil, false
 		}
-		rep.CarryLedgerWhere(&c.emitted, "nodeclaim list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("nodeclaim list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "NodeClaim"
 		})
-		rep.InfraErr(fmt.Errorf("list nodeclaims: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list nodeclaims: %w", err))
 		return nil, nil, false
 	}
 
@@ -248,10 +244,10 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 		name := nc.GetName()
 		if dt := nc.GetDeletionTimestamp(); dt != nil {
 			if k8sevents.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
-				rep.Emit(nodeClaimStuckGauge, "NodeClaim/"+name+"/"+nodeClaimReasonDeleting,
+				sc.Emit("NodeClaim/"+name+"/"+nodeClaimReasonDeleting,
 					[]string{"NodeClaim", "", name, nodeClaimReasonDeleting},
 					fmt.Sprintf("NodeClaim/%s stuck Deleting >=%s", name, nodeClaimDeletingMinAge))
-				c.emitWarning(ctx, log, now, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
+				emitNodeClaimWarning(ctx, sc, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
 					fmt.Sprintf("Karpenter NodeClaim %s stuck Deleting >=%s", name, nodeClaimDeletingMinAge))
 			}
 			continue
@@ -268,13 +264,13 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 			since = ct.Time
 		}
 		fsKey := "nc/" + name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
 			continue
 		}
-		rep.Emit(nodeClaimStuckGauge, "NodeClaim/"+name+"/"+nodeClaimReasonNotReady,
+		sc.Emit("NodeClaim/"+name+"/"+nodeClaimReasonNotReady,
 			[]string{"NodeClaim", "", name, nodeClaimReasonNotReady},
 			fmt.Sprintf("NodeClaim/%s not Ready >=%s", name, nodeClaimNotReadyMinAge))
-		c.emitWarning(ctx, log, now, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
+		emitNodeClaimWarning(ctx, sc, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
 			fmt.Sprintf("Karpenter NodeClaim %s non-Ready >=%s", name, nodeClaimNotReadyMinAge))
 		gcCandidates = append(gcCandidates, nodeClaimGCCandidate{obj: nc, gvr: gvr})
 	}
@@ -283,26 +279,27 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 
 func (c *nodeClaimGuardCheck) scanCAPIMachines(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) (bool, bool) {
-	machines, err := c.SafeAllUnstructured(ctx, k8smeta.GVRCAPIMachine)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	machines, err := d.SafeAllUnstructured(ctx, k8smeta.GVRCAPIMachine)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return false, true
 		}
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "machine list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("machine list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "Machine"
 			})
 			return false, false
 		}
-		rep.CarryLedgerWhere(&c.emitted, "machine list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("machine list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "Machine"
 		})
-		rep.InfraErr(fmt.Errorf("list capi machines: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list capi machines: %w", err))
 		return false, false
 	}
 
@@ -311,10 +308,10 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 		ns, name := m.GetNamespace(), m.GetName()
 		if dt := m.GetDeletionTimestamp(); dt != nil {
 			if k8sevents.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
-				rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonDeleting,
+				sc.Emit("Machine/"+ns+"/"+name+"/"+nodeClaimReasonDeleting,
 					[]string{"Machine", ns, name, nodeClaimReasonDeleting},
 					fmt.Sprintf("Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
-				c.emitWarning(ctx, log, now, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+				emitNodeClaimWarning(ctx, sc, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 					fmt.Sprintf("CAPI Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
 			}
 			continue
@@ -336,13 +333,13 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 			since = ct.Time
 		}
 		fsKey := "machine/" + ns + "/" + name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
 			continue
 		}
-		rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonNotReady,
+		sc.Emit("Machine/"+ns+"/"+name+"/"+nodeClaimReasonNotReady,
 			[]string{"Machine", ns, name, nodeClaimReasonNotReady},
 			fmt.Sprintf("Machine %s/%s not Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
-		c.emitWarning(ctx, log, now, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+		emitNodeClaimWarning(ctx, sc, k8smeta.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 			fmt.Sprintf("CAPI Machine %s/%s non-Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
 	}
 	return len(machines) > 0, true
@@ -350,26 +347,27 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 
 func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) bool {
-	cm, err := c.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	cm, err := d.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return true
 		}
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "cluster-autoscaler-status forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("cluster-autoscaler-status forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "ConfigMap"
 			})
 			return false
 		}
-		rep.CarryLedgerWhere(&c.emitted, "cluster-autoscaler-status get error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("cluster-autoscaler-status get error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "ConfigMap"
 		})
-		rep.InfraErr(fmt.Errorf("get %s/%s configmap: %w", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, err))
+		sc.Report.InfraErr(fmt.Errorf("get %s/%s configmap: %w", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, err))
 		return false
 	}
 	if cm == nil {
@@ -381,24 +379,25 @@ func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(
 	}
 	fsKey := "cas/FailedToScaleDown"
 	liveFirstSeen[fsKey] = true
-	if !probefw.Persisted(&c.firstSeen, fsKey, now, nodeClaimScaleDownMinAge, log) {
+	if !probefw.Persisted(sc.Check.FirstSeen(), fsKey, now, nodeClaimScaleDownMinAge, log) {
 		return true
 	}
-	rep.Emit(nodeClaimStuckGauge, "ConfigMap/"+nodeClaimCASConfigMapNS+"/"+nodeClaimCASConfigMapName+"/"+nodeClaimReasonScaleDownFail,
+	sc.Emit("ConfigMap/"+nodeClaimCASConfigMapNS+"/"+nodeClaimCASConfigMapName+"/"+nodeClaimReasonScaleDownFail,
 		[]string{"ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, nodeClaimReasonScaleDownFail},
 		fmt.Sprintf("cluster-autoscaler FailedToScaleDown >=%s", nodeClaimScaleDownMinAge))
-	c.emitWarning(ctx, log, now, "v1", "ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, cm.UID,
+	emitNodeClaimWarning(ctx, sc, "v1", "ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, cm.UID,
 		fmt.Sprintf("ClusterAutoscaler FailedToScaleDown sustained >=%s", nodeClaimScaleDownMinAge))
 	return true
 }
 
-func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
+func gcOrphanNodeClaims(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	candidates []nodeClaimGCCandidate,
 ) {
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := d.AllNodes(ctx)
 	if err != nil {
 		log.Info("WARN: list nodes failed — orphan NodeClaim GC skipped", "error", err)
 		return
@@ -432,35 +431,35 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 		}
 		nc := cand.obj
 		healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, nc.GetName())
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: nodeClaimGCCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: nodeClaimGCCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
 
-		liveNC, gerr := c.Dyn.Resource(cand.gvr).Get(ctx, nc.GetName(), metav1.GetOptions{})
+		liveNC, gerr := d.Dyn.Resource(cand.gvr).Get(ctx, nc.GetName(), metav1.GetOptions{})
 		if gerr != nil {
-			c.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			if !apierrors.IsNotFound(gerr) && !apierrors.IsForbidden(gerr) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 				log.Error(gerr, "orphan NodeClaim live Get failed", "nodeclaim", nc.GetName())
 			}
 			continue
 		}
 		if liveNC.GetUID() != nc.GetUID() || liveNC.GetDeletionTimestamp() != nil {
-			c.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			continue
 		}
 		if readyCond, ok := nodeClaimFindCond(liveNC, "Ready"); ok && readyCond.Status == "True" {
-			c.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			continue
 		}
 		if liveNodeName, _ := k8smeta.NestedString(liveNC.Object, "status", "nodeName"); liveNodeName != "" {
-			if _, nerr := c.CS.CoreV1().Nodes().Get(ctx, liveNodeName, metav1.GetOptions{}); !apierrors.IsNotFound(nerr) {
-				c.RefundGrant(ctx, now)
+			if _, nerr := d.CS.CoreV1().Nodes().Get(ctx, liveNodeName, metav1.GetOptions{}); !apierrors.IsNotFound(nerr) {
+				d.RefundGrant(ctx, now)
 				continue
 			}
 		}
@@ -470,25 +469,25 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 			delOpts.Preconditions.ResourceVersion = &rv
 		}
 		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           liveNC,
 			Action:        "gc-orphan-nodeclaim",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(cand.gvr).Delete(dctx, liveNC.GetName(), delOpts)
+			return d.Dyn.Resource(cand.gvr).Delete(dctx, liveNC.GetName(), delOpts)
 		})
 		if derr != nil {
 			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(derr, "orphan NodeClaim UID delete failed", "nodeclaim", nc.GetName())
 			continue
 		}
 		if executed {
-			c.Heals.Stamp(healKey, now)
-			c.InvalidateUnstructuredGVR(ctx, cand.gvr)
+			d.Heals.Stamp(healKey, now)
+			d.InvalidateUnstructuredGVR(ctx, cand.gvr)
 			deleted++
 			log.Info("DELETE: GC'd orphan non-Ready NodeClaim with no backing Node",
 				"nodeclaim", nc.GetName())
@@ -505,20 +504,22 @@ func nodeClaimFindCond(u *unstructured.Unstructured, condType string) (k8smeta.C
 	return k8smeta.Condition{}, false
 }
 
-func (c *nodeClaimGuardCheck) emitWarning(
+func emitNodeClaimWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	apiVersion, kind, ns, name string,
 	uid types.UID,
 	note string,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	eventNS := ns
 	if eventNS == "" {
 		eventNS = "kube-system"
 	}
 	cdKey := "nodeclaim." + kind + "." + ns + "." + name
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,
@@ -529,6 +530,6 @@ func (c *nodeClaimGuardCheck) emitWarning(
 		},
 		Reason:            nodeClaimEventReason,
 		Note:              note,
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 	})
 }

@@ -60,7 +60,7 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPPodTerminatingSigkillGuardCheck
 		// Sweep 1: detected & emitted, streak=1 -> finalizer preserved.
@@ -131,7 +131,7 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(job, stuckPod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPPodTerminatingSigkillGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -169,7 +169,7 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 		cs := fake.NewSimpleClientset(job)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p, base)
-		chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+		chk := NewPodTerminatingSigkillGuard(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {

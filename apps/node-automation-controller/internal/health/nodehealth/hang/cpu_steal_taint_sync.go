@@ -16,7 +16,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -30,23 +29,10 @@ import (
 // cpuStealTaintSyncCheck is the CPUStealPressure and
 // CPUThermalThrottled taint mirror.
 type cpuStealTaintSyncCheck struct {
-	*probefw.Deps
-
-	// clear tracks per node when the pressure condition was last seen
-	// NOT True — the 10m clear window before this check lifts its own
-	// taint (condition-absent has no timestamp, so the first-seen
-	// ledger is the clock for both False and gone). The window gates
-	// the untaint remediation, so it runs the annotation-backed
-	// variant — stamped on the Node under
-	// kube.AnnoFirstSeenCPUStealClear so a restart resumes the count.
-	clear state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
-
-	// thermalClear and thermalEmitted mirror clear/emitted for
-	// CPUThermalThrottled under annoFirstSeenCPUThermalClear.
+	// thermalClear and thermalEmitted mirror the clear-window and
+	// emitted-gauge ledgers for CPUThermalThrottled under
+	// annoFirstSeenCPUThermalClear (CPUStealPressure uses
+	// ManagedCheck's built-in FirstSeen/Emitted ledgers).
 	thermalClear   state.FirstSeenLedger
 	thermalEmitted state.GaugeLedger[string]
 }
@@ -54,7 +40,13 @@ type cpuStealTaintSyncCheck struct {
 // NewCPUStealTaintSyncCheck builds the cpu-steal taint sync check —
 // its state is the clear-window ledgers and emitted-gauge ledgers.
 func NewCPUStealTaintSyncCheck(d *probefw.Deps) probefw.Check {
-	return &cpuStealTaintSyncCheck{Deps: d}
+	c := &cpuStealTaintSyncCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:   CheckNameCPUStealTaintSync,
+		Gauge:  cpuStealTaintedGauge,
+		Delete: cpuStealTaintedGauge.DeleteLabelValues,
+		Run:    c.run,
+	})
 }
 
 const (
@@ -141,16 +133,16 @@ type taintSyncAxis struct {
 // conditions past its sustain window, preserves healthy headroom, honors
 // maintenance/budget/breaker gates, and auto-untaints after its 10m
 // clear window.
-func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
+func (p *cpuStealTaintSyncCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCPUStealTaintSync)
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	nodes, err := p.AllNodes(ctx)
+	log := sc.Log
+	now := sc.Now
+	nodes, err := sc.Deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
-	stealRes := p.reconcileAxis(ctx, log, nodes, now, taintSyncAxis{
+	stealRes := p.reconcileAxis(ctx, sc, log, nodes, now, taintSyncAxis{
 		condType:      cpuStealCond,
 		condMinAge:    cpuStealCondMinAge,
 		clearMinAge:   cpuStealClearMinAge,
@@ -159,15 +151,15 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		cooldown:      cpuStealTaintCool,
 		healKeyPrefix: CheckNameCPUStealTaintSync + "/taint/",
 		clearAnnoKey:  kube.AnnoFirstSeenCPUStealClear,
-		clearLedger:   &p.clear,
-		emittedLedger: &p.emitted,
+		clearLedger:   sc.Check.FirstSeen(),
+		emittedLedger: sc.Check.Emitted(),
 		gauge:         cpuStealTaintedGauge,
 		label:         "cpu-steal",
 		condName:      "CPUStealPressure",
 		taintAction:   "taint-cpu-steal",
 		untaintAction: "untaint-cpu-steal",
 	})
-	thermalRes := p.reconcileAxis(ctx, log, nodes, now, taintSyncAxis{
+	thermalRes := p.reconcileAxis(ctx, sc, log, nodes, now, taintSyncAxis{
 		condType:      cpuThermalCond,
 		condMinAge:    cpuThermalCondMinAge,
 		clearMinAge:   cpuThermalClearMinAge,
@@ -210,7 +202,7 @@ func combineTaintResults(stealRes, thermalRes probefw.Result) probefw.Result {
 	}
 }
 
-func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Logger,
+func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, sc *probefw.SweepContext, log logr.Logger,
 	nodes []corev1.Node, now time.Time, axis taintSyncAxis) probefw.Result {
 
 	// Condition census — the heal guard counts OTHER healthy workers
@@ -263,8 +255,8 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 		// re-armed the window would keep an already-quiet worker
 		// tainted a full extra 10m).
 		annoPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.applyMutation(ctx, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
-				_, perr := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+			_, err := p.applyMutation(ctx, sc.Deps, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
+				_, perr := sc.Deps.CS.CoreV1().Nodes().Patch(pctx, n.Name,
 					types.MergePatchType, data, metav1.PatchOptions{})
 				return perr
 			})
@@ -291,7 +283,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 					// maintenance mutex → fleet budget) runs BEFORE
 					// the per-target circuit so a maintenance hold
 					// defers without burning breaker credit.
-					proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
+					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &sc.Deps.Heals, Key: axis.healKeyPrefix + n.Name, Cooldown: axis.cooldown, Now: now})
 					switch {
 					case unverifiable:
 						rep.InfraErr(fmt.Errorf(
@@ -303,27 +295,27 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 						breakerKey := axis.label + "/" + n.Name
 						// Per-target non-convergent circuit breaker, namespaced by axis so
 						// CPU steal and CPU thermal circuits do not collide.
-						if allowed, reason := p.TryAcquireTarget(ctx,
+						if allowed, reason := sc.Deps.TryAcquireTarget(ctx,
 							CheckNameCPUStealTaintSync, breakerKey, now); !allowed {
-							p.RefundGrant(ctx, now)
+							sc.Deps.RefundGrant(ctx, now)
 							log.Info("DEFER: heal target circuit open — taint skipped",
 								"node", n.Name, "axis", axis.label, "reason", reason)
 						} else {
-							executed, err := p.applyMutation(ctx, n, axis.taintAction, now,
+							executed, err := p.applyMutation(ctx, sc.Deps, n, axis.taintAction, now,
 								true, func(ctx context.Context) error {
-									return kube.TaintNode(ctx, p.CS, n.Name,
+									return kube.TaintNode(ctx, sc.Deps.CS, n.Name,
 										axis.taintKey, axis.taintValue,
 										corev1.TaintEffectPreferNoSchedule)
 								})
 							if err != nil {
-								p.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
-								p.IncError(ctx)
+								sc.Deps.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
+								sc.Deps.IncError(ctx)
 								log.Error(err, axis.label+" taint failed", "node", n.Name)
 							} else if !executed {
-								p.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
+								sc.Deps.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
 							} else {
 								nodesDirty = true
-								p.Heals.Stamp(axis.healKeyPrefix+n.Name, now)
+								sc.Deps.Heals.Stamp(axis.healKeyPrefix+n.Name, now)
 								tainted = true
 								taintedCount++
 								log.Info("TAINT: worker under sustained "+axis.condName+" — PreferNoSchedule",
@@ -339,7 +331,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 				if heal.FirstSeenPersisted(ctx, logr.Discard(), axis.clearLedger,
 					n, axis.clearAnnoKey, n.Name,
 					axis.clearMinAge, now, annoPatch) {
-					proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
+					proceed, unverifiable := sc.Deps.HealAllowed(ctx, log, heal.GateOpts{
 						Scope:              heal.ScopeClusterWideOnly,
 						SkipBudget:         true,
 						SkipPartitionGuard: true,
@@ -348,19 +340,19 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 					})
 					switch {
 					case unverifiable:
-						p.IncError(ctx)
+						sc.Deps.IncError(ctx)
 						log.Info("WARN: maintenance verdict unverifiable — "+axis.label+" untaint deferred",
 							"node", n.Name)
 					case !proceed:
 						log.Info("DEFER: maintenance hold deferred "+axis.label+" untaint",
 							"node", n.Name)
 					default:
-						executed, err := p.applyMutation(ctx, n, axis.untaintAction, now,
+						executed, err := p.applyMutation(ctx, sc.Deps, n, axis.untaintAction, now,
 							false, func(ctx context.Context) error {
-								return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
+								return kube.UntaintNode(ctx, sc.Deps.CS, n.Name, axis.taintKey)
 							})
 						if err != nil {
-							p.IncError(ctx)
+							sc.Deps.IncError(ctx)
 							log.Error(err, axis.label+" untaint failed", "node", n.Name)
 						} else if executed {
 							nodesDirty = true
@@ -370,7 +362,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 								logr.Discard(), axis.clearLedger, n,
 								axis.clearAnnoKey, n.Name,
 								annoPatch)
-							p.RecordTargetHealthy(ctx, CheckNameCPUStealTaintSync, axis.label+"/"+n.Name)
+							sc.Deps.RecordTargetHealthy(ctx, CheckNameCPUStealTaintSync, axis.label+"/"+n.Name)
 							log.Info("UNTAINT: "+axis.condName+" cleared — worker back in the pool",
 								"node", n.Name)
 						}
@@ -383,7 +375,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 		}
 	}
 	if nodesDirty {
-		p.InvalidateNodes(ctx) // node taints changed
+		sc.Deps.InvalidateNodes(ctx) // node taints changed
 	}
 	axis.clearLedger.Prune(func(k string) bool { return clearKeep[k] })
 	return rep.Result(axis.emittedLedger, axis.gauge.DeleteLabelValues,
@@ -391,17 +383,17 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 			axis.condName, axis.condMinAge), ", ")
 }
 
-func (p *cpuStealTaintSyncCheck) applyMutation(ctx context.Context, obj metav1.Object,
+func (p *cpuStealTaintSyncCheck) applyMutation(ctx context.Context, d *probefw.Deps, obj metav1.Object,
 	action string, now time.Time, budgetGranted bool,
 	fn func(context.Context) error) (bool, error) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCPUStealTaintSync)
 	return heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            p.CS,
+		CS:            d.CS,
 		Obj:           obj,
 		Action:        action,
 		Now:           now,
 		BudgetGranted: budgetGranted,
-		Policy:        p.Policy,
+		Policy:        d.Policy,
 	}, fn)
 }
 

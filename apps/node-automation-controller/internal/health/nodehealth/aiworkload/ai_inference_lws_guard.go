@@ -32,20 +32,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -104,20 +100,21 @@ func init() {
 }
 
 type aiInfGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled   bool
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	healEnabled bool
 }
 
 // NewAIInferenceLWSGuardCheck constructs the ai-inference-lws-guard check.
 func NewAIInferenceLWSGuardCheck(d *probefw.Deps) probefw.Check {
-	return &aiInfGuardCheck{
-		Deps:        d,
+	c := &aiInfGuardCheck{
 		healEnabled: envx.Gate(aiInfHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAIInferenceLWSGuard,
+		Gauge:         aiInfDegradedGauge,
+		WhyPrefix:     "ai inference degraded: ",
+		EventCooldown: aiInfEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type aiInfFinding struct {
@@ -135,23 +132,22 @@ type aiInfHealCandidate struct {
 	leaderPod *corev1.Pod
 }
 
-func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, aiInfEventCooldown)
+func (c *aiInfGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	if r := c.RequireDyn("ai inference lws guard"); r != nil {
+	if r := d.RequireDyn("ai inference lws guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
-	lwsItems, lwsOK := c.listCRs(ctx, log, aiInfGVRLWS, "LeaderWorkerSet", &rep)
-	isvcItems, isvcOK := c.listCRs(ctx, log, aiInfGVRISVC, "InferenceService", &rep)
+	lwsItems, lwsOK := listAIInfCRs(ctx, sc, aiInfGVRLWS, "LeaderWorkerSet")
+	isvcItems, isvcOK := listAIInfCRs(ctx, sc, aiInfGVRISVC, "InferenceService")
 
 	// Strictly presence-gated: if neither CRD/CR exists, return Pass=true with
 	// zero AllPods and zero PromQL queries.
 	if len(lwsItems) == 0 && len(isvcItems) == 0 {
-		c.firstSeen.Prune(func(k string) bool {
+		sc.Check.FirstSeen().Prune(func(k string) bool {
 			if !lwsOK && (strings.HasPrefix(k, "lws/") || strings.HasPrefix(k, "lws-worker/")) {
 				return true
 			}
@@ -160,7 +156,7 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 			return false
 		})
-		return rep.Result(&c.emitted, aiInfDegradedGauge.DeleteLabelValues,
+		return sc.Report.Result(sc.Check.Emitted(), aiInfDegradedGauge.DeleteLabelValues,
 			"ai inference degraded: ", ", ")
 	}
 
@@ -170,33 +166,33 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	podListOK := len(lwsItems) == 0
 	if len(lwsItems) > 0 {
-		pods, podErr := c.AllPods(ctx)
+		pods, podErr := d.AllPods(ctx)
 		if podErr != nil {
 			if apierrors.IsForbidden(podErr) {
 				log.V(1).Info("Pod list skipped (403) in ai-inference-lws-guard", "error", podErr)
 			} else {
-				rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+				sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 			}
-			rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[0] == "LeaderWorkerSet" && lv[3] == aiInfReasonLeaderWorkerDead
 			})
 		} else {
 			podListOK = true
-			f, h := c.evaluateLWS(ctx, log, now, lwsItems, pods, liveFirstSeen)
+			f, h := evaluateAIInfLWS(ctx, sc, lwsItems, pods, liveFirstSeen)
 			findings = append(findings, f...)
 			healCandidates = append(healCandidates, h...)
 		}
-		findings = append(findings, c.evaluateLWSConditions(log, now, lwsItems, liveFirstSeen)...)
-		findings = append(findings, c.evaluateVLLMProm(ctx, lwsItems, isvcItems, pods, &rep)...)
+		findings = append(findings, evaluateAIInfLWSConditions(sc, lwsItems, liveFirstSeen)...)
+		findings = append(findings, evaluateAIInfVLLMProm(ctx, sc, lwsItems, isvcItems, pods)...)
 	} else if len(isvcItems) > 0 {
-		findings = append(findings, c.evaluateVLLMProm(ctx, nil, isvcItems, nil, &rep)...)
+		findings = append(findings, evaluateAIInfVLLMProm(ctx, sc, nil, isvcItems, nil)...)
 	}
 
 	if len(isvcItems) > 0 {
-		findings = append(findings, c.evaluateISVCs(log, now, isvcItems, liveFirstSeen)...)
+		findings = append(findings, evaluateAIInfISVCs(sc, isvcItems, liveFirstSeen)...)
 	}
 
-	c.firstSeen.Prune(func(k string) bool {
+	sc.Check.FirstSeen().Prune(func(k string) bool {
 		if liveFirstSeen[k] {
 			return true
 		}
@@ -215,55 +211,47 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 	deduped := aiInfDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(aiInfDegradedGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		sc.Emit(tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
+		emitAIInfWarning(ctx, sc, f)
 	}
 
 	if c.healEnabled && len(healCandidates) > 0 {
-		c.evictOneDegradedLeader(ctx, log, now, healCandidates)
+		evictOneDegradedLeader(ctx, sc, now, healCandidates)
 	}
 
-	return rep.Result(&c.emitted, aiInfDegradedGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), aiInfDegradedGauge.DeleteLabelValues,
 		"ai inference degraded: ", ", ")
 }
 
-func (c *aiInfGuardCheck) listCRs(
+func listAIInfCRs(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	gvr schema.GroupVersionResource,
 	kind string,
-	rep *probefw.SweepReport,
 ) ([]unstructured.Unstructured, bool) {
-	items, err := c.SafeAllUnstructured(ctx, gvr)
-	switch {
-	case err == nil:
-		out := make([]unstructured.Unstructured, 0, len(items))
-		for i := range items {
-			if items[i].GetDeletionTimestamp() == nil {
-				out = append(out, items[i])
-			}
-		}
-		return out, true
-	case kube.IsCRDAbsent(err):
-		return nil, true
-	case apierrors.IsForbidden(err):
-		log.V(1).Info("AI inference CR list skipped (403)", "kind", kind, "error", err)
-		rep.CarryLedgerWhere(&c.emitted, kind+" list forbidden (403)", func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == kind
-		})
-		return nil, false
-	default:
-		rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
-		rep.CarryLedgerWhere(&c.emitted, kind+" list error", func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == kind
-		})
+	items, avail, blocked := sc.Deps.ListOptionalCRD(ctx, sc.Log, gvr, probefw.OptionalCRDOpts{
+		Kind:      kind,
+		Rep:       &sc.Report,
+		Ledger:    sc.Check.Emitted(),
+		CarryPred: func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == kind },
+	})
+	if blocked {
 		return nil, false
 	}
+	if !avail {
+		return nil, true
+	}
+	out := make([]unstructured.Unstructured, 0, len(items))
+	for i := range items {
+		if items[i].GetDeletionTimestamp() == nil {
+			out = append(out, items[i])
+		}
+	}
+	return out, true
 }
 
-func (c *aiInfGuardCheck) evaluateLWSConditions(
-	log logr.Logger,
-	now time.Time,
+func evaluateAIInfLWSConditions(
+	sc *probefw.SweepContext,
 	lwsItems []unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) []aiInfFinding {
@@ -290,7 +278,7 @@ func (c *aiInfGuardCheck) evaluateLWSConditions(
 				since = lws.GetCreationTimestamp().Time
 			}
 			fsKey := "lws/" + ns + "/" + name + "/" + spec.condType
-			if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, aiInfCondMinAge, liveFirstSeen, log) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, aiInfCondMinAge, liveFirstSeen, sc.Log) {
 				continue
 			}
 			out = append(out, aiInfFinding{
@@ -307,10 +295,9 @@ func (c *aiInfGuardCheck) evaluateLWSConditions(
 	return out
 }
 
-func (c *aiInfGuardCheck) evaluateLWS(
+func evaluateAIInfLWS(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	lwsItems []unstructured.Unstructured,
 	pods []corev1.Pod,
 	liveFirstSeen map[string]bool,
@@ -383,7 +370,7 @@ func (c *aiInfGuardCheck) evaluateLWS(
 				groupHealthy = false
 				since := aiInfPodUnhealthySince(w)
 				fsKey := "lws-worker/" + ns + "/" + name + "/" + groupIdx + "/" + w.Name
-				if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, aiInfWorkerMinAge, liveFirstSeen, log) {
+				if probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, aiInfWorkerMinAge, liveFirstSeen, sc.Log) {
 					groupHasDeadWorker = true
 					deadWorkers++
 				}
@@ -415,7 +402,7 @@ func (c *aiInfGuardCheck) evaluateLWS(
 				}
 			}
 		} else if allLeadersReady {
-			c.RecordTargetHealthy(ctx, CheckNameAIInferenceLWSGuard, lwsKey)
+			sc.Deps.RecordTargetHealthy(ctx, CheckNameAIInferenceLWSGuard, lwsKey)
 		}
 	}
 	return findings, healCandidates
@@ -445,25 +432,23 @@ func aiInfPodUnhealthySince(p *corev1.Pod) time.Time {
 	return p.CreationTimestamp.Time
 }
 
-func (c *aiInfGuardCheck) evaluateVLLMProm(
+func evaluateAIInfVLLMProm(
 	ctx context.Context,
+	sc *probefw.SweepContext,
 	lwsItems []unstructured.Unstructured,
 	isvcItems []unstructured.Unstructured,
 	pods []corev1.Pod,
-	rep *probefw.SweepReport,
 ) []aiInfFinding {
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: aiInfPromQueries,
 	})
 	if promRes.Unconfigured {
 		return nil
 	}
 	carryVLLMProm := func() {
-		if rep != nil {
-			rep.CarryLedgerWhere(&c.emitted, "vllm promql error", func(_ string, lv []string) bool {
-				return len(lv) >= 4 && lv[3] == aiInfReasonVLLMStalled
-			})
-		}
+		sc.CarryLedgerWhere("vllm promql error", func(_ string, lv []string) bool {
+			return len(lv) >= 4 && lv[3] == aiInfReasonVLLMStalled
+		})
 	}
 	if promRes.CircuitOpen || promRes.Err != nil {
 		carryVLLMProm()
@@ -524,9 +509,8 @@ func (c *aiInfGuardCheck) evaluateVLLMProm(
 	return out
 }
 
-func (c *aiInfGuardCheck) evaluateISVCs(
-	log logr.Logger,
-	now time.Time,
+func evaluateAIInfISVCs(
+	sc *probefw.SweepContext,
 	isvcItems []unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) []aiInfFinding {
@@ -543,7 +527,7 @@ func (c *aiInfGuardCheck) evaluateISVCs(
 			since = isvc.GetCreationTimestamp().Time
 		}
 		fsKey := "isvc/" + ns + "/" + name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, aiInfCondMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, aiInfCondMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		out = append(out, aiInfFinding{
@@ -594,9 +578,12 @@ func aiInfDedupAndSort(findings []aiInfFinding) []aiInfFinding {
 	return out
 }
 
-func (c *aiInfGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f aiInfFinding) {
+func emitAIInfWarning(ctx context.Context, sc *probefw.SweepContext, f aiInfFinding) {
+	if sc.Events == nil {
+		return
+	}
 	cdKey := "aiinf." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, aiInfEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -607,13 +594,13 @@ func (c *aiInfGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now 
 		},
 		Reason:            aiInfEventReason,
 		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameAIInferenceLWSGuard),
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAIInferenceLWSGuard),
 	})
 }
 
-func (c *aiInfGuardCheck) evictOneDegradedLeader(
+func evictOneDegradedLeader(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	now time.Time,
 	candidates []aiInfHealCandidate,
 ) {
@@ -633,7 +620,7 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 			continue
 		}
 
-		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
 			Check:            CheckNameAIInferenceLWSGuard,
 			TargetKey:        cand.lwsKey,
 			Pod:              pod,

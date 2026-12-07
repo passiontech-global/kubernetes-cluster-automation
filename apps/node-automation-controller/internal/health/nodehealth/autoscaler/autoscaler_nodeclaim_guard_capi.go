@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,17 +53,19 @@ type capiControlFinding struct {
 
 func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	summaryRep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	ctrlRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (hasObjects bool, failedKinds map[string]bool) {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
 	failedKinds = map[string]bool{}
 	var findings []capiControlFinding
 
 	// 1. MachineHealthCheck RemediationAllowed=False >= 15m.
-	mhcs, mhcAvail, mhcBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRCAPIMachineHealthCheck, probefw.OptionalCRDOpts{
+	mhcs, mhcAvail, mhcBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRCAPIMachineHealthCheck, probefw.OptionalCRDOpts{
 		Kind:       "MachineHealthCheck",
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
@@ -85,7 +86,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 				continue
 			}
 			fsKey := "capi-ctrl/MachineHealthCheck/" + u.GetNamespace() + "/" + u.GetName()
-			if !capiConditionPersisted(c, log, fsKey, cond.since, capiMHCLockoutMinAge, now, liveFirstSeen) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, cond.since, now, capiMHCLockoutMinAge, liveFirstSeen, log) {
 				continue
 			}
 			findings = append(findings, capiControlFinding{
@@ -99,7 +100,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 	}
 
 	// 2. KubeadmControlPlane readyReplicas < replicas or updatedReplicas < replicas >= 30m.
-	kcps, kcpAvail, kcpBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRKubeadmControlPlane, probefw.OptionalCRDOpts{
+	kcps, kcpAvail, kcpBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRKubeadmControlPlane, probefw.OptionalCRDOpts{
 		Kind:       "KubeadmControlPlane",
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
@@ -135,7 +136,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 				condSince = cond.since
 			}
 			fsKey := "capi-ctrl/KubeadmControlPlane/" + u.GetNamespace() + "/" + u.GetName()
-			if !capiConditionPersisted(c, log, fsKey, condSince, capiKCPRolloutMinAge, now, liveFirstSeen) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, condSince, now, capiKCPRolloutMinAge, liveFirstSeen, log) {
 				continue
 			}
 			findings = append(findings, capiControlFinding{
@@ -165,11 +166,11 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 		ctrlRep.Flag(capiControlDegradedGauge, tupleKey, []string{f.kind, ns, f.obj.GetName(), f.reason})
 		summaryRep.Find(fmt.Sprintf("%s %s/%s (%s)", f.kind, ns, f.obj.GetName(), f.reason))
 
-		if events >= nodeClaimCloudQuotaMaxBatchEmit {
+		if events >= nodeClaimCloudQuotaMaxBatchEmit || sc.Events == nil {
 			continue
 		}
 		cdKey := "capictrl." + f.kind + "." + ns + "." + f.obj.GetName() + "." + f.reason
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
+		if sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace: ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVer,
@@ -180,8 +181,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 			},
 			Reason:            capiControlEventReason,
 			Note:              fmt.Sprintf("%s %s/%s degraded (%s): %s", f.kind, ns, f.obj.GetName(), f.reason, f.detail),
-			ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard),
-			Now:               now,
+			ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 		}) {
 			events++
 		}
@@ -218,22 +218,6 @@ func capiCondition(u *unstructured.Unstructured, wantType string) (capiCondInfo,
 		return capiCondInfo{status: st, reason: reason, message: msg, since: since}, true
 	}
 	return capiCondInfo{}, false
-}
-
-func capiConditionPersisted(
-	c *nodeClaimGuardCheck,
-	log logr.Logger,
-	fsKey string,
-	since time.Time,
-	minAge time.Duration,
-	now time.Time,
-	liveFirstSeen map[string]bool,
-) bool {
-	if !since.IsZero() {
-		return now.Sub(since) >= minAge
-	}
-	liveFirstSeen[fsKey] = true
-	return probefw.Persisted(&c.firstSeen, fsKey, now, minAge, log)
 }
 
 const (
@@ -291,34 +275,32 @@ var (
 
 func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	pausedRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (bool, map[string]bool) {
-	if c.Dyn == nil {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
+	if d.Dyn == nil {
 		return false, nil
 	}
 	hasObjects := false
 	failedKinds := map[string]bool{}
 	for _, target := range nodeClaimCAPIPausedTargets {
-		objs, err := c.safeAllUnstructured(ctx, target.gvr)
-		if err != nil {
-			if kube.IsCRDAbsent(err) {
-				continue
-			}
+		objs, avail, blocked := d.ListOptionalCRD(ctx, log, target.gvr, probefw.OptionalCRDOpts{
+			Kind:       target.kind,
+			Rep:        pausedRep,
+			SummaryRep: rep,
+			Ledger:     &c.emittedCAPIPaused,
+			CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == target.kind },
+		})
+		if blocked {
 			failedKinds[target.kind] = true
-			if apierrors.IsForbidden(err) {
-				pausedRep.CarryLedgerTo(&c.emittedCAPIPaused, target.kind+" list forbidden (403)", rep, func(_ string, lv []string) bool {
-					return len(lv) > 0 && lv[0] == target.kind
-				})
-				continue
-			}
-			pausedRep.CarryLedgerTo(&c.emittedCAPIPaused, target.kind+" list error", rep, func(_ string, lv []string) bool {
-				return len(lv) > 0 && lv[0] == target.kind
-			})
-			rep.InfraErr(fmt.Errorf("list capi %s: %w", target.gvr.Resource, err))
+			continue
+		}
+		if !avail {
 			continue
 		}
 		if len(objs) > 0 {
@@ -336,7 +318,7 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 			ns, name := obj.GetNamespace(), obj.GetName()
 			fsKey := "capi-paused/" + target.kind + "/" + ns + "/" + name
 			liveFirstSeen[fsKey] = true
-			if !probefw.Persisted(&c.firstSeen, fsKey, now, nodeClaimCAPIPausedMinAge, log) {
+			if !probefw.Persisted(sc.Check.FirstSeen(), fsKey, now, nodeClaimCAPIPausedMinAge, log) {
 				continue
 			}
 
@@ -344,9 +326,12 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 			pausedRep.Flag(capiPausedForgottenGauge, gaugeKey, []string{target.kind, ns, name})
 			rep.Find(fmt.Sprintf("CAPI %s %s/%s paused >=%s", target.kind, cmp.Or(ns, "cluster"), name, nodeClaimCAPIPausedMinAge))
 
+			if sc.Events == nil {
+				continue
+			}
 			eventNS := cmp.Or(ns, "kube-system")
 			cdKey := "capi.paused." + target.kind + "." + ns + "." + name
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
+			sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 				Namespace: eventNS,
 				Regarding: corev1.ObjectReference{
 					APIVersion: target.gvr.GroupVersion().String(),
@@ -357,8 +342,7 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 				},
 				Reason:            nodeClaimCAPIPausedEventReason,
 				Note:              fmt.Sprintf("CAPI %s %s/%s has %s=\"true\" sustained >=%s", target.kind, cmp.Or(ns, "cluster"), name, nodeClaimCAPIPausedAnno, nodeClaimCAPIPausedMinAge),
-				ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard),
-				Now:               now,
+				ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 			})
 		}
 	}
@@ -367,15 +351,17 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 
 func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	hasAutoscalerObjects bool,
-	rep *probefw.SweepReport,
 	quotaRep *probefw.SweepReport,
 ) {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	present := hasAutoscalerObjects
 	if !present {
-		nodes, err := c.AllNodes(ctx)
+		nodes, err := d.AllNodes(ctx)
 		if err != nil {
 			quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "nodes list error", rep, nil)
 			if !apierrors.IsForbidden(err) {
@@ -403,7 +389,7 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 		note      string
 	}
 	hits := make(map[string]quotaHit)
-	events, err := c.AllEvents(ctx)
+	events, err := d.AllEvents(ctx)
 	if err != nil {
 		quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "warning events list error", rep, nil)
 		if !apierrors.IsForbidden(err) {
@@ -457,7 +443,7 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	}
 	slices.Sort(keys)
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, nodeClaimEventCooldown, nodeClaimCloudQuotaMaxBatchEmit, cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard), now)
+	em := k8sevents.NewEventEmitter(d.CS, log, sc.Check.EventCooldown(), nodeClaimEventCooldown, nodeClaimCloudQuotaMaxBatchEmit, cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard), now)
 	for _, k := range keys {
 		h := hits[k]
 		quotaRep.Flag(cloudNetworkQuotaExhaustedGauge, k, []string{h.ns, h.kind, h.name, h.reason})

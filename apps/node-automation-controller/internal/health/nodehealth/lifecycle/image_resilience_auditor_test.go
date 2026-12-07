@@ -183,7 +183,7 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 			mirrorPod.DeepCopy(), terminalPod.DeepCopy(),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		probetest.FreezeNow(p, base)
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
@@ -251,7 +251,7 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(depRisk.DeepCopy(), nonCriticalDep.DeepCopy(), dsPinned)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
 		if res.Pass {
@@ -309,7 +309,7 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(nonCtrlFalsePod, nonCtrlNilPod, ownedPod.DeepCopy())
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
 		if !res.Pass {
@@ -351,7 +351,7 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(vmDep)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
 		if !res.Pass {
@@ -436,7 +436,7 @@ func TestImageResilienceAuditor_UnboundedEmptyDir(t *testing.T) {
 	cs := fake.NewSimpleClientset(memDep, diskSTS, boundedDep, scaledZeroDep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	ch := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+	ch := NewImageResilienceAuditorCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, ch)
 	if !res.Pass {
@@ -538,7 +538,7 @@ func TestImageResilienceAuditor_SkipsProtectedNSEmptyDirAndHeavyCadence(t *testi
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	ch := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+	ch := NewImageResilienceAuditorCheck(p)
 
 	// Sweep 1 (no WithSweepStagger): executes immediately on sweep #1, skips kube-system emptyDir.
 	res1 := probetest.Drive(t, t.Context(), p, ch)
@@ -596,7 +596,7 @@ func TestImageResilienceAuditor_StandalonePodEmptyDirEventAPIVersion(t *testing.
 	cs := fake.NewSimpleClientset(standalonePod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	ch := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+	ch := NewImageResilienceAuditorCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, ch)
 	if !res.Pass {

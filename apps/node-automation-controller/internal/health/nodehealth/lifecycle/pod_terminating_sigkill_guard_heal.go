@@ -309,10 +309,10 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		}
 
 		ck := probefw.SelfHealKey(CheckNamePodTerminatingSigkillGuard, f.pod.Namespace+"/"+f.pod.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
+		proceed, unverifiable := c.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.deps.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
 		switch {
 		case unverifiable:
-			c.IncError(ctx)
+			c.deps.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -324,14 +324,14 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		}
 		var rawErr error
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            c.deps.CS,
 			Obj:           f.pod,
 			Action:        "force-delete-terminating-pod",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        c.deps.Policy,
 		}, func(dctx context.Context) error {
-			rawErr = c.CS.CoreV1().Pods(f.pod.Namespace).Delete(dctx, f.pod.Name, opts)
+			rawErr = c.deps.CS.CoreV1().Pods(f.pod.Namespace).Delete(dctx, f.pod.Name, opts)
 			return rawErr
 		})
 		switch {
@@ -345,7 +345,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 				"pod", f.pod.Namespace+"/"+f.pod.Name, "error", rawErr)
 			continue
 		case err != nil:
-			c.IncError(ctx)
+			c.deps.IncError(ctx)
 			log.Error(err, "stuck Terminating pod force-delete failed",
 				"pod", f.pod.Namespace+"/"+f.pod.Name)
 			continue
@@ -354,8 +354,8 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		}
 
 		kube.MarkPodDeleted(ctx, f.pod.UID)
-		c.Census.MarkPodDeleted(f.pod.UID)
-		c.Heals.Stamp(ck, now)
+		c.deps.Census.MarkPodDeleted(f.pod.UID)
+		c.deps.Heals.Stamp(ck, now)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodTerminatingSigkillGuard).Inc()
 		cleaned++
 		log.Info("ACTION: force-deleted stuck Terminating pod on Ready node",
@@ -406,7 +406,7 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 	jtRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	jobs, err := c.AllJobs(ctx)
+	jobs, err := c.deps.AllJobs(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list jobs: %w", err))
@@ -594,11 +594,11 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 			break
 		}
 		ck := probefw.SelfHealKey(CheckNamePodTerminatingSigkillGuard, "jobtracking/"+f.ns+"/"+f.name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
+		proceed, unverifiable := c.deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.deps.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			c.deps.IncError(ctx)
 			if stripped > 0 {
-				c.InvalidatePods(ctx)
+				c.deps.InvalidatePods(ctx)
 			}
 			return
 		}
@@ -607,17 +607,17 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		}
 
 		// Live Jobs.Get fail-closed check: only strip when owner Job is confirmed NotFound.
-		_, jobErr := c.CS.BatchV1().Jobs(f.ns).Get(ctx, f.jobName, metav1.GetOptions{})
+		_, jobErr := c.deps.CS.BatchV1().Jobs(f.ns).Get(ctx, f.jobName, metav1.GetOptions{})
 		if !apierrors.IsNotFound(jobErr) {
-			c.RefundGrant(ctx, now)
+			c.deps.RefundGrant(ctx, now)
 			log.Info("ABORT: job-tracking finalizer strip deferred (owner Job still present or unreadable)",
 				"pod", f.ns+"/"+f.name, "job", f.jobName, "error", jobErr)
 			continue
 		}
 
-		livePod, podErr := c.CS.CoreV1().Pods(f.ns).Get(ctx, f.name, metav1.GetOptions{})
+		livePod, podErr := c.deps.CS.CoreV1().Pods(f.ns).Get(ctx, f.name, metav1.GetOptions{})
 		if podErr != nil || !slices.Contains(livePod.Finalizers, jobTrackingFinalizer) {
-			c.RefundGrant(ctx, now)
+			c.deps.RefundGrant(ctx, now)
 			continue
 		}
 		remaining := make([]string, 0, len(livePod.Finalizers)-1)
@@ -634,25 +634,25 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		}
 		payload, merr := json.Marshal(patchDoc)
 		if merr != nil {
-			c.RefundGrant(ctx, now)
-			c.IncError(ctx)
+			c.deps.RefundGrant(ctx, now)
+			c.deps.IncError(ctx)
 			continue
 		}
 
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            c.deps.CS,
 			Obj:           livePod,
 			Action:        "strip-job-tracking-finalizer",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        c.deps.Policy,
 		}, func(pctx context.Context) error {
-			_, err := c.CS.CoreV1().Pods(f.ns).Patch(pctx, f.name, types.MergePatchType, payload, metav1.PatchOptions{})
+			_, err := c.deps.CS.CoreV1().Pods(f.ns).Patch(pctx, f.name, types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
 			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) && !apierrors.IsForbidden(perr) {
-				c.IncError(ctx)
+				c.deps.IncError(ctx)
 				log.Error(perr, "strip job-tracking finalizer patch failed", "pod", f.ns+"/"+f.name)
 			}
 			continue
@@ -660,12 +660,12 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		if !executed {
 			continue
 		}
-		c.Heals.Stamp(ck, now)
+		c.deps.Heals.Stamp(ck, now)
 		stripped++
 		log.Info("PATCH: stripped orphaned batch.kubernetes.io/job-tracking finalizer",
 			"pod", f.ns+"/"+f.name, "missingJob", f.jobName)
 	}
 	if stripped > 0 {
-		c.InvalidatePods(ctx)
+		c.deps.InvalidatePods(ctx)
 	}
 }

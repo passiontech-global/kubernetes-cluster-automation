@@ -27,17 +27,14 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -99,33 +96,34 @@ type aiGangFinding struct {
 }
 
 type aiGangGuardCheck struct {
-	*probefw.Deps
-
-	evictEnabled  bool
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	evictEnabled bool
 }
 
 // NewAITrainingGangGuardCheck constructs the ai-training-gang-guard check,
 // resolving NODE_AUTOMATION_AI_GANG_EVICT_ENABLED once at construction.
 func NewAITrainingGangGuardCheck(d *probefw.Deps) probefw.Check {
-	return &aiGangGuardCheck{
-		Deps:         d,
+	c := &aiGangGuardCheck{
 		evictEnabled: envx.Gate(aiGangEvictEnv, false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAITrainingGangGuard,
+		Gauge:         aiGangStallGauge,
+		WhyPrefix:     "ai training gang deadlock: ",
+		EventCooldown: aiGangEventCooldown,
+		EventMaxSweep: aiGangMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
-func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, aiGangEventCooldown, aiGangMaxEventsSweep, cmp.Or(c.Name, CheckNameAITrainingGangGuard), now)
+func (c *aiGangGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	if r := c.RequireDyn("ai training gang guard"); r != nil {
+	if r := d.RequireDyn("ai training gang guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
 	var activeCRs []aiGangCR
 	absentCount := 0
 	kindHealthyScan := map[string]bool{}
@@ -139,46 +137,40 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		{aiGangGVRRayCluster, "RayCluster"},
 	}
 	for _, sp := range specs {
-		items, err := c.SafeAllUnstructured(ctx, sp.gvr)
-		switch {
-		case kube.IsCRDAbsent(err):
+		items, avail, blocked := d.ListOptionalCRD(ctx, log, sp.gvr, probefw.OptionalCRDOpts{
+			Kind:      sp.kind,
+			Rep:       &sc.Report,
+			Ledger:    sc.Check.Emitted(),
+			CarryPred: func(_ string, lv []string) bool { return len(lv) > 1 && lv[1] == sp.kind },
+		})
+		if blocked {
+			kindHealthyScan[sp.kind] = false
+			continue
+		}
+		if !avail {
 			absentCount++
-			kindHealthyScan[sp.kind] = true
-		case apierrors.IsForbidden(err):
-			kindHealthyScan[sp.kind] = false
-			log.V(1).Info("AI gang CR list skipped (403)", "kind", sp.kind, "error", err)
-			rep.CarryLedgerWhere(&c.emitted, sp.kind+" list forbidden (403)", func(_ string, lv []string) bool {
-				return len(lv) > 1 && lv[1] == sp.kind
-			})
-		case err != nil:
-			kindHealthyScan[sp.kind] = false
-			rep.InfraErr(fmt.Errorf("list %s: %w", sp.gvr.Resource, err))
-			rep.CarryLedgerWhere(&c.emitted, sp.kind+" list error", func(_ string, lv []string) bool {
-				return len(lv) > 1 && lv[1] == sp.kind
-			})
-		default:
-			kindHealthyScan[sp.kind] = true
-			for i := range items {
-				cr := &items[i]
-				if aiGangIsInactive(sp.kind, cr) {
-					continue
-				}
-				activeCRs = append(activeCRs, aiGangCR{
-					gvr:  sp.gvr,
-					kind: sp.kind,
-					ns:   cr.GetNamespace(),
-					name: cr.GetName(),
-					uid:  cr.GetUID(),
-					obj:  cr,
-				})
+		}
+		kindHealthyScan[sp.kind] = true
+		for i := range items {
+			cr := &items[i]
+			if aiGangIsInactive(sp.kind, cr) {
+				continue
 			}
+			activeCRs = append(activeCRs, aiGangCR{
+				gvr:  sp.gvr,
+				kind: sp.kind,
+				ns:   cr.GetNamespace(),
+				name: cr.GetName(),
+				uid:  cr.GetUID(),
+				obj:  cr,
+			})
 		}
 	}
 
 	// Strictly presence-gated: if all 3 CRDs are absent or no active gang CRs exist,
 	// return immediately without calling AllPods or PromQL.
 	if absentCount == len(specs) || len(activeCRs) == 0 {
-		c.firstSeen.Prune(func(k string) bool {
+		sc.Check.FirstSeen().Prune(func(k string) bool {
 			for kind, ok := range kindHealthyScan {
 				if !ok && strings.HasPrefix(k, kind+"/") {
 					return true
@@ -186,15 +178,15 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 			return false
 		})
-		return rep.Result(&c.emitted, aiGangStallGauge.DeleteLabelValues,
+		return sc.Report.Result(sc.Check.Emitted(), aiGangStallGauge.DeleteLabelValues,
 			"ai training gang deadlock: ", ", ")
 	}
 
-	pods, err := c.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, aiGangStallGauge.DeleteLabelValues,
+		sc.CarryLedger("pod list error")
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+		return sc.Report.Result(sc.Check.Emitted(), aiGangStallGauge.DeleteLabelValues,
 			"ai training gang deadlock: ", ", ")
 	}
 
@@ -205,15 +197,15 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	for _, cr := range activeCRs {
 		gangKey := cr.kind + "/" + cr.ns + "/" + cr.name
 		members := podsByGang[gangKey]
-		if f, ok := c.evaluateGang(log, now, cr, members, liveFirstSeen); ok {
+		if f, ok := evaluateAIGang(sc, cr, members, liveFirstSeen); ok {
 			findings = append(findings, f)
 		} else {
 			breakerKey := cr.ns + "/" + cr.kind + "/" + cr.name
-			c.RecordTargetHealthy(ctx, CheckNameAITrainingGangGuard, breakerKey)
+			d.RecordTargetHealthy(ctx, CheckNameAITrainingGangGuard, breakerKey)
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool {
+	sc.Check.FirstSeen().Prune(func(k string) bool {
 		if liveFirstSeen[k] {
 			return true
 		}
@@ -238,18 +230,17 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	for _, f := range findings {
 		cr := f.cr
 		tupleKey := cr.ns + "/" + cr.kind + "/" + cr.name + "/" + f.reason
-		rep.Emit(aiGangStallGauge, tupleKey,
-			[]string{cr.ns, cr.kind, cr.name, f.reason}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(tupleKey, []string{cr.ns, cr.kind, cr.name, f.reason}, f.detail)
+		if sc.Events != nil && !sc.Events.Capped() {
+			emitAIGangWarning(ctx, sc, f)
 		}
 	}
 
 	if c.evictEnabled && len(findings) > 0 {
-		c.evictOneWedgedRank(ctx, log, now, findings)
+		evictOneWedgedRank(ctx, d, log, now, findings)
 	}
 
-	return rep.Result(&c.emitted, aiGangStallGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), aiGangStallGauge.DeleteLabelValues,
 		"ai training gang deadlock: ", ", ")
 }
 
@@ -320,9 +311,8 @@ func aiGangCorrelatePods(crs []aiGangCR, pods []corev1.Pod) map[string][]*corev1
 	return out
 }
 
-func (c *aiGangGuardCheck) evaluateGang(
-	log logr.Logger,
-	now time.Time,
+func evaluateAIGang(
+	sc *probefw.SweepContext,
 	cr aiGangCR,
 	members []*corev1.Pod,
 	liveFirstSeen map[string]bool,
@@ -363,7 +353,7 @@ func (c *aiGangGuardCheck) evaluateGang(
 		}
 
 		fsKey := cr.kind + "/" + cr.ns + "/" + cr.name + "/" + pod.Name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, aiGangStuckMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, aiGangStuckMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		wedged = append(wedged, pod)
@@ -443,14 +433,14 @@ func aiGangPodFailedSince(pod *corev1.Pod) time.Time {
 	return pod.CreationTimestamp.Time
 }
 
-func (c *aiGangGuardCheck) emitWarning(
+func emitAIGangWarning(
 	ctx context.Context,
-	em *k8sevents.EventEmitter,
+	sc *probefw.SweepContext,
 	f aiGangFinding,
 ) bool {
 	cr := f.cr
 	cdKey := "aigang." + cr.ns + "." + cr.kind + "." + cr.name + "." + f.reason
-	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+	return sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: cr.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: cr.gvr.GroupVersion().String(),
@@ -464,8 +454,9 @@ func (c *aiGangGuardCheck) emitWarning(
 	})
 }
 
-func (c *aiGangGuardCheck) evictOneWedgedRank(
+func evictOneWedgedRank(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	findings []aiGangFinding,
@@ -507,7 +498,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 
 	for _, cand := range candidates {
 		pod := cand.pod
-		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := d.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameAITrainingGangGuard,
 			TargetKey:        cand.gangKey,
 			Pod:              pod,
