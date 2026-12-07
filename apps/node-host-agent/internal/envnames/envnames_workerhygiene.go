@@ -165,4 +165,7 @@ const (
 
 	// P2-2 guarded opt-in orphan kernel RBD unmap (default false).
 	EnvOrphanRBDUnmapEnabled = "NODE_HOST_AGENT_ORPHAN_RBD_UNMAP"
+
+	// P14 strictly opt-in runaway-stateless pod PID/inotify shedder (default false).
+	EnvKernelResourceShedEnabled = "NODE_HOST_AGENT_KERNEL_RESOURCE_SHED_ENABLED"
 )

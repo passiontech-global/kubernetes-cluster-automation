@@ -11,4 +11,8 @@ const (
 	// (shared with hostmetrics/kernelfail kernel-drift detection).
 	EnvTHPEnabled = "NODE_HOST_AGENT_THP_ENABLED"
 	EnvTHPDefrag  = "NODE_HOST_AGENT_THP_DEFRAG"
+
+	// P14 opt-in boot-time physical NIC RX ring sizing guard.
+	EnvHostconfigNICRingTuneEnabled = "NODE_HOST_AGENT_NIC_RING_TUNE_ENABLED"
+	EnvHostconfigNICRingRxMin       = "NODE_HOST_AGENT_NIC_RING_RX_MIN"
 )

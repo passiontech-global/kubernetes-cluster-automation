@@ -182,6 +182,7 @@ var hostmetricsOwnedTouchLatches = []string{
 	latchdefs.LatchRAIDArrayDegraded,
 	// Wave-14A / Wave-6 latches — modules, reboot-required, swap thrash, XFS frag.
 	latchdefs.LatchKernelModulesMissing,
+	latchdefs.LatchUnexpectedKernelModule,
 	latchdefs.LatchNodeRebootRequired,
 	latchdefs.LatchSwapThrashing,
 	latchdefs.LatchXFSFragmentationPressure,

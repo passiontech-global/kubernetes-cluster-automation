@@ -252,6 +252,7 @@ const (
 
 	// Wave-14A self-healing latches.
 	LatchKernelModulesMissing          = "kernel-modules-missing"           // 14A.1 hostmetrics /lib/modules/<uname-r>/modules.dep missing >=2 ticks
+	LatchUnexpectedKernelModule        = "unexpected-kernel-module"         // P16 hostmetrics unexpected (O)/(E) module in /proc/modules (observe-only)
 	LatchNodeRebootRequired            = "node-reboot-required"             // 14A.1 hostmetrics /var/run/reboot-required aged >=7d
 	LatchSwapThrashing                 = "swap-thrashing"                   // 14A.1 hostmetrics sustained swap thrashing >=2000 pages/s & SwapFree <50% >=3 ticks
 	LatchWorkloadIdentityProxyDegraded = "workload-identity-proxy-degraded" // 14A.1 workerhygiene local WI metadata proxy failing >=3 ticks
@@ -483,6 +484,7 @@ var LatchDefs = []LatchDef{
 
 	// Wave-14A self-healing latches.
 	{Name: LatchKernelModulesMissing, Owner: "hostmetrics"},
+	{Name: LatchUnexpectedKernelModule, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchNodeRebootRequired, Owner: "hostmetrics"},
 	{Name: LatchSwapThrashing, Owner: "hostmetrics"},
 	{Name: LatchWorkloadIdentityProxyDegraded, Owner: "workerhygiene"},

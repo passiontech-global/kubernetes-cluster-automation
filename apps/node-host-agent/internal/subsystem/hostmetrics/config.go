@@ -253,6 +253,7 @@ type Config struct {
 	IPVSConnReuseModeFile        string
 	KernelOSReleaseFile          string
 	KernelReleaseFn              func() (string, error)
+	KernelModuleAllowlist        []string
 
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache

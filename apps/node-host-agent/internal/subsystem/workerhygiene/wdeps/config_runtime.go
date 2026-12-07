@@ -43,6 +43,8 @@ type RuntimeConfig struct {
 	EmptyDirMemoryUnboundedBytes int64
 	// P0-2: opt-in lazy unmount of confirmed orphaned stale network/FUSE mounts (default false).
 	StaleMountUmountEnabled bool
+	// P14: strictly opt-in runaway-stateless pod PID/inotify shedder (default false).
+	KernelResourceShedEnabled bool
 }
 
 const (
@@ -108,5 +110,6 @@ func (r *RuntimeConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 		envx.Int64Knob(envnames.EnvEmptyDirMemoryUnboundedBytes, &r.EmptyDirMemoryUnboundedBytes,
 			defaultEmptyDirMemoryUnboundedBytes),
 		envx.BoolKnob(envnames.EnvStaleMountUmountEnabled, &r.StaleMountUmountEnabled, false),
+		envx.BoolKnob(envnames.EnvKernelResourceShedEnabled, &r.KernelResourceShedEnabled, false),
 	}
 }

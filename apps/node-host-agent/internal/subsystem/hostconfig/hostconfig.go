@@ -159,6 +159,11 @@ type Config struct {
 	// host_thp_{enabled,defrag} > compiled defaults madvise / defer+madvise).
 	THPEnabled string
 	THPDefrag  string
+	// NICRingTuneEnabled opts in to writing the boot-time physical NIC
+	// ethtool -G ring-sizing systemd unit (default false; never live-flaps
+	// active worker NICs with running pods).
+	NICRingTuneEnabled bool
+	NICRingRxMin       int
 	// Coord checks cluster maintenance windows before retry heals (e.g.
 	// Nebula SIGHUP reload retry). Nil in standalone mode / unit tests.
 	Coord *nodecoord.Coord
@@ -186,6 +191,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.HostRoot == "" {
 		c.HostRoot = defaultHostRoot
+	}
+	if c.NICRingRxMin <= 0 {
+		c.NICRingRxMin = defaultNICRingRxMin
 	}
 	if c.VarsDir == "" {
 		c.VarsDir = defaultVarsDir

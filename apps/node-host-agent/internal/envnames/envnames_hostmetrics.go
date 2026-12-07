@@ -90,4 +90,8 @@ const (
 	EnvConntrackHashsizeGuardEnabled = "NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GUARD_ENABLED"
 	EnvConntrackHashsizeGrowEnabled  = "NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GROW_ENABLED"
 	EnvIPVSConnReuseGuardEnabled     = "NODE_HOST_AGENT_IPVS_CONN_REUSE_GUARD_ENABLED"
+
+	// P16 optional comma-separated allowlist for out-of-tree (O)/(E) kernel modules
+	// in /proc/modules (strictly observe-only).
+	EnvKernelModuleAllowlist = "NODE_HOST_AGENT_KERNEL_MODULE_ALLOWLIST"
 )

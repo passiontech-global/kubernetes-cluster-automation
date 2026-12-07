@@ -145,6 +145,8 @@ func (h *Hygiene) initChecks() {
 	add(ctr.NewOrphanRBDUnmap(d)) // wdeps.CheckOrphanRBDUnmap
 	// Phase 3 self-healing guards — appended strictly at the tail.
 	add(cilium.NewCiliumCTFlush(d)) // wdeps.CheckCiliumCTFlush
+	// P14 self-healing guards — appended strictly at the tail.
+	add(runtime.NewKernelResourceShed(d)) // wdeps.CheckKernelResourceShed
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

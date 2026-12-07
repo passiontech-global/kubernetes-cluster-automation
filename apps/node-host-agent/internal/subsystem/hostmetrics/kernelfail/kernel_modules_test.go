@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,4 +107,55 @@ func TestNodeRebootRequiredAgeThresholdAndRecovery(t *testing.T) {
 	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
 		t.Fatal("expected LatchNodeRebootRequired to exit once marker removed")
 	}
+}
+
+func TestKernelModulesAllowlistAndBaselineDiffObserveOnly(t *testing.T) {
+	t.Run("explicit allowlist flags unexpected (O)/(E) module and clears on unload", func(t *testing.T) {
+		f := kfixture(t)
+		f.deps.KernelModuleAllowlist = []string{"zfs"}
+		r := New(f.deps)
+		modFile := filepath.Join(f.deps.ProcRoot, "modules")
+		writePrefailFile(t, modFile,
+			"ext4 1048576 2 - Live 0xffffffffc0100000\n"+
+				"zfs 5242880 1 - Live 0xffffffffc0200000 (PO)\n"+
+				"evil_oot 65536 0 - Live 0xffffffffc0300000 (OE)\n")
+
+		r.updateKernelModules()
+		if !f.deps.Store.Exists(latchdefs.LatchUnexpectedKernelModule) {
+			t.Fatal("expected LatchUnexpectedKernelModule for evil_oot(OE)")
+		}
+		logBytes, err := os.ReadFile(f.deps.Store.LogFile)
+		if err != nil || !strings.Contains(string(logBytes), "evil_oot(OE)") || strings.Contains(string(logBytes), "zfs") {
+			t.Fatalf("unexpected latch log %q (err=%v)", string(logBytes), err)
+		}
+
+		// Unloading evil_oot clears the latch cleanly.
+		writePrefailFile(t, modFile,
+			"ext4 1048576 2 - Live 0xffffffffc0100000\n"+
+				"zfs 5242880 1 - Live 0xffffffffc0200000 (PO)\n")
+		r.updateKernelModules()
+		if f.deps.Store.Exists(latchdefs.LatchUnexpectedKernelModule) {
+			t.Fatal("expected LatchUnexpectedKernelModule to clear once unexpected module removed")
+		}
+	})
+
+	t.Run("empty allowlist learns boot baseline and flags subsequent (O)/(E) load", func(t *testing.T) {
+		f := kfixture(t)
+		r := New(f.deps)
+		modFile := filepath.Join(f.deps.ProcRoot, "modules")
+		writePrefailFile(t, modFile, "wireguard 262144 0 - Live 0xffffffffc0100000 (O)\n")
+
+		r.updateKernelModules()
+		if f.deps.Store.Exists(latchdefs.LatchUnexpectedKernelModule) {
+			t.Fatal("baseline scan must not latch existing modules")
+		}
+
+		writePrefailFile(t, modFile,
+			"wireguard 262144 0 - Live 0xffffffffc0100000 (O)\n"+
+				"unsigned_driver 4096 0 - Live 0xffffffffc0400000 (E)\n")
+		r.updateKernelModules()
+		if !f.deps.Store.Exists(latchdefs.LatchUnexpectedKernelModule) {
+			t.Fatal("expected LatchUnexpectedKernelModule on post-baseline (E) module load")
+		}
+	})
 }

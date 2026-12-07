@@ -144,6 +144,8 @@ var customLogRules = []logRule{
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 	// P0-4 front-proxy trust chain drift: event-only guard (not in CondDefs).
 	{"FrontProxyTrustChainDrift", latchdefs.StateEnterRe(latchdefs.LatchFrontProxyCADrift)},
+	// P16 unexpected out-of-tree kernel module load: event-only guard (observe-only).
+	{"HostUnexpectedKernelModule", latchdefs.StateEnterRe(latchdefs.LatchUnexpectedKernelModule)},
 	// wave-2 self-healing ACTION-entry lines (ActionEntryPrefix).
 	{"PortLeakEvicted", latchdefs.ActionEntryRe(latchdefs.ActionPortLeakEvict)},
 	{"CSIRegistrationBounced", latchdefs.ActionEntryRe(latchdefs.ActionCSIRegBounce)},
@@ -161,6 +163,8 @@ var customExitLogRules = []logRule{
 	{"CCMLeaseHealthy", latchdefs.StateExitRe(latchdefs.LatchCCMLeaseLoss)},
 	// P0-4 front-proxy trust chain drift recovery: event-only guard.
 	{"FrontProxyTrustChainHealthy", latchdefs.StateExitRe(latchdefs.LatchFrontProxyCADrift)},
+	// P16 unexpected out-of-tree kernel module recovery: event-only guard.
+	{"HostKernelModulesExpected", latchdefs.StateExitRe(latchdefs.LatchUnexpectedKernelModule)},
 }
 
 func buildLogRules() []logRule {

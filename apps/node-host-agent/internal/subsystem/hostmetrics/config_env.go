@@ -209,6 +209,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		{Name: envnames.EnvIPVSConnReuseGuardEnabled, Resolve: func(name string) {
 			cfg.IPVSConnReuseGuardMode = envx.ModeEnv(name, envx.ModeOn)
 		}},
+		envx.ListKnob(envnames.EnvKernelModuleAllowlist, &cfg.KernelModuleAllowlist),
 	})
 	return cfg
 }
