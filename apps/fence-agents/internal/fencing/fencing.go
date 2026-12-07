@@ -108,7 +108,7 @@ func NormalizeKey(k string) string {
 }
 
 // ParseStdin reads ClusterLabs key=value lines from r.
-func ParseStdin(r io.Reader) map[string]string {
+func ParseStdin(r io.Reader) (map[string]string, error) {
 	out := map[string]string{}
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
@@ -123,7 +123,10 @@ func ParseStdin(r io.Reader) map[string]string {
 		}
 		out[NormalizeKey(k)] = strings.TrimSpace(v)
 	}
-	return out
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read stdin options: %w", err)
+	}
+	return out, nil
 }
 
 type stderrCtxKey struct{}
@@ -160,7 +163,11 @@ func ParseArgs(spec AgentSpec, args []string, stdin io.Reader) (Options, error) 
 		}
 	}
 	if stdin != nil {
-		for k, v := range ParseStdin(stdin) {
+		stdinVals, err := ParseStdin(stdin)
+		if err != nil {
+			return Options{}, err
+		}
+		for k, v := range stdinVals {
 			vals[k] = v
 		}
 	}
@@ -485,6 +492,25 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 				return ctx.Err()
 			}
 		}
+		if opts.PowerTimeout <= 0 {
+			var pollCtx context.Context
+			var cancel context.CancelFunc
+			if opts.ShellTimeout > 0 {
+				pollCtx, cancel = context.WithTimeout(ctx, opts.ShellTimeout)
+			} else {
+				pollCtx, cancel = context.WithCancel(ctx)
+			}
+			st, err := sess.GetPowerStatus(pollCtx, opts.Plug)
+			cancel()
+			if err == nil && st == target {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
+		}
+		const pollGrace = 250 * time.Millisecond
 		deadline := time.Now().Add(opts.PowerTimeout)
 		for {
 			pollCtx, cancel := context.WithDeadline(ctx, deadline)
@@ -494,24 +520,19 @@ func Run(ctx context.Context, spec AgentSpec, args []string, version string, std
 				return nil
 			}
 			rem := time.Until(deadline)
-			if rem <= 0 {
+			if rem <= pollGrace {
 				if err != nil {
 					return err
 				}
 				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
-			t := time.NewTimer(min(time.Second, rem))
+			sleepDur := min(time.Second, rem-pollGrace)
+			t := time.NewTimer(sleepDur)
 			select {
 			case <-t.C:
 			case <-ctx.Done():
 				t.Stop()
 				return ctx.Err()
-			}
-			if time.Until(deadline) <= 0 {
-				if err != nil {
-					return err
-				}
-				return fmt.Errorf("timed out waiting for power %s (last=%s)", target, st)
 			}
 		}
 	}

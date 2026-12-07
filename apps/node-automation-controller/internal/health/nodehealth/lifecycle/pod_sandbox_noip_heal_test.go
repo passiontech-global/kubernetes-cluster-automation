@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -364,6 +365,57 @@ func TestPodSandboxNoIPAutoRemediation(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().Pods("concourse-buildkit").Get(t.Context(), "buildkitd-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected CNI-broken pod recycled, err=%v", err)
+		}
+	})
+
+	t.Run("H8 and H10 protect system/k0smotron pods, recognize cilium namespace CNI, and pass NodeName", func(t *testing.T) {
+		heal.ConfigureBudget(10, time.Minute)
+		dsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "DaemonSet", Name: "cilium", UID: "ds-cilium", Controller: ptr.To(true),
+		}
+		rsOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "ctrl-rs", UID: "rs-ctrl", Controller: ptr.To(true),
+		}
+		// cilium namespace agent -> CNI agent skipped entirely.
+		ciliumPod := sandboxNoIPPod("cilium", "cilium-abc", "u-cilium", "worker-1", dsOwner, base.Add(-10*time.Minute))
+		ciliumPod.Labels = map[string]string{"k8s-app": "cilium"}
+		// kube-system non-CNI non-terminating pod -> reported but NEVER deleted.
+		kubeSysPod := sandboxNoIPPod("kube-system", "coredns-0", "u-ks", "worker-1", rsOwner, base.Add(-10*time.Minute))
+		// kmc-child k0smotron CP non-terminating pod -> reported but NEVER deleted.
+		kmcPod := sandboxNoIPPod("kmc-prod", "k0s-cp-0", "u-kmc", "worker-1", rsOwner, base.Add(-10*time.Minute))
+		// Terminating DaemonSet pod on node-held worker (H8 NodeName gate): ScopeNode + NodeName blocks force-delete when node is under maintenance.
+		dsAppOwner := &metav1.OwnerReference{
+			APIVersion: "apps/v1", Kind: "DaemonSet", Name: "node-agent", UID: "ds-node-agent", Controller: ptr.To(true),
+		}
+		termPod := sandboxNoIPPod("apps", "stuck-term", "u-term", "worker-held", dsAppOwner, base.Add(-10*time.Minute))
+		delAt := metav1.NewTime(base.Add(-6 * time.Minute))
+		termPod.DeletionTimestamp = &delAt
+		termPod.DeletionGracePeriodSeconds = ptr.To(int64(30))
+		heldNode := sandboxReadyNode("worker-held")
+		heldNode.Spec.Unschedulable = true
+		heldNode.Spec.Taints = []corev1.Taint{{
+			Key:       corev1.TaintNodeUnschedulable,
+			Effect:    corev1.TaintEffectNoSchedule,
+			TimeAdded: ptr.To(metav1.NewTime(base.Add(-5 * time.Minute))),
+		}}
+
+		cs := fake.NewSimpleClientset(sandboxReadyNode("worker-1"), heldNode, ciliumPod, kubeSysPod, kmcPod, termPod)
+		var deleted []string
+		cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			da := a.(ktesting.DeleteAction)
+			deleted = append(deleted, da.GetNamespace()+"/"+da.GetName())
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPodTerminatingSigkillGuard(p)
+		probetest.FreezeNow(p, base)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected failure finding for protected kube-system/kmc pods")
+		}
+		if len(deleted) != 0 {
+			t.Fatalf("H8/H10 expected 0 deletions for cilium/kube-system/kmc/held-node pods, got %v", deleted)
 		}
 	})
 }

@@ -357,7 +357,7 @@ func TestLinkerdOpaquePortsSecondStalledPodSpendsOneToken(t *testing.T) {
 	setPodOwnerDeployment(podB, "web")
 	cs := fake.NewSimpleClientset(dep, podA, podB)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := NewLinkerdProtocolDetectionStallCheck(p)
 
 	// Under a sweep snapshot the Deployment census memoizes — the
 	// serial sweep reads no apiserver echo of pod A's patch, exactly
@@ -375,7 +375,7 @@ func TestLinkerdOpaquePortsSecondStalledPodSpendsOneToken(t *testing.T) {
 	if patches != 1 {
 		t.Fatalf("deployment patches = %d, want exactly 1 — the second pod must ride the stamped cooldown", patches)
 	}
-	if _, ok := chk.Heals.Last(probefw.SelfHealKey(
+	if _, ok := p.Heals.Last(probefw.SelfHealKey(
 		CheckNameLinkerdOpaqueStall, "apps/web")); !ok {
 		t.Fatal("patched path must stamp the controller-keyed cooldown")
 	}
@@ -581,18 +581,18 @@ func TestLinkerdOpaquePortsUncoveredTemplateNoCooldownStamp(t *testing.T) {
 	setPodOwnerDeployment(pod, "missing-web")
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := NewLinkerdProtocolDetectionStallCheck(p)
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("stalled pod must fail: %+v", res)
 	}
 	key := probefw.SelfHealKey(CheckNameLinkerdOpaqueStall, "apps/missing-web")
-	if _, ok := chk.Heals.Last(key); ok {
+	if _, ok := p.Heals.Last(key); ok {
 		t.Fatal("uncovered template refusal stamped the controller cooldown — drift alerts would be suppressed")
 	}
 	// The grant was refunded: a second sweep re-evaluates instead of
 	// being budget-starved by the first refusal.
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("second sweep must still fail (re-evaluated, not cooled down): %+v", res)
 	}
 }
@@ -631,5 +631,34 @@ func TestParsePortSetRejectsInvalidAndPatchPreservesNamedTokens(t *testing.T) {
 	}
 	if want := "3306,5432,mysql"; updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"] != want {
 		t.Fatalf("opaque-ports = %q, want %q", updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"], want)
+	}
+}
+
+func TestLinkerdTemplatePatchDoesNotMergeSkipPortsIntoOpaquePorts(t *testing.T) {
+	dep := emptyDeployment("apps", "api", nil, nil)
+	dep.Spec.Template.Annotations = map[string]string{
+		"config.linkerd.io/opaque-ports":        "3306",
+		"config.linkerd.io/skip-inbound-ports":  "8443",
+		"config.linkerd.io/skip-outbound-ports": "443",
+	}
+	pod := meshedPodWithPorts("apps", "api-abc", []int32{5432}, "", "")
+	setPodOwnerDeployment(pod, "api")
+	cs := fake.NewSimpleClientset(dep, pod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
+	if res.Pass {
+		t.Fatalf("unannotated binary port 5432 must fail: %+v", res)
+	}
+	updated, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"]
+	if got != "3306,5432" {
+		t.Fatalf("opaque-ports must not absorb skip-*-ports: got %q, want %q", got, "3306,5432")
+	}
+	if updated.Spec.Template.Annotations["config.linkerd.io/skip-outbound-ports"] != "443" {
+		t.Fatalf("skip-outbound-ports unexpectedly modified: %v", updated.Spec.Template.Annotations)
 	}
 }

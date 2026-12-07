@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
@@ -193,23 +195,46 @@ func (c *HCPGuardianCheck) probeClusterPods(
 	rvGapRep *probefw.SweepReport,
 ) []podProbeOutcome {
 	outcomes := make([]podProbeOutcome, len(pods))
+	type rvProbeSlot struct {
+		probed bool
+		res    podRVProbeResult
+	}
+	slots := make([]rvProbeSlot, len(pods))
+	if restCfg != nil || c.podProbeFn != nil {
+		eg, pctx := errgroup.WithContext(ctx)
+		eg.SetLimit(defaultLogTailWorkers)
+		for i, pod := range pods {
+			if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil || pod.Status.PodIP == "" {
+				continue
+			}
+			port := podContainerPort(pod, defaultPort)
+			eg.Go(func() error {
+				slots[i] = rvProbeSlot{
+					probed: true,
+					res:    c.probePodRV(pctx, pod, port, restCfg, clusterKey),
+				}
+				return nil
+			})
+		}
+		_ = eg.Wait()
+	}
+
 	for i, pod := range pods {
 		key := clusterKey + "/" + pod.Name
 		activeKeys[key] = true
 		outcomes[i].pod = pod
-		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil || pod.Status.PodIP == "" {
+		if !slots[i].probed {
 			continue
 		}
-		if restCfg == nil && c.podProbeFn == nil {
-			continue
+		if c.probeStates == nil {
+			c.probeStates = map[string]*hcpPodProbeState{}
 		}
 		st := c.probeStates[key]
 		if st == nil || st.uid != pod.UID {
 			st = &hcpPodProbeState{uid: pod.UID}
 			c.probeStates[key] = st
 		}
-		port := podContainerPort(pod, defaultPort)
-		res := c.probePodRV(ctx, pod, port, restCfg, clusterKey)
+		res := slots[i].res
 		outcomes[i].probed = true
 		outcomes[i].res = res
 		if res.err != nil {
@@ -329,6 +354,7 @@ func inspectPodContainers(pod *corev1.Pod, now time.Time) (oom, crashLoop bool, 
 	allStatuses := make([]corev1.ContainerStatus, 0, len(pod.Status.InitContainerStatuses)+len(pod.Status.ContainerStatuses))
 	allStatuses = append(allStatuses, pod.Status.InitContainerStatuses...)
 	allStatuses = append(allStatuses, pod.Status.ContainerStatuses...)
+	var crashDetail string
 	for _, cs := range allStatuses {
 		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
 			return true, false, fmt.Sprintf("container %s currently OOMKilled", cs.Name)
@@ -339,17 +365,21 @@ func inspectPodContainers(pod *corev1.Pod, now time.Time) (oom, crashLoop bool, 
 				return true, false, fmt.Sprintf("container %s OOMKilled (restarts=%d)", cs.Name, cs.RestartCount)
 			}
 		}
-		if cs.RestartCount >= restartStormMinCount {
+		if !crashLoop && cs.RestartCount >= restartStormMinCount {
 			if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
-				return false, true, fmt.Sprintf("container %s CrashLoopBackOff (restarts=%d)", cs.Name, cs.RestartCount)
-			}
-			if cs.LastTerminationState.Terminated != nil {
+				crashLoop = true
+				crashDetail = fmt.Sprintf("container %s CrashLoopBackOff (restarts=%d)", cs.Name, cs.RestartCount)
+			} else if cs.LastTerminationState.Terminated != nil {
 				fin := cs.LastTerminationState.Terminated.FinishedAt.Time
 				if !fin.IsZero() && now.Sub(fin) <= restartStormWindow {
-					return false, true, fmt.Sprintf("container %s restart storm (restarts=%d)", cs.Name, cs.RestartCount)
+					crashLoop = true
+					crashDetail = fmt.Sprintf("container %s restart storm (restarts=%d)", cs.Name, cs.RestartCount)
 				}
 			}
 		}
+	}
+	if crashLoop {
+		return false, true, crashDetail
 	}
 	return false, false, ""
 }
@@ -376,6 +406,7 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 	targets []logScanTarget,
 	now time.Time,
 	unhealthyRep *probefw.SweepReport,
+	unhealthyEmitted *state.GaugeLedger[string],
 	emitter *k8sevents.EventEmitter,
 ) {
 	c.ensureKonnState()
@@ -445,6 +476,10 @@ func (c *HCPGuardianCheck) scanHCPLogs(
 		tgt := targets[i]
 		if scan.Err != nil {
 			log.V(1).Info("k0smotron HCP log scan inconclusive", "cluster", tgt.clusterKey, "pod", tgt.pod.Name, "error", scan.Err)
+			unhealthyRep.CarryLedgerWhere(unhealthyEmitted, CheckNameHCPGuardian, func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[0] == tgt.clusterKey && lv[1] == tgt.pod.Name &&
+					(lv[2] == reasonCCMLeaseLoss || lv[2] == reasonKineTTL)
+			})
 			continue
 		}
 		res := scan.Value

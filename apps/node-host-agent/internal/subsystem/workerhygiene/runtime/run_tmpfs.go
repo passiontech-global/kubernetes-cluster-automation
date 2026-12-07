@@ -17,6 +17,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 type RunTmpfsCheck struct{ d *wdeps.Deps }
@@ -77,7 +78,7 @@ func (c *RunTmpfsCheck) runTmpfsGuardWithEnv(ctx context.Context, e *wdeps.Cycle
 	if used <= runTmpfsHighRatio {
 		return true
 	}
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog("run-tmpfs-hold",
 			fmt.Sprintf("suspect: /run at %.0f%% — cluster maintenance hold, skip cleanup", used*100),
 			runTmpfsCleanEvery)
@@ -268,6 +269,9 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 			readOK++
 			fdDir := c.d.Proc.File(pid, "fd")
 			for _, ent := range entries {
+				if !runTmpfsFDTargetRelevant(c.d.Cfg.Disk.HostRunDir, ent.Target) {
+					continue
+				}
 				statFD(fdDir, ent.FDName)
 			}
 		}
@@ -299,6 +303,19 @@ func (c *RunTmpfsCheck) runTmpfsOpenFDsWithEnv(e *wdeps.CycleEnv) (map[fdID]stru
 		return nil, false
 	}
 	return set, true
+}
+
+func runTmpfsFDTargetRelevant(hostRunDir, target string) bool {
+	target = strings.TrimSuffix(target, " (deleted)")
+	if target == "/run" || strings.HasPrefix(target, "/run/") {
+		return true
+	}
+	if hostRunDir == "" {
+		return false
+	}
+	hostSide := fsx.HostSidePath(hostRunDir)
+	return target == hostRunDir || strings.HasPrefix(target, hostRunDir+"/") ||
+		target == hostSide || strings.HasPrefix(target, hostSide+"/")
 }
 
 // runTmpfsForeignDev reports whether a walked directory sits on a

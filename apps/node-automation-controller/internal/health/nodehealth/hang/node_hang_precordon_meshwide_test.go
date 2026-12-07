@@ -144,7 +144,7 @@ func TestNodeHangSmallFleetNodeOverloadedSkipsCordonAndAutoUncordons(t *testing.
 
 	cs := fake.NewSimpleClientset(w1, w2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	chk := NewNodeHangCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("small-fleet NodeOverloaded must pass without hard-cordoning: %+v", res)

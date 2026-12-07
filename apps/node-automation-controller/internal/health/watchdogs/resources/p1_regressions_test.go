@@ -47,9 +47,9 @@ func TestCreditRefundsOn403PodResize(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewPodResizeWedgeGuardCheck(p).(*podResizeWedgeGuardCheck)
+	chk := NewPodResizeWedgeGuardCheck(p)
 
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	fail403 = false
 	var evicted bool
 	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -60,7 +60,7 @@ func TestCreditRefundsOn403PodResize(t *testing.T) {
 		return false, nil, nil
 	})
 	// Must succeed immediately at `now` because both budget and target breaker were refunded!
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	if !evicted {
 		t.Fatal("expected eviction to proceed after 403 refund of Budget and TargetBreaker")
 	}

@@ -89,8 +89,8 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(forgottenNode, precordonedNode, kuredNode, youngCordonNode, debugPod, ephemPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
-	if chk.gcEnabled {
+	chk := NewClusterHygieneGuardCheck(p)
+	if resolveClusterHygieneOpts() {
 		t.Fatal("expected gcEnabled=false when opted out via env")
 	}
 	probetest.FreezeNow(p, base)
@@ -176,8 +176,8 @@ func TestClusterHygieneGuardDefaultOnGCOnlyTerminalDebugPods(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
-	if !chk.gcEnabled {
+	chk := NewClusterHygieneGuardCheck(p)
+	if !resolveClusterHygieneOpts() {
 		t.Fatal("expected NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED default true")
 	}
 	probetest.FreezeNow(p, base)
@@ -194,7 +194,7 @@ func TestClusterHygieneGuardListError(t *testing.T) {
 		return true, nil, errors.New("boom")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
+	chk := NewClusterHygieneGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on node list failure, got %+v", res)
@@ -220,7 +220,7 @@ func TestClusterHygieneGuardM10GCHonorsMaintenanceHold(t *testing.T) {
 	cs := fake.NewSimpleClientset(termDebug, kuredDS)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
+	chk := NewClusterHygieneGuardCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods("default").Get(t.Context(), termDebug.Name, metav1.GetOptions{}); err != nil {

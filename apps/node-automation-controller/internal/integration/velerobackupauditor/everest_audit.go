@@ -64,6 +64,7 @@ var everestDBBackupAudit = dbBackupAudit{
 		return ns, name, !enabled || paused
 	},
 	reasons:      everestBackupReasons,
+	infrequent:   everestScheduleInfrequent,
 	hasGood:      everestHasSucceeded,
 	unhealthyMsg: "everest databasecluster backup unhealthy",
 }
@@ -108,10 +109,12 @@ func everestBackupReasons(backups []*unstructured.Unstructured,
 		reasons = append(reasons, "failed")
 	}
 
-	// stuck — ANY backup wedged in Running/Starting past 6h.
+	// stuck — ANY backup wedged in New/Running/Starting past 6h.
 	for _, b := range sorted {
 		state, _ := k8smeta.NestedString(b.Object, "status", "state")
-		if state != "Running" && state != "Starting" {
+		switch state {
+		case "New", "Running", "Starting":
+		default:
 			continue
 		}
 		if now.Sub(b.GetCreationTimestamp().Time) > everestBackupStuckMaxAge {
@@ -148,4 +151,32 @@ func everestHasSucceeded(backups []*unstructured.Unstructured) bool {
 		}
 	}
 	return false
+}
+
+// everestScheduleInfrequent reports whether every active backup schedule
+// on the Everest DatabaseCluster runs weekly, monthly, or @every > 36h.
+func everestScheduleInfrequent(dc *unstructured.Unstructured) bool {
+	scheds, ok := k8smeta.NestedSlice(dc.Object, "spec", "backup", "schedules")
+	if !ok || len(scheds) == 0 {
+		return false
+	}
+	foundEnabled := false
+	for _, item := range scheds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, hasEn := k8smeta.NestedBool(m, "enabled"); hasEn && !en {
+			continue
+		}
+		cron, _ := k8smeta.NestedString(m, "schedule")
+		if cron == "" {
+			continue
+		}
+		foundEnabled = true
+		if !cronRunsWeeklyOrMonthly(cron) {
+			return false
+		}
+	}
+	return foundEnabled
 }

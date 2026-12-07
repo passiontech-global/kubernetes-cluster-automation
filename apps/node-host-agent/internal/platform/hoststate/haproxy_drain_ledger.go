@@ -11,8 +11,10 @@ package hoststate
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,6 +184,51 @@ func (l *HAProxyDrainLedger) lockForTarget(backend, server string) *sync.Mutex {
 	return m
 }
 
+// ResetForBoot removes the persisted ledger file under both the in-process
+// mutex and advisory file lock, resets in-memory owners, and sets bootID.
+func (l *HAProxyDrainLedger) ResetForBoot(bootID string) error {
+	if l == nil {
+		return nil
+	}
+	bootID = strings.TrimSpace(bootID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	err := l.withFileLock(true, func() error {
+		if l.file != "" {
+			if rerr := os.Remove(l.file); rerr != nil && !os.IsNotExist(rerr) {
+				return rerr
+			}
+		}
+		l.owners = map[string]map[string]map[string]struct{}{}
+		l.lastRaw = nil
+		l.bootID = bootID
+		return nil
+	})
+	if err != nil {
+		l.owners = map[string]map[string]map[string]struct{}{}
+		l.bootID = bootID
+		l.lastRaw = nil
+	}
+	return err
+}
+
+func removeDrainLedgerLocked(stateDir string) error {
+	if stateDir == "" {
+		return nil
+	}
+	tmp := &HAProxyDrainLedger{
+		dir:  stateDir,
+		file: filepath.Join(stateDir, haproxyDrainLedgerFile),
+		lock: filepath.Join(stateDir, haproxyDrainLockFile),
+	}
+	return tmp.withFileLock(true, func() error {
+		if err := os.Remove(tmp.file); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	})
+}
+
 // WithTargetLock serializes ledger checks/mutations and HAProxy socket
 // transitions for one (backend, server) pair across concurrent goroutines
 // without holding the ledger file lock across socket I/O.
@@ -214,7 +261,14 @@ func (l *HAProxyDrainLedger) ArbitrateDrain(
 		applied = ok
 		if serr != nil || !ok {
 			if added {
-				_, _, _ = l.ExitFrom(backend, server, owner)
+				if _, _, rerr := l.ExitFrom(backend, server, owner); rerr != nil {
+					slog.Warn("hoststate: haproxy drain ledger rollback failed",
+						"action", "exit", "backend", backend, "server", server, "owner", owner, "error", rerr)
+					if serr != nil {
+						return errors.Join(serr, rerr)
+					}
+					return rerr
+				}
 			}
 			return serr
 		}
@@ -251,7 +305,11 @@ func (l *HAProxyDrainLedger) ArbitrateEnable(
 		_, serr := enableFn()
 		if serr != nil {
 			if hadOwner {
-				_ = l.EnterFrom(backend, server, owner)
+				if rerr := l.EnterFrom(backend, server, owner); rerr != nil {
+					slog.Warn("hoststate: haproxy drain ledger rollback failed",
+						"action", "enter", "backend", backend, "server", server, "owner", owner, "error", rerr)
+					return errors.Join(serr, rerr)
+				}
 			}
 			return serr
 		}
@@ -484,6 +542,8 @@ func (l *HAProxyDrainLedger) reloadLocked() error {
 	}
 	savedBootID, parsed, ok := decodeHAProxyDrainDisk(raw)
 	if !ok {
+		slog.Warn("hoststate: ignoring corrupt haproxy drain ledger on disk", "path", l.file)
+		l.lastRaw = bytes.Clone(raw)
 		return nil
 	}
 	if savedBootID != "" && l.bootID != "" && savedBootID != l.bootID {
@@ -546,7 +606,7 @@ func (l *HAProxyDrainLedger) persistOwnersLocked(next map[string]map[string]map[
 	if payload.Owners == nil {
 		payload.Owners = map[string]map[string][]string{}
 	}
-	raw, err := json.MarshalIndent(payload, "", "  ")
+	raw, err := json.Marshal(payload, jsontext.WithIndent("  "))
 	if err != nil {
 		return nil, err
 	}

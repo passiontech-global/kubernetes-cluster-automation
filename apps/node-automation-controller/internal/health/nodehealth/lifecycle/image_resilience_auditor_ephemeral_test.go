@@ -114,7 +114,7 @@ func TestImageResilienceAuditor_GhostEphemeralDetectionAndPresenceGate(t *testin
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		p.Now = func() time.Time { return now }
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
@@ -144,7 +144,7 @@ func TestImageResilienceAuditor_GhostEphemeralDetectionAndPresenceGate(t *testin
 		evicted := captureGhostEphemeralEvictions(cs, nil)
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		p.Now = func() time.Time { return now }
 		ch := chk
 		res := probetest.Drive(t, t.Context(), p, ch)
@@ -228,10 +228,10 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		probetest.FreezeNow(p, base)
 		ch := chk
-		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
+		_ = probetest.Drive(t, t.Context(), p, ch)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/web-0" {
 			t.Fatalf("evicted = %v, want [apps/web-0]", *evicted)
@@ -253,10 +253,10 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		evicted := captureGhostEphemeralEvictions(cs, nil)
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		chk := NewImageResilienceAuditorCheck(p)
 		probetest.FreezeNow(p, base)
 		ch := chk
-		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
+		_ = probetest.Drive(t, t.Context(), p, ch)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/optin-0" {
 			t.Fatalf("evicted = %v, want [apps/optin-0]", *evicted)
@@ -276,8 +276,8 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		evDry := captureGhostEphemeralEvictions(csDry, nil)
 		pDry := probetest.NewDeps(csDry, probetest.OpDyn())
 		probetest.FreezeNow(pDry, base)
-		chDry := NewImageResilienceAuditorCheck(pDry).(*imageResilienceAuditorCheck)
-		_ = probetest.Drive(t, t.Context(), chDry.Deps, chDry)
+		chDry := NewImageResilienceAuditorCheck(pDry)
+		_ = probetest.Drive(t, t.Context(), pDry, chDry)
 		heal.ConfigureDryRun(false, nil)
 		if len(*evDry) != 0 {
 			t.Fatalf("dry-run must suppress eviction, got %v", *evDry)
@@ -290,8 +290,8 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		evAudit := captureGhostEphemeralEvictions(csAudit, nil)
 		pAudit := probetest.NewDeps(csAudit, probetest.OpDyn())
 		probetest.FreezeNow(pAudit, base)
-		chAudit := NewImageResilienceAuditorCheck(pAudit).(*imageResilienceAuditorCheck)
-		_ = probetest.Drive(t, t.Context(), chAudit.Deps, chAudit)
+		chAudit := NewImageResilienceAuditorCheck(pAudit)
+		_ = probetest.Drive(t, t.Context(), pAudit, chAudit)
 		if len(*evAudit) != 0 {
 			t.Fatalf("self-heal=audit must suppress eviction, got %v", *evAudit)
 		}
@@ -307,8 +307,8 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		evMaint := captureGhostEphemeralEvictions(csMaint, nil)
 		pMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
 		probetest.FreezeNow(pMaint, base)
-		chMaint := NewImageResilienceAuditorCheck(pMaint).(*imageResilienceAuditorCheck)
-		_ = probetest.Drive(t, t.Context(), chMaint.Deps, chMaint)
+		chMaint := NewImageResilienceAuditorCheck(pMaint)
+		_ = probetest.Drive(t, t.Context(), pMaint, chMaint)
 		if len(*evMaint) != 0 {
 			t.Fatalf("maintenance lock must suppress eviction, got %v", *evMaint)
 		}
@@ -331,22 +331,22 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		})
 		pRec := probetest.NewDeps(csRec, probetest.OpDyn())
 		probetest.FreezeNow(pRec, base)
-		chRec := NewImageResilienceAuditorCheck(pRec).(*imageResilienceAuditorCheck)
+		chRec := NewImageResilienceAuditorCheck(pRec)
 
 		// Sweep 1: 429 -> refunded budget & breaker.
-		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
+		_ = probetest.Drive(t, t.Context(), pRec, chRec)
 		if len(*evRec) != 0 {
 			t.Fatalf("expected 0 evictions on 429, got %v", *evRec)
 		}
 		// Sweep 2 (+5m): refunded grants allow eviction!
 		probetest.FreezeNow(pRec, base.Add(5*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
+		_ = probetest.Drive(t, t.Context(), pRec, chRec)
 		if len(*evRec) != 1 {
 			t.Fatalf("expected 1 eviction after 429 refund, got %v", *evRec)
 		}
 		// Sweep 3 (+15m): 30m cooldown suppresses repeat eviction.
 		probetest.FreezeNow(pRec, base.Add(15*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
+		_ = probetest.Drive(t, t.Context(), pRec, chRec)
 		if len(*evRec) != 1 {
 			t.Fatalf("expected cooldown to suppress repeat eviction, got %v", *evRec)
 		}
@@ -367,7 +367,7 @@ func TestImageResilienceAuditor_R5cEventCap(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+	chk := NewImageResilienceAuditorCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})

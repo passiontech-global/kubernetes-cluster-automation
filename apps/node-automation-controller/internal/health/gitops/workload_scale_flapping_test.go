@@ -427,10 +427,10 @@ func TestScaleFlappingSTSSpecReplicas(t *testing.T) {
 	cs := fake.NewSimpleClientset(stsWithReplicas("apps", "db", 3))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewWorkloadScaleFlappingCheck(p).(*workloadScaleFlappingCheck)
+	chk := NewWorkloadScaleFlappingCheck(p)
 
 	// Baseline observation — the first census arms the tracker.
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("baseline sweep must pass: %+v", res)
 	}
 	// 3→1→3→1→3→1→3→1: seven desired-count moves, six direction
@@ -441,9 +441,9 @@ func TestScaleFlappingSTSSpecReplicas(t *testing.T) {
 			metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, chk)
 	}
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("six spec.replicas reversals must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_workload_scale_flapping",

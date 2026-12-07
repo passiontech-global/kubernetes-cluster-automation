@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/k8sname"
 )
 
@@ -108,6 +109,7 @@ func TestCountRecentEventsSkipsFutureTimestamp(t *testing.T) {
 // byte limits while the reason/action contract strings stay intact.
 func TestEmitWarningEventClipsNameAndNote(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	lbl := strings.Repeat("a", 60)
 	err := EmitWarningEvent(t.Context(), cs, WarningEvent{
@@ -117,6 +119,7 @@ func TestEmitWarningEventClipsNameAndNote(t *testing.T) {
 		Note:              strings.Repeat("x", 1200),
 		ReportingInstance: "cluster-health-probes",
 		Now:               now,
+		Regarding:         corev1.ObjectReference{Kind: "Service", Namespace: "apps", Name: "svc"},
 	})
 	if err != nil {
 		t.Fatalf("EmitWarningEvent: %v", err)
@@ -137,9 +140,12 @@ func TestEmitWarningEventClipsNameAndNote(t *testing.T) {
 	}
 	// Cutting a multi-byte rune must not leave invalid UTF-8 in Note.
 	cs2 := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs2)
 	err = EmitWarningEvent(t.Context(), cs2, WarningEvent{
 		Namespace: "apps", Name: "ev-utf8", Reason: "X",
-		Note: strings.Repeat("é", 600), Now: now,
+		Note:      strings.Repeat("é", 600),
+		Now:       now,
+		Regarding: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "p1"},
 	})
 	if err != nil {
 		t.Fatalf("EmitWarningEvent utf8: %v", err)
@@ -157,6 +163,7 @@ func TestEmitWarningEventClipsNameAndNote(t *testing.T) {
 // or '-' at the end of the shortened segment (DNS-1123).
 func TestEmitWarningEventClipKeepsTimestampSuffix(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	const suffix = ".1752890400"
 	// The '-' sits exactly at byte 242 (the 253-11 name budget), so a
@@ -165,6 +172,7 @@ func TestEmitWarningEventClipKeepsTimestampSuffix(t *testing.T) {
 	if err := EmitWarningEvent(t.Context(), cs, WarningEvent{
 		Namespace: "apps", Name: name, Reason: "TopologyZoneDeadlock",
 		Note: "long name", Now: now,
+		Regarding: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "p1"},
 	}); err != nil {
 		t.Fatalf("EmitWarningEvent: %v", err)
 	}
@@ -192,6 +200,7 @@ func TestEmitWarningEventClipKeepsTimestampSuffix(t *testing.T) {
 // keep that suffix too, with the same DNS-1123 separator trim.
 func TestEmitWarningEventClipKeepsHexNanoSuffix(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	suffix := fmt.Sprintf(".%x", now.UnixNano())
 	// The '-' sits exactly at the first cut byte of the shortened
@@ -202,6 +211,7 @@ func TestEmitWarningEventClipKeepsHexNanoSuffix(t *testing.T) {
 	if err := EmitWarningEvent(t.Context(), cs, WarningEvent{
 		Namespace: "apps", Name: name, Reason: "TopologyZoneDeadlock",
 		Note: "long name", Now: now,
+		Regarding: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "p1"},
 	}); err != nil {
 		t.Fatalf("EmitWarningEvent: %v", err)
 	}
@@ -304,6 +314,7 @@ func TestAgeSinceAndAgeAtLeast(t *testing.T) {
 
 func TestEmitWarningEvent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	now := time.Unix(1700000000, 0).UTC()
 	err := EmitWarningEvent(t.Context(), cs, WarningEvent{
 		Namespace:         "default",
@@ -380,8 +391,11 @@ func TestEmitWarningEvent(t *testing.T) {
 
 func TestEmitEventDefaultsEmptyName(t *testing.T) {
 	cs := fake.NewSimpleClientset()
+	testhelp.EmulateEventsV1Validation(cs)
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 
+	// Cluster-scoped Node Regarding normalizes Event.Namespace to "default"
+	// even if caller passed a non-default Namespace, preventing HTTP 422.
 	if err := EmitNormalEvent(t.Context(), cs, WarningEvent{
 		Namespace: "apps",
 		Reason:    "CiliumCTFlushAuthorized",
@@ -401,7 +415,7 @@ func TestEmitEventDefaultsEmptyName(t *testing.T) {
 		t.Fatalf("EmitWarningEvent empty Name: %v", err)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
@@ -415,5 +429,95 @@ func TestEmitEventDefaultsEmptyName(t *testing.T) {
 		if !k8sname.IsValidDNS1123Subdomain(ev.Name) {
 			t.Fatalf("generated Event name %q is not a valid DNS-1123 subdomain", ev.Name)
 		}
+	}
+
+	// Explicit Namespace on Kind=Namespace Regarding preserves the target NS
+	// by aligning Regarding.Namespace, while sanitizing uppercase/underscore Name.
+	if err := EmitWarningEvent(t.Context(), cs, WarningEvent{
+		Namespace: "node-ops",
+		Name:      "Foo_Bar_Event.1700000000",
+		Reason:    "ClusterPartitionFreeze",
+		Note:      "ns-scoped event",
+		Regarding: corev1.ObjectReference{APIVersion: "v1", Kind: "Namespace", Name: "node-ops"},
+		Now:       now,
+	}); err != nil {
+		t.Fatalf("EmitWarningEvent Namespace Regarding: %v", err)
+	}
+	nsEvs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(nsEvs.Items) != 1 {
+		t.Fatalf("expected 1 event in node-ops, got %v err=%v", nsEvs, err)
+	}
+	if nsEvs.Items[0].Regarding.Namespace != "node-ops" {
+		t.Fatalf("Regarding.Namespace = %q, want node-ops", nsEvs.Items[0].Regarding.Namespace)
+	}
+	if !k8sname.IsValidDNS1123Subdomain(nsEvs.Items[0].Name) {
+		t.Fatalf("sanitized name %q is invalid DNS-1123", nsEvs.Items[0].Name)
+	}
+}
+
+func TestCompactedEventCounters(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	win := 10 * time.Minute
+
+	if got := CompactedEventCount(nil); got != 0 {
+		t.Fatalf("CompactedEventCount(nil) = %d, want 0", got)
+	}
+	if got := EventCountInWindow(nil, win, now); got != 0 {
+		t.Fatalf("EventCountInWindow(nil) = %d, want 0", got)
+	}
+
+	// Legacy Event.Count inside window -> full count.
+	legacyIn := &corev1.Event{
+		Count:          7,
+		FirstTimestamp: metav1.NewTime(now.Add(-5 * time.Minute)),
+	}
+	if got := CompactedEventCount(legacyIn); got != 7 {
+		t.Fatalf("CompactedEventCount(legacyIn) = %d, want 7", got)
+	}
+	if got := EventCountInWindow(legacyIn, win, now); got != 7 {
+		t.Fatalf("EventCountInWindow(legacyIn) = %d, want 7", got)
+	}
+
+	// Legacy Event.Count older than window -> returns 1.
+	legacyOld := &corev1.Event{
+		Count:          50,
+		FirstTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+	}
+	if got := EventCountInWindow(legacyOld, win, now); got != 1 {
+		t.Fatalf("EventCountInWindow(legacyOld) = %d, want 1", got)
+	}
+
+	// events.k8s.io Series.Count inside window -> full Series.Count.
+	seriesIn := &corev1.Event{
+		Count:     1,
+		EventTime: metav1.NewMicroTime(now.Add(-4 * time.Minute)),
+		Series: &corev1.EventSeries{
+			Count:            9,
+			LastObservedTime: metav1.NewMicroTime(now.Add(-1 * time.Minute)),
+		},
+	}
+	if got := CompactedEventCount(seriesIn); got != 9 {
+		t.Fatalf("CompactedEventCount(seriesIn) = %d, want 9", got)
+	}
+	if got := EventCountInWindow(seriesIn, win, now); got != 9 {
+		t.Fatalf("EventCountInWindow(seriesIn) = %d, want 9", got)
+	}
+
+	// Series.Count with CreationTimestamp fallback inside window.
+	seriesFallback := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Minute))},
+		Series:     &corev1.EventSeries{Count: 4, LastObservedTime: metav1.NewMicroTime(now.Add(-30 * time.Second))},
+	}
+	if got := EventCountInWindow(seriesFallback, win, now); got != 4 {
+		t.Fatalf("EventCountInWindow(seriesFallback) = %d, want 4", got)
+	}
+
+	// Proportional proration across a 20m span when window is 10m.
+	prorated := &corev1.Event{
+		EventTime: metav1.NewMicroTime(now.Add(-20 * time.Minute)),
+		Series:    &corev1.EventSeries{Count: 10, LastObservedTime: metav1.NewMicroTime(now)},
+	}
+	if got := ProportionalEventCountInWindow(prorated, now, now, win); got != 5 {
+		t.Fatalf("ProportionalEventCountInWindow = %d, want 5", got)
 	}
 }

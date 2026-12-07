@@ -55,10 +55,42 @@ func stormDeps(t *testing.T, rate, p99 float64,
 	return d, nil
 }
 
+type writeStormTestHarness struct {
+	*apiserverWriteStormCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *writeStormTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newWriteStormTestHarness(d *probefw.Deps, heal bool) *writeStormTestHarness {
+	c := &apiserverWriteStormCheck{
+		Deps:      d,
+		reliefDue: true,
+		reliefCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameAPIServerWriteStorm,
+		},
+		healEnabled: heal,
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameAPIServerWriteStorm,
+		Gauge:           apiserverWriteStormGauge,
+		WhyPrefix:       "apiserver write storm: ",
+		JoinSep:         ", ",
+		EventCooldown:   writeStormEventCooldown,
+		EventMaxSweep:   20,
+		FirstSeenMinAge: writeStormMinAge,
+		Run:             c.run,
+	})
+	return &writeStormTestHarness{apiserverWriteStormCheck: c, mc: mc}
+}
+
 // stormCheck builds the check with heals armed — the fixture
 // maintenance verdict is permissive like every other heal test.
-func stormCheck(d *probefw.Deps, heal bool) *apiserverWriteStormCheck {
-	return &apiserverWriteStormCheck{Deps: d, reliefDue: true, healEnabled: heal}
+func stormCheck(d *probefw.Deps, heal bool) *writeStormTestHarness {
+	return newWriteStormTestHarness(d, heal)
 }
 
 // fluxKS builds a Ready Kustomization in the given namespace.
@@ -389,7 +421,7 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 	d.Dyn = dyn
 	probetest.FreezeNow(d, now)
 	ch := stormCheck(d, true)
-	ch.seen.Seed("storm", now.Add(-writeStormMinAge-time.Minute))
+	ch.mc.FirstSeen().Seed("storm", now.Add(-writeStormMinAge-time.Minute))
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerWriteStorm: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
@@ -439,7 +471,7 @@ func TestWriteStormReliefScanHeavyCadenceStartupStagger(t *testing.T) {
 	d.Dyn = dyn
 	probetest.FreezeNow(d, base)
 
-	ch := NewAPIServerWriteStormCheck(d).(*apiserverWriteStormCheck)
+	ch := newWriteStormTestHarness(d, true)
 	// WithSweepStagger (production intervals >=5m): skips startup AllUnstructured relief scan until cadence is due.
 	sctxStagger := probefw.WithSweepStagger(probetest.SweepCtx(t.Context(), ch.Deps))
 	if res := ch.Run(sctxStagger); !res.Pass {
@@ -481,7 +513,7 @@ func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		Value:  25,
 	}})
 	ch := stormCheck(d, false)
-	ch.seen.Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+	ch.mc.FirstSeen().Seed("storm", base.Add(-writeStormMinAge-time.Minute))
 	probetest.FreezeNow(d, base)
 	if res := probetest.Drive(t, t.Context(), d, ch); res.Pass {
 		t.Fatalf("expected write storm FAIL, got %+v", res)

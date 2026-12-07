@@ -38,6 +38,7 @@ type walFinding struct {
 // through.
 type walGuardSweep struct {
 	p           *postgresWALArchiveGuardCheck
+	sc          *probefw.SweepContext
 	log         logr.Logger
 	now         time.Time
 	rep         *probefw.SweepReport
@@ -45,6 +46,7 @@ type walGuardSweep struct {
 	xidRep      probefw.SweepReport
 	idleTxRep   probefw.SweepReport
 	findings    map[string]walFinding
+	promKeys    map[string]bool   // findings keys emitted from Prometheus this sweep
 	pgPVCs      map[string]string // "ns/pvc" -> owning operator cluster
 	podCluster  map[string]string // "ns/pod" -> owning operator cluster
 	clusterRefs map[string]corev1.ObjectReference
@@ -62,14 +64,15 @@ type walGuardSweep struct {
 	cnpgForbidden      bool
 }
 
-func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
-	now time.Time, rep *probefw.SweepReport) *walGuardSweep {
+func newWALGuardSweep(p *postgresWALArchiveGuardCheck, sc *probefw.SweepContext) *walGuardSweep {
 	return &walGuardSweep{
 		p:           p,
-		log:         log,
-		now:         now,
-		rep:         rep,
+		sc:          sc,
+		log:         sc.Log,
+		now:         sc.Now,
+		rep:         &sc.Report,
 		findings:    map[string]walFinding{},
+		promKeys:    map[string]bool{},
 		pgPVCs:      map[string]string{},
 		podCluster:  map[string]string{},
 		clusterRefs: map[string]corev1.ObjectReference{},
@@ -79,10 +82,51 @@ func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
 // emit records one unhealthy tuple, deduped on "ns/cluster/reason";
 // an empty cluster reads "-" so the gauge label set stays stable.
 func (s *walGuardSweep) emit(ns, cluster, reason string) {
+	s.emitSource(ns, cluster, reason, false)
+}
+
+func (s *walGuardSweep) emitProm(ns, cluster, reason string) {
+	s.emitSource(ns, cluster, reason, true)
+}
+
+func (s *walGuardSweep) emitSource(ns, cluster, reason string, fromProm bool) {
 	if cluster == "" {
 		cluster = "-"
 	}
-	s.findings[ns+"/"+cluster+"/"+reason] = walFinding{ns, cluster, reason}
+	k := ns + "/" + cluster + "/" + reason
+	s.findings[k] = walFinding{ns, cluster, reason}
+	if fromProm {
+		s.promKeys[k] = true
+	}
+}
+
+func (s *walGuardSweep) clusterLive(ns, cluster string) bool {
+	if ns == "" || ns == "-" {
+		return len(s.clusterRefs) > 0 || len(s.podCluster) > 0
+	}
+	if cluster != "" && cluster != "-" {
+		if _, ok := s.clusterRefs[ns+"/"+cluster]; ok {
+			return true
+		}
+		for podKey, cl := range s.podCluster {
+			if cl == cluster && strings.HasPrefix(podKey, ns+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	prefix := ns + "/"
+	for k := range s.clusterRefs {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for podKey := range s.podCluster {
+		if strings.HasPrefix(podKey, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanCRConditions runs front (a): the operator's own
@@ -235,21 +279,16 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 			{Name: "idle_tx", Query: idleTxQuery, Optional: true},
 		},
 	})
-	if sw.Skipped() {
+	if sw.Skipped() || sw.Err != nil {
+		degraded := sw.Degraded()
 		s.log.Info("WARN: postgres prom sweep skipped — evidence incomplete",
-			"circuitOpen", sw.CircuitOpen, "unconfigured", sw.Unconfigured, "error", sw.Err)
-		s.promSlotDegraded = true
-		s.promVolumeDegraded = true
-		s.promXIDDegraded = true
-		s.promIdleTxDegraded = true
-		return
-	}
-	if sw.Err != nil {
-		s.log.Info("WARN: postgres prom endpoint failed — evidence incomplete", "error", sw.Err)
-		s.promSlotDegraded = true
-		s.promVolumeDegraded = true
-		s.promXIDDegraded = true
-		s.promIdleTxDegraded = true
+			"circuitOpen", sw.CircuitOpen, "unconfigured", sw.Unconfigured, "degraded", degraded, "error", sw.Err)
+		if degraded {
+			s.promSlotDegraded = true
+			s.promVolumeDegraded = true
+			s.promXIDDegraded = true
+			s.promIdleTxDegraded = true
+		}
 		return
 	}
 
@@ -274,7 +313,7 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				"replication_slots") ||
 				series.Label("slot_name", "slot") != "" {
 				ns := series.Namespace()
-				s.emit(ns,
+				s.emitProm(ns,
 					resolvePromPostgresCluster(ns, series, s.podCluster),
 					"inactive_slot")
 				// The `and`-joined active-flag spelling returns the
@@ -285,7 +324,7 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				continue
 			}
 			ns := series.Namespace()
-			s.emit(ns,
+			s.emitProm(ns,
 				resolvePromPostgresCluster(ns, series, s.podCluster),
 				"archiver_failing")
 		}
@@ -391,14 +430,14 @@ func (s *walGuardSweep) processPromXIDWraparound(ctx context.Context, res probef
 			eventNS = "kube-system"
 		}
 		cdKey := "pgxid." + t.ns + "." + t.cluster + "." + t.db + "." + severity
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
-			Namespace:         eventNS,
-			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
-			Reason:            pgXIDEventReason,
-			Note:              fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
-			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
-			Now:               s.now,
-		})
+		if s.sc.Events != nil {
+			s.sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: eventNS,
+				Regarding: s.regardingForPostgres(t.ns, t.cluster),
+				Reason:    pgXIDEventReason,
+				Note:      fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
+			})
+		}
 	}
 }
 
@@ -436,14 +475,14 @@ func (s *walGuardSweep) processPromIdleInTransaction(ctx context.Context, res pr
 			eventNS = "kube-system"
 		}
 		cdKey := "pgidletx." + t.ns + "." + t.cluster + "." + t.db
-		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, k8sevents.WarningEvent{
-			Namespace:         eventNS,
-			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
-			Reason:            pgIdleInTxEventReason,
-			Note:              fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
-			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
-			Now:               s.now,
-		})
+		if s.sc.Events != nil {
+			s.sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: eventNS,
+				Regarding: s.regardingForPostgres(t.ns, t.cluster),
+				Reason:    pgIdleInTxEventReason,
+				Note:      fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
+			})
+		}
 	}
 }
 
@@ -531,7 +570,7 @@ func (s *walGuardSweep) processPromVolumePressure(ctx context.Context, volRes pr
 		// the gauge series are per operator cluster, and the
 		// claim name is an implementation detail of the
 		// operator's volume layout.
-		s.emit(h.ns, h.cluster, "wal_volume_pressure")
+		s.emitProm(h.ns, h.cluster, "wal_volume_pressure")
 	}
 }
 

@@ -30,7 +30,7 @@ func TestApplyDefaults(t *testing.T) {
 	if cfg.CallTimeout != defaultCallTimeout {
 		t.Fatalf("CallTimeout=%v want %v", cfg.CallTimeout, defaultCallTimeout)
 	}
-	if cfg.CmdRunner == nil || cfg.StartTempEtcd == nil || cfg.SleepFn == nil {
+	if cfg.CmdRunner == nil || cfg.OfflineCompactFn == nil || cfg.SleepFn == nil {
 		t.Fatal("nil seam left unwired")
 	}
 	// The default CmdRunner must be a real exec: a bogus binary
@@ -47,8 +47,8 @@ func TestApplyDefaults(t *testing.T) {
 		CmdRunner: func(context.Context, string, ...string) ([]byte, error) {
 			return []byte("ok"), nil
 		},
-		StartTempEtcd: func(context.Context, string, []string, string) (TempEtcd, error) {
-			return nil, errors.New("unused")
+		OfflineCompactFn: func(context.Context, string) error {
+			return errors.New("unused")
 		},
 		SleepFn: func(time.Duration) {},
 	}

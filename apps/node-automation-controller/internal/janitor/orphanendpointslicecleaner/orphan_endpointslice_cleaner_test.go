@@ -1246,6 +1246,35 @@ func TestOrphanEndpointSliceGhostEndpoints(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "M19_skips_third_party_managed_by_EndpointSlices_like_Liqo",
+			run: func(t *testing.T) {
+				liqoSlice := oescSlice("apps", "liqo-slice", "web", 30*time.Minute)
+				liqoSlice.Labels[discoveryv1.LabelManagedBy] = "liqo.io/endpointslicemirroring"
+				liqoSlice.Endpoints = []discoveryv1.Endpoint{
+					oescPodEndpoint("10.0.0.99", "apps", "remote-pod", "uid-remote"),
+				}
+				cs := fake.NewSimpleClientset(
+					oescService("default", "kubernetes"),
+					oescService("apps", "web"),
+					oescPod("kube-system", "coredns", "uid-coredns"),
+					liqoSlice,
+				)
+				c := oescCleaner(cs)
+				for range 3 {
+					if err := c.run(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := cs.DiscoveryV1().EndpointSlices("apps").Get(ctx, "liqo-slice", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got.Endpoints) != 1 {
+					t.Fatalf("M19: third-party managed-by slice mutated: %+v", got.Endpoints)
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {

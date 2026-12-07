@@ -65,7 +65,11 @@ var cnpgDBBackupAudit = dbBackupAudit{
 		suspend, _ := k8smeta.NestedBool(sb.Object, "spec", "suspend")
 		return ns, cluster, suspend
 	},
-	reasons:      cnpgBackupReasons,
+	reasons: cnpgBackupReasons,
+	infrequent: func(sb *unstructured.Unstructured) bool {
+		cron, _ := k8smeta.NestedString(sb.Object, "spec", "schedule")
+		return cronRunsWeeklyOrMonthly(cron)
+	},
 	hasGood:      cnpgHasCompleted,
 	unhealthyMsg: "cnpg cluster backup unhealthy",
 }
@@ -115,10 +119,12 @@ func cnpgBackupReasons(backups []*unstructured.Unstructured,
 		reasons = append(reasons, "failed")
 	}
 
-	// stuck — ANY backup wedged in running past 6h.
+	// stuck — ANY backup wedged in an active/non-terminal phase past 6h.
 	for _, b := range sorted {
 		phase, _ := k8smeta.NestedString(b.Object, "status", "phase")
-		if phase != "running" {
+		switch phase {
+		case "running", "pending", "started", "finalizing":
+		default:
 			continue
 		}
 		if now.Sub(cnpgBackupStart(b)) > cnpgBackupStuckMaxAge {

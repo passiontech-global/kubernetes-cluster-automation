@@ -51,12 +51,8 @@ func (l *Link) NewSession(ctx context.Context, log *slog.Logger, timeout time.Du
 		return sess, BoundOpCtx(ctx, log, dc, timeout), nil
 	}
 
-	sessCtx := ctx
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		sessCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
+	sessCtx, cancel := context.WithTimeout(ctx, effectiveTimeout(timeout))
+	defer cancel()
 	type sessResult struct {
 		sess *ssh.Session
 		err  error
@@ -156,9 +152,9 @@ func (l *Link) CombinedOutputCapped(ctx context.Context, log *slog.Logger,
 	defer func() { _ = sess.Close() }()
 
 	runCtx := ctx
-	if l.JumpShared && timeout > 0 {
+	if l.JumpShared {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		runCtx, cancel = context.WithTimeout(ctx, effectiveTimeout(timeout))
 		defer cancel()
 	}
 	out := cappedOut{max: maxBytes}

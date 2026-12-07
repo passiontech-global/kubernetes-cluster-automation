@@ -142,13 +142,13 @@ func downscaledDeployment(ns, name string, tplLabels map[string]string) *appsv1.
 // persistence window requires — and returns the final Result.
 func driveRouteCheck(t *testing.T, p *probefw.Deps, base time.Time) probefw.Result {
 	t.Helper()
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 	probetest.FreezeNow(p, base)
-	r0 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	r0 := probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(5*time.Minute))
-	r1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	r1 := probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(gatewayRouteUnhealthyMinAge+time.Minute))
-	r2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	r2 := probetest.Drive(t, t.Context(), p, chk)
 	if !r0.Pass || !r1.Pass {
 		t.Fatalf("signature must not flag inside the persistence window: r0=%+v r1=%+v", r0, r1)
 	}
@@ -297,16 +297,16 @@ func TestGatewayRouteHealthZeroEndpointsGaugeAt5m(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ClusterIPService("apps", "web-svc", map[string]string{"app": "x"}))
 	p := probetest.NewDeps(cs, probetest.OpDyn(route))
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 
 	probetest.FreezeNow(p, base)
-	if r := probetest.Drive(t, t.Context(), chk.Deps, chk); !r.Pass {
+	if r := probetest.Drive(t, t.Context(), p, chk); !r.Pass {
 		t.Fatalf("fresh zero-endpoints must not flag: %+v", r)
 	}
 	// Inside the 10m unhealthy window but PAST the 5m zero window —
 	// the dedicated gauge is live while the check still passes.
 	probetest.FreezeNow(p, base.Add(gatewayRouteZeroEndpointsMinAge+time.Minute))
-	r := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	r := probetest.Drive(t, t.Context(), p, chk)
 	if !r.Pass {
 		t.Fatalf("zero gauge must not fail the check before 10m: %+v", r)
 	}
@@ -318,7 +318,7 @@ func TestGatewayRouteHealthZeroEndpointsGaugeAt5m(t *testing.T) {
 	}
 	// Past 10m the unhealthy reason lands too.
 	probetest.FreezeNow(p, base.Add(gatewayRouteUnhealthyMinAge+time.Minute))
-	if r := probetest.Drive(t, t.Context(), chk.Deps, chk); r.Pass {
+	if r := probetest.Drive(t, t.Context(), p, chk); r.Pass {
 		t.Fatal("persisted zero-endpoints did not fail at 10m")
 	}
 	// Endpoints appear — both gauges must drain on the next sweep.
@@ -327,7 +327,7 @@ func TestGatewayRouteHealthZeroEndpointsGaugeAt5m(t *testing.T) {
 		t.Fatal(err)
 	}
 	probetest.FreezeNow(p, base.Add(2*gatewayRouteUnhealthyMinAge+time.Minute))
-	if r := probetest.Drive(t, t.Context(), chk.Deps, chk); !r.Pass {
+	if r := probetest.Drive(t, t.Context(), p, chk); !r.Pass {
 		t.Fatalf("healed backend must pass: %+v", r)
 	}
 	if m := probetest.FindMetric(t, "node_automation_gateway_route_zero_endpoints",
@@ -558,11 +558,11 @@ func TestGatewayRouteHealthResolvedClearsGauge(t *testing.T) {
 	setRouteParents(route, routeCond("Accepted", "False"))
 	dyn := probetest.OpDyn(route)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 	probetest.FreezeNow(p, base)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(gatewayRouteUnhealthyMinAge+time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted Accepted=False did not fail")
 	}
 	// The controller re-accepts the route — next sweep must heal.
@@ -572,7 +572,7 @@ func TestGatewayRouteHealthResolvedClearsGauge(t *testing.T) {
 		t.Fatal(err)
 	}
 	probetest.FreezeNow(p, base.Add(2*gatewayRouteUnhealthyMinAge+time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("healed route must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_gateway_route_unhealthy",
@@ -800,14 +800,14 @@ func TestGatewayAuditMissingClassAndConditions(t *testing.T) {
 				testutil.CleanupMetric(t, gatewayRouteUnhealthyGauge, tc.wantKind, tc.wantNS, tc.wantObjName, tc.wantReason)
 			}
 			p := probetest.NewDeps(fake.NewSimpleClientset(), gwOpDyn(t, tc.objs...))
-			chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+			chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 			chk := chkPGatewayRouteHealthCheck
 			var res probefw.Result
 			if tc.driveThreeStep {
 				res = driveRouteCheck(t, p, now)
 			} else {
 				probetest.FreezeNow(p, now)
-				res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+				res = probetest.Drive(t, t.Context(), p, chk)
 			}
 			if res.Pass != tc.wantPass {
 				t.Fatalf("Pass = %v (Why=%q), want %v", res.Pass, res.Why, tc.wantPass)
@@ -831,11 +831,11 @@ func TestGatewayAuditMissingClassAndConditions(t *testing.T) {
 		gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 		dyn := gwOpDyn(t, gc, gw)
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+		chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 		chk := chkPGatewayRouteHealthCheck
 		probetest.FreezeNow(p, now)
 
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("expected initial Programmed=False to fail")
 		}
 		_ = unstructured.SetNestedSlice(gw.Object, []any{
@@ -846,7 +846,7 @@ func TestGatewayAuditMissingClassAndConditions(t *testing.T) {
 			t.Fatal(err)
 		}
 		probetest.FreezeNow(p, now.Add(time.Minute))
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("healed gateway must pass: %+v", res)
 		}
 		if m := probetest.FindMetric(t, "node_automation_gateway_route_unhealthy", map[string]string{
@@ -1154,11 +1154,11 @@ func TestGatewayCRDAbsentAnd403AutoSkip(t *testing.T) {
 			}
 
 			p := probetest.NewDeps(cs, dyn)
-			chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+			chk := NewGatewayRouteHealthCheck(p)
 			probetest.FreezeNow(p, now)
 			beforeErr := probetest.CounterSnapshot(t, p.Name)
 
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if !res.Pass || res.Infra != nil {
 				t.Fatalf("expected clean auto-skip Pass=true Infra=nil, got %+v", res)
 			}
@@ -1209,7 +1209,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 	cases := []struct {
 		name              string
 		configureBudget   bool
-		setup             func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod)
+		setup             func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod)
 		wantEvicted       bool
 		wantHealDelta     float64
 		wantErrDelta      float64
@@ -1218,7 +1218,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 	}{
 		{
 			name: "bounces_cilium_operator_pod_on_programmed_false",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1230,7 +1230,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
@@ -1240,7 +1240,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 		},
 		{
 			name: "bounces_per_gateway_labeled_pod",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("envoy", "custom.example/gw", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "envoy", now.Add(-30*time.Minute),
@@ -1252,7 +1252,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
@@ -1262,7 +1262,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 		},
 		{
 			name: "suppressed_when_programmed_false_reason_is_address_not_assigned",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1274,14 +1274,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
 		},
 		{
 			name: "suppressed_when_accepted_false",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1293,14 +1293,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
 		},
 		{
 			name: "suppressed_when_gateway_class_missing",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "missing", now.Add(-30*time.Minute),
@@ -1312,14 +1312,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
 		},
 		{
 			name: "suppressed_when_attached_route_has_zero_endpoints",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				r := routeFixture("HTTPRoute", "apps", "bad-route")
 				_ = unstructured.SetNestedSlice(r.Object, []any{map[string]any{"name": "gw-stuck"}}, "spec", "parentRefs")
 				setRouteBackends(r, map[string]any{"name": "web-svc", "port": int64(80)})
@@ -1334,14 +1334,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, gc, gw, r)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
 		},
 		{
 			name: "suppressed_when_pod_young_node_notready_or_unowned",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1356,14 +1356,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, youngPod
 			},
 		},
 		{
 			name: "suppressed_on_cooldown_and_maintenance_hold",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1381,14 +1381,14 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				testutil.EmulateEviction(cs)
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw, plan)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
 		},
 		{
 			name: "unverifiable_maintenance_incerrors_and_skips",
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1403,7 +1403,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 					return true, nil, errors.New("autopilot api unavailable")
 				})
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
@@ -1412,7 +1412,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 		{
 			name:            "pdb_429_refusal_refunds_budget_and_skips_cooldown",
 			configureBudget: true,
-			setup: func(t *testing.T) (*probefw.Deps, *gatewayRouteHealthCheck, *fake.Clientset, *corev1.Pod) {
+			setup: func(t *testing.T) (*probefw.Deps, probefw.Check, *fake.Clientset, *corev1.Pod) {
 				csObjs, dynObjs := healthyRouteAndBackend()
 				gc := gatewayClassFixture("cilium", "io.cilium/gateway-controller", gwCondAt("Accepted", "True", "", now.Add(-30*time.Minute)))
 				gw := gatewayFixture("apps", "gw-stuck", "cilium", now.Add(-30*time.Minute),
@@ -1429,7 +1429,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				})
 				dyn := gwOpDyn(t, append(dynObjs, gc, gw)...)
 				p := probetest.NewDeps(cs, dyn)
-				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+				chkPGatewayRouteHealthCheck := NewGatewayRouteHealthCheck(p)
 				probetest.FreezeNow(p, now)
 				return p, chkPGatewayRouteHealthCheck, cs, ctrlPod
 			},
@@ -1453,7 +1453,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 			errBefore := probetest.CounterSnapshot(t, p.Name)
 			healBefore := promtestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameGatewayRouteHealth))
 
-			_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+			_ = probetest.Drive(t, t.Context(), p, chk)
 
 			probetest.AssertCounterDelta(t, p.Name, errBefore, tc.wantErrDelta)
 			healDelta := promtestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameGatewayRouteHealth)) - healBefore
@@ -1468,7 +1468,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				t.Fatalf("expected controller pod %s/%s to survive, got err=%v", targetPod.Namespace, targetPod.Name, podErr)
 			}
 			ck := probefw.SelfHealKey(CheckNameGatewayRouteHealth, "gw-controller/"+kube.PodControllerKey(targetPod))
-			_, stamped := chk.Heals.Last(ck)
+			_, stamped := p.Heals.Last(ck)
 			if stamped != tc.wantCooldownStamp {
 				t.Fatalf("Heals.Last(%q) = %v, want %v", ck, stamped, tc.wantCooldownStamp)
 			}
@@ -1481,7 +1481,7 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 					t.Fatal(err)
 				}
 				probetest.FreezeNow(p, now.Add(10*time.Minute))
-				_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+				_ = probetest.Drive(t, t.Context(), p, chk)
 				if _, err := cs.CoreV1().Pods(recreated.Namespace).Get(t.Context(), recreated.Name, metav1.GetOptions{}); err != nil {
 					t.Fatalf("cooldown failed to suppress second eviction: %v", err)
 				}
@@ -1513,7 +1513,13 @@ func TestGatewayRouteHealthB15HTTPRoute403CarriesGaugeAndFirstSeen(t *testing.T)
 	})
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	st := &gatewayRouteHealthCheck{Deps: p}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameGatewayRouteHealth,
+		Gauge:     gatewayRouteUnhealthyGauge,
+		WhyPrefix: "gateway routes unhealthy >=" + gatewayRouteUnhealthyMinAge.String() + ": ",
+		Run:       st.run,
+	})
 
 	// Sweep 1 (seed) & Sweep 2 (+11m -> emits unhealthy gauge).
 	probetest.FreezeNow(p, now)
@@ -1534,7 +1540,7 @@ func TestGatewayRouteHealthB15HTTPRoute403CarriesGaugeAndFirstSeen(t *testing.T)
 	if v := promtestutil.ToFloat64(gatewayRouteUnhealthyGauge.WithLabelValues("HTTPRoute", "apps", "bad-route", routeReasonAcceptedFalse)); v != 1 {
 		t.Fatalf("expected carried HTTPRoute unhealthy gauge=1 on 403, got %v", v)
 	}
-	if !slices.Contains(probetest.LedgerKeys(&chk.since), "HTTPRoute/apps/bad-route/"+routeReasonAcceptedFalse) {
+	if !slices.Contains(probetest.LedgerKeys(&st.since), "HTTPRoute/apps/bad-route/"+routeReasonAcceptedFalse) {
 		t.Fatalf("403 on HTTPRoute must preserve HTTPRoute key in since ledger")
 	}
 }

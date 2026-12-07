@@ -12,6 +12,7 @@ func TestLastOctet(t *testing.T) {
 		{"10.0.0.042", "042"}, // literal trailing quad — no int normalize
 		{"nodots", "nodots"},  // no dot → the input itself
 		{"10.0.0.", ""},       // trailing dot → empty quad
+		{"2001:db8::1", ""},   // IPv6 has no trailing IPv4 octet
 		{"", ""},
 	} {
 		if got := LastOctet(tc.in); got != tc.want {

@@ -20,6 +20,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -105,7 +106,7 @@ func TestK8sUpgradeGangGuardDetectionAndPruning(t *testing.T) {
 	cs := fake.NewSimpleClientset(podGit, depGit)
 	dyn := testutil.NewFakeDyn(gangListKinds(), pgStuck, kwStuck, kwYoung)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -150,7 +151,7 @@ func TestK8sUpgradeGangGuardCRDAbsentAnd403Skip(t *testing.T) {
 	// Default OpDyn has no PodGroup / Kueue Workload registered -> must skip cleanly without panic/error.
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass when PodGroup/Workload CRDs absent, got %+v", res)
 	}
@@ -168,7 +169,7 @@ func TestK8sUpgradeGangGuardCRDAbsentAnd403Skip(t *testing.T) {
 		}}
 	})
 	p2 := probetest.NewDeps(cs, dyn)
-	chk2 := NewK8sUpgradeGangGuardCheck(p2).(*k8sUpgradeGangGuardCheck)
+	chk2 := NewK8sUpgradeGangGuardCheck(p2)
 	if res := probetest.Drive(t, t.Context(), p2, chk2); !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 404/403, got %+v", res)
 	}
@@ -194,7 +195,7 @@ func TestK8sUpgradeGangGuardPartialScanErrorCarriesActiveGauges(t *testing.T) {
 	dyn := testutil.NewFakeDyn(gangListKinds(), pgStuck)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p)
 
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
@@ -250,7 +251,7 @@ func TestK8sUpgradeGangGuardKueueV1Beta2PreferredAndV1Beta1Fallback(t *testing.T
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -278,7 +279,7 @@ func TestK8sUpgradeGangGuardKueueV1Beta2PreferredAndV1Beta1Fallback(t *testing.T
 	})
 	p2 := probetest.NewDeps(fake.NewSimpleClientset(), dyn2)
 	probetest.FreezeNow(p2, base)
-	chk2 := NewK8sUpgradeGangGuardCheck(p2).(*k8sUpgradeGangGuardCheck)
+	chk2 := NewK8sUpgradeGangGuardCheck(p2)
 	res2 := probetest.Drive(t, t.Context(), p2, chk2)
 	if res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected failure for stuck v1beta1 fallback Workload, got %+v", res2)
@@ -331,7 +332,7 @@ func TestK8sUpgradeGangGuardKueueQueuesAndCohortStarvation(t *testing.T) {
 	dyn := testutil.NewFakeDyn(gangListKinds(), cqInactive, cqStarved, lqDangling, lqOK)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p)
 
 	// Sweep 1 (T0): cq-inactive + lq-bad fire immediately; cq-starved arms firstSeen (needs >=30m).
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -377,7 +378,7 @@ func TestK8sUpgradeGangGuardKueueQueuesAndCohortStarvation(t *testing.T) {
 	})
 	p2 := probetest.NewDeps(fake.NewSimpleClientset(), dyn2)
 	probetest.FreezeNow(p2, base)
-	chk2 := NewK8sUpgradeGangGuardCheck(p2).(*k8sUpgradeGangGuardCheck)
+	chk2 := NewK8sUpgradeGangGuardCheck(p2)
 	res3 := probetest.Drive(t, t.Context(), p2, chk2)
 	if res3.Pass || !strings.Contains(res3.Why, "cq-v1b1") {
 		t.Fatalf("expected v1beta1 fallback ClusterQueue detection, got %+v", res3)
@@ -432,14 +433,14 @@ func TestK8sUpgradeGangGuardKueue403CarriesLedgersAndPreservesCohortFirstSeen(t 
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewK8sUpgradeGangGuardCheck(p).(*k8sUpgradeGangGuardCheck)
+	chk := NewK8sUpgradeGangGuardCheck(p).(*probefw.ManagedCheck)
 
 	// Sweep 1 (T0): emit cq-inactive + lq-bad and arm kueue-cohort/cq-starving firstSeen.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass || res1.Infra != nil {
 		t.Fatalf("expected FAIL on Sweep 1, got %+v", res1)
 	}
-	if _, ok := chk.firstSeen.Seen("kueue-cohort/cq-starving", base); !ok {
+	if _, ok := chk.FirstSeen().Seen("kueue-cohort/cq-starving", base); !ok {
 		t.Fatal("expected kueue-cohort/cq-starving firstSeen entry to be armed")
 	}
 
@@ -460,7 +461,7 @@ func TestK8sUpgradeGangGuardKueue403CarriesLedgersAndPreservesCohortFirstSeen(t 
 			t.Fatalf("expected carried gauge=1 for %+v on 403, got %v", want, m)
 		}
 	}
-	if _, ok := chk.firstSeen.Seen("kueue-cohort/cq-starving", base.Add(15*time.Minute)); !ok {
+	if _, ok := chk.FirstSeen().Seen("kueue-cohort/cq-starving", base.Add(15*time.Minute)); !ok {
 		t.Fatal("403 on ClusterQueue must preserve kueue-cohort/ firstSeen entry")
 	}
 

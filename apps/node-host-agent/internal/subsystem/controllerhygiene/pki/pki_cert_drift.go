@@ -38,20 +38,19 @@ import (
 // saPubHashHelp is the identical sentence hostmetrics carries in
 // its desc: the textfile collector rejects a family whose HELP
 // lines disagree across .prom files, so keep them in lockstep.
+// SAPubHashHelp / FrontProxyCAHashHelp match the canonical # HELP strings in
+// hostmetrics/domains.go: the node_exporter textfile collector rejects a
+// family whose HELP lines disagree across .prom files.
 const (
 	SAPubMetric   = "node_k0s_sa_pub_fingerprint_hash"
 	SAPubPromFile = "node-agent-sa-pub-fp.prom"
-	saPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount " +
-		"token signer public key (sa.pub) — a differing hash across " +
-		"control-plane nodes is signer key skew (TokenRequest 401s)."
+	SAPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."
 
 	FrontProxyCAMetric    = "node_k0s_front_proxy_ca_fingerprint_hash"
 	FrontProxyChainMetric = "node_k0s_front_proxy_client_chain_invalid"
 	FrontProxyPromFile    = "node-agent-front-proxy-fp.prom"
-	frontProxyCAHashHelp  = "SHA-256 fingerprint of the k0s front-proxy " +
-		"CA certificate (front-proxy-ca.crt) — a differing hash across " +
-		"control-plane nodes indicates aggregation CA skew."
-	frontProxyChainHelp = "1 when local front-proxy-client.crt fails cryptographic " +
+	FrontProxyCAHashHelp  = "SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."
+	frontProxyChainHelp   = "1 when local front-proxy-client.crt fails cryptographic " +
 		"x509 ClientAuth verification against front-proxy-ca.crt, 0 when valid."
 )
 
@@ -68,9 +67,9 @@ func (c *DriftCheck) emitSAPubFingerprint() {
 	// not a different key.
 	sum, err := procfs.Sha256Cached(&c.pkiHashes, filepath.Join(c.d.Cfg.K0sDir, "pki", "sa.pub"))
 	if err != nil {
-		p.Header(SAPubMetric, saPubHashHelp)
+		p.Header(SAPubMetric, SAPubHashHelp)
 	} else {
-		p.GaugeLabels(SAPubMetric, saPubHashHelp,
+		p.GaugeLabels(SAPubMetric, SAPubHashHelp,
 			fmt.Sprintf("sha256=%q", sum), 1)
 	}
 	c.d.WriteTextfileProm(SAPubPromFile, p.String())
@@ -87,9 +86,9 @@ func (c *DriftCheck) emitFrontProxyTrustAndFingerprint() {
 	clientPath := filepath.Join(c.d.Cfg.K0sDir, "pki", "front-proxy-client.crt")
 
 	if sum, err := procfs.Sha256Cached(&c.pkiHashes, caPath); err != nil {
-		p.Header(FrontProxyCAMetric, frontProxyCAHashHelp)
+		p.Header(FrontProxyCAMetric, FrontProxyCAHashHelp)
 	} else {
-		p.GaugeLabels(FrontProxyCAMetric, frontProxyCAHashHelp,
+		p.GaugeLabels(FrontProxyCAMetric, FrontProxyCAHashHelp,
 			fmt.Sprintf("sha256=%q", sum), 1)
 	}
 
@@ -210,9 +209,9 @@ func (c *DriftCheck) skipPort2379Pair(pair cdeps.PKIDriftPair) bool {
 	if !strings.HasSuffix(pair.Addr, ":2379") {
 		return false
 	}
-	etcdPID := c.d.Proc.FindByCommInCgroup("etcd", cdeps.K0sControllerCgroupSubstr)
-	kineStandalonePID := c.d.Proc.FindByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr)
-	kineEmbeddedPID := c.d.Proc.FindByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
+	etcdPID := c.d.FindProcByCommInCgroup("etcd", cdeps.K0sControllerCgroupSubstr)
+	kineStandalonePID := c.d.FindProcByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr)
+	kineEmbeddedPID := c.d.FindProcByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
 	if pair.Unit == cdeps.KineServiceCgroupSubstr {
 		return etcdPID != 0 && kineStandalonePID == 0
 	}

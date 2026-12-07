@@ -32,7 +32,13 @@ func seedRBDDevice(t *testing.T, e *env, id, devMajMin, imageName, pool string, 
 		t.Fatal(err)
 	}
 	if devMajMin != "" {
-		wdepstest.WriteFile(t, filepath.Join(devDir, "dev"), devMajMin+"\n")
+		if maj, min, ok := strings.Cut(devMajMin, ":"); ok {
+			// Real Linux sysfs exposes /sys/bus/rbd/devices/<id>/{major,minor}
+			// and /sys/block/rbd<id>/dev (no "dev" file under /sys/bus/rbd/devices/<id>).
+			wdepstest.WriteFile(t, filepath.Join(devDir, "major"), maj+"\n")
+			wdepstest.WriteFile(t, filepath.Join(devDir, "minor"), min+"\n")
+			wdepstest.WriteFile(t, filepath.Join(e.Cfg.Wave3.SysBlockDir, "rbd"+id, "dev"), devMajMin+"\n")
+		}
 	}
 	if imageName != "" {
 		wdepstest.WriteFile(t, filepath.Join(devDir, "name"), imageName+"\n")

@@ -16,27 +16,20 @@
 package apiserver
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // apiserverRelistStormCheck is the relist-storm detector + relief
@@ -44,17 +37,6 @@ import (
 type apiserverRelistStormCheck struct {
 	*probefw.Deps
 
-	// seen tracks the storm signature's first-seen sweep — the
-	// persistence window; pruned on recovery so a later storm
-	// re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — storm pairs that stop
-	// breaching get DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
-	// eventHealed is the in-RAM half of the Event dedupe cooldown —
-	// a storm emits ONE cluster event per window, not one per sweep.
-	eventHealed state.CooldownSet
 	// restoreDue/suspended gate restoreSuspendedCronJobs: without
 	// them every non-storm sweep would LIST every CronJob
 	// cluster-wide just to discover nothing is stamped. restoreDue
@@ -67,7 +49,17 @@ type apiserverRelistStormCheck struct {
 
 // NewAPIServerRelistStormCheck builds the apiserver-relist-storm-breaker check.
 func NewAPIServerRelistStormCheck(d *probefw.Deps) probefw.Check {
-	return &apiserverRelistStormCheck{Deps: d, restoreDue: true}
+	c := &apiserverRelistStormCheck{Deps: d, restoreDue: true}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameAPIServerRelistStorm,
+		Gauge:           apiserverRelistStormGauge,
+		WhyPrefix:       "apiserver relist storm: ",
+		JoinSep:         ", ",
+		EventCooldown:   relistStormEventCooldown,
+		EventMaxSweep:   20,
+		FirstSeenMinAge: relistStormMinAge,
+		Run:             c.run,
+	})
 }
 
 const (
@@ -113,139 +105,39 @@ const (
 		`(rate(apiserver_request_total{verb="LIST",scope="cluster"}[5m])))`
 )
 
-// Run evaluates the relist-storm signature: watcher churn above
+// run evaluates the relist-storm signature: watcher churn above
 // relistStormWatcherRate AND LIST p99 above
 // relistStormListP99Seconds, persisted relistStormMinAge. Past the
 // window it emits the offender gauge, fires one deduped Event, and
 // runs the CronJob relief pass; on recovery it restores only the
 // CronJobs it suspended itself.
-func (p *apiserverRelistStormCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, relistStormEventCooldown)
-	var rep probefw.SweepReport
-
-	runProm, gateErr := p.ShouldRunAPIServerPromQL(ctx)
-	if !runProm {
-		if gateErr != nil && !errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
-			rep.CarryAsInfra(&p.emitted, "prometheus unavailable", gateErr)
-			return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-				"apiserver relist storm: ", ", ")
-		}
-		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
-			rep.CarryLedger(&p.emitted, "prometheus unconfigured")
-		} else {
-			p.seen.Forget("storm")
-		}
-		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-			"apiserver relist storm: ", ", ")
-	}
-
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{
-			{Name: "watchers", Query: relistStormWatchersQuery},
-			{Name: "list_p99", Query: relistStormListP99Query},
+func (p *apiserverRelistStormCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	return runAPIServerStormBreaker(ctx, sc, stormBreakerSpec{
+		checkName:     CheckNameAPIServerRelistStorm,
+		sigQuery1Name: "watchers",
+		sigQuery1:     relistStormWatchersQuery,
+		sigThreshold1: relistStormWatcherRate,
+		sigQuery2Name: "list_p99",
+		sigQuery2:     relistStormListP99Query,
+		sigThreshold2: relistStormListP99Seconds,
+		topQuery:      relistStormTopTalkersQuery,
+		topErrLabel:   "relist storm top-talker query",
+		topLogMsg:     "WARN: relist storm top-talker query failed — offenders unnamed",
+		eventCooldown: relistStormEventCooldown,
+		eventNamePref: "apiserver-relist-storm-",
+		eventReason:   "APIServerRelistStorm",
+		eventFallback: "apiserver relist storm: watcher churn + LIST p99 >5s sustained",
+		eventOffender: "apiserver relist storm: top LIST offender %s/%s",
+		onRecover: func(ctx context.Context, log logr.Logger, now time.Time) {
+			if (p.restoreDue || p.suspended) &&
+				p.restoreSuspendedCronJobs(ctx, log, now) {
+				p.restoreDue = false
+				p.suspended = false
+			}
 		},
-		Report: &rep,
-		Ledger: &p.emitted,
-	})
-	if !sw.OK() {
-		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-			"apiserver relist storm: ", ", ")
-	}
-	watchers := sw.At(0).Samples
-	p99 := sw.At(1).Samples
-
-	storm := sumSamples(watchers) > relistStormWatcherRate &&
-		sumSamples(p99) > relistStormListP99Seconds
-	if !storm {
-		p.seen.Forget("storm")
-		if (p.restoreDue || p.suspended) &&
-			p.restoreSuspendedCronJobs(ctx, log, now) {
-			p.restoreDue = false
-			p.suspended = false
-		}
-		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-			"apiserver relist storm: ", ", ")
-	}
-	first, _ := p.seen.Observe("storm", now)
-	if now.Sub(first) < relistStormMinAge {
-		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-			"apiserver relist storm: ", ", ")
-	}
-
-	// Storm proven — name the offenders. The topk query is
-	// best-effort: a failure still leaves the storm reported under
-	// a "-" pair rather than dropping the signal.
-	topSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "top_talkers", Query: relistStormTopTalkersQuery}},
-	})
-	if !topSw.OK() && !topSw.Unconfigured {
-		log.Info("WARN: relist storm top-talker query failed — offenders unnamed",
-			"error", topSw.Err)
-		rep.InfraErr(fmt.Errorf("relist storm top-talker query: %w", topSw.Err))
-	}
-	top := topSw.At(0).Samples
-	emitted := false
-	for _, s := range top {
-		client := s.Label("client")
-		resource := s.Label("resource")
-		if client == "" {
-			client = "-"
-		}
-		if resource == "" {
-			resource = "-"
-		}
-		key := client + "/" + resource
-		rep.Emit(apiserverRelistStormGauge, key, []string{client, resource}, key)
-		emitted = true
-	}
-	if !emitted {
-		rep.Emit(apiserverRelistStormGauge, "-/-", []string{"-", "-"}, "-")
-	}
-
-	p.emitRelistStormEvent(ctx, log, top, now)
-	p.suspendOptedInCronJobs(ctx, log, now)
-	return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
-		"apiserver relist storm: ", ", ")
-}
-
-// sumSamples totals a PromQuery result — the scalar queries above
-// return at most one sample, but summing keeps a multi-series
-// surprise from silently under-reading.
-func sumSamples(samples []promq.Sample) float64 {
-	total := 0.0
-	for _, s := range samples {
-		total += s.Value
-	}
-	return total
-}
-
-// emitRelistStormEvent fires ONE deduped Warning event per cooldown
-// window naming the top LIST offenders — the on-call breadcrumb a
-// metric alone cannot carry (which client is melting the apiserver).
-func (p *apiserverRelistStormCheck) emitRelistStormEvent(ctx context.Context,
-	log logr.Logger, top []promq.Sample, now time.Time) {
-
-	ck := probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "event")
-	msg := "apiserver relist storm: watcher churn + LIST p99 >5s sustained"
-	if len(top) > 0 {
-		s := top[0]
-		msg = fmt.Sprintf("apiserver relist storm: top LIST offender %s/%s",
-			s.Label("client"), s.Label("resource"))
-	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 20, cmp.Or(p.Name, CheckNameAPIServerRelistStorm), now)
-	em.OnError = func() { p.IncError(ctx) }
-	em.Emit(ctx, ck, k8sevents.WarningEvent{
-		Name:      "apiserver-relist-storm-" + now.Format("20060102-150405"),
-		Namespace: "kube-system",
-		Regarding: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Namespace",
-			Name:       "kube-system",
+		onStorm: func(ctx context.Context, log logr.Logger, now time.Time) {
+			p.suspendOptedInCronJobs(ctx, log, now)
 		},
-		Reason: "APIServerRelistStorm",
-		Note:   msg,
 	})
 }
 

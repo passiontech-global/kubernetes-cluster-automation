@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -46,15 +45,17 @@ type vpaTargetRefEntry struct {
 
 func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	vpaUnschedRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	if c.Dyn == nil {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
+	if deps.Dyn == nil {
 		return
 	}
-	vpas, vpaAvail, vpaBlocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+	vpas, vpaAvail, vpaBlocked := deps.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
 		Kind:       "VerticalPodAutoscaler",
 		Rep:        vpaUnschedRep,
 		SummaryRep: summaryRep,
@@ -64,7 +65,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		return
 	}
 
-	nodes, nodeErr := c.AllNodes(ctx)
+	nodes, nodeErr := deps.AllNodes(ctx)
 	nodesOK := false
 	var maxCPU, maxMem resource.Quantity
 	hasReadyWorker := false
@@ -121,20 +122,20 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		}
 		sumCPU, sumMem := vpaTargetRecommendationSums(vpa)
 		if !maxCPU.IsZero() && sumCPU.Cmp(maxCPU) > 0 {
-			c.flagVPAUnsched(ctx, log, now, vpaUnschedRep, summaryRep, ns, name, vpa.GetUID(),
+			flagVPAUnsched(ctx, sc, vpaUnschedRep, ns, name, vpa.GetUID(),
 				vpaReasonCPUExceedsAlloc,
 				fmt.Sprintf("VPA %s/%s target CPU %s exceeds max Ready worker allocatable %s",
 					ns, name, sumCPU.String(), maxCPU.String()))
 		}
 		if !maxMem.IsZero() && sumMem.Cmp(maxMem) > 0 {
-			c.flagVPAUnsched(ctx, log, now, vpaUnschedRep, summaryRep, ns, name, vpa.GetUID(),
+			flagVPAUnsched(ctx, sc, vpaUnschedRep, ns, name, vpa.GetUID(),
 				vpaReasonMemExceedsAlloc,
 				fmt.Sprintf("VPA %s/%s target memory %s exceeds max Ready worker allocatable %s",
 					ns, name, sumMem.String(), maxMem.String()))
 		}
 	}
 
-	events, evErr := c.EventsWithReason(ctx, "EvictedByVPA")
+	events, evErr := deps.EventsWithReason(ctx, "EvictedByVPA")
 	if evErr != nil {
 		if apierrors.IsForbidden(evErr) {
 			log.V(1).Info("Event list skipped (403) — EvictedByVPA check deferred", "error", evErr)
@@ -151,7 +152,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 	evictDisplay := map[string]struct{ ns, vpaName, workload string }{}
 	for i := range events {
 		ev := &events[i]
-		ts := vpaEventTimestamp(ev)
+		ts := k8sevents.EventTime(ev)
 		if ts.IsZero() || now.Sub(ts) > autoscalerVPAEvictionWindow || ts.Sub(now) > autoscalerVPAEvictionFutureSkew {
 			continue
 		}
@@ -162,9 +163,9 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		if ns == "" {
 			continue
 		}
-		vpaName, workloadLabel := c.resolveVPAThrashAttribution(ctx, ns, ev.InvolvedObject, vpaRefs)
+		vpaName, workloadLabel := resolveVPAThrashAttribution(ctx, deps, ns, ev.InvolvedObject, vpaRefs)
 		key := ns + "/" + vpaName
-		cnt := vpaEventCountInWindow(ev, now)
+		cnt := k8sevents.EventCountInWindow(ev, autoscalerVPAEvictionWindow, now)
 		evictCounts[key] += cnt
 		if _, ok := evictDisplay[key]; !ok {
 			evictDisplay[key] = struct{ ns, vpaName, workload string }{
@@ -186,27 +187,25 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		info := evictDisplay[k]
 		cnt := evictCounts[k]
 		uid := vpaUIDByKey[info.ns+"/"+info.vpaName]
-		c.flagVPAUnsched(ctx, log, now, vpaUnschedRep, summaryRep, info.ns, info.vpaName, uid,
+		flagVPAUnsched(ctx, sc, vpaUnschedRep, info.ns, info.vpaName, uid,
 			vpaReasonEvictionThrash,
 			fmt.Sprintf("VPA %s/%s eviction thrash: %d EvictedByVPA events in trailing 1h for %s",
 				info.ns, info.vpaName, cnt, info.workload))
 	}
 }
 
-func (c *autoscalerPostureCheck) flagVPAUnsched(
+func flagVPAUnsched(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	vpaUnschedRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 	ns, vpaName string,
 	uid types.UID,
 	reason, detail string,
 ) {
 	tupleKey := ns + "/" + vpaName + "/" + reason
 	vpaUnschedRep.Flag(autoscalerPostureVPAUnschedGauge, tupleKey, []string{ns, vpaName, reason})
-	summaryRep.Find(detail)
-	c.autoscalerPostureEmitEvent(ctx, log, now, ns,
+	sc.Report.Find(detail)
+	autoscalerPostureEmitEvent(ctx, sc, ns,
 		corev1.ObjectReference{
 			APIVersion: "autoscaling.k8s.io/v1",
 			Kind:       "VerticalPodAutoscaler",
@@ -247,38 +246,9 @@ func vpaTargetRecommendationSums(vpa *unstructured.Unstructured) (cpuSum, memSum
 	return cpuSum, memSum
 }
 
-func vpaEventTimestamp(ev *corev1.Event) time.Time {
-	return k8sevents.EventTime(ev)
-}
-
-func vpaEventCountInWindow(ev *corev1.Event, now time.Time) int {
-	var seriesCount int32
-	if ev.Series != nil {
-		seriesCount = ev.Series.Count
-	}
-	cnt := max(int(ev.Count), int(seriesCount), 1)
-	if cnt <= 1 {
-		return cnt
-	}
-	// Cumulative ev.Count / Series.Count over days must not be counted as >=5
-	// evictions within the trailing 1h window when FirstTimestamp (or EventTime
-	// for an events.k8s.io Series, or CreationTimestamp fallback) predates the
-	// window; count only the latest in-window occurrence.
-	firstSeen := ev.FirstTimestamp.Time
-	if firstSeen.IsZero() && ev.Series != nil {
-		firstSeen = ev.EventTime.Time
-	}
-	if firstSeen.IsZero() {
-		firstSeen = ev.CreationTimestamp.Time
-	}
-	if !firstSeen.IsZero() && now.Sub(firstSeen) > autoscalerVPAEvictionWindow {
-		return 1
-	}
-	return cnt
-}
-
-func (c *autoscalerPostureCheck) resolveVPAThrashAttribution(
+func resolveVPAThrashAttribution(
 	ctx context.Context,
+	deps *probefw.Deps,
 	ns string,
 	ref corev1.ObjectReference,
 	vpaRefs []vpaTargetRefEntry,
@@ -290,12 +260,12 @@ func (c *autoscalerPostureCheck) resolveVPAThrashAttribution(
 	targetKind := ref.Kind
 	targetName := ref.Name
 	if ref.Kind == "Pod" && ref.Name != "" {
-		if pod, err := c.Pod(ctx, ns, ref.Name); err == nil && pod != nil {
+		if pod, err := deps.Pod(ctx, ns, ref.Name); err == nil && pod != nil {
 			if ctrl := metav1.GetControllerOf(pod); ctrl != nil {
 				targetKind = ctrl.Kind
 				targetName = ctrl.Name
 				if ctrl.Kind == "ReplicaSet" {
-					if rs, rerr := c.ReplicaSet(ctx, ns, ctrl.Name); rerr == nil && rs != nil {
+					if rs, rerr := deps.ReplicaSet(ctx, ns, ctrl.Name); rerr == nil && rs != nil {
 						if rsCtrl := metav1.GetControllerOf(rs); rsCtrl != nil {
 							targetKind = rsCtrl.Kind
 							targetName = rsCtrl.Name
@@ -305,7 +275,7 @@ func (c *autoscalerPostureCheck) resolveVPAThrashAttribution(
 			}
 		}
 	} else if ref.Kind == "ReplicaSet" && ref.Name != "" {
-		if rs, rerr := c.ReplicaSet(ctx, ns, ref.Name); rerr == nil && rs != nil {
+		if rs, rerr := deps.ReplicaSet(ctx, ns, ref.Name); rerr == nil && rs != nil {
 			if rsCtrl := metav1.GetControllerOf(rs); rsCtrl != nil {
 				targetKind = rsCtrl.Kind
 				targetName = rsCtrl.Name

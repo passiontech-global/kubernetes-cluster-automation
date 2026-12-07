@@ -42,15 +42,17 @@ const (
 // optional object self-heal dry-run check, maintenance-mutex Scope evaluation,
 // and optional fleet Budget gate (unless SkipBudget is true).
 type GateOpts struct {
-	Scope              MaintenanceScope
-	NodeName           string
-	Obj                metav1.Object
-	AnnoKey            string
-	Heals              *state.CooldownSet
-	Key                string
-	Cooldown           time.Duration
-	SkipBudget         bool
-	SkipPartitionGuard bool
+	Scope                  MaintenanceScope
+	NodeName               string
+	Obj                    metav1.Object
+	Pod                    *corev1.Pod
+	AnnoKey                string
+	Heals                  *state.CooldownSet
+	Key                    string
+	Cooldown               time.Duration
+	SkipBudget             bool
+	SkipPartitionGuard     bool
+	SkipRegistryAuthFreeze bool
 
 	Verdict *maintenance.Verdict
 	CS      kubernetes.Interface
@@ -81,6 +83,18 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 	} else if opts.Heals != nil && opts.Heals.CooledDown(opts.Key, opts.Cooldown, now) {
 		log.Info("skip heal: inside cooldown", "target", opts.Key)
 		return false, false
+	}
+
+	if !opts.SkipPartitionGuard && !opts.SkipRegistryAuthFreeze && !SkipRegistryAuthFreezeFromContext(ctx) {
+		pod := opts.Pod
+		if pod == nil {
+			pod, _ = opts.Obj.(*corev1.Pod)
+		}
+		if pod != nil && pol.RegistryFreezeBlocksPod(pod, now) {
+			log.Info("registry auth freeze active — heal deferred",
+				"target", opts.Key, "pod", pod.Namespace+"/"+pod.Name)
+			return false, false
+		}
 	}
 
 	v := opts.Verdict
@@ -208,6 +222,9 @@ func DeletePod(ctx context.Context, cs kubernetes.Interface,
 	heals *state.CooldownSet, key string, pod *corev1.Pod,
 	now time.Time) (bool, error) {
 
+	if !SkipRegistryAuthFreezeFromContext(ctx) && ResolvePolicy(ctx, nil).RegistryFreezeBlocksPod(pod, now) {
+		return false, nil
+	}
 	if checkDryRunAt(ctx, cs, pod, "delete-pod", now) {
 		return false, nil
 	}
@@ -363,6 +380,9 @@ func evictPod(ctx context.Context, cs kubernetes.Interface,
 	heals *state.CooldownSet, key string, pod *corev1.Pod,
 	now time.Time) (evicted, refused, notFound bool, err error) {
 
+	if !SkipRegistryAuthFreezeFromContext(ctx) && ResolvePolicy(ctx, nil).RegistryFreezeBlocksPod(pod, now) {
+		return false, true, false, nil
+	}
 	if checkDryRunAt(ctx, cs, pod, "evict-pod", now) {
 		return false, true, false, nil
 	}
@@ -455,6 +475,7 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 		Heals:    heals,
 		Key:      key,
 		Cooldown: cooldown,
+		Pod:      pod,
 		Now:      now,
 	})
 	if !proceed {

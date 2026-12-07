@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -89,29 +88,36 @@ type ciliumPolicyBGPGuardCheck struct {
 	bgpEmitted    state.GaugeLedger[string]
 }
 
-// NewCiliumPolicyBGPGuardCheck builds the cilium-policy-bgp-guard check.
+// NewCiliumPolicyBGPGuardCheck builds the cilium-policy-bgp-guard check
+// backed by probefw.NewManagedCheck.
 func NewCiliumPolicyBGPGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumPolicyBGPGuardCheck{
+	c := &ciliumPolicyBGPGuardCheck{
 		Deps:           d,
 		bgpHealEnabled: envx.Gate(EnvCiliumBGPHealEnabled, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumPolicyBGPGuard,
+		WhyPrefix: "cilium policy/bgp guard: ",
+		Run:       c.run,
+	})
 }
 
-func (c *ciliumPolicyBGPGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *ciliumPolicyBGPGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	if r := c.RequireDyn("cilium policy and bgp guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := c.Now()
+	log := sc.Log
+	now := sc.Now
 
-	var policyRep, bgpRep, summaryRep probefw.SweepReport
+	var policyRep, bgpRep probefw.SweepReport
 
-	c.scanCiliumPolicies(ctx, log, now, &policyRep, &summaryRep)
-	c.scanCiliumBGP(ctx, log, now, &bgpRep, &summaryRep)
+	c.scanCiliumPolicies(ctx, log, now, &policyRep, &sc.Report)
+	c.scanCiliumBGP(ctx, log, now, &bgpRep, &sc.Report)
 
 	policyRep.Close(&c.policyEmitted, ciliumPolicyErrorGauge.DeleteLabelValues)
 	bgpRep.Close(&c.bgpEmitted, ciliumBGPPeerDownGauge.DeleteLabelValues)
-	return summaryRep.Verdict("cilium policy/bgp guard: ", ", ")
+	return sc.Finish()
 }
 
 func (c *ciliumPolicyBGPGuardCheck) scanCiliumPolicies(
@@ -343,7 +349,7 @@ func (c *ciliumPolicyBGPGuardCheck) maybeHealSingleNodeGoBGP(
 		log.V(1).Info("skip cilium GoBGP heal: list pods failed", "node", targetNode, "error", err)
 		return
 	}
-	agents := ciliumEgressGWAgentsByNode(pods)
+	agents := ciliumAgentPodsByNode(pods)
 	targetPod := agents[targetNode]
 	if targetPod == nil || targetPod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, targetPod.UID) {
 		return

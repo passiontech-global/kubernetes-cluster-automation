@@ -111,27 +111,71 @@ func pruneExpiredTimeMap(m map[string]time.Time, idx *timeIndex, maxAt *time.Tim
 	return pruned, false
 }
 
+func setTimeMapMaxEntries(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, maxEntries *int, n int) {
+	*maxEntries = normalizeMaxEntries(n)
+	if limit := resolveMaxEntries(*maxEntries); limit > 0 {
+		for len(*m) > limit {
+			if k, _, ok := idx.popOldest(); ok {
+				delete(*m, k)
+			} else {
+				break
+			}
+		}
+		if len(*m) == 0 {
+			*m = nil
+			idx.clear()
+			*maxAt = time.Time{}
+		}
+	}
+}
+
+func evictTimeMapOverflow(m map[string]time.Time, idx *timeIndex, limit int) {
+	if limit <= 0 {
+		return
+	}
+	for len(m) >= limit {
+		if k, _, ok := idx.popOldest(); ok {
+			delete(m, k)
+		} else {
+			break
+		}
+	}
+}
+
+func forgetTimeMapKey(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, key string) {
+	delete(*m, key)
+	idx.remove(key)
+	if len(*m) == 0 {
+		*m = nil
+		idx.clear()
+		*maxAt = time.Time{}
+	}
+}
+
+func pruneTimeMap(m *map[string]time.Time, idx *timeIndex, maxAt *time.Time, keep func(string) bool) int {
+	pruned := 0
+	for k := range *m {
+		if !keep(k) {
+			delete(*m, k)
+			idx.remove(k)
+			pruned++
+		}
+	}
+	if len(*m) == 0 {
+		*m = nil
+		idx.clear()
+		*maxAt = time.Time{}
+	}
+	return pruned
+}
+
 // SetMaxEntries sets the entry ceiling for c (n < 0 means unlimited;
 // n == 0 restores DefaultMaxEntries). If c currently holds more than
 // the new limit, the oldest entries are evicted immediately.
 func (c *CooldownSet) SetMaxEntries(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.maxEntries = normalizeMaxEntries(n)
-	if limit := resolveMaxEntries(c.maxEntries); limit > 0 {
-		for len(c.last) > limit {
-			if k, _, ok := c.idx.popOldest(); ok {
-				delete(c.last, k)
-			} else {
-				break
-			}
-		}
-		if len(c.last) == 0 {
-			c.last = nil
-			c.idx.clear()
-			c.maxAt = time.Time{}
-		}
-	}
+	setTimeMapMaxEntries(&c.last, &c.idx, &c.maxAt, &c.maxEntries, n)
 }
 
 // CooledDown reports whether key was stamped inside cooldown of now.
@@ -196,15 +240,7 @@ func (c *CooldownSet) Stamp(key string, now time.Time) {
 	}
 	prev, exists := c.last[key]
 	if !exists {
-		if limit := resolveMaxEntries(c.maxEntries); limit > 0 {
-			for len(c.last) >= limit {
-				if k, _, ok := c.idx.popOldest(); ok {
-					delete(c.last, k)
-				} else {
-					break
-				}
-			}
-		}
+		evictTimeMapOverflow(c.last, &c.idx, resolveMaxEntries(c.maxEntries))
 	}
 	c.last[key] = now
 	c.idx.upsert(key, now)
@@ -217,13 +253,7 @@ func (c *CooldownSet) Stamp(key string, now time.Time) {
 func (c *CooldownSet) Forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.last, key)
-	c.idx.remove(key)
-	if len(c.last) == 0 {
-		c.last = nil
-		c.idx.clear()
-		c.maxAt = time.Time{}
-	}
+	forgetTimeMapKey(&c.last, &c.idx, &c.maxAt, key)
 }
 
 // Prune deletes every tracked key for which keep returns false and
@@ -324,21 +354,7 @@ type FirstSeenLedger struct {
 // n == 0 restores DefaultMaxEntries). If l currently holds more than
 // the new limit, the oldest entries are evicted immediately.
 func (l *FirstSeenLedger) SetMaxEntries(n int) {
-	l.maxEntries = normalizeMaxEntries(n)
-	if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
-		for len(l.seen) > limit {
-			if k, _, ok := l.idx.popOldest(); ok {
-				delete(l.seen, k)
-			} else {
-				break
-			}
-		}
-		if len(l.seen) == 0 {
-			l.seen = nil
-			l.idx.clear()
-			l.maxAt = time.Time{}
-		}
-	}
+	setTimeMapMaxEntries(&l.seen, &l.idx, &l.maxAt, &l.maxEntries, n)
 }
 
 // Observe returns key's first-seen time, stamping now on first
@@ -362,15 +378,7 @@ func (l *FirstSeenLedger) Observe(key string, now time.Time) (first time.Time, s
 		}
 		return t, true
 	}
-	if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
-		for len(l.seen) >= limit {
-			if k, _, ok := l.idx.popOldest(); ok {
-				delete(l.seen, k)
-			} else {
-				break
-			}
-		}
-	}
+	evictTimeMapOverflow(l.seen, &l.idx, resolveMaxEntries(l.maxEntries))
 	l.seen[key] = now
 	l.idx.upsert(key, now)
 	updateTimeMaxAt(&l.maxAt, time.Time{}, false, now, l.seen)
@@ -394,15 +402,7 @@ func (l *FirstSeenLedger) Seed(key string, first time.Time) {
 	}
 	t, ok := l.seen[key]
 	if !ok {
-		if limit := resolveMaxEntries(l.maxEntries); limit > 0 {
-			for len(l.seen) >= limit {
-				if k, _, popped := l.idx.popOldest(); popped {
-					delete(l.seen, k)
-				} else {
-					break
-				}
-			}
-		}
+		evictTimeMapOverflow(l.seen, &l.idx, resolveMaxEntries(l.maxEntries))
 		l.seen[key] = first
 		l.idx.upsert(key, first)
 		updateTimeMaxAt(&l.maxAt, time.Time{}, false, first, l.seen)
@@ -433,13 +433,7 @@ func (l *FirstSeenLedger) Seen(key string, now time.Time) (time.Duration, bool) 
 
 // Forget drops key's entry — the next Observe re-arms the window.
 func (l *FirstSeenLedger) Forget(key string) {
-	delete(l.seen, key)
-	l.idx.remove(key)
-	if len(l.seen) == 0 {
-		l.seen = nil
-		l.idx.clear()
-		l.maxAt = time.Time{}
-	}
+	forgetTimeMapKey(&l.seen, &l.idx, &l.maxAt, key)
 }
 
 // Len reports how many keys are currently tracked.
@@ -471,20 +465,7 @@ func (l *FirstSeenLedger) PruneExpired(now time.Time, maxAge time.Duration) int 
 // callers skip Prune on incomplete sweeps for exactly that reason
 // (same contract as GaugeLedger.Prune).
 func (l *FirstSeenLedger) Prune(keep func(key string) bool) int {
-	pruned := 0
-	for k := range l.seen {
-		if !keep(k) {
-			delete(l.seen, k)
-			l.idx.remove(k)
-			pruned++
-		}
-	}
-	if len(l.seen) == 0 {
-		l.seen = nil
-		l.idx.clear()
-		l.maxAt = time.Time{}
-	}
-	return pruned
+	return pruneTimeMap(&l.seen, &l.idx, &l.maxAt, keep)
 }
 
 // SeenSet tracks which keys have already been noted — the

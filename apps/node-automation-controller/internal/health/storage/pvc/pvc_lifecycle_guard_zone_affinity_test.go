@@ -92,7 +92,7 @@ func TestPVCLifecycleGuard_PVZoneAffinityStranding(t *testing.T) {
 		)
 		p := probetest.NewDeps(cs, testutil.NewDynamicClient())
 		probetest.FreezeNow(p, base)
-		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chk := NewPVCLifecycleGuardCheck(p)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {

@@ -117,135 +117,100 @@ func (r *corednsPatcher) reconcileCorefile(ctx context.Context, now time.Time) e
 	return nil
 }
 
-// corefileCacheHeal rewrites every cache directive in the Corefile
-// that is missing a directive it should carry. Bare `cache 30`
-// (optionally with zone args) expands to the success+denial block;
-// an already-braced `cache 30 { ... }` block keeps its contents and
-// only gains the directives it lacks — denial 9984 5 always, plus
-// `serve_stale <dur> immediate` when serveStale is non-empty. A block
-// that already declares a directive is untouched for it —
-// idempotent by construction. Returns (rewritten, changed).
-//
-// The parser is a line scan, not a Corefile grammar: `cache` is the
-// only directive the rewrite touches, brace depth tracks the block
-// it opens, and comment lines (#…) can never satisfy or break the
-// directive checks.
-//
-// Comments are stripped BEFORE any brace counting or slicing: a `#`
-// inside a Corefile line comments out the rest of the line, so a
-// brace (or a whole directive) inside a comment must never open,
-// close, or depth-count a block — `cache 30 { # ops note }` opens a
-// MULTI-line block (the `}` lives in the comment), and `# }` in a
-// block body must not close it.
-func corefileCacheHeal(corefile, serveStale string) (string, bool) {
+// corefileBlockSpec parameterizes the shared brace-depth Corefile block walker
+// across corefileCacheHeal and corefileForwardHeal.
+type corefileBlockSpec struct {
+	directive          string
+	knownSubdirectives map[string]bool
+	// bareCommentAfterOpen places a bare line's trailing `# ...` comment after
+	// `{` (inside the block) when true, or after `}` when false.
+	bareCommentAfterOpen bool
+	bareBodyLines        func(indent string) string
+	transformInline      func(line string) string
+	inlineMissing        func(headAndInner string) []string
+	newBodyTracker       func(headAfterOpen string) corefileBodyTracker
+}
+
+type corefileBodyTracker interface {
+	visitLine(line string) (rewritten string, lineChanged bool)
+	injectBeforeClose(indent string) string
+}
+
+func trailingCorefileComment(line string) string {
+	if codeEnd := commentStart(line); codeEnd < len(line) {
+		if c := strings.TrimSpace(line[codeEnd:]); c != "" {
+			return " " + c
+		}
+	}
+	return ""
+}
+
+// healCorefileBlocks walks a Corefile line by line, locating every directive
+// matching spec.directive and normalizing bare, inline `{ ... }`, and
+// multi-line braced blocks using comment-stripped brace depth counting.
+func healCorefileBlocks(corefile string, spec corefileBlockSpec) (string, bool) {
 	lines := strings.Split(corefile, "\n")
 	changed := false
 	for i := 0; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
 		fields := strings.Fields(trimmed)
-		if len(fields) == 0 || fields[0] != "cache" {
+		if len(fields) == 0 || fields[0] != spec.directive {
 			continue
 		}
 		indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
-		// Code-only view of the line: everything up to the first `#`.
-		// A prefix of the original line, so indices into it index the
-		// original too.
 		code := strings.TrimSpace(stripCorefileComment(trimmed))
 		open := strings.Index(code, "{")
 		switch {
 		case open < 0:
-			// Bare form: `cache 30 [zones...]` → replace with the
-			// braced success+denial(+serve_stale) block, keeping the
-			// args and the line's own indentation. A trailing comment
-			// is carried INSIDE the braces — appended after the `{`
-			// it would be commented out of the Corefile entirely.
-			comment := ""
-			if hash := strings.Index(lines[i], "#"); hash >= 0 {
-				if c := strings.TrimSpace(lines[i][hash:]); c != "" {
-					comment = " " + c
-				}
+			comment := trailingCorefileComment(lines[i])
+			openComment, closeComment := "", comment
+			if spec.bareCommentAfterOpen {
+				openComment, closeComment = comment, ""
 			}
-			lines[i] = indent + code + " {" + comment + "\n" +
-				indent + "    " + corefileSuccessLine + "\n" +
-				indent + "    " + corefileDenialDirective + "\n" +
-				serveStaleLines(indent, serveStale) +
-				indent + "}"
+			lines[i] = indent + code + " {" + openComment + "\n" +
+				spec.bareBodyLines(indent) +
+				indent + "}" + closeComment
 			changed = true
 		case strings.LastIndex(code, "}") > open:
-			// Inline single-line block `cache 30 { success 9984 30 }`:
-			// Caddyfile subdirectives must be newline-separated, and
-			// Dispenser.NextBlock() requires a `\n` right after `{` —
-			// even a block whose directives are all already present
-			// fails to parse on reload. ALWAYS expand to a multi-line
-			// block, appending any directives it lacks while keeping
-			// the existing tokens verbatim.
 			closeCode := strings.LastIndex(code, "}")
 			inner := code[open+1 : closeCode]
-			missing := cacheBlockMissing(inner, serveStale)
 			prefix := strings.TrimSpace(code[:open])
-			comment := ""
-			if codeEnd := commentStart(lines[i]); codeEnd < len(lines[i]) {
-				if c := strings.TrimSpace(lines[i][codeEnd:]); c != "" {
-					comment = " " + c
-				}
-			}
-			existing := splitCorefileInlineDirectives(inner, cacheSubdirectives)
+			comment := trailingCorefileComment(lines[i])
+			existing := splitCorefileInlineDirectives(inner, spec.knownSubdirectives)
 			var sb strings.Builder
 			sb.WriteString(indent + prefix + " {\n")
 			for _, line := range existing {
-				if clamped, ok := clampDenialDirective(line); ok {
-					line = clamped
+				if spec.transformInline != nil {
+					line = spec.transformInline(line)
 				}
 				sb.WriteString(indent + "    " + line + "\n")
 			}
-			for _, m := range missing {
+			for _, m := range spec.inlineMissing(inner) {
 				sb.WriteString(indent + "    " + m + "\n")
 			}
 			sb.WriteString(indent + "}" + comment)
 			lines[i] = sb.String()
 			changed = true
 		default:
-			// Braced multi-line block: find the matching close and
-			// inject the missing directives before it. Depth counts
-			// comment-stripped braces only — `# }` never closes, and
-			// a `{` or `}` inside a trailing comment never nests.
 			depth := strings.Count(code, "{") - strings.Count(code, "}")
-			missing := cacheBlockMissingBody()
-			if serveStale != "" {
-				missing.serveStale = true
-			}
+			tracker := spec.newBodyTracker(code[open+1:])
 			closeIdx := -1
 			for j := i + 1; j < len(lines) && depth > 0; j++ {
 				t := strings.TrimSpace(stripCorefileComment(lines[j]))
 				depth += strings.Count(t, "{") - strings.Count(t, "}")
-				if t != "" {
-					f := strings.Fields(t)[0]
-					if f == "denial" {
-						missing.denial = false
-						if clampedLine, clamped := clampCorefileDenialLine(lines[j]); clamped {
-							lines[j] = clampedLine
-							changed = true
-						}
-					} else if f == "serve_stale" {
-						missing.serveStale = false
-					}
+				if updated, lineChanged := tracker.visitLine(lines[j]); lineChanged {
+					lines[j] = updated
+					changed = true
 				}
 				if depth == 0 {
 					closeIdx = j
 				}
 			}
-			if closeIdx >= 0 && (missing.denial || missing.serveStale) {
-				inject := ""
-				if missing.denial {
-					inject += indent + "    " + corefileDenialDirective + "\n"
-				}
-				if missing.serveStale {
-					inject += serveStaleLines(indent, serveStale)
-				}
-				lines[closeIdx] = inject + lines[closeIdx]
-				changed = true
-			}
 			if closeIdx >= 0 {
+				if inject := tracker.injectBeforeClose(indent); inject != "" {
+					lines[closeIdx] = inject + lines[closeIdx]
+					changed = true
+				}
 				i = closeIdx // skip past the handled block
 			}
 		}
@@ -254,6 +219,75 @@ func corefileCacheHeal(corefile, serveStale string) (string, bool) {
 		return corefile, false
 	}
 	return strings.Join(lines, "\n"), true
+}
+
+// corefileCacheHeal rewrites every cache directive in the Corefile
+// that is missing a directive it should carry. Bare `cache 30`
+// (optionally with zone args) expands to the success+denial block;
+// an already-braced `cache 30 { ... }` block keeps its contents and
+// only gains the directives it lacks — denial 9984 5 always, plus
+// `serve_stale <dur> immediate` when serveStale is non-empty. A block
+// that already declares a directive is untouched for it —
+// idempotent by construction. Returns (rewritten, changed).
+func corefileCacheHeal(corefile, serveStale string) (string, bool) {
+	return healCorefileBlocks(corefile, corefileBlockSpec{
+		directive:            "cache",
+		knownSubdirectives:   cacheSubdirectives,
+		bareCommentAfterOpen: true,
+		bareBodyLines: func(indent string) string {
+			return indent + "    " + corefileSuccessLine + "\n" +
+				indent + "    " + corefileDenialDirective + "\n" +
+				serveStaleLines(indent, serveStale)
+		},
+		transformInline: func(line string) string {
+			if clamped, ok := clampDenialDirective(line); ok {
+				return clamped
+			}
+			return line
+		},
+		inlineMissing: func(inner string) []string {
+			return cacheBlockMissing(inner, serveStale)
+		},
+		newBodyTracker: func(string) corefileBodyTracker {
+			m := cacheBlockMissingBody()
+			if serveStale != "" {
+				m.serveStale = true
+			}
+			return &cacheBodyTracker{missing: m, serveStale: serveStale}
+		},
+	})
+}
+
+type cacheBodyTracker struct {
+	missing    cacheBlockMissingSet
+	serveStale string
+}
+
+func (c *cacheBodyTracker) visitLine(line string) (string, bool) {
+	t := strings.TrimSpace(stripCorefileComment(line))
+	if t == "" {
+		return line, false
+	}
+	f := strings.Fields(t)[0]
+	if f == "denial" {
+		c.missing.denial = false
+		return clampCorefileDenialLine(line)
+	}
+	if f == "serve_stale" {
+		c.missing.serveStale = false
+	}
+	return line, false
+}
+
+func (c *cacheBodyTracker) injectBeforeClose(indent string) string {
+	var inject string
+	if c.missing.denial {
+		inject += indent + "    " + corefileDenialDirective + "\n"
+	}
+	if c.missing.serveStale {
+		inject += serveStaleLines(indent, c.serveStale)
+	}
+	return inject
 }
 
 // cacheBlockMissingBody seeds the multi-line scan's missing-directive
@@ -384,97 +418,47 @@ func serveStaleLines(indent, serveStale string) string {
 // path.
 func corefileForwardHeal(corefile, maxConcurrent string) (string, bool) {
 	directive := "max_concurrent " + maxConcurrent
-	lines := strings.Split(corefile, "\n")
-	changed := false
-	for i := 0; i < len(lines); i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		fields := strings.Fields(trimmed)
-		if len(fields) == 0 || fields[0] != "forward" {
-			continue
-		}
-		indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
-		code := strings.TrimSpace(stripCorefileComment(trimmed))
-		open := strings.Index(code, "{")
-		switch {
-		case open < 0:
-			// No options block: `forward . /etc/resolv.conf` gains a
-			// braced block. The option MUST sit on its own line: an
-			// inline `{ max_concurrent N }` has no `\n` after `{`,
-			// which CoreDNS's Caddyfile parser (Dispenser.NextBlock)
-			// rejects on reload. A trailing comment stays on the
-			// closing-brace line, outside the braces.
-			comment := ""
-			if hash := strings.Index(lines[i], "#"); hash >= 0 {
-				if c := strings.TrimSpace(lines[i][hash:]); c != "" {
-					comment = " " + c
-				}
+	return healCorefileBlocks(corefile, corefileBlockSpec{
+		directive:          "forward",
+		knownSubdirectives: forwardSubdirectives,
+		bareBodyLines: func(indent string) string {
+			return indent + "    " + directive + "\n"
+		},
+		inlineMissing: func(inner string) []string {
+			if fieldsHave(inner, "max_concurrent") {
+				return nil
 			}
-			lines[i] = indent + code + " {\n" +
-				indent + "    " + directive + "\n" +
-				indent + "}" + comment
-			changed = true
-		case strings.LastIndex(code, "}") > open:
-			// Inline single-line block — ALWAYS expand to multi-line:
-			// the `\n` after `{` is mandatory for Caddyfile parsing,
-			// even when every option is already present. Preserve
-			// existing tokens verbatim and append max_concurrent only
-			// when it is genuinely absent (a declared value is never
-			// fought — same idempotence rule as the cache heal).
-			closeCode := strings.LastIndex(code, "}")
-			inner := code[open+1 : closeCode]
-			prefix := strings.TrimSpace(code[:open])
-			comment := ""
-			if codeEnd := commentStart(lines[i]); codeEnd < len(lines[i]) {
-				if c := strings.TrimSpace(lines[i][codeEnd:]); c != "" {
-					comment = " " + c
-				}
+			return []string{directive}
+		},
+		newBodyTracker: func(headAfterOpen string) corefileBodyTracker {
+			return &forwardBodyTracker{
+				directive: directive,
+				found:     fieldsHave(headAfterOpen, "max_concurrent"),
 			}
-			existing := splitCorefileInlineDirectives(inner, forwardSubdirectives)
-			var sb strings.Builder
-			sb.WriteString(indent + prefix + " {\n")
-			for _, line := range existing {
-				sb.WriteString(indent + "    " + line + "\n")
-			}
-			if !fieldsHave(inner, "max_concurrent") {
-				sb.WriteString(indent + "    " + directive + "\n")
-			}
-			sb.WriteString(indent + "}" + comment)
-			lines[i] = sb.String()
-			changed = true
-		default:
-			// Multi-line block: the option may already sit on the
-			// open line after `{`; otherwise scan the body for the
-			// directive and the matching close (comment-stripped
-			// brace depth, same rule as the cache heal).
-			headHas := fieldsHave(code[open+1:], "max_concurrent")
-			depth := strings.Count(code, "{") - strings.Count(code, "}")
-			found := headHas
-			closeIdx := -1
-			for j := i + 1; j < len(lines) && depth > 0; j++ {
-				t := strings.TrimSpace(stripCorefileComment(lines[j]))
-				depth += strings.Count(t, "{") - strings.Count(t, "}")
-				if !found && len(t) > 0 &&
-					strings.Fields(t)[0] == "max_concurrent" {
-					found = true
-				}
-				if depth == 0 {
-					closeIdx = j
-				}
-			}
-			if closeIdx >= 0 && !found {
-				lines[closeIdx] = indent + "    " + directive + "\n" +
-					lines[closeIdx]
-				changed = true
-			}
-			if closeIdx >= 0 {
-				i = closeIdx
-			}
+		},
+	})
+}
+
+type forwardBodyTracker struct {
+	directive string
+	found     bool
+}
+
+func (f *forwardBodyTracker) visitLine(line string) (string, bool) {
+	if !f.found {
+		t := strings.TrimSpace(stripCorefileComment(line))
+		if len(t) > 0 && strings.Fields(t)[0] == "max_concurrent" {
+			f.found = true
 		}
 	}
-	if !changed {
-		return corefile, false
+	return line, false
+}
+
+func (f *forwardBodyTracker) injectBeforeClose(indent string) string {
+	if f.found {
+		return ""
 	}
-	return strings.Join(lines, "\n"), true
+	return indent + "    " + f.directive + "\n"
 }
 
 // fieldsHave reports whether any whitespace-separated field of s

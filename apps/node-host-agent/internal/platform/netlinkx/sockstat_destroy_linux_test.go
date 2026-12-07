@@ -88,7 +88,7 @@ func TestDestroyRequestCarriesSockDestroy(t *testing.T) {
 
 // inetDiagMsg hand-assembles one inet_diag_msg reply (nlmsghdr +
 // 72-byte body) for a socket in the given state — the exact layout
-// collectPortListeners must parse: family@16, state@17,
+// collectPortSockets must parse: family@16, state@17,
 // idiag_sockid@20 (sport big-endian at +0, dport at +2).
 func inetDiagMsg(family uint8, state uint8, sport, dport uint16) []byte {
 	msg := make([]byte, 16+diagMsg)
@@ -107,11 +107,11 @@ func TestCollectPortListenersReadsSport(t *testing.T) {
 	var matches []sockMatch
 
 	// A real listener bound to port: sport=port, dport=0.
-	done, err := collectPortListeners(
+	done, err := collectPortSockets(
 		inetDiagMsg(unix.AF_INET, tcpStateListen, port, 0),
-		unix.AF_INET, port, &matches)
+		unix.AF_INET, 1<<tcpStateListen, port, &matches)
 	if err != nil {
-		t.Fatalf("collectPortListeners: %v", err)
+		t.Fatalf("collectPortSockets: %v", err)
 	}
 	if done {
 		t.Fatal("a single-message batch must not report DONE")
@@ -135,9 +135,9 @@ func TestCollectPortListenersReadsSport(t *testing.T) {
 	// The historical bug: a socket whose DPORT slot carries the
 	// target (sport=0) must NOT match.
 	matches = nil
-	done, err = collectPortListeners(
+	done, err = collectPortSockets(
 		inetDiagMsg(unix.AF_INET, tcpStateListen, 0, port),
-		unix.AF_INET, port, &matches)
+		unix.AF_INET, 1<<tcpStateListen, port, &matches)
 	if err != nil || done || len(matches) != 0 {
 		t.Fatalf("dport-only socket matched: done=%v err=%v matches=%d",
 			done, err, len(matches))
@@ -154,9 +154,9 @@ func TestCollectPortListenersReadsSport(t *testing.T) {
 		{"listen other port", tcpStateListen, port + 1, false},
 	} {
 		matches = nil
-		_, _ = collectPortListeners(
+		_, _ = collectPortSockets(
 			inetDiagMsg(unix.AF_INET, tc.state, tc.sport, 0),
-			unix.AF_INET, port, &matches)
+			unix.AF_INET, 1<<tcpStateListen, port, &matches)
 		if got := len(matches); (got == 1) != tc.wantMatching {
 			t.Fatalf("%s: matches=%d wantMatching=%v", tc.name, got, tc.wantMatching)
 		}
@@ -171,10 +171,10 @@ func TestCollectPortListenersDoneAndError(t *testing.T) {
 
 	listener := inetDiagMsg(unix.AF_INET6, tcpStateListen, 9115, 0)
 	var matches []sockMatch
-	got, err := collectPortListeners(append(listener, done...),
-		unix.AF_INET6, 9115, &matches)
+	got, err := collectPortSockets(append(listener, done...),
+		unix.AF_INET6, 1<<tcpStateListen, 9115, &matches)
 	if err != nil {
-		t.Fatalf("collectPortListeners: %v", err)
+		t.Fatalf("collectPortSockets: %v", err)
 	}
 	if !got || len(matches) != 1 {
 		t.Fatalf("done=%v matches=%d want true/1", got, len(matches))
@@ -187,13 +187,13 @@ func TestCollectPortListenersDoneAndError(t *testing.T) {
 	errno := -int32(unix.ENOENT)
 	binary.LittleEndian.PutUint32(nlerr[16:], uint32(errno))
 	matches = nil
-	if _, err := collectPortListeners(nlerr, unix.AF_INET, 9115, &matches); err == nil {
+	if _, err := collectPortSockets(nlerr, unix.AF_INET, 1<<tcpStateListen, 9115, &matches); err == nil {
 		t.Fatal("NLMSG_ERROR with negative errno must surface as an error")
 	}
 
 	// A zero/positive errno is an ACK: end silently, no error.
 	binary.LittleEndian.PutUint32(nlerr[16:], 0)
-	if got, err := collectPortListeners(nlerr, unix.AF_INET, 9115, &matches); err != nil || !got {
+	if got, err := collectPortSockets(nlerr, unix.AF_INET, 1<<tcpStateListen, 9115, &matches); err != nil || !got {
 		t.Fatalf("ACK batch: done=%v err=%v want true/nil", got, err)
 	}
 }
@@ -388,5 +388,38 @@ func TestCollectPortConnectedExcludesListen(t *testing.T) {
 	if len(matches) != len(connectedStates) {
 		t.Fatalf("matches = %d, want %d (must exclude TCP_LISTEN and other ports)",
 			len(matches), len(connectedStates))
+	}
+}
+
+func TestDestroyMatchedSocketsContinuesAndReopensFDOnError(t *testing.T) {
+	// Target 1: open fails or sendto fails on AF_UNIX pipe (write on read-end EBADF),
+	// Target 2: verifies destroyMatchedSockets continues to subsequent targets and reopens fd.
+	var opened []int
+	var closeWrite []int
+	t.Cleanup(func() {
+		for _, fd := range closeWrite {
+			_ = unix.Close(fd)
+		}
+	})
+	openSock := func() (int, error) {
+		var p [2]int
+		if err := unix.Pipe(p[:]); err != nil {
+			return -1, err
+		}
+		opened = append(opened, p[0])
+		closeWrite = append(closeWrite, p[1])
+		return p[0], nil
+	}
+	targets := []sockMatch{
+		{family: unix.AF_INET},
+		{family: unix.AF_INET},
+	}
+	killed, err := destroyMatchedSockets(openSock, targets)
+	if err == nil || killed != 0 {
+		t.Fatalf("destroyMatchedSockets on pipe = (%d, %v), want (0, non-nil err)", killed, err)
+	}
+	// Both targets attempted -> 2 socket opens (reopened after first send error).
+	if len(opened) != 2 {
+		t.Fatalf("opened=%d sockets, want 2 (reopen after first target error)", len(opened))
 	}
 }

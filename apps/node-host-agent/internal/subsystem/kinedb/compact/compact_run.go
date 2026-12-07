@@ -108,6 +108,7 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 		sout      string
 		skipped   bool
 		scriptRan bool
+		sweepLo   int64
 	)
 	g.d.WithMaintLock(func() {
 		lout, lerr := g.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameCompact, fmt.Sprintf(
@@ -140,7 +141,7 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 			sweepBelow = rows > g.d.Cfg.RowsMax && minID < crev
 		}
 		target = g.clampStepTarget(crev, target)
-		if !sweepBelow && crev >= target && rows <= g.d.Cfg.RowsMax {
+		if !sweepBelow && crev >= target {
 			skipped = true
 			res.fired = false
 			note(fmt.Sprintf("compact skipped: compact_rev=%d already >= target=%d", crev, target))
@@ -148,7 +149,15 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 		}
 		var script string
 		if sweepBelow {
-			script = g.buildSweepScript(minID, crev)
+			sweepHi := crev
+			if cur := g.readSweepCursor(); cur > minID && cur < crev {
+				sweepHi = cur
+			}
+			sweepLo = minID
+			if maxSpan := int64(g.d.Cfg.MaxChunks) * g.d.Cfg.ChunkRevisions; maxSpan > 0 && sweepHi-sweepLo > maxSpan {
+				sweepLo = sweepHi - maxSpan
+			}
+			script = g.buildSweepScript(sweepLo, sweepHi)
 		} else {
 			script = g.buildCompactScript(crev, target)
 		}
@@ -183,6 +192,13 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 	default:
 		res.deleted = sumDeleted(sout)
 		g.writeGuardCompactTS(g.d.Cfg.Clock.Now().Unix())
+		if sweepBelow {
+			if sweepLo <= minID {
+				g.clearSweepCursor()
+			} else {
+				g.writeSweepCursor(sweepLo)
+			}
+		}
 		// The bash re-read compact_rev + rows after the loop —
 		// how far the chunks actually got and the post-VACUUM
 		// table size. Failure only means the after-gauges go

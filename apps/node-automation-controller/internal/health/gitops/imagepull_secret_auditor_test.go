@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -499,9 +500,9 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 			cs := fake.NewSimpleClientset(tc.objs...)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
 			probetest.FreezeNow(p, now)
-			chk := NewImagePullSecretAuditorCheck(p).(*imagePullSecretAuditorCheck)
+			chk := NewImagePullSecretAuditorCheck(p)
 
-			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
 			}
@@ -538,7 +539,7 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	}
 	d := probetest.NewDeps(rec, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	chk := NewImagePullSecretAuditorCheck(d).(*imagePullSecretAuditorCheck)
+	chk := NewImagePullSecretAuditorCheck(d)
 
 	// Cycle 1: runs census, detects missing secret.
 	sctx1 := probetest.SweepCtx(t.Context(), d)
@@ -665,5 +666,62 @@ func TestPullSecretMissingSecretEventsCappedPerSweep(t *testing.T) {
 	}
 	if len(evs.Items) > 20 {
 		t.Fatalf("expected MissingImagePullSecret events capped at 20 per sweep, got %d", len(evs.Items))
+	}
+}
+
+func TestPullSecretAuditorCachesGetSecretByUIDAndRV(t *testing.T) {
+	imagePullSecretUnhealthyGauge.Reset()
+	imagePullMissingSecretGauge.Reset()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	sec := dockerSecret("apps", "regcred", `{"auths":{"r":{"auth":"dXNlcjpwYXNz"}}}`)
+	sec.UID = "sec-uid-1"
+	sec.ResourceVersion = "101"
+
+	rawCS := fake.NewSimpleClientset(pullPod("apps", "web-1", "regcred"), sec)
+	rec := &pullSecretListOptsCS{
+		Interface: rawCS,
+		opts:      map[string][]metav1.ListOptions{},
+	}
+	getCount := 0
+	rawCS.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+		getCount++
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(rec, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewImagePullSecretAuditorCheck(d)
+
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("scan 1 failed: %+v", res)
+	}
+	if getCount != 1 {
+		t.Fatalf("scan 1 secret Get count = %d, want 1", getCount)
+	}
+
+	// Next HeavyScanCycles window with unchanged (UID, RV): 0 additional Get calls!
+	for cyc := 2; cyc <= probefw.HeavyScanCycles+1; cyc++ {
+		probetest.FreezeNow(d, now.Add(time.Duration(cyc)*5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("cycle %d failed: %+v", cyc, res)
+		}
+	}
+	if getCount != 1 {
+		t.Fatalf("unchanged secret Get count = %d, want 1 (cached by UID+RV)", getCount)
+	}
+
+	// Bump ResourceVersion -> next scan window cache-misses and re-fetches!
+	sec2 := sec.DeepCopy()
+	sec2.ResourceVersion = "102"
+	_, _ = rawCS.CoreV1().Secrets("apps").Update(t.Context(), sec2, metav1.UpdateOptions{})
+	for cyc := 2; cyc <= probefw.HeavyScanCycles+1; cyc++ {
+		probetest.FreezeNow(d, now.Add(time.Duration(probefw.HeavyScanCycles+cyc)*5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("post-bump cycle %d failed: %+v", cyc, res)
+		}
+	}
+	if getCount != 2 {
+		t.Fatalf("bumped RV secret Get count = %d, want 2", getCount)
 	}
 }

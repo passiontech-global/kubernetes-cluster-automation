@@ -104,7 +104,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 			k := cn.Name + "/" + drv.Name
 			csiRep.Flag(csiVolumePressureGauge, k, []string{cn.Name, drv.Name})
 			summaryRep.Find(fmt.Sprintf("csinode/%s (%d/%d volumes)", k, used, limit))
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "csinode/"+k,
+			probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "csinode/"+k,
 				pvcExtEventCooldown, now, k8sevents.WarningEvent{
 					Name:      k8sevents.TruncatedEventName("csinode-pressure."+cn.Name+"."+drv.Name, k, now),
 					Namespace: "default",
@@ -239,7 +239,6 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	})
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err):
-		c.RefundTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now)
 		return false
 	case err != nil:
 		c.IncError(ctx)

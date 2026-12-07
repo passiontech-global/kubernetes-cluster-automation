@@ -4,6 +4,8 @@
 package rabbitmq
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
@@ -218,10 +221,11 @@ func TestRabbitClearQuietStuckUnreadyOnly(t *testing.T) {
 			}
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
-			chk.seen.Observe("prom/"+key, now.Add(-15*time.Minute))
+			mc := NewRabbitMQQuorumHealthCheck(p).(*probefw.ManagedCheck)
+			mc.FirstSeen().Observe("prom/"+key, now.Add(-15*time.Minute))
 			h := &rabbitHealPass{
-				p:        chk,
+				deps:     p,
+				seen:     mc.FirstSeen(),
 				log:      logr.Discard(),
 				now:      now,
 				census:   &rabbitCensus{byName: map[string]*corev1.Pod{key: pod}},
@@ -319,7 +323,7 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(stsA, stsB, bad, a1, b0, b1, b2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
+		chk := NewRabbitMQQuorumHealthCheck(p)
 
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("stuck-unready member must still FAIL the check")
@@ -342,7 +346,7 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(stsA, bad, a1, a2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
+		chk := NewRabbitMQQuorumHealthCheck(p)
 
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("stuck-unready member must FAIL the check")
@@ -620,7 +624,7 @@ func TestRabbitMQQuorumLeaderWithRolesPasses(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	if res := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck).
+	if res := NewRabbitMQQuorumHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("all queues holding a leader across members must pass: %+v", res)
 	}
@@ -690,7 +694,7 @@ func TestRabbitMQQuorumSkewClusterScoped(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	if res := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck).
+	if res := NewRabbitMQQuorumHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("cross-cluster term gap must not flag skew: %+v", res)
 	}
@@ -831,7 +835,7 @@ func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
 		// Keep one live healthy rabbitmq pod so census is non-empty and PromQL runs.
 		cs := fake.NewSimpleClientset(rabbitMQMemberPod("mq", "rabbitmq-server-0", true))
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
+		chk := NewRabbitMQQuorumHealthCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 
@@ -849,7 +853,7 @@ func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
+		chk := NewRabbitMQQuorumHealthCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 
@@ -1005,6 +1009,105 @@ func TestRabbitMQQuorumRejectsUnownedPodAndMissingSTS(t *testing.T) {
 		_ = probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
 			t.Fatalf("nil Spec.Replicas must fail closed, err=%v", err)
+		}
+	})
+}
+
+func TestRabbitMQStuckUnreadyRecoveryAndDeletionWithoutProm(t *testing.T) {
+	t.Run("stuck_unready recovers when Prometheus is unconfigured", func(t *testing.T) {
+		rabbitMQQuorumUnhealthyGauge.Reset()
+		base := time.Now()
+		// 1-of-2 Ready: stuck_unready emits gauge without deleting pod.
+		bad := rabbitMQClusterPod("mq", "rabbitmq", "rabbitmq-server-0", false)
+		bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-15 * time.Minute))
+		r1 := rabbitMQClusterPod("mq", "rabbitmq", "rabbitmq-server-1", true)
+		cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), bad, r1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = ""
+		p.Cfg.HTTPContent.AutoDetect = false
+		p.Cfg.HTTPContent.URLExplicit = false
+		probetest.FreezeNow(p, base)
+
+		chk := NewRabbitMQQuorumHealthCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("stuck_unready must FAIL")
+		}
+		if m := probetest.FindMetric(t, "node_automation_rabbitmq_quorum_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "reason": "stuck_unready"}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected stuck_unready gauge=1, got %v", m)
+		}
+
+		// Pod recovers Ready -> next sweep with Prometheus unconfigured must PASS and clear gauge.
+		recovered := bad.DeepCopy()
+		recovered.Status.Conditions[0].Status = corev1.ConditionTrue
+		recovered.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(2 * time.Minute))
+		if _, err := cs.CoreV1().Pods("mq").UpdateStatus(t.Context(), recovered, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("update pod status: %v", err)
+		}
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("recovered stuck_unready latched without Prometheus: %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_rabbitmq_quorum_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "reason": "stuck_unready"}); m != nil {
+			t.Fatalf("recovered stuck_unready gauge leaked: %v", m)
+		}
+	})
+
+	t.Run("Prom outage excludes stuck_unready and prunes deleted pods from carry", func(t *testing.T) {
+		rabbitMQQuorumUnhealthyGauge.Reset()
+		base := time.Now()
+		var promDown atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if promDown.Load() {
+				http.Error(w, "prom down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "file_descriptor_limit") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"mq","pod":"rabbitmq-server-1"},"value":[1700000000,"1"]},{"metric":{"namespace":"mq","pod":"rabbitmq-server-2"},"value":[1700000000,"1"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer srv.Close()
+
+		bad := rabbitMQClusterPod("mq", "rabbitmq", "rabbitmq-server-0", false)
+		bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-15 * time.Minute))
+		r1 := rabbitMQClusterPod("mq", "rabbitmq", "rabbitmq-server-1", true)
+		r2 := rabbitMQClusterPod("mq", "rabbitmq", "rabbitmq-server-2", true)
+		cs := fake.NewSimpleClientset(rabbitMQClusterSTS("mq", "rabbitmq", 3), bad, r1, r2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, base)
+
+		chk := NewRabbitMQQuorumHealthCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+
+		// Delete rabbitmq-server-2, make rabbitmq-server-0 Ready, and fail Prom.
+		_ = cs.CoreV1().Pods("mq").Delete(t.Context(), "rabbitmq-server-2", metav1.DeleteOptions{})
+		rec := bad.DeepCopy()
+		rec.Status.Conditions[0].Status = corev1.ConditionTrue
+		_, _ = cs.CoreV1().Pods("mq").UpdateStatus(t.Context(), rec, metav1.UpdateOptions{})
+		promDown.Store(true)
+
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("expected live rabbitmq-server-1 fd_limit_alarm carried during Prom outage")
+		}
+		if m := probetest.FindMetric(t, "node_automation_rabbitmq_quorum_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "reason": "stuck_unready"}); m != nil {
+			t.Fatalf("stuck_unready must not carry during Prom outage: %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_rabbitmq_quorum_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "rabbitmq-server-2", "reason": "fd_limit_alarm"}); m != nil {
+			t.Fatalf("deleted pod must be pruned from carry: %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_rabbitmq_quorum_unhealthy",
+			map[string]string{"namespace": "mq", "pod": "rabbitmq-server-1", "reason": "fd_limit_alarm"}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("live pod Prom alarm must carry during Prom outage, got %v", m)
 		}
 	})
 }

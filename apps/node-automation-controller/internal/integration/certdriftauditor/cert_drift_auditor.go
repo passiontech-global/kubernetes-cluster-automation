@@ -36,8 +36,6 @@ package certdriftauditor
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"strings"
 	"time"
@@ -49,6 +47,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -161,9 +160,10 @@ type webhookEntry struct {
 }
 
 type tlsSecretCacheEntry struct {
-	uid  types.UID
-	rv   string
-	meta tlsSecretMeta
+	uid     types.UID
+	rv      string
+	meta    tlsSecretMeta
+	invalid bool
 }
 
 type certDriftAuditor struct {
@@ -267,9 +267,9 @@ type certDriftAuditor struct {
 	liveRunMWC           []admissionv1.MutatingWebhookConfiguration
 	liveRunVWC           []admissionv1.ValidatingWebhookConfiguration
 	liveRunWebhooksSet   bool
-	liveRunCRDRefs       map[string]int32
+	liveRunCRDRefs       map[string][]int32
 	liveRunCRDRefsSet    bool
-	liveRunAPISvcRefs    map[string]int32
+	liveRunAPISvcRefs    map[string][]int32
 	liveRunAPISvcRefsSet bool
 
 	// Shared short-TTL cluster census across periodic modules (nil falls
@@ -289,10 +289,10 @@ func (a *certDriftAuditor) cachedWebhookConfigs() (
 	return a.liveRunMWC, a.liveRunVWC, a.liveRunWebhooksSet
 }
 
-func (a *certDriftAuditor) cachedCRDRefs() map[string]int32        { return a.liveRunCRDRefs }
-func (a *certDriftAuditor) crdRefsCached() bool                    { return a.liveRunCRDRefsSet }
-func (a *certDriftAuditor) cachedAPIServiceRefs() map[string]int32 { return a.liveRunAPISvcRefs }
-func (a *certDriftAuditor) apiSvcRefsCached() bool                 { return a.liveRunAPISvcRefsSet }
+func (a *certDriftAuditor) cachedCRDRefs() map[string][]int32        { return a.liveRunCRDRefs }
+func (a *certDriftAuditor) crdRefsCached() bool                      { return a.liveRunCRDRefsSet }
+func (a *certDriftAuditor) cachedAPIServiceRefs() map[string][]int32 { return a.liveRunAPISvcRefs }
+func (a *certDriftAuditor) apiSvcRefsCached() bool                   { return a.liveRunAPISvcRefsSet }
 
 // beginLiveRun clears the per-run read-sharing cache. Called once at
 // the top of run() so a failed sweep cannot leak a previous sweep's
@@ -414,27 +414,8 @@ func splitNSName(ref string) (ns, name string, ok bool) {
 // dead as its first-to-expire cert for alerting purposes. ok=false
 // when nothing parses.
 func earliestCertExpiryDays(bundle []byte, now time.Time) (float64, bool) {
-	var earliest *time.Time
-	rest := bundle
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		t := cert.NotAfter
-		if earliest == nil || t.Before(*earliest) {
-			earliest = &t
-		}
-	}
-	if earliest == nil {
+	earliest, ok := certx.EarliestPEMNotAfter(bundle)
+	if !ok {
 		return 0, false
 	}
 	return earliest.Sub(now).Hours() / 24, true

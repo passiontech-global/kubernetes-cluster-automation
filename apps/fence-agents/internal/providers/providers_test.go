@@ -934,3 +934,92 @@ func TestProvidersFailClosedOnAmbiguousAndUnknownPowerState(t *testing.T) {
 		t.Fatalf("expected error on cached unknown state, got (%q, %v)", st, err)
 	}
 }
+
+func TestConnectSkipsRedundantListCheckAuthForNonMonitorActions(t *testing.T) {
+	t.Run("datahub", func(t *testing.T) {
+		var listCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/portal/vps/services":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"vpsid": 52, "hostname": "n1", "power_state": "running"}},
+				})
+			case "/portal/vps/services/52":
+				_ = json.NewEncoder(w).Encode(map[string]any{"vpsid": 52, "hostname": "n1", "power_state": "running"})
+			case "/portal/vps/services/52/action":
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), DatahubSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "k",
+			"--plug", "n1",
+			"-o", "status",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitOK {
+			t.Fatalf("status failed: code=%d err=%s", code, errBuf.String())
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("datahub status list calls = %d, want 1 (no redundant CheckAuth)", got)
+		}
+
+		listCalls.Store(0)
+		code = fencing.Run(t.Context(), DatahubSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "k",
+			"-o", "monitor",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitOK || listCalls.Load() != 1 {
+			t.Fatalf("datahub monitor = (code=%d, calls=%d), want (0, 1)", code, listCalls.Load())
+		}
+	})
+
+	t.Run("virtualizor", func(t *testing.T) {
+		var listCalls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("act") {
+			case "listvs":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"vs": map[string]any{"54": map[string]any{"vpsid": "54", "hostname": "n1", "status": "1"}},
+				})
+			case "start":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "1"})
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		code := fencing.Run(t.Context(), VirtualizorSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "vk",
+			"--api-pass", "vp",
+			"--insecure", "true",
+			"--plug", "n1",
+			"-o", "status",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitOK {
+			t.Fatalf("status failed: code=%d err=%s", code, errBuf.String())
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("virtualizor status listvs calls = %d, want 1 (no redundant CheckAuth)", got)
+		}
+
+		listCalls.Store(0)
+		code = fencing.Run(t.Context(), VirtualizorSpec(), []string{
+			"--api-url", srv.URL,
+			"--api-key", "vk",
+			"--api-pass", "vp",
+			"--insecure", "true",
+			"-o", "monitor",
+		}, "v1.0.0", nil, &out, &errBuf)
+		if code != fencing.ExitOK || listCalls.Load() != 1 {
+			t.Fatalf("virtualizor monitor = (code=%d, calls=%d), want (0, 1)", code, listCalls.Load())
+		}
+	})
+}

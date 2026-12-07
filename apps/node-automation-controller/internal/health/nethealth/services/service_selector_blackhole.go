@@ -65,14 +65,20 @@ func init() {
 type serviceSelectorBlackholeCheck struct {
 	*probefw.Deps
 
-	seen          state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewServiceSelectorBlackholeCheck constructs the service-selector-blackhole check.
+// NewServiceSelectorBlackholeCheck constructs the service-selector-blackhole
+// check backed by probefw.NewManagedCheck.
 func NewServiceSelectorBlackholeCheck(d *probefw.Deps) probefw.Check {
-	return &serviceSelectorBlackholeCheck{Deps: d}
+	c := &serviceSelectorBlackholeCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameServiceSelectorBlackhole,
+		Gauge:           serviceBlackholeGauge,
+		WhyPrefix:       "service selector blackhole: ",
+		FirstSeenMinAge: serviceBlackholeMinAge,
+		Run:             c.run,
+	})
 }
 
 type workloadTemplateInfo struct {
@@ -81,38 +87,38 @@ type workloadTemplateInfo struct {
 	downscaled bool
 }
 
-func (c *serviceSelectorBlackholeCheck) Run(ctx context.Context) probefw.Result {
+func (c *serviceSelectorBlackholeCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, serviceBlackholeEventCooldown)
-	var rep probefw.SweepReport
 
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list services")
+		return sc.CarryInfraFinish("list services", fmt.Errorf("list services: %w", err))
 	}
 	slices, err := c.AllEndpointSlices(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list endpointslices")
+		return sc.CarryInfraFinish("list endpointslices", fmt.Errorf("list endpointslices: %w", err))
 	}
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list pods")
+		return sc.CarryInfraFinish("list pods", fmt.Errorf("list pods: %w", err))
 	}
 	deploys, err := c.AllDeployments(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list deployments")
+		return sc.CarryInfraFinish("list deployments", fmt.Errorf("list deployments: %w", err))
 	}
 	stss, err := c.AllStatefulSets(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list statefulsets")
+		return sc.CarryInfraFinish("list statefulsets", fmt.Errorf("list statefulsets: %w", err))
 	}
 	dss, err := c.AllDaemonSets(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list daemonsets")
+		return sc.CarryInfraFinish("list daemonsets", fmt.Errorf("list daemonsets: %w", err))
 	}
 	rss, err := c.AllReplicaSets(ctx)
 	if err != nil {
-		return carryBlackholeOnErr(&rep, &c.emitted, err, "list replicasets")
+		return sc.CarryInfraFinish("list replicasets", fmt.Errorf("list replicasets: %w", err))
 	}
 
 	readyBySvc := kube.ReadyEndpointsByService(slices)
@@ -180,9 +186,6 @@ func (c *serviceSelectorBlackholeCheck) Run(ctx context.Context) probefw.Result 
 		})
 	}
 
-	seenKeys := map[string]bool{}
-	defer c.seen.Prune(func(k string) bool { return seenKeys[k] })
-
 	for i := range svcs {
 		svc := &svcs[i]
 		if svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Selector) == 0 {
@@ -225,29 +228,17 @@ func (c *serviceSelectorBlackholeCheck) Run(ctx context.Context) probefw.Result 
 		}
 
 		obsKey := svcKey + "/" + reason
-		seenKeys[obsKey] = true
-		first, _ := c.seen.Observe(obsKey, now)
-		if now.Sub(first) < serviceBlackholeMinAge {
+		if !sc.Persisted(obsKey) {
 			continue
 		}
 
-		rep.Emit(serviceBlackholeGauge, obsKey,
+		sc.Emit(obsKey,
 			[]string{svc.Namespace, svc.Name, reason},
 			fmt.Sprintf("%s [%s]", svcKey, reason))
 		c.emitBlackholeEvent(ctx, svc, reason, detail, now)
 	}
 
-	return rep.Result(&c.emitted, serviceBlackholeGauge.DeleteLabelValues,
-		"service selector blackhole: ", ", ")
-}
-
-func carryBlackholeOnErr(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], err error, what string) probefw.Result {
-	for k, lv := range ledger.Last() {
-		rep.Carry(k, lv)
-	}
-	rep.InfraErr(fmt.Errorf("%s: %w", what, err))
-	return rep.Result(ledger, serviceBlackholeGauge.DeleteLabelValues,
-		"service selector blackhole: ", ", ")
+	return sc.Finish()
 }
 
 // rolloutOwnerName returns the owning argoproj.io Rollout name for a

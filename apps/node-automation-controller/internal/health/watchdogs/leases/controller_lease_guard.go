@@ -35,7 +35,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -65,11 +64,7 @@ type controllerLeaseGuardCheck struct {
 	// on the pod under kube.AnnoFirstSeenKSMWedge) — a restart
 	// resumes the count instead of re-arming it.
 	wedgeSeen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
 	// thrashEmitted is the stateful-split-brain twin for the thrashing tuples.
-	emitted       state.GaugeLedger[string]
 	thrashEmitted state.GaugeLedger[string]
 
 	// ksmLogProbe is the pod log-tail seam — tests inject a
@@ -94,10 +89,17 @@ type leaseTransitionSample struct {
 }
 
 // NewControllerLeaseGuardCheck builds the lease guard — its state is
-// the transitions/wedgeSeen/emitted ledgers; heal cooldowns ride the
+// the transitions/wedgeSeen/thrashEmitted ledgers; heal cooldowns ride the
 // shared Deps.Heals set.
 func NewControllerLeaseGuardCheck(d *probefw.Deps) probefw.Check {
-	return &controllerLeaseGuardCheck{Deps: d}
+	c := &controllerLeaseGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameControllerLeaseGuard,
+		Gauge:     controllerLeaseUnhealthyGauge,
+		WhyPrefix: "controller leases unhealthy: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -173,16 +175,16 @@ func init() {
 		controllerLeaseThrashingGauge)
 }
 
-// checkControllerLeaseGuard sweeps the watched namespaces' Leases for
-// the flap and expired-lease signatures, then the KSM wedge healer.
-// A per-namespace list error marks the check infra-failed but does
-// not stop the sweep — and the failed namespace's held tuples carry
-// forward so "never evaluated" never reads as "resolved".
-func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+// run sweeps the watched namespaces' Leases for the flap and expired-lease
+// signatures, then the KSM wedge healer. A per-namespace list error marks the
+// check infra-failed but does not stop the sweep — and the failed namespace's
+// held tuples carry forward so "never evaluated" never reads as "resolved".
+func (p *controllerLeaseGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	lastEmitted := sc.Last()
 
-	var rep, thrashRep probefw.SweepReport
+	var thrashRep probefw.SweepReport
 
 	// podsCache memoizes the per-namespace pod slice the
 	// expired-lease heuristic needs — filtered client-side from the
@@ -222,9 +224,9 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	// them carry forward rather than silently passing.
 	allLeases, err := p.AllLeases(ctx)
 	if err != nil {
-		rep.InfraErr(fmt.Errorf("list leases: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list leases: %w", err))
 		for _, ns := range leaseGuardNamespaces {
-			p.carryNamespace(&rep, &thrashRep, liveLeases, ns)
+			p.carryNamespace(&sc.Report, &thrashRep, liveLeases, lastEmitted, ns)
 		}
 	} else {
 		leasesByNS := map[string][]coordinationv1.Lease{}
@@ -253,8 +255,8 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 				key := ns + "/" + lease.Name
 				liveLeases[key] = true
 				if p.leaseFlapping(key, lease, now) {
-					p.emitUnhealthy(&rep, ns, lease.Name, leaseReasonFlapping)
-					rep.Find(key + "(" + leaseReasonFlapping + ")")
+					p.emitUnhealthy(&sc.Report, ns, lease.Name, leaseReasonFlapping)
+					sc.Report.Find(key + "(" + leaseReasonFlapping + ")")
 				}
 				// stateful-split-brain — the tighter early-warning under the flap
 				// threshold: >=4 transitions inside 10m is election
@@ -262,7 +264,7 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 				if p.leaseThrashing(key, now) {
 					thrashRep.Flag(controllerLeaseThrashingGauge, key,
 						[]string{ns, lease.Name})
-					rep.Find(key + "(thrashing)")
+					sc.Report.Find(key + "(thrashing)")
 				}
 				if !leaseStaleWindow(lease, leaseNow) {
 					continue
@@ -271,8 +273,8 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 				if err != nil {
 					if !podsNSFailed {
 						podsNSFailed = true
-						rep.InfraErr(fmt.Errorf("list pods in %s: %w", ns, err))
-						p.carryNamespace(&rep, &thrashRep, liveLeases, ns)
+						sc.Report.InfraErr(fmt.Errorf("list pods in %s: %w", ns, err))
+						p.carryNamespace(&sc.Report, &thrashRep, liveLeases, lastEmitted, ns)
 					}
 					continue
 				}
@@ -283,9 +285,9 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 					// elector (pod-status checks own that class).
 					continue
 				}
-				p.emitUnhealthy(&rep, ns, lease.Name,
+				p.emitUnhealthy(&sc.Report, ns, lease.Name,
 					leaseReasonExpiredRunningPods)
-				rep.Find(key + "(" + leaseReasonExpiredRunningPods + ")")
+				sc.Report.Find(key + "(" + leaseReasonExpiredRunningPods + ")")
 				if ambiguous {
 					// The "<lease>-*" fallback matched pods from more
 					// than one controller — the oldest pod is not
@@ -302,11 +304,10 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	p.pruneTransitions(liveLeases)
 
-	rep.InfraErr(p.checkKSMWedged(ctx, log, now, &rep))
+	sc.Report.InfraErr(p.checkKSMWedged(ctx, log, now, &sc.Report, lastEmitted))
 
 	thrashRep.Close(&p.thrashEmitted, controllerLeaseThrashingGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, controllerLeaseUnhealthyGauge.DeleteLabelValues,
-		"controller leases unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -406,9 +407,9 @@ func (p *controllerLeaseGuardCheck) emitUnhealthy(
 // "not evaluated" must not read as "resolved", or one API flap would
 // prune live series and re-arm every persistence window.
 func (p *controllerLeaseGuardCheck) carryNamespace(
-	rep, thrashRep *probefw.SweepReport, liveLeases map[string]bool, ns string) {
+	rep, thrashRep *probefw.SweepReport, liveLeases map[string]bool, lastEmitted map[string][]string, ns string) {
 
-	for k, lv := range p.emitted.Last() {
+	for k, lv := range lastEmitted {
 		if strings.HasPrefix(k, ns+"/") {
 			rep.Carry(k, lv)
 		}

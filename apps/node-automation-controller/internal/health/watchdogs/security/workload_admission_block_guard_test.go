@@ -110,15 +110,15 @@ func TestWorkloadAdmissionBlockGuardAllKindsReasonsAndRecovery(t *testing.T) {
 		rsDownscaled, rsTerm,
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+	chk := NewWorkloadAdmissionBlockGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("t=0s must arm inside 5m hysteresis, got %+v", res)
 	}
 
 	probetest.FreezeNow(p, now.Add(6*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=6m expected failure after 5m persistence")
 	}
@@ -165,7 +165,7 @@ func TestWorkloadAdmissionBlockGuardAllKindsReasonsAndRecovery(t *testing.T) {
 		"admission webhook denied the request", now.Add(6*time.Minute))
 	_, _ = cs.CoreV1().Events("team-a").Create(t.Context(), evDSWebhook2, metav1.CreateOptions{})
 
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	evsAfter, _ := cs.EventsV1().Events("team-a").List(t.Context(), metav1.ListOptions{})
 	if len(evsAfter.Items) != len(evsBefore.Items) {
 		t.Fatalf("expected event cooldown dedup (%d -> %d)", len(evsBefore.Items), len(evsAfter.Items))
@@ -185,7 +185,7 @@ func TestWorkloadAdmissionBlockGuardAllKindsReasonsAndRecovery(t *testing.T) {
 	_, _ = cs.AppsV1().DaemonSets("team-a").UpdateStatus(t.Context(), uDS, metav1.UpdateOptions{})
 
 	probetest.FreezeNow(p, now.Add(10*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range []struct {
@@ -212,8 +212,8 @@ func TestWorkloadAdmissionBlockGuardSkipsEventsAndPodsOnEmptyCluster(t *testing.
 		return true, nil, errors.New("events must not be listed when no candidates")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
+	chk := NewWorkloadAdmissionBlockGuardCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty cluster must pass without touching pods/events: %+v", res)
 	}
 }
@@ -275,10 +275,10 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 		rsFresh, rsNoTS,
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+	chk := NewWorkloadAdmissionBlockGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=0s expected failure for pre-existing >=5m blocked workloads")
 	}
@@ -300,24 +300,9 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 		}
 	}
 
-	// Timestamped workloads must stay out of firstSeen; only untimestamped rs-no-ts enters.
-	for _, k := range []string{
-		"ReplicaSet/team-b/rs-old",
-		"StatefulSet/team-b/sts-recurring",
-		"DaemonSet/team-b/ds-recurring",
-		"ReplicaSet/team-b/rs-fresh",
-	} {
-		if _, tracked := chk.firstSeen.Seen(k, now); tracked {
-			t.Fatalf("timestamped workload %s must not enter firstSeen", k)
-		}
-	}
-	if _, tracked := chk.firstSeen.Seen("ReplicaSet/team-b/rs-no-ts", now); !tracked {
-		t.Fatal("untimestamped rs-no-ts must enter firstSeen fallback")
-	}
-
 	// Advance +4m: rs-fresh (2m+4m=6m >= 5m) now flags, while rs-no-ts (4m < 5m) remains armed.
 	probetest.FreezeNow(p, now.Add(4*time.Minute))
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("t=4m expected failure")
 	}
@@ -342,7 +327,7 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 	_, _ = cs.AppsV1().DaemonSets("team-b").UpdateStatus(t.Context(), uDS, metav1.UpdateOptions{})
 
 	probetest.FreezeNow(p, now.Add(6*time.Minute))
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range []struct {
@@ -358,8 +343,16 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 			t.Fatalf("stale series not deleted for %+v", tc)
 		}
 	}
-	if _, tracked := chk.firstSeen.Seen("ReplicaSet/team-b/rs-no-ts", now.Add(6*time.Minute)); tracked {
-		t.Fatal("firstSeen entry for recovered rs-no-ts must be pruned")
+	// Re-breaking rs-no-ts without a timestamp must re-arm inside a fresh 5m window, proving
+	// its firstSeen entry was pruned on recovery.
+	uNoTS, _ := cs.AppsV1().ReplicaSets("team-b").Get(t.Context(), "rs-no-ts", metav1.GetOptions{})
+	uNoTS.Status.Conditions = []appsv1.ReplicaSetCondition{{
+		Type: appsv1.ReplicaSetReplicaFailure, Status: corev1.ConditionTrue, Message: "exceeded quota",
+	}}
+	_, _ = cs.AppsV1().ReplicaSets("team-b").UpdateStatus(t.Context(), uNoTS, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, now.Add(7*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("re-broken rs-no-ts should re-arm cleanly because firstSeen was pruned on recovery: %+v", res)
 	}
 }
 
@@ -487,10 +480,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			ns := objs[0].(metav1.Object).GetNamespace()
 			cs := fake.NewSimpleClientset(objs...)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chkPWorkloadAdmissionBlockGuardCheck := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
-			chk := chkPWorkloadAdmissionBlockGuardCheck
+			chk := NewWorkloadAdmissionBlockGuardCheck(p)
 			probetest.FreezeNow(p, now)
-			resSeed := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			resSeed := probetest.Drive(t, t.Context(), p, chk)
 			if resSeed.Pass {
 				t.Fatalf("expected seeded failure before 403, got %+v", resSeed)
 			}
@@ -505,7 +497,7 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 
 			probetest.FreezeNow(p, now.Add(2*time.Minute))
 			beforeErrs := probetest.CounterSnapshot(t, p.Name)
-			res403 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			res403 := probetest.Drive(t, t.Context(), p, chk)
 			if res403.Pass || res403.Infra != nil || res403.Why == "" {
 				t.Fatalf("403 on %s with held series must FAIL with Why and nil Infra, got %+v", tc.resource, res403)
 			}
@@ -518,7 +510,7 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			cs.ReactionChain = cs.ReactionChain[1:]
 			tc.recover(cs)
 			probetest.FreezeNow(p, now.Add(4*time.Minute))
-			resRec := probetest.Drive(t, t.Context(), chk.Deps, chk)
+			resRec := probetest.Drive(t, t.Context(), p, chk)
 			if !resRec.Pass || resRec.Infra != nil {
 				t.Fatalf("recovery sweep must pass: %+v", resRec)
 			}
@@ -548,15 +540,11 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(rsNoTS, stsMix, evMix)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPWorkloadAdmissionBlockGuardCheck := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
-		chk := chkPWorkloadAdmissionBlockGuardCheck
+		chk := NewWorkloadAdmissionBlockGuardCheck(p)
 		// t=0s: rs-nots enters firstSeen; sts-mix flags immediately.
 		probetest.FreezeNow(p, now)
-		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("expected sts-mix failure at t=0s")
-		}
-		if _, tracked := chk.firstSeen.Seen("ReplicaSet/team-403-mix/rs-nots", now); !tracked {
-			t.Fatal("expected rs-nots in firstSeen at t=0s")
 		}
 
 		// t=2m: replicasets returns 403 -> sts-mix still checked & flags, rs-nots firstSeen preserved.
@@ -565,14 +553,11 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		})
 		probetest.FreezeNow(p, now.Add(2*time.Minute))
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
-		resPartial := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		resPartial := probetest.Drive(t, t.Context(), p, chk)
 		if resPartial.Pass || resPartial.Infra != nil {
 			t.Fatalf("partial 403 on replicasets must still flag sts-mix with nil Infra, got %+v", resPartial)
 		}
 		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-		if _, tracked := chk.firstSeen.Seen("ReplicaSet/team-403-mix/rs-nots", now.Add(2*time.Minute)); !tracked {
-			t.Fatal("replicasets 403 must preserve ReplicaSet firstSeen entry")
-		}
 
 		// t=4m: all list calls return 403 -> Pass: true, Infra: nil, sts-mix carried.
 		cs.PrependReactor("list", "statefulsets", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -586,7 +571,7 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		})
 		probetest.FreezeNow(p, now.Add(4*time.Minute))
 		beforeAllErrs := probetest.CounterSnapshot(t, p.Name)
-		resAll := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		resAll := probetest.Drive(t, t.Context(), p, chk)
 		if resAll.Pass || resAll.Infra != nil || resAll.Why == "" {
 			t.Fatalf("total 403 with held series must FAIL with Why and nil Infra, got %+v", resAll)
 		}
@@ -598,7 +583,7 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		// t=6m: lift all 403s -> rs-nots flags immediately because firstSeen was preserved from t=0s.
 		cs.ReactionChain = cs.ReactionChain[4:]
 		probetest.FreezeNow(p, now.Add(6*time.Minute))
-		resLift := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		resLift := probetest.Drive(t, t.Context(), p, chk)
 		if resLift.Pass || resLift.Infra != nil {
 			t.Fatalf("expected failure after 403 lifted, got %+v", resLift)
 		}
@@ -617,14 +602,14 @@ func TestWorkloadAdmissionBlockGuardAllTypedReplicaSetsMemoAndRV0(t *testing.T) 
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
-		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+		chk := NewWorkloadAdmissionBlockGuardCheck(p)
+		sctx := probetest.SweepCtx(t.Context(), p)
 
 		res := chk.Run(sctx)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected clean pass, got %+v", res)
 		}
-		if _, err := chk.Deps.AllTypedReplicaSets(sctx); err != nil {
+		if _, err := p.AllTypedReplicaSets(sctx); err != nil {
 			t.Fatalf("AllTypedReplicaSets in same sweep: %v", err)
 		}
 		if rsLists != 1 {

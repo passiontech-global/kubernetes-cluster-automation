@@ -24,12 +24,12 @@ import "strings"
 func ParseShellKV(data string) map[string]string {
 	vars := map[string]string{}
 	for line := range strings.SplitSeq(data, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(strings.TrimRight(line, "\r"), " \t")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if v, ok := strings.CutPrefix(line, "export "); ok {
-			line = strings.TrimSpace(v)
+			line = strings.TrimLeft(v, " \t")
 		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
@@ -39,20 +39,9 @@ func ParseShellKV(data string) map[string]string {
 		if key == "" {
 			continue
 		}
-		vars[key] = parseScalar(parseValue(strings.TrimSpace(val)))
+		vars[key] = parseValue(strings.TrimLeft(val, " \t"))
 	}
 	return vars
-}
-
-// parseScalar strips surrounding single/double quotes.
-func parseScalar(v string) string {
-	if len(v) >= 2 {
-		if (v[0] == '"' && v[len(v)-1] == '"') ||
-			(v[0] == '\'' && v[len(v)-1] == '\'') {
-			return v[1 : len(v)-1]
-		}
-	}
-	return v
 }
 
 // parseValue cuts a raw VALUE at the first '#' that opens a bash
@@ -60,12 +49,21 @@ func parseScalar(v string) string {
 // after whitespace). A '#' inside quotes or glued to the previous
 // word is literal (KEY="a # b" → `a # b`, KEY=a#b → `a#b`), and a
 // comment after a quoted value is stripped too (KEY="a b" # note →
-// `a b`) — bash `source` parity.
+// `a b`) — bash `source` parity. Double-quoted values unescape \" \\
+// \$ \`, single-quoted values are strictly literal, and unquoted
+// backslashes escape the next byte (e.g. \# or \ ).
 func parseValue(val string) string {
 	var out strings.Builder
+	var pendingWS strings.Builder
 	out.Grow(len(val))
 	var quote byte
 	wordStart := true // the value itself begins a word
+	flushWS := func() {
+		if pendingWS.Len() > 0 {
+			out.WriteString(pendingWS.String())
+			pendingWS.Reset()
+		}
+	}
 	for i := 0; i < len(val); i++ {
 		ch := val[i]
 		if quote != 0 {
@@ -73,26 +71,46 @@ func parseValue(val string) string {
 				quote = 0
 				continue // closing quote consumed
 			}
+			if quote == '"' && ch == '\\' && i+1 < len(val) {
+				next := val[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					out.WriteByte(next)
+					i++
+					continue
+				}
+			}
 			out.WriteByte(ch)
 			continue
 		}
 		switch ch {
 		case '"', '\'':
+			flushWS()
 			quote = ch
 			wordStart = false
 			// opening quote consumed — content follows
+		case '\\':
+			flushWS()
+			wordStart = false
+			if i+1 < len(val) {
+				out.WriteByte(val[i+1])
+				i++
+			} else {
+				out.WriteByte(ch)
+			}
 		case ' ', '\t':
 			wordStart = true
-			out.WriteByte(ch)
+			pendingWS.WriteByte(ch)
 		case '#':
 			if wordStart {
-				return strings.TrimSpace(out.String())
+				return out.String()
 			}
+			flushWS()
 			out.WriteByte(ch)
 		default:
+			flushWS()
 			wordStart = false
 			out.WriteByte(ch)
 		}
 	}
-	return strings.TrimSpace(out.String())
+	return out.String()
 }

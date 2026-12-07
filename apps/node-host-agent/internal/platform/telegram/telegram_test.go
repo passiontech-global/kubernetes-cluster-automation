@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSendHTMLAndNoTokenLeak(t *testing.T) {
@@ -50,5 +51,73 @@ func TestSendHTMLAndNoTokenLeak(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret-token-xyz") {
 		t.Fatalf("error leaked bot token: %v", err)
+	}
+
+	if got := EscapeHTML(`a"b<c>&`); got != "a&quot;b&lt;c&gt;&amp;" {
+		t.Fatalf("EscapeHTML = %q", got)
+	}
+	if err := SendHTML(t.Context(), srv.Client(), srv.URL, "tok", "-1001", "not-a-num", "hi"); err == nil {
+		t.Fatal("expected error for invalid threadID")
+	}
+
+	var calls int
+	okFalseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+	}))
+	defer okFalseSrv.Close()
+	err = SendHTML(t.Context(), okFalseSrv.Client(), okFalseSrv.URL, "tok", "-1001", "", "hi")
+	if err == nil || !strings.Contains(err.Error(), "chat not found") || calls != 2 {
+		t.Fatalf("got err=%v calls=%d, want 429 retry + ok:false error", err, calls)
+	}
+}
+
+func TestTruncateHTMLClosesTagsAndEntityFallback(t *testing.T) {
+	in := "<b>Header</b>\n<pre><code>" + strings.Repeat("a", 5000) + "&amp;tail</code></pre>"
+	got := truncateHTML(in, maxMessageRunes)
+	if utf8.RuneCountInString(got) > maxMessageRunes {
+		t.Fatalf("truncated HTML exceeded %d runes: %d", maxMessageRunes, utf8.RuneCountInString(got))
+	}
+	if !strings.HasSuffix(got, "...</code></pre>") {
+		t.Fatalf("expected closed tags suffix, got tail: %q", got[len(got)-40:])
+	}
+
+	// Incomplete tag/entity near cut boundary is dropped rather than clipped mid-token.
+	edge := "<b>ok</b> " + strings.Repeat("x", 40) + "&quot;<code>abc</code>"
+	gotEdge := truncateHTML(edge, 55)
+	if strings.Contains(gotEdge, "&qu") || !strings.HasSuffix(gotEdge, "...") {
+		t.Fatalf("broken entity or missing ellipsis in %q", gotEdge)
+	}
+
+	// HTTP 400 can't parse entities retries once as plain text without parse_mode.
+	var payloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		payloads = append(payloads, p)
+		if len(payloads) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unclosed start tag"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	if err := SendHTML(t.Context(), srv.Client(), srv.URL, "tok", "-1001", "", "<b>unclosed"); err != nil {
+		t.Fatalf("SendHTML parse-entities fallback failed: %v", err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(payloads))
+	}
+	if payloads[0]["parse_mode"] != "HTML" {
+		t.Fatalf("first attempt parse_mode = %v", payloads[0]["parse_mode"])
+	}
+	if _, hasPM := payloads[1]["parse_mode"]; hasPM {
+		t.Fatalf("fallback attempt must omit parse_mode: %+v", payloads[1])
 	}
 }

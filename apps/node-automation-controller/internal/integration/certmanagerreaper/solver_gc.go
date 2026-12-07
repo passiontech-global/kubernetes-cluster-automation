@@ -171,10 +171,11 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		func(t solverCandidate) string { return t.kind + " " + t.ns + "/" + t.name },
 		func() { metrics.IncError(r.queue) })
 
+	confirmChallenges := map[string]nsChallengeState{}
 	deleted, failed, capped := reap.Sweep(ctx, log, orphans, reap.Options[solverCandidate]{
 		Cap: acmeSolverGCCap,
 		Confirm: func(ctx context.Context, t solverCandidate) (bool, error) {
-			return r.confirmSolverOrphan(ctx, t, now)
+			return r.confirmSolverOrphanMemo(ctx, t, now, confirmChallenges)
 		},
 		LogTarget: func(log logr.Logger, t solverCandidate) {
 			log.Info("DELETE: orphan ACME http01 solver",
@@ -235,7 +236,7 @@ func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now
 	return nsChallengeState{byName: byName, hasActive: hasActive}
 }
 
-func (r *certManagerReaper) confirmSolverOrphan(ctx context.Context, c solverCandidate, now time.Time) (bool, error) {
+func (r *certManagerReaper) confirmSolverOrphanMemo(ctx context.Context, c solverCandidate, now time.Time, memo map[string]nsChallengeState) (bool, error) {
 	for _, ref := range c.owners {
 		if ref.Kind != "Challenge" {
 			continue
@@ -262,7 +263,16 @@ func (r *certManagerReaper) confirmSolverOrphan(ctx context.Context, c solverCan
 		}
 		return challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge), nil
 	}
-	st := r.loadNSChallenges(ctx, c.ns, now)
+	var st nsChallengeState
+	if memo != nil {
+		var ok bool
+		if st, ok = memo[c.ns]; !ok {
+			st = r.loadNSChallenges(ctx, c.ns, now)
+			memo[c.ns] = st
+		}
+	} else {
+		st = r.loadNSChallenges(ctx, c.ns, now)
+	}
 	if st.err != nil {
 		return false, confirmErr{err: st.err}
 	}

@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,8 +31,37 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+type crdStoredVerTestHarness struct {
+	*crdStoredVerCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *crdStoredVerTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newCRDStoredVerTestHarness(d *probefw.Deps) *crdStoredVerTestHarness {
+	c := &crdStoredVerCheck{
+		Deps:            d,
+		migrateEnabled:  envx.Gate("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", false),
+		svmRetryEnabled: envx.Gate("NODE_AUTOMATION_SVM_RETRY_ENABLED", false),
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameCRDStoredVersionsGuard,
+		Gauge:         crdStoredVerDriftGauge,
+		WhyPrefix:     "crd storedVersions drift: ",
+		JoinSep:       ", ",
+		EventCooldown: crdStoredVerEventCooldown,
+		EventMaxSweep: 20,
+		Run:           c.run,
+	})
+	return &crdStoredVerTestHarness{crdStoredVerCheck: c, mc: mc}
+}
 
 var crdStoredVerTestFooGVR = schema.GroupVersionResource{
 	Group: "example.com", Version: "v1", Resource: "foos",
@@ -117,7 +147,7 @@ func TestCRDStoredVersionsGuardDetection(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, crdMulti, crdUnserved, crdHealthy, cr1)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := newCRDStoredVerTestHarness(p)
 
 		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
@@ -182,7 +212,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, crd, cr1, cr2)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		chk := chkPCrdStoredVerCheck
 		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
@@ -241,7 +271,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, objs...)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		base := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 		chk := chkPCrdStoredVerCheck
@@ -301,7 +331,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		chk := chkPCrdStoredVerCheck
 		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
@@ -332,7 +362,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, crd, cr1)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		chk := chkPCrdStoredVerCheck
 		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
@@ -351,7 +381,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		chk := chkPCrdStoredVerCheck
 		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass || res.Infra != nil {
@@ -385,7 +415,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		base := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 		chk := chkPCrdStoredVerCheck
@@ -426,7 +456,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		base := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 		chk := chkPCrdStoredVerCheck
@@ -443,7 +473,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		dyn2 := testutil.NewFakeDyn(kinds, crd.DeepCopy(), termCR)
 		p2 := probetest.NewDeps(fake.NewSimpleClientset(), dyn2)
 		probetest.FreezeNow(p2, base)
-		chk2 := NewCRDStoredVersionsGuardCheck(p2).(*crdStoredVerCheck)
+		chk2 := newCRDStoredVerTestHarness(p2)
 		_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
 		gotCRD, _ := dyn2.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		svs, _, _ := unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
@@ -483,7 +513,7 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		p.NodeReader = reader
 		chk := chkPCrdStoredVerCheck
 		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
@@ -524,7 +554,7 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chkPCrdStoredVerCheck := newCRDStoredVerTestHarness(p)
 		chk := chkPCrdStoredVerCheck
 		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
@@ -600,7 +630,7 @@ func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
 			cs := fake.NewSimpleClientset()
 			p := probetest.NewDeps(cs, dyn)
 			probetest.FreezeNow(p, base)
-			chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+			chk := newCRDStoredVerTestHarness(p)
 
 			beforeErrs := probetest.CounterSnapshot(t, p.Name)
 			_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
@@ -693,7 +723,7 @@ func TestCRDStoredVersionsGuardTerminatingCRDsAndDeadFinalizers(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	p.Meta = metaClient
 	probetest.FreezeNow(p, base)
-	chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+	chk := newCRDStoredVerTestHarness(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {

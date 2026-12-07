@@ -80,7 +80,13 @@ func (w *DirWatcher) fingerprint() string {
 	h := sha256.New()
 	var files []string
 	for _, d := range w.Dirs {
-		_ = filepath.WalkDir(d, func(p string, e fs.DirEntry, err error) error {
+		// filepath.WalkDir uses os.Lstat on root and does not follow
+		// root symlinks; resolve symlinked ConfigMap/Secret mount roots.
+		root := d
+		if resolved, err := filepath.EvalSymlinks(d); err == nil {
+			root = resolved
+		}
+		_ = filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 			if err != nil {
 				w.log().Debug("hostconfig: watcher walk error — entry skipped",
 					"dir", d, "path", p, "error", err)
@@ -98,7 +104,7 @@ func (w *DirWatcher) fingerprint() string {
 			// group on each kubelet symlink rotation); a dot-named
 			// file is just skipped. The root itself is exempt — a
 			// deliberately dot-named watched dir must stay watchable.
-			if p != d && strings.HasPrefix(e.Name(), ".") {
+			if p != root && strings.HasPrefix(e.Name(), ".") {
 				if e.IsDir() {
 					return filepath.SkipDir
 				}
@@ -107,7 +113,13 @@ func (w *DirWatcher) fingerprint() string {
 			if e.IsDir() {
 				return nil
 			}
-			files = append(files, p)
+			logical := p
+			if root != d {
+				if rel, rerr := filepath.Rel(root, p); rerr == nil {
+					logical = filepath.Join(d, rel)
+				}
+			}
+			files = append(files, logical)
 			return nil
 		})
 	}

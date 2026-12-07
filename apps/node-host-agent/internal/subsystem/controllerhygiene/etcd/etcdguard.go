@@ -184,61 +184,31 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// single-member etcd. Rate-limited to once per hour; a failed
 	// save or an invalid snapshot aborts the whole remediation —
 	// keep last-good, retry at the next guard window.
-	if !c.savePreMaintSnapshot(gctx) {
+	if !c.savePreMaintSnapshot(gctx, st.dbSize) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
 
-	// Stale apiserver events are the classic quota-filler after a
-	// control-plane outage — purge first so the rescue's compaction
-	// has garbage to drop. Cutoff keeps the apiserver's own 1h event
-	// TTL: only GC debt is deleted, fresh events survive.
-	perr := c.d.Cfg.EvpurgeRunFn(gctx, eventpurge.Config{
-		Client:   c.d.EnsureClient(),
-		API:      "https://" + c.d.Cfg.Hub.SelfEndpoint,
-		CAFile:   c.d.Cfg.AdminCA,
-		CertFile: c.d.Cfg.AdminCert,
-		KeyFile:  c.d.Cfg.AdminKey,
-	}, c.d.Cfg.Clock.Now().Add(-cdeps.EventStaleAge), out)
-	out.flush()
-	if perr != nil {
-		// Logged on its own — a purge miss does NOT fail the cycle
-		// when the quota-remediating step still lands below.
-		c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: evpurge failed: %v", perr))
-	}
-	// remediated tracks the step that actually relieves the quota:
-	// the online rescue (compact+defrag). eventpurge only drops event
-	// GC debt so the rescue has garbage to free — when the rescue
-	// ran, its result IS the verdict, even if eventpurge failed
-	// upstream (the purge failure stays logged above either way).
 	var remediated bool
-	// A dead gctx here means eventpurge (or a cancelled parent) ate
-	// the whole budget — spawn no further calls that can only fail;
-	// the rescue is idempotent and retries in the next window.
-	if gctx.Err() == nil {
-		rerr := c.d.Cfg.EtcdRescueFn(gctx, etcdmaint.Config{
-			K0sDir:   c.d.Cfg.K0sDir,
-			Endpoint: c.d.Cfg.EtcdGuard.Endpoint,
-			// OnlineOnly: this is background auto-maintenance — the
-			// systemctl-stop + standalone-etcd defrag would take the
-			// control plane down and stays a manual rescue-etcd
-			// action.
-			OnlineOnly: true,
-			// The guard is a loop, not an operator: cap each spawned
-			// command far below etcdmaint's interactive default
-			// (defaultCallTimeout = 10m) so ~12 sequential calls
-			// stay near the guard budget instead of ~2h.
-			CallTimeout: cdeps.DefaultEtcdGuardCallTimeout,
-		}, out)
-		out.flush()
-		if rerr != nil {
-			c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: rescue incomplete: %v", rerr))
+	if nospace {
+		// Under NOSPACE, etcd rejects all apiserver DELETE mutations until
+		// compact+defrag+alarm-disarm relieves the quota (C-01). Run
+		// EtcdRescueFn first to disarm NOSPACE, then run bounded evpurge
+		// and a follow-up online compact+defrag for the purged revisions.
+		remediated = c.runEtcdRescue(gctx, out) == nil
+		if remediated && gctx.Err() == nil {
+			if perr := c.runEvpurgeBounded(gctx, out); perr == nil && gctx.Err() == nil {
+				_ = c.runEtcdRescue(gctx, out)
+			}
 		}
-		remediated = rerr == nil
 	} else {
-		// The budget died inside eventpurge — the rescue never ran,
-		// so the cycle is incomplete, not a clean ok.
-		remediated = false
+		_ = c.runEvpurgeBounded(gctx, out)
+		// A dead gctx here means evpurge (or a cancelled parent) ate
+		// the whole budget — spawn no further calls that can only fail;
+		// the rescue is idempotent and retries in the next window.
+		if gctx.Err() == nil {
+			remediated = c.runEtcdRescue(gctx, out) == nil
+		}
 	}
 	if errors.Is(gctx.Err(), context.DeadlineExceeded) {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
@@ -379,7 +349,7 @@ func (c *GuardCheck) maybeFragDefrag(ctx context.Context, st etcdStatusInfo, aer
 		st.dbSize>>20, st.dbUse>>20, fragRatio, c.d.Cfg.EtcdGuard.DefragFragRatio))
 	c.d.State.RateSpend(cdeps.FileRateEtcdFragDefrag)
 
-	if !c.savePreMaintSnapshot(gctx) {
+	if !c.savePreMaintSnapshot(gctx, st.dbSize) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckEtcd, "snapshot_error").Inc()
 		return
 	}
@@ -466,6 +436,8 @@ type etcdStatusInfo struct {
 	// a *uint64 would decode nil and hide leader loss.
 	leader    uint64
 	isLearner bool
+	revision  int64
+	raftIndex uint64
 }
 
 // etcdStatus fetches `endpoint status -w json` and returns the member ID +
@@ -485,6 +457,8 @@ func (c *GuardCheck) etcdStatus(ctx context.Context) (etcdStatusInfo, error) {
 		dbUse:     st.DBSizeInUse,
 		leader:    st.Leader,
 		isLearner: st.IsLearner,
+		revision:  st.Revision,
+		raftIndex: st.RaftIndex,
 	}, nil
 }
 
@@ -496,6 +470,49 @@ func (c *GuardCheck) etcdAlarms(ctx context.Context) (nospace, corrupt bool, err
 	}
 	s := string(b)
 	return strings.Contains(s, "NOSPACE"), strings.Contains(s, "CORRUPT"), nil
+}
+
+const maxEvpurgeSubBudget = 2 * time.Minute
+
+func (c *GuardCheck) runEvpurgeBounded(gctx context.Context, out *guardLogWriter) error {
+	subBudget := maxEvpurgeSubBudget
+	if dl, ok := gctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return gctx.Err()
+		}
+		if third := rem / 3; third > 0 && third < subBudget {
+			subBudget = third
+		}
+	}
+	pctx, pcancel := context.WithTimeout(gctx, subBudget)
+	defer pcancel()
+	perr := c.d.Cfg.EvpurgeRunFn(pctx, eventpurge.Config{
+		Client:   c.d.EnsureClient(),
+		API:      "https://" + c.d.Cfg.Hub.SelfEndpoint,
+		CAFile:   c.d.Cfg.AdminCA,
+		CertFile: c.d.Cfg.AdminCert,
+		KeyFile:  c.d.Cfg.AdminKey,
+	}, c.d.Cfg.Clock.Now().Add(-cdeps.EventStaleAge), out)
+	out.flush()
+	if perr != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: evpurge failed: %v", perr))
+	}
+	return perr
+}
+
+func (c *GuardCheck) runEtcdRescue(gctx context.Context, out *guardLogWriter) error {
+	rerr := c.d.Cfg.EtcdRescueFn(gctx, etcdmaint.Config{
+		K0sDir:      c.d.Cfg.K0sDir,
+		Endpoint:    c.d.Cfg.EtcdGuard.Endpoint,
+		OnlineOnly:  true,
+		CallTimeout: cdeps.DefaultEtcdGuardCallTimeout,
+	}, out)
+	out.flush()
+	if rerr != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf("etcdguard: rescue incomplete: %v", rerr))
+	}
+	return rerr
 }
 
 // guardLogWriter adapts the eventpurge/etcdmaint io.Writer output to

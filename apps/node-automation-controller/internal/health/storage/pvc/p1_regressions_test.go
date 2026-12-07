@@ -19,7 +19,7 @@ func TestPVCAutoExpandPrunesAbsentAndPausedHistory(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(livePVC)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+	chk := &pvcAutoExpandCheck{Deps: p, expandHistory: map[string]*pvcExpandRecord{}}
 
 	chk.expandHistory["apps/live-pvc"] = &pvcExpandRecord{windowStart: now, count: 3, paused: true}
 	chk.expandHistory["apps/deleted-pvc"] = &pvcExpandRecord{windowStart: now, count: 3, paused: true}

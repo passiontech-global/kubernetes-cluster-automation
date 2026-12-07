@@ -83,18 +83,36 @@ func localRemediationHold(ctx context.Context, cs kubernetes.Interface,
 		return false, err
 	}
 	// Signal 2 — the agent's stamped remediation window on the node.
-	if t, ok := kube.ParseAnnoTime(
-		kube.EffectiveAnno(ctx, node, nodecond.AnnoLocalRemediationUntil)); ok &&
-		t.After(now) {
+	// Signal 3 — the heartbeat-proven in-progress condition.
+	if held, _ := NodeInLocalRemediation(ctx, node, now); held {
 		return true, nil
 	}
-	// Signal 3 — the heartbeat-proven in-progress condition. A
-	// frozen heartbeat means the reporter is dead (a zombie the
+	return false, nil
+}
+
+// NodeInLocalRemediation reports whether node is currently inside a
+// node-host-agent L1 self-heal window: either an unexpired
+// passiontech.dev/local-remediation-until annotation (read through the sweep
+// overlay when active) or a live-heartbeat LocalRemediationInProgress==True
+// NodeCondition within nodecond.LocalRemediationLease.
+//
+// When active, reason describes the matching signal ("until=<RFC3339>" or
+// "heartbeat=<RFC3339>") for caller logging; otherwise returns (false, "").
+func NodeInLocalRemediation(ctx context.Context, node *corev1.Node, now time.Time) (bool, string) {
+	if node == nil {
+		return false, ""
+	}
+	if until, ok := kube.ParseAnnoTime(
+		kube.EffectiveAnno(ctx, node, nodecond.AnnoLocalRemediationUntil)); ok &&
+		until.After(now) {
+		return true, "until=" + until.Format(time.RFC3339)
+	}
+	// A frozen heartbeat means the reporter is dead (a zombie the
 	// node-condition-sweeper clears), so it does not hold.
 	if c := kube.NodeCondition(node, nodecond.CondLocalRemediation); c != nil &&
 		c.Status == corev1.ConditionTrue &&
 		kube.CondHeartbeatLive(c, nodecond.LocalRemediationLease, now) {
-		return true, nil
+		return true, "heartbeat=" + c.LastHeartbeatTime.Time.Format(time.RFC3339)
 	}
-	return false, nil
+	return false, ""
 }

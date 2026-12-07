@@ -149,7 +149,19 @@ type promFileState struct {
 
 // promFileStates is keyed by filepath.Clean(path) — .prom writers
 // are few and long-lived, so the map never needs eviction.
-var promFileStates sync.Map
+var (
+	promFileStates sync.Map
+	promWriteMu    sync.Map // clean path -> *sync.Mutex
+)
+
+func promPathLock(clean string) *sync.Mutex {
+	if v, ok := promWriteMu.Load(clean); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := promWriteMu.LoadOrStore(clean, mu)
+	return actual.(*sync.Mutex)
+}
 
 // Write atomically installs content as <dir>/<name>: MkdirAll, then
 // hostutil.WriteAtomic (CreateTemp staging, rename) — the textfile
@@ -168,6 +180,9 @@ func Write(dir, name string, content []byte) error {
 	path := filepath.Join(dir, name)
 	sum := sha256.Sum256(content)
 	clean := filepath.Clean(path)
+	mu := promPathLock(clean)
+	mu.Lock()
+	defer mu.Unlock()
 	if v, ok := promFileStates.Load(clean); ok {
 		st := v.(promFileState)
 		if st.sum == sum {

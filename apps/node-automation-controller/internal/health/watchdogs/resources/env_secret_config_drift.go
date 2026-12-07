@@ -23,10 +23,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -60,12 +58,8 @@ func init() {
 }
 
 type envSecretConfigDriftCheck struct {
-	*probefw.Deps
-
 	reloadEnabled bool
 
-	emitted     state.GaugeLedger[string]
-	eventHealed state.CooldownSet
 	reloadHeals state.CooldownSet
 	hashes      map[string]string
 	driftSince  map[string]time.Time
@@ -75,8 +69,7 @@ type envSecretConfigDriftCheck struct {
 // NewEnvSecretConfigDrift constructs the env-secret-config-drift check,
 // resolving env knobs once at construction.
 func NewEnvSecretConfigDrift(d *probefw.Deps) probefw.Check {
-	return &envSecretConfigDriftCheck{
-		Deps:          d,
+	p := &envSecretConfigDriftCheck{
 		reloadEnabled: envx.Gate("NODE_AUTOMATION_ENV_CONFIG_DRIFT_RELOAD_ENABLED", false),
 		hashes:        map[string]string{},
 		driftSince:    map[string]time.Time{},
@@ -85,6 +78,16 @@ func NewEnvSecretConfigDrift(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameEnvSecretConfigDrift,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameEnvSecretConfigDrift,
+		Gauge:         envSecretConfigDriftGauge,
+		WhyPrefix:     "env/secret config drift: ",
+		JoinSep:       ", ",
+		EventCooldown: envDriftEventCooldown,
+		EventMaxSweep: envDriftMaxEventsSweep,
+		HeavyCadence:  &p.cadence,
+		Run:           p.run,
+	})
 }
 
 type envDriftWorkload = driftWorkload
@@ -158,29 +161,16 @@ func envWorkloadUsesForbiddenSecret(w envDriftWorkload, refs envDriftRefs, forbi
 	return false
 }
 
-func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, envDriftEventCooldown)
+func (p *envSecretConfigDriftCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	p.reloadHeals.PruneExpired(now, envDriftReloadCooldown)
-	if p.cadence.StaggerKey == "" {
-		p.cadence.StaggerKey = CheckNameEnvSecretConfigDrift
-	}
-	return p.cadence.RunIn(ctx, now, func() probefw.Result {
-		var rep probefw.SweepReport
-		return p.runScan(ctx, log, now, &rep)
-	})
-}
-
-func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
 	prevScan := p.cadence.LastScan()
 
-	workloads, _, err := collectDriftWorkloads(ctx, p.Deps, true)
+	workloads, _, err := collectDriftWorkloads(ctx, deps, true)
 	if err != nil {
-		rep.CarryLedger(&p.emitted, "workload list error")
-		rep.InfraErr(err)
-		return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
-			"env/secret config drift: ", ", ")
+		return sc.CarryInfraFinish("workload list error", err)
 	}
 
 	needCMs := map[driftObjRef]bool{}
@@ -204,14 +194,11 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		}
 	}
 
-	fetched, err := fetchDriftRefs(ctx, p.Deps, log, driftFetchOpts{
+	fetched, err := fetchDriftRefs(ctx, deps, log, driftFetchOpts{
 		CheckTag: CheckNameEnvSecretConfigDrift,
 	}, needCMs, needSecs)
 	if err != nil {
-		rep.CarryLedger(&p.emitted, "config/secret fetch error")
-		rep.InfraErr(err)
-		return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
-			"env/secret config drift: ", ", ")
+		return sc.CarryInfraFinish("config/secret fetch error", err)
 	}
 	cmData := fetched.cmData
 	secretData := fetched.secretData
@@ -230,7 +217,7 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		if envWorkloadUsesForbiddenSecret(w, item.refs, forbiddenSecs) {
 			seenKeys[key] = true
 			flaggedKeys[key] = true
-			rep.CarryLedgerWhere(&p.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "secret get forbidden (403)", func(k string, _ []string) bool {
 				return k == key
 			})
 			continue
@@ -265,14 +252,13 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 
 		pods, ok := podsByNS[w.ns]
 		if !ok {
-			pods, err = p.PodsIn(ctx, w.ns)
+			pods, err = deps.PodsIn(ctx, w.ns)
 			if err != nil {
-				rep.CarryLedgerWhere(&p.emitted, "pod list error", func(k string, _ []string) bool {
+				sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "pod list error", func(k string, _ []string) bool {
 					return !flaggedKeys[k]
 				})
-				rep.InfraErr(fmt.Errorf("list pods: %w", err))
-				return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
-					"env/secret config drift: ", ", ")
+				sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+				return sc.Finish()
 			}
 			podsByNS[w.ns] = pods
 		}
@@ -293,12 +279,11 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		}
 
 		flaggedKeys[key] = true
-		rep.Flag(envSecretConfigDriftGauge, key, []string{w.ns, w.name, w.kind})
-		rep.Find(key)
+		sc.Emit(key, []string{w.ns, w.name, w.kind}, key)
 
 		if p.envDriftHealEligible(ctx, w) {
 			mayPatch := reloads < envDriftMaxReloadsPerScan
-			resolved, spent := p.reloadEnvWorkload(ctx, log, w, pods, freshSince, now, mayPatch)
+			resolved, spent := p.reloadEnvWorkload(ctx, sc, w, pods, freshSince, mayPatch)
 			if spent {
 				reloads++
 			}
@@ -316,7 +301,6 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		}
 	}
 
-	p.emitEnvDriftEvent(ctx, log, rep.Findings(), now)
-	return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
-		"env/secret config drift: ", ", ")
+	p.emitEnvDriftEvent(ctx, sc)
+	return sc.Finish()
 }

@@ -140,7 +140,7 @@ func TestAPIServerAuditPipelineGuardSignalsEventsEscalationAndCleanup(t *testing
 		}
 	}
 
-	evs, err := cs.EventsV1().Events(apiserverAuditEventNamespace).List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}

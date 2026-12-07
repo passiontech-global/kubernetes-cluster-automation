@@ -32,12 +32,11 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
@@ -47,14 +46,6 @@ import (
 type argoCDAgentSpinCheck struct {
 	*probefw.Deps
 
-	// seen tracks each spinning pod's first-seen sweep — the
-	// persistence clock gating the delete (in-RAM: the pod that
-	// restarts under the heal starts a fresh window, exactly the
-	// re-arm the check needs).
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops being
-	// reported gets DeleteLabelValues'd rather than leaking a stale 1.
-	emitted state.GaugeLedger[string]
 	// logScanAt is the per-pod last-log-scan clock — the freshness
 	// gate requires at least one error line whose kubelet timestamp
 	// post-dates the pod's previous scan, so a SinceSeconds window
@@ -67,7 +58,23 @@ type argoCDAgentSpinCheck struct {
 // seen/emitted ledgers (zero value usable); the delete cooldown
 // rides the shared Deps.Heals set.
 func NewArgoCDAgentSpinCheck(d *probefw.Deps) probefw.Check {
-	return &argoCDAgentSpinCheck{Deps: d}
+	c := &argoCDAgentSpinCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameArgoCDAgentSpin,
+		Gauge:     argocdAgentSpinGauge,
+		WhyPrefix: "argocd-agent spin pods: ",
+		Run:       c.run,
+	})
+}
+
+func newArgoCDAgentSpinCheckForTest(d *probefw.Deps) (*argoCDAgentSpinCheck, probefw.Check) {
+	c := &argoCDAgentSpinCheck{Deps: d}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameArgoCDAgentSpin,
+		Gauge:     argocdAgentSpinGauge,
+		WhyPrefix: "argocd-agent spin pods: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -140,9 +147,9 @@ const argocdAgentCPUQuery = `sum by (pod) (rate(container_cpu_usage_seconds_tota
 // inconclusive and the pod's first-seen entry carries through the
 // keep-set (the Prune contract: never wipe a clock the sweep could
 // not re-evaluate).
-func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *argoCDAgentSpinCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	pods, err := p.PodsMatching(ctx, argocdAgentNS, "")
 	if err != nil {
@@ -163,19 +170,15 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 		scanLive[pod.Namespace+"/"+pod.Name] = true
 	}
 
-	var rep probefw.SweepReport
-	live := map[string]bool{}
 	if len(candidatePods) == 0 {
-		p.seen.Prune(func(string) bool { return false })
 		probefw.PruneLogScanAt(p.logScanAt, scanLive)
-		return rep.Result(&p.emitted, argocdAgentSpinGauge.DeleteLabelValues,
-			"argocd-agent spin pods: ", ", ")
+		return sc.Finish()
 	}
 
 	// The CPU channel's instant query runs ONCE per sweep — querying
 	// inside the pod loop would stamp N identical PromQL evaluations
 	// for the same series set.
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "argocd_agent_cpu", Query: argocdAgentCPUQuery}},
 	})
 	series := sw.At(0).Samples
@@ -208,9 +211,9 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 					continue
 				}
 				k := key + "/" + ch.channel
-				if lv, ok := p.emitted.Last()[k]; ok {
-					rep.Carry(k, lv)
-					rep.Find("argocd-agent spin " + key + " (carried — " + ch.channel + " channel unavailable)")
+				if lv, ok := sc.Last()[k]; ok {
+					sc.Report.Carry(k, lv)
+					sc.Report.Find("argocd-agent spin " + key + " (carried — " + ch.channel + " channel unavailable)")
 					carried = true
 				}
 			}
@@ -219,22 +222,24 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 					log.Info("WARN: argocd-agent spin — cpu + log channels both unavailable, spin unverifiable",
 						"pod", key)
 				}
-				live[key] = true
+				sc.TrackFirstSeen(key)
 				continue
 			}
 		}
 		if reason == "" {
 			continue
 		}
-		live[key] = true
-		first, seenBefore := p.seen.Observe(key, now)
+		sc.TrackFirstSeen(key)
+		first, seenBefore := sc.Check.FirstSeen().Observe(key, now)
 		// The emitted series key carries the reason so a channel flap
 		// prunes the stale series instead of leaking two live ones.
-		rep.Emit(argocdAgentSpinGauge, key+"/"+reason,
-			[]string{pod.Namespace, pod.Name, reason},
+		sc.Emit(key+"/"+reason, []string{pod.Namespace, pod.Name, reason},
 			"argocd-agent spin "+key+" ("+reason+")")
 		if !seenBefore || now.Sub(first) < argocdAgentWindow {
 			continue // first sighting — the window decides next sweep
+		}
+		if metav1.GetControllerOf(pod) == nil {
+			continue // bare unowned pod — never delete without controller recreation
 		}
 		// Cooldown keys on the pod's controller, not the pod name —
 		// a Deployment recreates the agent pod under a fresh random
@@ -242,15 +247,13 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 		// bypass the 30m delete cooldown on its very first spin.
 		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameArgoCDAgentSpin, TargetKey: "agent/" + kube.PodControllerKey(pod), Pod: pod, Cooldown: argocdAgentCool, Now: now})
 	}
-	p.seen.Prune(func(k string) bool { return live[k] })
 	// The log-scan clock only tracks pods still in the candidate
 	// set — a pod whose CPU channel answered keeps its boundary at
 	// the last real log read, and entries for pods that left
 	// candidacy entirely (renamed, deleted, too fresh) are dropped
 	// so a re-entering pod bootstraps against its own last scan.
 	probefw.PruneLogScanAt(p.logScanAt, scanLive)
-	return rep.Result(&p.emitted, argocdAgentSpinGauge.DeleteLabelValues,
-		"argocd-agent spin pods: ", ", ")
+	return sc.Finish()
 }
 
 // cpuSpin is channel (a): the per-pod 15m CPU rate from the sweep's

@@ -167,7 +167,7 @@ func (c *Collector) collectWatchdog(ch chan<- prometheus.Metric, sc scrapeCtx) {
 			}
 			if name, ok := strings.CutPrefix(e.Name(),
 				latchdefs.LatchFilePrefix); ok && name != "" {
-				present[name] = true
+				present[sanitizeMetricLabel(name)] = true
 			}
 		}
 	case os.IsNotExist(err):
@@ -185,14 +185,20 @@ func (c *Collector) collectWatchdog(ch chan<- prometheus.Metric, sc scrapeCtx) {
 		logger().Debug("hostmetrics: watchdog state dir unreadable — "+
 			"serving previous watchdog_state values",
 			"dir", c.cfg.WatchdogStateDir, "error", err)
+		seenPrev := make(map[string]bool)
 		for name, active := range c.seen.prev() {
+			name = sanitizeMetricLabel(name)
+			if seenPrev[name] {
+				continue
+			}
+			seenPrev[name] = true
 			v := 0.0
 			if active {
 				v = 1
 			}
-			ch <- prometheus.MustNewConstMetric(descWatchdog,
+			emitConstMetric(ch, descWatchdog,
 				prometheus.GaugeValue, v, c.cfg.NodeName, name)
-			ch <- prometheus.MustNewConstMetric(descWatchdogLegacy,
+			emitConstMetric(ch, descWatchdogLegacy,
 				prometheus.GaugeValue, v, name)
 		}
 		return
@@ -226,19 +232,27 @@ func (c *Collector) collectWatchdog(ch chan<- prometheus.Metric, sc scrapeCtx) {
 	}
 	if ramLatchesFn != nil {
 		for _, name := range ramLatchesFn() {
-			present[name] = true
+			if name != "" {
+				present[sanitizeMetricLabel(name)] = true
+			}
 		}
 	}
+	seenOut := make(map[string]bool)
 	for _, name := range c.seen.update(present, sc.certOK, c.cfg.Clock.Now()) {
+		label := sanitizeMetricLabel(name)
+		if seenOut[label] {
+			continue
+		}
+		seenOut[label] = true
 		v := 0.0
 		if present[name] {
 			v = 1
 		}
-		ch <- prometheus.MustNewConstMetric(descWatchdog,
-			prometheus.GaugeValue, v, c.cfg.NodeName, name)
+		emitConstMetric(ch, descWatchdog,
+			prometheus.GaugeValue, v, c.cfg.NodeName, label)
 		// Legacy alias: prom_emit's node_watchdog_state{signal} —
 		// the fluxcd PrometheusRules query this exact series.
-		ch <- prometheus.MustNewConstMetric(descWatchdogLegacy,
-			prometheus.GaugeValue, v, name)
+		emitConstMetric(ch, descWatchdogLegacy,
+			prometheus.GaugeValue, v, label)
 	}
 }

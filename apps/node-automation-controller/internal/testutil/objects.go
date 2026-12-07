@@ -27,9 +27,10 @@ import (
 // PodExists/PodExistsStrict are the pod-presence probes the
 // eviction/heal module tests share.
 var (
-	EmulateEviction = testhelp.EmulateEviction
-	PodExists       = testhelp.PodExists
-	PodExistsStrict = testhelp.PodExistsStrict
+	EmulateEviction           = testhelp.EmulateEviction
+	EmulateEventsV1Validation = testhelp.EmulateEventsV1Validation
+	PodExists                 = testhelp.PodExists
+	PodExistsStrict           = testhelp.PodExistsStrict
 )
 
 // Node builds a *corev1.Node fixture with a single Ready condition —

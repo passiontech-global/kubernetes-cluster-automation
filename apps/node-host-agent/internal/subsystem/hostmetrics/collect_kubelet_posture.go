@@ -90,7 +90,7 @@ func (c *Collector) collectKubeletPosture(ch chan<- prometheus.Metric) {
 	}
 	findings := auditKubeletPostureMap(parsed)
 	for _, f := range findings {
-		ch <- prometheus.MustNewConstMetric(descKubeletPostureDrift,
+		emitConstMetric(ch, descKubeletPostureDrift,
 			prometheus.GaugeValue, 1, c.cfg.NodeName, f.Reason, f.Key)
 	}
 }

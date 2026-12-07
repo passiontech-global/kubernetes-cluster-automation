@@ -763,4 +763,24 @@ func TestBackupVerifyRejectsInvalidMktempAndUsesUmaskAndWithoutCancelCleanup(t *
 			t.Fatalf("pg_dump missing PGSSLMODE=prefer propagation: sawArg=%v sawPrefer=%v", sawArg, sawPrefer)
 		}
 	})
+
+	t.Run("container_tmp_low_free_skips_dump", func(t *testing.T) {
+		k, fr, dir := fixture(t, []testutil.ExecRule{
+			{Substr: "df -P /tmp", Out: "Filesystem 1024-blocks Used Available Capacity Mounted on\ntmpfs 1000 850 150 85% /tmp\n"},
+			{Substr: "pg_dump", Err: errors.New("must not run on low container /tmp")},
+		})
+		bdir := filepath.Join(dir, "backups-tmp")
+		k.d.Cfg.BackupDir = bdir
+		k.d.Cfg.StatFSFn = func(string) (float64, error) { return 0.9, nil }
+		var notes []string
+		k.backupVerify(context.Background(), "pg", "postgres", "secret", &Result{}, func(s string) {
+			notes = append(notes, s)
+		})
+		if len(notes) != 1 || !strings.HasPrefix(notes[0], "backup-skipped-container-tmp-low-free") {
+			t.Fatalf("notes=%v want backup-skipped-container-tmp-low-free", notes)
+		}
+		if strings.Contains(fr.Joined(), "pg_dump") {
+			t.Fatalf("pg_dump ran despite container /tmp <30%% free:\n%s", fr.Joined())
+		}
+	})
 }

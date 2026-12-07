@@ -194,15 +194,12 @@ func (c Config) DialVia(ctx context.Context, user, host string,
 
 	// Channel-open on a shared jump has no ctx wiring — NEVER set a
 	// per-target deadline on b.Net (that would kill the bastion's mux
-	// read loop for every other target). Bound b.Client.Dial with a
+	// read loop for every other target) and NEVER close the shared
+	// bastion on a single slow target dial. Bound b.Client.Dial with a
 	// goroutine + dialCtx instead, closing any late-returning chanConn
 	// if dialCtx already expired.
-	dialCtx := ctx
-	if c.Timeout > 0 {
-		var cancel context.CancelFunc
-		dialCtx, cancel = context.WithTimeout(ctx, c.Timeout)
-		defer cancel()
-	}
+	dialCtx, cancel := context.WithTimeout(ctx, effectiveTimeout(c.Timeout))
+	defer cancel()
 	type dialResult struct {
 		nc  net.Conn
 		err error
@@ -304,7 +301,7 @@ func (c Config) jumpClientConfig(user string, signer ssh.Signer) *ssh.ClientConf
 // that take no ctx.
 func (c Config) DialTCP(ctx context.Context, addr string,
 	cfg *ssh.ClientConfig) (net.Conn, *ssh.Client, error) {
-	nd := net.Dialer{Timeout: c.Timeout}
+	nd := net.Dialer{Timeout: effectiveTimeout(c.Timeout)}
 	nc, err := nd.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, err
@@ -331,10 +328,15 @@ func (c Config) Handshake(ctx context.Context, nc, carrier net.Conn,
 
 const defaultOpTimeout = 15 * time.Second
 
-func effectiveDeadline(ctx context.Context, timeout time.Duration) time.Time {
+func effectiveTimeout(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
-		timeout = defaultOpTimeout
+		return defaultOpTimeout
 	}
+	return timeout
+}
+
+func effectiveDeadline(ctx context.Context, timeout time.Duration) time.Time {
+	timeout = effectiveTimeout(timeout)
 	dl := time.Now().Add(timeout)
 	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
 		dl = cdl
@@ -361,6 +363,13 @@ func (c Config) handshake(ctx context.Context, nc, carrier net.Conn,
 		conn, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 		if !stopCancel() {
 			<-cbDone
+			if err == nil {
+				_ = conn.Close()
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				return nil, context.Canceled
+			}
 		}
 		if err != nil {
 			_ = nc.Close()
@@ -369,12 +378,8 @@ func (c Config) handshake(ctx context.Context, nc, carrier net.Conn,
 		return ssh.NewClient(conn, chans, reqs), nil
 	}
 
-	hsCtx := ctx
-	if c.Timeout > 0 {
-		var cancel context.CancelFunc
-		hsCtx, cancel = context.WithTimeout(ctx, c.Timeout)
-		defer cancel()
-	}
+	hsCtx, cancel := context.WithTimeout(ctx, effectiveTimeout(c.Timeout))
+	defer cancel()
 	type hsResult struct {
 		conn  ssh.Conn
 		chans <-chan ssh.NewChannel

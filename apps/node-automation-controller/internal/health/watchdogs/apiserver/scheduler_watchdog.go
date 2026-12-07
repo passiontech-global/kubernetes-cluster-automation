@@ -21,12 +21,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -36,21 +34,24 @@ import (
 // condition while Ready uncordoned workers exist, plus PriorityClass
 // preemption storm & loop detection / opt-in breaker.
 type schedulerWatchdogCheck struct {
-	*probefw.Deps
-
 	preemptionBreakerEnabled bool
-
-	emittedPreemptionLoop   state.GaugeLedger[string]
-	preemptionEventCooldown state.CooldownSet
+	preemptionRestoreDue     bool
 }
 
 // NewSchedulerWatchdogCheck builds the cp-freeze-heal watchdog and resolves
 // NODE_AUTOMATION_PREEMPTION_BREAKER_ENABLED once at construction.
 func NewSchedulerWatchdogCheck(d *probefw.Deps) probefw.Check {
-	return &schedulerWatchdogCheck{
-		Deps:                     d,
+	c := &schedulerWatchdogCheck{
 		preemptionBreakerEnabled: envx.Gate("NODE_AUTOMATION_PREEMPTION_BREAKER_ENABLED", false),
+		preemptionRestoreDue:     true,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSchedulerWatchdog,
+		Gauge:         preemptionLoopActiveGauge,
+		EventCooldown: schedulerPreemptionEventCooldown,
+		EventMaxSweep: schedulerPreemptionMaxEvents,
+		Run:           c.run,
+	})
 }
 
 const (
@@ -120,10 +121,10 @@ func init() {
 // tolerated (WARN + InfraErr) — the freeze half still judges on its
 // own evidence, and an inconclusive storm signal must not read as
 // "no storm".
-func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	var rep probefw.SweepReport
+func (p *schedulerWatchdogCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	d := sc.Deps
 
 	// preemption-cascade-signal — PriorityClass preemption cascade. The count reads the
 	// sweep's shared event census (EventsWithReason filters the
@@ -132,11 +133,11 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 	// per-check LIST did) instead of paying a second cluster-wide
 	// events LIST per sweep, then windows it on the last-observed
 	// event clock.
-	preemptedEvents, evErr := p.EventsWithReason(ctx, k8sevents.PreemptedEventReason)
+	preemptedEvents, evErr := d.EventsWithReason(ctx, k8sevents.PreemptedEventReason)
 	if evErr != nil {
 		log.Info("WARN: preempted events list failed — preemption-storm signal inconclusive",
 			"error", evErr)
-		rep.InfraErr(fmt.Errorf("list preempted events: %w", evErr))
+		sc.Report.InfraErr(fmt.Errorf("list preempted events: %w", evErr))
 	} else {
 		preempted := 0
 		for i := range preemptedEvents {
@@ -146,7 +147,7 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 		}
 		if preempted > schedulerPreemptionMax {
 			schedulerPreemptionStormGauge.Set(1)
-			rep.Find(fmt.Sprintf(
+			sc.Report.Find(fmt.Sprintf(
 				"preemption storm: %d Preempted events in %s (>%d)",
 				preempted, schedulerPreemptionWindow, schedulerPreemptionMax))
 		} else {
@@ -154,16 +155,16 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	nodes, err := p.AllNodes(ctx)
+	nodes, err := d.AllNodes(ctx)
 	if err != nil {
 		if evErr != nil {
-			rep.CarryLedger(&p.emittedPreemptionLoop, "events list error")
+			sc.CarryLedger("events list error")
 		} else {
-			rep.CarryLedger(&p.emittedPreemptionLoop, "nodes list error")
+			sc.CarryLedger("nodes list error")
 		}
-		rep.Close(&p.emittedPreemptionLoop, preemptionLoopActiveGauge.DeleteLabelValues)
-		rep.InfraErr(fmt.Errorf("list nodes: %w", err))
-		return rep.Verdict("scheduler fault signatures: ", ", ")
+		sc.Report.Close(sc.Check.Emitted(), preemptionLoopActiveGauge.DeleteLabelValues)
+		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", err))
+		return sc.Report.Verdict("scheduler fault signatures: ", ", ")
 	}
 	schedulable := false
 	for i := range nodes {
@@ -174,19 +175,19 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	pods, err := p.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&p.emittedPreemptionLoop, "pods list error")
-		rep.Close(&p.emittedPreemptionLoop, preemptionLoopActiveGauge.DeleteLabelValues)
-		rep.InfraErr(fmt.Errorf("list pending pods: %w", err))
-		return rep.Verdict("scheduler fault signatures: ", ", ")
+		sc.CarryLedger("pods list error")
+		sc.Report.Close(sc.Check.Emitted(), preemptionLoopActiveGauge.DeleteLabelValues)
+		sc.Report.InfraErr(fmt.Errorf("list pending pods: %w", err))
+		return sc.Report.Verdict("scheduler fault signatures: ", ", ")
 	}
 	if evErr != nil {
-		rep.CarryLedger(&p.emittedPreemptionLoop, "events list error")
+		sc.CarryLedger("events list error")
 	} else {
-		p.scanPreemptionLoops(ctx, log, now, preemptedEvents, pods, &rep)
+		p.scanPreemptionLoops(ctx, sc, preemptedEvents, pods)
 	}
-	rep.Close(&p.emittedPreemptionLoop, preemptionLoopActiveGauge.DeleteLabelValues)
+	sc.Report.Close(sc.Check.Emitted(), preemptionLoopActiveGauge.DeleteLabelValues)
 	pending := 0
 	for i := range pods {
 		pod := &pods[i]
@@ -215,7 +216,7 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 			// scheduler, and Verdict must read Pass to match the
 			// schedulerFrozenGauge=0 below.
 			if schedulable {
-				rep.Find(pod.Namespace + "/" + pod.Name)
+				sc.Report.Find(pod.Namespace + "/" + pod.Name)
 			}
 		}
 	}
@@ -225,10 +226,10 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 	// preemption-storm finding above still reports either way.
 	if !schedulable || pending == 0 {
 		schedulerFrozenGauge.Set(0)
-		return rep.Verdict("scheduler fault signatures: ", ", ")
+		return sc.Report.Verdict("scheduler fault signatures: ", ", ")
 	}
 	schedulerFrozenGauge.Set(1)
-	return rep.Verdict(fmt.Sprintf(
+	return sc.Report.Verdict(fmt.Sprintf(
 		"scheduler fault signatures (%d pods pending >=%s unscheduled with no PodScheduled condition despite Ready workers): ",
 		pending, schedulerPendingMinAge), ", ")
 }

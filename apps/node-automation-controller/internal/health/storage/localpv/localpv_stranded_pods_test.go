@@ -30,6 +30,9 @@ func nodePinnedPV(name, hostname string) *corev1.PersistentVolume {
 	return &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
 			NodeAffinity: &corev1.VolumeNodeAffinity{
 				Required: &corev1.NodeSelector{
 					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
@@ -486,7 +489,7 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 
 	// No stamp: the heal fires and stamps the Deployment on delivery.
 	cs2, p2 := build(time.Now(), time.Time{})
-	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2).(*localPVStrandedCheck)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL")
 	}
 	if _, err := cs2.CoreV1().Pods("openebs").
@@ -504,7 +507,7 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 
 	// Healed 2h ago: window cleared, the bounce resumes.
 	cs3, p3 := build(time.Now(), time.Now().Add(-2*time.Hour))
-	if res := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3).(*localPVStrandedCheck)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL past the expired stamp")
 	}
 	if _, err := cs3.CoreV1().Pods("openebs").
@@ -541,5 +544,118 @@ func TestPVCStalledUsesPVCCreationTimestamp(t *testing.T) {
 	p2.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2)); !res.Pass {
 		t.Fatalf("fresh 2m PVC must not trigger stalled provisioning even with 20m Pod, got %+v", res)
+	}
+}
+
+func TestLocalPVStrandedMultiNodeAffinityAndNonLocalCSIGuards(t *testing.T) {
+	t.Cleanup(func() {
+		localPVStrandedPodsGauge.Reset()
+		localPVEphemeralHealsTotal.DeleteLabelValues("apps", "pvc-multi-dead", "dead-a")
+		localPVEphemeralHealsTotal.DeleteLabelValues("apps", "pvc-multi-dead", "dead-b")
+	})
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+
+	// Case 1: Replicated/multi-node NodeAffinity [node-healthy, node-dead] —
+	// node-healthy is Ready & schedulable -> NOT stranded, ephemeral PVC+pod survive.
+	healthyNode := testutil.Node("node-healthy", corev1.ConditionTrue, nil)
+	multiPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-multi-ok"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{
+							Key:      corev1.LabelHostname,
+							Operator: corev1.NodeSelectorOpIn,
+							Values:   []string{"node-healthy", "node-dead"},
+						}},
+					}},
+				},
+			},
+		},
+	}
+	pvcMulti := testPVC("apps", "pvc-multi-ok", "pv-multi-ok", "local-path", corev1.ClaimBound)
+	pvcMulti.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podMulti := pendingPodForPVC("apps", "pod-multi-ok", "pvc-multi-ok", 20*time.Minute, base)
+
+	cs1 := fake.NewSimpleClientset(healthyNode, multiPV, pvcMulti, podMulti)
+	p1 := probetest.NewDeps(cs1, probetest.OpDyn())
+	p1.Now = func() time.Time { return base }
+	res1 := probetest.Drive(t, t.Context(), p1, NewLocalPVStrandedCheck(p1))
+	if !res1.Pass {
+		t.Fatalf("multi-node NodeAffinity with healthy sibling must pass: %+v", res1)
+	}
+	if _, err := cs1.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-ok", metav1.GetOptions{}); err != nil {
+		t.Fatalf("pvc-multi-ok must NOT be deleted when healthy sibling exists: %v", err)
+	}
+
+	// Case 2: Non-local CSI PV (Longhorn) with ephemeral annotation on missing node ->
+	// must NOT delete PVC+pod because PV is not Local/hostpath.
+	csiPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-csi-nonlocal"},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "longhorn",
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: "driver.longhorn.io", VolumeHandle: "lh-1"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+						MatchExpressions: []corev1.NodeSelectorRequirement{{
+							Key:      corev1.LabelHostname,
+							Operator: corev1.NodeSelectorOpIn,
+							Values:   []string{"dead-only"},
+						}},
+					}},
+				},
+			},
+		},
+	}
+	pvcCSI := testPVC("apps", "pvc-csi-nonlocal", "pv-csi-nonlocal", "longhorn", corev1.ClaimBound)
+	pvcCSI.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podCSI := pendingPodForPVC("apps", "pod-csi-nonlocal", "pvc-csi-nonlocal", 20*time.Minute, base)
+	cs2 := fake.NewSimpleClientset(csiPV, pvcCSI, podCSI)
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	p2.Now = func() time.Time { return base }
+	res2 := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2))
+	if res2.Pass {
+		t.Fatalf("all nodes unavailable must still fail stranded check: %+v", res2)
+	}
+	if _, err := cs2.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-csi-nonlocal", metav1.GetOptions{}); err != nil {
+		t.Fatalf("non-local CSI PV must NOT be ephemerally deleted: %v", err)
+	}
+
+	// Case 3: Local PV where ALL multi-node terms [dead-a, dead-b] are unavailable -> deletes ephemeral PVC+pod.
+	allDeadPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-multi-dead"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				Local: &corev1.LocalVolumeSource{Path: "/mnt/local-pv"},
+			},
+			NodeAffinity: &corev1.VolumeNodeAffinity{
+				Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-a"}}}},
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"dead-b"}}}},
+					},
+				},
+			},
+		},
+	}
+	pvcDead := testPVC("apps", "pvc-multi-dead", "pv-multi-dead", "local-path", corev1.ClaimBound)
+	pvcDead.Annotations = map[string]string{localPVEphemeralAnno: "true"}
+	podDead := pendingPodForPVC("apps", "pod-multi-dead", "pvc-multi-dead", 20*time.Minute, base)
+	cs3 := fake.NewSimpleClientset(allDeadPV, pvcDead, podDead)
+	p3 := probetest.NewDeps(cs3, probetest.OpDyn())
+	p3.Now = func() time.Time { return base }
+	res3 := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3))
+	if res3.Pass {
+		t.Fatalf("expected FAIL when all NodeAffinity nodes are dead: %+v", res3)
+	}
+	if _, err := cs3.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "pvc-multi-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("ephemeral Local PV with all nodes unavailable must be deleted, err=%v", err)
 	}
 }

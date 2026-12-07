@@ -11,14 +11,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/pem"
+	"errors"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -41,6 +43,10 @@ const (
 // audit above cannot see it. An expired trust root wedges every new
 // proxy handshake (no mTLS) while existing connections still work —
 // the classic "mesh died silently" failure.
+// linkerdIssuerCertKeys lists the Secret data keys examined on Linkerd
+// issuer/trust Secrets in canonical priority order (M-30).
+var linkerdIssuerCertKeys = []string{"tls.crt", "crt.pem", "ca.crt"}
+
 func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 	a.seenTrustBundles.Begin() // drop any aborted sweep's leftover emissions
 	// The trust-roots ConfigMap is optional — clusters without
@@ -69,12 +75,9 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 		s := &secrets[i]
 		if s.Name == linkerdIssuerSecret {
 			issuerSeen = true
-			// linkerd-trust-bundle-audit — the issuer's serving cert is crt.pem;
-			// ca.crt/tls.crt are the fallbacks for installs that
-			// key it differently. Detected BEFORE the bundle-empty
-			// skip below: an issuer carrying only tls.crt still
-			// counts as "seen" for the skew audit.
-			for _, key := range []string{"crt.pem", "tls.crt", "ca.crt"} {
+			// linkerd-trust-bundle-audit — detect issuer cert via the shared
+			// canonical key priority before the bundle-empty skip below.
+			for _, key := range linkerdIssuerCertKeys {
 				if len(s.Data[key]) > 0 {
 					issuerPEM = s.Data[key]
 					break
@@ -82,10 +85,10 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 			}
 			a.auditLinkerdIssuer(ctx, s)
 		}
-		// Concatenate every bundle key — earliest expiry across
-		// ca.crt + crt.pem is what the gauge reports.
+		// Concatenate every bundle/cert key — earliest expiry across
+		// tls.crt + crt.pem + ca.crt is what the gauge reports (M-30).
 		var bundle []byte
-		for _, key := range []string{"ca.crt", "crt.pem"} {
+		for _, key := range linkerdIssuerCertKeys {
 			part := s.Data[key]
 			if len(part) == 0 {
 				continue
@@ -159,11 +162,10 @@ func (a *certDriftAuditor) auditTrustAnchorSkew(ctx context.Context,
 }
 
 // verifyLinkerdIssuerChain reports whether the issuer certificate
-// (first CERTIFICATE block of issuerPEM) chains to at least one
-// trust root — cryptographically via CheckSignatureFrom AND by
-// AKI/SKI: when both key ids are present they must match, which
-// catches a re-keyed root whose signature material happens to
-// overlap. checked=false means nothing parseable — "can't tell",
+// (first CERTIFICATE block of issuerPEM, plus any intermediate CA
+// blocks in issuers[1:]) chains to at least one trust root via
+// x509.VerifyOptions AND AKI/SKI matching along the verified chain
+// (M-31). checked=false means nothing parseable — "can't tell",
 // never skew.
 func verifyLinkerdIssuerChain(trustRootsPEM, issuerPEM []byte) (skew bool, checked bool) {
 	roots := parseCertificatePEMs(trustRootsPEM)
@@ -171,36 +173,56 @@ func verifyLinkerdIssuerChain(trustRootsPEM, issuerPEM []byte) (skew bool, check
 	if len(roots) == 0 || len(issuers) == 0 {
 		return false, false
 	}
-	issuer := issuers[0]
-	for _, root := range roots {
-		if len(root.SubjectKeyId) > 0 && len(issuer.AuthorityKeyId) > 0 &&
-			!bytes.Equal(root.SubjectKeyId, issuer.AuthorityKeyId) {
-			continue // key ids disagree — this root cannot be the parent
+	rootPool := x509.NewCertPool()
+	for _, r := range roots {
+		rootPool.AddCert(r)
+	}
+	interPool := x509.NewCertPool()
+	for _, inter := range issuers[1:] {
+		interPool.AddCert(inter)
+	}
+	opts := x509.VerifyOptions{
+		Roots:         rootPool,
+		Intermediates: interPool,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}
+	chains, err := issuers[0].Verify(opts)
+	var invErr x509.CertificateInvalidError
+	if errors.As(err, &invErr) && invErr.Reason == x509.Expired {
+		verifyAt := issuers[0].NotBefore
+		if issuers[0].NotAfter.Sub(verifyAt) > time.Second {
+			verifyAt = verifyAt.Add(time.Second)
 		}
-		if err := issuer.CheckSignatureFrom(root); err == nil {
+		opts.CurrentTime = verifyAt
+		chains, err = issuers[0].Verify(opts)
+	}
+	if err != nil {
+		return true, true
+	}
+	for _, chain := range chains {
+		if chainMatchesKeyIDs(chain) {
 			return false, true
 		}
 	}
 	return true, true
 }
 
+func chainMatchesKeyIDs(chain []*x509.Certificate) bool {
+	if len(chain) == 0 {
+		return false
+	}
+	for i := 0; i < len(chain)-1; i++ {
+		child, parent := chain[i], chain[i+1]
+		if len(parent.SubjectKeyId) > 0 && len(child.AuthorityKeyId) > 0 &&
+			!bytes.Equal(parent.SubjectKeyId, child.AuthorityKeyId) {
+			return false
+		}
+	}
+	return true
+}
+
 // parseCertificatePEMs decodes every CERTIFICATE PEM block in the
 // bundle into parsed certs — unparseable blocks are skipped.
 func parseCertificatePEMs(bundle []byte) []*x509.Certificate {
-	var out []*x509.Certificate
-	rest := bundle
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-			out = append(out, cert)
-		}
-	}
-	return out
+	return certx.ParsePEMChain(bundle).Certs
 }

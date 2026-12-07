@@ -29,34 +29,61 @@ const (
 )
 
 type netstackState struct {
-	prevOK        bool
-	prevDrops     uint64
-	prevOverflows uint64
-	prevSynRetran uint64
-	surgeTicks    int
-	cleanTicks    int
+	prevOK             bool
+	prevDrops          uint64
+	prevOverflows      uint64
+	prevSynRetran      uint64
+	softnetPrevOK      bool
+	softnetPrevDropped uint64
+	softnetPrevSqueeze uint64
+	surgeTicks         int
+	cleanTicks         int
 }
 
 func (r *Runner) updateNetstackDropPressure() {
-	drops, overflows, synRetrans, ok := readTCPExtDropCounters(r.deps.NetstatFile)
-	if !ok {
+	drops, overflows, synRetrans, netstatOK := readTCPExtDropCounters(r.deps.NetstatFile)
+	snDrops, snSqueeze, softnetOK := readSoftnetStat(r.deps.ProcRoot)
+	if !netstatOK && !softnetOK {
 		r.netstack.prevOK = false
+		r.netstack.softnetPrevOK = false
 		return
 	}
-	if !r.netstack.prevOK {
+
+	var dDrops, dOverflows, dSyn uint64
+	hasNetstatDelta := false
+	if netstatOK {
+		if r.netstack.prevOK {
+			dDrops = counterDelta(drops, r.netstack.prevDrops)
+			dOverflows = counterDelta(overflows, r.netstack.prevOverflows)
+			dSyn = counterDelta(synRetrans, r.netstack.prevSynRetran)
+			hasNetstatDelta = true
+		}
 		r.netstack.prevDrops = drops
 		r.netstack.prevOverflows = overflows
 		r.netstack.prevSynRetran = synRetrans
 		r.netstack.prevOK = true
-		return
+	} else {
+		r.netstack.prevOK = false
 	}
 
-	dDrops := counterDelta(drops, r.netstack.prevDrops)
-	dOverflows := counterDelta(overflows, r.netstack.prevOverflows)
-	dSyn := counterDelta(synRetrans, r.netstack.prevSynRetran)
-	r.netstack.prevDrops = drops
-	r.netstack.prevOverflows = overflows
-	r.netstack.prevSynRetran = synRetrans
+	var dSnDrops, dSnSqueeze uint64
+	hasSoftnetDelta := false
+	if softnetOK {
+		if r.netstack.softnetPrevOK {
+			dSnDrops = counterDelta(snDrops, r.netstack.softnetPrevDropped)
+			dSnSqueeze = counterDelta(snSqueeze, r.netstack.softnetPrevSqueeze)
+			hasSoftnetDelta = true
+		}
+		r.netstack.softnetPrevDropped = snDrops
+		r.netstack.softnetPrevSqueeze = snSqueeze
+		r.netstack.softnetPrevOK = true
+	} else {
+		r.netstack.softnetPrevOK = false
+	}
+
+	if !hasNetstatDelta && !hasSoftnetDelta {
+		return
+	}
 
 	listenSurge := r.deps.NetstackListenDropsSurge
 	if listenSurge <= 0 {
@@ -69,12 +96,19 @@ func (r *Runner) updateNetstackDropPressure() {
 	clearListen := max(1, listenSurge/5)
 	clearSyn := max(1, synSurge/5)
 
-	surging := dDrops >= uint64(listenSurge) ||
+	tcpSurging := hasNetstatDelta && (dDrops >= uint64(listenSurge) ||
 		dOverflows >= uint64(listenSurge) ||
-		dSyn >= uint64(synSurge)
-	clean := dDrops < uint64(clearListen) &&
+		dSyn >= uint64(synSurge))
+	softnetSurging := hasSoftnetDelta && (dSnDrops >= defaultSoftnetDropSurge ||
+		dSnSqueeze >= defaultSoftnetSqueezeSurge)
+	surging := tcpSurging || softnetSurging
+
+	tcpClean := !hasNetstatDelta || (dDrops < uint64(clearListen) &&
 		dOverflows < uint64(clearListen) &&
-		dSyn < uint64(clearSyn)
+		dSyn < uint64(clearSyn))
+	softnetClean := !hasSoftnetDelta || (dSnDrops < softnetClearFloor &&
+		dSnSqueeze < softnetClearFloor)
+	clean := tcpClean && softnetClean
 
 	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchNetstackDropPressure
 	latchPath := r.statePath(latchName)
@@ -84,9 +118,14 @@ func (r *Runner) updateNetstackDropPressure() {
 		r.netstack.cleanTicks = 0
 		r.netstack.surgeTicks++
 		if r.netstack.surgeTicks >= netstackConfirmTicks {
-			r.ensureStateLatch(latchPath, latchName, fmt.Sprintf(
+			ev := fmt.Sprintf(
 				"listen_drops_delta=%d listen_overflows_delta=%d syn_retrans_delta=%d",
-				dDrops, dOverflows, dSyn))
+				dDrops, dOverflows, dSyn)
+			if hasSoftnetDelta {
+				ev = fmt.Sprintf("%s softnet_dropped_delta=%d softnet_time_squeeze_delta=%d",
+					ev, dSnDrops, dSnSqueeze)
+			}
+			r.ensureStateLatch(latchPath, latchName, ev)
 		} else {
 			r.touchHeldLatch(latchdefs.LatchNetstackDropPressure)
 		}

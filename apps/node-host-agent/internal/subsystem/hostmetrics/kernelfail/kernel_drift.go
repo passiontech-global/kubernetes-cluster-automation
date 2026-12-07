@@ -371,6 +371,9 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 	if r.deps.KernelDriftHeal {
 		safe := make([]kernelDriftItem, 0, len(drifts))
 		for _, d := range drifts {
+			if d.kind != driftKindTHP && d.kind != driftKindRPFilter {
+				continue
+			}
 			if !isSafeSysctlToken(d.want) || (d.kind == driftKindRPFilter && !isSafeSysctlToken(d.key)) {
 				logger().Warn("hostmetrics: kernel drift heal skipped unsafe token",
 					"kind", string(d.kind), "key", d.key, "want", d.want)

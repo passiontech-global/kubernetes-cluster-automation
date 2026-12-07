@@ -193,11 +193,7 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 
 	// 1. Pause matching Crossplane HelmReleases (spec.suspend = true with restore annotation).
 	for _, hrGVR := range k8smeta.HelmReleaseGVRs {
-		var hrs []unstructured.Unstructured
-		err := c.safeListEach(ctx, hrGVR, metav1.ListOptions{Limit: probefw.HealthListPageSize}, func(page []unstructured.Unstructured) error {
-			hrs = append(hrs, page...)
-			return nil
-		})
+		hrs, err := c.SafeAllUnstructured(ctx, hrGVR)
 		if err != nil {
 			if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 				log.V(1).Info("WARN: list HelmReleases skipped for Crossplane CRD budget", "gvr", hrGVR.String(), "error", err)
@@ -210,6 +206,7 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 		if len(hrs) == 0 {
 			continue
 		}
+		hrs = slices.Clone(hrs)
 		sort.Slice(hrs, func(i, j int) bool {
 			if hrs[i].GetNamespace() != hrs[j].GetNamespace() {
 				return hrs[i].GetNamespace() < hrs[j].GetNamespace()
@@ -235,8 +232,8 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneRolloutsForCRDBudget(
 	// 2. Pause Crossplane Providers (crossplane.io/paused = "true" with restore annotation).
 	for i := range sortedProviders {
 		prov := &sortedProviders[i]
-		annos := prov.GetAnnotations()
-		if annos[crossplanePausedAnno] == "true" || annos[crossplaneCRDBudgetPauseAnno] != "" {
+		if kube.EffectiveAnno(ctx, prov, crossplanePausedAnno) == "true" ||
+			kube.EffectiveAnno(ctx, prov, crossplaneCRDBudgetPauseAnno) != "" {
 			continue
 		}
 		if c.pauseCrossplaneProvider(ctx, log, now, prov, em) {
@@ -292,6 +289,22 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 	}
 
 	ts := now.UTC().Format(time.RFC3339)
+	patch, mErr := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{
+				crossplaneCRDBudgetPauseAnno:       ts,
+				crossplaneCRDBudgetPrevSuspendAnno: "false",
+			},
+		},
+		"spec": map[string]any{
+			"suspend": true,
+		},
+	})
+	if mErr != nil {
+		c.RefundGrant(ctx, now)
+		c.IncError(ctx)
+		return false
+	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           hr,
@@ -304,20 +317,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 		TargetKey:     breakerKey,
 		Policy:        c.Policy,
 	}, func(pctx context.Context) error {
-		patch, mErr := json.Marshal(map[string]any{
-			"metadata": map[string]any{
-				"annotations": map[string]any{
-					crossplaneCRDBudgetPauseAnno:       ts,
-					crossplaneCRDBudgetPrevSuspendAnno: "false",
-				},
-			},
-			"spec": map[string]any{
-				"suspend": true,
-			},
-		})
-		if mErr != nil {
-			return mErr
-		}
 		_, pErr := c.Dyn.Resource(gvr).Namespace(ns).Patch(pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return pErr
 	})
@@ -334,6 +333,8 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneHelmRelease(
 		return false
 	}
 
+	kube.RecordAnnoPatch(ctx, hr, patch)
+	c.InvalidateUnstructuredGVR(ctx, gvr)
 	c.pauseCooldown.Stamp(cooldownKey, now)
 	crossplaneCRDBudgetPausesTotal.WithLabelValues("helmrelease").Inc()
 	hrAPIVersion := hr.GetAPIVersion()
@@ -393,11 +394,25 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		return false
 	}
 
-	prevPaused := prov.GetAnnotations()[crossplanePausedAnno]
+	prevPaused := kube.EffectiveAnno(ctx, prov, crossplanePausedAnno)
 	if prevPaused == "" {
 		prevPaused = "absent"
 	}
 	ts := now.UTC().Format(time.RFC3339)
+	patch, mErr := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{
+				crossplanePausedAnno:              "true",
+				crossplaneCRDBudgetPauseAnno:      ts,
+				crossplaneCRDBudgetPrevPausedAnno: prevPaused,
+			},
+		},
+	})
+	if mErr != nil {
+		c.RefundGrant(ctx, now)
+		c.IncError(ctx)
+		return false
+	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           prov,
@@ -410,18 +425,6 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		TargetKey:     breakerKey,
 		Policy:        c.Policy,
 	}, func(pctx context.Context) error {
-		patch, mErr := json.Marshal(map[string]any{
-			"metadata": map[string]any{
-				"annotations": map[string]any{
-					crossplanePausedAnno:              "true",
-					crossplaneCRDBudgetPauseAnno:      ts,
-					crossplaneCRDBudgetPrevPausedAnno: prevPaused,
-				},
-			},
-		})
-		if mErr != nil {
-			return mErr
-		}
 		_, pErr := c.Dyn.Resource(crossplaneGVRProvider).Patch(pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return pErr
 	})
@@ -438,6 +441,8 @@ func (c *crossplaneResilienceGuardCheck) pauseCrossplaneProvider(
 		return false
 	}
 
+	kube.RecordAnnoPatch(ctx, prov, patch)
+	c.InvalidateUnstructuredGVR(ctx, crossplaneGVRProvider)
 	c.pauseCooldown.Stamp(cooldownKey, now)
 	crossplaneCRDBudgetPausesTotal.WithLabelValues("provider").Inc()
 	provAPIVersion := prov.GetAPIVersion()

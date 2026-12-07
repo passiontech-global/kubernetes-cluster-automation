@@ -21,14 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -64,8 +65,8 @@ const (
 	apfQuarantineHighRespBytesThreshold = 20 * 1024 * 1024 // 20 MiB/s standalone
 	apfQuarantineRejectedSoloThreshold  = 1.0              // req/s standalone
 
-	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
-	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client) (rate(apiserver_response_sizes_bytes_sum[5m]))`
+	apfQuarantineListWatchQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_request_total{verb=~"LIST|WATCH"}[5m]))`
+	apfQuarantineRespBytesQuery = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_sum[5m])) or sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_response_sizes_bytes_sum[5m]))`
 	apfQuarantineRejectedQuery  = `sum by (user, service_account, namespace, client, flow_schema, priority_level) (rate(apiserver_flowcontrol_rejected_requests_total[5m]))`
 )
 
@@ -112,31 +113,44 @@ type apfQuarantineBreakerCheck struct {
 	cfg apfQuarantineConfig
 
 	streaks       state.StreakLedger
-	stormEmitted  state.GaugeLedger[string]
 	activeEmitted state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	cleanupDue    bool
 }
 
 // NewAPFQuarantineBreakerCheck constructs the apf-quarantine-breaker check,
 // resolving env knobs once at construction.
 func NewAPFQuarantineBreakerCheck(d *probefw.Deps) probefw.Check {
-	return &apfQuarantineBreakerCheck{
+	c := &apfQuarantineBreakerCheck{
 		Deps:       d,
 		cfg:        apfQuarantineConfigFromEnv(),
 		cleanupDue: true,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAPFQuarantineBreaker,
+		Gauge:         apfQuarantineStormGauge,
+		WhyPrefix:     "apf quarantine storm: ",
+		JoinSep:       ", ",
+		EventCooldown: apfQuarantineEventCooldown,
+		EventMaxSweep: apfQuarantineMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type apfSAStats struct {
 	namespace     string
 	sa            string
+	observeOnly   bool
+	flowSchema    string
+	priorityLevel string
 	listWatchRate float64
 	respBytesRate float64
 	rejectedRate  float64
 }
 
 func (s *apfSAStats) key() string {
+	if s.observeOnly {
+		return "apf/" + s.namespace + "/" + s.sa
+	}
 	return s.namespace + "/" + s.sa
 }
 
@@ -153,28 +167,27 @@ func (s *apfSAStats) isStorm() bool {
 	return false
 }
 
-func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, apfQuarantineEventCooldown, apfQuarantineMaxEventsSweep, cmp.Or(c.Name, CheckNameAPFQuarantineBreaker), now)
+func (c *apfQuarantineBreakerCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 
 	runProm, gateErr := c.ShouldRunAPIServerPromQL(ctx)
 	if !runProm {
 		if errors.Is(gateErr, probefw.ErrNoPromEndpoint) {
-			return c.carryForwardResult(nil)
+			return c.carryForwardResult(sc, nil)
 		}
 		if gateErr != nil {
 			log.V(1).Info("apf-quarantine-breaker skipped: prometheus unavailable", "error", gateErr)
-			return c.carryForwardResult(gateErr)
+			return c.carryForwardResult(sc, gateErr)
 		}
 		c.streaks.Prune(func(string) bool { return false })
-		var stormRep, activeRep probefw.SweepReport
+		var activeRep probefw.SweepReport
 		activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
-		return stormRep.Result(&c.stormEmitted, apfQuarantineStormGauge.DeleteLabelValues,
-			"apf quarantine storm: ", ", ")
+		return sc.Finish()
 	}
 
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "list_watch", Query: apfQuarantineListWatchQuery},
 			{Name: "resp_bytes", Query: apfQuarantineRespBytesQuery},
@@ -183,7 +196,7 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	})
 	if !sw.OK() {
 		log.V(1).Info("apf-quarantine-breaker skipped: prometheus unavailable", "error", sw.Err)
-		return c.carryForwardResult(sw.Err)
+		return c.carryForwardResult(sc, sw.Err)
 	}
 	lwSamples := sw.At(0).Samples
 	respSamples := sw.At(1).Samples
@@ -191,7 +204,7 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 
 	stats := c.aggregateStats(lwSamples, respSamples, rejSamples)
 
-	var stormRep, activeRep probefw.SweepReport
+	var activeRep probefw.SweepReport
 	var stormTargets []*apfSAStats
 	liveStorm := map[string]bool{}
 	for _, st := range stats {
@@ -214,23 +227,47 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, st := range stormTargets {
 		k := st.key()
-		stormRep.Emit(apfQuarantineStormGauge, k, []string{st.namespace, st.sa},
+		sc.Emit(k, []string{st.namespace, st.sa},
 			fmt.Sprintf("%s (lw=%.1f/s,bytes=%.0fB/s,rej=%.2f/s,streak=%d)",
 				k, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k)))
 
 		if !em.Capped() {
-			note := fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
-				st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
-			em.Emit(ctx, "storm:"+k, k8sevents.WarningEvent{
-				Namespace: apfQuarantineEventNamespace,
-				Regarding: corev1.ObjectReference{
+			var note string
+			var evNS string
+			var regarding corev1.ObjectReference
+			if st.observeOnly {
+				note = fmt.Sprintf("APF flow_schema=%q priority_level=%q triggered storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d; observe-only without SA attribution)",
+					st.flowSchema, st.priorityLevel, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
+				evNS = metav1.NamespaceDefault
+				if st.flowSchema != "" {
+					regarding = corev1.ObjectReference{
+						APIVersion: "flowcontrol.apiserver.k8s.io/v1",
+						Kind:       "FlowSchema",
+						Name:       st.flowSchema,
+					}
+				} else {
+					regarding = corev1.ObjectReference{
+						APIVersion: "flowcontrol.apiserver.k8s.io/v1",
+						Kind:       "PriorityLevelConfiguration",
+						Name:       st.priorityLevel,
+					}
+				}
+			} else {
+				note = fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
+					st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
+				evNS = st.namespace
+				regarding = corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "ServiceAccount",
 					Namespace:  st.namespace,
 					Name:       st.sa,
-				},
-				Reason: apfQuarantineEventReason,
-				Note:   note,
+				}
+			}
+			em.Emit(ctx, "storm:"+k, k8sevents.WarningEvent{
+				Namespace: evNS,
+				Regarding: regarding,
+				Reason:    apfQuarantineEventReason,
+				Note:      note,
 			})
 		}
 	}
@@ -243,30 +280,60 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
-	return stormRep.Result(&c.stormEmitted, apfQuarantineStormGauge.DeleteLabelValues,
-		"apf quarantine storm: ", ", ")
+	return sc.Finish()
 }
 
-func (c *apfQuarantineBreakerCheck) carryForwardResult(qerr error) probefw.Result {
-	var stormRep, activeRep probefw.SweepReport
-	stormRep.CarryAsInfra(&c.stormEmitted, "prometheus unavailable", qerr)
-	activeRep.CarryLedgerTo(&c.activeEmitted, "prometheus unavailable", &stormRep, nil)
+func (c *apfQuarantineBreakerCheck) carryForwardResult(sc *probefw.SweepContext, qerr error) probefw.Result {
+	var activeRep probefw.SweepReport
+	activeRep.CarryLedgerTo(&c.activeEmitted, "prometheus unavailable", &sc.Report, nil)
 	activeRep.Close(&c.activeEmitted, apfQuarantineActiveGauge.DeleteLabelValues)
-	return stormRep.Result(&c.stormEmitted, apfQuarantineStormGauge.DeleteLabelValues,
-		"apf quarantine storm: ", ", ")
+	if qerr != nil {
+		return sc.CarryInfraFinish("prometheus unavailable", qerr)
+	}
+	return sc.CarryFinish("prometheus unavailable")
 }
 
 func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSamples []promq.Sample) []*apfSAStats {
 	bySA := map[string]*apfSAStats{}
 	get := func(s promq.Sample) *apfSAStats {
-		ns, sa, user, ok := extractQuarantineActor(s)
-		if !ok || c.isExempt(ns, sa, user) {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			return nil
 		}
-		k := ns + "/" + sa
+		ns, sa, user, ok := extractQuarantineActor(s)
+		if ok {
+			if c.isExempt(ns, sa, user) {
+				return nil
+			}
+			k := ns + "/" + sa
+			st := bySA[k]
+			if st == nil {
+				st = &apfSAStats{namespace: ns, sa: sa}
+				bySA[k] = st
+			}
+			return st
+		}
+		// Stock kube-apiserver omits custom actor labels; fall back to
+		// observe-only APF labels (flow_schema / priority_level) when present.
+		fs := strings.TrimSpace(s.Label("flow_schema"))
+		pl := strings.TrimSpace(s.Label("priority_level"))
+		if fs == "" && pl == "" {
+			return nil
+		}
+		if pl == "exempt" || fs == "exempt" {
+			return nil
+		}
+		nsLabel := cmp.Or(pl, "apf")
+		saLabel := cmp.Or(fs, pl)
+		k := "apf/" + nsLabel + "/" + saLabel
 		st := bySA[k]
 		if st == nil {
-			st = &apfSAStats{namespace: ns, sa: sa}
+			st = &apfSAStats{
+				namespace:     nsLabel,
+				sa:            saLabel,
+				observeOnly:   true,
+				flowSchema:    fs,
+				priorityLevel: pl,
+			}
 			bySA[k] = st
 		}
 		return st

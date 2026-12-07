@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func makeExternalDNSPod(ns, name string) *corev1.Pod {
@@ -56,10 +57,9 @@ func TestExternalDNSHealthGuardNeverBouncesAuthOrTXTConflict(t *testing.T) {
 			pod := makeExternalDNSPod("external-dns", "external-dns-1")
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
-			chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+			chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) {
 				return tc.logLine, nil
-			}
+			})
 
 			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass || res.Infra != nil {
@@ -78,6 +78,23 @@ func TestExternalDNSHealthGuardNeverBouncesAuthOrTXTConflict(t *testing.T) {
 	}
 }
 
+func newExtDNSTestCheck(p *probefw.Deps, readLogFn func(context.Context, *corev1.Pod) (string, error)) probefw.Check {
+	c := &extDNSGuardCheck{
+		Deps:             p,
+		healEnabled:      true,
+		readLogFn:        readLogFn,
+		prevRegistryErrs: map[string]float64{},
+		prevSourceErrs:   map[string]float64{},
+		logWatermarks:    map[string]time.Time{},
+	}
+	return probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameExternalDNSHealthGuard,
+		Gauge:     extDNSUnhealthyGauge,
+		WhyPrefix: "external-dns unhealthy: ",
+		Run:       c.run,
+	})
+}
+
 func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED", "true")
 
@@ -86,13 +103,11 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 		pod := makeExternalDNSPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 		probetest.FreezeNow(p, base)
-		chk := chkPExtDNSGuardCheck
 		sweepTS := base
-		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+		chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) {
 			return sweepTS.Format(time.RFC3339) + ` level=error msg="Get https://api.dns: dial tcp 1.2.3.4:443: i/o timeout"`, nil
-		}
+		})
 
 		// Sweep 1: streak=1 -> detects transport wedge but does not evict yet (B1 StreakLedger >= 2).
 		res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -141,11 +156,10 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 		pod := makeExternalDNSPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk := NewExternalDNSHealthGuard(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
-		chk := chkPExtDNSGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on stale sync >15m")
@@ -182,7 +196,7 @@ func TestExternalDNSHealthGuardMultiSeriesPromQLNoFalsePositive(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+	chk := NewExternalDNSHealthGuard(p)
 
 	sweep = 1
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -240,12 +254,11 @@ func TestExternalDNSHealthGuardLogClassificationBoundaries(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 	logTS := base
-	chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+	chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) {
 		return logTS.Format(time.RFC3339) + " level=info msg=\"Applying 429 changes\"\n" +
 			logTS.Add(time.Second).Format(time.RFC3339) + " level=error msg=\"dial tcp 1.2.3.4:443: i/o timeout\"\n", nil
-	}
+	})
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatalf("expected FAIL on transport wedge sweep 1")
@@ -289,12 +302,10 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
-		chk := chkPExtDNSGuardCheck
 		logTS := base
-		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+		chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) {
 			return logTS.Format(time.RFC3339) + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
-		}
+		})
 
 		for i := range 2 {
 			logTS = base.Add(time.Duration(i*2) * time.Minute)
@@ -315,15 +326,13 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod2.UID = "extdns-uid-2"
 		cs := fake.NewSimpleClientset(pod1, pod2)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
-		chk := chkPExtDNSGuardCheck
 		logTS := base
-		chk.readLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+		chk := newExtDNSTestCheck(p, func(_ context.Context, pod *corev1.Pod) (string, error) {
 			if pod.Name == "external-dns-1" {
 				return logTS.Format(time.RFC3339) + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
 			}
 			return "", nil
-		}
+		})
 
 		for i := range 2 {
 			logTS = base.Add(time.Duration(i*2) * time.Minute)
@@ -350,10 +359,9 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk := NewExternalDNSHealthGuard(p)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := chkPExtDNSGuardCheck
 		probetest.FreezeNow(p, base)
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected FAIL on sync_stalled")
@@ -377,11 +385,9 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
-		chk := chkPExtDNSGuardCheck
-		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+		chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) {
 			return staleTS + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
-		}
+		})
 
 		probetest.FreezeNow(p, base)
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -417,8 +423,7 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
-		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) { return "", nil }
+		chk := newExtDNSTestCheck(p, func(context.Context, *corev1.Pod) (string, error) { return "", nil })
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 

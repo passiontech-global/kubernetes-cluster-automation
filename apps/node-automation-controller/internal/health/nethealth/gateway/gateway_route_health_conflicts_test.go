@@ -92,7 +92,7 @@ func TestGatewayListenerConflictedAndTLSSecretAudit(t *testing.T) {
 	cs := fake.NewSimpleClientset(testValidTLSSecret(t, "edge", "soon-expiring", now.Add(5*24*time.Hour)))
 	p := probetest.NewDeps(cs, gwOpDyn(t, gc, gwConf, gwMissing, gwExpiring))
 	probetest.FreezeNow(p, now)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected Gateway conflicted/missing/expiring failure, got %+v", res)
@@ -136,7 +136,7 @@ func TestGatewayCrossNamespaceHTTPRouteConflict(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, gwOpDyn(t, r1, r2))
 	probetest.FreezeNow(p, now)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected cross-namespace HTTPRoute conflict failure, got %+v", res)
@@ -178,7 +178,7 @@ func TestGatewayTLSSecretGet403CarriesActiveGauge(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, gwOpDyn(t, gc, gwMissing))
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := NewGatewayRouteHealthCheck(p)
 
 	probetest.FreezeNow(p, now)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

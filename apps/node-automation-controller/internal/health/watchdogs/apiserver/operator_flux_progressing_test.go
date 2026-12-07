@@ -143,7 +143,7 @@ func TestFluxStuckProgressingAllSixGatesPass(t *testing.T) {
 		dyn := testutil.NewDynWithCRDs(ks)
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, now)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		// Sweep 1 & 2: must NOT set stuck metric or delete pod yet (< 3 consecutive sweeps).
 		for sweep := range 2 {
@@ -200,7 +200,7 @@ func TestFluxStuckProgressingAllSixGatesPass(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, pod, lease)
 		dyn := testutil.NewDynWithCRDs(hr)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		for i := range 3 {
 			sweepNow := now.Add(time.Duration(i) * time.Minute)
@@ -222,14 +222,14 @@ func TestFluxStuckProgressingAllSixGatesPass(t *testing.T) {
 func TestFluxStuckProgressingGate1To5Suppressions(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 
-	driveThree := func(t *testing.T, obj *unstructured.Unstructured, extraObjs ...runtime.Object) (*fake.Clientset, *operatorWorkqueueCheck, bool) {
+	driveThree := func(t *testing.T, obj *unstructured.Unstructured, extraObjs ...runtime.Object) (*fake.Clientset, *opWorkqueueTestHarness, bool) {
 		t.Helper()
 		deploy, pod, lease := makeFluxControllerInfra("helm-controller", "helm-controller-leader-election", "helm-controller-1", 2, 2*time.Second, now)
 		dKS, pKS, lKS := makeFluxControllerInfra("kustomize-controller", "kustomize-controller-leader-election", "kustomize-controller-1", 2, 2*time.Second, now)
 		cs := fake.NewSimpleClientset(append([]runtime.Object{deploy, pod, lease, dKS, pKS, lKS}, extraObjs...)...)
 		dyn := testutil.NewDynWithCRDs(obj)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 		lastPass := true
 		for i := range 3 {
 			sweepNow := now.Add(time.Duration(i) * time.Minute)
@@ -287,7 +287,7 @@ func TestFluxStuckProgressingGate1To5Suppressions(t *testing.T) {
 		dyn := testutil.NewDynWithCRDs(ks)
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, now)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		_ = probetest.Drive(t, t.Context(), d, chk) // sweep 1
 		_ = probetest.Drive(t, t.Context(), d, chk) // sweep 2
@@ -350,7 +350,7 @@ func TestFluxStuckProgressingGate6SafetyBlocks(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, pod, lease)
 		dyn := testutil.NewDynWithCRDs(ks)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		var lastResPass bool
 		for i := range 3 {
@@ -376,7 +376,7 @@ func TestFluxStuckProgressingGate6SafetyBlocks(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, pod, lease)
 		dyn := testutil.NewDynWithCRDs(ks)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 		chk.apiHealthzFn = func(context.Context) error { return errors.New("apiserver unhealthy") }
 
 		for i := range 3 {
@@ -396,7 +396,7 @@ func TestFluxStuckProgressingGate6SafetyBlocks(t *testing.T) {
 		cs := fake.NewSimpleClientset(deploy, pod, lease)
 		dyn := testutil.NewDynWithCRDs(ks)
 		d := probetest.NewDeps(cs, dyn)
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		for i := range 3 {
 			probetest.FreezeNow(d, now.Add(time.Duration(i)*time.Minute))
@@ -432,7 +432,7 @@ func TestFluxStuckProgressingGate6SafetyBlocks(t *testing.T) {
 			t.Fatalf("precondition failed: expected PartitionGuard frozen, reason=%q", reason)
 		}
 		d.Policy = pol
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		for i := range 3 {
 			sweepNow := now.Add(time.Duration(i) * time.Minute)
@@ -462,7 +462,7 @@ func TestFluxStuckProgressingDryRunSubmoduleKey(t *testing.T) {
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 	})
 	d.Policy = pol
-	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(d)
 
 	beforeDry := promtestutil.ToFloat64(metrics.DryRunActionsTotal.WithLabelValues(FluxProgressingDryRunModule, "delete-pod"))
 	var lastSweep time.Time
@@ -512,7 +512,7 @@ func TestFluxStuckProgressingDedicatedEnvDryRunAndRefund(t *testing.T) {
 			metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 		})
 		d.Policy = pol
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		beforeDry := promtestutil.ToFloat64(metrics.DryRunActionsTotal.WithLabelValues(FluxProgressingDryRunModule, "delete-pod"))
 		var lastSweep time.Time
@@ -553,7 +553,7 @@ func TestFluxStuckProgressingDedicatedEnvDryRunAndRefund(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureBudget(1, 10*time.Minute)
 		d.Policy = pol
-		chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+		chk := newOpWorkqueueTestHarness(d)
 
 		var lastSweep time.Time
 		for i := range 3 {

@@ -6,6 +6,7 @@
 package apiserver
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -21,7 +22,34 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+type eventChurnTestHarness struct {
+	*apiserverEventChurnGuardCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *eventChurnTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newEventChurnTestHarness(d *probefw.Deps) *eventChurnTestHarness {
+	c := &apiserverEventChurnGuardCheck{
+		Deps:           d,
+		gcEnabled:      envx.Gate("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", true),
+		totalThreshold: eventChurnTotalThreshold,
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAPIServerEventChurnGuard,
+		WhyPrefix:     "apiserver event churn: ",
+		JoinSep:       ", ",
+		EventCooldown: eventChurnEventCooldown,
+		EventMaxSweep: 20,
+		Run:           c.run,
+	})
+	return &eventChurnTestHarness{apiserverEventChurnGuardCheck: c, mc: mc}
+}
 
 func makeCoreEvent(ns, name, evType, reason, invKind, invNS, invName string, ts time.Time, count int32) *corev1.Event {
 	return &corev1.Event{
@@ -54,9 +82,9 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		)
 		d := probetest.NewDeps(cs, probetest.OpDyn()) // default dead Prom endpoint
 		probetest.FreezeNow(d, base)
-		chk := NewAPIServerEventChurnGuard(d)
-		if g := chk.(*apiserverEventChurnGuardCheck); g.totalThreshold != 20000 || !g.gcEnabled {
-			t.Fatalf("unexpected defaults: threshold=%d gcEnabled=%v", g.totalThreshold, g.gcEnabled)
+		chk := newEventChurnTestHarness(d)
+		if chk.totalThreshold != 20000 || !chk.gcEnabled {
+			t.Fatalf("unexpected defaults: threshold=%d gcEnabled=%v", chk.totalThreshold, chk.gcEnabled)
 		}
 
 		res := probetest.Drive(t, t.Context(), d, chk)
@@ -153,7 +181,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
-		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		chk := newEventChurnTestHarness(d)
 		if !chk.gcEnabled {
 			t.Fatal("expected NODE_AUTOMATION_EVENT_STORM_GC_ENABLED default true")
 		}
@@ -190,8 +218,8 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			t.Fatalf("finding must preserve full Kind/ns/name, got %q", res.Why)
 		}
 
-		// Warning Event emitted in kube-system (ignoring initial seed events).
-		evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+		// Warning Event emitted in default for cluster-scoped Namespace regarding.
+		evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != eventChurnEventReason {
 			t.Fatalf("expected 1 APIServerEventChurn Warning Event, got %+v", evs.Items)
 		}
@@ -217,7 +245,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
-		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		chk := newEventChurnTestHarness(d)
 		if chk.gcEnabled {
 			t.Fatal("expected gcEnabled=false when opted out")
 		}
@@ -260,7 +288,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
-		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		chk := newEventChurnTestHarness(d)
 		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL on flooders")
@@ -315,7 +343,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		cs := fake.NewSimpleClientset(longLived)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
-		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		chk := newEventChurnTestHarness(d)
 
 		res1 := probetest.Drive(t, t.Context(), d, chk)
 		if !res1.Pass {
@@ -347,7 +375,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		cs3 := fake.NewSimpleClientset(freshBurst)
 		d3 := probetest.NewDeps(cs3, probetest.OpDyn())
 		probetest.FreezeNow(d3, base.Add(10*time.Minute))
-		chk3 := NewAPIServerEventChurnGuard(d3).(*apiserverEventChurnGuardCheck)
+		chk3 := newEventChurnTestHarness(d3)
 		res3 := probetest.Drive(t, t.Context(), d3, chk3)
 		if res3.Pass {
 			t.Fatal("expected FAIL on fresh 1200-hit burst within 30m")

@@ -66,18 +66,20 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 	liveKeys := map[string]bool{}
 	faultSeen := map[string]bool{}
 	celErrFaultSeen := map[string]bool{}
-	allKindsReadable := true
+	readableKinds := make(map[string]bool, len(censuses))
 	var patchErrs []error
 
 	for _, c := range censuses {
 		if c.absent {
+			readableKinds[c.kind] = true
 			continue
 		}
 		if c.skipped {
-			allKindsReadable = false
+			readableKinds[c.kind] = false
 			s.carryBrokenKind(c.kind)
 			continue
 		}
+		readableKinds[c.kind] = true
 
 		kindPromErr := promErrs[c.kind] != nil
 
@@ -86,6 +88,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			key := p.key()
 			liveKeys[key] = true
 			broken := p.Annotations[kube.AnnoCircuitBrokenCELPolicy] != ""
+			allowlisted := guardstate.IsSecurityAllowlistedObject(ctx, g.SecurityAllowlist, p.Object, p.Name, key)
 
 			if !allowTrips && !broken {
 				s.recoverStreak.Reset(key)
@@ -98,7 +101,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			celErrActive := promActive || costBudgetActive
 
 			var paramTripped, celErrTripped bool
-			if allowTrips {
+			if allowTrips && !allowlisted {
 				faultSeen[key] = true
 				switch {
 				case paramMissing:
@@ -128,7 +131,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 
 			if !broken {
 				s.recoverStreak.Reset(key)
-				if !allowTrips || !guardstate.FailClosed(p.FailurePolicy) || !faultTripped {
+				if !allowTrips || allowlisted || !guardstate.FailClosed(p.FailurePolicy) || !faultTripped {
 					continue
 				}
 				reason := tripReason(paramTripped, promActive && celErrTripped, costBudgetActive && celErrTripped)
@@ -155,7 +158,8 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			}
 
 			// Policy currently carries AnnoCircuitBrokenCELPolicy.
-			if faultActive || faultUnverifiable {
+			// Allowlisted policies bypass fault re-assertion and route straight to restore.
+			if !allowlisted && (faultActive || faultUnverifiable) {
 				s.recoverStreak.Reset(key)
 				vanished := false
 				if allowTrips && guardstate.FailClosed(p.FailurePolicy) {
@@ -212,16 +216,22 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 	}
 
 	s.brokenEmitted.Prune(metrics.CELPolicyCircuitBroken.DeleteLabelValues)
-	if allKindsReadable {
-		s.paramMissingSince.Prune(func(k string) bool { return faultSeen[k] })
-		s.paramMissingStreak.Prune(func(k string) bool { return faultSeen[k] })
-		s.celErrorSince.Prune(func(k string) bool { return celErrFaultSeen[k] })
-		s.recoverStreak.Prune(func(k string) bool { return liveKeys[k] })
-	} else if !allowTrips {
-		s.paramMissingSince.Prune(func(string) bool { return false })
-		s.paramMissingStreak.Prune(func(string) bool { return false })
-		s.celErrorSince.Prune(func(string) bool { return false })
+	keyKindReadable := func(k string) bool {
+		kind, _, _ := strings.Cut(k, "/")
+		return readableKinds[kind]
 	}
+	s.paramMissingSince.Prune(func(k string) bool {
+		return allowTrips && (!keyKindReadable(k) || faultSeen[k])
+	})
+	s.paramMissingStreak.Prune(func(k string) bool {
+		return allowTrips && (!keyKindReadable(k) || faultSeen[k])
+	})
+	s.celErrorSince.Prune(func(k string) bool {
+		return allowTrips && (!keyKindReadable(k) || celErrFaultSeen[k])
+	})
+	s.recoverStreak.Prune(func(k string) bool {
+		return !keyKindReadable(k) || liveKeys[k]
+	})
 	return errPolicies, eventErrPolicies, promErrs, evErrUnverifiable, errors.Join(patchErrs...)
 }
 
@@ -242,6 +252,7 @@ func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time)
 		return nil, false, nil
 	}
 	opts := metav1.ListOptions{
+		FieldSelector:   "type=" + corev1.EventTypeWarning,
 		ResourceVersion: "0",
 		Limit:           kube.DefaultListPageSize,
 	}

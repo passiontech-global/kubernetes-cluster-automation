@@ -186,6 +186,9 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 				"order", liveOrder.GetName())
 			return false
 		}
+		if !r.acmePreCheckOrder(ctx, log, cert, liveOrder, chals.Items) {
+			return false
+		}
 	}
 	// Same budget as an Order reset — a deleted CR re-issues the
 	// request and draws the same ACME rate limit.
@@ -210,6 +213,24 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 			"cert", key, "certificaterequest", stuck.GetName(),
 			"lastResetAgo", now.Sub(st.last).Truncate(time.Minute))
 		return false
+	}
+	if r.verdict != nil || r.cs != nil {
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+			Scope:      heal.ScopeClusterWideOnly,
+			SkipBudget: true,
+			Verdict:    r.verdict,
+			CS:         r.cs,
+			Dyn:        r.dyn,
+			Key:        key,
+			Now:        now,
+		})
+		if unverifiable {
+			metrics.IncError(r.queue)
+			return false
+		}
+		if !proceed {
+			return false
+		}
 	}
 	// The stuck CR carries its UID from the list that vetted it —
 	// the delete is preconditioned on that UID so a same-named CR

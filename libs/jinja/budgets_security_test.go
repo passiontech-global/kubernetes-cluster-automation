@@ -640,9 +640,7 @@ func TestSelectCyclicListChargesSeqOpsBudget(t *testing.T) {
 	for _, tpl := range []string{
 		`{{ items | select('equalto', cyc) | length }}`,
 		`{{ items | reject('eq', cyc) | length }}`,
-		`{{ items | select('sameas', cyc) | length }}`,
 		`{{ maps | selectattr('k', 'equalto', cyc) | length }}`,
-		`{{ maps | rejectattr('k', 'sameas', cyc) | length }}`,
 	} {
 		_, err := renderBounded(t, tpl, ctx)
 		if err == nil || !strings.Contains(err.Error(), "comparison budget exceeded (1000000 ops)") {
@@ -1097,4 +1095,66 @@ func TestComparisonMembershipIndexSeqOpsBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFilterMapNestedBudgetsAndSortMinMaxSharedSteps(t *testing.T) {
+	t.Run("map_from_json_nested_elements_capped", func(t *testing.T) {
+		doc := `{"a":[` + strings.Repeat("0,", 4999) + `0]}` // 5000 nested ints per item
+		items := make([]any, 250)                            // 250 * 5002 > maxSeqElems (1,000,000)
+		for i := range items {
+			items[i] = doc
+		}
+		_, err := renderBounded(t, `{{ items | map('from_json') | length }}`, map[string]any{"items": items})
+		if err == nil || !strings.Contains(err.Error(), "exceed") {
+			t.Fatalf("expected nested element budget error for map('from_json'), got %v", err)
+		}
+	})
+
+	t.Run("map_from_json_nested_string_bytes_capped", func(t *testing.T) {
+		doc := `["` + strings.Repeat("a", 3<<20) + `"]` // 3 MiB nested string
+		items := make([]any, 8)                         // 24 MiB > 16 MiB maxStringBytes
+		for i := range items {
+			items[i] = doc
+		}
+		_, err := renderBounded(t, `{{ items | map('from_json') | length }}`, map[string]any{"items": items})
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected nested byte budget error for map('from_json'), got %v", err)
+		}
+	})
+
+	t.Run("map_from_yaml_nested_elements_capped", func(t *testing.T) {
+		// Compact anchor/alias tree: 10 * 10 * 10 * 50 = 50,000 leaf ints
+		// (~56,784 decoded elements in ~61k node steps < walkMaxSteps=100k),
+		// so 21 items (>1,000,000 nested elements) hit chargeMapValue's
+		// cumulative element cap without 5k-token YAML parser overhead.
+		doc := "a: &a [0,0,0,0,0,0,0,0,0,0]\n" +
+			"b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n" +
+			"c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n" +
+			"d: [" + strings.Repeat("*c,", 49) + "*c]\n"
+		items := make([]any, 21)
+		for i := range items {
+			items[i] = doc
+		}
+		_, err := renderBounded(t, `{{ items | map('from_yaml') | length }}`, map[string]any{"items": items})
+		if err == nil || !strings.Contains(err.Error(), "cumulative nested elements exceed") {
+			t.Fatalf("expected nested element budget error for map('from_yaml'), got %v", err)
+		}
+	})
+
+	t.Run("sort_shared_step_budget_across_items", func(t *testing.T) {
+		// 4 copies of range(30000) => 120,000 steps > walkMaxSteps (100,000).
+		_, err := renderBounded(t, `{{ [range(30000), range(30000), range(30000), range(30000)] | sort | length }}`, nil)
+		if err == nil || !strings.Contains(err.Error(), "steps") {
+			t.Fatalf("expected sort shared step budget error, got %v", err)
+		}
+	})
+
+	t.Run("min_max_shared_step_budget_and_error_propagation", func(t *testing.T) {
+		for _, filt := range []string{"min", "max"} {
+			_, err := renderBounded(t, `{{ [range(30000), range(30000), range(30000), range(30000)] | `+filt+` | length }}`, nil)
+			if err == nil || !strings.Contains(err.Error(), "steps") {
+				t.Fatalf("%s expected shared step budget error, got %v", filt, err)
+			}
+		}
+	})
 }

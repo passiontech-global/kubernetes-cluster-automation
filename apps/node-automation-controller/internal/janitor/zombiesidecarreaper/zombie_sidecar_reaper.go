@@ -178,7 +178,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 	// is two sequential 2s-timeout hops). The poked branch makes no
 	// network call and never counts.
 	shutdownAttempts, shutdownSkipped := 0, 0
-	visitPods := func(page []corev1.Pod) error {
+	visitPods := func(page []corev1.Pod, liveFromQuorum bool) error {
 		for i := range page {
 			if page[i].Labels[batchv1JobNameLabel] == "" {
 				continue
@@ -206,6 +206,30 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 				shutdownSkipped++
 				continue
 			}
+			if !liveFromQuorum {
+				live, gerr := r.cs.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+				if apierrors.IsNotFound(gerr) {
+					delete(seen, key)
+					continue
+				}
+				if gerr != nil {
+					if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(gerr, context.Canceled) {
+						metrics.IncError(r.queue)
+					}
+					log.Info("WARN: live pod confirm failed — deferring sidecar shutdown (fail closed)",
+						"pod", p.Namespace+"/"+p.Name, "error", gerr)
+					continue
+				}
+				if live.UID != p.UID || live.Status.PodIP != p.Status.PodIP || live.DeletionTimestamp != nil {
+					continue
+				}
+				liveSidecar := r.zombiePod(live, now)
+				if liveSidecar == "" {
+					continue
+				}
+				p = live
+				sidecar = liveSidecar
+			}
 			shutdownAttempts++
 			err := r.shutdownPod(ctx, p, sidecar)
 			if err != nil {
@@ -228,7 +252,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 	}
 	var err error
 	if items, warm := r.census.WarmPods(); warm {
-		err = visitPods(items)
+		err = visitPods(items, false)
 	} else if r.meta != nil {
 		var metaPods []metav1.PartialObjectMetadata
 		metaPods, err = k8smeta.ListPartialOrFallback(ctx, r.meta, r.cs, r.dyn,
@@ -236,7 +260,9 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		if err == nil && len(metaPods) > 0 {
 			const maxIndividualPodGets = 5
 			if len(metaPods) > maxIndividualPodGets {
-				err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
+				err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
+					return visitPods(page, false)
+				})
 			} else {
 				fetched := make([]corev1.Pod, 0, len(metaPods))
 				for i := range metaPods {
@@ -244,7 +270,7 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 					if m.Labels[batchv1JobNameLabel] == "" {
 						continue
 					}
-					pod, gerr := r.cs.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{ResourceVersion: "0"})
+					pod, gerr := r.cs.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
 					if gerr != nil {
 						if apierrors.IsNotFound(gerr) {
 							continue
@@ -255,12 +281,14 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 					fetched = append(fetched, *pod)
 				}
 				if err == nil && len(fetched) > 0 {
-					err = visitPods(fetched)
+					err = visitPods(fetched, true)
 				}
 			}
 		}
 	} else {
-		err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
+		err = kube.ListEach(ctx, listOpts, kube.Pods(r.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
+			return visitPods(page, false)
+		})
 	}
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)

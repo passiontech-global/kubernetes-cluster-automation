@@ -5,15 +5,26 @@ package hubsync
 
 import (
 	"context"
+	"errors"
+	"fmt"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sshclient"
 )
 
+func isBastionTargetChannelErr(err error) bool {
+	var oce *ssh.OpenChannelError
+	return errors.As(err, &oce) && oce.Reason == ssh.ConnectionFailed
+}
+
 // dialViaBastion resolves (or opens) the cached Bastion for the
 // target's ssh_proxyjump spec and dials the target through it. A
-// channel-open/handshake failure evicts the cached bastion and
+// bastion transport/prohibited failure evicts the cached bastion and
 // retries once on a fresh one — a blackholed jump conn would
-// otherwise fail every remaining target of the cycle.
+// otherwise fail every remaining target of the cycle. A target-side
+// ssh.ConnectionFailed proves the bastion itself is healthy, so it is
+// kept cached without redial churn.
 func (d *sshDialer) dialViaBastion(ctx context.Context,
 	cfg *sshclient.Config, t Target) (*sshclient.Link, error) {
 	b, err := d.bastion(ctx, cfg, t.ProxyJump)
@@ -24,12 +35,22 @@ func (d *sshDialer) dialViaBastion(ctx context.Context,
 	if err == nil {
 		return link, nil
 	}
+	if isBastionTargetChannelErr(err) {
+		return nil, err
+	}
 	d.dropBastion(t.ProxyJump, b)
 	b2, err2 := d.bastion(ctx, cfg, t.ProxyJump)
 	if err2 != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w (bastion redial: %w)", err, err2)
 	}
-	return cfg.DialVia(ctx, t.SSHUser, t.IP, b2)
+	link2, err3 := cfg.DialVia(ctx, t.SSHUser, t.IP, b2)
+	if err3 != nil {
+		if !isBastionTargetChannelErr(err3) {
+			d.dropBastion(t.ProxyJump, b2)
+		}
+		return nil, fmt.Errorf("%w (after bastion redial: %w)", err, err3)
+	}
+	return link2, nil
 }
 
 // bastion returns the cached Bastion for spec, opening it on first

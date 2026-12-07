@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // mountinfoPath returns the fixture's /proc/1/mountinfo view (the
@@ -797,5 +799,41 @@ func TestMountinfoDinDNestedRootfsUntouched(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-task-seen-"+nestedID)); !os.IsNotExist(err) {
 		t.Fatalf("mi-task-seen marker stamped for nested DinD rootfs: %v", err)
+	}
+}
+
+func TestMountinfoTaskRootfsRAMFallbackMarkerConfirmsAndReaps(t *testing.T) {
+	e := fixture(t)
+	id := strings.Repeat("c", 64)
+	mount := filepath.Join(e.CtrDir, id, "rootfs")
+	writeMountinfo(t, e, []string{miLine(mount)})
+	e.SDReply.Set("umount", "")
+
+	// Simulate ENOSPC so mi-task-seen-* cannot land on disk and relies on
+	// ConfirmMarker's RAM fallback (ramEpochs + lastSpent).
+	t.Cleanup(fsx.SetRenameFile(func(_, _ string) error {
+		return syscall.ENOSPC
+	}))
+
+	miCycle(e)
+	if e.SDRan("umount") {
+		t.Fatal("umount ran on first sighting")
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "mi-task-seen-"+id)); !os.IsNotExist(err) {
+		t.Fatalf("expected no on-disk marker under ENOSPC, stat err=%v", err)
+	}
+
+	// Inside 30m window: RAM mirror keeps the original sighting time instead
+	// of resetting; outside 30m window: ConfirmMarker confirms and reaps.
+	e.Now = e.Now.Add(15 * time.Minute)
+	miCycle(e)
+	if e.SDRan("umount") {
+		t.Fatal("umount ran inside 30m confirmation window")
+	}
+
+	e.Now = e.Now.Add(16 * time.Minute) // 31m total since first sighting
+	miCycle(e)
+	if !e.SDRan("umount -l " + mount) {
+		t.Fatalf("RAM-fallback mi-task-seen marker did not confirm and reap; sdcmds=%v", e.SDCmds)
 	}
 }

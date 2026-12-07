@@ -518,3 +518,92 @@ func TestRunRemovesPlaintextDumpOnEncryptionFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestUseExistingDumpPreservedAndCanceledCtxStillReports(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enc := range []bool{false, true} {
+		mr := newMockR2()
+		r2Srv := httptest.NewTLSServer(mr)
+		defer r2Srv.Close()
+
+		scratchDir := t.TempDir()
+		secretsDir := setupSecretDir(t, "pw", "w-ak", "w-sk", "r-ak", "r-sk")
+
+		dumpPath := filepath.Join(scratchDir, "kine.dump")
+		if err := os.WriteFile(dumpPath, []byte("PRE-EXISTING-DUMP"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		cs := fake.NewSimpleClientset()
+		err := Run(t.Context(), Config{
+			ClusterName:       "c1",
+			R2Endpoint:        r2Srv.URL,
+			R2Bucket:          "b",
+			R2Prefix:          "p/",
+			AgePublicKey:      id.Recipient().String(),
+			RequireEncryption: enc,
+			Mode:              "always",
+			Namespace:         "node-ops",
+			StatusConfigMap:   "kine-r2-backup-status",
+			ScratchDir:        scratchDir,
+			SecretsDir:        secretsDir,
+			UseExistingDump:   true,
+			Kube:              cs,
+			HTTPClient:        r2Srv.Client(),
+			Out:               &out,
+			ErrOut:            &out,
+		})
+		if err != nil {
+			t.Fatalf("UseExistingDump(enc=%v) err = %v", enc, err)
+		}
+		if b, rerr := os.ReadFile(dumpPath); rerr != nil || string(b) != "PRE-EXISTING-DUMP" {
+			t.Fatalf("existing dump deleted/altered (enc=%v): got=%q err=%v", enc, b, rerr)
+		}
+	}
+
+	// Pre-canceled ctx still reports failure ConfigMap + Telegram alert via ReportCtx.
+	var tgCalls int
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tgCalls++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	cs := fake.NewSimpleClientset()
+	secretsDir := setupSecretDir(t, "pw", "w-ak", "w-sk", "r-ak", "r-sk")
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	_ = Run(cctx, Config{
+		ClusterName:       "c1",
+		DBHosts:           []string{"::1"},
+		R2Endpoint:        "https://127.0.0.1:1",
+		R2Bucket:          "b",
+		RequireEncryption: false,
+		Mode:              "always",
+		Namespace:         "node-ops",
+		StatusConfigMap:   "kine-r2-backup-status",
+		ScratchDir:        t.TempDir(),
+		SecretsDir:        secretsDir,
+		TelegramAPIBase:   tgSrv.URL,
+		TelegramBotToken:  "tok",
+		TelegramChatID:    "-1001",
+		Kube:              cs,
+		DumpFunc: func(ctx context.Context, _, _, _, _ string) error {
+			return ctx.Err()
+		},
+		Out:    &out,
+		ErrOut: &out,
+	})
+	if tgCalls != 1 {
+		t.Fatalf("expected Telegram alert despite canceled ctx, got %d calls", tgCalls)
+	}
+	cm, err := cs.CoreV1().ConfigMaps("node-ops").Get(context.Background(), "kine-r2-backup-status", metav1.GetOptions{})
+	if err != nil || cm.Data["state"] != "failed" {
+		t.Fatalf("expected failed ConfigMap upsert despite canceled ctx: cm=%+v err=%v", cm, err)
+	}
+}

@@ -62,7 +62,7 @@ func TestGitOpsMassPruneResourceSetObserver(t *testing.T) {
 			mutated = true
 			return false, nil, nil
 		})
-		chk := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+		chk := NewGitOpsMassPruneGuardCheck(p)
 
 		// Sweep 1: warm-up baseline (100 objects) -> Pass.
 		res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -135,7 +135,7 @@ func TestGitOpsMassPruneResourceSetObserver(t *testing.T) {
 				rs := makeResourceSet("flux-system", "small-drop", tc.prev, nil)
 				p := newResourceSetDeps(rs)
 				probetest.FreezeNow(p, now)
-				chk := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+				chk := NewGitOpsMassPruneGuardCheck(p)
 				if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass {
 					t.Fatalf("warm-up pass failed: %+v", res1)
 				}
@@ -158,7 +158,7 @@ func TestGitOpsMassPruneResourceSetObserver(t *testing.T) {
 		})
 		p := newResourceSetDeps(rs)
 		dynFake := p.Dyn.(*dynamicfake.FakeDynamicClient)
-		chk := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
+		chk := NewGitOpsMassPruneGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		_, _ = p.Dyn.Resource(k8smeta.GVRFluxResourceSet).Namespace("flux-system").Update(t.Context(), makeResourceSet("flux-system", "no-write", 50, map[string]string{kube.AnnoMassPruneGuard: "suspend"}), metav1.UpdateOptions{})

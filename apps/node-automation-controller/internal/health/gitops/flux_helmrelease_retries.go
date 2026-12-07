@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -41,7 +40,11 @@ type fluxHRRetriesCheck struct {
 // that used to seed the cooldown map inside the monolithic
 // newClusterHealthProber literal; the ledger is zero-value ready.
 func NewFluxHRRetriesCheck(d *probefw.Deps) probefw.Check {
-	return &fluxHRRetriesCheck{Deps: d}
+	c := &fluxHRRetriesCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameFluxHRRetries,
+		Run:  c.run,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -94,12 +97,12 @@ var fluxHRFailureReasons = map[string]bool{
 // cooldown, wider of the in-RAM ledger and the requestedAt stamp we
 // leave behind). The check FAILs while qualifying HRs exist —
 // remediation is best-effort, detection is the contract.
-func (p *fluxHRRetriesCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *fluxHRRetriesCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if r := p.RequireDyn("helmrelease retry check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	p.hrRetryHealed.PruneExpired(now, fluxHRHealCooldown)
 
 	// Find the served HelmRelease version — v2 then v2beta2 through

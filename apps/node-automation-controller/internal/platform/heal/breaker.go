@@ -160,12 +160,13 @@ func (b *TargetBreaker) Snapshot(now time.Time) []PersistedBreakerEntry {
 	}
 	cut := now.Add(-b.window)
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var forgotten []breakerTarget
 	out := make([]PersistedBreakerEntry, 0, len(b.targets))
 	for k, h := range b.targets {
 		h.stamps = trimWindow(h.stamps, cut)
 		if len(h.stamps) == 0 {
 			delete(b.targets, k)
+			forgotten = append(forgotten, k)
 			continue
 		}
 		ns := make([]int64, len(h.stamps))
@@ -178,6 +179,13 @@ func (b *TargetBreaker) Snapshot(now time.Time) []PersistedBreakerEntry {
 			Stamps: ns,
 			Open:   h.open,
 		})
+	}
+	forgetHook := b.forgetHook
+	b.mu.Unlock()
+	if forgetHook != nil {
+		for _, f := range forgotten {
+			forgetHook(f.module, f.target)
+		}
 	}
 	slices.SortFunc(out, func(a, c PersistedBreakerEntry) int {
 		aMax := a.Stamps[len(a.Stamps)-1]

@@ -30,7 +30,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -71,30 +70,31 @@ func init() {
 }
 
 type kmsSecretMigratorCheck struct {
-	*probefw.Deps
-
-	targetKeyID string
-	healEnabled bool
-
-	cadence       probefw.HeavyCadence
-	progressEmit  state.GaugeLedger[string]
-	pendingEmit   state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	targetKeyID  string
+	healEnabled  bool
+	progressEmit state.GaugeLedger[string]
 }
 
 // NewKMSSecretMigrator constructs the kms-secret-migrator check, resolving
 // NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID and
 // NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED once at construction.
 func NewKMSSecretMigrator(d *probefw.Deps) probefw.Check {
-	return &kmsSecretMigratorCheck{
-		Deps:        d,
+	c := &kmsSecretMigratorCheck{
 		targetKeyID: strings.TrimSpace(envx.Getenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "")),
 		healEnabled: envx.Gate("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", false),
-		cadence: probefw.HeavyCadence{
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameKMSSecretMigrator,
+		Gauge:         kmsMigUnmigratedGauge,
+		WhyPrefix:     "kms secret migration pending: ",
+		EventCooldown: kmsMigEventCooldown,
+		EventMaxSweep: kmsMigMaxEventsPerSweep,
+		HeavyCadence: &probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameKMSSecretMigrator,
 		},
-	}
+		Run: c.runScan,
+	})
 }
 
 type kmsMigPendingSecret struct {
@@ -102,28 +102,14 @@ type kmsMigPendingSecret struct {
 	targetKey string
 }
 
-func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, kmsMigEventCooldown, kmsMigMaxEventsPerSweep, cmp.Or(c.Name, CheckNameKMSSecretMigrator), now)
-	if c.cadence.Interval <= 0 && c.cadence.Cycles == 0 {
-		c.cadence.Interval = probefw.HeavyScanInterval
-	}
-	if c.cadence.StaggerKey == "" {
-		c.cadence.StaggerKey = CheckNameKMSSecretMigrator
-	}
-
-	return c.cadence.RunIn(ctx, now, func() probefw.Result {
-		return c.runScan(ctx, log, now, em)
-	})
-}
-
-func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, em *k8sevents.EventEmitter) probefw.Result {
-	var progressRep, pendingRep, summaryRep probefw.SweepReport
+func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	var progressRep probefw.SweepReport
 
 	nsTargets := map[string]string{}
 	nsForbidden := false
-	if nss, err := c.AllNamespaces(ctx); err == nil {
+	if nss, err := sc.Deps.AllNamespaces(ctx); err == nil {
 		for i := range nss {
 			if tk := strings.TrimSpace(kube.EffectiveAnno(ctx, &nss[i], kube.AnnoKMSKeyGeneration)); tk != "" {
 				nsTargets[nss[i].Name] = tk
@@ -134,39 +120,36 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		log.V(1).Info("kms-secret-migrator namespace list skipped (403)", "error", err)
 	} else {
 		progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
-		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list error", &summaryRep, nil)
+		sc.CarryLedger("namespace list error")
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
+		sc.Report.Close(sc.Check.Emitted(), kmsMigUnmigratedGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list namespaces: %w", err)}
 	}
 
 	if c.targetKeyID == "" && len(nsTargets) == 0 {
 		if nsForbidden {
 			progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
-			pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, nil)
+			sc.CarryLedger("namespace list forbidden (403)")
 			progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-			pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
-			return summaryRep.Verdict("kms secret migration pending: ", ", ")
+			return sc.Finish()
 		}
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
-		return probefw.Result{Pass: true}
+		return sc.Finish()
 	}
 
-	secrets, err := c.AllSecretMeta(ctx)
+	secrets, err := sc.Deps.AllSecretMeta(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("kms-secret-migrator skipped (403 Secrets list)", "error", err)
 			progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
-			pendingRep.CarryLedgerTo(&c.pendingEmit, "secrets list forbidden (403)", &summaryRep, nil)
+			sc.CarryLedger("secrets list forbidden (403)")
 			progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-			pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
-			return summaryRep.Verdict("kms secret migration pending: ", ", ")
+			return sc.Finish()
 		}
 		progressRep.CarryLedgerWhere(&c.progressEmit, "", nil)
-		pendingRep.CarryLedgerTo(&c.pendingEmit, "secrets list error", &summaryRep, nil)
+		sc.CarryLedger("secrets list error")
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
+		sc.Report.Close(sc.Check.Emitted(), kmsMigUnmigratedGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list secrets metadata: %w", err)}
 	}
 
@@ -235,17 +218,13 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		progressRep.CarryLedgerWhere(&c.progressEmit, "", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] != c.targetKeyID
 		})
-		pendingRep.CarryLedgerTo(&c.pendingEmit, "namespace list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("namespace list forbidden (403)", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] != c.targetKeyID
 		})
 	}
 	if len(pending) == 0 {
 		progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-		pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
-		if nsForbidden {
-			return summaryRep.Verdict("kms secret migration pending: ", ", ")
-		}
-		return probefw.Result{Pass: true}
+		return sc.Finish()
 	}
 
 	slices.SortFunc(pending, func(a, b kmsMigPendingSecret) int {
@@ -263,19 +242,18 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 	for _, k := range nsKeys {
 		pair := pendingNSOrder[k]
 		cnt := pendingByNSTarget[k]
-		pendingRep.Set(kmsMigUnmigratedGauge, float64(cnt), pair[0]+"/"+pair[1], []string{pair[0], pair[1]})
-		summaryRep.Find(fmt.Sprintf("%s (%d unmigrated for key=%s)", pair[0], cnt, pair[1]))
+		sc.Set(float64(cnt), pair[0]+"/"+pair[1], pair[0], pair[1])
+		sc.Report.Find(fmt.Sprintf("%s (%d unmigrated for key=%s)", pair[0], cnt, pair[1]))
 	}
 
-	c.emitPendingEvents(ctx, em, pending)
+	c.emitPendingEvents(ctx, sc.Events, pending)
 
 	if c.healEnabled {
-		c.reencryptBatch(ctx, log, now, pending)
+		c.reencryptBatch(ctx, sc.Deps, log, now, pending)
 	}
 
 	progressRep.Close(&c.progressEmit, kmsMigProgressGauge.DeleteLabelValues)
-	pendingRep.Close(&c.pendingEmit, kmsMigUnmigratedGauge.DeleteLabelValues)
-	return summaryRep.Verdict("kms secret migration pending: ", ", ")
+	return sc.Finish()
 }
 
 func (c *kmsSecretMigratorCheck) emitPendingEvents(
@@ -311,15 +289,16 @@ func (c *kmsSecretMigratorCheck) emitPendingEvents(
 
 func (c *kmsSecretMigratorCheck) reencryptBatch(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	pending []kmsMigPendingSecret,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKMSSecretMigrator)
 	healKey := probefw.SelfHealKey(CheckNameKMSSecretMigrator, "batch")
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: healKey, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Key: healKey, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -328,6 +307,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 
 	patched := 0
 	attempted := 0
+	hadErr := false
 	for i := 0; i < len(pending) && attempted < kmsMigMaxPatchesPerPass; i++ {
 		item := &pending[i]
 		sec := &item.meta
@@ -335,25 +315,31 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			kube.AnnoKMSKeyGeneration: item.targetKey,
 		})
 		if err != nil {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     c.CS,
+			CS:     d.CS,
 			Obj:    sec,
 			Action: "kms-reencrypt-secret",
 			Now:    now,
-			Policy: c.Policy,
+			Policy: d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := c.CS.CoreV1().Secrets(sec.Namespace).Patch(
+			_, err := d.CS.CoreV1().Secrets(sec.Namespace).Patch(
 				pctx, sec.Name, types.MergePatchType, payload, metav1.PatchOptions{},
 			)
 			return err
 		})
 		if perr != nil {
-			if !apierrors.IsNotFound(perr) && !apierrors.IsForbidden(perr) && !apierrors.IsConflict(perr) {
+			if apierrors.IsForbidden(perr) {
+				log.V(1).Info("kms secret re-encrypt patch forbidden (RBAC) — stopping pass",
+					"secret", sec.Namespace+"/"+sec.Name, "error", perr)
+				break
+			}
+			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
 				attempted++
-				c.IncError(ctx)
+				hadErr = true
+				d.IncError(ctx)
 				log.Error(perr, "kms secret re-encrypt patch failed",
 					"secret", sec.Namespace+"/"+sec.Name)
 			}
@@ -363,10 +349,13 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			attempted++
 			patched++
 			kube.RecordAnnoPatch(ctx, sec, payload)
+		} else if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) ||
+			heal.ObjectSelfHealMode(ctx, sec) == heal.SelfHealModeAudit {
+			attempted++
 		}
 	}
-	if attempted == 0 {
-		c.RefundGrant(ctx, now)
+	if patched == 0 && !hadErr {
+		d.RefundGrant(ctx, now)
 		return
 	}
 	if patched > 0 {

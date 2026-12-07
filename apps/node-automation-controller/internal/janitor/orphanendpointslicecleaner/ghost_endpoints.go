@@ -56,6 +56,12 @@ func isPodTargetRef(ref *corev1.ObjectReference) bool {
 }
 
 func extractGhostPodSlice(s *discoveryv1.EndpointSlice) (ghostPodSlice, bool) {
+	// Skip third-party / mirrored slices (e.g. Liqo, EndpointSliceMirroring):
+	// their Pod TargetRefs can live in a remote cluster absent from local Pod UIDs.
+	if managedBy := s.Labels[discoveryv1.LabelManagedBy]; managedBy != "" &&
+		managedBy != "endpointslice-controller.k8s.io" {
+		return ghostPodSlice{}, false
+	}
 	var refs []corev1.ObjectReference
 	for i := range s.Endpoints {
 		ref := s.Endpoints[i].TargetRef
@@ -222,6 +228,9 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 			podCache := make(map[string]podLookupResult, len(t.candidates))
 			confirmedGhostUIDs := make(map[types.UID]string, len(t.candidates))
 			for _, cand := range t.candidates {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
 				podKey := cand.podNS + "/" + cand.podName
 				res, cached := podCache[podKey]
 				if !cached {
@@ -235,6 +244,9 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 				case gone:
 					confirmedGhostUIDs[cand.podUID] = cand.key
 				case confirmErr != nil:
+					if ctx.Err() != nil {
+						return false, ctx.Err()
+					}
 					if !cached {
 						onPodConfirmErr(log, podKey, confirmErr)
 					}

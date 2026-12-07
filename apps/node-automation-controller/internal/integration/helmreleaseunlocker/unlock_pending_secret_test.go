@@ -6,6 +6,7 @@ package helmreleaseunlocker
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -393,4 +394,25 @@ func TestHelmReleaseUnlockerBug08StalePendingAndLiveReverify(t *testing.T) {
 			t.Fatalf("DeleteOptions Preconditions = (UID=%q, RV=%q), want (uid-stale, 10)", gotUID, gotRV)
 		}
 	})
+}
+
+func TestM26HRReleaseNameHistoryAndShortenName(t *testing.T) {
+	hrHist := hrObj("flux-system", "very-long-helm-release-name-exceeding-fifty-three-characters", "v1")
+	hrHist.Object["spec"] = map[string]any{"targetNamespace": "some-long-target-namespace"}
+	hrHist.Object["status"] = map[string]any{
+		"history": []any{map[string]any{"name": "from-history-release"}},
+	}
+	if got := hrReleaseName(hrHist); got != "from-history-release" {
+		t.Fatalf("hrReleaseName with status.history[0].name = %q, want from-history-release", got)
+	}
+
+	hrLong := hrObj("flux-system", "very-long-helm-release-name-exceeding-fifty-three-characters", "v1")
+	hrLong.Object["spec"] = map[string]any{"targetNamespace": "some-long-target-namespace"}
+	got := hrReleaseName(hrLong)
+	if len(got) > fluxMaxReleaseNameLen {
+		t.Fatalf("shortened release name length = %d (> %d): %q", len(got), fluxMaxReleaseNameLen, got)
+	}
+	if !strings.HasPrefix(got, "some-long-target-namespace-") {
+		t.Fatalf("shortened release name = %q, want prefix some-long-target-namespace-", got)
+	}
 }

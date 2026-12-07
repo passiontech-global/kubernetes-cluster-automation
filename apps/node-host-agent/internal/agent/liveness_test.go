@@ -88,12 +88,17 @@ func TestSuperviseRenewsLivenessPerRestart(t *testing.T) {
 		wg.Wait()
 	}()
 
+	var sb *subBeat
 	waitFor(t, "subBeat registered", func() bool {
-		_, ok := a.beats.Load("early-return")
-		return ok
+		a.beats.Range(func(_, v any) bool {
+			if b, ok := v.(*subBeat); ok {
+				sb = b
+				return false
+			}
+			return true
+		})
+		return sb != nil
 	})
-	sbv, _ := a.beats.Load("early-return")
-	sb := sbv.(*subBeat)
 
 	// Attempt 1: fresh registry stamped at run entry.
 	var first *cycle.Liveness
@@ -175,4 +180,22 @@ func TestRunnerRunWithHeartbeatKeepsLivenessHealthy(t *testing.T) {
 	cancel()
 	close(release)
 	<-done
+}
+
+func TestSupervisorBeatsDistinctOnDuplicateSubsystemNames(t *testing.T) {
+	s1 := &earlyReturnSubsystem{ran: make(chan struct{})}
+	s2 := &earlyReturnSubsystem{ran: make(chan struct{})}
+	a := New(Config{Subsystems: []Subsystem{s1, s2}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	a.supervise(ctx, &wg)
+	defer wg.Wait()
+
+	waitFor(t, "both duplicate-name subBeats stored", func() bool {
+		var count int
+		a.beats.Range(func(_, _ any) bool { count++; return true })
+		return count == 2
+	})
+	cancel()
 }

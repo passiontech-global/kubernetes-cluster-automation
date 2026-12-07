@@ -21,18 +21,15 @@
 package security
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -82,15 +79,11 @@ func init() {
 }
 
 type admissionSecurityGuardCheck struct {
-	*probefw.Deps
-
 	exemptServices map[string]bool
 	allowAnonRoles map[string]bool
 
-	webhookEmitted  state.GaugeLedger[string]
 	rbacEmitted     state.GaugeLedger[string]
 	priorityEmitted state.GaugeLedger[string]
-	eventCooldown   state.CooldownSet
 }
 
 // NewAdmissionSecurityGuardCheck constructs the admission-security-guard check.
@@ -115,47 +108,45 @@ func NewAdmissionSecurityGuardCheck(d *probefw.Deps) probefw.Check {
 		allowRoles[role] = true
 	}
 
-	return &admissionSecurityGuardCheck{
-		Deps:           d,
+	c := &admissionSecurityGuardCheck{
 		exemptServices: exempt,
 		allowAnonRoles: allowRoles,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAdmissionSecurityGuard,
+		Gauge:         admissionWebhookExposedGauge,
+		WhyPrefix:     "admission security exposure: ",
+		EventCooldown: admissionSecEventCooldown,
+		EventMaxSweep: admissionSecMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
-func (c *admissionSecurityGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, admissionSecEventCooldown)
+func (c *admissionSecurityGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	var rbacRep, priorityRep probefw.SweepReport
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionSecEventCooldown, admissionSecMaxEventsSweep, cmp.Or(c.Name, CheckNameAdmissionSecurityGuard), now)
+	c.auditWebhookExposure(ctx, sc)
+	c.auditAnonymousRBAC(ctx, sc, &rbacRep)
+	c.auditSystemPriorityClass(ctx, sc, &priorityRep)
 
-	var webhookRep, rbacRep, priorityRep, summaryRep probefw.SweepReport
-
-	c.auditWebhookExposure(ctx, log, em, &webhookRep, &summaryRep)
-	c.auditAnonymousRBAC(ctx, log, em, &rbacRep, &summaryRep)
-	c.auditSystemPriorityClass(ctx, log, em, &priorityRep, &summaryRep)
-
-	webhookRep.Close(&c.webhookEmitted, admissionWebhookExposedGauge.DeleteLabelValues)
 	rbacRep.Close(&c.rbacEmitted, anonymousRBACBindingGauge.DeleteLabelValues)
 	priorityRep.Close(&c.priorityEmitted, systemPriorityClassAbuseGauge.DeleteLabelValues)
-	return summaryRep.Verdict("admission security exposure: ", ", ")
+	return sc.Finish()
 }
 
 func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 	ctx context.Context,
-	log logr.Logger,
-	em *k8sevents.EventEmitter,
+	sc *probefw.SweepContext,
 	rbacRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	crbs, err := c.AllClusterRoleBindings(ctx)
+	crbs, err := sc.Deps.AllClusterRoleBindings(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("ClusterRoleBinding list skipped", "error", err)
+			sc.Log.V(1).Info("ClusterRoleBinding list skipped", "error", err)
 		} else {
-			summaryRep.InfraErr(err)
+			sc.Report.InfraErr(err)
 		}
-		carryRBACByKind(rbacRep, summaryRep, &c.rbacEmitted, "ClusterRoleBinding")
+		carryRBACByKind(rbacRep, &sc.Report, &c.rbacEmitted, "ClusterRoleBinding")
 	} else {
 		for i := range crbs {
 			crb := &crbs[i]
@@ -165,8 +156,8 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 			key := "ClusterRoleBinding//" + crb.Name + "/" + crb.RoleRef.Name
 			rbacRep.Flag(anonymousRBACBindingGauge, key,
 				[]string{"ClusterRoleBinding", "", crb.Name, crb.RoleRef.Name})
-			summaryRep.Find(fmt.Sprintf("ClusterRoleBinding/%s -> %s", crb.Name, crb.RoleRef.Name))
-			c.emitExposureEvent(ctx, em, "default",
+			sc.Report.Find(fmt.Sprintf("ClusterRoleBinding/%s -> %s", crb.Name, crb.RoleRef.Name))
+			emitAdmissionExposureEvent(ctx, sc.Events, "default",
 				corev1.ObjectReference{
 					APIVersion: "rbac.authorization.k8s.io/v1",
 					Kind:       "ClusterRoleBinding",
@@ -179,14 +170,14 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 		}
 	}
 
-	rbs, err := c.AllRoleBindings(ctx)
+	rbs, err := sc.Deps.AllRoleBindings(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("RoleBinding list skipped", "error", err)
+			sc.Log.V(1).Info("RoleBinding list skipped", "error", err)
 		} else {
-			summaryRep.InfraErr(err)
+			sc.Report.InfraErr(err)
 		}
-		carryRBACByKind(rbacRep, summaryRep, &c.rbacEmitted, "RoleBinding")
+		carryRBACByKind(rbacRep, &sc.Report, &c.rbacEmitted, "RoleBinding")
 	} else {
 		for i := range rbs {
 			rb := &rbs[i]
@@ -196,8 +187,8 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 			key := "RoleBinding/" + rb.Namespace + "/" + rb.Name + "/" + rb.RoleRef.Name
 			rbacRep.Flag(anonymousRBACBindingGauge, key,
 				[]string{"RoleBinding", rb.Namespace, rb.Name, rb.RoleRef.Name})
-			summaryRep.Find(fmt.Sprintf("RoleBinding/%s/%s -> %s", rb.Namespace, rb.Name, rb.RoleRef.Name))
-			c.emitExposureEvent(ctx, em, rb.Namespace,
+			sc.Report.Find(fmt.Sprintf("RoleBinding/%s/%s -> %s", rb.Namespace, rb.Name, rb.RoleRef.Name))
+			emitAdmissionExposureEvent(ctx, sc.Events, rb.Namespace,
 				corev1.ObjectReference{
 					APIVersion: "rbac.authorization.k8s.io/v1",
 					Kind:       "RoleBinding",
@@ -234,7 +225,7 @@ func hasAnonymousSubject(subjects []rbacv1.Subject) bool {
 	return false
 }
 
-func (c *admissionSecurityGuardCheck) emitExposureEvent(
+func emitAdmissionExposureEvent(
 	ctx context.Context,
 	em *k8sevents.EventEmitter,
 	eventNS string,
@@ -242,7 +233,7 @@ func (c *admissionSecurityGuardCheck) emitExposureEvent(
 	cooldownKey string,
 	note string,
 ) {
-	if em.Capped() {
+	if em == nil || em.Capped() {
 		return
 	}
 	em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
@@ -255,19 +246,17 @@ func (c *admissionSecurityGuardCheck) emitExposureEvent(
 
 func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 	ctx context.Context,
-	log logr.Logger,
-	em *k8sevents.EventEmitter,
+	sc *probefw.SweepContext,
 	priorityRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("Pod list skipped for PriorityClass audit", "error", err)
+			sc.Log.V(1).Info("Pod list skipped for PriorityClass audit", "error", err)
 		} else {
-			summaryRep.InfraErr(fmt.Errorf("list pods for priorityclass audit: %w", err))
+			sc.Report.InfraErr(fmt.Errorf("list pods for priorityclass audit: %w", err))
 		}
-		priorityRep.CarryLedgerTo(&c.priorityEmitted, "pod list skipped", summaryRep, nil)
+		priorityRep.CarryLedgerTo(&c.priorityEmitted, "pod list skipped", &sc.Report, nil)
 		return
 	}
 
@@ -293,14 +282,14 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 			continue
 		}
 		if systemTierNS == nil {
-			nss, nsErr := c.AllNamespaces(ctx)
+			nss, nsErr := sc.Deps.AllNamespaces(ctx)
 			if nsErr != nil {
 				if apierrors.IsForbidden(nsErr) || kube.IsCRDAbsent(nsErr) {
-					log.V(1).Info("Namespace list skipped for PriorityClass audit", "error", nsErr)
+					sc.Log.V(1).Info("Namespace list skipped for PriorityClass audit", "error", nsErr)
 				} else {
-					summaryRep.InfraErr(fmt.Errorf("list namespaces for priorityclass audit: %w", nsErr))
+					sc.Report.InfraErr(fmt.Errorf("list namespaces for priorityclass audit: %w", nsErr))
 				}
-				priorityRep.CarryLedgerTo(&c.priorityEmitted, "namespace list skipped", summaryRep, nil)
+				priorityRep.CarryLedgerTo(&c.priorityEmitted, "namespace list skipped", &sc.Report, nil)
 				return
 			}
 			systemTierNS = make(map[string]bool, len(nss))
@@ -318,8 +307,8 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 		tupleKey := podKey + "/" + pc
 		priorityRep.Flag(systemPriorityClassAbuseGauge, tupleKey,
 			[]string{pod.Namespace, pod.Name, pc})
-		summaryRep.Find(fmt.Sprintf("Pod/%s priorityClass=%s", podKey, pc))
-		c.emitExposureEvent(ctx, em, pod.Namespace,
+		sc.Report.Find(fmt.Sprintf("Pod/%s priorityClass=%s", podKey, pc))
+		emitAdmissionExposureEvent(ctx, sc.Events, pod.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Pod",

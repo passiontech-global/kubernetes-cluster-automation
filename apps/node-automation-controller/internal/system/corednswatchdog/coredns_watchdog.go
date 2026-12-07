@@ -149,8 +149,9 @@ type coreDNSWatchdog struct {
 	lastLogScanTS map[string]time.Time
 	// loopHealedKeys tracks loop-node/* keys acquired on the TargetBreaker so
 	// recovery resets them via RecordTargetHealthy once pods stabilize.
-	loopHealedKeys map[string]bool
-	census         *kube.SharedCensus
+	loopHealedKeys   map[string]bool
+	loopAbsentSweeps map[string]int
+	census           *kube.SharedCensus
 	// fqdnMu guards the layer-2 probe-target cache below — runs are
 	// serialized by the periodic loop, but the probe seams make a
 	// concurrent caller possible and the guard is one mutex.
@@ -206,7 +207,6 @@ func newCoreDNSWatchdog(d shared.Deps) *coreDNSWatchdog {
 	if kube.KubeSystemPodInformerEnabled() {
 		w.podReader = d.CachedClient()
 	}
-	w.logHitFn = w.logHit
 	w.prevLogFn = w.previousLogLoopHit
 	w.dnsFn = w.dnsProbe
 	w.dnsNXDOMAINFn = w.dnsWireCheckNXDOMAIN
@@ -270,10 +270,15 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// capture the node from the SAME census as the UID precondition.
 	loopNode := map[string]string{}
 	loopPodMap := map[string]*corev1.Pod{}
+	scheduledLoopNodes := map[string]bool{}
+	healthyLoopNodes := map[string]bool{}
 	for i := range podItems {
 		p := &podItems[i]
 		if p.DeletionTimestamp == nil {
 			totalPods++
+			if p.Spec.NodeName != "" {
+				scheduledLoopNodes["loop-node/"+p.Spec.NodeName] = true
+			}
 			if podInCrashLoopBackOff(p) {
 				cp := p
 				crashLoopPods = append(crashLoopPods, cp)
@@ -300,6 +305,9 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 			p.Status.Phase != corev1.PodRunning ||
 			!kube.PodReadyCond(p) {
 			continue
+		}
+		if p.Spec.NodeName != "" {
+			healthyLoopNodes["loop-node/"+p.Spec.NodeName] = true
 		}
 		podIP[p.Name] = p.Status.PodIP
 		podUID[p.Name] = p.UID
@@ -329,9 +337,12 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 			crashNames[i] = cp.Name
 		}
 		hits := make([]string, len(crashLoopPods))
-		boundedForEach(crashNames, func(i int) {
+		boundedForEach(ctx, crashNames, func(i int) {
 			hits[i] = prevFn(ctx, crashLoopPods[i])
 		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var loopSuspects []string
 		for i, cp := range crashLoopPods {
 			if hits[i] != "" {
@@ -347,9 +358,9 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		for _, name := range loopSuspects {
 			activeLoopKeys["loop-node/"+loopNode[name]] = true
 		}
-		w.resetHealthyLoopTargets(ctx, activeLoopKeys)
+		w.resetHealthyLoopTargets(ctx, activeLoopKeys, scheduledLoopNodes, healthyLoopNodes)
 	} else {
-		w.resetHealthyLoopTargets(ctx, nil)
+		w.resetHealthyLoopTargets(ctx, nil, scheduledLoopNodes, healthyLoopNodes)
 	}
 	crashLoopPods = nil
 	// Prune streaks of pods that vanished (recreates change names).
@@ -403,12 +414,27 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// streak writes and the stale map stay in this sequential
 	// pass so verdicts land in one deterministic order.
 	l1names := slices.Sorted(maps.Keys(podIP))
-	l1hits := make([]string, len(l1names))
-	boundedForEach(l1names, func(i int) {
-		l1hits[i] = w.logHitFn(ctx, l1names[i])
+	type l1Result struct {
+		hit        string
+		conclusive bool
+	}
+	l1hits := make([]l1Result, len(l1names))
+	boundedForEach(ctx, l1names, func(i int) {
+		if w.logHitFn != nil {
+			l1hits[i] = l1Result{hit: w.logHitFn(ctx, l1names[i]), conclusive: true}
+			return
+		}
+		h, ok := w.logHitConclusive(ctx, l1names[i])
+		l1hits[i] = l1Result{hit: h, conclusive: ok}
 	})
+	if ctx.Err() != nil {
+		return errors.Join(loopErr, ctx.Err())
+	}
 	for i, name := range l1names {
-		if hit := l1hits[i]; hit != "" {
+		if !l1hits[i].conclusive {
+			continue
+		}
+		if hit := l1hits[i].hit; hit != "" {
 			if s := w.logStreak.Hit(name); s >= corednsStreakMax {
 				stale[name] = true
 				log.Info("log: STALE — informer death signature",
@@ -452,7 +478,9 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 				res = w.dnsLayerProbe(ctx, podIP, stale, fqdn, wantIPs)
 			}
 		}
-		if res.answered == 0 && len(res.failed) > 0 {
+		if ctx.Err() != nil {
+			log.Info("dns: ABORT layer 2 — sweep context canceled before conclusion")
+		} else if res.answered == 0 && len(res.failed) > 0 {
 			// Every probe failed — our path to podIPs is likely broken
 			// (CNI partition, netpol). Do NOT bump streaks: flagging
 			// the whole fleet would restart healthy coredns while the
@@ -500,7 +528,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		ok           bool
 	}
 	l3res := make([]l3Verdict, len(l3names))
-	boundedForEach(l3names, func(i int) {
+	boundedForEach(ctx, l3names, func(i int) {
 		ip := podIP[l3names[i]]
 		switch {
 		case w.metricsFn != nil:
@@ -514,6 +542,9 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 			l3res[i] = l3Verdict{panics: m.panics, reloadFailed: m.reloadFailed, ok: ok}
 		}
 	})
+	if ctx.Err() != nil {
+		return errors.Join(loopErr, ctx.Err())
+	}
 	for i, name := range l3names {
 		v := l3res[i]
 		if !v.ok {
@@ -559,15 +590,36 @@ func podInCrashLoopBackOff(p *corev1.Pod) bool {
 	return false
 }
 
-func (w *coreDNSWatchdog) resetHealthyLoopTargets(ctx context.Context, active map[string]bool) {
+func (w *coreDNSWatchdog) resetHealthyLoopTargets(ctx context.Context, active, scheduled, healthy map[string]bool) {
 	if len(w.loopHealedKeys) == 0 {
 		return
 	}
 	pol := heal.ResolvePolicy(ctx, nil)
 	for k := range w.loopHealedKeys {
-		if !active[k] {
+		if active[k] {
+			delete(w.loopAbsentSweeps, k)
+			continue
+		}
+		if healthy[k] {
 			pol.RecordTargetHealthy(w.queue, k)
 			delete(w.loopHealedKeys, k)
+			delete(w.loopAbsentSweeps, k)
+			continue
+		}
+		if scheduled[k] {
+			// Pod on this node is still Pending/ContainerCreating/backing off —
+			// keep TargetBreaker strike history until positive Running+Ready convergence.
+			delete(w.loopAbsentSweeps, k)
+			continue
+		}
+		if w.loopAbsentSweeps == nil {
+			w.loopAbsentSweeps = map[string]int{}
+		}
+		w.loopAbsentSweeps[k]++
+		if w.loopAbsentSweeps[k] >= 2 {
+			pol.RecordTargetHealthy(w.queue, k)
+			delete(w.loopHealedKeys, k)
+			delete(w.loopAbsentSweeps, k)
 		}
 	}
 }

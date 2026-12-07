@@ -30,6 +30,28 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
+type opWorkqueueTestHarness struct {
+	*operatorWorkqueueCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *opWorkqueueTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func (h *opWorkqueueTestHarness) FirstSeen() *state.FirstSeenLedger {
+	return h.mc.FirstSeen()
+}
+
+func (h *opWorkqueueTestHarness) Emitted() *state.GaugeLedger[string] {
+	return h.mc.Emitted()
+}
+
+func newOpWorkqueueTestHarness(d *probefw.Deps) *opWorkqueueTestHarness {
+	c, mc := newOperatorWorkqueueCheckWithSpec(d)
+	return &opWorkqueueTestHarness{operatorWorkqueueCheck: c, mc: mc}
+}
+
 // ---------------------------------------------------------------------------
 // operator-watchdog-targets — operator watchdog expansion
 // ---------------------------------------------------------------------------
@@ -130,9 +152,9 @@ func TestCheckOperatorWorkqueuesSourceControllerHeals(t *testing.T) {
 	stuck := probetest.UnstructuredObj("source.toolkit.fluxcd.io/v1", "GitRepository",
 		"apps", "repo", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("source-controller/gitrepositories/apps/repo/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -159,9 +181,9 @@ func TestCheckOperatorWorkqueuesCertManagerNoConditions(t *testing.T) {
 			"cert-manager-abc_uid", 2*time.Second, base))
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate", "apps", "tls", 1, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -267,13 +289,13 @@ func TestOperatorCRScanPagesListRequests(t *testing.T) {
 			break
 		}
 	}
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	var rep probefw.SweepReport
 	// The CR scan reads through the sweep-wide snapshot (Deps.
 	// AllUnstructured) — the test runs under a sweep t.Context() so the
 	// memo is live and both signature rows share one paged List.
 	scanCtx := probefw.WithSweepSnapshot(t.Context())
-	scan := chk.scanOperatorResources(scanCtx, logf.FromContext(t.Context()), certTarget, base, &rep)
+	scan := chk.scanOperatorResources(scanCtx, logf.FromContext(t.Context()), certTarget, base, &rep, chk.FirstSeen())
 	if scan.evalFailed {
 		t.Fatal("paged CR scan reported an infra failure")
 	}
@@ -328,17 +350,17 @@ func TestOpFrozenFlipZero(t *testing.T) {
 // "resolved" and flap its series to 0.
 func TestCarryFrozen(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	// Seed the ledger's emitted set the way a prior sweep's
 	// Reconcile leaves it: two operators' frozen tuples.
-	chk.opFrozen.Reconcile(map[string][]string{
+	chk.Emitted().Reconcile(map[string][]string{
 		"op-a/no_status": {"op-a", "no_status"},
 		"op-b/stale_gen": {"op-b", "stale_gen"},
 	}, func(...string) bool { return true })
 
 	var rep probefw.SweepReport
-	chk.carryFrozen(&rep, "op-a")
+	chk.carryFrozen(&rep, chk.Emitted(), "op-a")
 
 	// Only op-a's tuple may be carried — op-b's was never evaluated
 	// either, but carryFrozen is scoped to the skipped operator.
@@ -368,8 +390,8 @@ func TestCheckOperatorWorkqueuesUsesLeasesFetchedAt(t *testing.T) {
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate", "apps", "tls", 1, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
 	probetest.FreezeNow(p, t0)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
-	chk.opFirstSeen.Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0.Add(-time.Hour))
+	chk := newOpWorkqueueTestHarness(p)
+	chk.FirstSeen().Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0.Add(-time.Hour))
 
 	sctx := probetest.SweepCtx(t.Context(), p)
 	if _, err := p.AllLeases(sctx); err != nil {
@@ -382,7 +404,7 @@ func TestCheckOperatorWorkqueuesUsesLeasesFetchedAt(t *testing.T) {
 	if res.Pass {
 		t.Fatal("aged Certificate signature must FAIL when Lease was live at LeasesFetchedAt")
 	}
-	if _, ok := chk.opFirstSeen.Seen("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0); !ok {
+	if _, ok := chk.FirstSeen().Seen("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0); !ok {
 		t.Fatal("opFirstSeen was reset due to worker-queue lag")
 	}
 }
@@ -424,7 +446,7 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	var certTarget operatorTarget
 	for _, op := range operatorTargets {
@@ -436,8 +458,8 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 
 	sctx := probetest.SweepCtx(t.Context(), p)
 	var rep probefw.SweepReport
-	scan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), certTarget, base, &rep)
-	chk.settleOperatorWindows(sctx, logf.FromContext(t.Context()), certTarget, &scan, &rep)
+	scan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), certTarget, base, &rep, chk.FirstSeen())
+	chk.settleOperatorWindows(sctx, logf.FromContext(t.Context()), certTarget, &scan, &rep, chk.FirstSeen())
 
 	if !scan.liveObjs["cert-manager/certificates/apps/tls-multi"] {
 		t.Fatalf("expected liveObjs to record Certificate while stale_observed_generation is live: %+v", scan.liveObjs)
@@ -468,8 +490,8 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 	patchBodies = nil
 	sctx2 := probetest.SweepCtx(t.Context(), p)
 	var rep2 probefw.SweepReport
-	scan2 := chk.scanOperatorResources(sctx2, logf.FromContext(t.Context()), certTarget, base.Add(time.Minute), &rep2)
-	chk.settleOperatorWindows(sctx2, logf.FromContext(t.Context()), certTarget, &scan2, &rep2)
+	scan2 := chk.scanOperatorResources(sctx2, logf.FromContext(t.Context()), certTarget, base.Add(time.Minute), &rep2, chk.FirstSeen())
+	chk.settleOperatorWindows(sctx2, logf.FromContext(t.Context()), certTarget, &scan2, &rep2, chk.FirstSeen())
 	if len(scan2.liveObjs) != 0 {
 		t.Fatalf("expected no liveObjs after full resolution, got %v", scan2.liveObjs)
 	}
@@ -500,7 +522,7 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 	dupClusterV1B1 := probetest.UnstructuredObj("cluster.x-k8s.io/v1beta1", "Cluster", "kmc-nonprod", "child-a", 3, 1)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuckCluster, stuckKCP, dupClusterV1B1))
 	probetest.FreezeNow(p, base)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	var capiTarget, k0sTarget operatorTarget
 	for _, op := range operatorTargets {
@@ -513,7 +535,7 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 	}
 	sctx := probetest.SweepCtx(t.Context(), p)
 	var rep probefw.SweepReport
-	capiScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), capiTarget, base, &rep)
+	capiScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), capiTarget, base, &rep, chk.FirstSeen())
 	if !capiScan.liveObjs["capi-controller-manager/clusters/kmc-nonprod/child-a"] {
 		t.Fatalf("expected stuck Cluster in capiScan.liveObjs: %v", capiScan.liveObjs)
 	}
@@ -534,7 +556,7 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 		t.Fatalf("cluster stale_observed_generation keys = %d, want 1 (live=%v)", clusterKeys, capiScan.live)
 	}
 
-	k0sScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), k0sTarget, base, &rep)
+	k0sScan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), k0sTarget, base, &rep, chk.FirstSeen())
 	if !k0sScan.live["k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/child-a-cp/"+opReasonNoConditions] {
 		t.Fatalf("expected stuck K0smotronControlPlane in k0sScan.live: %v", k0sScan.live)
 	}
@@ -555,10 +577,10 @@ func TestOperatorWorkqueueCAPIAndK0smotronTargets(t *testing.T) {
 
 	p2 := probetest.NewDeps(cs, probetest.OpDyn(healthyKCPV1B1, unreadyKCPV1B1, healthyRMV1B1, unreadyRMV1B1, missingRMV1B1))
 	probetest.FreezeNow(p2, base)
-	chk2 := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	chk2 := newOpWorkqueueTestHarness(p2)
 	sctx2 := probetest.SweepCtx(t.Context(), p2)
 	var rep2 probefw.SweepReport
-	v1b1Scan := chk2.scanOperatorResources(sctx2, logf.FromContext(t.Context()), k0sTarget, base, &rep2)
+	v1b1Scan := chk2.scanOperatorResources(sctx2, logf.FromContext(t.Context()), k0sTarget, base, &rep2, chk2.FirstSeen())
 	if v1b1Scan.live["k0smotron-controller-manager/k0smotroncontrolplanes/kmc-nonprod/healthy-v1b1-cp/"+opReasonNoConditions] {
 		t.Fatalf("healthy v1beta1 K0smotronControlPlane with status.ready=true falsely flagged stuck: %v", v1b1Scan.live)
 	}
@@ -624,7 +646,7 @@ func TestOperatorWorkqueueSkipsPausedCAPIAndK0smotronObjects(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("paused CAPI/k0smotron objects must pass on sweep 1, got %+v", res)
@@ -638,7 +660,7 @@ func TestOperatorWorkqueueSkipsPausedCAPIAndK0smotronObjects(t *testing.T) {
 	if rmPatches != 0 {
 		t.Fatalf("paused RemoteMachine triggered %d unexpected patch(es)", rmPatches)
 	}
-	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("expected no opFirstSeen entries for paused CAPI/k0smotron objects, got %v", keys)
 	}
 
@@ -651,7 +673,7 @@ func TestOperatorWorkqueueSkipsPausedCAPIAndK0smotronObjects(t *testing.T) {
 	p2 := probetest.NewDeps(cs, dyn2)
 	renewLeases(base)
 	probetest.FreezeNow(p2, base)
-	chk2 := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
+	chk2 := newOpWorkqueueTestHarness(p2)
 	if res := probetest.Drive(t, t.Context(), p2, chk2); !res.Pass {
 		t.Fatalf("sweep 1 before stuckMinAge must pass, got %+v", res)
 	}

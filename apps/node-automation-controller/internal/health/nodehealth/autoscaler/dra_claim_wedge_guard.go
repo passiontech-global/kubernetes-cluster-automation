@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -79,90 +78,102 @@ func init() {
 }
 
 type draClaimWedgeGuardCheck struct {
-	*probefw.Deps
-
 	minAge                time.Duration
 	remediateEnabled      bool
 	sliceRemediateEnabled bool
 
-	firstSeen      state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
 	sliceFirstSeen state.FirstSeenLedger
 	sliceStreak    state.StreakLedger
 	sliceEmitted   state.GaugeLedger[string]
 	sliceHeals     state.CooldownSet
-	eventCooldown  state.CooldownSet
 }
 
 // NewDRAClaimWedgeGuardCheck constructs the dra-claim-wedge-guard check,
 // resolving env knobs once at construction.
 func NewDRAClaimWedgeGuardCheck(d *probefw.Deps) probefw.Check {
+	minAge, rem, sliceRem := resolveDRAClaimGuardOpts()
+	c := &draClaimWedgeGuardCheck{
+		minAge:                minAge,
+		remediateEnabled:      rem,
+		sliceRemediateEnabled: sliceRem,
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameDRAClaimWedgeGuard,
+		Gauge:         draClaimWedgedGauge,
+		WhyPrefix:     "dra resourceclaims wedged: ",
+		EventCooldown: draClaimEventCooldown,
+		Run:           c.run,
+	})
+}
+
+func resolveDRAClaimGuardOpts() (time.Duration, bool, bool) {
 	minAge := envx.GetenvDuration("NODE_AUTOMATION_DRA_CLAIM_MIN_AGE", draClaimDefaultMinAge)
 	if minAge <= 0 {
 		minAge = draClaimDefaultMinAge
 	}
-	return &draClaimWedgeGuardCheck{
-		Deps:                  d,
-		minAge:                minAge,
-		remediateEnabled:      envx.Gate("NODE_AUTOMATION_DRA_CLAIM_REMEDIATE_ENABLED", true),
-		sliceRemediateEnabled: envx.Gate("NODE_AUTOMATION_DRA_SLICE_REMEDIATE_ENABLED", true),
-	}
+	return minAge,
+		envx.Gate("NODE_AUTOMATION_DRA_CLAIM_REMEDIATE_ENABLED", true),
+		envx.Gate("NODE_AUTOMATION_DRA_SLICE_REMEDIATE_ENABLED", true)
 }
 
-func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
+func (c *draClaimWedgeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	minAge := c.minAge
 	if minAge <= 0 {
 		minAge = draClaimDefaultMinAge
 	}
-	c.eventCooldown.PruneExpired(now, draClaimEventCooldown)
 	c.sliceHeals.PruneExpired(now, draClaimHealCooldown)
 
-	if r := c.RequireDyn("dra resourceclaim wedge guard"); r != nil {
+	if r := d.RequireDyn("dra resourceclaim wedge guard"); r != nil {
 		return *r
 	}
 
-	var rep, sliceRep probefw.SweepReport
-	rawClaims, err := c.AllUnstructured(ctx, k8smeta.GVRResourceClaim)
+	var sliceRep probefw.SweepReport
+	claimsForbidden := false
+	rawClaims, err := d.AllUnstructured(ctx, k8smeta.GVRResourceClaim)
 	switch {
 	case kube.IsCRDAbsent(err):
-		c.firstSeen.Prune(func(string) bool { return false })
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("ResourceClaim list skipped (403)", "error", err)
-		rep.CarryLedger(&c.emitted, "resourceclaim list forbidden (403)")
+		sc.CarryLedger("resourceclaim list forbidden (403)")
+		claimsForbidden = true
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list resourceclaims: %w", err)}
 	case len(rawClaims) == 0:
-		c.firstSeen.Prune(func(string) bool { return false })
 	default:
-		if claimsErr := c.auditWedgedResourceClaims(ctx, log, now, minAge, rawClaims, &rep); claimsErr != nil {
+		if claimsErr := c.auditWedgedResourceClaims(ctx, sc, minAge, rawClaims); claimsErr != nil {
 			return probefw.Result{Infra: claimsErr}
 		}
 	}
 
-	c.scanDRAResourceSlices(ctx, log, now, minAge, &sliceRep, &rep)
+	c.scanDRAResourceSlices(ctx, sc, minAge, &sliceRep)
 	sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
-		"dra resourceclaims wedged: ", ", ")
+	if claimsForbidden {
+		return sc.Report.Result(sc.Check.Emitted(), draClaimWedgedGauge.DeleteLabelValues,
+			"dra resourceclaims wedged: ", ", ")
+	}
+	return sc.Finish()
 }
 
 func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	minAge time.Duration,
 	rawClaims []unstructured.Unstructured,
-	rep *probefw.SweepReport,
 ) error {
-	pods, err := c.AllPods(ctx)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
-	nodes, nodesErr := c.AllNodes(ctx)
+	nodes, nodesErr := d.AllNodes(ctx)
 	nodesKnown := nodesErr == nil
 	if nodesErr != nil {
-		rep.InfraErr(fmt.Errorf("list nodes: %w", nodesErr))
+		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", nodesErr))
 	}
 
 	podByKey := make(map[string]*corev1.Pod, len(pods))
@@ -179,6 +190,7 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 	liveFirstSeen := map[string]bool{}
 	driverBounces := 0
 
+	claimsMutated := false
 	for i := range rawClaims {
 		var claim resourcev1.ResourceClaim
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawClaims[i].Object, &claim); err != nil {
@@ -195,14 +207,14 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 				continue
 			}
 			fsKey := claimKey + "/" + draReasonTerminatingStuck
-			if !c.claimPersisted(log, now, minAge, fsKey, claim.DeletionTimestamp.Time, liveFirstSeen) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, claim.DeletionTimestamp.Time, now, minAge, liveFirstSeen, log) {
 				continue
 			}
 			reason = draReasonTerminatingStuck
 
 		case claim.Status.Allocation == nil:
 			fsKey := claimKey + "/" + draReasonUnallocatedStuck
-			if !c.claimPersisted(log, now, minAge, fsKey, claim.CreationTimestamp.Time, liveFirstSeen) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, claim.CreationTimestamp.Time, now, minAge, liveFirstSeen, log) {
 				continue
 			}
 			reason = draReasonUnallocatedStuck
@@ -213,12 +225,8 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 			if !allReservedConsumersDead(&claim, podByKey, nodeByName, nodesKnown, now, minAge) {
 				continue
 			}
-			refTime := claim.CreationTimestamp.Time
-			if claim.Status.Allocation.AllocationTimestamp != nil && !claim.Status.Allocation.AllocationTimestamp.IsZero() {
-				refTime = claim.Status.Allocation.AllocationTimestamp.Time
-			}
 			fsKey := claimKey + "/" + draReasonZombieReserved
-			if !c.claimPersisted(log, now, minAge, fsKey, refTime, liveFirstSeen) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, time.Time{}, now, minAge, liveFirstSeen, log) {
 				continue
 			}
 			reason = draReasonZombieReserved
@@ -230,12 +238,8 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 			}
 			node := nodeByName[pinned]
 			if node == nil {
-				refTime := claim.CreationTimestamp.Time
-				if claim.Status.Allocation.AllocationTimestamp != nil && !claim.Status.Allocation.AllocationTimestamp.IsZero() {
-					refTime = claim.Status.Allocation.AllocationTimestamp.Time
-				}
 				fsKey := claimKey + "/" + draReasonDeadNodeAllocation
-				if !c.claimPersisted(log, now, minAge, fsKey, refTime, liveFirstSeen) {
+				if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, time.Time{}, now, minAge, liveFirstSeen, log) {
 					continue
 				}
 			} else if !nodeDeadPastAge(node, now, minAge) {
@@ -245,47 +249,41 @@ func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
 		}
 
 		tupleKey := claimKey + "/" + reason
-		rep.Emit(draClaimWedgedGauge, tupleKey,
-			[]string{claim.Namespace, claim.Name, reason},
+		sc.Emit(tupleKey, []string{claim.Namespace, claim.Name, reason},
 			fmt.Sprintf("%s (%s)", claimKey, reason))
-		c.emitClaimEvent(ctx, log, now, &claim, reason)
+		c.emitClaimEvent(ctx, sc, &claim, reason)
 
 		if !c.remediateEnabled {
 			continue
 		}
 		switch reason {
 		case draReasonZombieReserved:
-			c.clearReservedFor(ctx, log, now, &claim)
+			if c.clearReservedFor(ctx, d, log, now, &claim) {
+				claimsMutated = true
+			}
 		case draReasonTerminatingStuck:
 			cleared := false
 			if len(claim.Status.ReservedFor) > 0 && allReservedConsumersDead(&claim, podByKey, nodeByName, nodesKnown, now, minAge) {
-				cleared = c.clearReservedFor(ctx, log, now, &claim)
+				cleared = c.clearReservedFor(ctx, d, log, now, &claim)
+				if cleared {
+					claimsMutated = true
+				}
 			}
 			if !cleared && driverBounces < draClaimMaxDriverBouncesPerSweep {
 				if pinned := pinnedNodeName(&claim); pinned != "" && (!nodesKnown || (nodeByName[pinned] != nil && !nodeDeadPastAge(nodeByName[pinned], now, minAge))) {
-					c.maybeBounceDRADriverPod(ctx, log, now, pinned, &driverBounces)
+					c.maybeBounceDRADriverPod(ctx, d, log, now, pinned, &driverBounces)
 				}
 			}
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-	return nil
-}
-
-func (c *draClaimWedgeGuardCheck) claimPersisted(
-	log logr.Logger,
-	now time.Time,
-	minAge time.Duration,
-	fsKey string,
-	since time.Time,
-	liveFirstSeen map[string]bool,
-) bool {
-	if !since.IsZero() {
-		return now.Sub(since) >= minAge
+	if claimsMutated {
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceClaim)
 	}
-	liveFirstSeen[fsKey] = true
-	return probefw.Persisted(&c.firstSeen, fsKey, now, minAge, log)
+	for k := range liveFirstSeen {
+		sc.TrackFirstSeen(k)
+	}
+	return nil
 }
 
 func allReservedConsumersDead(
@@ -380,13 +378,15 @@ func pinnedNodeName(claim *resourcev1.ResourceClaim) string {
 
 func (c *draClaimWedgeGuardCheck) emitClaimEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	claim *resourcev1.ResourceClaim,
 	reason string,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	cooldownKey := "draclaim." + claim.Namespace + "." + claim.Name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, draClaimEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace: claim.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "resource.k8s.io/v1",
@@ -397,21 +397,22 @@ func (c *draClaimWedgeGuardCheck) emitClaimEvent(
 		},
 		Reason:            draClaimEventReason,
 		Note:              fmt.Sprintf("ResourceClaim %s/%s wedged (%s)", claim.Namespace, claim.Name, reason),
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameDRAClaimWedgeGuard),
 	})
 }
 
 func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	claim *resourcev1.ResourceClaim,
 ) bool {
 	claimKey := claim.Namespace + "/" + claim.Name
 	ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "status/"+claimKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		d.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -423,14 +424,14 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	for i := range claim.Status.ReservedFor {
 		ref := &claim.Status.ReservedFor[i]
 		if ref.APIGroup != "" || ref.Resource != "pods" {
-			c.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			return false
 		}
-		livePod, err := c.CS.CoreV1().Pods(claim.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		livePod, err := d.CS.CoreV1().Pods(claim.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
 		case err != nil:
-			c.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			log.Info("ABORT: ResourceClaim consumer live Pods.Get failed (fail-closed)",
 				"claim", claimKey, "pod", ref.Name, "error", err)
 			return false
@@ -438,7 +439,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 			if livePod.Status.Phase != corev1.PodSucceeded &&
 				livePod.Status.Phase != corev1.PodFailed &&
 				(ref.UID == "" || livePod.UID == "" || livePod.UID == ref.UID) {
-				c.RefundGrant(ctx, now)
+				d.RefundGrant(ctx, now)
 				log.Info("ABORT: ResourceClaim consumer pod confirmed live via Get",
 					"claim", claimKey, "pod", ref.Name)
 				return false
@@ -460,22 +461,22 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	}
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
-		c.RefundGrant(ctx, now)
-		c.IncError(ctx)
+		d.RefundGrant(ctx, now)
+		d.IncError(ctx)
 		log.Error(err, "marshal ResourceClaim status patch failed", "claim", claimKey)
 		return false
 	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameDRAClaimWedgeGuard)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            c.CS,
+		CS:            d.CS,
 		Obj:           claim,
 		Action:        "clear-resourceclaim-reserved-for",
 		Now:           now,
 		BudgetGranted: true,
-		Policy:        c.Policy,
+		Policy:        d.Policy,
 	}, func(pctx context.Context) error {
-		_, perr := c.Dyn.Resource(k8smeta.GVRResourceClaim).Namespace(claim.Namespace).
+		_, perr := d.Dyn.Resource(k8smeta.GVRResourceClaim).Namespace(claim.Namespace).
 			Patch(pctx, claim.Name, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 		return perr
 	})
@@ -485,7 +486,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 			log.V(1).Info("DEFER: ResourceClaim /status patch skipped",
 				"claim", claimKey, "error", err)
 		default:
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "ResourceClaim /status patch failed", "claim", claimKey)
 		}
 		return false
@@ -494,21 +495,21 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 		return false
 	}
 
-	c.Heals.Stamp(ck, now)
+	d.Heals.Stamp(ck, now)
 	draClaimHealsTotal.WithLabelValues("clear_reserved_for").Inc()
-	c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRResourceClaim)
 	log.Info("PATCH: cleared dead status.reservedFor on wedged ResourceClaim", "claim", claimKey)
 	return true
 }
 
 func (c *draClaimWedgeGuardCheck) maybeBounceDRADriverPod(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	nodeName string,
 	bounces *int,
 ) {
-	nodePods, err := c.PodsOnNode(ctx, nodeName)
+	nodePods, err := d.PodsOnNode(ctx, nodeName)
 	if err != nil {
 		return
 	}
@@ -534,7 +535,7 @@ func (c *draClaimWedgeGuardCheck) maybeBounceDRADriverPod(
 		}
 		ctrl := metav1.GetControllerOf(pod)
 		targetKey := "driver/" + pod.Namespace + "/" + ctrl.Name + "/" + nodeName
-		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
+		if d.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			*bounces++
 		}
 	}

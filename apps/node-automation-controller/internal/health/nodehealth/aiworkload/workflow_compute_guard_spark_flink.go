@@ -34,36 +34,33 @@ var wfCompFlinkPromQueries = []probefw.PromSweepQuery{
 	},
 }
 
-func (c *wfCompGuardCheck) evaluateSparkAndFlink(
+func evaluateSparkAndFlink(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	sparks []unstructured.Unstructured,
 	flinks []unstructured.Unstructured,
 	pods []corev1.Pod,
 	liveFirstSeen map[string]bool,
-	rep *probefw.SweepReport,
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	podsByNS := infEPPGroupPodsByNS(pods)
 	var findings []wfCompFinding
 	var cands []wfCompOrphanPodCand
 
 	if len(sparks) > 0 {
-		f, hc := c.evaluateSparks(log, now, sparks, podsByNS, liveFirstSeen)
+		f, hc := evaluateSparks(sc, sparks, podsByNS, liveFirstSeen)
 		findings = append(findings, f...)
 		cands = append(cands, hc...)
 	}
 	if len(flinks) > 0 {
-		f, hc := c.evaluateFlinks(ctx, log, now, flinks, podsByNS, liveFirstSeen, rep)
+		f, hc := evaluateFlinks(ctx, sc, flinks, podsByNS, liveFirstSeen)
 		findings = append(findings, f...)
 		cands = append(cands, hc...)
 	}
 	return findings, cands
 }
 
-func (c *wfCompGuardCheck) evaluateSparks(
-	log logr.Logger,
-	now time.Time,
+func evaluateSparks(
+	sc *probefw.SweepContext,
 	sparks []unstructured.Unstructured,
 	podsByNS map[string][]*corev1.Pod,
 	liveFirstSeen map[string]bool,
@@ -115,7 +112,7 @@ func (c *wfCompGuardCheck) evaluateSparks(
 		}
 		since := wfCompSparkOrphanSince(app, termDriverPod)
 		fsKey := "spark/" + ns + "/" + name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, wfCompOrphanPodMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, wfCompOrphanPodMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		findings = append(findings, wfCompFinding{
@@ -144,14 +141,12 @@ func (c *wfCompGuardCheck) evaluateSparks(
 	return findings, cands
 }
 
-func (c *wfCompGuardCheck) evaluateFlinks(
+func evaluateFlinks(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	flinks []unstructured.Unstructured,
 	podsByNS map[string][]*corev1.Pod,
 	liveFirstSeen map[string]bool,
-	rep *probefw.SweepReport,
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	var findings []wfCompFinding
 	var cands []wfCompOrphanPodCand
@@ -187,14 +182,16 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 		}
 
-		jmDead := wfCompIsFlinkJMOrJobDead(jmStatus, jobState) || (!hasLiveJM && len(tmPods) > 0)
+		specJobState, _ := k8smeta.NestedString(fd.Object, "spec", "job", "state")
+		suspended := strings.EqualFold(specJobState, "suspended") || strings.EqualFold(jobState, "SUSPENDED")
+		jmDead := !suspended && (wfCompIsFlinkJMOrJobDead(jmStatus, jobState) || (!hasLiveJM && len(tmPods) > 0))
 		if hasLiveJM && !wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 			jmDead = false
 		}
 		if len(tmPods) > 0 && jmDead {
 			since := wfCompFlinkOrphanSince(termJMPod)
 			fsKey := "flink-tm/" + ns + "/" + name
-			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, wfCompOrphanPodMinAge, liveFirstSeen, log) {
+			if probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, wfCompOrphanPodMinAge, liveFirstSeen, sc.Log) {
 				findings = append(findings, wfCompFinding{
 					apiVersion: cmp.Or(fd.GetAPIVersion(), apiVer),
 					kind:       "FlinkDeployment",
@@ -235,31 +232,28 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 		}
 	}
 
-	findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks, rep)...)
+	findings = append(findings, evaluateFlinkPromOnly(ctx, sc, flinks)...)
 	return findings, cands
 }
 
-func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
+func evaluateFlinkPromOnly(
 	ctx context.Context,
-	_ logr.Logger,
+	sc *probefw.SweepContext,
 	flinks []unstructured.Unstructured,
-	rep *probefw.SweepReport,
 ) []wfCompFinding {
 	if len(flinks) == 0 {
 		return nil
 	}
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: wfCompFlinkPromQueries,
 	})
 	if promRes.Unconfigured {
 		return nil
 	}
 	carryFlinkProm := func() {
-		if rep != nil {
-			rep.CarryLedgerWhere(&c.emitted, "flink promql error", func(_ string, lv []string) bool {
-				return len(lv) >= 4 && lv[0] == "FlinkDeployment" && lv[3] == wfCompReasonFlinkCheckpoint
-			})
-		}
+		sc.CarryLedgerWhere("flink promql error", func(_ string, lv []string) bool {
+			return len(lv) >= 4 && lv[0] == "FlinkDeployment" && lv[3] == wfCompReasonFlinkCheckpoint
+		})
 	}
 	if promRes.CircuitOpen || promRes.Err != nil {
 		carryFlinkProm()
@@ -317,13 +311,14 @@ func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
 	return out
 }
 
-func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
+func deleteOrphanExecutorPods(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	cands []wfCompOrphanPodCand,
 ) {
-	if len(cands) == 0 || c.CS == nil || c.Dyn == nil {
+	if len(cands) == 0 || d.CS == nil || d.Dyn == nil {
 		return
 	}
 	slices.SortFunc(cands, func(a, b wfCompOrphanPodCand) int {
@@ -347,37 +342,37 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) || probefw.IsCoreSystemNamespace(pod.Namespace) {
 			continue
 		}
-		if !c.confirmOwnerStillDead(ctx, confirmCache, cand) {
+		if !confirmOwnerStillDead(ctx, d, confirmCache, cand) {
 			continue
 		}
 
 		targetKey := "pod/" + pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameWorkflowComputeGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
-			c.RefundGrant(ctx, now)
+		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
+			d.RefundGrant(ctx, now)
 			log.Info("DEFER: orphan executor GC target circuit open", "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
 			continue
 		}
 
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           pod,
 			Action:        "gc-orphan-executor",
 			Now:           now,
 			BudgetGranted: true,
 			TargetModule:  CheckNameWorkflowComputeGuard,
 			TargetKey:     targetKey,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(dctx context.Context) error {
-			return c.CS.CoreV1().Pods(pod.Namespace).
+			return d.CS.CoreV1().Pods(pod.Namespace).
 				Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
 		})
 		if err != nil {
@@ -385,18 +380,19 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 				log.Info("SKIP: orphan executor pod GC forbidden (403)", "pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "orphan executor pod GC delete failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue
 		}
-		c.Heals.Stamp(healKey, now)
-		c.Census.MarkPodDeleted(pod.UID)
+		d.Heals.Stamp(healKey, now)
+		d.Census.MarkPodDeleted(pod.UID)
+		kube.MarkPodDeleted(ctx, pod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameWorkflowComputeGuard).Inc()
 		deleted++
 		log.Info("GC: deleted orphan compute executor/taskmanager pod",
@@ -419,20 +415,20 @@ type wfCompConfirmCache struct {
 	podsByNS map[string]wfCompPodListEntry
 }
 
-func (m *wfCompConfirmCache) ownerCR(ctx context.Context, c *wfCompGuardCheck, cand wfCompOrphanPodCand) (*unstructured.Unstructured, error) {
+func (m *wfCompConfirmCache) ownerCR(ctx context.Context, d *probefw.Deps, cand wfCompOrphanPodCand) (*unstructured.Unstructured, error) {
 	if m == nil {
-		return c.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
+		return d.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
 	}
 	key := cand.ownerGVR.String() + "|" + cand.ownerNS + "|" + cand.ownerName
 	if ent, ok := m.owners[key]; ok {
 		return ent.cr, ent.err
 	}
-	cr, err := c.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
+	cr, err := d.Dyn.Resource(cand.ownerGVR).Namespace(cand.ownerNS).Get(ctx, cand.ownerName, metav1.GetOptions{})
 	m.owners[key] = wfCompOwnerEntry{cr: cr, err: err}
 	return cr, err
 }
 
-func (m *wfCompConfirmCache) livePods(ctx context.Context, c *wfCompGuardCheck, ns string) ([]corev1.Pod, error) {
+func (m *wfCompConfirmCache) livePods(ctx context.Context, d *probefw.Deps, ns string) ([]corev1.Pod, error) {
 	if m != nil {
 		if ent, ok := m.podsByNS[ns]; ok {
 			return ent.pods, ent.err
@@ -443,7 +439,7 @@ func (m *wfCompConfirmCache) livePods(ctx context.Context, c *wfCompGuardCheck, 
 	pods, err := kube.ListAll(ctx, metav1.ListOptions{
 		Limit:           kube.DefaultListPageSize,
 		ResourceVersion: "",
-	}, kube.Pods(c.CS, ns))
+	}, kube.Pods(d.CS, ns))
 	if m != nil {
 		m.podsByNS[ns] = wfCompPodListEntry{pods: pods, err: err}
 	}
@@ -459,8 +455,8 @@ func wfCompFindPodByName(pods []corev1.Pod, name string) *corev1.Pod {
 	return nil
 }
 
-func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cache *wfCompConfirmCache, cand wfCompOrphanPodCand) bool {
-	cr, err := cache.ownerCR(ctx, c, cand)
+func confirmOwnerStillDead(ctx context.Context, d *probefw.Deps, cache *wfCompConfirmCache, cand wfCompOrphanPodCand) bool {
+	cr, err := cache.ownerCR(ctx, d, cand)
 	if err != nil {
 		return apierrors.IsNotFound(err)
 	}
@@ -470,7 +466,7 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cache *wfC
 			return true
 		}
 		appID, _ := k8smeta.NestedString(cr.Object, "status", "sparkApplicationId")
-		pods, perr := cache.livePods(ctx, c, cand.ownerNS)
+		pods, perr := cache.livePods(ctx, d, cand.ownerNS)
 		if perr != nil {
 			return false
 		}
@@ -494,13 +490,14 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cache *wfC
 
 	jmStatus, _ := k8smeta.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
 	jobState, _ := k8smeta.NestedString(cr.Object, "status", "jobStatus", "state")
+	specJobState, _ := k8smeta.NestedString(cr.Object, "spec", "job", "state")
+	if strings.EqualFold(specJobState, "suspended") || strings.EqualFold(jobState, "SUSPENDED") {
+		return false
+	}
 	if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
 		return true
 	}
-	if strings.EqualFold(jobState, "SUSPENDED") {
-		return false
-	}
-	pods, perr := cache.livePods(ctx, c, cand.ownerNS)
+	pods, perr := cache.livePods(ctx, d, cand.ownerNS)
 	if perr != nil {
 		return false
 	}

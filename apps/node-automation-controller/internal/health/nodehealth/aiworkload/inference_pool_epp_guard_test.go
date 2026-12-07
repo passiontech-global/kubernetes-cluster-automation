@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -98,6 +99,13 @@ func infEPPMakePod(ns, name string, labels map[string]string, ready bool, unread
 			Name:              name,
 			Labels:            labels,
 			CreationTimestamp: metav1.NewTime(unreadySince),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       name + "-rs",
+				UID:        types.UID("rs-" + name),
+				Controller: ptr.To(true),
+			}},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{
@@ -123,7 +131,7 @@ func TestInferencePoolEPPGuardPresenceGate(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
-	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+	chk := NewInferencePoolEPPGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
@@ -178,7 +186,7 @@ func TestInferencePoolEPPGuardV1Alpha2ConditionsAndEndpoints(t *testing.T) {
 
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 	probetest.FreezeNow(p, now)
-	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+	chk := NewInferencePoolEPPGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -225,7 +233,7 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		})
 		pDry := probetest.NewDeps(csDry, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 		probetest.FreezeNow(pDry, now)
-		if res := probetest.Drive(t, t.Context(), pDry, NewInferencePoolEPPGuardCheck(pDry).(*infEPPGuardCheck)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pDry, NewInferencePoolEPPGuardCheck(pDry)); res.Pass {
 			t.Fatal("expected FAIL under dry-run")
 		}
 		if dryEvicts.Load() != 0 {
@@ -245,7 +253,7 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		})
 		pDis := probetest.NewDeps(csDis, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 		probetest.FreezeNow(pDis, now)
-		if res := probetest.Drive(t, t.Context(), pDis, NewInferencePoolEPPGuardCheck(pDis).(*infEPPGuardCheck)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pDis, NewInferencePoolEPPGuardCheck(pDis)); res.Pass {
 			t.Fatal("expected FAIL when heal disabled")
 		}
 		if disEvicts.Load() != 0 {
@@ -264,7 +272,7 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		})
 		pLive := probetest.NewDeps(csLive, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 		probetest.FreezeNow(pLive, now)
-		if res := probetest.Drive(t, t.Context(), pLive, NewInferencePoolEPPGuardCheck(pLive).(*infEPPGuardCheck)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pLive, NewInferencePoolEPPGuardCheck(pLive)); res.Pass {
 			t.Fatal("expected FAIL on unhealthy singleton EPP")
 		}
 		if liveEvicts.Load() != 1 {
@@ -310,7 +318,7 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		pUnready.Cfg.HTTPContent.URL = srv.URL
 		pUnready.HTTPClient = srv.Client()
 		probetest.FreezeNow(pUnready, now)
-		if res := probetest.Drive(t, t.Context(), pUnready, NewInferencePoolEPPGuardCheck(pUnready).(*infEPPGuardCheck)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), pUnready, NewInferencePoolEPPGuardCheck(pUnready)); !res.Pass {
 			t.Fatalf("expected Pass=true when backend model pods are all Unready, got %+v", res)
 		}
 
@@ -321,7 +329,7 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		pReady.Cfg.HTTPContent.URL = srv.URL
 		pReady.HTTPClient = srv.Client()
 		probetest.FreezeNow(pReady, now)
-		if res := probetest.Drive(t, t.Context(), pReady, NewInferencePoolEPPGuardCheck(pReady).(*infEPPGuardCheck)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pReady, NewInferencePoolEPPGuardCheck(pReady)); res.Pass {
 			t.Fatalf("expected FAIL on ext_proc error spike with Ready backend model pods")
 		}
 		if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "llama", infEPPReasonExtProcErrors)); got != 1 {
@@ -368,7 +376,7 @@ func TestInferencePoolEPPGuardH7SkipsYoungStartingHAPods(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 	probetest.FreezeNow(p, now)
-	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+	chk := NewInferencePoolEPPGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
@@ -420,7 +428,7 @@ func TestInferencePoolEPPGuardCarriesExtProcGaugeOnPromError(t *testing.T) {
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+	chk := NewInferencePoolEPPGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -439,4 +447,98 @@ func TestInferencePoolEPPGuardCarriesExtProcGaugeOnPromError(t *testing.T) {
 	if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "llama", infEPPReasonExtProcErrors)); got != 1 {
 		t.Fatalf("Prom error must carry active %s gauge=1, got %v", infEPPReasonExtProcErrors, got)
 	}
+}
+
+func TestInferencePoolEPPGuardM23AndM30(t *testing.T) {
+	infEPPDegradedGauge.Reset()
+	t.Cleanup(infEPPDegradedGauge.Reset)
+	now := time.Now()
+
+	t.Run("M23 empty-label ext_proc spike suppressed in multi-pool namespace", func(t *testing.T) {
+		infEPPDegradedGauge.Reset()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"ml"},"value":[1700000000,"2.5"]}]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		p1 := infEPPMakePoolV1("ml", "pool-a", "epp-a", map[string]any{"model": "a"},
+			map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+			map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		)
+		p2 := infEPPMakePoolV1("ml", "pool-b", "epp-b", map[string]any{"model": "b"},
+			map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+			map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		)
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), p1, p2))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, now)
+		if res := probetest.Drive(t, t.Context(), p, NewInferencePoolEPPGuardCheck(p)); !res.Pass {
+			t.Fatalf("expected Pass when empty-label metric spans multi-pool namespace, got %+v", res)
+		}
+	})
+
+	t.Run("M23 inference_pool label matches specific pool cleanly", func(t *testing.T) {
+		infEPPDegradedGauge.Reset()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"ml","inference_pool":"pool-b"},"value":[1700000000,"2.5"]}]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		p1 := infEPPMakePoolV1("ml", "pool-a", "epp-a", map[string]any{"model": "a"},
+			map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+			map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		)
+		p2 := infEPPMakePoolV1("ml", "pool-b", "epp-b", map[string]any{"model": "b"},
+			map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+			map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		)
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), p1, p2))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, NewInferencePoolEPPGuardCheck(p))
+		if res.Pass {
+			t.Fatal("expected FAIL only for pool-b")
+		}
+		if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "pool-a", infEPPReasonExtProcErrors)); got != 0 {
+			t.Fatalf("expected pool-a gauge=0, got %v", got)
+		}
+		if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "pool-b", infEPPReasonExtProcErrors)); got != 1 {
+			t.Fatalf("expected pool-b gauge=1, got %v", got)
+		}
+	})
+
+	t.Run("M30 unowned standalone EPP pod is never evicted", func(t *testing.T) {
+		infEPPDegradedGauge.Reset()
+		pool := infEPPMakePoolV1("ml", "solo", "solo-epp", map[string]any{"model": "solo"})
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "solo-epp"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "solo-epp"}},
+		}
+		modelPod := infEPPMakePod("ml", "solo-0", map[string]string{"model": "solo"}, true, now.Add(-time.Hour), false)
+		unownedEPP := infEPPMakePod("ml", "solo-epp-0", map[string]string{"app": "solo-epp"}, false, now.Add(-10*time.Minute), false)
+		unownedEPP.OwnerReferences = nil
+
+		cs := fake.NewSimpleClientset(svc, modelPod, unownedEPP)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+		probetest.FreezeNow(p, now)
+		if res := probetest.Drive(t, t.Context(), p, NewInferencePoolEPPGuardCheck(p)); res.Pass {
+			t.Fatal("expected FAIL due to unhealthy EPP")
+		}
+		if evicts.Load() != 0 {
+			t.Fatalf("M30 expected 0 evictions for unowned EPP pod, got %d", evicts.Load())
+		}
+	})
 }

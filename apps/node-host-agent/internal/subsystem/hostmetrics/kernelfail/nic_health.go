@@ -74,17 +74,25 @@ const (
 // stamps and the last signature time that drives the clean-hold
 // exit.
 type nicState struct {
-	iface   string       // resolved physical uplink ("" = none)
-	samples []nicSample  // (at, carrier, crcFrame) ring
-	tx      []nicTxEvent // NETDEV WATCHDOG stamps per iface
-	lastSig time.Time    // last tick a signature fired (zero = never)
+	iface          string       // resolved physical uplink ("" = none)
+	samples        []nicSample  // (at, carrier, crcFrame) ring
+	tx             []nicTxEvent // NETDEV WATCHDOG stamps per iface
+	lastSig        time.Time    // last tick a signature fired (zero = never)
+	softnetPrevOK  bool
+	softnetDropped uint64
+	softnetSqueeze uint64
+	prevRingSource nicRingSource
+	prevRingDrops  uint64
 }
 
 // nicSample is one counter snapshot of the uplink iface.
 type nicSample struct {
-	at       time.Time
-	carrier  uint64 // carrier_changes
-	crcFrame uint64 // rx_crc_errors + rx_frame_errors
+	at           time.Time
+	carrier      uint64 // carrier_changes
+	crcFrame     uint64 // rx_crc_errors + rx_frame_errors
+	ringDrops    uint64 // rx_missed_errors + rx_no_buffer_count
+	hasRingDrops bool
+	ringSource   nicRingSource
 }
 
 // nicTxEvent is one NETDEV WATCHDOG TX-timeout kmsg record.
@@ -197,13 +205,19 @@ func nicHasPhysicalSysfs(sysClassNetDir, iface string) bool {
 // covers t (insufficient history — the signature stays unevaluated
 // rather than reading as a false clean).
 func counterAtOrBefore(samples []nicSample, t time.Time, pick func(nicSample) uint64) (uint64, bool) {
+	return counterAtOrBeforeMatch(samples, t, func(nicSample) bool { return true }, pick)
+}
+
+func counterAtOrBeforeMatch(samples []nicSample, t time.Time, match func(nicSample) bool, pick func(nicSample) uint64) (uint64, bool) {
 	var v uint64
 	found := false
 	for _, s := range samples {
 		if s.at.After(t) {
 			break
 		}
-		v, found = pick(s), true
+		if match(s) {
+			v, found = pick(s), true
+		}
 	}
 	return v, found
 }
@@ -256,6 +270,16 @@ func (r *Runner) nicSignature(now time.Time) string {
 	if txCount >= r.deps.NICTxTimeoutThreshold {
 		return "NETDEV WATCHDOG TX timeouts " + strconv.Itoa(txCount) +
 			" per 10m on " + nic.iface
+	}
+	if cur.hasRingDrops && cur.ringSource != nicRingSourceNone {
+		if base, ok := counterAtOrBeforeMatch(nic.samples, now.Add(-nicCarrierWindow),
+			func(s nicSample) bool { return s.hasRingDrops && s.ringSource == cur.ringSource },
+			func(s nicSample) uint64 { return s.ringDrops }); ok {
+			if delta := int64(cur.ringDrops) - int64(base); delta >= nicRingDropThreshold {
+				return "rx_ring_drops delta " + strconv.FormatInt(delta, 10) +
+					" per 5m on " + nic.iface
+			}
+		}
 	}
 	return ""
 }
@@ -361,8 +385,43 @@ func (r *Runner) updateNICHealth() {
 	if !ok {
 		return // counters unreadable — inconclusive
 	}
+	rxMissed, rxNoBuf, ringSrc := readNICRingDrops(r.deps.RunHostCmd, r.deps.SysClassNetDir, iface)
+	ringOK := ringSrc != nicRingSourceNone
+	ringDrops := rxMissed + rxNoBuf
+	var ringDelta uint64
+	var hasRingDelta bool
+	if ringOK {
+		if r.nic.prevRingSource == ringSrc {
+			ringDelta = counterDelta(ringDrops, r.nic.prevRingDrops)
+			hasRingDelta = true
+		}
+		r.nic.prevRingSource = ringSrc
+		r.nic.prevRingDrops = ringDrops
+	} else {
+		r.nic.prevRingSource = nicRingSourceNone
+	}
+
+	var softnetDropDelta, softnetSqueezeDelta uint64
+	var hasSoftnetDelta bool
+	if snDrop, snSqueeze, snOK := readSoftnetStat(r.deps.ProcRoot); snOK {
+		if r.nic.softnetPrevOK {
+			softnetDropDelta = counterDelta(snDrop, r.nic.softnetDropped)
+			softnetSqueezeDelta = counterDelta(snSqueeze, r.nic.softnetSqueeze)
+			hasSoftnetDelta = true
+		}
+		r.nic.softnetPrevOK = true
+		r.nic.softnetDropped = snDrop
+		r.nic.softnetSqueeze = snSqueeze
+	} else {
+		r.nic.softnetPrevOK = false
+	}
+
+	r.writeNICTelemetryProm(iface, ringOK, rxMissed, rxNoBuf, ringDelta, hasRingDelta,
+		softnetDropDelta, softnetSqueezeDelta, hasSoftnetDelta)
+
 	r.nic.samples = append(r.nic.samples, nicSample{
-		at: now, carrier: carrier, crcFrame: crcFrame})
+		at: now, carrier: carrier, crcFrame: crcFrame,
+		ringDrops: ringDrops, hasRingDrops: ringOK, ringSource: ringSrc})
 	// Prune to the retention window — oldest first.
 	cutoff := now.Add(-nicSampleRetention)
 	first := 0

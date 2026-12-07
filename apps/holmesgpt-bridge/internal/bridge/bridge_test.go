@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 func TestFilterAlertmanagerPayload(t *testing.T) {
@@ -1965,7 +1967,12 @@ func TestProcessJobShutdownCancelDeliversFallbackAndRollsBackSleepCancel(t *test
 	}, srv.Client())
 	b.shutdownDrainBudget = 2 * time.Second
 
-	// 1. Cancel ctx while callHolmes is in-flight -> detached grace ctx still delivers fallback to Telegram.
+	// 1. Cancel ctx while callHolmes is in-flight -> HB-3: skip bogus Telegram error alert,
+	// roll back dedup, and avoid incrementing status="error".
+	ok1, reservedAt1 := b.reserveDedupKey("am:fp:inflight-cancel")
+	if !ok1 {
+		t.Fatal("expected initial dedup reservation to succeed")
+	}
 	ctx1, cancel1 := context.WithCancel(t.Context())
 	done1 := make(chan struct{})
 	go func() {
@@ -1976,13 +1983,21 @@ func TestProcessJobShutdownCancelDeliversFallbackAndRollsBackSleepCancel(t *test
 			Prompt:          "check",
 			Severity:        "critical",
 			FallbackSummary: "alertname=NodeDown",
+			DedupKeys:       []string{"am:fp:inflight-cancel"},
+			ReservedAt:      reservedAt1,
 		})
 	}()
 	<-holmesEntered
 	cancel1()
 	<-done1
-	if tgDelivered.Load() != 1 {
-		t.Fatalf("expected fallback Telegram delivery despite ctx cancellation during callHolmes, got %d", tgDelivered.Load())
+	if tgDelivered.Load() != 0 {
+		t.Fatalf("expected zero bogus Telegram fallback on shutdown cancellation during callHolmes, got %d", tgDelivered.Load())
+	}
+	if reReserved, _ := b.reserveDedupKey("am:fp:inflight-cancel"); !reReserved {
+		t.Fatal("expected dedup reservation to be rolled back on shutdown cancellation during callHolmes")
+	}
+	if strings.Contains(b.RenderPrometheus(), `holmes_bridge_investigations_total{source="alertmanager",status="error"}`) {
+		t.Fatalf("expected no error investigation metric on shutdown cancel:\n%s", b.RenderPrometheus())
 	}
 
 	// 2. Cancel ctx during MinInvestigationInterval sleep -> dedup reservation is rolled back.
@@ -2103,5 +2118,430 @@ func TestConfigFromEnvFloatSecondsRejectsNonFiniteAndOverflow(t *testing.T) {
 	}
 	if got := parseRetryAfterHeader(http.Header{"Retry-After": []string{"2.5"}}, now); got != 2500*time.Millisecond {
 		t.Fatalf("parseRetryAfterHeader(2.5) = %v, want 2.5s", got)
+	}
+}
+
+func TestRegressionHB1HB2HB4HB7(t *testing.T) {
+	// HB-1: critical selfheal payload on queue-full still sends immediate fast-path Telegram alert.
+	var fastPathCalls atomic.Int32
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/sendMessage") {
+			fastPathCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer tgSrv.Close()
+
+	b1 := New(Config{
+		ClusterName:           "prod",
+		HolmesURL:             "http://holmes.local/api/chat",
+		TelegramAPIBase:       tgSrv.URL,
+		TelegramBotToken:      "tok",
+		TelegramChatID:        "-1001",
+		TelegramMaxRetryAfter: time.Second,
+		QueueMaxSize:          1,
+		DedupTTL:              5 * time.Minute,
+	}, tgSrv.Client())
+	b1.queue <- Job{Source: "alertmanager", Title: "filler"}
+	mux1 := b1.ServeMux()
+
+	critBody := `{"source_module":"quorum","severity":"critical","guardrail_reason":"deadlock","target_kind":"Node","target_name":"w1"}`
+	rec1 := httptest.NewRecorder()
+	mux1.ServeHTTP(rec1, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
+	if rec1.Code != http.StatusAccepted || !strings.Contains(rec1.Body.String(), `"dropped_queue_full"`) {
+		t.Fatalf("HB-1 unexpected response: %d %s", rec1.Code, rec1.Body.String())
+	}
+	b1.fastPathWG.Wait()
+	if fastPathCalls.Load() != 1 {
+		t.Fatalf("HB-1 fastPathCalls = %d, want 1 even on queue-full", fastPathCalls.Load())
+	}
+
+	// HB-2: Alertmanager batch >5 alerts sorts by severity desc, caps to 5, leaves #6..N unreserved in dedup,
+	// and notes omitted alerts in prompt + fallback summary.
+	b2 := New(Config{
+		ClusterName:      "prod",
+		HolmesURL:        "http://holmes.local/api/chat",
+		TelegramBotToken: "tok",
+		QueueMaxSize:     8,
+		DedupTTL:         30 * time.Minute,
+	}, nil)
+	mux2 := b2.ServeMux()
+	batchBody := `{"alerts":[
+		{"status":"firing","fingerprint":"w1","labels":{"alertname":"Warn1","severity":"warning"}},
+		{"status":"firing","fingerprint":"w2","labels":{"alertname":"Warn2","severity":"warning"}},
+		{"status":"firing","fingerprint":"w3","labels":{"alertname":"Warn3","severity":"warning"}},
+		{"status":"firing","fingerprint":"e1","labels":{"alertname":"Err1","severity":"error"}},
+		{"status":"firing","fingerprint":"c1","labels":{"alertname":"Crit1","severity":"critical"}},
+		{"status":"firing","fingerprint":"w4","labels":{"alertname":"Warn4","severity":"warning"}},
+		{"status":"firing","fingerprint":"w5","labels":{"alertname":"Warn5","severity":"warning"}}
+	]}`
+	rec2 := httptest.NewRecorder()
+	mux2.ServeHTTP(rec2, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(batchBody)))
+	if rec2.Code != http.StatusAccepted || !strings.Contains(rec2.Body.String(), `"queued"`) {
+		t.Fatalf("HB-2 batch response: %d %s", rec2.Code, rec2.Body.String())
+	}
+	job2 := <-b2.queue
+	if len(job2.DedupKeys) != 5 {
+		t.Fatalf("HB-2 reserved %d dedup keys, want 5", len(job2.DedupKeys))
+	}
+	if !strings.Contains(job2.Prompt, "Crit1") || !strings.Contains(job2.Prompt, "Err1") || !strings.Contains(job2.Prompt, "(+2 more alerts omitted)") {
+		t.Fatalf("HB-2 prompt missing prioritized alerts or omitted note:\n%s", job2.Prompt)
+	}
+	if !strings.Contains(job2.FallbackSummary, "(+2 more alerts omitted)") {
+		t.Fatalf("HB-2 fallback summary missing omitted note:\n%s", job2.FallbackSummary)
+	}
+	// Remaining unreserved alert (w5) must still queue when resent individually!
+	resendBody := `{"alerts":[{"status":"firing","fingerprint":"w5","labels":{"alertname":"Warn5","severity":"warning"}}]}`
+	rec2b := httptest.NewRecorder()
+	mux2.ServeHTTP(rec2b, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/alertmanager", strings.NewReader(resendBody)))
+	if !strings.Contains(rec2b.Body.String(), `"queued"`) {
+		t.Fatalf("HB-2 omitted alert w5 was blackholed in dedup: %s", rec2b.Body.String())
+	}
+
+	// HB-4: sendTelegramWithFallback must NOT retry with plain text on non-parse errors (e.g. 500 or 401).
+	var tg500Calls atomic.Int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tg500Calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("internal error"))
+	}))
+	defer srv500.Close()
+	b4 := New(Config{
+		ClusterName:           "prod",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tok",
+		TelegramAPIBase:       srv500.URL,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv500.Client())
+	if err := b4.sendTelegramWithFallback(t.Context(), "T", "B", false); err == nil {
+		t.Fatal("HB-4 expected error on 500")
+	}
+	if tg500Calls.Load() != 1 {
+		t.Fatalf("HB-4 500 error triggered %d Telegram calls, want 1 (no plain-text retry)", tg500Calls.Load())
+	}
+
+	// HB-7: malformed HOLMES_URL / TELEGRAM_API_BASE fail /readyz and Run().
+	b7 := New(Config{
+		HolmesURL:        "holmesgpt:8080/api/chat",
+		TelegramBotToken: "tok",
+	}, nil)
+	b7.workerAlive.Store(true)
+	recReady := httptest.NewRecorder()
+	b7.ServeMux().ServeHTTP(recReady, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+	if recReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HB-7 malformed HOLMES_URL /readyz = %d, want 503", recReady.Code)
+	}
+	if err := Run(t.Context(), Config{HolmesURL: "ftp://bad.local"}); err == nil {
+		t.Fatal("HB-7 expected Run to reject non-http HOLMES_URL")
+	}
+	if err := Run(t.Context(), Config{TelegramAPIBase: "not-a-url"}); err == nil {
+		t.Fatal("HB-7 expected Run to reject malformed TELEGRAM_API_BASE")
+	}
+	if err := Run(t.Context(), Config{HolmesURL: "http://:8080/api/chat"}); err == nil {
+		t.Fatal("HB-7 expected Run to reject empty-host HOLMES_URL")
+	}
+	if err := Run(t.Context(), Config{HolmesURL: "http://holmes.local:0/api/chat"}); err == nil {
+		t.Fatal("HB-7 expected Run to reject port-0 HOLMES_URL")
+	}
+}
+
+func TestSelfHealOmittedForensicsBackwardsCompatible(t *testing.T) {
+	p := SelfHealPayload{
+		SourceModule:      "dead-node-sweeper",
+		Severity:          "critical",
+		GuardrailReason:   "unfenced_stateful",
+		TargetKind:        "Node",
+		TargetName:        "worker-03",
+		EvidenceSummary:   "node unreachable",
+		ManualRunbookHint: "check IPMI",
+	}
+	prompt := BuildSelfHealPrompt(p, "prod")
+	fastBody := BuildSelfHealFastPathBody(p)
+	fallback := BuildSelfHealFallbackSummary(p)
+	for _, out := range []string{prompt, fastBody, fallback} {
+		if strings.Contains(out, "Forensic") {
+			t.Fatalf("expected no forensic section when Forensics is nil, got:\n%s", out)
+		}
+	}
+}
+
+func TestSelfHealForensicEvidenceBusAndRedaction(t *testing.T) {
+	holmesPrompts := make(chan string, 2)
+	tgMessages := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/chat"):
+			var p map[string]string
+			_ = json.Unmarshal(body, &p)
+			holmesPrompts <- p["ask"]
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"analysis":"1. Root Cause Analysis (RCA)\nHung NFS task confirmed."}`))
+		case strings.Contains(r.URL.Path, "/sendMessage"):
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			txt, _ := p["text"].(string)
+			tgMessages <- txt
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod-us",
+		TelegramChatID:        "-1001",
+		TelegramBotToken:      "tg-bot-secret",
+		TelegramAPIBase:       srv.URL,
+		HolmesURL:             srv.URL + "/api/chat",
+		HolmesTimeout:         5 * time.Second,
+		DedupTTL:              10 * time.Minute,
+		QueueMaxSize:          4,
+		TelegramMaxRetryAfter: time.Second,
+	}, srv.Client())
+	mux := b.ServeMux()
+
+	wCtx, wCancel := context.WithCancel(t.Context())
+	workerDone := b.StartWorker(wCtx)
+	defer func() {
+		wCancel()
+		<-workerDone
+	}()
+
+	now := time.Date(2026, 12, 7, 6, 40, 0, 0, time.UTC)
+	bundle := httpx.NewForensicBundle("dstate-hang", "Node/worker-04", "worker-04", now)
+	bundle.AddSnippet("a_dmesg", "INFO: task kubelet:412 blocked Authorization: Bearer leaked-bearer-token-999\nRAW_SECOND_LINE_ONLY_FOR_LLM")
+	bundle.AddSnippet("b_wchan", "pid=412 wchan=rpc_wait_bit_killable dsn=postgresql://svc:superpass42@db:5432/kine")
+	bundle.AddSnippet("c_podlog", "previous container panic backtrace")
+	bundle.AddSnippet("d_etcd", "member=cp-1 raft_index=999123")
+	bundle.AddSnippet("e_extra_fifth", "FIFTH_KEY_MUST_NOT_APPEAR_IN_4LINE_TELEGRAM_SUMMARY")
+
+	// Also ensure oversized raw JSON payloads get clamped on ingest without panicking.
+	payload := SelfHealPayload{
+		SourceModule:      "node-hang-precordon",
+		Severity:          "critical",
+		GuardrailReason:   "kernel_hung_tasks",
+		TargetKind:        "Node",
+		TargetName:        "worker-04",
+		EvidenceSummary:   "5 D-state tasks",
+		ManualRunbookHint: "inspect NFS server",
+		Forensics:         bundle,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(raw)))
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"queued"`) {
+		t.Fatalf("expected 202 queued, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	var prompt string
+	select {
+	case prompt = <-holmesPrompts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HolmesGPT prompt")
+	}
+
+	// Both the fast-path alert and the RCA alert are sent concurrently to Telegram;
+	// under parallel CPU load either may arrive first, so classify by content.
+	var fastMsg, rcaMsg string
+	for range 2 {
+		var msg string
+		select {
+		case msg = <-tgMessages:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Telegram alerts")
+		}
+		switch {
+		case strings.Contains(msg, "Critical self-heal guardrail tripped"):
+			fastMsg = msg
+		case strings.Contains(msg, "Root Cause Analysis (RCA)"):
+			rcaMsg = msg
+		default:
+			t.Fatalf("unexpected Telegram message:\n%s", msg)
+		}
+	}
+	if fastMsg == "" {
+		t.Fatal("did not receive fast-path Telegram alert")
+	}
+	if rcaMsg == "" {
+		t.Fatal("did not receive RCA Telegram alert")
+	}
+
+	// Secrets must be redacted in BOTH HolmesGPT prompt and fast-path Telegram alert.
+	for _, secret := range []string{"leaked-bearer-token-999", "superpass42@"} {
+		if strings.Contains(prompt, secret) {
+			t.Fatalf("secret %q leaked in HolmesGPT prompt:\n%s", secret, prompt)
+		}
+		if strings.Contains(fastMsg, secret) {
+			t.Fatalf("secret %q leaked in fast-path Telegram message:\n%s", secret, fastMsg)
+		}
+	}
+
+	// HolmesGPT prompt receives full ForensicBundle (FormatPrompt), including all 5 snippets.
+	for _, want := range []string{
+		"### Forensic Bundle",
+		"#### a_dmesg",
+		"RAW_SECOND_LINE_ONLY_FOR_LLM",
+		"#### e_extra_fifth",
+		"FIFTH_KEY_MUST_NOT_APPEAR_IN_4LINE_TELEGRAM_SUMMARY",
+		"[REDACTED]",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("HolmesGPT prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// Telegram fast-path receives ONLY the compact 4-line summary (no raw 5th key spam).
+	if !strings.Contains(fastMsg, "Forensic Summary") ||
+		!strings.Contains(fastMsg, "a_dmesg:") ||
+		!strings.Contains(fastMsg, "d_etcd:") {
+		t.Fatalf("fast-path Telegram message missing Forensic Summary:\n%s", fastMsg)
+	}
+	if strings.Contains(fastMsg, "FIFTH_KEY_MUST_NOT_APPEAR_IN_4LINE_TELEGRAM_SUMMARY") {
+		t.Fatalf("fast-path Telegram message exceeded SummaryLines(4) cap:\n%s", fastMsg)
+	}
+
+	// Verify oversized raw JSON forensics payload (>16 KiB) is clamped upon ingest.
+	oversizedPayload := map[string]any{
+		"source_module":    "node-hang-precordon",
+		"severity":         "error",
+		"guardrail_reason": "oversized_forensics",
+		"target_name":      "worker-05",
+		"forensics": map[string]any{
+			"kind": "dmesg",
+			"snippets": map[string]string{
+				"k1": strings.Repeat("x", 10*1024),
+				"k2": strings.Repeat("y", 10*1024),
+			},
+		},
+	}
+	oversizedRaw, _ := json.Marshal(oversizedPayload)
+	recBig := httptest.NewRecorder()
+	mux.ServeHTTP(recBig, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", bytes.NewReader(oversizedRaw)))
+	if recBig.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for oversized forensics payload, got %d %s", recBig.Code, recBig.Body.String())
+	}
+	select {
+	case bigPrompt := <-holmesPrompts:
+		if !strings.Contains(bigPrompt, "- Truncated: true") {
+			t.Fatalf("expected oversized incoming forensics to be clamped with Truncated=true:\n%s", bigPrompt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for oversized forensics HolmesGPT prompt")
+	}
+	select {
+	case <-tgMessages:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for oversized forensics RCA Telegram message")
+	}
+}
+
+func TestRegressionRevLibsCI_HB1_HB2_HB3(t *testing.T) {
+	// BUG-HB-1: RedactSensitiveText redacts truncated PEM blocks without -----END,
+	// and sanitizeSelfHealForensics redacts secrets straddling the 16 KiB Clamp cap.
+	truncPEM := "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenwithoutend"
+	if got := RedactSensitiveText(truncPEM); strings.Contains(got, "MIIEowIBAAKCAQEA") || !strings.Contains(got, "[REDACTED_PRIVATE_KEY]") {
+		t.Fatalf("truncated PEM not redacted: %q", got)
+	}
+
+	pad := strings.Repeat("a", httpx.ForensicMaxBytes-16)
+	straddlePEM := pad + "-----BEGIN EC PRIVATE KEY-----\nSECRETKEYBODY\n-----END EC PRIVATE KEY-----"
+	straddleJWT := pad + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345"
+	straddleKV := pad + `password="super_secret_straddling_boundary_value"`
+	fb := &httpx.ForensicBundle{
+		Kind: "dmesg",
+		Snippets: map[string]string{
+			"a_pem": straddlePEM,
+			"b_jwt": straddleJWT,
+			"c_kv":  straddleKV,
+		},
+	}
+	sanitized := sanitizeSelfHealForensics(fb)
+	for _, leak := range []string{"SECRETKEYBODY", "eyJhbGciOiJIUzI1NiJ9", "super_secret_straddling_boundary_value"} {
+		for k, v := range sanitized.Snippets {
+			if strings.Contains(v, leak) {
+				t.Fatalf("snippet %s leaked secret %q across 16 KiB clamp boundary: %q", k, leak, v[max(0, len(v)-80):])
+			}
+		}
+	}
+	totalBytes := 0
+	for _, v := range sanitized.Snippets {
+		totalBytes += len(v)
+	}
+	if totalBytes > httpx.ForensicMaxBytes {
+		t.Fatalf("sanitized snippets exceed ForensicMaxBytes: %d > %d", totalBytes, httpx.ForensicMaxBytes)
+	}
+
+	// BUG-HB-2: Critical self-heal fast-path Telegram alert is deduped independently of
+	// queue-full RCA dedup rollback, preventing Telegram alert storms on retries while still
+	// allowing RCA queueing once capacity frees up.
+	var fastPathCalls atomic.Int32
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/sendMessage") {
+			fastPathCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer tgSrv.Close()
+
+	b := New(Config{
+		ClusterName:           "prod",
+		HolmesURL:             "http://holmes.local/api/chat",
+		TelegramAPIBase:       tgSrv.URL,
+		TelegramBotToken:      "tok",
+		TelegramChatID:        "-1001",
+		TelegramMaxRetryAfter: time.Second,
+		QueueMaxSize:          1,
+		DedupTTL:              5 * time.Minute,
+	}, tgSrv.Client())
+	b.queue <- Job{Source: "alertmanager", Title: "filler"}
+	mux := b.ServeMux()
+
+	critBody := `{"source_module":"quorum","severity":"critical","guardrail_reason":"deadlock","target_kind":"Node","target_name":"w1"}`
+	for range 3 {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
+		if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"dropped_queue_full"`) {
+			t.Fatalf("expected dropped_queue_full, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	b.fastPathWG.Wait()
+	if got := fastPathCalls.Load(); got != 1 {
+		t.Fatalf("fastPathCalls across 3 queue-full retries = %d, want 1 (no Telegram storm)", got)
+	}
+	// Drain filler and verify RCA job can still be queued after rollback.
+	<-b.queue
+	recQ := httptest.NewRecorder()
+	mux.ServeHTTP(recQ, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook/selfheal", strings.NewReader(critBody)))
+	if recQ.Code != http.StatusAccepted || !strings.Contains(recQ.Body.String(), `"queued"`) {
+		t.Fatalf("expected retry after queue drain to queue RCA, got %d %s", recQ.Code, recQ.Body.String())
+	}
+	b.fastPathWG.Wait()
+	if got := fastPathCalls.Load(); got != 1 {
+		t.Fatalf("fastPathCalls after RCA queue = %d, want 1", got)
+	}
+
+	// BUG-HB-3: reserveManyLimit counts expired-but-unpruned entries as omitted when fresh.
+	var d dedupCache
+	ttl := 5 * time.Minute
+	d.configure(ttl, 100)
+	t0 := time.Unix(1_700_000_000, 0)
+	// Seed key "k6" at t0, then keep AddWithPrune's lastPrune fresh at t0+4m so t0+6m
+	// does not trigger periodic pruning yet, while "k6" itself is expired (>5m old).
+	d.reserveOne("k6", t0)
+	d.reserveOne("anchor", t0.Add(4*time.Minute))
+	keys := []string{"k1", "k2", "k3", "k4", "k5", "k6"}
+	freshIdx, omitted, _, _ := d.reserveManyLimit(keys, t0.Add(6*time.Minute), 5)
+	if len(freshIdx) != 5 || omitted != 1 {
+		t.Fatalf("reserveManyLimit with expired unpruned k6 = (fresh=%d, omitted=%d), want (5, 1)", len(freshIdx), omitted)
 	}
 }

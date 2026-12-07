@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/feeder"
@@ -374,6 +376,63 @@ func TestFeederNotifyFailRunsRemediate(t *testing.T) {
 	if e.CountLogLines("remediate:") == 0 {
 		t.Fatal("remediation gates did not run on notify failure")
 	}
+}
+
+// L-17: NotifyFn error must set Feeding gauge to 0 immediately even when
+// RunRemediate exits early at Gate G1 (apiserver alive).
+func TestFeederNotifyFailClearsFeedingGaugeOnG1Exit(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Feeder.Enabled = true
+	e.H.Cfg.Feeder.Interval = 5 * time.Millisecond
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+	e.SetActive("k0scontroller.service", "active")
+	e.Alive[e.H.Cfg.Feeder.ProbeURL] = true
+
+	var notifyCalls atomic.Int32
+	failedNotified := make(chan struct{})
+	e.H.Cfg.NotifyFn = func(string) error {
+		if notifyCalls.Add(1) == 1 {
+			return nil
+		}
+		select {
+		case <-failedNotified:
+		default:
+			close(failedNotified)
+		}
+		return errors.New("notify socket gone")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { e.H.Feeder().Run(ctx); close(done) }()
+
+	select {
+	case <-failedNotified:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for notify failure")
+	}
+	// Wait briefly for RunRemediate G1 pass to complete, then cancel while
+	// still on the same iteration or check Feeding == 0.
+	deadline := time.After(5 * time.Second)
+	for e.CountLogLines("G1 PASS:") == 0 {
+		select {
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatal("G1 PASS never logged")
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	if got := promtest.ToFloat64(e.H.Feeding); got != 0 {
+		cancel()
+		<-done
+		t.Fatalf("L-17: Feeding gauge = %v after NotifyFn error + G1 exit, want 0", got)
+	}
+	cancel()
+	<-done
 }
 
 // --- Uncovered-path guards: remediate gates ---

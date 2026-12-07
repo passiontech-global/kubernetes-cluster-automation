@@ -48,12 +48,14 @@ type autoscalerArgoConflict struct {
 
 func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	gitopsRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	hpas, err := c.AllHPAs(ctx)
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
+	hpas, err := deps.AllHPAs(ctx)
 	hpaBlocked := false
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
@@ -66,9 +68,9 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 	var sos []unstructured.Unstructured
 	kedaBlocked := false
-	if c.Dyn != nil {
+	if deps.Dyn != nil {
 		var soAvail bool
-		sos, soAvail, kedaBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
+		sos, soAvail, kedaBlocked = deps.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
 			Kind:       "ScaledObject",
 			Rep:        gitopsRep,
 			SummaryRep: summaryRep,
@@ -82,9 +84,9 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 	var argoApps []unstructured.Unstructured
 	argoBlocked := false
-	if c.Dyn != nil {
+	if deps.Dyn != nil {
 		var argoAvail bool
-		argoApps, argoAvail, argoBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoCDApplication, probefw.OptionalCRDOpts{
+		argoApps, argoAvail, argoBlocked = deps.ListOptionalCRD(ctx, log, k8smeta.GVRArgoCDApplication, probefw.OptionalCRDOpts{
 			Kind:       "Application",
 			Rep:        gitopsRep,
 			SummaryRep: summaryRep,
@@ -96,7 +98,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 		_ = argoAvail
 	}
 
-	workloads, wlErr := c.collectAutoscalerTargetWorkloads(ctx, log, summaryRep)
+	workloads, wlErr := collectAutoscalerTargetWorkloads(ctx, deps, log, summaryRep)
 	if wlErr != nil {
 		gitopsRep.CarryLedgerTo(&c.gitopsEmitted, "workload list error", summaryRep, nil)
 		return
@@ -124,9 +126,13 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 	liveClampKeys := map[string]bool{}
 	coveredByAutoscaler := map[autoscalerPostureTargetKey]bool{}
-	if hpaBlocked {
+	if hpaBlocked || kedaBlocked {
 		for _, lv := range c.gitopsEmitted.Last() {
-			if len(lv) >= 5 && strings.HasPrefix(lv[4], "HPA/") {
+			if len(lv) < 5 {
+				continue
+			}
+			if (hpaBlocked && strings.HasPrefix(lv[4], "HPA/")) ||
+				(kedaBlocked && strings.HasPrefix(lv[4], "ScaledObject/")) {
 				coveredByAutoscaler[autoscalerPostureTargetKey{
 					namespace: lv[0],
 					kind:      lv[2],
@@ -177,7 +183,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 				}
 			}
 
-			c.recordGitOpsAutoscalerConflict(ctx, log, now, gitopsRep, summaryRep, tkey, wl,
+			recordGitOpsAutoscalerConflict(ctx, sc, gitopsRep, tkey, wl,
 				corev1.ObjectReference{
 					APIVersion: "autoscaling/v2",
 					Kind:       "HorizontalPodAutoscaler",
@@ -222,7 +228,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 			gitopsLabel := resolveGitOpsConflictLabel(hasArgo, mfGitops)
 			autoscalerLabel := "ScaledObject/" + so.GetName()
-			c.recordGitOpsAutoscalerConflict(ctx, log, now, gitopsRep, summaryRep, tkey, wl,
+			recordGitOpsAutoscalerConflict(ctx, sc, gitopsRep, tkey, wl,
 				corev1.ObjectReference{
 					APIVersion: "keda.sh/v1alpha1",
 					Kind:       "ScaledObject",
@@ -261,7 +267,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 		wl := workloads[tkey]
 		mfGitops, _, mfAuto := autoscalerManagedFieldsConflict(wl)
 		gitopsLabel := resolveGitOpsConflictLabel(false, mfGitops)
-		c.recordGitOpsAutoscalerConflict(ctx, log, now, gitopsRep, summaryRep, tkey, wl,
+		recordGitOpsAutoscalerConflict(ctx, sc, gitopsRep, tkey, wl,
 			corev1.ObjectReference{
 				APIVersion: wl.apiVersion,
 				Kind:       wl.key.kind,
@@ -273,12 +279,10 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 	}
 }
 
-func (c *autoscalerPostureCheck) recordGitOpsAutoscalerConflict(
+func recordGitOpsAutoscalerConflict(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	gitopsRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 	tkey autoscalerPostureTargetKey,
 	wl *autoscalerWorkloadInfo,
 	fallbackRef corev1.ObjectReference,
@@ -299,7 +303,7 @@ func (c *autoscalerPostureCheck) recordGitOpsAutoscalerConflict(
 		cdSuffix = ".clamping"
 		detail = fmt.Sprintf(`reason="active_clamping" %s %s/%s replicas clamped by %s vs %s`,
 			tkey.kind, tkey.namespace, tkey.name, sourceHint, autoscalerLabel)
-		log.Info("ESCALATE: active GitOps/autoscaler replica clamping",
+		sc.Log.Info("ESCALATE: active GitOps/autoscaler replica clamping",
 			"reason", "active_clamping",
 			"namespace", tkey.namespace,
 			"kind", tkey.kind,
@@ -310,7 +314,7 @@ func (c *autoscalerPostureCheck) recordGitOpsAutoscalerConflict(
 		detail = fmt.Sprintf("GitOps %s conflicts with %s on %s %s/%s spec.replicas",
 			sourceHint, autoscalerLabel, tkey.kind, tkey.namespace, tkey.name)
 	}
-	summaryRep.Find(detail)
+	sc.Report.Find(detail)
 
 	regarding := fallbackRef
 	if wl != nil {
@@ -323,26 +327,27 @@ func (c *autoscalerPostureCheck) recordGitOpsAutoscalerConflict(
 		}
 	}
 	cdKey := "gitops.autoscaler." + tkey.namespace + "." + tkey.kind + "." + tkey.name + "." + autoscalerLabel + cdSuffix
-	c.autoscalerPostureEmitEvent(ctx, log, now, tkey.namespace, regarding,
+	autoscalerPostureEmitEvent(ctx, sc, tkey.namespace, regarding,
 		autoscalerGitOpsEventReason, cdKey, detail)
 }
 
-func (c *autoscalerPostureCheck) collectAutoscalerTargetWorkloads(
+func collectAutoscalerTargetWorkloads(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	summaryRep *probefw.SweepReport,
 ) (map[autoscalerPostureTargetKey]*autoscalerWorkloadInfo, error) {
 	out := map[autoscalerPostureTargetKey]*autoscalerWorkloadInfo{}
 
-	deps, err := c.AllDeployments(ctx)
+	depsList, err := deps.AllDeployments(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list deployments: %w", err))
 		}
 		return nil, err
 	}
-	for i := range deps {
-		d := &deps[i]
+	for i := range depsList {
+		d := &depsList[i]
 		if d.DeletionTimestamp != nil {
 			continue
 		}
@@ -356,7 +361,7 @@ func (c *autoscalerPostureCheck) collectAutoscalerTargetWorkloads(
 		}
 	}
 
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := deps.AllStatefulSets(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list statefulsets: %w", err))
@@ -378,8 +383,8 @@ func (c *autoscalerPostureCheck) collectAutoscalerTargetWorkloads(
 		}
 	}
 
-	if c.Dyn != nil {
-		rollouts, roAvail, _ := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
+	if deps.Dyn != nil {
+		rollouts, roAvail, _ := deps.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
 			Kind:       "Rollout",
 			SummaryRep: summaryRep,
 		})

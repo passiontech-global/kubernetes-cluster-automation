@@ -13,17 +13,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/s3v4"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/telegram"
@@ -176,27 +183,19 @@ func readTrimmedFile(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func splitHostPortDefault(hp, defPort string) (string, string) {
-	if i := strings.LastIndex(hp, ":"); i > 0 {
-		return hp[:i], hp[i+1:]
-	}
-	return hp, defPort
-}
-
 func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) error {
 	_ = os.Remove(dumpPath)
 	dctx, cancel := context.WithTimeout(ctx, pgDumpTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(dctx, "pg_dump",
-		"-h", host, "-p", port, "-U", "postgres", "-d", "postgres",
-		"-Fc", "-f", dumpPath)
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"PGPASSWORD="+password,
 		"PGCONNECT_TIMEOUT=15",
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := hostexec.RunCombinedEnv(dctx, env,
+		"pg_dump", "-h", host, "-p", port, "-U", "postgres", "-d", "postgres",
+		"-Fc", "-f", dumpPath); err != nil {
 		_ = os.Remove(dumpPath)
-		return fmt.Errorf("pg_dump %s:%s: %w: %s", host, port, err, tailStr(string(out), 400))
+		return fmt.Errorf("pg_dump %s:%s: %w: %s", host, port, err, hostctx.TailRunes(out, 400))
 	}
 	info, err := os.Stat(dumpPath)
 	if err != nil || info.Size() <= 0 {
@@ -206,24 +205,55 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 	return nil
 }
 
-func tailStr(s string, maxChars int) string {
-	s = strings.TrimSpace(s)
-	if len(s) > maxChars {
-		return s[len(s)-maxChars:]
-	}
-	return s
-}
-
-func runAsPostgres(ctx context.Context, bin string, args ...string) ([]byte, error) {
+func runAsPostgres(ctx context.Context, bin string, args ...string) (string, error) {
 	if os.Geteuid() == 0 {
 		for _, wrapper := range []string{"su-exec", "gosu"} {
 			if path, err := exec.LookPath(wrapper); err == nil {
-				full := append([]string{"postgres", bin}, args...)
-				return exec.CommandContext(ctx, path, full...).CombinedOutput()
+				full := append([]string{path, "postgres", bin}, args...)
+				return hostexec.RunCombined(ctx, full...)
 			}
 		}
 	}
-	return exec.CommandContext(ctx, bin, args...).CombinedOutput()
+	return hostexec.RunCombined(ctx, append([]string{bin}, args...)...)
+}
+
+func chownPGDir(root string) error {
+	u, err := user.Lookup("postgres")
+	if err != nil {
+		return fmt.Errorf("lookup postgres user: %w", err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return fmt.Errorf("parse postgres uid %q: %w", u.Uid, err)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return fmt.Errorf("parse postgres gid %q: %w", u.Gid, err)
+	}
+	return chownTree(root, uid, gid)
+}
+
+func chownTree(root string, uid, gid int) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return os.Lchown(p, uid, gid)
+		}
+		return os.Chown(p, uid, gid)
+	})
+}
+
+func pickLoopbackPort(ctx context.Context) (int, error) {
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
 }
 
 // VerifyPGDMPHeader checks that dumpPath starts with "PGDMP".
@@ -257,12 +287,12 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 	if err := VerifyPGDMPHeader(dumpPath); err != nil {
 		return 0, 0, err
 	}
-	tocOut, err := exec.CommandContext(ctx, "pg_restore", "-l", dumpPath).CombinedOutput()
+	tocOut, err := hostexec.RunCombined(ctx, "pg_restore", "-l", dumpPath)
 	if err != nil || len(tocOut) == 0 {
 		return 0, 0, errors.New("pg_restore -l fail: header dump loi")
 	}
 	listPath := filepath.Join(scratchDir, dbName+".list")
-	if err := os.WriteFile(listPath, []byte(FilterTOCList(string(tocOut))), 0o600); err != nil {
+	if err := os.WriteFile(listPath, []byte(FilterTOCList(tocOut)), 0o600); err != nil {
 		return 0, 0, err
 	}
 	defer func() { _ = os.Remove(listPath) }()
@@ -273,45 +303,62 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 		return 0, 0, err
 	}
 	if os.Geteuid() == 0 {
-		if out, cerr := exec.CommandContext(ctx, "chown", "-R", "postgres:postgres", pgDir).CombinedOutput(); cerr != nil {
+		if cerr := chownPGDir(pgDir); cerr != nil {
 			_ = os.RemoveAll(pgDir)
-			return 0, 0, fmt.Errorf("chown pgDir: %w: %s", cerr, string(out))
+			return 0, 0, fmt.Errorf("chown pgDir: %w", cerr)
 		}
 	}
+	pgPort, err := pickLoopbackPort(ctx)
+	if err != nil {
+		_ = os.RemoveAll(pgDir)
+		return 0, 0, fmt.Errorf("allocate scratch pg port: %w", err)
+	}
+	portStr := strconv.Itoa(pgPort)
+
 	defer func() {
-		_, _ = runAsPostgres(context.Background(), "pg_ctl", "-D", pgDir, "-m", "fast", "stop")
+		stopCtx, stopCancel := hostctx.ReportCtx(context.Background(), 30*time.Second)
+		defer stopCancel()
+		if _, serr := runAsPostgres(stopCtx, "pg_ctl", "-D", pgDir, "-m", "fast", "stop"); serr != nil {
+			immCtx, immCancel := hostctx.ReportCtx(context.Background(), 15*time.Second)
+			defer immCancel()
+			_, _ = runAsPostgres(immCtx, "pg_ctl", "-D", pgDir, "-m", "immediate", "stop")
+		}
 		_ = os.RemoveAll(pgDir)
 	}()
 
 	if out, err := runAsPostgres(ctx, "initdb", "-D", pgDir, "-U", "postgres"); err != nil {
-		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, tailStr(string(out), 400))
+		return 0, 0, fmt.Errorf("initdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
-	pgOpts := "-c listen_addresses=127.0.0.1 -c port=5433 -c unix_socket_directories=/tmp -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
+	pgOpts := scratchPGCtlOpts(pgPort)
 	if out, err := runAsPostgres(ctx, "pg_ctl", "-D", pgDir, "-w", "-t", "60", "-o", pgOpts, "start"); err != nil {
-		return 0, 0, fmt.Errorf("pg_ctl start failed: %w: %s", err, tailStr(string(out), 400))
+		return 0, 0, fmt.Errorf("pg_ctl start failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
-	if out, err := exec.CommandContext(ctx, "createdb", "-h", "127.0.0.1", "-p", "5433", "-U", "postgres", dbName).CombinedOutput(); err != nil {
-		return 0, 0, fmt.Errorf("createdb failed: %w: %s", err, tailStr(string(out), 400))
+	if out, err := hostexec.RunCombined(ctx, "createdb", "-h", "127.0.0.1", "-p", portStr, "-U", "postgres", dbName); err != nil {
+		return 0, 0, fmt.Errorf("createdb failed: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
-	if out, err := exec.CommandContext(ctx, "pg_restore",
-		"-h", "127.0.0.1", "-p", "5433", "-U", "postgres",
-		"-O", "-x", "-L", listPath, "-d", dbName, dumpPath).CombinedOutput(); err != nil {
-		return 0, 0, fmt.Errorf("pg_restore vao scratch DB fail — dump khong khoi phuc duoc: %w: %s", err, tailStr(string(out), 400))
+	if out, err := hostexec.RunCombined(ctx, "pg_restore",
+		"-h", "127.0.0.1", "-p", portStr, "-U", "postgres",
+		"-O", "-x", "-L", listPath, "-d", dbName, dumpPath); err != nil {
+		return 0, 0, fmt.Errorf("pg_restore vao scratch DB fail — dump khong khoi phuc duoc: %w: %s", err, hostctx.TailRunes(out, 400))
 	}
 
+	dsn := fmt.Sprintf("postgres://postgres@127.0.0.1:%d/%s?sslmode=disable", pgPort, url.PathEscape(dbName))
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return 0, 0, fmt.Errorf("connect scratch pg %s: %w", dbName, err)
+	}
+	defer func() {
+		closeCtx, closeCancel := hostctx.ReportCtx(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = conn.Close(closeCtx)
+	}()
+
 	queryCount := func(like string) (int64, error) {
-		q := fmt.Sprintf("SELECT count(*) FROM kine WHERE name LIKE '%s'", like)
-		out, err := exec.CommandContext(ctx, "psql",
-			"-h", "127.0.0.1", "-p", "5433", "-U", "postgres", "-d", dbName,
-			"-Atqc", q).CombinedOutput()
-		if err != nil {
+		var count int64
+		if err := conn.QueryRow(ctx, "SELECT count(*) FROM kine WHERE name LIKE $1", like).Scan(&count); err != nil {
 			return 0, err
 		}
-		v, perr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-		if perr != nil {
-			return 0, perr
-		}
-		return v, nil
+		return count, nil
 	}
 
 	pods, err := queryCount("/registry/pods/%")
@@ -323,6 +370,10 @@ func defaultRestoreAndVerifyPGDump(ctx context.Context, scratchDir, dumpPath, db
 		return 0, 0, errors.New("dem pods/secrets trong kine restore fail (table kine loi?)")
 	}
 	return pods, secrets, nil
+}
+
+func scratchPGCtlOpts(pgPort int) string {
+	return fmt.Sprintf("-c listen_addresses=127.0.0.1 -c port=%d -c unix_socket_directories='' -c fsync=off -c synchronous_commit=off -c full_page_writes=off", pgPort)
 }
 
 var (
@@ -407,7 +458,7 @@ func Run(ctx context.Context, cfg Config) error {
 			dumpPath := filepath.Join(cfg.ScratchDir, "kine.dump")
 			dumped := false
 			for _, hp := range cfg.DBHosts {
-				h, p := splitHostPortDefault(hp, "5432")
+				h, p := hostctx.SplitHostPortDefault(hp, "5432")
 				logf("kine: pg_dump %s:%s ...", h, p)
 				if err := cfg.DumpFunc(ctx, h, p, pgPW, dumpPath); err == nil {
 					dumped = true
@@ -641,6 +692,8 @@ func Run(ctx context.Context, cfg Config) error {
 		kineState, kineNote, etcdState, etcdNote, dbState, dbNote, ts, hostname)
 
 	var runErr error
+	rctx, rcancel := hostctx.ReportCtx(ctx, 15*time.Second)
+	defer rcancel()
 	if cs != nil {
 		cmData := map[string]string{
 			"updated":           strconv.FormatInt(ts, 10),
@@ -651,7 +704,7 @@ func Run(ctx context.Context, cfg Config) error {
 			"metrics":           metricsBlock,
 			"detail":            detail,
 		}
-		if err := kubeutil.UpsertConfigMap(ctx, cs, cfg.Namespace, cfg.StatusConfigMap, commonLabels, nil, cmData); err != nil {
+		if err := kubeutil.UpsertConfigMap(rctx, cs, cfg.Namespace, cfg.StatusConfigMap, commonLabels, nil, cmData); err != nil {
 			runErr = fmt.Errorf("upsert status ConfigMap %s/%s: %w", cfg.Namespace, cfg.StatusConfigMap, err)
 		}
 	} else {
@@ -680,7 +733,7 @@ func Run(ctx context.Context, cfg Config) error {
 			stateIcon(etcdState), etcdState, telegram.EscapeHTML(etcdNote),
 			stateIcon(dbState), dbState, telegram.EscapeHTML(dbNote),
 		)
-		if terr := telegram.SendHTML(ctx, cfg.HTTPClient, cfg.TelegramAPIBase,
+		if terr := telegram.SendHTML(rctx, cfg.HTTPClient, cfg.TelegramAPIBase,
 			cfg.TelegramBotToken, cfg.TelegramChatID, cfg.TelegramThreadID, msg); terr != nil {
 			logf("telegram notify skip/fail (non-fatal): %v", terr)
 		}

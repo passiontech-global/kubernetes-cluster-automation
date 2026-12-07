@@ -63,7 +63,7 @@ func argoAnalysisRun(ns, name, phase string, age time.Duration) *unstructured.Un
 // check passes.
 func TestKargoPromotionHealthEmptyPasses(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := NewKargoPromotionHealthCheck(p).(*kargoPromotionHealthCheck).
+	if res := NewKargoPromotionHealthCheck(p).
 		Run(t.Context()); !res.Pass {
 		t.Fatalf("empty cluster must pass: %+v", res)
 	}
@@ -103,7 +103,7 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 		kargoWarehouse("kargo", "wh-fresh", "False", base.Add(-5*time.Minute)),
 	)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewKargoPromotionHealthCheck(p).(*kargoPromotionHealthCheck)
+	chk := NewKargoPromotionHealthCheck(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)

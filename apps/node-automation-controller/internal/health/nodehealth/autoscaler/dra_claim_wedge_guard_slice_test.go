@@ -56,7 +56,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 	t.Run("CRD absent returns clean Pass", func(t *testing.T) {
 		draResourceSliceStaleGauge.Reset()
 		p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPDraClaimWedgeGuardCheck
 		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -72,7 +72,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewDynamicClient(rs)
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPDraClaimWedgeGuardCheck
 		// T0: arms FirstSeen, passes.
@@ -128,7 +128,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(oosNode)
 		dyn := testutil.NewDynamicClient(rs)
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPDraClaimWedgeGuardCheck
 		res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -181,7 +181,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(liveNode, ds, driverPod)
 		dyn := testutil.NewDynamicClient(rs)
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPDraClaimWedgeGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -233,11 +233,10 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		rs := makeTestResourceSlice("gpu-slice-hold", "uid-slice-hold", "gpu.example.com", liveNode.Name, base.Add(-time.Hour))
 		cs := fake.NewSimpleClientset(liveNode, ds, driverPod)
 		dyn := testutil.NewDynamicClient(rs)
+		t.Setenv("NODE_AUTOMATION_DRA_SLICE_REMEDIATE_ENABLED", "false")
 		p := probetest.NewDeps(cs, dyn)
-		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		chk := NewDRAClaimWedgeGuardCheck(p)
 		probetest.FreezeNow(p, base)
-		chk := chkPDraClaimWedgeGuardCheck
-		chk.sliceRemediateEnabled = false
 
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("sweep 1 expected FAIL for unready DRA driver pod, got %+v", res)

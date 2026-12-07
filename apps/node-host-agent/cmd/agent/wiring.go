@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,6 +33,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/rebootexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/selffence"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/sweeper"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -74,6 +77,7 @@ type wiring struct {
 	censusMu        sync.Mutex
 	census          *kubeutil.ClusterCensus
 	censusStartOnce sync.Once
+	apiPressure     *kubeutil.APIPressureTracker
 	daemonCtxMu     sync.Mutex
 	daemonCtx       context.Context
 
@@ -310,8 +314,17 @@ func (w *wiring) censusOnce(cs kubernetes.Interface) *kubeutil.ClusterCensus {
 	defer w.censusMu.Unlock()
 	if w.census == nil {
 		w.census = kubeutil.NewClusterCensus(cs, w.Clock.Now)
+		w.census.SetPressureTracker(w.apiPressure)
 	}
 	return w.census
+}
+
+// lazyCensus initializes (if needed) and starts the shared ClusterCensus
+// once a lazily recovered clientset becomes available after startup.
+func (w *wiring) lazyCensus(cs kubernetes.Interface) *kubeutil.ClusterCensus {
+	c := w.censusOnce(cs)
+	w.maybeStartCensus()
+	return c
 }
 
 // onOff adapts a bool default (the standalone-flipped defKube) to the
@@ -336,7 +349,7 @@ func (w *wiring) descriptors() []Descriptor {
 			Needs:   Needs{Kube: true},
 			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
 				return std(w, sweeper.EnvDeps{Deps: w.Deps, Client: cs,
-					Coord: w.coordOnce(cs)},
+					Coord: w.coordOnce(cs), Pressure: w.apiPressure},
 					sweeper.ConfigFromEnv, sweeper.New)
 			},
 		},
@@ -456,11 +469,24 @@ func (w *wiring) descriptors() []Descriptor {
 				// nodecoord is optional: nethealth runs on standalone
 				// hub nodes too where no kube clientset exists. In pod
 				// mode a transient boot failure falls back to the shared
-				// lazy Coord rather than disabling maintenance holds forever.
+				// lazy Coord and lazy KubeClientFn/CensusFn rather than
+				// disabling cluster-aware checks and holds forever.
 				cs, coord := w.optionalKubeCoord()
-				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs,
-					Census: w.censusOnce(cs), NodeName: w.NodeName},
-					nethealth.ConfigFromEnv, nethealth.New)
+				var clientFn func() (kubernetes.Interface, error)
+				var censusFn func(kubernetes.Interface) *kubeutil.ClusterCensus
+				if !w.standalone && cs == nil && w.NodeName != "" {
+					clientFn = w.csOnce
+					censusFn = w.lazyCensus
+				}
+				return std(w, nethealth.EnvDeps{
+					Deps:         w.Deps,
+					Coord:        coord,
+					Client:       cs,
+					Census:       w.censusOnce(cs),
+					KubeClientFn: clientFn,
+					CensusFn:     censusFn,
+					NodeName:     w.NodeName,
+				}, nethealth.ConfigFromEnv, nethealth.New)
 			},
 		},
 		// janitor: watchdog-state latch reaper + retired-unit sweep.
@@ -584,6 +610,48 @@ func (w *wiring) descriptors() []Descriptor {
 					cfg.StatFSFn = func(string) (float64, error) { return ratio, nil }
 				}
 				return subsOf(kinedb.New(cfg, w.reg))
+			},
+		},
+		// rebootexec: P13 host-side coordinated reboot executor (opt-in).
+		{
+			Name:    "rebootexec",
+			EnvFlag: envnames.EnvRebootExecEnabled,
+			Default: envx.ModeOff,
+			Needs:   Needs{Kube: true, NodeName: true},
+			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
+				return std(w, rebootexec.EnvDeps{
+					Deps:   w.Deps,
+					Client: cs,
+					Coord:  w.coordOnce(cs),
+				}, rebootexec.ConfigFromEnv, rebootexec.New)
+			},
+		},
+		// selffence: P15 lightweight peer-consensus self-fencing (opt-in, worker nodes only).
+		{
+			Name:    "selffence",
+			EnvFlag: envnames.EnvSelfFenceEnabled,
+			Default: envx.ModeOff,
+			Needs:   Needs{Kube: true, PodModeOnly: true, NodeName: true},
+			Build: func(w *wiring, cs kubernetes.Interface) ([]agent.Subsystem, error) {
+				if controllerhygiene.ShouldRun(w.HostRoot) {
+					return nil, errors.New("selffence strictly forbidden on control-plane hosts")
+				}
+				var coord *nodecoord.Coord
+				if cs != nil {
+					coord = w.coordOnce(cs)
+				} else {
+					cs, coord = w.optionalKubeCoord()
+				}
+				var clientFn func() (kubernetes.Interface, error)
+				if !w.standalone && cs == nil && w.NodeName != "" {
+					clientFn = w.csOnce
+				}
+				return std(w, selffence.EnvDeps{
+					Deps:         w.Deps,
+					Client:       cs,
+					Coord:        coord,
+					KubeClientFn: clientFn,
+				}, selffence.ConfigFromEnv, selffence.New)
 			},
 		},
 	}

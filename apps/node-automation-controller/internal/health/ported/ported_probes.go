@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,28 +33,21 @@ const (
 	CheckNameResourceQuota = "resource-quota-check"
 )
 
-// The five ported kuberhealthy checks — stateless probes that read
-// only Deps; each gets its own struct so the registry shape stays
-// uniform with the stateful watchdog checks.
+// The five ported kuberhealthy checks — stateless probes wrapped by
+// probefw.NewManagedCheck; config structs capture resolved HEALTH_* knobs.
 type dnsStatusCheck struct {
-	*probefw.Deps
 	cfg DNSConfig
 }
 
-type httpContentCheck struct{ *probefw.Deps }
-
 type podRestartsCheck struct {
-	*probefw.Deps
 	cfg PodsConfig
 }
 
 type podStatusCheck struct {
-	*probefw.Deps
 	cfg PodsConfig
 }
 
 type resourceQuotaCheck struct {
-	*probefw.Deps
 	cfg QuotaConfig
 }
 
@@ -61,17 +55,42 @@ type resourceQuotaCheck struct {
 // NewXxxCheck(d *probefw.Deps) probefw.Check factory so the
 // registry's CheckReg rows can stay data-driven.
 func NewDNSStatusCheck(d *probefw.Deps) probefw.Check {
-	return &dnsStatusCheck{Deps: d, cfg: DNSConfigFromEnv()}
+	c := &dnsStatusCheck{cfg: DNSConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameDNS,
+		Run:  c.run,
+	})
 }
-func NewHTTPContentCheck(d *probefw.Deps) probefw.Check { return &httpContentCheck{Deps: d} }
+
+func NewHTTPContentCheck(d *probefw.Deps) probefw.Check {
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameHTTPContent,
+		Run:  runHTTPContentCheck,
+	})
+}
+
 func NewPodRestartsCheck(d *probefw.Deps) probefw.Check {
-	return &podRestartsCheck{Deps: d, cfg: PodsConfigFromEnv()}
+	c := &podRestartsCheck{cfg: PodsConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNamePodRestarts,
+		Run:  c.run,
+	})
 }
+
 func NewPodStatusCheck(d *probefw.Deps) probefw.Check {
-	return &podStatusCheck{Deps: d, cfg: PodsConfigFromEnv()}
+	c := &podStatusCheck{cfg: PodsConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNamePodStatus,
+		Run:  c.run,
+	})
 }
+
 func NewResourceQuotaCheck(d *probefw.Deps) probefw.Check {
-	return &resourceQuotaCheck{Deps: d, cfg: QuotaConfigFromEnv()}
+	c := &resourceQuotaCheck{cfg: QuotaConfigFromEnv()}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameResourceQuota,
+		Run:  c.run,
+	})
 }
 
 const defaultKubernetesDNSHost = "kubernetes.default.svc.cluster.local"
@@ -79,31 +98,32 @@ const defaultKubernetesDNSHost = "kubernetes.default.svc.cluster.local"
 // probeDNS ports dns-resolution-check: every configured hostname must
 // resolve. Per-check timeout comes from HEALTH_CHECK_TIMEOUT (the
 // checker pod's TIMEOUT_DURATION was 30s).
-func (p *dnsStatusCheck) Run(ctx context.Context) probefw.Result {
-	ctx, cancel := context.WithTimeout(ctx, p.Cfg.Timeouts.Check)
+func (p *dnsStatusCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	ctx, cancel := context.WithTimeout(ctx, d.Cfg.Timeouts.Check)
 	defer cancel()
 	hostnames := p.cfg.Hostnames
 	if !p.cfg.Explicit {
 		switch {
-		case p.Cfg.HTTPContent.AutoDetect:
-			target, detected := p.ObsTarget(ctx)
-			if (detected || p.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics) && target.DNSHost != "" {
+		case d.Cfg.HTTPContent.AutoDetect:
+			target, detected := d.ObsTarget(ctx)
+			if (detected || d.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics) && target.DNSHost != "" {
 				hostnames = dedupDNSHosts(defaultKubernetesDNSHost, target.DNSHost)
 			}
-		case p.Cfg.HTTPContent.URLExplicit:
-			if host := nonIPHostname(p.Cfg.HTTPContent.URL); host != "" {
+		case d.Cfg.HTTPContent.URLExplicit:
+			if host := nonIPHostname(d.Cfg.HTTPContent.URL); host != "" {
 				hostnames = dedupDNSHosts(defaultKubernetesDNSHost, host)
-			} else if p.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics {
+			} else if d.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics {
 				hostnames = dedupDNSHosts(defaultKubernetesDNSHost,
 					promq.DefaultTargetForMode(promq.ObsBackendVictoriaMetrics).DNSHost)
 			}
-		case p.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics:
+		case d.Cfg.ObsBackendMode == promq.ObsBackendVictoriaMetrics:
 			hostnames = dedupDNSHosts(defaultKubernetesDNSHost,
 				promq.DefaultTargetForMode(promq.ObsBackendVictoriaMetrics).DNSHost)
 		}
 	}
 	for _, host := range hostnames {
-		if _, err := p.LookupHost(ctx, host); err != nil {
+		if _, err := d.LookupHost(ctx, host); err != nil {
 			return probefw.Result{Why: fmt.Sprintf("lookup %s: %v", host, err)}
 		}
 	}
@@ -149,21 +169,22 @@ const httpBodyReadCap = 1 << 20
 // a body containing the expected string (live check: prometheus
 // /-/healthy answers "Prometheus Server is Healthy.", expected
 // substring "Healthy", or VictoriaMetrics /health answers "OK").
-func (p *httpContentCheck) Run(ctx context.Context) probefw.Result {
-	ctx, cancel := context.WithTimeout(ctx, p.Cfg.Timeouts.Check)
+func runHTTPContentCheck(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	ctx, cancel := context.WithTimeout(ctx, d.Cfg.Timeouts.Check)
 	defer cancel()
-	targetURL := p.Cfg.HTTPContent.URL
-	expected := p.Cfg.HTTPContent.Expected
-	if p.Cfg.HTTPContent.AutoDetect && !p.Cfg.HTTPContent.URLExplicit {
-		target, _ := p.ObsTarget(ctx)
+	targetURL := d.Cfg.HTTPContent.URL
+	expected := d.Cfg.HTTPContent.Expected
+	if d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit {
+		target, _ := d.ObsTarget(ctx)
 		if target.HealthURL != "" {
 			targetURL = target.HealthURL
 		}
-		if !p.Cfg.HTTPContent.ExpectedExplicit && target.ExpectedBody != "" {
+		if !d.Cfg.HTTPContent.ExpectedExplicit && target.ExpectedBody != "" {
 			expected = target.ExpectedBody
 		}
 	}
-	res, err := httpx.Get(ctx, p.HTTPClient, targetURL, 0, func(resp *http.Response) (probefw.Result, error) {
+	res, err := httpx.Get(ctx, d.HTTPClient, targetURL, 0, func(resp *http.Response) (probefw.Result, error) {
 		if resp.StatusCode != http.StatusOK {
 			return probefw.Result{Why: fmt.Sprintf("GET %s: status %d, want 200",
 				targetURL, resp.StatusCode)}, nil
@@ -200,13 +221,13 @@ func (p *httpContentCheck) Run(ctx context.Context) probefw.Result {
 // the threshold weeks ago and has been stable since must not hold the
 // check red forever — RestartCount is monotonic, so the raw count
 // alone can never recover.
-func (p *podRestartsCheck) Run(ctx context.Context) probefw.Result {
-	pods, err := p.PodsIn(ctx, p.cfg.Namespace)
+func (p *podRestartsCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.PodsIn(ctx, p.cfg.Namespace)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods in %s: %w",
 			p.cfg.Namespace, err)}
 	}
-	now := p.Now()
+	now := sc.Now
 	var offenders []string
 	for i := range pods {
 		pod := pods[i]
@@ -253,8 +274,8 @@ func restartRecentlyActive(s corev1.ContainerStatus, now time.Time) bool {
 // SKIP_DURATION are ignored (fresh pods legitimately sit Pending while
 // images pull); any older pod whose Phase is not Running or Succeeded
 // is a FAIL (Failed/Unknown/stuck Pending).
-func (p *podStatusCheck) Run(ctx context.Context) probefw.Result {
-	pods, err := p.PodsIn(ctx, p.cfg.Namespace)
+func (p *podStatusCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.PodsIn(ctx, p.cfg.Namespace)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods in %s: %w",
 			p.cfg.Namespace, err)}
@@ -262,7 +283,7 @@ func (p *podStatusCheck) Run(ctx context.Context) probefw.Result {
 	var bad []string
 	for i := range pods {
 		pod := pods[i]
-		if age, ok := k8sevents.AgeSince(pod.CreationTimestamp.Time, p.Now()); !ok || age < p.cfg.SkipDuration {
+		if age, ok := k8sevents.AgeSince(pod.CreationTimestamp.Time, sc.Now); !ok || age < p.cfg.SkipDuration {
 			continue // too young — still allowed to be Pending
 		}
 		if pod.Status.Phase != corev1.PodRunning &&
@@ -278,8 +299,8 @@ func (p *podStatusCheck) Run(ctx context.Context) probefw.Result {
 // resource's used/hard ratio exceeds the threshold (live check:
 // THRESHOLD=0.9 — strictly greater, so exactly-at-threshold passes).
 // A resource absent from Status.Used counts as 0.
-func (p *resourceQuotaCheck) Run(ctx context.Context) probefw.Result {
-	quotas, err := p.AllResourceQuotas(ctx)
+func (p *resourceQuotaCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	quotas, err := sc.Deps.AllResourceQuotas(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list resourcequotas: %w", err)}
 	}
@@ -301,6 +322,7 @@ func (p *resourceQuotaCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 	}
+	slices.Sort(over)
 	return probefw.WhyFold(probefw.Section("quota used/hard>%.2g: %s",
 		over, p.cfg.Threshold))
 }

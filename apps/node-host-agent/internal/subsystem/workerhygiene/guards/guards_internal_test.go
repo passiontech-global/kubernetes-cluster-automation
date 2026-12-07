@@ -137,17 +137,25 @@ func TestOwnedByStatefulSet(t *testing.T) {
 	if !wdeps.OwnedByStatefulSet(p) {
 		t.Fatal("StatefulSet owner must be true")
 	}
-	// DaemonSets (node-local agents) and database-operator owner kinds
-	// count too — CNPG Cluster, Dragonfly, Scylla, Percona
-	// PGv2/PSMDB/PXC pods are never the preferred eviction tier.
+	// Database-operator owner kinds count as stateful — CNPG Cluster,
+	// Dragonfly, Scylla, Percona PGv2/PSMDB/PXC pods are never the
+	// preferred eviction tier. DaemonSet is separated into OwnedByDaemonSet
+	// so AllowStatefulOwner never makes DaemonSets evictable.
 	for _, kind := range []string{
-		"DaemonSet", "Cluster", "Dragonfly", "ScyllaCluster", "ScyllaDBDatacenter",
+		"Cluster", "Dragonfly", "ScyllaCluster", "ScyllaDBDatacenter",
 		"PerconaServerMongoDB", "PerconaXtraDBCluster", "PerconaPGCluster",
 	} {
 		q := &corev1.Pod{OwnerReferences: []metav1.OwnerReference{{Kind: kind}}}
 		if !wdeps.OwnedByStatefulSet(q) {
 			t.Fatalf("owner kind %s must be true", kind)
 		}
+	}
+	ds := &corev1.Pod{OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet"}}}
+	if wdeps.OwnedByStatefulSet(ds) {
+		t.Fatal("DaemonSet must not be classified as OwnedByStatefulSet")
+	}
+	if !wdeps.OwnedByDaemonSet(ds) || !wdeps.IsEvictProtectedPod(ds) {
+		t.Fatal("DaemonSet must be classified as OwnedByDaemonSet and IsEvictProtectedPod")
 	}
 }
 
@@ -179,11 +187,18 @@ func TestCarriesDBQuorumLabel(t *testing.T) {
 }
 
 func psiPod(name, ns, uid, qos string) corev1.Pod {
+	isCtrl := true
 	return corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: ns,
 			UID:       types.UID(uid),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       name + "-rs",
+				Controller: &isCtrl,
+			}},
 		},
 		Status: corev1.PodStatus{QOSClass: corev1.PodQOSClass(qos)},
 	}
@@ -279,6 +294,32 @@ func TestHighestRSSPodTiersAndRails(t *testing.T) {
 	victim, _ = highestRSSPod(d3, []corev1.Pod{loose}, []int{31})
 	if victim != nil {
 		t.Fatal("unowned db-quorum pod must never be a victim")
+	}
+
+	// DaemonSet, static mirror, and ownerless pods are unconditionally
+	// rejected by evictablePodOnNode (H-04).
+	isCtrl := true
+	dsPod := psiPod("ds-agent", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
+	dsPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds", Controller: &isCtrl,
+	}}
+	if evictablePodOnNode(&dsPod) {
+		t.Fatal("DaemonSet pod must never be evictable")
+	}
+	if victim, _ = highestRSSPod(d3, []corev1.Pod{dsPod}, []int{31}); victim != nil {
+		t.Fatal("DaemonSet pod must never be picked as PSI victim")
+	}
+
+	mirrorPod := psiPod("static-mirror", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
+	mirrorPod.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "hash"}
+	if evictablePodOnNode(&mirrorPod) {
+		t.Fatal("mirror pod must never be evictable")
+	}
+
+	ownerlessPod := psiPod("bare", "app", wdepstest.UIDA, string(corev1.PodQOSBurstable))
+	ownerlessPod.OwnerReferences = nil
+	if evictablePodOnNode(&ownerlessPod) {
+		t.Fatal("ownerless pod must never be evictable by psi-memory-thrash")
 	}
 
 	// No pids → no victim.
@@ -578,6 +619,100 @@ func TestGcCalicoOrphanVethsDeletesViaLinkDel(t *testing.T) {
 	gcCalicoOrphanVeths(d, ctx, nil)
 	if _, err := os.Stat(gone); !os.IsNotExist(err) {
 		t.Fatal("marker for vanished iface must be pruned")
+	}
+}
+
+func TestGcCalicoOrphanVethsCapsPerCycleAndSkipsLiveRoutesOrNetnsPeers(t *testing.T) {
+	d, f := gDeps(t)
+	ctx := context.Background()
+	writeIface := func(name, carrier string, ifindex int) {
+		t.Helper()
+		dir := filepath.Join(d.Cfg.SysClassNet, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "carrier"), []byte(carrier+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ifindex"), []byte(strconv.Itoa(ifindex)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed 12 true orphans plus one referenced by IPv4 route, one by IPv6 route,
+	// and one by a live pod netns peer iflink (ordered before caliorph* so the
+	// cycle evaluates them before reaching the 10-delete cap).
+	for i := range 12 {
+		suf := string(rune('a' + i))
+		writeIface("caliorph"+suf, "0", 100+i)
+	}
+	writeIface("cali0v4ref", "0", 201)
+	writeIface("cali1v6ref", "0", 202)
+	writeIface("cali2peerref", "0", 203)
+
+	// Host route files under pid 1.
+	routeDir := filepath.Join(d.Cfg.ProcRoot, "1", "net")
+	if err := os.MkdirAll(routeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(routeDir, "route"),
+		[]byte("Iface\tDestination\tGateway\ncali0v4ref\t0A000001\t00000000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(routeDir, "ipv6_route"),
+		[]byte("fd000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000001 cali1v6ref\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pod netns pid 4242 whose eth0 iflink matches cali2peerref (ifindex 203).
+	if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "1", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.Cfg.ProcRoot, "1", "ns", "net"), []byte("host-ns"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	podNetDir := filepath.Join(d.Cfg.ProcRoot, "4242", "root", "sys", "class", "net", "eth0")
+	if err := os.MkdirAll(podNetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(d.Cfg.ProcRoot, "4242", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.Cfg.ProcRoot, "4242", "ns", "net"), []byte("pod-ns"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(podNetDir, "iflink"), []byte("203\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var deleted []string
+	d.Cfg.Seams.Host.LinkDelFn = func(name string) error {
+		deleted = append(deleted, name)
+		return os.RemoveAll(filepath.Join(d.Cfg.SysClassNet, name))
+	}
+
+	gcCalicoOrphanVeths(d, ctx, nil)
+	if len(deleted) != 0 {
+		t.Fatalf("expected 0 deletes on first pass, got %v", deleted)
+	}
+	f.Now = f.Now.Add(time.Hour)
+	gcCalicoOrphanVeths(d, ctx, nil)
+	if len(deleted) != calicoVethMaxReapPerCycle {
+		t.Fatalf("expected deletion cap %d per cycle, got %d (%v)", calicoVethMaxReapPerCycle, len(deleted), deleted)
+	}
+	for _, ref := range []string{"cali0v4ref", "cali1v6ref", "cali2peerref"} {
+		for _, got := range deleted {
+			if got == ref {
+				t.Fatalf("referenced veth %s must not be deleted", ref)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(d.Cfg.WatchdogStateDir, "veth-seen-"+ref)); !os.IsNotExist(err) {
+			t.Fatalf("referenced veth %s must clear stale confirm marker", ref)
+		}
+	}
+	// Next cycle drains the remaining 2 orphans without touching the 3 referenced ones.
+	deleted = nil
+	gcCalicoOrphanVeths(d, ctx, nil)
+	if len(deleted) != 2 {
+		t.Fatalf("expected remaining 2 orphans deleted next cycle, got %d (%v)", len(deleted), deleted)
 	}
 }
 

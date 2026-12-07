@@ -34,11 +34,12 @@ const (
 // /v1/endpoint entry needed to identify dead-netdev zombie pod
 // endpoints.
 type CiliumEndpoint struct {
-	ID            int64
-	TopState      string
-	State         string
-	InterfaceName string
-	IPs           []string
+	ID             int64
+	TopState       string
+	State          string
+	InterfaceName  string
+	IPs            []string
+	IdentityLabels []string
 }
 
 // ParseCiliumEndpoints decodes a Cilium agent GET /v1/endpoint JSON
@@ -55,7 +56,10 @@ func ParseCiliumEndpoints(body []byte) ([]CiliumEndpoint, error) {
 		ID     int64  `json:"id"`
 		State  string `json:"state"`
 		Status struct {
-			State      string `json:"state"`
+			State    string `json:"state"`
+			Identity struct {
+				Labels []string `json:"labels"`
+			} `json:"identity"`
 			Networking struct {
 				InterfaceName string `json:"interface-name"`
 				Addressing    []struct {
@@ -72,10 +76,11 @@ func ParseCiliumEndpoints(body []byte) ([]CiliumEndpoint, error) {
 	for i := range raw {
 		r := &raw[i]
 		ep := CiliumEndpoint{
-			ID:            r.ID,
-			TopState:      strings.TrimSpace(r.State),
-			State:         strings.TrimSpace(r.Status.State),
-			InterfaceName: strings.TrimSpace(r.Status.Networking.InterfaceName),
+			ID:             r.ID,
+			TopState:       strings.TrimSpace(r.State),
+			State:          strings.TrimSpace(r.Status.State),
+			InterfaceName:  strings.TrimSpace(r.Status.Networking.InterfaceName),
+			IdentityLabels: slices.Clone(r.Status.Identity.Labels),
 		}
 		for _, addr := range r.Status.Networking.Addressing {
 			if v4 := strings.TrimSpace(addr.IPv4); v4 != "" {

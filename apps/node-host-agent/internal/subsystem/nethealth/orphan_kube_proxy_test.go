@@ -2,6 +2,7 @@ package nethealth
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -114,13 +115,13 @@ func TestParseOrphanKubeProxyIPTablesAndNFTRealisticDumps(t *testing.T) {
 		if strings.Contains(joined, "NODELOCALDNS") {
 			sawFlushNLD = true
 		}
-		if len(argv) >= 5 && argv[3] == "-D" && argv[4] == "PREROUTING" && slices.Contains(argv, "KUBE-SERVICES") {
+		if len(argv) >= 7 && argv[5] == "-D" && argv[6] == "PREROUTING" && slices.Contains(argv, "KUBE-SERVICES") {
 			sawDelPreJump = true
 		}
-		if joined == "iptables -t nat -F KUBE-SERVICES" {
+		if joined == "iptables -w 5 -t nat -F KUBE-SERVICES" {
 			sawFlushKubeServices = true
 		}
-		if joined == "iptables -t nat -X KUBE-SERVICES" {
+		if joined == "iptables -w 5 -t nat -X KUBE-SERVICES" {
 			sawDelKubeServices = true
 		}
 	}
@@ -329,9 +330,9 @@ func TestOrphanKubeProxyOptInGatesBackupCleanupAndPerBootLimit(t *testing.T) {
 		if !slices.Equal(*linkDels, []string{"kube-ipvs0"}) {
 			t.Fatalf("linkDels = %v, want [kube-ipvs0]", *linkDels)
 		}
-		if !e.host.Ran("iptables -t nat -D PREROUTING") ||
-			!e.host.Ran("iptables -t nat -F KUBE-SERVICES") ||
-			!e.host.Ran("iptables -t nat -X KUBE-SERVICES") ||
+		if !e.host.Ran("iptables -w 5 -t nat -D PREROUTING") ||
+			!e.host.Ran("iptables -w 5 -t nat -F KUBE-SERVICES") ||
+			!e.host.Ran("iptables -w 5 -t nat -X KUBE-SERVICES") ||
 			!e.host.Ran("nft delete table ip kube-proxy") ||
 			!e.host.Ran("nft delete table ip6 kube-proxy") {
 			t.Fatalf("missing surgical cleanup commands: %v", e.host.Cmds())
@@ -360,6 +361,22 @@ func TestOrphanKubeProxyOptInGatesBackupCleanupAndPerBootLimit(t *testing.T) {
 		e.n.checkOrphanKubeProxy(context.Background())
 		if !slices.Equal(*linkDels, []string{"kube-ipvs0"}) {
 			t.Fatalf("expected new boot to permit 1 attempt, got linkDels=%v", *linkDels)
+		}
+
+		// M-06: Transient xtables.lock contention (exit status 4) must NOT stamp the
+		// per-boot marker so cleanup retries on the next cycle instead of waiting for reboot.
+		testutil.WriteFile(t, filepath.Join(e.n.cfg.procRoot, "sys", "kernel", "random", "boot_id"), "boot-3\n")
+		*linkDels = nil
+		e.host.FailOn("iptables -w 5 -t nat -D PREROUTING", errors.New("exit status 4: xtables lock"))
+		e.n.checkOrphanKubeProxy(context.Background())
+		if got, _ := os.ReadFile(e.n.bootMarkerPath()); strings.TrimSpace(string(got)) == "boot-3" {
+			t.Fatalf("boot marker stamped for boot-3 despite xtables.lock contention")
+		}
+		e.host.Clear("iptables -w 5 -t nat -D PREROUTING")
+		*linkDels = nil
+		e.n.checkOrphanKubeProxy(context.Background())
+		if !slices.Equal(*linkDels, []string{"kube-ipvs0"}) {
+			t.Fatalf("expected retry after xtables.lock contention cleared, got linkDels=%v", *linkDels)
 		}
 	})
 }

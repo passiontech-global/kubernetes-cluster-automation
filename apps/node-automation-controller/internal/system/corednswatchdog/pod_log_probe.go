@@ -28,14 +28,17 @@ var corednsLogRE = regexp.MustCompile(
 var corednsLoopRE = regexp.MustCompile(`plugin/loop:\s*Loop\b`)
 
 // logHit returns the first last-10m log line matching the informer
-// death signature ("" = clean/unreadable). Bounded to 8s / 256KiB.
-// A stream/read failure is inconclusive, not clean — logged so a
-// broken pod-log path (RBAC, API flap) cannot silently disable
-// layer 1 while layers 2/3 keep reporting "fresh". Pins
-// Container: "coredns" (matching previousLogLoopHit) so pods with an
-// injected sidecar (exporter, mesh proxy) do not fail with HTTP 400
-// when the apiserver rejects an unspecified container.
+// death signature ("" = clean/unreadable).
 func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
+	hit, _ := w.logHitConclusive(ctx, pod)
+	return hit
+}
+
+// logHitConclusive returns the first last-10m log line matching the informer
+// death signature plus conclusive=true when the pod-log tail succeeded
+// (conclusive=false on stream/read errors so callers do not reset logStreak).
+// Bounded to 8s / 256KiB and pins Container: "coredns".
+func (w *coreDNSWatchdog) logHitConclusive(ctx context.Context, pod string) (string, bool) {
 	log := logf.FromContext(ctx)
 	var hit string
 	matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, w.cs,
@@ -56,7 +59,7 @@ func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 		})
 	if err != nil {
 		log.Info("log: cannot stream pod logs — layer 1 inconclusive", "pod", pod, "error", err)
-		return ""
+		return "", false
 	}
 	w.logScanMu.Lock()
 	prev := w.lastLogScanTS[pod]
@@ -68,12 +71,12 @@ func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 	}
 	w.logScanMu.Unlock()
 	if !matched {
-		return ""
+		return "", true
 	}
 	// When timestamps are present, ignore old lines already scanned in a
 	// previous sweep so a 600s overlapping tail cannot double-count one blip.
 	if !newest.IsZero() && !prev.IsZero() && !newest.After(prev) {
-		return ""
+		return "", true
 	}
 	if !newest.IsZero() && newest.After(prev) {
 		w.logScanMu.Lock()
@@ -85,7 +88,7 @@ func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 		}
 		w.logScanMu.Unlock()
 	}
-	return hit
+	return hit, true
 }
 
 // previousLogLoopHit inspects the previous terminated container's logs

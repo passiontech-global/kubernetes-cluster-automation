@@ -12,7 +12,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -23,22 +22,31 @@ import (
 
 // rabbitMQSuspendedCheck is the rabbitmq-suspended-listener suspended-listener healer.
 type rabbitMQSuspendedCheck struct {
-	*probefw.Deps
-
-	// rabbitmq-suspended-listener watchdog state (serial sweep — unguarded):
-	//   - rbSuspendedSince: "ns/pod/uid" → first sweep the pod
-	//     showed the suspended-listener signature (uid in the key
-	//     keeps a same-named replacement from inheriting the streak).
-	//   - rbHealed: "ns/pod" → last delete — the 30m heal cooldown.
-	rbSuspendedSince state.FirstSeenLedger
-	rbHealed         state.CooldownSet
-	emittedHeals     map[string][2]string
+	// rbHealed: "ns/pod" → last delete — the 30m heal cooldown.
+	rbHealed     state.CooldownSet
+	emittedHeals map[string][2]string
 }
 
-// newRabbitMQSuspendedCheck builds the rabbitmq-suspended-listener check — both ledgers
+// NewRabbitMQSuspendedCheck builds the rabbitmq-suspended-listener check — ledgers
 // arm lazily on first use.
 func NewRabbitMQSuspendedCheck(d *probefw.Deps) probefw.Check {
-	return &rabbitMQSuspendedCheck{Deps: d}
+	p := &rabbitMQSuspendedCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameRabbitMQSuspended,
+		WhyPrefix: fmt.Sprintf("rabbitmq pods running suspended >=%s: ", rabbitSuspendedMinAge),
+		JoinSep:   ", ",
+		Run:       p.run,
+	})
+}
+
+func newRabbitMQSuspendedCheckForTest(d *probefw.Deps) (*probefw.ManagedCheck, *rabbitMQSuspendedCheck) {
+	p := &rabbitMQSuspendedCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameRabbitMQSuspended,
+		WhyPrefix: fmt.Sprintf("rabbitmq pods running suspended >=%s: ", rabbitSuspendedMinAge),
+		JoinSep:   ", ",
+		Run:       p.run,
+	}), p
 }
 
 // rabbitmq-suspended-listener — rabbitmq-suspended-listener knobs.
@@ -98,12 +106,12 @@ func rabbitSuspended(pod *corev1.Pod) bool {
 // every OTHER replica is Ready — a peer that is itself suspended or
 // down means the delete could take the cluster below quorum, so the
 // heal stands down and the FAIL series keeps alerting instead.
-func (p *rabbitMQSuspendedCheck) rabbitQuorumSafe(ctx context.Context, pod *corev1.Pod) (bool, error) {
+func (p *rabbitMQSuspendedCheck) rabbitQuorumSafe(ctx context.Context, d *probefw.Deps, pod *corev1.Pod) (bool, error) {
 	owner := metav1.GetControllerOf(pod)
 	if owner == nil || owner.Kind != "StatefulSet" {
 		return false, nil // cannot verify peers — do not touch
 	}
-	stss, err := p.AllStatefulSets(ctx)
+	stss, err := d.AllStatefulSets(ctx)
 	if err != nil {
 		return false, fmt.Errorf("list statefulsets: %w", err)
 	}
@@ -124,7 +132,7 @@ func (p *rabbitMQSuspendedCheck) rabbitQuorumSafe(ctx context.Context, pod *core
 		return false, fmt.Errorf("statefulset selector %s/%s: %w",
 			pod.Namespace, owner.Name, err)
 	}
-	peers, err := p.PodsMatching(ctx, pod.Namespace, sel.String())
+	peers, err := d.PodsMatching(ctx, pod.Namespace, sel.String())
 	if err != nil {
 		return false, fmt.Errorf("list peer pods of %s/%s: %w",
 			pod.Namespace, owner.Name, err)
@@ -171,16 +179,16 @@ func (p *rabbitMQSuspendedCheck) rabbitQuorumSafe(ctx context.Context, pod *core
 // >=10m AND all other replicas Ready (quorum survives) → delete the
 // pod so the StatefulSet controller brings up a clean replica; the
 // rabbitMQSuspendedHealsTotal counter records each heal.
-func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *rabbitMQSuspendedCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d, log, now := sc.Deps, sc.Log, sc.Now
+	firstSeen := sc.Check.FirstSeen()
 
 	// rbHealed keys "ns/pod" — a deleted pod's name can never
 	// suppress again once its window passed, so bound the map once
 	// per sweep at the heal cooldown.
 	p.rbHealed.PruneExpired(now, rabbitHealCooldown)
 
-	pods, err := p.PodsMatching(ctx, metav1.NamespaceAll, rabbitComponentLabel)
+	pods, err := d.PodsMatching(ctx, metav1.NamespaceAll, rabbitComponentLabel)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list rabbitmq pods: %w", err)}
 	}
@@ -197,7 +205,6 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	live := map[string]bool{} // "ns/pod/uid" suspended signatures this sweep
-	var rep probefw.SweepReport
 	var due []corev1.Pod
 	for i := range pods {
 		pod := pods[i]
@@ -212,9 +219,9 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		// next sweep.
 		if !rabbitSuspended(pod) {
 			if err := heal.ClearPersistedFirstSeen(ctx, log,
-				&p.rbSuspendedSince, pod,
+				firstSeen, pod,
 				kube.AnnoFirstSeenRabbitSuspended, key,
-				heal.PodMergePatcher(p.CS, pod,
+				heal.PodMergePatcher(d.CS, pod,
 					CheckNameRabbitMQSuspended, "clear-rabbitmq-suspended-first-seen", now)); err != nil {
 				log.Info("WARN: suspended-listener first-seen clear failed",
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
@@ -222,15 +229,15 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		live[key] = true
-		if heal.FirstSeenPersisted(ctx, log, &p.rbSuspendedSince, pod,
+		if heal.FirstSeenPersisted(ctx, log, firstSeen, pod,
 			kube.AnnoFirstSeenRabbitSuspended, key,
-			rabbitSuspendedMinAge, now, heal.PodMergePatcher(p.CS, pod,
+			rabbitSuspendedMinAge, now, heal.PodMergePatcher(d.CS, pod,
 				CheckNameRabbitMQSuspended, "stamp-rabbitmq-suspended-first-seen", now)) {
-			rep.Find(pod.Namespace + "/" + pod.Name)
+			sc.Report.Find(pod.Namespace + "/" + pod.Name)
 			due = append(due, *pod)
 		}
 	}
-	p.rbSuspendedSince.Prune(func(k string) bool { return live[k] })
+	firstSeen.Prune(func(k string) bool { return live[k] })
 
 	// Per-pod heal preamble — the quorum-safety read first, then
 	// cooldown + maintenance mutex via HealAllowed like every
@@ -247,9 +254,9 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		// break the cluster must never consume the heal budget or
 		// the Deps-wide maintenance-mutex verdict slot, so the
 		// quorum guard runs before HealAllowed (heal-budget).
-		safe, err := p.rabbitQuorumSafe(ctx, pod)
+		safe, err := p.rabbitQuorumSafe(ctx, d, pod)
 		if err != nil {
-			p.IncError(ctx)
+			d.IncError(ctx)
 			log.Info("WARN: quorum check failed — heal deferred",
 				"pod", key, "error", err)
 			continue
@@ -259,17 +266,17 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 				"pod", key)
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.rbHealed, Key: key, Cooldown: rabbitHealCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.rbHealed, Key: key, Cooldown: rabbitHealCooldown, Now: now})
 		if unverifiable {
-			p.IncError(ctx)
+			d.IncError(ctx)
 			continue
 		}
 		if !proceed {
 			continue
 		}
-		didDelete, err := heal.DeletePod(ctx, p.CS, &p.rbHealed, key, pod, now)
+		didDelete, err := heal.DeletePod(ctx, d.CS, &p.rbHealed, key, pod, now)
 		if err != nil {
-			p.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "suspended rabbitmq pod delete failed", "pod", key)
 			continue
 		}
@@ -282,9 +289,10 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 			// iteration's HealAllowed grant bought no heal — hand it
 			// back (each loop iteration is its own gate call, so the
 			// refund is per-iteration, not per-pass).
-			p.RefundGrant(ctx, now)
+			d.RefundGrant(ctx, now)
 			continue
 		}
+		d.Census.MarkPodDeleted(pod.UID)
 		rabbitMQSuspendedHealsTotal.
 			WithLabelValues(pod.Namespace, pod.Name).Inc()
 		if p.emittedHeals == nil {
@@ -295,7 +303,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 			"pod", key)
 	}
 
-	return rep.Verdict(fmt.Sprintf(
+	return sc.Report.Verdict(fmt.Sprintf(
 		"rabbitmq pods running suspended >=%s: ",
 		rabbitSuspendedMinAge), ", ")
 }

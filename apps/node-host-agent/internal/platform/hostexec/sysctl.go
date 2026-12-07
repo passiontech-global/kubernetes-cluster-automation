@@ -94,10 +94,11 @@ func (w SysctlWriter) Write(ctx context.Context, targetPath, value string) error
 		if err == nil || !mapped || !isSysctlFallbackErr(err) {
 			return err
 		}
-		if ferr := w.writeViaPID1(ctx, hostTarget, proc1Path, value); ferr == nil {
+		ferr := w.writeViaPID1(ctx, hostTarget, proc1Path, value)
+		if ferr == nil {
 			return nil
 		}
-		return err
+		return fmt.Errorf("direct: %w; fallback: %w", err, ferr)
 	}
 
 	return w.writeViaPID1(ctx, hostTarget, proc1Path, value)

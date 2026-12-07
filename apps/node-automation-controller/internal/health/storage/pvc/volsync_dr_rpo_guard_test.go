@@ -121,7 +121,7 @@ func TestVolSyncDRRPOGuardPresenceGate(t *testing.T) {
 				return true, nil, tc.err
 			})
 			p := probetest.NewDeps(cs, dyn)
-			chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
+			chk := NewVolSyncDRRPOGuardCheck(p)
 
 			res := probetest.Drive(t, t.Context(), p, chk)
 			if !res.Pass || res.Infra != nil {
@@ -196,7 +196,7 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 	dyn := volsyncTestFakeDyn(rsBreach, rdOK, rsPaused, rdFail)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
+	chk := NewVolSyncDRRPOGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -292,8 +292,12 @@ func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing
 
 		// >=30m (at base+20m -> 35m total) WITH active Running mover pod -> blocked!
 		activePod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "volsync-src-db-lock-abc"},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "volsync-src-db-lock-abc",
+				Labels:    map[string]string{"job-name": "volsync-src-db-lock"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), activePod, metav1.CreateOptions{})
 		probetest.FreezeNow(d, base.Add(20*time.Minute))
@@ -576,4 +580,105 @@ func TestVolSyncDRRPOGuardAutoUnlockGuardsCooldownBreaker403AndDryRun(t *testing
 			t.Fatalf("expected IncError delta=1 on 500 patch error, got %v", got)
 		}
 	})
+
+	t.Run("sibling prefix mover pod db-analytics does not block unlock for db (M7)", func(t *testing.T) {
+		volsyncDRIssueGauge.Reset()
+		rsDB := volsyncLockedSource("apps", "db", base.Add(-45*time.Minute), "repo already locked")
+		dyn := volsyncTestFakeDyn(rsDB)
+		var patched atomic.Int32
+		dyn.PrependReactor("patch", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+			patched.Add(1)
+			return false, nil, nil
+		})
+		siblingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "volsync-src-db-analytics-xyz",
+				Labels: map[string]string{
+					"job-name":                   "volsync-src-db-analytics",
+					"app.kubernetes.io/instance": "volsync-src-db-analytics",
+					"volsync.backube/source":     "db-analytics",
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := k8sfake.NewSimpleClientset(siblingPod)
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, base)
+		_ = probetest.Drive(t, t.Context(), d, NewVolSyncDRRPOGuardCheck(d))
+		if patched.Load() != 1 {
+			t.Fatalf("sibling db-analytics mover pod must not block db unlock, got %d patches", patched.Load())
+		}
+	})
+}
+
+func TestVolSyncDRRPOGuardSyncFailureMultiSweepPersistence(t *testing.T) {
+	t.Cleanup(func() { volsyncDRIssueGauge.Reset() })
+
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	lastOK := base.Add(-5 * time.Minute)
+	rsFail := volsyncTestCR(volsyncKindRepSource, "apps", "db-src", "0 * * * *", &lastOK, base.Add(-10*time.Hour), false)
+	// Synchronizing=False WITHOUT lastTransitionTime -> relies on FirstSeenLedger across sweeps.
+	_ = unstructured.SetNestedSlice(rsFail.Object, []any{
+		map[string]any{
+			"type":    "Synchronizing",
+			"status":  "False",
+			"reason":  "SyncFailed",
+			"message": "transient network error",
+		},
+	}, "status", "conditions")
+
+	rdFail := volsyncTestCR(volsyncKindRepDest, "dr", "db-dst", "0 * * * *", &lastOK, base.Add(-10*time.Hour), false)
+	_ = unstructured.SetNestedField(rdFail.Object, "Failed", "status", "latestMoverStatus", "result")
+
+	cs := k8sfake.NewSimpleClientset()
+	dyn := volsyncTestFakeDyn(rsFail, rdFail)
+	var failSrcList atomic.Bool
+	dyn.PrependReactor("list", "replicationsources", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failSrcList.Load() {
+			return true, nil, apierrors.NewInternalError(errors.New("apiserver timeout"))
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewVolSyncDRRPOGuardCheck(p)
+
+	// Sweep 1 (t=0): arms FirstSeenLedger, must not fire (<30m).
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("t=0 must not fire sync_failed yet, got %+v", res)
+	}
+
+	// Sweep 2 (t=15m): FirstSeenLedger key must survive sc.Finish(), still <30m -> Pass.
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("t=15m must not fire sync_failed yet, got %+v", res)
+	}
+
+	// Sweep 3 (t=20m): ReplicationSource list errors -> must preserve ReplicationSource/* FirstSeen key!
+	failSrcList.Store(true)
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
+	if res3.Infra == nil {
+		t.Fatalf("expected Infra error on ReplicationSource list failure, got %+v", res3)
+	}
+
+	// Sweep 4 (t=31m): ReplicationSource recovers -> >=30m elapsed, both sync_failed findings must fire!
+	failSrcList.Store(false)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, chk)
+	if res4.Pass || res4.Infra != nil {
+		t.Fatalf("expected clean FAIL at t=31m (>=30m), got %+v", res4)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volsync_dr_issue", map[string]string{
+		"namespace": "apps", "kind": volsyncKindRepSource, "name": "db-src", "reason": volsyncReasonSyncFailed,
+	}); !ok || v != 1 {
+		t.Fatalf("expected db-src sync_failed=1 after 31m persistence, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volsync_dr_issue", map[string]string{
+		"namespace": "dr", "kind": volsyncKindRepDest, "name": "db-dst", "reason": volsyncReasonSyncFailed,
+	}); !ok || v != 1 {
+		t.Fatalf("expected db-dst sync_failed=1 after 31m persistence, got (%v, %v)", v, ok)
+	}
 }

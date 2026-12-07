@@ -20,9 +20,15 @@ func (c *Collector) collectXFSFragmentation(ch chan<- prometheus.Metric) {
 	if len(stats) == 0 {
 		return
 	}
+	seen := make(map[string]bool, len(stats))
 	for _, s := range stats {
-		ch <- prometheus.MustNewConstMetric(
+		mount := sanitizeMetricLabel(s.Mount)
+		if seen[mount] {
+			continue
+		}
+		seen[mount] = true
+		emitConstMetric(ch,
 			descXFSFragRatio, prometheus.GaugeValue, s.TinyExtentRatio,
-			c.cfg.NodeName, s.Mount)
+			c.cfg.NodeName, mount)
 	}
 }

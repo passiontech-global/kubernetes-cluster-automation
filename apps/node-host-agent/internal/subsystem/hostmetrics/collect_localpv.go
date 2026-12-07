@@ -123,9 +123,15 @@ func (c *Collector) cachedLocalPV() map[string]int64 {
 // (background-refreshed on scrape-time Collect, synchronous on
 // WriteTextfile).
 func (c *Collector) collectLocalPVUsage(ch chan<- prometheus.Metric, sc scrapeCtx) {
+	seen := make(map[string]bool, len(sc.localpv))
 	for pvc, b := range sc.localpv {
-		ch <- prometheus.MustNewConstMetric(descLocalPVDirBytes,
-			prometheus.GaugeValue, float64(b), c.cfg.NodeName, pvc)
+		label := sanitizeMetricLabel(pvc)
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		emitConstMetric(ch, descLocalPVDirBytes,
+			prometheus.GaugeValue, float64(b), c.cfg.NodeName, label)
 	}
 }
 

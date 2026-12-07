@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,10 +27,14 @@ import (
 const etcdPreMaintSnapInterval = time.Hour
 
 // etcdPremaintMinFreeRatio — snapshot creation requires this much
-// free on the backup filesystem when no previous premaint snapshot
-// pins a byte estimate (parity with the kine backup verifier's
-// >30%-free gate: a full disk must not make it worse).
+// free on the backup filesystem when both st.dbSize <= 0 and no previous
+// premaint snapshot pins a byte estimate (parity with the kine backup
+// verifier's >30%-free gate: a full disk must not make it worse).
 const etcdPremaintMinFreeRatio = 0.30
+
+// etcdPremaintMinFreeBytes floors the headroom requirement when dbSize > 0
+// so small test/fresh DBs still keep reasonable slack on the backup fs.
+const etcdPremaintMinFreeBytes = int64(64 << 20)
 
 // etcdPremaintKeep is the premaint-*.db retention bound under
 // EtcdBackupDir — the newest two cover the last two remediation
@@ -65,11 +70,12 @@ func premaintSnapshots(dir string) []string {
 // saved this window or a previous premaint snapshot that still
 // passes `snapshot status`). The budget spends on the ATTEMPT — a
 // failing save retries no more than once per window. A statfs
-// headroom gate (kine backup parity) refuses to write onto a nearly
-// full backup fs: free >= 1.1x the newest existing snapshot's size,
-// else the 30%-free ratio. After a successful save all but the
-// newest etcdPremaintKeep premaint snapshots are pruned.
-func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context) bool {
+// headroom gate refuses to write onto a nearly full backup fs: when
+// dbSize > 0, free >= max(dbSize*2, etcdPremaintMinFreeBytes); when
+// dbSize <= 0, falls back to 1.1x newest existing snapshot's size or
+// the 30%-free ratio. After a successful save all but the newest
+// etcdPremaintKeep premaint snapshots are pruned.
+func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context, dbSize int64) bool {
 	d := c.d
 	if err := os.MkdirAll(d.Cfg.EtcdBackupDir, 0o700); err != nil {
 		d.State.AppendLogWarn(fmt.Sprintf(
@@ -96,13 +102,21 @@ func (c *GuardCheck) savePreMaintSnapshot(ctx context.Context) bool {
 	}
 	prev := premaintSnapshots(d.Cfg.EtcdBackupDir)
 	var need int64
-	if len(prev) > 0 {
-		if fi, err := os.Stat(prev[0]); err == nil && fi.Size() > 0 {
-			need = fi.Size() + fi.Size()/10 // 1.1x
+	if dbSize > 0 {
+		if dbSize > math.MaxInt64/2 {
+			need = math.MaxInt64
+		} else {
+			need = max(dbSize*2, etcdPremaintMinFreeBytes)
 		}
-	}
-	if need == 0 {
-		need = int64(etcdPremaintMinFreeRatio * float64(totalB))
+	} else {
+		if len(prev) > 0 {
+			if fi, err := os.Stat(prev[0]); err == nil && fi.Size() > 0 {
+				need = fi.Size() + fi.Size()/10 // 1.1x
+			}
+		}
+		if need == 0 {
+			need = int64(etcdPremaintMinFreeRatio * float64(totalB))
+		}
 	}
 	if freeB < need {
 		d.State.AppendLogWarn(fmt.Sprintf(

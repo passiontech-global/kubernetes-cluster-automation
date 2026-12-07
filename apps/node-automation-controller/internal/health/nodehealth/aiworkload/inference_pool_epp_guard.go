@@ -28,20 +28,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -69,7 +66,7 @@ var (
 	infEPPPromQueries = []probefw.PromSweepQuery{
 		{
 			Name:     "ext_proc_errors",
-			Query:    `sum by (namespace, pod, pool, service) (rate(inference_pool_ext_proc_errors_total[5m])) > 0.1`,
+			Query:    `sum by (namespace, pod, pool, inference_pool, service) (rate(inference_pool_ext_proc_errors_total[5m])) > 0.1`,
 			Optional: true,
 		},
 	}
@@ -85,20 +82,21 @@ func init() {
 }
 
 type infEPPGuardCheck struct {
-	*probefw.Deps
-
-	healEnabled   bool
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	healEnabled bool
 }
 
 // NewInferencePoolEPPGuardCheck constructs the inference-pool-epp-guard check.
 func NewInferencePoolEPPGuardCheck(d *probefw.Deps) probefw.Check {
-	return &infEPPGuardCheck{
-		Deps:        d,
+	c := &infEPPGuardCheck{
 		healEnabled: envx.Gate(infEPPHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameInferencePoolEPPGuard,
+		Gauge:         infEPPDegradedGauge,
+		WhyPrefix:     "inference pool degraded: ",
+		EventCooldown: infEPPEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type infEPPFinding struct {
@@ -115,35 +113,39 @@ type infEPPHealCandidate struct {
 	pod       *corev1.Pod
 }
 
-func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, infEPPEventCooldown)
+func (c *infEPPGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	now := sc.Now
 
-	if r := c.RequireDyn("inference pool epp guard"); r != nil {
+	if r := d.RequireDyn("inference pool epp guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
-	pools, listBlocked := c.listPools(ctx, log, &rep)
+	pools, listBlocked := listInfEPPPools(ctx, sc)
 	if len(pools) == 0 {
 		if !listBlocked {
-			c.firstSeen.Prune(func(string) bool { return false })
+			sc.Check.FirstSeen().Prune(func(string) bool { return false })
 		}
-		return rep.Result(&c.emitted, infEPPDegradedGauge.DeleteLabelValues,
+		return sc.Report.Result(sc.Check.Emitted(), infEPPDegradedGauge.DeleteLabelValues,
 			"inference pool degraded: ", ", ")
 	}
 
-	pods, podsOK := c.listCorePods(ctx, log, &rep)
-	svcs, svcsOK := c.listCoreServices(ctx, log, &rep)
-	slicesList, slicesOK := c.listCoreEndpointSlices(ctx, log, &rep)
-	promSpikes := c.queryExtProcSpikes(ctx, log, &rep)
+	pods, podsOK := listInfEPPCorePods(ctx, sc)
+	svcs, svcsOK := listInfEPPCoreServices(ctx, sc)
+	slicesList, slicesOK := listInfEPPCoreEndpointSlices(ctx, sc)
+	promSpikes := queryInfEPPExtProcSpikes(ctx, sc)
 
 	svcIndex := infEPPIndexServices(svcs)
 	sliceIndex := infEPPIndexEndpointSlices(slicesList)
 	podsByNS := infEPPGroupPodsByNS(pods)
 
 	liveFirstSeen := map[string]bool{}
+	nsPoolCount := make(map[string]int, len(pools))
+	for i := range pools {
+		if pools[i].GetDeletionTimestamp() == nil {
+			nsPoolCount[pools[i].GetNamespace()]++
+		}
+	}
 	var findings []infEPPFinding
 	var healCandidates []infEPPHealCandidate
 
@@ -152,89 +154,89 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 		if pool.GetDeletionTimestamp() != nil {
 			continue
 		}
-		f, hc := c.evaluatePool(ctx, log, now, pool, podsByNS, svcIndex, sliceIndex,
-			promSpikes, podsOK && svcsOK && slicesOK, liveFirstSeen)
+		f, hc := evaluateInfEPPPool(ctx, sc, pool, nsPoolCount[pool.GetNamespace()] == 1,
+			podsByNS, svcIndex, sliceIndex, promSpikes, podsOK && svcsOK && slicesOK, liveFirstSeen)
 		findings = append(findings, f...)
 		healCandidates = append(healCandidates, hc...)
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] || listBlocked })
+	sc.Check.FirstSeen().Prune(func(k string) bool { return liveFirstSeen[k] || listBlocked })
 
 	deduped := infEPPDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.ns + "/" + f.pool + "/" + f.reason
-		rep.Emit(infEPPDegradedGauge, tk, []string{f.ns, f.pool, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		sc.Emit(tk, []string{f.ns, f.pool, f.reason}, f.detail)
+		emitInfEPPWarning(ctx, sc, f)
 	}
 
 	if c.healEnabled && len(healCandidates) > 0 {
-		c.evictOneWedgedEPP(ctx, log, now, healCandidates)
+		evictOneWedgedEPP(ctx, sc, now, healCandidates)
 	}
 
-	return rep.Result(&c.emitted, infEPPDegradedGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), infEPPDegradedGauge.DeleteLabelValues,
 		"inference pool degraded: ", ", ")
 }
 
-func (c *infEPPGuardCheck) listPools(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) ([]unstructured.Unstructured, bool) {
-	v1Items, _, v1Blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRInferencePoolV1, probefw.OptionalCRDOpts{
+func listInfEPPPools(ctx context.Context, sc *probefw.SweepContext) ([]unstructured.Unstructured, bool) {
+	v1Items, _, v1Blocked := sc.Deps.ListOptionalCRD(ctx, sc.Log, k8smeta.GVRInferencePoolV1, probefw.OptionalCRDOpts{
 		Kind:   "InferencePool",
-		Rep:    rep,
-		Ledger: &c.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 	})
 	if len(v1Items) > 0 || v1Blocked {
 		return v1Items, v1Blocked
 	}
-	v1a2Items, _, v1a2Blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRInferencePoolV1Alpha2, probefw.OptionalCRDOpts{
+	v1a2Items, _, v1a2Blocked := sc.Deps.ListOptionalCRD(ctx, sc.Log, k8smeta.GVRInferencePoolV1Alpha2, probefw.OptionalCRDOpts{
 		Kind:   "InferencePool",
-		Rep:    rep,
-		Ledger: &c.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 	})
 	return v1a2Items, v1a2Blocked
 }
 
-func (c *infEPPGuardCheck) listCorePods(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) ([]corev1.Pod, bool) {
-	pods, err := c.AllPods(ctx)
+func listInfEPPCorePods(ctx context.Context, sc *probefw.SweepContext) ([]corev1.Pod, bool) {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err == nil {
 		return pods, true
 	}
 	if apierrors.IsForbidden(err) {
-		log.V(1).Info("Pod list skipped (403) in inference-pool-epp-guard", "error", err)
+		sc.Log.V(1).Info("Pod list skipped (403) in inference-pool-epp-guard", "error", err)
 	} else {
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
 	}
-	rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+	sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 		return len(lv) >= 3 && (lv[2] == infEPPReasonPodUnhealthy || lv[2] == infEPPReasonExtProcErrors)
 	})
 	return nil, false
 }
 
-func (c *infEPPGuardCheck) listCoreServices(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) ([]corev1.Service, bool) {
-	svcs, err := c.AllServices(ctx)
+func listInfEPPCoreServices(ctx context.Context, sc *probefw.SweepContext) ([]corev1.Service, bool) {
+	svcs, err := sc.Deps.AllServices(ctx)
 	if err == nil {
 		return svcs, true
 	}
 	if apierrors.IsForbidden(err) {
-		log.V(1).Info("Service list skipped (403) in inference-pool-epp-guard", "error", err)
+		sc.Log.V(1).Info("Service list skipped (403) in inference-pool-epp-guard", "error", err)
 	} else {
-		rep.InfraErr(fmt.Errorf("list services: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list services: %w", err))
 	}
-	rep.CarryLedgerWhere(&c.emitted, "service list error", func(_ string, lv []string) bool {
+	sc.CarryLedgerWhere("service list error", func(_ string, lv []string) bool {
 		return len(lv) >= 3 && (lv[2] == infEPPReasonZeroEndpoints || lv[2] == infEPPReasonPodUnhealthy)
 	})
 	return nil, false
 }
 
-func (c *infEPPGuardCheck) listCoreEndpointSlices(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) ([]discoveryv1.EndpointSlice, bool) {
-	slicesList, err := c.AllEndpointSlices(ctx)
+func listInfEPPCoreEndpointSlices(ctx context.Context, sc *probefw.SweepContext) ([]discoveryv1.EndpointSlice, bool) {
+	slicesList, err := sc.Deps.AllEndpointSlices(ctx)
 	if err == nil {
 		return slicesList, true
 	}
 	if apierrors.IsForbidden(err) {
-		log.V(1).Info("EndpointSlice list skipped (403) in inference-pool-epp-guard", "error", err)
+		sc.Log.V(1).Info("EndpointSlice list skipped (403) in inference-pool-epp-guard", "error", err)
 	} else {
-		rep.InfraErr(fmt.Errorf("list endpointslices: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list endpointslices: %w", err))
 	}
-	rep.CarryLedgerWhere(&c.emitted, "endpointslice list error", func(_ string, lv []string) bool {
+	sc.CarryLedgerWhere("endpointslice list error", func(_ string, lv []string) bool {
 		return len(lv) >= 3 && lv[2] == infEPPReasonZeroEndpoints
 	})
 	return nil, false
@@ -248,18 +250,18 @@ type infEPPSpike struct {
 	value float64
 }
 
-func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) []infEPPSpike {
+func queryInfEPPExtProcSpikes(ctx context.Context, sc *probefw.SweepContext) []infEPPSpike {
 	carryExtProc := func(why string) {
-		rep.CarryLedgerWhere(&c.emitted, why, func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere(why, func(_ string, lv []string) bool {
 			return len(lv) >= 3 && lv[2] == infEPPReasonExtProcErrors
 		})
 	}
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: infEPPPromQueries,
 	})
 	if promRes.Skipped() {
 		if promRes.CircuitOpen && promRes.Err != nil {
-			rep.InfraErr(promRes.Err)
+			sc.Report.InfraErr(promRes.Err)
 		}
 		carryExtProc("prometheus ext_proc_errors skipped")
 		return nil
@@ -267,7 +269,7 @@ func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context, log logr.Logg
 	res, ok := promRes.ByName("ext_proc_errors")
 	if !ok || res.Err != nil {
 		if res.Err != nil {
-			log.V(1).Info("WARN: inference-pool ext_proc_errors PromQL query failed", "error", res.Err)
+			sc.Log.V(1).Info("WARN: inference-pool ext_proc_errors PromQL query failed", "error", res.Err)
 		}
 		carryExtProc("prometheus ext_proc_errors unavailable")
 		return nil
@@ -291,11 +293,11 @@ func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context, log logr.Logg
 	return out
 }
 
-func (c *infEPPGuardCheck) evaluatePool(
+func evaluateInfEPPPool(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pool *unstructured.Unstructured,
+	singlePoolInNS bool,
 	podsByNS map[string][]*corev1.Pod,
 	svcIndex map[string]*corev1.Service,
 	sliceIndex map[string][]*discoveryv1.EndpointSlice,
@@ -303,6 +305,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 	coreReady bool,
 	liveFirstSeen map[string]bool,
 ) ([]infEPPFinding, []infEPPHealCandidate) {
+	now := sc.Now
 	ns, name := pool.GetNamespace(), pool.GetName()
 	apiVersion := cmp.Or(pool.GetAPIVersion(), k8smeta.GVRInferencePoolV1.GroupVersion().String())
 	targetKey := ns + "/" + name
@@ -326,7 +329,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 			since = pool.GetCreationTimestamp().Time
 		}
 		fsKey := "cond/" + targetKey + "/" + spec.condType
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, infEPPCondMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, infEPPCondMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		findings = append(findings, infEPPFinding{
@@ -401,7 +404,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 
 	if backendHealthy {
 		for _, sp := range spikes {
-			if infEPPSpikeMatches(sp, ns, name, eppNS, eppSvcName, eppPodNames) {
+			if infEPPSpikeMatches(sp, ns, name, eppNS, eppSvcName, eppPodNames, singlePoolInNS) {
 				findings = append(findings, infEPPFinding{
 					apiVersion: apiVersion,
 					ns:         ns,
@@ -417,14 +420,17 @@ func (c *infEPPGuardCheck) evaluatePool(
 	}
 
 	if len(findings) == 0 {
-		c.RecordTargetHealthy(ctx, CheckNameInferencePoolEPPGuard, targetKey)
+		sc.Deps.RecordTargetHealthy(ctx, CheckNameInferencePoolEPPGuard, targetKey)
 	}
 	return findings, candidates
 }
 
-func (c *infEPPGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f infEPPFinding) {
+func emitInfEPPWarning(ctx context.Context, sc *probefw.SweepContext, f infEPPFinding) {
+	if sc.Events == nil {
+		return
+	}
 	cdKey := "infepp." + f.ns + "." + f.pool + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, infEPPEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -435,13 +441,13 @@ func (c *infEPPGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now
 		},
 		Reason:            infEPPEventReason,
 		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameInferencePoolEPPGuard),
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameInferencePoolEPPGuard),
 	})
 }
 
-func (c *infEPPGuardCheck) evictOneWedgedEPP(
+func evictOneWedgedEPP(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	now time.Time,
 	candidates []infEPPHealCandidate,
 ) {
@@ -461,13 +467,13 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 			continue
 		}
 
-		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		outcome := sc.Deps.EvictPodHeal(ctx, sc.Log, probefw.PodEvictOpts{
 			Check:            CheckNameInferencePoolEPPGuard,
 			TargetKey:        cand.targetKey,
 			Pod:              pod,
 			Cooldown:         infEPPHealCooldown,
 			Now:              now,
-			AllowUnowned:     true,
+			AllowUnowned:     false,
 			UseTargetBreaker: true,
 		})
 		switch outcome {
@@ -649,7 +655,7 @@ func infEPPCountReadyEndpoints(slicesList []*discoveryv1.EndpointSlice) int {
 	return ready
 }
 
-func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName string, eppPods map[string]bool) bool {
+func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName string, eppPods map[string]bool, singlePoolInNS bool) bool {
 	if sp.ns != "" && sp.ns != poolNS && sp.ns != eppNS {
 		return false
 	}
@@ -662,7 +668,7 @@ func infEPPSpikeMatches(sp infEPPSpike, poolNS, poolName, eppNS, eppSvcName stri
 	if sp.pod != "" && eppPods[sp.pod] {
 		return true
 	}
-	return sp.pool == "" && sp.svc == "" && sp.pod == ""
+	return sp.pool == "" && sp.svc == "" && sp.pod == "" && sp.ns != "" && singlePoolInNS
 }
 
 func infEPPDedupAndSort(findings []infEPPFinding) []infEPPFinding {

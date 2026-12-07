@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -141,7 +142,7 @@ var legacyGVRReplacedBy = map[schema.GroupVersionResource]schema.GroupVersionRes
 
 func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 	log logr.Logger, op operatorTarget, now time.Time,
-	rep *probefw.SweepReport) opScan {
+	rep *probefw.SweepReport, firstSeen *state.FirstSeenLedger) opScan {
 
 	scan := opScan{
 		live:          map[string]bool{},
@@ -215,7 +216,7 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 			// itself as a durable annotation (wider of ledger
 			// vs annotation).
 			if heal.FirstSeenPersisted(ctx, log,
-				&p.opFirstSeen, o,
+				firstSeen, o,
 				kube.AnnoFirstSeenOperatorWorkqueue, key,
 				op.stuckMinAge, now,
 				p.opCRPatch(res.gvr, o)) {
@@ -291,9 +292,9 @@ func (p *operatorWorkqueueCheck) isPausedCAPIResource(
 // reason.
 func (p *operatorWorkqueueCheck) settleOperatorWindows(ctx context.Context,
 	log logr.Logger, op operatorTarget, scan *opScan,
-	rep *probefw.SweepReport) {
+	rep *probefw.SweepReport, firstSeen *state.FirstSeenLedger) {
 
-	p.opFirstSeen.Prune(func(k string) bool {
+	firstSeen.Prune(func(k string) bool {
 		return !strings.HasPrefix(k, op.name+"/") || scan.live[k]
 	})
 	// Resolution clears — objects healthy under EVERY watched
@@ -307,7 +308,7 @@ func (p *operatorWorkqueueCheck) settleOperatorWindows(ctx context.Context,
 			continue
 		}
 		if err := heal.ClearPersistedFirstSeen(ctx, log,
-			&p.opFirstSeen, ro.o,
+			firstSeen, ro.o,
 			kube.AnnoFirstSeenOperatorWorkqueue, k,
 			p.opCRPatch(ro.gvr, ro.o)); err != nil {
 			log.Info("WARN: persisted first-seen clear failed — "+

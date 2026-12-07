@@ -254,7 +254,7 @@ func healthyCanaryNames(nodes []corev1.Node, limit int) []string {
 	}
 	var out []string
 	for i := range nodes {
-		if kube.IsControlPlane(&nodes[i]) || !kube.NodeReady(&nodes[i]) {
+		if kube.IsControlPlane(&nodes[i]) || kube.IsVirtualNode(&nodes[i]) || !kube.NodeReady(&nodes[i]) {
 			continue
 		}
 		out = append(out, nodes[i].Name)

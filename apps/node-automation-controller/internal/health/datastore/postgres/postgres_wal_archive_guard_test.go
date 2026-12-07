@@ -17,8 +17,10 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -258,16 +260,16 @@ func TestCNPGStuckPhaseLedgerPath(t *testing.T) {
 	cr := cnpgClusterHealth("db", "pg-wait",
 		"WaitingForInstancesToBecomeActive", -1, 3, 0)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		if v, ok := cnpgSeries(t, "db", "pg-wait", "stuck_phase"); ok {
 			t.Fatalf("stuck_phase flagged on first sight: %v", v)
 		}
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("phase held past the window must fail")
 	}
@@ -283,14 +285,14 @@ func TestCNPGUnderReplicatedFlags(t *testing.T) {
 	now := time.Now()
 	cr := cnpgClusterHealth("db", "pg-short", "Healthy", -1, 3, 1)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sight of the shortfall must arm, not fail: %+v", res)
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("ready<instances held past the window must fail")
 	}
@@ -309,11 +311,11 @@ func TestCNPGArchivingDisabledFlags(t *testing.T) {
 	testutil.CleanupMetric(t, cnpgClusterUnhealthyGauge, "db", "pg-main", "archiving_disabled")
 	cr := cnpgCluster("db", "pg-main", time.Hour)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(cr))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	now := time.Now()
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("ContinuousArchiving=False must fail: %+v", res)
 	}
@@ -322,7 +324,7 @@ func TestCNPGArchivingDisabledFlags(t *testing.T) {
 		t.Fatal("archiving_disabled flagged on first sight")
 	}
 	probetest.FreezeNow(p, now.Add(16*time.Minute))
-	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("ContinuousArchiving=False held past the window must fail: %+v", res)
 	}
@@ -359,10 +361,10 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 		30*time.Minute, 3, 1)
 	dyn := probetest.OpDyn(cr)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	probetest.FreezeNow(p, now)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck phase must fail first")
 	}
 	if _, ok := cnpgSeries(t, "db", "pg-heal", "stuck_phase"); !ok {
@@ -383,7 +385,7 @@ func TestCNPGRecoveryPrunesSeries(t *testing.T) {
 	}
 
 	probetest.FreezeNow(p, now.Add(31*time.Minute))
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		// under_replicated resolves too — the replica count caught up.
 		t.Fatalf("healed cluster must pass: %+v", res)
@@ -547,9 +549,7 @@ func TestPostgresWALScanCRConditionFamilies(t *testing.T) {
 				"type": "WalArchiveDraining", "status": "False",
 				"lastTransitionTime": stale}}}})
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(benign, known, everest))
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
-	var rep probefw.SweepReport
-	s := newWALGuardSweep(chk, logr.Discard(), base, &rep)
+	s := newWALGuardSweep(&postgresWALArchiveGuardCheck{Deps: p}, &probefw.SweepContext{Deps: p, Log: logr.Discard(), Now: base})
 	if _, err := s.scanCRConditions(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +743,7 @@ func TestPostgresXIDWraparoundRiskWarningCriticalAndRecovery(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
-	chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+	chk := NewPostgresWALArchiveGuardCheck(p)
 
 	// Sweep 1: 1.3e9 -> warning.
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -824,7 +824,7 @@ func TestPostgresIdleInTransactionLong(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
 	if res.Pass || !strings.Contains(res.Why, "idle_in_tx=4200s") {
 		t.Fatalf("expected idle-in-transaction failure, got %+v", res)
 	}
@@ -879,7 +879,7 @@ func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
 
-	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
 	if res.Pass {
 		t.Fatal("expected FAIL on inactive_slot + archiver_failing")
 	}
@@ -893,6 +893,121 @@ func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
 		map[string]string{"namespace": "db", "cluster": "orders-pg", "slot": "slot_a"}); !ok || v != float64(8<<30) {
 		t.Fatalf("expected inactive_slot_wal_bloat cluster=orders-pg, got v=%v ok=%v", v, ok)
 	}
+}
+
+func TestPostgresWALLogReasonsRecoverWithoutPromAndDropDeletedClusters(t *testing.T) {
+	t.Run("log-detected archiver_failing recovers when Prometheus is unconfigured", func(t *testing.T) {
+		postgresWALUnhealthyGauge.Reset()
+		var dirty atomic.Bool
+		dirty.Store(true)
+		cs := fake.NewSimpleClientset(pgPod("db", "orders-pg-1", "orders-pg"))
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			body := "INFO archive ok\n"
+			if dirty.Load() {
+				body = "ERR archive command failed\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = ""
+		p.Cfg.HTTPContent.AutoDetect = false
+		p.Cfg.HTTPContent.URLExplicit = false
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+
+		chk := NewPostgresWALArchiveGuardCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("log-detected archiver_failing must FAIL")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "orders-pg", "reason": "archiver_failing"}); !ok || v != 1 {
+			t.Fatalf("expected archiver_failing gauge=1, got v=%v ok=%v", v, ok)
+		}
+
+		dirty.Store(false)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("recovered log-detected archiver_failing latched without Prom: %+v", res)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "orders-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("recovered log-detected archiver_failing gauge leaked")
+		}
+	})
+
+	t.Run("log provenance does not latch on Prom degradation and deleted clusters drop", func(t *testing.T) {
+		postgresWALUnhealthyGauge.Reset()
+		var promDown atomic.Bool
+		var logDirty atomic.Bool
+		logDirty.Store(true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if promDown.Load() {
+				http.Error(w, "prom down", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "stat_archiver_failed_count") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"db","cnpg_cluster":"prom-pg"},"value":[1700000000,"3"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer srv.Close()
+
+		logPod := pgPod("db", "log-pg-1", "log-pg")
+		promPod := pgPod("db", "prom-pg-1", "prom-pg")
+		cs := fake.NewSimpleClientset(logPod, promPod)
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			body := "INFO archive ok\n"
+			if logDirty.Load() {
+				body = "ERR archive command failed\n"
+			}
+			return true, &runtime.Unknown{Raw: []byte(body)}, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+
+		chk := NewPostgresWALArchiveGuardCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("expected initial FAIL")
+		}
+
+		// Prom degrades and log recovers -> log-pg must clear while prom-pg carries.
+		promDown.Store(true)
+		logDirty.Store(false)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("expected carried prom-pg archiver_failing to FAIL")
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "log-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("log-detected archiver_failing must not carry on Prom degradation")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "prom-pg", "reason": "archiver_failing"}); !ok || v != 1 {
+			t.Fatalf("expected prom-pg carried during Prom degradation, got v=%v ok=%v", v, ok)
+		}
+
+		// Delete prom-pg cluster while Prom is still down -> carried series must drop.
+		_ = cs.CoreV1().Pods("db").Delete(t.Context(), "prom-pg-1", metav1.DeleteOptions{})
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("deleted cluster prom-pg should have dropped from carry: %+v", res)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "prom-pg", "reason": "archiver_failing"}); ok {
+			t.Fatal("deleted cluster prom-pg gauge leaked")
+		}
+	})
 }
 
 func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
@@ -1148,10 +1263,10 @@ func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		chk := NewPostgresWALArchiveGuardCheck(p)
 
 		// Sweep 1: healthy cluster + 500 on wal_archive_status query must NOT fabricate wal_volume_pressure.
-		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if !res1.Pass {
 			t.Fatalf("healthy hostpath PVC with wal_archive_status query error must not fabricate alert: %+v", res1)
 		}
@@ -1163,7 +1278,7 @@ func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
 		// Sweep 2: wal_archive_status succeeds with backlog=8 -> emits wal_volume_pressure=1.
 		failWALStatus.Store(false)
 		walReadyCount.Store(8)
-		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass {
 			t.Fatal("hostpath PVC >60% with WAL backlog=8 must fail")
 		}
@@ -1174,7 +1289,7 @@ func TestPostgresWALVolumePressureHostpathVsDedicatedAndBacklog(t *testing.T) {
 
 		// Sweep 3: transient 500 on wal_archive_status carries already-active wal_volume_pressure=1.
 		failWALStatus.Store(true)
-		res3 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res3 := probetest.Drive(t, t.Context(), p, chk)
 		if res3.Pass {
 			t.Fatal("active wal_volume_pressure must be carried during wal_archive_status query outage")
 		}

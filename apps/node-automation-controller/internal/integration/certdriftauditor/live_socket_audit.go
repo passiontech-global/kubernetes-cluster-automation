@@ -16,7 +16,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -31,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -223,7 +223,25 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	rolledWorkloads := map[string]bool{}
 	for i := range targets {
 		t := &targets[i]
-		if t.probeErr != nil || t.servedCert == nil || t.servedCert.SerialNumber == nil {
+		if t.probeErr != nil {
+			// H-16: transient live TLS probe error is "can't verify", not healthy —
+			// preserve liveDriftStreak and previously-emitted seenLiveDrift series.
+			prefix := t.svc.Namespace + "/" + t.svc.Name + "/"
+			if t.secret.name != "" {
+				seenStreaks[prefix+t.secret.name] = true
+			}
+			for _, sec := range t.secrets {
+				seenStreaks[prefix+sec.name] = true
+			}
+			for mk, lv := range a.seenLiveDrift.Last() {
+				if mk.namespace == t.svc.Namespace && mk.service == t.svc.Name {
+					seenStreaks[prefix+mk.secret] = true
+					a.seenLiveDrift.Emit(mk, lv...)
+				}
+			}
+			continue
+		}
+		if t.servedCert == nil || t.servedCert.SerialNumber == nil {
 			continue
 		}
 		servedSerial := t.servedCert.SerialNumber.Text(16)
@@ -304,9 +322,11 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 			for i := range items {
 				m := &items[i]
 				key := secretMetricKey{m.Namespace, m.Name}
-				if cached, ok := a.lookupTLSSecretCache(key, m.UID, m.ResourceVersion); ok {
+				if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
 					present[key] = true
-					out[key] = cached
+					if !entry.invalid {
+						out[key] = entry.meta
+					}
 					continue
 				}
 				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
@@ -314,6 +334,10 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
+						present[key] = true
+						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
+							out[key] = prev.meta
+						}
 					}
 					continue
 				}
@@ -350,61 +374,72 @@ func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secret
 	return out, err
 }
 
-func (a *certDriftAuditor) lookupTLSSecretCache(key secretMetricKey, uid types.UID, rv string) (tlsSecretMeta, bool) {
+func (a *certDriftAuditor) lookupTLSSecretCacheEntry(key secretMetricKey, uid types.UID, rv string) (tlsSecretCacheEntry, bool) {
 	if uid == "" || rv == "" || a.tlsMetaCache == nil {
-		return tlsSecretMeta{}, false
+		return tlsSecretCacheEntry{}, false
 	}
 	entry, ok := a.tlsMetaCache[key]
 	if !ok || entry.uid != uid || entry.rv != rv {
-		return tlsSecretMeta{}, false
+		return tlsSecretCacheEntry{}, false
 	}
-	return entry.meta, true
+	return entry, true
+}
+
+func (a *certDriftAuditor) cacheTLSSecretEntry(key secretMetricKey, s *corev1.Secret, entry tlsSecretCacheEntry) {
+	if s.UID == "" || s.ResourceVersion == "" {
+		return
+	}
+	if a.tlsMetaCache == nil {
+		a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
+	}
+	entry.uid = s.UID
+	entry.rv = s.ResourceVersion
+	a.tlsMetaCache[key] = entry
 }
 
 func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secret) (tlsSecretMeta, bool) {
 	key := secretMetricKey{s.Namespace, s.Name}
-	if cached, ok := a.lookupTLSSecretCache(key, s.UID, s.ResourceVersion); ok {
-		return cached, true
+	if entry, ok := a.lookupTLSSecretCacheEntry(key, s.UID, s.ResourceVersion); ok {
+		return entry.meta, !entry.invalid
 	}
-	block, _ := pem.Decode(s.Data["tls.crt"])
-	if block == nil {
+	chain := certx.ParsePEMChain(s.Data["tls.crt"])
+	if chain.LeafErr != nil {
+		log.Error(chain.LeafErr, "tls.crt parse failed",
+			"secret", s.Namespace+"/"+s.Name)
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
+		return tlsSecretMeta{}, false
+	}
+	if !chain.HasCert {
 		log.Info("skip: tls secret carries no decodable tls.crt PEM",
 			"secret", s.Namespace+"/"+s.Name)
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		log.Error(err, "tls.crt parse failed",
-			"secret", s.Namespace+"/"+s.Name)
-		return tlsSecretMeta{}, false
+	for _, perr := range chain.ParseErrors {
+		log.V(1).Info("skip: unparseable chain certificate in tls.crt",
+			"secret", s.Namespace+"/"+s.Name, "error", perr)
 	}
-	if cert.SerialNumber == nil {
+	leafCert := chain.Leaf
+	earliestNotAfter := chain.EarliestNotAfter
+	if leafCert.SerialNumber == nil {
+		a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{invalid: true})
 		return tlsSecretMeta{}, false
 	}
 	dnsName := ""
-	if len(cert.DNSNames) > 0 {
-		dnsName = cert.DNSNames[0]
+	if len(leafCert.DNSNames) > 0 {
+		dnsName = leafCert.DNSNames[0]
 	}
 	meta := tlsSecretMeta{
 		name:         s.Name,
-		serialHex:    cert.SerialNumber.Text(16),
-		notAfter:     cert.NotAfter,
+		serialHex:    leafCert.SerialNumber.Text(16),
+		notAfter:     earliestNotAfter,
 		creationTime: s.CreationTimestamp.Time,
 		dnsName:      dnsName,
-		dnsNames:     append([]string(nil), cert.DNSNames...),
-		ipNames:      certIPStrings(cert.IPAddresses),
-		commonName:   cert.Subject.CommonName,
+		dnsNames:     append([]string(nil), leafCert.DNSNames...),
+		ipNames:      certIPStrings(leafCert.IPAddresses),
+		commonName:   leafCert.Subject.CommonName,
 	}
-	if s.UID != "" && s.ResourceVersion != "" {
-		if a.tlsMetaCache == nil {
-			a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
-		}
-		a.tlsMetaCache[key] = tlsSecretCacheEntry{
-			uid:  s.UID,
-			rv:   s.ResourceVersion,
-			meta: meta,
-		}
-	}
+	a.cacheTLSSecretEntry(key, s, tlsSecretCacheEntry{meta: meta})
 	return meta, true
 }
 

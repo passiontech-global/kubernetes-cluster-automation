@@ -127,10 +127,13 @@ type sweepCtxKey struct{}
 type sweepSnapshot struct {
 	ctx context.Context
 
-	pods            memo[[]corev1.Pod]
-	nodes           memo[[]corev1.Node]
-	slices          memo[[]discoveryv1.EndpointSlice]
+	pods   memo[[]corev1.Pod]
+	nodes  memo[[]corev1.Node]
+	slices memo[[]discoveryv1.EndpointSlice]
+	//nolint:staticcheck // SA1019: shared sweep census for endpoints-hygiene check.
+	endpoints       memo[[]corev1.Endpoints]
 	services        memo[[]corev1.Service]
+	serviceCIDRs    memo[[]networkingv1.ServiceCIDR]
 	serviceAccounts memo[[]corev1.ServiceAccount]
 	namespaces      memo[[]corev1.Namespace]
 	events          memo[[]corev1.Event]
@@ -176,6 +179,7 @@ type sweepSnapshot struct {
 	csiStorageCapacities memo[[]storagev1.CSIStorageCapacity]
 	volumeAttachments    memo[[]storagev1.VolumeAttachment]
 	secretMeta           memo[[]metav1.PartialObjectMetadata]
+	configMapMeta        memo[[]metav1.PartialObjectMetadata]
 	helmSecretMeta       memo[[]corev1.Secret]
 	crds                 memo[[]apiextensionsv1.CustomResourceDefinition]
 
@@ -335,8 +339,8 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 	}
 	s := &sweepSnapshot{ctx: ctx, nowFn: nowFn}
 	s.memos = []memoMember{
-		&s.pods, &s.nodes, &s.slices,
-		&s.services, &s.serviceAccounts, &s.namespaces, &s.events,
+		&s.pods, &s.nodes, &s.slices, &s.endpoints,
+		&s.services, &s.serviceCIDRs, &s.serviceAccounts, &s.namespaces, &s.events,
 		&s.pvcs, &s.pvs, &s.statefulSets, &s.deployments,
 		&s.daemonSets, &s.leases,
 		&s.replicaSets, &s.typedReplicaSets, &s.cronJobs, &s.jobs, &s.pdbs,
@@ -347,7 +351,7 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.hpas, &s.controllerRevisions, &s.limitRanges,
 		&s.priorityClasses, &s.runtimeClasses,
 		&s.csiNodes, &s.csiDrivers, &s.csiStorageCapacities, &s.volumeAttachments,
-		&s.secretMeta, &s.helmSecretMeta, &s.crds,
+		&s.secretMeta, &s.configMapMeta, &s.helmSecretMeta, &s.crds,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,
 	}

@@ -28,6 +28,7 @@ package certmanagerreaper
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -117,9 +119,15 @@ type certManagerReaper struct {
 	issuerBrakeDisabled bool
 	// solverGCDisabled opts out of the default-ON orphan cm-acme-http-solver-* GC.
 	solverGCDisabled bool
+	// precheckDisabled opts out of the default-ON synthetic HTTP-01/DNS-01 pre-check.
+	precheckDisabled bool
 	// issuerBlockedCache: per-run Issuer/ClusterIssuer readiness and ACME
 	// 429/rateLimited verdict memo keyed by "<kind>/<ns>/<name>".
 	issuerBlockedCache map[string]issuerBrakeVerdict
+	verdict            *maintenance.Verdict
+	lookupHostFn       func(ctx context.Context, host string) ([]string, error)
+	lookupTXTFn        func(ctx context.Context, name string) ([]string, error)
+	httpClient         *http.Client
 }
 
 // crListResult is the cached outcome of one namespace's CR List.
@@ -131,6 +139,7 @@ type crListResult struct {
 type certManagerReaperConfig struct {
 	issuerBrakeEnabled bool
 	solverGCEnabled    bool
+	precheckEnabled    bool
 }
 
 // Setup registers the 15m sweep. Disabled clusters
@@ -143,15 +152,18 @@ func Setup(d shared.Deps) error {
 		return certManagerReaperConfig{
 			issuerBrakeEnabled: envx.Gate("CERTMANAGER_REAPER_ISSUER_BRAKE_ENABLED", true),
 			solverGCEnabled:    envx.Gate("CERTMANAGER_REAPER_SOLVER_GC_ENABLED", true),
+			precheckEnabled:    envx.Gate("CERTMANAGER_REAPER_ACME_PRECHECK_ENABLED", true),
 		}
 	}, func(cfg certManagerReaperConfig) error {
 		r := &certManagerReaper{
 			cs:                  cs,
 			dyn:                 dyn,
+			verdict:             d.Maintenance,
 			queue:               d.Name,
 			resets:              map[string]*certReset{},
 			issuerBrakeDisabled: !cfg.issuerBrakeEnabled,
 			solverGCDisabled:    !cfg.solverGCEnabled,
+			precheckDisabled:    !cfg.precheckEnabled,
 		}
 		return shared.AddPeriodic(mgr, r.queue, 15*time.Minute, r.run)
 	})
@@ -214,7 +226,8 @@ func (r *certManagerReaper) run(ctx context.Context) error {
 		// the annotation.
 		_, tracked := r.resets[key]
 		hasAnno := cert.GetAnnotations()[acmeResetsAnno] != ""
-		if !needsReap && !certExpiringSoon(cert, now) && certReady(cert) &&
+		issuedFresh := certReady(cert) && certIssuedAfterReset(cert, r.resets[key])
+		if ((!needsReap && !certExpiringSoon(cert, now) && certReady(cert)) || issuedFresh) &&
 			(tracked || hasAnno) {
 			delete(r.resets, key)
 			if hasAnno {

@@ -21,10 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -33,10 +31,6 @@ import (
 )
 
 type subpathConfigDriftCheck struct {
-	*probefw.Deps
-
-	emitted     state.GaugeLedger[string]
-	eventHealed state.CooldownSet
 	reloadHeals state.CooldownSet
 	hashes      map[string]string
 	driftSince  map[string]time.Time
@@ -45,8 +39,7 @@ type subpathConfigDriftCheck struct {
 
 // NewSubPathConfigDriftCheck builds the check.
 func NewSubPathConfigDriftCheck(d *probefw.Deps) probefw.Check {
-	return &subpathConfigDriftCheck{
-		Deps:       d,
+	p := &subpathConfigDriftCheck{
 		hashes:     map[string]string{},
 		driftSince: map[string]time.Time{},
 		cadence: probefw.HeavyCadence{
@@ -54,6 +47,16 @@ func NewSubPathConfigDriftCheck(d *probefw.Deps) probefw.Check {
 			StaggerKey: CheckNameSubPathConfigDrift,
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSubPathConfigDrift,
+		Gauge:         subPathConfigDriftGauge,
+		WhyPrefix:     "subpath config drift: ",
+		JoinSep:       ", ",
+		EventCooldown: subPathEventCooldown,
+		EventMaxSweep: subPathMaxEventsSweep,
+		HeavyCadence:  &p.cadence,
+		Run:           p.run,
+	})
 }
 
 const (
@@ -91,26 +94,15 @@ func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
 	return true
 }
 
-func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, subPathEventCooldown)
+func (p *subpathConfigDriftCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	p.reloadHeals.PruneExpired(now, subPathReloadCooldown)
-	if p.cadence.StaggerKey == "" {
-		p.cadence.StaggerKey = CheckNameSubPathConfigDrift
-	}
-	return p.cadence.RunIn(ctx, now, func() probefw.Result {
-		var rep probefw.SweepReport
-		return p.runScan(ctx, log, now, &rep)
-	})
-}
 
-func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
-	workloads, errLabel, err := collectDriftWorkloads(ctx, p.Deps, true)
+	workloads, errLabel, err := collectDriftWorkloads(ctx, deps, true)
 	if err != nil {
-		rep.CarryAsInfra(&p.emitted, errLabel, err)
-		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-			"subpath config drift: ", ", ")
+		return sc.CarryInfraFinish(errLabel, err)
 	}
 
 	needCMs := map[driftObjRef]bool{}
@@ -133,14 +125,12 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 		}
 	}
 
-	fetched, err := fetchDriftRefs(ctx, p.Deps, log, driftFetchOpts{
+	fetched, err := fetchDriftRefs(ctx, deps, log, driftFetchOpts{
 		CheckTag:            CheckNameSubPathConfigDrift,
 		TolerateCMForbidden: true,
 	}, needCMs, needSecs)
 	if err != nil {
-		rep.CarryAsInfra(&p.emitted, "configmap/secret get error", err)
-		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-			"subpath config drift: ", ", ")
+		return sc.CarryInfraFinish("configmap/secret get error", err)
 	}
 	cmData := fetched.cmData
 	secretData := fetched.secretData
@@ -156,7 +146,7 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 		if forbiddenReason := subPathWorkloadForbiddenReason(w, forbiddenCMs, forbiddenSecs); forbiddenReason != "" {
 			seenKeys[key] = true
 			flaggedKeys[key] = true
-			rep.CarryLedgerWhere(&p.emitted, forbiddenReason, func(k string, _ []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), forbiddenReason, func(k string, _ []string) bool {
 				return k == key
 			})
 			continue
@@ -183,14 +173,13 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 		}
 		pods, ok := podsByNS[w.ns]
 		if !ok {
-			pods, err = p.PodsIn(ctx, w.ns)
+			pods, err = deps.PodsIn(ctx, w.ns)
 			if err != nil {
-				rep.CarryLedgerWhere(&p.emitted, "pod list error", func(k string, _ []string) bool {
+				sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "pod list error", func(k string, _ []string) bool {
 					return !flaggedKeys[k]
 				})
-				rep.InfraErr(fmt.Errorf("list pods: %w", err))
-				return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-					"subpath config drift: ", ", ")
+				sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+				return sc.Finish()
 			}
 			podsByNS[w.ns] = pods
 		}
@@ -204,12 +193,10 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 			continue
 		}
 		flaggedKeys[key] = true
-		rep.Flag(subPathConfigDriftGauge, key,
-			[]string{w.ns, w.name, w.kind})
-		rep.Find(key)
+		sc.Emit(key, []string{w.ns, w.name, w.kind}, key)
 		mayPatch := reloads < subPathMaxReloadsPerScan
-		resolved, spent := p.reloadWorkload(ctx, log, w, pods,
-			p.driftSince[key], now, mayPatch)
+		resolved, spent := p.reloadWorkload(ctx, sc, w, pods,
+			p.driftSince[key], mayPatch)
 		if spent {
 			reloads++
 		}
@@ -224,9 +211,8 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 			delete(p.driftSince, k)
 		}
 	}
-	p.emitDriftEvent(ctx, log, rep.Findings(), now)
-	return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-		"subpath config drift: ", ", ")
+	p.emitDriftEvent(ctx, sc, sc.Report.Findings())
+	return sc.Finish()
 }
 
 func (p *subpathConfigDriftCheck) subPathContentHash(podSpec *corev1.PodSpec,

@@ -621,6 +621,40 @@ func TestStaleLatchRemoveFailureSuspects(t *testing.T) {
 	}
 }
 
+// Concurrent Enter/EnterFrom refresh between ReadDir/Info and reap must not
+// lose the refreshed latch or log a false suspect unlink failure.
+func TestStaleLatchRefreshedConcurrentWithReapSurvivesWithoutSuspect(t *testing.T) {
+	e := jfixture(t)
+	stale := filepath.Join(e.state, "state-node-overloaded")
+	testutil.WriteFile(t, stale, "1\n")
+	ageFile(t, stale, 25*time.Hour)
+
+	// Direct ReapStaleLatchIfOlder after refresh must return false without removing.
+	e.j.state.Enter("node-overloaded", "refreshed")
+	if e.j.state.ReapStaleLatchIfOlder("node-overloaded", e.now.Add(-24*time.Hour)) {
+		t.Fatal("ReapStaleLatchIfOlder reaped a concurrently refreshed latch")
+	}
+	if !fileExists(stale) {
+		t.Fatal("refreshed latch missing from disk")
+	}
+
+	// Concurrent refresh + Sweep under -race must never emit suspect rm failure.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			e.j.state.Enter("node-overloaded", "active")
+		}
+	}()
+	for range 10 {
+		e.j.Sweep(context.Background())
+	}
+	<-done
+	if e.logContains(t, "suspect: rm stale latch state-node-overloaded") {
+		t.Fatal("unexpected suspect rm failure log on concurrently refreshed latch")
+	}
+}
+
 // --- B: ghost unit remedy failures ---
 
 // A ghost that is still running retired code but refuses to stop is
@@ -898,6 +932,60 @@ func TestIPMonitorPIDReuseAbortsKill(t *testing.T) {
 		}
 		if !e.logContains(t, "comm changed") {
 			t.Fatal("missing comm-changed abort log for reused monitor PID")
+		}
+	})
+}
+
+func TestIPMonitorSkipsNonLegacyCgroupAndIncompleteIdentity(t *testing.T) {
+	t.Run("ppid=1 in non-legacy systemd unit or kubepods cgroup is preserved", func(t *testing.T) {
+		e := jfixture(t)
+		// 1001: belongs to cilium-agent.service (non-legacy) -> keep
+		e.mkProc(t, 1001, 1, "/sbin/ip", "-ts", "monitor")
+		testutil.WriteFile(t, filepath.Join(e.proc, "1001", "cgroup"),
+			"0::/system.slice/cilium-agent.service\n")
+		// 1002: belongs to kubepods -> keep
+		e.mkProc(t, 1002, 1, "/sbin/ip", "monitor")
+		testutil.WriteFile(t, filepath.Join(e.proc, "1002", "cgroup"),
+			"0::/kubepods.slice/kubepods-burstable.slice/pod-abc/cri-containerd-xyz.scope\n")
+		// 1003: belongs to legacy unit node-watchdog.service -> kill
+		e.mkProc(t, 1003, 1, "/sbin/ip", "-4", "monitor")
+		testutil.WriteFile(t, filepath.Join(e.proc, "1003", "cgroup"),
+			"0::/system.slice/node-watchdog.service\n")
+
+		e.j.Sweep(context.Background())
+
+		if len(e.kills) != 1 || e.kills[0].pid != 1003 {
+			t.Fatalf("kills=%v want only legacy-unit orphan pid 1003", e.kills)
+		}
+		if !e.logContains(t, "managed by active systemd unit cilium-agent.service") {
+			t.Fatal("missing non-legacy systemd unit skip log")
+		}
+		if !e.logContains(t, "belongs to pod cgroup") {
+			t.Fatal("missing pod cgroup skip log")
+		}
+	})
+
+	t.Run("incomplete stat identity on monitor or legacy parent aborts kill", func(t *testing.T) {
+		e := jfixture(t)
+		// Monitor pid 2001 has truncated stat missing starttime field (Field[19]).
+		e.mkProc(t, 2001, 1, "/sbin/ip", "monitor")
+		testutil.WriteFile(t, filepath.Join(e.proc, "2001", "stat"), "2001 (ip) S 1 0 0\n")
+
+		// Parent pid 3000 is legacy cmdline, but stat has empty starttime / missing field 19.
+		e.mkProc(t, 3000, 1, "/bin/sh", "/usr/local/sbin/nebula-route-guard.sh")
+		testutil.WriteFile(t, filepath.Join(e.proc, "3000", "stat"), "3000 (sh) S 1 0 0\n")
+		e.mkProc(t, 3001, 3000, "/sbin/ip", "monitor")
+
+		e.j.Sweep(context.Background())
+
+		if len(e.kills) != 0 {
+			t.Fatalf("kills=%v want none when stat identity incomplete", e.kills)
+		}
+		if !e.logContains(t, "stat identity incomplete") {
+			t.Fatal("missing monitor incomplete stat identity skip log")
+		}
+		if !e.logContains(t, "legacy parent pid=3000 missing stat identity") {
+			t.Fatal("missing legacy parent incomplete stat identity skip log")
 		}
 	})
 }

@@ -17,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -30,7 +29,7 @@ import (
 
 // nodeHangCheck is the node-hang pre-cordon watchdog.
 type nodeHangCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 	// hangCounters is the {node} counter-series bookkeeping for the
 	// cordon/uncordon vecs via shared state.CounterSeriesLedger.
 	hangCounters state.CounterSeriesLedger
@@ -49,15 +48,25 @@ type nodeHangCheck struct {
 	numaEmitted       state.GaugeLedger[string]
 }
 
+func resolveNodeHangOpts() (overloadEvict, numaTaint bool) {
+	return envx.Gate("NODE_OVERLOADED_EVICT_ENABLED", true), envx.Gate(numaTopologyTaintEnv, false)
+}
+
 // NewNodeHangCheck builds the node-hang-precordon watchdog — resolves
 // NODE_OVERLOADED_EVICT_ENABLED at construction; ledgers arm lazily on
 // first use (zero value ready, the platform/state convention).
 func NewNodeHangCheck(d *probefw.Deps) probefw.Check {
-	return &nodeHangCheck{
-		Deps:                 d,
-		overloadEvictEnabled: envx.Gate("NODE_OVERLOADED_EVICT_ENABLED", true),
-		numaTaintEnabled:     envx.Gate(numaTopologyTaintEnv, false),
+	overloadEvict, numaTaint := resolveNodeHangOpts()
+	c := &nodeHangCheck{
+		deps:                 d,
+		overloadEvictEnabled: overloadEvict,
+		numaTaintEnabled:     numaTaint,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameNodeHang,
+		WhyPrefix: "nodes hanging with a pre-reboot latch: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -125,6 +134,12 @@ const (
 	// ENOSPC despite free blocks/inodes, so pre-cordoning keeps new pods off
 	// while preemptive image/log cleanup reclaims contiguous extents.
 	nodeXFSFragmentationCordonAge = 15 * time.Minute
+
+	// host-network-problems-precordon (P14) — isolated HostNetworkProblems
+	// (NIC TX timeout / sustained CRC) gets a 2-minute fuse, strictly gated
+	// behind FleetFaultCorrelator.SharedNetworkFault so single-node dying NICs
+	// are cordoned while multi-node/TOR outages are vetoed.
+	nodeHostNetworkProblemsCordonAge = 2 * time.Minute
 
 	// Local condition types defined here rather than libs/hostkit/nodecond
 	// because libs/hostkit is outside Wave 6 module ownership.
@@ -203,6 +218,7 @@ var nodeOverloadedConds = kube.CondTypes(nodecond.NodeOverloadedPreCordonNames)
 var (
 	nodeKubeletCheckpointMismatchConds = []corev1.NodeConditionType{condKubeletCheckpointMismatch}
 	nodeXFSFragmentationConds          = []corev1.NodeConditionType{condXFSFragmentationPressure}
+	nodeHostNetworkProblemsConds       = []corev1.NodeConditionType{corev1.NodeConditionType(nodecond.HostNetworkProblems)}
 )
 
 var (
@@ -260,7 +276,16 @@ func init() {
 // fleet-wide SAN outage with >=2 workers and >=50% of workers affected),
 // StorageFabricDegraded is skipped so a shared SAN outage cannot cordon
 // the whole cluster.
-func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) (latch, stale string) {
+type nodeHangSuppressOpts struct {
+	nebulaIsolated bool
+	nodeOverloaded bool
+	storageFabric  bool
+	sharedStorage  bool
+	upstreamNTP    bool
+	sharedNetwork  bool
+}
+
+func nodeHangLatch(n *corev1.Node, now time.Time, opts nodeHangSuppressOpts) (latch, stale string) {
 	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
 		c := kube.NodeCondition(n, t)
 		if c == nil || c.Status != corev1.ConditionTrue ||
@@ -270,9 +295,28 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 		}
 		return c
 	}
-	checkBand := func(conds []corev1.NodeConditionType, fuse time.Duration, skipNebula bool) string {
+	skipCond := func(t corev1.NodeConditionType) bool {
+		switch string(t) {
+		case nodecond.NebulaIsolated:
+			return opts.nebulaIsolated || opts.sharedNetwork
+		case nodecond.HostNetworkProblems, nodecond.HostNetworkProblem:
+			return opts.sharedNetwork
+		case nodecond.KernelHungTasks, nodecond.FilesystemReadOnly, nodecond.ReadonlyFilesystem:
+			return opts.sharedStorage
+		case nodecond.ClockUnsynchronized:
+			return opts.upstreamNTP
+		case nodecond.CondNetworkMountHung:
+			return opts.sharedStorage
+		case nodecond.StorageFabricDegraded:
+			return opts.storageFabric || opts.sharedStorage
+		case nodecond.NodeOverloaded:
+			return opts.nodeOverloaded
+		}
+		return false
+	}
+	checkBand := func(conds []corev1.NodeConditionType, fuse time.Duration) string {
 		for _, t := range conds {
-			if skipNebula && string(t) == nodecond.NebulaIsolated {
+			if skipCond(t) {
 				continue
 			}
 			condFuse := fuse
@@ -291,26 +335,22 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 		return ""
 	}
 	bands := []struct {
-		conds      []corev1.NodeConditionType
-		fuse       time.Duration
-		skip       bool
-		skipNebula bool
+		conds []corev1.NodeConditionType
+		fuse  time.Duration
 	}{
-		{nodeHangConds, nodeHangCondMinAge, false, ignoreNebulaIsolated},
-		{nodeClockSkewConds, nodeClockSkewCordonAge, false, false},
-		{nodeDiskPreFailConds, nodeDiskPreFailCordonAge, false, false},
-		{nodeNetworkMountHungConds, nodeNetworkMountHungCordonAge, false, false},
-		{nodeThinPoolConds, nodeThinPoolCordonAge, false, false},
-		{nodeStorageFabricConds, nodeStorageFabricCordonAge, ignoreStorageFabric, false},
-		{nodeOverloadedConds, nodeOverloadedCordonAge, ignoreNodeOverloaded, false},
-		{nodeKubeletCheckpointMismatchConds, nodeKubeletCheckpointMismatchCordonAge, false, false},
-		{nodeXFSFragmentationConds, nodeXFSFragmentationCordonAge, false, false},
+		{nodeHangConds, nodeHangCondMinAge},
+		{nodeClockSkewConds, nodeClockSkewCordonAge},
+		{nodeDiskPreFailConds, nodeDiskPreFailCordonAge},
+		{nodeNetworkMountHungConds, nodeNetworkMountHungCordonAge},
+		{nodeThinPoolConds, nodeThinPoolCordonAge},
+		{nodeStorageFabricConds, nodeStorageFabricCordonAge},
+		{nodeOverloadedConds, nodeOverloadedCordonAge},
+		{nodeKubeletCheckpointMismatchConds, nodeKubeletCheckpointMismatchCordonAge},
+		{nodeXFSFragmentationConds, nodeXFSFragmentationCordonAge},
+		{nodeHostNetworkProblemsConds, nodeHostNetworkProblemsCordonAge},
 	}
 	for _, b := range bands {
-		if b.skip {
-			continue
-		}
-		if match := checkBand(b.conds, b.fuse, b.skipNebula); match != "" {
+		if match := checkBand(b.conds, b.fuse); match != "" {
 			return match, stale
 		}
 	}
@@ -325,29 +365,46 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 // conservative (a dead reporter can't prove the node recovered;
 // lifting the cordon on stale data would reschedule onto a node
 // that may still be hung).
-func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) bool {
-	bands := []struct {
-		conds      []corev1.NodeConditionType
-		skip       bool
-		skipNebula bool
-	}{
-		{nodeHangConds, false, ignoreNebulaIsolated},
-		{nodeClockSkewConds, false, false},
-		{nodeDiskPreFailConds, false, false},
-		{nodeNetworkMountHungConds, false, false},
-		{nodeThinPoolConds, false, false},
-		{nodeStorageFabricConds, ignoreStorageFabric, false},
-		{nodeOverloadedConds, ignoreNodeOverloaded, false},
-		{nodeKubeletCheckpointMismatchConds, false, false},
-		{nodeXFSFragmentationConds, false, false},
+func nodeHangLatchActive(n *corev1.Node, opts nodeHangSuppressOpts) bool {
+	bands := [][]corev1.NodeConditionType{
+		nodeHangConds,
+		nodeClockSkewConds,
+		nodeDiskPreFailConds,
+		nodeNetworkMountHungConds,
+		nodeThinPoolConds,
+		nodeStorageFabricConds,
+		nodeOverloadedConds,
+		nodeKubeletCheckpointMismatchConds,
+		nodeXFSFragmentationConds,
+		nodeHostNetworkProblemsConds,
 	}
-	for _, b := range bands {
-		if b.skip {
-			continue
-		}
-		for _, t := range b.conds {
-			if b.skipNebula && string(t) == nodecond.NebulaIsolated {
-				continue
+	for _, conds := range bands {
+		for _, t := range conds {
+			switch string(t) {
+			case nodecond.NebulaIsolated:
+				if opts.nebulaIsolated || opts.sharedNetwork {
+					continue
+				}
+			case nodecond.HostNetworkProblems, nodecond.HostNetworkProblem:
+				if opts.sharedNetwork {
+					continue
+				}
+			case nodecond.KernelHungTasks, nodecond.FilesystemReadOnly, nodecond.ReadonlyFilesystem, nodecond.CondNetworkMountHung:
+				if opts.sharedStorage {
+					continue
+				}
+			case nodecond.ClockUnsynchronized:
+				if opts.upstreamNTP {
+					continue
+				}
+			case nodecond.StorageFabricDegraded:
+				if opts.storageFabric || opts.sharedStorage {
+					continue
+				}
+			case nodecond.NodeOverloaded:
+				if opts.nodeOverloaded {
+					continue
+				}
 			}
 			if c := kube.NodeCondition(n, t); c != nil &&
 				c.Status == corev1.ConditionTrue {
@@ -374,13 +431,15 @@ func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloa
 // never inherit the auto-uncordon. The 35% cap stops the guard from
 // unnoding the fleet during a correlated event (bad kernel rollout,
 // storage backend outage).
-func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	nodes, err := p.AllNodes(ctx)
+func (p *nodeHangCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	nodes, err := p.deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
+	corr, corrErr := p.deps.FleetFaultCorrelator(ctx)
+	pol := heal.ResolvePolicy(ctx, p.deps.Policy)
 	workers, cordoned, nebulaIsolated, nodeOverloaded, storageFabric := 0, 0, 0, 0, 0
 	for i := range nodes {
 		n := &nodes[i]
@@ -402,17 +461,26 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 	meshWideNebulaIsolated := nebulaIsolated >= 2 && nebulaIsolated*2 >= workers
-	if meshWideNebulaIsolated {
-		log.Info("mesh-wide NebulaIsolated partition — ignoring NebulaIsolated for node-hang-precordon",
-			"nebulaIsolated", nebulaIsolated, "workers", workers)
-		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+	if meshWideNebulaIsolated || corr.SharedNetworkFault {
+		reason := "correlated_suppression_shared_network"
+		hint := "Inspect shared network / TOR / overlay connectivity across affected workers before manually cordoning nodes"
+		summary := corr.NetworkEvidence
+		if meshWideNebulaIsolated || nebulaIsolated >= 2 {
+			reason = "correlated_suppression_nebula_isolated"
+			if summary == "" {
+				summary = fmt.Sprintf("Correlated NebulaIsolated across %d/%d workers; suppressed node-hang precordon to avoid unnode fleet outage", nebulaIsolated, workers)
+			}
+		}
+		log.Info("correlated network fault — ignoring network latches for node-hang-precordon",
+			"nebulaIsolated", nebulaIsolated, "workers", workers, "evidence", summary)
+		pol.Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNameNodeHang,
 			Severity:          "critical",
-			GuardrailReason:   "correlated_suppression_nebula_isolated",
+			GuardrailReason:   reason,
 			TargetKind:        "Cluster",
 			TargetName:        "workers",
-			EvidenceSummary:   fmt.Sprintf("Correlated NebulaIsolated across %d/%d workers (>=50%%); suppressed node-hang precordon to avoid unnode fleet outage", nebulaIsolated, workers),
-			ManualRunbookHint: "Inspect Nebula mesh overlay connectivity across affected workers before manually cordoning nodes",
+			EvidenceSummary:   summary,
+			ManualRunbookHint: hint,
 		})
 	}
 	smallFleetNodeOverloaded := workers <= 2
@@ -420,7 +488,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if fleetWideNodeOverloaded {
 		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
-		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+		pol.Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNameNodeHang,
 			Severity:          "critical",
 			GuardrailReason:   "correlated_suppression_node_overloaded",
@@ -436,24 +504,64 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	ignoreNodeOverloaded := smallFleetNodeOverloaded || fleetWideNodeOverloaded
 	smallFleetStorageFabric := workers <= 1
 	fleetWideStorageFabric := storageFabric >= 2 && storageFabric*2 >= workers
-	if fleetWideStorageFabric {
-		log.Info("fleet-wide StorageFabricDegraded — ignoring StorageFabricDegraded for node-hang-precordon",
-			"storageFabric", storageFabric, "workers", workers)
-		heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+	if fleetWideStorageFabric || corr.SharedStorageFault {
+		reason := "correlated_suppression_shared_storage"
+		summary := corr.StorageEvidence
+		if fleetWideStorageFabric || storageFabric >= 2 {
+			reason = "correlated_suppression_storage_fabric"
+			if summary == "" {
+				summary = fmt.Sprintf("Correlated StorageFabricDegraded across %d/%d workers; suppressed node-hang precordon", storageFabric, workers)
+			}
+		}
+		log.Info("correlated storage fault — suppressing storage hang precordon",
+			"storageFabric", storageFabric, "workers", workers, "evidence", summary)
+		pol.Escalate(ctx, heal.EscalationEvent{
 			SourceModule:      CheckNameNodeHang,
 			Severity:          "critical",
-			GuardrailReason:   "correlated_suppression_storage_fabric",
+			GuardrailReason:   reason,
 			TargetKind:        "Cluster",
 			TargetName:        "workers",
-			EvidenceSummary:   fmt.Sprintf("Correlated StorageFabricDegraded across %d/%d workers (>=50%%); suppressed node-hang precordon", storageFabric, workers),
-			ManualRunbookHint: "Inspect shared Ceph/NFS storage fabric health across affected workers",
+			EvidenceSummary:   summary,
+			ManualRunbookHint: "Inspect shared NFS/Ceph/iSCSI storage fabric health across affected workers",
 		})
 	} else if smallFleetStorageFabric && storageFabric > 0 {
 		log.Info("single-worker fleet (<=1 worker) — ignoring StorageFabricDegraded for node-hang-precordon",
 			"storageFabric", storageFabric, "workers", workers)
 	}
-	ignoreStorageFabric := smallFleetStorageFabric || fleetWideStorageFabric
-	var rep probefw.SweepReport
+	if corr.UpstreamNTPFault {
+		log.Info("correlated upstream NTP fault — suppressing ClockUnsynchronized precordon",
+			"workers", workers, "evidence", corr.NTPEvidence)
+		pol.Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameNodeHang,
+			Severity:          "critical",
+			GuardrailReason:   "correlated_suppression_upstream_ntp",
+			TargetKind:        "Cluster",
+			TargetName:        "workers",
+			EvidenceSummary:   corr.NTPEvidence,
+			ManualRunbookHint: "Inspect upstream NTP/chrony servers before cordoning workers for ClockUnsynchronized",
+		})
+	}
+	for zone, zd := range corr.ZoneFaults {
+		log.Info("correlated zone fault — suppressing node-level hang precordon in zone",
+			"zone", zone, "evidence", zd.Evidence)
+		pol.Escalate(ctx, heal.EscalationEvent{
+			SourceModule:      CheckNameNodeHang,
+			Severity:          "critical",
+			GuardrailReason:   "correlated_suppression_zone_fault",
+			TargetKind:        "Zone",
+			TargetName:        zone,
+			EvidenceSummary:   zd.Evidence,
+			ManualRunbookHint: "Inspect availability-zone network/power/storage health; zone-gray-failure-guard manages zone-level shedding",
+		})
+	}
+	suppressOpts := nodeHangSuppressOpts{
+		nebulaIsolated: meshWideNebulaIsolated,
+		nodeOverloaded: ignoreNodeOverloaded,
+		storageFabric:  smallFleetStorageFabric || fleetWideStorageFabric,
+		sharedStorage:  corr.SharedStorageFault,
+		upstreamNTP:    corr.UpstreamNTPFault,
+		sharedNetwork:  corr.SharedNetworkFault || corrErr != nil,
+	}
 	var uncordon, staleStamp []string
 	// The full node census backs the counter-series carry-forward —
 	// control-plane nodes are skipped by the check logic but still
@@ -472,13 +580,16 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		// cordoned carry the stamp; everything else is left alone.
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric):
+			case n.Spec.Unschedulable && !nodeHangLatchActive(n, suppressOpts):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
 			}
 		}
-		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric)
+		if _, zf := corr.NodeInFaultedZone(n); zf {
+			continue
+		}
+		latch, stale := nodeHangLatch(n, now, suppressOpts)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead
@@ -490,7 +601,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 				"maxHeartbeatAge", nodeHangCondHeartbeatMaxAge)
 		}
 		if latch != "" {
-			rep.Find(n.Name + ":" + latch)
+			sc.Report.Find(n.Name + ":" + latch)
 		}
 	}
 
@@ -500,7 +611,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	// stateless pod shedding on sustained NodeOverloaded workers.
 	cordoned = p.uncordonCleared(ctx, log, uncordon, cordoned, nodes)
 	p.clearStaleStamps(ctx, log, staleStamp, nodes)
-	p.cordonLatched(ctx, log, &rep, nodes, workers, cordoned, now)
+	p.cordonLatched(ctx, log, &sc.Report, nodes, workers, cordoned, now)
 	p.shedOverloadedNodes(ctx, log, nodes, now)
 	numaWhy := p.reconcileNUMATopologyTaints(ctx, log, nodes, now)
 	// Complete sweep — retire cordon/uncordon series whose node has
@@ -509,7 +620,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		nodeHangCordonsTotal.DeleteLabelValues(lv[0])
 		return nodeHangUncordonsTotal.DeleteLabelValues(lv[0])
 	})
-	res := rep.Verdict("nodes hanging with a pre-reboot latch: ", ", ")
+	res := sc.Finish()
 	if numaWhy != "" {
 		res.Pass = false
 		if res.Why == "" {
@@ -528,12 +639,53 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 // ratio. Returns the updated cordoned-worker count.
 func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 	uncordon []string, cordoned int, nodes []corev1.Node) int {
+	if len(uncordon) == 0 {
+		return cordoned
+	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
-	now := p.Now()
+	now := p.deps.Now()
+	ds, dsErr := p.deps.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
+	if dsErr != nil {
+		log.Info("WARN: kured DaemonSet lookup failed — deferring hang precordon uncordon",
+			"error", dsErr)
+		p.deps.IncError(ctx)
+		return cordoned
+	}
+	var dsLockRaw string
+	if ds != nil {
+		dsLockRaw = ds.Annotations[nodecond.KuredLockAnno]
+	}
 	slices.Sort(uncordon)
 	nodesDirty := false
 	for _, name := range uncordon {
 		target := kube.NodeByName(nodes, name)
+		if target == nil {
+			continue
+		}
+		if kube.HasRemediationOrFenceTaint(target) ||
+			nodecond.EvaluateCoord(kube.EffectiveAnnos(ctx, target), nodeTaintKeys(target), now).Active ||
+			kuredLockBlocksNode(dsLockRaw, name) {
+			log.V(1).Info("DEFER: skip hang precordon uncordon while remediation/maintenance lock active", "node", name)
+			continue
+		}
+		ck := probefw.SelfHealKey(CheckNameNodeHang, "uncordon/"+name)
+		proceed, unverifiable := p.deps.HealAllowed(ctx, log, heal.GateOpts{
+			Key:                ck,
+			Now:                now,
+			Scope:              heal.ScopeClusterWideOnly,
+			SkipBudget:         true,
+			SkipPartitionGuard: true,
+		})
+		if unverifiable {
+			p.deps.IncError(ctx)
+			if nodesDirty {
+				p.deps.InvalidateNodes(ctx)
+			}
+			return cordoned
+		}
+		if !proceed {
+			continue
+		}
 		payload, err := kube.MergePatchAnnos(map[string]any{
 			nodeHangPreCordonAnno: nil, // merge-patch delete — lift our stamp
 		})
@@ -545,27 +697,24 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 				payload[1:]...)
 		}
 		if err != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "hang precordon uncordon patch marshal failed", "node", name)
 			continue
 		}
-		var obj metav1.Object
-		if target != nil {
-			obj = target
-		}
+		var obj metav1.Object = target
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     p.deps.CS,
 			Obj:    obj,
 			Action: "node-hang-uncordon",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: p.deps.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+			_, err := p.deps.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon uncordon patch failed", "node", name)
 			continue
 		}
@@ -586,7 +735,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			"node", name)
 	}
 	if nodesDirty {
-		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+		p.deps.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
 	}
 	return cordoned
 }
@@ -598,7 +747,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 	staleStamp []string, nodes []corev1.Node) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
-	now := p.Now()
+	now := p.deps.Now()
 	slices.Sort(staleStamp)
 	nodesDirty := false
 	for _, name := range staleStamp {
@@ -607,7 +756,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			nodeHangPreCordonAnno: nil,
 		})
 		if err != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "hang precordon stale-stamp patch marshal failed", "node", name)
 			continue
 		}
@@ -616,18 +765,18 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			obj = target
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     p.deps.CS,
 			Obj:    obj,
 			Action: "node-hang-clear-stale-stamp",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: p.deps.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+			_, err := p.deps.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon stale-stamp patch failed", "node", name)
 			continue
 		}
@@ -642,7 +791,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			"node", name)
 	}
 	if nodesDirty {
-		p.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
+		p.deps.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
 	}
 }
 
@@ -698,7 +847,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			float64(cordoned+1)/float64(workers) > nodeHangMaxCordonedRatio {
 			log.Info("skip precordon: cordoned-worker ratio at cap — refusing to unnode the fleet",
 				"cordoned", cordoned, "workers", workers)
-			heal.ResolvePolicy(ctx, p.Policy).Escalate(ctx, heal.EscalationEvent{
+			heal.ResolvePolicy(ctx, p.deps.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNameNodeHang,
 				Severity:          "critical",
 				GuardrailReason:   "fleet_cordon_cap_35pct",
@@ -720,23 +869,23 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 				payload[1:]...)
 		}
 		if err != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(err, "hang precordon patch marshal failed", "node", name)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     p.deps.CS,
 			Obj:    target,
 			Action: "node-hang-precordon",
 			Now:    now,
-			Policy: p.Policy,
+			Policy: p.deps.Policy,
 		}, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+			_, err := p.deps.CS.CoreV1().Nodes().Patch(pctx, name,
 				types.MergePatchType, payload, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
-			p.IncError(ctx)
+			p.deps.IncError(ctx)
 			log.Error(perr, "hang precordon patch failed", "node", name)
 			continue
 		}
@@ -754,7 +903,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			"node", name, "condition", entry)
 	}
 	if nodesDirty {
-		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+		p.deps.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
 	}
 	return cordoned
 }

@@ -213,7 +213,12 @@ func (m *Multiplexer) maybeFetch(ctx context.Context) error {
 	// read — an empty journal window is still a fresh fetch and
 	// must not re-exec journalctl on every Poll.
 	m.cursor = cursor
-	m.lastFetch = m.now()
+	if len(entries) >= fetchMaxLines {
+		// Burst cap hit — clear lastFetch so the next Poll drains the backlog immediately.
+		m.lastFetch = time.Time{}
+	} else {
+		m.lastFetch = m.now()
+	}
 	m.fetchCount++
 	for _, sub := range m.subs {
 		for _, e := range entries {

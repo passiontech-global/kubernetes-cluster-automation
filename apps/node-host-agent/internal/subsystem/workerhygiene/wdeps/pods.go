@@ -306,15 +306,14 @@ var EvictCriticalPriorityClasses = map[string]bool{
 }
 
 // StatefulOwnerKinds are ownerReference kinds whose pods hold
-// stateful/quorum workloads — a plain StatefulSet, DaemonSets (the
-// node-local agents whose loss blinds a node), plus the database
+// stateful/quorum workloads — a plain StatefulSet plus the database
 // operators that raise pods under their own CRD kinds (CloudNativePG
 // Cluster, Dragonfly, ScyllaCluster/ScyllaDBDatacenter, Percona
 // PGv2/PSMDB/PXC). Losing one replica under pressure can cost
-// quorum.
+// quorum. DaemonSet is checked unconditionally by OwnedByDaemonSet so
+// AllowStatefulOwner never exposes node-local agents to eviction.
 var StatefulOwnerKinds = map[string]bool{
 	"StatefulSet":          true,
-	"DaemonSet":            true,
 	"Cluster":              true, // CloudNativePG postgresql.cnpg.io
 	"Dragonfly":            true,
 	"ScyllaCluster":        true,
@@ -322,6 +321,20 @@ var StatefulOwnerKinds = map[string]bool{
 	"PerconaServerMongoDB": true,
 	"PerconaXtraDBCluster": true,
 	"PerconaPGCluster":     true,
+}
+
+// OwnedByDaemonSet reports whether any ownerReference is a DaemonSet
+// (node-local agents whose loss blinds a node).
+func OwnedByDaemonSet(p *corev1.Pod) bool {
+	if p == nil {
+		return false
+	}
+	for _, ref := range p.OwnerReferences {
+		if ref.Kind == "DaemonSet" {
+			return true
+		}
+	}
+	return false
 }
 
 // OwnedByStatefulSet reports whether any ownerReference is a
@@ -383,6 +396,7 @@ func CarriesDBQuorumLabel(p *corev1.Pod) bool {
 func IsEvictProtectedPod(p *corev1.Pod) bool {
 	return EvictCriticalPriorityClasses[p.Spec.PriorityClassName] ||
 		CarriesDBQuorumLabel(p) ||
+		OwnedByDaemonSet(p) ||
 		OwnedByStatefulSet(p)
 }
 
@@ -404,7 +418,8 @@ func CanEvictPod(p *corev1.Pod, pol EvictPolicy) bool {
 	}
 	if EvictProtectedNamespaces[p.Namespace] ||
 		EvictCriticalPriorityClasses[p.Spec.PriorityClassName] ||
-		CarriesDBQuorumLabel(p) {
+		CarriesDBQuorumLabel(p) ||
+		OwnedByDaemonSet(p) {
 		return false
 	}
 	if !pol.AllowStatefulOwner && OwnedByStatefulSet(p) {

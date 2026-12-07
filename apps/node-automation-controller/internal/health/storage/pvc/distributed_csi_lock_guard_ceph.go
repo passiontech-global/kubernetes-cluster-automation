@@ -8,6 +8,7 @@ package pvc
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -52,12 +53,13 @@ type cephDegradedFinding struct {
 
 func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pods []corev1.Pod,
-	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) bool {
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	var cephRep probefw.SweepReport
 	findings := make(map[string]cephDegradedFinding)
 	clusterRefs := make(map[string]corev1.ObjectReference)
@@ -129,26 +131,35 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	})
 	var promPGDegraded, promOSDDegraded, promMDSDegraded bool
 	if sw.Skipped() {
-		promPGDegraded = true
-		promOSDDegraded = true
-		promMDSDegraded = true
-		log.V(1).Info("Ceph PromQL skipped — prometheus unavailable", "error", sw.Err)
+		if sw.Degraded() {
+			err := sw.Err
+			if err == nil {
+				err = errors.New("prometheus circuit open")
+			}
+			rep.InfraErr(err)
+			promPGDegraded = true
+			promOSDDegraded = true
+			promMDSDegraded = true
+			log.V(1).Info("Ceph PromQL degraded — carrying active Ceph gauges", "error", err)
+		} else {
+			log.V(1).Info("Ceph PromQL skipped — prometheus unconfigured")
+		}
 	} else {
-		promPGDegraded = collectCephPromSamples(log, sw.At(0),
+		promPGDegraded = collectCephPromSamples(log, rep, sw.At(0),
 			func(s promq.Sample) bool { return s.Value > 0 },
 			defaultNS, defaultCluster, distCSICephReasonPGInactive,
 			func(ns, cluster string, v float64) string {
 				return fmt.Sprintf("CephCluster %s/%s has %.0f inactive PGs", ns, cluster, v)
 			}, findings)
 
-		promOSDDegraded = collectCephPromSamples(log, sw.At(1),
+		promOSDDegraded = collectCephPromSamples(log, rep, sw.At(1),
 			func(s promq.Sample) bool { return s.Value > distCSICephOSDUtilMax },
 			defaultNS, defaultCluster, distCSICephReasonOSDNearfull,
 			func(ns, cluster string, v float64) string {
 				return fmt.Sprintf("CephCluster %s/%s OSD utilization %.1f%% (>85%%)", ns, cluster, v*100)
 			}, findings)
 
-		promMDSDegraded = collectCephPromSamples(log, sw.At(2),
+		promMDSDegraded = collectCephPromSamples(log, rep, sw.At(2),
 			func(s promq.Sample) bool { return s.Value > 0 },
 			defaultNS, defaultCluster, distCSICephReasonMDSHungClients,
 			func(ns, cluster string, v float64) string {
@@ -181,7 +192,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 			}
 		}
 		cdKey := "distcsi.ceph." + f.ns + "." + f.cluster + "." + f.reason
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), cdKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         ref,
 			Reason:            distCSICephEventReason,
@@ -239,6 +250,7 @@ func hasCephHungMDSDetail(obj map[string]any) bool {
 
 func collectCephPromSamples(
 	log logr.Logger,
+	rep *probefw.SweepReport,
 	res probefw.PromQueryResult,
 	match func(promq.Sample) bool,
 	defaultNS, defaultCluster, reason string,
@@ -246,6 +258,7 @@ func collectCephPromSamples(
 	findings map[string]cephDegradedFinding,
 ) bool {
 	if res.Err != nil {
+		rep.InfraErr(fmt.Errorf("ceph %s PromQL: %w", reason, res.Err))
 		log.Info("WARN: Ceph PromQL query failed — signal inconclusive",
 			"reason", reason, "error", res.Err)
 		return true

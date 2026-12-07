@@ -34,14 +34,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -86,20 +84,22 @@ func init() {
 }
 
 type wfCompGuardCheck struct {
-	*probefw.Deps
-
-	gcEnabled     bool
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	gcEnabled bool
 }
 
 // NewWorkflowComputeGuardCheck constructs the workflow-compute-guard check.
 func NewWorkflowComputeGuardCheck(d *probefw.Deps) probefw.Check {
-	return &wfCompGuardCheck{
-		Deps:      d,
+	c := &wfCompGuardCheck{
 		gcEnabled: envx.Gate(wfCompGCEnv, false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameWorkflowComputeGuard,
+		Gauge:         wfCompDegradedGauge,
+		WhyPrefix:     "workflow compute degraded: ",
+		EventCooldown: wfCompEventCooldown,
+		EventMaxSweep: wfCompMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type wfCompFinding struct {
@@ -125,35 +125,34 @@ type wfCompOrphanPodCand struct {
 	driverPodN string
 }
 
-func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, wfCompEventCooldown, wfCompMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkflowComputeGuard), now)
+func (c *wfCompGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	if r := c.RequireDyn("workflow compute guard"); r != nil {
+	if r := d.RequireDyn("workflow compute guard"); r != nil {
 		return *r
 	}
 
-	var rep probefw.SweepReport
-	wfs, _, wfBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoWorkflow, probefw.OptionalCRDOpts{
-		Kind: "Workflow", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("Workflow"),
+	wfs, _, wfBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRArgoWorkflow, probefw.OptionalCRDOpts{
+		Kind: "Workflow", Rep: &sc.Report, Ledger: sc.Check.Emitted(), CarryPred: wfCompKindPred("Workflow"),
 	})
-	rays, _, rayBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRRayService, probefw.OptionalCRDOpts{
-		Kind: "RayService", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("RayService"),
+	rays, _, rayBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRRayService, probefw.OptionalCRDOpts{
+		Kind: "RayService", Rep: &sc.Report, Ledger: sc.Check.Emitted(), CarryPred: wfCompKindPred("RayService"),
 	})
-	sparks, _, sparkBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRSparkApplication, probefw.OptionalCRDOpts{
-		Kind: "SparkApplication", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("SparkApplication"),
+	sparks, _, sparkBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRSparkApplication, probefw.OptionalCRDOpts{
+		Kind: "SparkApplication", Rep: &sc.Report, Ledger: sc.Check.Emitted(), CarryPred: wfCompKindPred("SparkApplication"),
 	})
-	flinks, _, flinkBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRFlinkDeployment, probefw.OptionalCRDOpts{
-		Kind: "FlinkDeployment", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("FlinkDeployment"),
+	flinks, _, flinkBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRFlinkDeployment, probefw.OptionalCRDOpts{
+		Kind: "FlinkDeployment", Rep: &sc.Report, Ledger: sc.Check.Emitted(), CarryPred: wfCompKindPred("FlinkDeployment"),
 	})
 
 	anyBlocked := wfBlocked || rayBlocked || sparkBlocked || flinkBlocked
 	if len(wfs) == 0 && len(rays) == 0 && len(sparks) == 0 && len(flinks) == 0 {
 		if !anyBlocked {
-			c.firstSeen.Prune(func(string) bool { return false })
+			sc.Check.FirstSeen().Prune(func(string) bool { return false })
 		}
-		return rep.Result(&c.emitted, wfCompDegradedGauge.DeleteLabelValues,
+		return sc.Report.Result(sc.Check.Emitted(), wfCompDegradedGauge.DeleteLabelValues,
 			"workflow compute degraded: ", ", ")
 	}
 
@@ -161,15 +160,15 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	podsOK := true
 	if len(sparks) > 0 || len(flinks) > 0 {
 		var podErr error
-		pods, podErr = c.AllPods(ctx)
+		pods, podErr = d.AllPods(ctx)
 		if podErr != nil {
 			podsOK = false
 			if apierrors.IsForbidden(podErr) {
 				log.V(1).Info("Pod list skipped (403) in workflow-compute-guard", "error", podErr)
 			} else {
-				rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+				sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 			}
-			rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 				return len(lv) >= 4 && (lv[3] == wfCompReasonSparkOrphan || lv[3] == wfCompReasonFlinkOrphan)
 			})
 		}
@@ -180,21 +179,21 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	var wfDelCands []wfCompWorkflowDelCand
 	var orphanPodCands []wfCompOrphanPodCand
 
-	fWF, wfCands := c.evaluateArgoWorkflows(log, now, wfs, liveFirstSeen)
+	fWF, wfCands := evaluateArgoWorkflows(sc, wfs, liveFirstSeen)
 	findings = append(findings, fWF...)
 	wfDelCands = append(wfDelCands, wfCands...)
 
-	findings = append(findings, c.evaluateRayServices(log, now, rays, liveFirstSeen)...)
+	findings = append(findings, evaluateRayServices(sc, rays, liveFirstSeen)...)
 
 	if podsOK && (len(sparks) > 0 || len(flinks) > 0) {
-		fSF, podCands := c.evaluateSparkAndFlink(ctx, log, now, sparks, flinks, pods, liveFirstSeen, &rep)
+		fSF, podCands := evaluateSparkAndFlink(ctx, sc, sparks, flinks, pods, liveFirstSeen)
 		findings = append(findings, fSF...)
 		orphanPodCands = append(orphanPodCands, podCands...)
 	} else if len(flinks) > 0 {
-		findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks, &rep)...)
+		findings = append(findings, evaluateFlinkPromOnly(ctx, sc, flinks)...)
 	}
 
-	c.firstSeen.Prune(func(k string) bool {
+	sc.Check.FirstSeen().Prune(func(k string) bool {
 		return liveFirstSeen[k] || anyBlocked ||
 			(!podsOK && (strings.HasPrefix(k, "spark/") || strings.HasPrefix(k, "flink-tm/")))
 	})
@@ -202,18 +201,18 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	deduped := wfCompDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(wfCompDegradedGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
+		if sc.Events != nil && !sc.Events.Capped() {
+			emitWfCompWarning(ctx, sc, f)
 		}
 	}
 
 	if c.gcEnabled {
-		c.deleteAgedWorkflows(ctx, log, now, wfDelCands)
-		c.deleteOrphanExecutorPods(ctx, log, now, orphanPodCands)
+		deleteAgedWorkflows(ctx, d, log, now, wfDelCands)
+		deleteOrphanExecutorPods(ctx, d, log, now, orphanPodCands)
 	}
 
-	return rep.Result(&c.emitted, wfCompDegradedGauge.DeleteLabelValues,
+	return sc.Report.Result(sc.Check.Emitted(), wfCompDegradedGauge.DeleteLabelValues,
 		"workflow compute degraded: ", ", ")
 }
 
@@ -223,9 +222,8 @@ func wfCompKindPred(kind string) func(string, []string) bool {
 	}
 }
 
-func (c *wfCompGuardCheck) evaluateArgoWorkflows(
-	log logr.Logger,
-	now time.Time,
+func evaluateArgoWorkflows(
+	sc *probefw.SweepContext,
 	wfs []unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) ([]wfCompFinding, []wfCompWorkflowDelCand) {
@@ -247,7 +245,7 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 		hasArchiveFin := slices.Contains(wf.GetFinalizers(), wfCompArgoArchiveFinalizer)
 
 		if wf.GetDeletionTimestamp() != nil {
-			if hasArchiveFin && now.Sub(wf.GetDeletionTimestamp().Time) >= wfCompArgoArchiveStuckMinAge {
+			if hasArchiveFin && sc.Now.Sub(wf.GetDeletionTimestamp().Time) >= wfCompArgoArchiveStuckMinAge {
 				findings = append(findings, wfCompFinding{
 					apiVersion: cmp.Or(wf.GetAPIVersion(), apiVer),
 					kind:       "Workflow",
@@ -266,7 +264,7 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 		}
 		if hasArchiveFin && wf.GetLabels()[wfCompArgoArchiveLabel] != "Archived" {
 			since := wfCompTerminalTime(wf)
-			if probefw.ConditionAgeOrPersisted(&c.firstSeen, "wf-arch/"+ns+"/"+name, since, now, wfCompArgoArchiveStuckMinAge, liveFirstSeen, log) {
+			if probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), "wf-arch/"+ns+"/"+name, since, sc.Now, wfCompArgoArchiveStuckMinAge, liveFirstSeen, sc.Log) {
 				findings = append(findings, wfCompFinding{
 					apiVersion: cmp.Or(wf.GetAPIVersion(), apiVer),
 					kind:       "Workflow",
@@ -285,7 +283,7 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 		bloatByNS[ns]++
 
 		termAt := wfCompTerminalTime(wf)
-		if !termAt.IsZero() && now.Sub(termAt) > wfCompArgoAgedTerminalMinAge {
+		if !termAt.IsZero() && sc.Now.Sub(termAt) > wfCompArgoAgedTerminalMinAge {
 			findings = append(findings, wfCompFinding{
 				apiVersion: cmp.Or(wf.GetAPIVersion(), apiVer),
 				kind:       "Workflow",
@@ -293,7 +291,7 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 				name:       name,
 				uid:        wf.GetUID(),
 				reason:     wfCompReasonArgoAged,
-				detail:     fmt.Sprintf("Argo Workflow %s/%s terminal (%s) for %s without spec.ttlStrategy", ns, name, phase, now.Sub(termAt).Round(time.Minute)),
+				detail:     fmt.Sprintf("Argo Workflow %s/%s terminal (%s) for %s without spec.ttlStrategy", ns, name, phase, sc.Now.Sub(termAt).Round(time.Minute)),
 			})
 			if !hasArchiveFin {
 				delCands = append(delCands, wfCompWorkflowDelCand{wf: wf})
@@ -322,9 +320,8 @@ func (c *wfCompGuardCheck) evaluateArgoWorkflows(
 	return findings, delCands
 }
 
-func (c *wfCompGuardCheck) evaluateRayServices(
-	log logr.Logger,
-	now time.Time,
+func evaluateRayServices(
+	sc *probefw.SweepContext,
 	rays []unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) []wfCompFinding {
@@ -356,7 +353,7 @@ func (c *wfCompGuardCheck) evaluateRayServices(
 			continue
 		}
 		fsKey := "ray/" + ns + "/" + name
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, transitionSince, now, wfCompRayTransitionMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, transitionSince, sc.Now, wfCompRayTransitionMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		out = append(out, wfCompFinding{
@@ -372,13 +369,14 @@ func (c *wfCompGuardCheck) evaluateRayServices(
 	return out
 }
 
-func (c *wfCompGuardCheck) deleteAgedWorkflows(
+func deleteAgedWorkflows(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	cands []wfCompWorkflowDelCand,
 ) {
-	if len(cands) == 0 || c.Dyn == nil {
+	if len(cands) == 0 || d.Dyn == nil {
 		return
 	}
 	slices.SortFunc(cands, func(a, b wfCompWorkflowDelCand) int {
@@ -399,7 +397,7 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 	deleted := 0
 	for _, cand := range cands {
 		if deleted >= wfCompMaxGCPerSweep {
-			return
+			break
 		}
 		wf := cand.wf
 		ns, name := wf.GetNamespace(), wf.GetName()
@@ -408,22 +406,22 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 		}
 		targetKey := "wf/" + ns + "/" + name
 		healKey := probefw.SelfHealKey(CheckNameWorkflowComputeGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
-			return
+			d.IncError(ctx)
+			break
 		}
 		if !proceed {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
-			c.RefundGrant(ctx, now)
+		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
+			d.RefundGrant(ctx, now)
 			log.Info("DEFER: argo workflow GC target circuit open", "workflow", ns+"/"+name, "reason", reason)
 			continue
 		}
 
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           wf,
 			Action:        "gc-aged-workflow",
 			Now:           now,
@@ -432,9 +430,9 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 			FluxKey:       ns + "/" + name,
 			TargetModule:  CheckNameWorkflowComputeGuard,
 			TargetKey:     targetKey,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(k8smeta.GVRArgoWorkflow).Namespace(ns).
+			return d.Dyn.Resource(k8smeta.GVRArgoWorkflow).Namespace(ns).
 				Delete(dctx, name, kube.UIDDeleteOptions(wf.GetUID(), ""))
 		})
 		if err != nil {
@@ -442,27 +440,29 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 				log.Info("SKIP: argo workflow GC forbidden (403)", "workflow", ns+"/"+name, "error", err)
 				continue
 			}
-			c.IncError(ctx)
+			d.IncError(ctx)
 			log.Error(err, "argo workflow GC delete failed", "workflow", ns+"/"+name)
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
-				return
+			if heal.ResolvePolicy(ctx, d.Policy).IsDryRunContext(ctx) {
+				break
 			}
 			continue
 		}
-		c.Heals.Stamp(healKey, now)
-		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoWorkflow)
+		d.Heals.Stamp(healKey, now)
 		deleted++
 		log.Info("GC: deleted aged terminal Argo Workflow without ttlStrategy",
 			"workflow", ns+"/"+name, "uid", wf.GetUID())
 	}
+	if deleted > 0 {
+		d.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoWorkflow)
+	}
 }
 
-func (c *wfCompGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f wfCompFinding) {
+func emitWfCompWarning(ctx context.Context, sc *probefw.SweepContext, f wfCompFinding) {
 	cdKey := "wfcomp." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,

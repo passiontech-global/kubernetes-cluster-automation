@@ -55,7 +55,7 @@ func TestAutoscalerNodeClaimGuard_CAPIPausedForgotten(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	// Sweep 1 (T0): arms FirstSeenLedger, passes without gauge or event.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -147,7 +147,7 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -218,7 +218,7 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		})
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -282,7 +282,7 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		cs := fake.NewSimpleClientset(ev)
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -329,7 +329,7 @@ func TestAutoscalerNodeClaimGuard_PreservesFirstSeenOnTransientErrorAnd403(t *te
 	})
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	// Sweep 1 (T0): arms capi-paused/Cluster/capi-clusters/prod-eu and cas/FailedToScaleDown.
 	probetest.FreezeNow(p, base)

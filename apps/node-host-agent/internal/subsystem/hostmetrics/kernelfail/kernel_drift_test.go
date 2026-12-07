@@ -507,3 +507,37 @@ func TestKernelDriftConntrackHashsizeAndIPVSDetectOnly(t *testing.T) {
 		t.Fatal("expected LatchHostKernelDrift after 2 ticks of conntrack/IPVS posture drift")
 	}
 }
+
+func TestKernelDriftNonHealableDoesNotConsumeHealBudget(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+	f.r.deps.KernelDriftHeal = true
+
+	// Seed healthy THP and non-healable IPVS/conntrack drifts.
+	thpDir := filepath.Join(f.deps.HostRoot, "sys", "kernel", "mm", "transparent_hugepage")
+	testutil.WriteFile(t, filepath.Join(thpDir, "enabled"), "always [madvise] never\n")
+	testutil.WriteFile(t, filepath.Join(thpDir, "defrag"), "always [defer+madvise] never\n")
+	testutil.WriteFile(t, f.r.deps.ConntrackMaxFile, "1048576\n")
+	testutil.WriteFile(t, f.r.deps.ConntrackBucketsFile, "16384\n")
+	testutil.WriteFile(t, f.r.deps.IPVSFile, "IP Virtual Server\nTCP 0A000001:0050 rr\n")
+	testutil.WriteFile(t, f.r.deps.IPVSConnReuseModeFile, "0\n")
+
+	var healCalls int
+	f.r.deps.RunHostCmd = func(_ context.Context, _ ...string) (string, error) {
+		healCalls++
+		return "", nil
+	}
+
+	f.r.updateKernelDrift(context.Background())
+	if _, err := os.Stat(f.r.statePath(kernelDriftHealBudgetFile)); !os.IsNotExist(err) {
+		t.Fatal("non-healable conntrack/IPVS drift consumed heal budget file")
+	}
+
+	// Next tick (same timestamp, within 10m budget window): THP drifts -> heal must fire!
+	testutil.WriteFile(t, filepath.Join(thpDir, "enabled"), "[always] madvise never\n")
+	f.r.updateKernelDrift(context.Background())
+	if healCalls == 0 {
+		t.Fatal("expected THP heal to run (budget was wrongly consumed by non-healable drifts)")
+	}
+}

@@ -261,7 +261,7 @@ func isYAMLMergeKey(kn *yaml3.Node) bool {
 	if kn == nil || kn.Kind != yaml3.ScalarNode {
 		return false
 	}
-	return kn.Tag == "!!merge" || (kn.Style == 0 && kn.Value == "<<")
+	return kn.Tag == "!!merge" || (kn.Tag == "" && kn.Style == 0 && kn.Value == "<<")
 }
 
 // yamlMergeInto splices the mapping(s) referenced by a `<<` value

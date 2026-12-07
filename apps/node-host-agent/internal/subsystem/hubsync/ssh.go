@@ -163,11 +163,31 @@ func (c *sshConn) Close() error { return c.link.Close() }
 // it to the tmp path so concurrent runs never share a staging inode.
 func (c *sshConn) StageSuffix() string { return c.nonce }
 
+// commandTimeout returns the SSH command budget for rawCmd. Systemd unit
+// mutations (restart, enable --now, daemon-reload) block until ExecStartPost
+// finishes (up to 45s /readyz poll in unit.go), so bounding them by the 15s
+// SSH dial timeout falsely trips the Canary-1 rollout breaker.
+func (c *sshConn) commandTimeout(rawCmd string) time.Duration {
+	if strings.HasPrefix(rawCmd, "systemctl ") {
+		op := c.opTimeout
+		if op <= 0 {
+			op = 90 * time.Second
+		} else if op > 180*time.Second {
+			op = 180 * time.Second
+		}
+		if op > c.timeout {
+			return op
+		}
+	}
+	return c.timeout
+}
+
 func (c *sshConn) Run(ctx context.Context, cmd string) (string, error) {
+	timeout := c.commandTimeout(cmd)
 	if c.sudo {
 		cmd = "sudo -n " + cmd
 	}
-	out, runErr := c.link.CombinedOutputCapped(ctx, c.log, c.timeout, cmd,
+	out, runErr := c.link.CombinedOutputCapped(ctx, c.log, timeout, cmd,
 		sshclient.DefaultMaxOutputBytes)
 	if runErr != nil && ctx.Err() != nil {
 		return "", runErr

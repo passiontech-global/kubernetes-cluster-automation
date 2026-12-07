@@ -15,10 +15,41 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/discovery"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 )
+
+type fakeServerVersionDiscovery struct {
+	*fakediscovery.FakeDiscovery
+	fn func() (*version.Info, error)
+}
+
+func (f fakeServerVersionDiscovery) ServerVersion() (*version.Info, error) {
+	return f.fn()
+}
+
+type fakeServerVersionCS struct {
+	kubernetes.Interface
+	disc discovery.DiscoveryInterfaces
+}
+
+func (f fakeServerVersionCS) Discovery() discovery.DiscoveryInterfaces {
+	return f.disc
+}
+
+func withServerVersionCS(cs *fake.Clientset, fn func() (*version.Info, error)) kubernetes.Interface {
+	return fakeServerVersionCS{
+		Interface: cs,
+		disc: fakeServerVersionDiscovery{
+			FakeDiscovery: cs.Discovery().(*fakediscovery.FakeDiscovery),
+			fn:            fn,
+		},
+	}
+}
 
 func makeSkewNode(name, kubelet, runtime, kernel string) *corev1.Node {
 	n := probetest.ReadyWorkerNode(name, "", 0, false)
@@ -75,13 +106,13 @@ func TestK8sVersionSkewAPIGuardNodeSkewAndFleetDrift(t *testing.T) {
 	nOld := makeSkewNode("node-old", "v1.30.9", "containerd://1.7.18", "6.6.0-10-generic")
 
 	cs := fake.NewSimpleClientset(n1, n2, nNewer, nOld)
+	cs.Discovery().(*fakediscovery.FakeDiscovery).FakedServerVersion = &version.Info{
+		Major: "1", Minor: "33", GitVersion: "v1.33.2",
+	}
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, base)
 
-	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
-	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
-		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.2"}, nil
-	}
+	chk := NewK8sVersionSkewAPIGuardCheck(d)
 
 	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
@@ -105,7 +136,7 @@ func TestK8sVersionSkewAPIGuardNodeSkewAndFleetDrift(t *testing.T) {
 		t.Fatal("kubelet 1.31 with apiserver 1.33 (lag=2) must be allowed")
 	}
 
-	evs, err := cs.EventsV1().Events(k8sSkewEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 K8sVersionSkewDetected events, got %d err=%v", len(evs.Items), err)
 	}
@@ -144,11 +175,11 @@ func TestK8sVersionSkewAPIGuardHelmScanHeavyCadenceAndZipBomb(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(secOld, secDeployed, secBomb)
-	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
-	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
-		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.0"}, nil
+	cs.Discovery().(*fakediscovery.FakeDiscovery).FakedServerVersion = &version.Info{
+		Major: "1", Minor: "33", GitVersion: "v1.33.0",
 	}
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d)
 
 	// Sweep 1: HeavyCadence due -> detects removed APIs in deployed chart (ignores superseded).
 	probetest.FreezeNow(d, base)
@@ -208,16 +239,14 @@ func TestK8sVersionSkewAPIGuardServerVersionErrSkipsHelmScan(t *testing.T) {
 	sec := makeHelmReleaseSecret("apps", "my-chart", 1, "deployed",
 		"apiVersion: networking.k8s.io/v1alpha1\nkind: IPAddress\n")
 	cs := fake.NewSimpleClientset(sec)
-	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
-
 	failVer := true
-	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+	d := probetest.NewDeps(withServerVersionCS(cs, func() (*version.Info, error) {
 		if failVer {
 			return nil, errors.New("apiserver unreachable")
 		}
 		return &version.Info{Major: "1", Minor: "31", GitVersion: "v1.31.0"}, nil
-	}
+	}), probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d)
 
 	// Sweep 1: srvErr != nil and no targetMinorOverride -> skips scanHelmDue (must NOT fall back to 1.35 and cache 30m false positive).
 	probetest.FreezeNow(d, base)
@@ -251,14 +280,12 @@ func TestK8sVersionSkewAPIGuardCachesServerVersionPerCadence(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	node := makeSkewNode("n1", "v1.33.1", "containerd://1.7.20", "6.8.0-45-generic")
 	cs := fake.NewSimpleClientset(node)
-	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
-
 	var calls int
-	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+	d := probetest.NewDeps(withServerVersionCS(cs, func() (*version.Info, error) {
 		calls++
 		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.2"}, nil
-	}
+	}), probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d)
 
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, context.Background(), d, chk)
@@ -316,11 +343,11 @@ func TestMajorityValueNoFalsePositiveOnTiesAndSmallClusters(t *testing.T) {
 		if len(nodes) == 4 {
 			cs = fake.NewSimpleClientset(nodes[0], nodes[1], nodes[2], nodes[3])
 		}
-		d := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
-		chk.serverVersionFn = func(context.Context) (*version.Info, error) {
-			return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.1"}, nil
+		cs.Discovery().(*fakediscovery.FakeDiscovery).FakedServerVersion = &version.Info{
+			Major: "1", Minor: "33", GitVersion: "v1.33.1",
 		}
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewK8sVersionSkewAPIGuardCheck(d)
 		res := probetest.Drive(t, context.Background(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass on %d-node tie/50-50 cluster, got %+v", len(nodes), res)

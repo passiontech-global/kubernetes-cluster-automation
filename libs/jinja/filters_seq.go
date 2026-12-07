@@ -694,18 +694,17 @@ func filterFlattenBudget(v any, steps *int) (any, error) {
 			out = append(out, x)
 			return nil
 		}
-		items := sv.sliceAny()
 		if depth >= flattenMaxDepth {
 			// Depth cap keeps a self-referential list from
 			// recursing forever — keep the tail unexpanded.
-			if len(out)+len(items) > flattenMaxOut {
+			if len(out)+sv.len() > flattenMaxOut {
 				return fmt.Errorf("flatten: output exceeds %d elements", flattenMaxOut)
 			}
-			out = append(out, items...)
+			out = sv.appendTo(out)
 			return nil
 		}
-		for _, it := range items {
-			if err := rec(it, depth+1); err != nil {
+		for i := range sv.len() {
+			if err := rec(sv.at(i), depth+1); err != nil {
 				return err
 			}
 			if len(out) > flattenMaxOut {
@@ -736,12 +735,21 @@ func filterMinMax(v any, name string, wantMax bool) (any, error) {
 		return Undefined{name}, nil
 	}
 	best := l[0]
+	var totalSteps int
 	for _, it := range l[1:] {
+		var (
+			less bool
+			err  error
+		)
 		if wantMax {
-			if minMaxLess(best, it) {
-				best = it
-			}
-		} else if minMaxLess(it, best) {
+			less, err = minMaxLess(best, it, &totalSteps)
+		} else {
+			less, err = minMaxLess(it, best, &totalSteps)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if less {
 			best = it
 		}
 	}

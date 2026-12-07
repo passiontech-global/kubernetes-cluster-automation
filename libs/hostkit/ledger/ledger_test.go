@@ -893,3 +893,48 @@ func TestCooldownAndFirstSeenPruneExpiredHeapWatermarkAndStaleEntries(t *testing
 		}
 	})
 }
+
+func TestFIFOOrderRingWraparoundAndShrink(t *testing.T) {
+	var f fifoOrder[int]
+	// Duplicate pushes are ignored; wrap-around after middle removes never overwrites live slots.
+	for i := range 8 {
+		f.push(i)
+		f.push(i) // idempotent
+	}
+	f.remove(3)
+	f.remove(5)
+	f.push(8)
+	f.push(9)
+
+	// Remaining keys in strict FIFO insertion order: 0, 1, 2, 4, 6, 7, 8, 9.
+	want := []int{0, 1, 2, 4, 6, 7, 8, 9}
+	for _, w := range want {
+		got, ok := f.popOldest()
+		if !ok || got != w {
+			t.Fatalf("popOldest() = (%d, %v), want (%d, true)", got, ok, w)
+		}
+	}
+	if got, ok := f.popOldest(); ok || got != 0 {
+		t.Fatalf("expected empty popOldest, got (%d, %v)", got, ok)
+	}
+	if f.ring != nil || f.pos != nil || f.count != 0 || f.used != 0 {
+		t.Fatalf("expected zeroed ring after drain, got ring=%v pos=%v count=%d used=%d", f.ring, f.pos, f.count, f.used)
+	}
+
+	// Grow beyond initial capacity, then remove most entries -> triggers shrink compaction.
+	for i := range 64 {
+		f.push(i)
+	}
+	for i := range 60 {
+		f.remove(i)
+	}
+	if len(f.ring) > 16 {
+		t.Fatalf("expected ring to shrink after mass removal, len=%d", len(f.ring))
+	}
+	for i := 60; i < 64; i++ {
+		got, ok := f.popOldest()
+		if !ok || got != i {
+			t.Fatalf("post-shrink popOldest() = (%d, %v), want (%d, true)", got, ok, i)
+		}
+	}
+}

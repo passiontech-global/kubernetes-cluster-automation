@@ -34,12 +34,13 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -87,20 +88,37 @@ func init() {
 }
 
 type kafkaConnGuardCheck struct {
-	*probefw.Deps
-
 	restartEnabled bool
 	firstSeen      state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
 }
 
 // NewKafkaConnectRebalanceGuardCheck constructs the kafka-connect-rebalance-guard check.
 func NewKafkaConnectRebalanceGuardCheck(d *probefw.Deps) probefw.Check {
-	return &kafkaConnGuardCheck{
-		Deps:           d,
+	c := &kafkaConnGuardCheck{
 		restartEnabled: envx.Gate(kafkaConnRestartEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameKafkaConnectRebalanceGuard,
+		Gauge:         kafkaConnDegradedGauge,
+		WhyPrefix:     "kafka connect degraded: ",
+		JoinSep:       ", ",
+		EventCooldown: kafkaConnEventCooldown,
+		Run:           c.run,
+	})
+}
+
+func newKafkaConnectRebalanceGuardForTest(d *probefw.Deps) (probefw.Check, *kafkaConnGuardCheck) {
+	c := &kafkaConnGuardCheck{
+		restartEnabled: envx.Gate(kafkaConnRestartEnv, true),
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameKafkaConnectRebalanceGuard,
+		Gauge:         kafkaConnDegradedGauge,
+		WhyPrefix:     "kafka connect degraded: ",
+		JoinSep:       ", ",
+		EventCooldown: kafkaConnEventCooldown,
+		Run:           c.run,
+	}), c
 }
 
 type kafkaConnFinding struct {
@@ -118,27 +136,24 @@ type kafkaConnRestartCand struct {
 	taskID string // non-empty => strimzi.io/restart-task; empty => strimzi.io/restart=true
 }
 
-func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, kafkaConnEventCooldown)
+func (c *kafkaConnGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d, log, now := sc.Deps, sc.Log, sc.Now
 
-	var rep probefw.SweepReport
 	var connectors, rebalances []unstructured.Unstructured
 	var connBlocked, rebBlocked bool
-	if c.Dyn != nil {
-		connectors, _, connBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaConnector, probefw.OptionalCRDOpts{
+	if d.Dyn != nil {
+		connectors, _, connBlocked = d.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaConnector, probefw.OptionalCRDOpts{
 			Kind:   "KafkaConnector",
-			Rep:    &rep,
-			Ledger: &c.emitted,
+			Rep:    &sc.Report,
+			Ledger: sc.Check.Emitted(),
 			CarryPred: func(_ string, lv []string) bool {
 				return len(lv) >= 3 && (lv[2] == kafkaConnReasonConnectorFailed || lv[2] == kafkaConnReasonTaskFailed)
 			},
 		})
-		rebalances, _, rebBlocked = c.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaRebalance, probefw.OptionalCRDOpts{
+		rebalances, _, rebBlocked = d.ListOptionalCRD(ctx, log, k8smeta.GVRStrimziKafkaRebalance, probefw.OptionalCRDOpts{
 			Kind:   "KafkaRebalance",
-			Rep:    &rep,
-			Ledger: &c.emitted,
+			Rep:    &sc.Report,
+			Ledger: sc.Check.Emitted(),
 			CarryPred: func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[2] == kafkaConnReasonRebalanceStuck
 			},
@@ -148,18 +163,17 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 	hasWorkloads := len(connectors) > 0 || len(rebalances) > 0
 	var podsBlocked bool
 	if !hasWorkloads {
-		hasWorkloads, podsBlocked = c.hasConnectPods(ctx, log, &rep)
+		hasWorkloads, podsBlocked = c.hasConnectPods(ctx, sc)
 	}
 	if !hasWorkloads {
 		if !connBlocked && !rebBlocked && !podsBlocked {
 			c.firstSeen.Prune(func(string) bool { return false })
 		} else if podsBlocked {
-			rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 				return len(lv) >= 3 && lv[2] == kafkaConnReasonPromTaskFailed
 			})
 		}
-		return rep.Result(&c.emitted, kafkaConnDegradedGauge.DeleteLabelValues,
-			"kafka connect degraded: ", ", ")
+		return sc.Finish()
 	}
 
 	liveFirstSeen := map[string]bool{}
@@ -173,7 +187,7 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		connIndex[cr.GetNamespace()+"/"+cr.GetName()] = cr
-		f, hc := c.evaluateConnector(ctx, log, now, cr, liveFirstSeen)
+		f, hc := c.evaluateConnector(ctx, d, log, now, cr, liveFirstSeen)
 		findings = append(findings, f...)
 		restartCands = append(restartCands, hc...)
 	}
@@ -186,7 +200,7 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 		findings = append(findings, c.evaluateRebalance(log, now, rb, liveFirstSeen)...)
 	}
 
-	promFindings, promFailed := c.evaluateProm(ctx, log, now, &rep, connIndex, liveFirstSeen)
+	promFindings, promFailed := c.evaluateProm(ctx, sc, connIndex, liveFirstSeen)
 	findings = append(findings, promFindings...)
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -208,27 +222,40 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 	deduped := kafkaConnDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(kafkaConnDegradedGauge, tk, []string{f.ns, f.name, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		sc.Emit(tk, []string{f.ns, f.name, f.reason}, f.detail)
+		if sc.Events != nil {
+			cdKey := "kafkaconn." + f.ns + "." + f.name + "." + f.reason
+			sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: f.ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: f.apiVersion,
+					Kind:       f.kind,
+					Namespace:  f.ns,
+					Name:       f.name,
+					UID:        f.uid,
+				},
+				Reason: kafkaConnEventReason,
+				Note:   f.detail,
+			})
+		}
 	}
 
 	if c.restartEnabled && len(restartCands) > 0 {
-		c.applyRestartAnnotations(ctx, log, now, restartCands)
+		c.applyRestartAnnotations(ctx, d, log, now, restartCands)
 	}
 
-	return rep.Result(&c.emitted, kafkaConnDegradedGauge.DeleteLabelValues,
-		"kafka connect degraded: ", ", ")
+	return sc.Finish()
 }
 
-func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) (found, blocked bool) {
-	if c.CS == nil {
+func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, sc *probefw.SweepContext) (found, blocked bool) {
+	if sc.Deps.CS == nil {
 		return false, false
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
-			rep.InfraErr(fmt.Errorf("list pods: %w", err))
-			log.V(1).Info("Pod list failed in kafka-connect-rebalance-guard presence check", "error", err)
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+			sc.Log.V(1).Info("Pod list failed in kafka-connect-rebalance-guard presence check", "error", err)
 		}
 		return false, true
 	}
@@ -248,6 +275,7 @@ func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, log logr.Logge
 
 func (c *kafkaConnGuardCheck) evaluateConnector(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	cr *unstructured.Unstructured,
@@ -315,7 +343,7 @@ func (c *kafkaConnGuardCheck) evaluateConnector(
 	}
 
 	if len(findings) == 0 {
-		c.RecordTargetHealthy(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey)
+		d.RecordTargetHealthy(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey)
 	}
 	return findings, cands
 }
@@ -361,28 +389,26 @@ func (c *kafkaConnGuardCheck) evaluateRebalance(
 
 func (c *kafkaConnGuardCheck) evaluateProm(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	connIndex map[string]*unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
 ) ([]kafkaConnFinding, bool) {
 	carryPred := func(_ string, lv []string) bool {
 		return len(lv) >= 3 && lv[2] == kafkaConnReasonPromTaskFailed
 	}
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: kafkaConnPromQueries})
+	promRes := sc.PromSweep(ctx, probefw.PromSweepOpts{Queries: kafkaConnPromQueries})
 	if promRes.Skipped() {
 		var err error
 		if promRes.CircuitOpen {
 			err = promRes.Err
 		}
-		rep.CarryPromLedger(&c.emitted, "prometheus unavailable", nil, carryPred, err)
+		sc.Report.CarryPromLedger(sc.Check.Emitted(), "prometheus unavailable", nil, carryPred, err)
 		return nil, true
 	}
 	res, ok := promRes.ByName("connect_task_status")
 	if !ok || res.Err != nil {
-		log.V(1).Info("prometheus connect_task_status failed, carrying held gauges", "err", res.Err)
-		rep.CarryPromLedger(&c.emitted, "prometheus connect_task_status failed", nil, carryPred, nil)
+		sc.Log.V(1).Info("prometheus connect_task_status failed, carrying held gauges", "err", res.Err)
+		sc.Report.CarryPromLedger(sc.Check.Emitted(), "prometheus connect_task_status failed", nil, carryPred, nil)
 		return nil, true
 	}
 	if len(res.Samples) == 0 {
@@ -414,7 +440,7 @@ func (c *kafkaConnGuardCheck) evaluateProm(
 			since = kafkaConnReadyFalseSince(cr)
 		}
 		fsKey := "prom/" + ns + "/" + connName + "/" + taskID
-		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, kafkaConnFailedMinAge, liveFirstSeen, log) {
+		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, sc.Now, kafkaConnFailedMinAge, liveFirstSeen, sc.Log) {
 			continue
 		}
 		f := kafkaConnFinding{

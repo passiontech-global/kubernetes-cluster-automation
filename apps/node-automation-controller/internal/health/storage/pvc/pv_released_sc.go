@@ -100,7 +100,7 @@ func (c *pvcLifecycleGuardCheck) scanDefaultStorageClasses(
 		note = fmt.Sprintf("cluster has 0 default StorageClasses across %d StorageClasses; expected 1", len(scs))
 	}
 	scDefaultRep.Flag(storageClassDefaultAnomalyGauge, reason, []string{reason})
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "sc-default/"+reason,
+	probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "sc-default/"+reason,
 		pvcExtEventCooldown, now, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("sc-default."+reason, reason, now),
 			Namespace: "default",

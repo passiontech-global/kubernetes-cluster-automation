@@ -87,12 +87,10 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		tooFresh := initHealPod("apps", "web-fresh", "ReplicaSet", "web-rs", now.Add(-14*time.Minute), false, "CrashLoopBackOff")
 		sibFresh := initHealPod("apps", "web-sib-fresh", "ReplicaSet", "web-rs", now.Add(-time.Hour), true, "")
 		csFresh := fake.NewSimpleClientset(tooFresh, sibFresh)
-		chkFresh := NewInitContainerWedgeGuardCheck(probetest.NewDeps(csFresh, probetest.OpDyn())).(*initWedgeGuardCheck)
-		if !chkFresh.evictEnabled {
-			t.Fatal("init wedge auto-heal must default ON")
-		}
-		probetest.FreezeNow(chkFresh.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkFresh.Deps, chkFresh)
+		dFresh := probetest.NewDeps(csFresh, probetest.OpDyn())
+		chkFresh := NewInitContainerWedgeGuardCheck(dFresh)
+		probetest.FreezeNow(dFresh, now)
+		_ = probetest.Drive(t, t.Context(), dFresh, chkFresh)
 		if evs := rolloutEvictedPods(csFresh); len(evs) != 0 {
 			t.Fatalf("<15m must stay observe-only, evicted=%v", evs)
 		}
@@ -107,9 +105,9 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		pol.ConfigureBudget(5, time.Hour)
 		pol.ConfigureTargetBreaker(3, time.Hour)
 		d.Policy = pol
-		chk := NewInitContainerWedgeGuardCheck(d).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(d)
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		if evs := rolloutEvictedPods(cs); len(evs) != 1 || evs[0] != "apps/web-wedged-0" {
 			t.Fatalf("expected single eviction of oldest wedged pod apps/web-wedged-0, got %v", evs)
 		}
@@ -137,10 +135,11 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 
 		objs := append([]runtime.Object{sole, imgPull, imgSib, cfgErr, cfgSib, unowned}, sysPods...)
 		cs := fake.NewSimpleClientset(objs...)
-		chk := NewInitContainerWedgeGuardCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewInitContainerWedgeGuardCheck(d)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		if evs := rolloutEvictedPods(cs); len(evs) != 0 {
 			t.Fatalf("expected 0 evictions for excluded/0-sibling pods, got %v", evs)
 		}
@@ -173,9 +172,10 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 			},
 		}
 		csMaint := fake.NewSimpleClientset(wedged, ready, kuredDS)
-		chkMaint := NewInitContainerWedgeGuardCheck(probetest.NewDeps(csMaint, probetest.OpDyn())).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chkMaint.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
+		dMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
+		chkMaint := NewInitContainerWedgeGuardCheck(dMaint)
+		probetest.FreezeNow(dMaint, now)
+		_ = probetest.Drive(t, t.Context(), dMaint, chkMaint)
 		if evs := rolloutEvictedPods(csMaint); len(evs) != 0 {
 			t.Fatalf("maintenance hold must block eviction, got %v", evs)
 		}
@@ -189,10 +189,10 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		polBrk.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
 		_, _ = polBrk.TryAcquireTarget(CheckNameInitContainerWedgeGuard, "apps/web-rs", now)
 		dBrk.Policy = polBrk
-		chkBrk := NewInitContainerWedgeGuardCheck(dBrk).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chkBrk.Deps, now)
+		chkBrk := NewInitContainerWedgeGuardCheck(dBrk)
+		probetest.FreezeNow(dBrk, now)
 
-		_ = probetest.Drive(t, t.Context(), chkBrk.Deps, chkBrk)
+		_ = probetest.Drive(t, t.Context(), dBrk, chkBrk)
 		if evs := rolloutEvictedPods(csBrk); len(evs) != 0 {
 			t.Fatalf("open TargetBreaker must block eviction, got %v", evs)
 		}
@@ -223,9 +223,9 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		polCont.ConfigureTargetBreaker(1, time.Hour)
 		_, _ = polCont.TryAcquireTarget(CheckNameInitContainerWedgeGuard, "apps/web-rs", now)
 		dCont.Policy = polCont
-		chkCont := NewInitContainerWedgeGuardCheck(dCont).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chkCont.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkCont.Deps, chkCont)
+		chkCont := NewInitContainerWedgeGuardCheck(dCont)
+		probetest.FreezeNow(dCont, now)
+		_ = probetest.Drive(t, t.Context(), dCont, chkCont)
 		if evs := rolloutEvictedPods(csCont); len(evs) != 1 || evs[0] != "apps/other-wedged" {
 			t.Fatalf("open TargetBreaker on web-rs must not starve other-rs, got %v", evs)
 		}
@@ -260,9 +260,10 @@ func TestInitContainerWedgeAutoHealAndExclusions(t *testing.T) {
 		priorSib := initHealPod("apps", "prior-sib", "ReplicaSet", "rs-prior", now.Add(-time.Hour), true, "")
 
 		cs := fake.NewSimpleClientset(recentSched, schedSib, priorInit, priorSib)
-		chk := NewInitContainerWedgeGuardCheck(probetest.NewDeps(cs, probetest.OpDyn())).(*initWedgeGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewInitContainerWedgeGuardCheck(d)
+		probetest.FreezeNow(d, now)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		if evs := rolloutEvictedPods(cs); len(evs) != 0 {
 			t.Fatalf("recently-scheduled and slow-prior-init pods must not be evicted, got %v", evs)
 		}

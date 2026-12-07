@@ -24,7 +24,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -36,11 +35,6 @@ import (
 type liqoTunnelHealthCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; one goroutine runs a given check
-	// per sweep).
-	emitted state.GaugeLedger[string]
 	// endpoints carries each scanned CR's last-seen tunnel endpoint
 	// ("<ns>/<name>" → addr/fqdn) — the A3 stale-conntrack detector:
 	// when a peer's WireGuard endpoint moves (remote re-anchored to a
@@ -52,11 +46,16 @@ type liqoTunnelHealthCheck struct {
 	endpoints map[string]string
 }
 
-// NewLiqoTunnelHealthCheck builds the liqo check — its only state is
-// the emitted-gauge ledger; gateway-bounce cooldowns ride the shared
-// Deps.Heals set.
+// NewLiqoTunnelHealthCheck builds the liqo check backed by
+// probefw.NewManagedCheck; gateway-bounce cooldowns ride the shared Deps.Heals set.
 func NewLiqoTunnelHealthCheck(d *probefw.Deps) probefw.Check {
-	return &liqoTunnelHealthCheck{Deps: d}
+	c := &liqoTunnelHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLiqoTunnelHealth,
+		Gauge:     liqoPeerUnhealthyGauge,
+		WhyPrefix: fmt.Sprintf("liqo peers disconnected >=%s: ", liqoPeerDisconnectMinAge),
+		Run:       c.run,
+	})
 }
 
 const (
@@ -204,7 +203,8 @@ type liqoPeerFinding struct {
 // one key per peer — the endpoint bounce and a disconnect bounce
 // share it) — a wedged wireguard re-handshake is the only fix a pod
 // restart can force.
-func (p *liqoTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
+func (p *liqoTunnelHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	// The CR scan needs dyn — a missing client is a wiring bug, not
 	// "no signal" (same posture as the scylla check).
 	if r := p.RequireDyn("liqo tunnel check"); r != nil {
@@ -332,26 +332,24 @@ func (p *liqoTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	var rep probefw.SweepReport
 	for _, f := range found {
-		rep.Emit(liqoPeerUnhealthyGauge, f.peer+"/"+f.reason,
+		sc.Emit(f.peer+"/"+f.reason,
 			[]string{f.peer, f.reason}, f.peer+"("+f.reason+")")
 	}
 	// Tuples emitted by families this sweep could not list carry
 	// forward — "can't tell" must not read as resolved and flap
 	// the peer alert off.
-	rep.CarryLedgerWhere(&p.emitted, "liqo resource list forbidden (403)", func(_ string, lv []string) bool {
+	sc.CarryLedgerWhere("liqo resource list forbidden (403)", func(_ string, lv []string) bool {
 		return len(lv) == 2 && liqoReasonForbidden(lv[1], forbidden)
 	})
-	rep.Close(&p.emitted, liqoPeerUnhealthyGauge.DeleteLabelValues)
+	res := sc.Finish()
 
 	if len(found) > 0 {
 		if err := p.bounceLiqoGateways(ctx, log, found, now); err != nil {
 			return probefw.Result{Infra: err}
 		}
 	}
-	return rep.Verdict(fmt.Sprintf(
-		"liqo peers disconnected >=%s: ", liqoPeerDisconnectMinAge), ", ")
+	return res
 }
 
 // liqoTunnelCRs is the networking.liqo.io family the peer scan

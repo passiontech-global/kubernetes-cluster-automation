@@ -103,7 +103,7 @@ func TestPVCLifecycleGuardVolumePopulatorMissingAndHealthy(t *testing.T) {
 	dyn := testutil.NewFakeDyn(pvcPopulatorListKinds(), vp)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -174,7 +174,7 @@ func TestPVCLifecycleGuardCSIStorageCapacity(t *testing.T) {
 	cs := fake.NewSimpleClientset(liveNode, cscZero, cscOrphan, cscHealthy)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -255,7 +255,7 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 		cs := fake.NewSimpleClientset(pvc, ebsCSIPod)
 		dyn := testutil.NewFakeDyn(pvcPopulatorListKinds(), vp)
 		p := probetest.NewDeps(cs, dyn)
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPPvcLifecycleGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -312,7 +312,7 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		chk := chkPPvcLifecycleGuardCheck
 		// Sweep 1: emit csc-403 gauge.
@@ -357,7 +357,7 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chk := NewPVCLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		if res1 := probetest.Drive(t, t.Context(), p, chk); res1.Pass {
 			t.Fatal("expected initial FAIL for orphaned node CSIStorageCapacity")

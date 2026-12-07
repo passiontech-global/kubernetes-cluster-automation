@@ -907,3 +907,118 @@ func TestParseTimeoutRejectsNonFiniteAndOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestRegressionHK1HK2HK4AndErrBodyCap(t *testing.T) {
+	t.Parallel()
+
+	// HK-1: explicit power fields precede billing status/state, and 0/1/true/false strings work.
+	hk1Cases := []struct {
+		name string
+		svc  map[string]any
+		want PowerState
+	}{
+		{"power_status_overrides_billing_status", map[string]any{"status": 1, "power_status": "stopped"}, PowerOff},
+		{"powerState_overrides_active_status", map[string]any{"status": "active", "powerState": "off"}, PowerOff},
+		{"power_state_zero_string", map[string]any{"power_state": "0", "status": 1}, PowerOff},
+		{"power_state_false_string", map[string]any{"power_state": "false", "status": "active"}, PowerOff},
+		{"power_state_one_string", map[string]any{"power_state": "1", "status": 0}, PowerOn},
+		{"power_state_true_string", map[string]any{"power_state": "true"}, PowerOn},
+		{"power_state_numeric_zero", map[string]any{"power_state": 0, "status": 1}, PowerOff},
+		{"power_state_stopping_does_not_fall_through", map[string]any{"power_state": "stopping", "status": 1}, PowerUnknown},
+		{"empty_power_state_falls_through_to_powerState", map[string]any{"power_state": "", "powerState": "0"}, PowerOff},
+		{"status_zero_string", map[string]any{"status": "0"}, PowerOff},
+	}
+	for _, tc := range hk1Cases {
+		if got := tmcPowerState(tc.svc); got != tc.want {
+			t.Errorf("HK-1 %s: tmcPowerState(%v) = %q, want %q", tc.name, tc.svc, got, tc.want)
+		}
+	}
+
+	// HK-2: Virtualizor and common float64 helpers reject non-integral / non-finite floats.
+	for _, raw := range []any{0.5, -0.5, 1.9, math.NaN(), math.Inf(1), math.Inf(-1), 2, "2"} {
+		if got := virtPowerState(raw); got != PowerUnknown {
+			t.Errorf("HK-2 virtPowerState(%v) = %q, want PowerUnknown", raw, got)
+		}
+	}
+	if virtPowerState(0.0) != PowerOff || virtPowerState(1.0) != PowerOn || virtPowerState(false) != PowerOff || virtPowerState(true) != PowerOn {
+		t.Fatal("HK-2 virtPowerState rejected valid 0/1/bool")
+	}
+	for _, raw := range []any{0.5, -0.5, 1.9, math.NaN(), math.Inf(1), 1e20, float64(math.MaxInt64)} {
+		if n, ok := ToIntAny(raw); ok {
+			t.Errorf("HK-2 ToIntAny(%v) = (%d, true), want (_, false)", raw, n)
+		}
+	}
+	if n, ok := ToIntAny(42.0); !ok || n != 42 {
+		t.Fatalf("HK-2 ToIntAny(42.0) = (%d, %v), want (42, true)", n, ok)
+	}
+	if got := AnyToString(0.5); got != "0.5" {
+		t.Fatalf("HK-2 AnyToString(0.5) = %q, want 0.5", got)
+	}
+	if got := AnyToString(math.NaN()); got != "NaN" {
+		t.Fatalf("HK-2 AnyToString(NaN) = %q, want NaN", got)
+	}
+	if got := AnyToString(7.0); got != "7" {
+		t.Fatalf("HK-2 AnyToString(7.0) = %q, want 7", got)
+	}
+
+	// HK-4: Contabo stops on empty page even if totalPages is huge.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+	}))
+	defer authSrv.Close()
+	var contaboPages atomic.Int32
+	contaboSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		contaboPages.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":        []any{},
+			"_pagination": map[string]any{"totalPages": 100000},
+		})
+	}))
+	defer contaboSrv.Close()
+	cc, err := NewContaboClient(ContaboConfig{APIURL: contaboSrv.URL, AuthURL: authSrv.URL})
+	if err != nil {
+		t.Fatalf("NewContaboClient: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+	if _, err := cc.ListInstances(t.Context()); err != nil {
+		t.Fatalf("HK-4 empty page ListInstances err = %v", err)
+	}
+	if contaboPages.Load() != 1 {
+		t.Fatalf("HK-4 Contabo empty page fetched %d pages, want 1", contaboPages.Load())
+	}
+
+	// HK-4: Datahub hits hard pagination cap when server lies indefinitely.
+	dhSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":       []map[string]any{{"vpsid": 1}},
+			"totalPages": 99999,
+		})
+	}))
+	defer dhSrv.Close()
+	dc, err := NewDatahubClient(DatahubConfig{APIURL: dhSrv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatalf("NewDatahubClient: %v", err)
+	}
+	defer func() { _ = dc.Close() }()
+	if _, err := dc.ListInstances(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("HK-4 Datahub unbounded pagination err = %v, want exceeded cap error", err)
+	}
+
+	// Error body excerpt cap (~512 B) + non-http scheme rejection.
+	bigErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write(bytes.Repeat([]byte("WAF-BLOCK-"), 200))
+	}))
+	defer bigErrSrv.Close()
+	dcErr, err := NewDatahubClient(DatahubConfig{APIURL: bigErrSrv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatalf("NewDatahubClient: %v", err)
+	}
+	defer func() { _ = dcErr.Close() }()
+	if _, err := dcErr.ListInstances(t.Context()); err == nil || len(err.Error()) > 560 {
+		t.Fatalf("expected capped error body, got len=%d err=%v", len(err.Error()), err)
+	}
+	if _, err := NewDatahubClient(DatahubConfig{APIURL: "ftp://user:secret@example.com/api"}); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected ftp scheme rejected without leaking userinfo, got err=%v", err)
+	}
+}

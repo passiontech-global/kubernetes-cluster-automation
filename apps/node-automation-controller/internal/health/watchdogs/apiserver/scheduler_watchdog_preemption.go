@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -57,13 +56,14 @@ type preemptionLoopTarget struct {
 
 func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	preemptedEvents []corev1.Event,
 	pods []corev1.Pod,
-	rep *probefw.SweepReport,
 ) {
-	p.preemptionEventCooldown.PruneExpired(now, schedulerPreemptionEventCooldown)
+	log := sc.Log
+	now := sc.Now
+	d := sc.Deps
+	sc.Check.EventCooldown().PruneExpired(now, schedulerPreemptionEventCooldown)
 
 	// Index candidate Pending/Unschedulable pods (never touch SchedulingGated pods).
 	pendingByKey := make(map[string]*corev1.Pod)
@@ -101,13 +101,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 			if preemptor == nil {
 				continue
 			}
-			cnt := 1
-			if ev.Count > 1 && !ev.FirstTimestamp.IsZero() {
-				fd := now.Sub(ev.FirstTimestamp.Time)
-				if fd >= 0 && fd <= schedulerPreemptionLoopWindow {
-					cnt = int(ev.Count)
-				}
-			}
+			cnt := k8sevents.EventCountInWindow(ev, schedulerPreemptionLoopWindow, now)
 			victimsByPod[preemptor.Namespace+"/"+preemptor.Name] += cnt
 		}
 	}
@@ -115,7 +109,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	var rss []metav1.PartialObjectMetadata
 	if len(victimsByPod) > 0 {
 		var rsErr error
-		rss, rsErr = p.AllReplicaSets(ctx)
+		rss, rsErr = d.AllReplicaSets(ctx)
 		if rsErr != nil {
 			log.Info("WARN: replicasets list failed — preemption loop owner normalization degraded", "error", rsErr)
 		}
@@ -161,26 +155,26 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	})
 
 	// Load Jobs/Deployments when loops are active (for Event ObjectReference + remediation)
-	// or when breaker is enabled (for TTL auto-restore / manual-resume cleanup).
+	// or when breaker/pending-restore is active (for TTL auto-restore / manual-resume cleanup).
 	var jobs []batchv1.Job
 	var deps []appsv1.Deployment
 	var jobByKey map[string]*batchv1.Job
 	var depByKey map[string]*appsv1.Deployment
-	needWorkloads := len(active) > 0 || p.preemptionBreakerEnabled
+	var jobsErr, depsErr error
+	needWorkloads := len(active) > 0 || p.preemptionBreakerEnabled || p.preemptionRestoreDue
 	if needWorkloads {
-		var err error
-		jobs, err = p.AllJobs(ctx)
-		if err != nil {
-			log.Info("WARN: jobs list failed during preemption loop check", "error", err)
+		jobs, jobsErr = d.AllJobs(ctx)
+		if jobsErr != nil {
+			log.Info("WARN: jobs list failed during preemption loop check", "error", jobsErr)
 		} else {
 			jobByKey = make(map[string]*batchv1.Job, len(jobs))
 			for i := range jobs {
 				jobByKey[jobs[i].Namespace+"/"+jobs[i].Name] = &jobs[i]
 			}
 		}
-		deps, err = p.AllDeployments(ctx)
-		if err != nil {
-			log.Info("WARN: deployments list failed during preemption loop check", "error", err)
+		deps, depsErr = d.AllDeployments(ctx)
+		if depsErr != nil {
+			log.Info("WARN: deployments list failed during preemption loop check", "error", depsErr)
 		} else {
 			depByKey = make(map[string]*appsv1.Deployment, len(deps))
 			for i := range deps {
@@ -193,7 +187,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	var stsByKey map[string]*appsv1.StatefulSet
 	if len(active) > 0 {
 		var err error
-		stss, err = p.AllStatefulSets(ctx)
+		stss, err = d.AllStatefulSets(ctx)
 		if err != nil {
 			log.Info("WARN: statefulsets list failed during preemption loop check", "error", err)
 		} else {
@@ -204,10 +198,8 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 		}
 	}
 
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.preemptionEventCooldown,
-		schedulerPreemptionEventCooldown, schedulerPreemptionMaxEvents, cmp.Or(p.Name, CheckNameSchedulerWatchdog), now)
 	for _, t := range active {
-		rep.Emit(preemptionLoopActiveGauge,
+		sc.Emit(
 			t.ns+"/"+t.kind+"/"+t.workload,
 			[]string{t.ns, t.workload, t.kind},
 			fmt.Sprintf("preemption loop: %s %s/%s (%d victims in %s)",
@@ -215,13 +207,20 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 
 		regarding := preemptionRegardingRef(t, jobByKey, depByKey, stsByKey)
 		cdKey := "preemptionloop." + t.ns + "." + t.kind + "." + t.workload
-		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+		sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace:         t.ns,
 			Regarding:         regarding,
 			Reason:            schedulerPreemptionEventReason,
 			Note:              fmt.Sprintf("PriorityClass preemption loop detected: %s %s/%s caused %d Preempted events in %s", t.kind, t.ns, t.workload, t.victims, schedulerPreemptionLoopWindow),
-			ReportingInstance: cmp.Or(p.Name, CheckNameSchedulerWatchdog),
+			ReportingInstance: sc.Check.CheckName(),
 		})
+	}
+
+	if p.preemptionBreakerEnabled || p.preemptionRestoreDue {
+		stillPending := p.reconcilePreemptionRestores(ctx, d, log, now, jobs, deps, activeKeys)
+		if jobsErr == nil && depsErr == nil && !stillPending {
+			p.preemptionRestoreDue = false
+		}
 	}
 
 	if !p.preemptionBreakerEnabled {
@@ -230,7 +229,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 
 	// Build system namespace lookup for safe remediation filtering.
 	nsByName := make(map[string]*corev1.Namespace)
-	if namespaces, err := p.AllNamespaces(ctx); err == nil {
+	if namespaces, err := d.AllNamespaces(ctx); err == nil {
 		for i := range namespaces {
 			nsByName[namespaces[i].Name] = &namespaces[i]
 		}
@@ -242,8 +241,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 	// Count Running pods per Deployment so we NEVER scale below Running pods.
 	runningByDep := countRunningPodsByDeployment(pods, rsOwnerByKey)
 
-	p.reconcilePreemptionRestores(ctx, log, now, jobs, deps, activeKeys)
-	p.remediatePreemptionLoops(ctx, log, now, active, nsByName, jobByKey, depByKey, runningByDep)
+	p.remediatePreemptionLoops(ctx, d, log, now, active, nsByName, jobByKey, depByKey, runningByDep)
 }
 
 func podIsUnschedulableOrNominating(pod *corev1.Pod) bool {

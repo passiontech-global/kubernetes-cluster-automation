@@ -5,30 +5,52 @@
 package linkerd
 
 import (
+	"fmt"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
-// NewLinkerdEndpointSyncCheck builds the netns-endpoint-sync endpoint-sync check —
-// every ledger is zero-value ready, so the constructor carries no
-// initialization.
+// NewLinkerdEndpointSyncCheck builds the netns-endpoint-sync endpoint-sync check
+// backed by probefw.NewManagedCheck.
 func NewLinkerdEndpointSyncCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdEndpointSyncCheck{Deps: d}
+	c := &linkerdEndpointSyncCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdEndpointSync,
+		Gauge:     linkerdEndpointDesyncGauge,
+		WhyPrefix: fmt.Sprintf("meshed services with EndpointSlice desync >=%s: ", linkerdEndpointDesyncMinAge),
+		Run:       c.run,
+	})
+}
+
+func loadLinkerdH2EvictEnabled() bool {
+	return envx.Gate("LINKERD_H2_STREAM_GUARD_EVICT_ENABLED", true)
 }
 
 // NewLinkerdH2StreamGuardCheck builds the h2 guard — resolves
-// LINKERD_H2_STREAM_GUARD_EVICT_ENABLED once at construction and
-// leaves the emitted-gauge ledgers zero-value ready; pod-delete
-// cooldowns ride the shared Deps.Heals set.
+// LINKERD_H2_STREAM_GUARD_EVICT_ENABLED once at construction and backs the
+// primary gauge ledger with probefw.NewManagedCheck.
 func NewLinkerdH2StreamGuardCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdH2StreamGuardCheck{
+	c := &linkerdH2StreamGuardCheck{
 		Deps:         d,
-		evictEnabled: envx.Gate("LINKERD_H2_STREAM_GUARD_EVICT_ENABLED", true),
+		evictEnabled: loadLinkerdH2EvictEnabled(),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdH2StreamGuard,
+		Gauge:     linkerdH2StreamStalledGauge,
+		WhyPrefix: "meshed pods with a linkerd-proxy failure signature (h2 stream storm / identity cert stall / OOM kill / outbound balancer wedge): ",
+		Run:       c.run,
+	})
 }
 
-// NewLinkerdProtocolDetectionStallCheck builds the opaque-ports stall
-// check — zero-value ledgers, no initialization.
+// NewLinkerdProtocolDetectionStallCheck builds the opaque-ports stall check
+// backed by probefw.NewManagedCheck.
 func NewLinkerdProtocolDetectionStallCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdProtocolDetectionStallCheck{Deps: d}
+	c := &linkerdProtocolDetectionStallCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdOpaqueStall,
+		Gauge:     linkerdOpaquePortMissingGauge,
+		WhyPrefix: "meshed pods exposing unannotated binary ports: ",
+		Run:       c.run,
+	})
 }

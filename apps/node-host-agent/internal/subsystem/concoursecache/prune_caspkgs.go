@@ -22,6 +22,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -94,6 +95,16 @@ func withCasPkgExLock(shardRoot *os.Root, lockName string, create bool, fn func(
 		return false, ferr
 	}
 	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
+	// Re-stat the path under flock to ensure another process didn't unlink
+	// and recreate lockName between Openat and Flock (M-23 split-brain guard).
+	fi, lerr := shardRoot.Lstat(lockName)
+	if lerr != nil {
+		return false, nil
+	}
+	lst, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || lst.Dev != st.Dev || lst.Ino != st.Ino {
+		return false, nil
+	}
 	return true, fn()
 }
 
@@ -234,8 +245,15 @@ func (p *Pruner) pruneCasPkgsRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 			if isCasPkgStagingName(name) {
 				if now.Sub(info.ModTime()) > cfg.NodeDepsLockAge {
 					if info.IsDir() {
+						var subBytes uint64
+						if sub, serr := openSubRootNoSymlink(shardRoot, name); serr == nil {
+							subBytes = diskUsageRoot(ctx, sub)
+							_ = sub.Close()
+						}
 						if rerr := removeTreeRoot(shardRoot, name); rerr == nil {
 							stagingDeleted++
+							p.filesDeleted.WithLabelValues("cas-pkgs").Inc()
+							p.bytesFreed.Add(float64(subBytes))
 							continue
 						}
 					} else if info.Mode().IsRegular() {

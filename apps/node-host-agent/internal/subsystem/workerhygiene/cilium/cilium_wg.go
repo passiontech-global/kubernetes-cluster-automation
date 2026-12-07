@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -68,23 +68,39 @@ func ParseCiliumEncryptPeers(out string) (int, bool) {
 // fail-safe direction (it can only blunt a partial-drift signal,
 // never produce the repeated false kill an overcount causes).
 func readyNodeCount(d *wdeps.Deps, ctx context.Context) int {
-	if d == nil || d.Cfg.Client == nil {
+	if d == nil {
 		return 0
 	}
-	// ResourceVersion "0": serve the LIST from the apiserver's watch
-	// cache — expected-peer counting is a best-effort scan the drift
-	// guard re-evaluates every cycle (verdicts ride confirm windows,
-	// so a cache-lag view moves nothing on its own), and the
-	// per-cycle quorum read + etcd fan-out is skipped.
-	list, err := d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
-		ResourceVersion: "0",
-	})
-	if err != nil {
-		return 0
+	var nodes []kubeutil.CensusNode
+	if d.Cfg.Census != nil {
+		var ok bool
+		nodes, ok = d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			return 0
+		}
+	} else {
+		if d.Cfg.Client == nil {
+			return 0
+		}
+		// ResourceVersion "0": serve the LIST from the apiserver's watch
+		// cache — expected-peer counting is a best-effort scan the drift
+		// guard re-evaluates every cycle (verdicts ride confirm windows,
+		// so a cache-lag view moves nothing on its own), and the
+		// per-cycle quorum read + etcd fan-out is skipped.
+		list, err := d.Cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+			ResourceVersion: "0",
+		})
+		if err != nil {
+			return 0
+		}
+		nodes = make([]kubeutil.CensusNode, len(list.Items))
+		for i := range list.Items {
+			nodes[i] = kubeutil.ProjectNode(&list.Items[i])
+		}
 	}
 	n := 0
-	for i := range list.Items {
-		node := &list.Items[i]
+	for i := range nodes {
+		node := &nodes[i]
 		// Virtual nodes run no cilium-agent — never peers.
 		if _, ok := node.Labels["liqo.io/type"]; ok {
 			continue
@@ -103,11 +119,8 @@ func readyNodeCount(d *wdeps.Deps, ctx context.Context) int {
 		if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
 			continue
 		}
-		for _, cond := range node.Status.Conditions {
-			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
-				n++
-				break
-			}
+		if node.NodeReady {
+			n++
 		}
 	}
 	return n
@@ -324,40 +337,19 @@ func (c *CiliumWGCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumWGPeerWipe,
 		fmt.Sprintf("allowed_ips=%d expected=%d", actual, expected))
-	switch {
-	case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but node overloaded — skip kill",
-			actual, expected, c.Fails))
-	case c.d.CycleHoldEmergencyHeal(ctx, e):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx — emergency restart held by maintenance window, skip",
-			actual, expected, c.Fails))
-	case !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but restart cooldown — skip kill",
-			actual, expected, c.Fails))
-	default:
-		c.d.StampLocalRemediation(ctx)
-		// Budget already spent atomically by the rateTrySpend case.
-		if killCiliumAgent(c.d, tasks) {
-			// NPD contract: the cilium_wg0 line feeds
-			// CiliumWireGuardPeerDrift (events.go).
-			c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumWGKill+
-				" has %d allowed-ip peers while expected %d (kubelet will restart -> wireguard peer resync)",
-				actual, expected))
-			c.Fails = 0
-			c.d.Actions.WithLabelValues(wdeps.CheckCiliumWG, "sigkill").Inc()
-			// This check runs after CiliumEnvoyCheck in the dispatch —
-			// bounce envoy inline for the xDS resync (the shared flag
-			// would only be seen next cycle).
-			restartEnvoyAfterAgentKill(c.d, e, wdeps.CheckCiliumWG,
-				"cilium-agent restarted for wireguard peer drift")
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-wg-peers allowed_ips=%d expected=%d, no running task to kill",
-				actual, expected))
-		}
+	if killCiliumAgentGated(ctx, c.d, e, tasks, &c.Fails, ciliumAgentKillSpec{
+		checkName:       wdeps.CheckCiliumWG,
+		actionMetric:    "sigkill",
+		checkOverloaded: true,
+		overloadedLog:   fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but node overloaded — skip kill", actual, expected, c.Fails),
+		heldLog:         fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx — emergency restart held by maintenance window, skip", actual, expected, c.Fails),
+		cooldownLog:     fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d %dx but restart cooldown — skip kill", actual, expected, c.Fails),
+		actionLog:       fmt.Sprintf(latchdefs.ActionCiliumWGKill+" has %d allowed-ip peers while expected %d (kubelet will restart -> wireguard peer resync)", actual, expected),
+		noTaskLog:       fmt.Sprintf("suspect: cilium-wg-peers allowed_ips=%d expected=%d, no running task to kill", actual, expected),
+		envoyReason:     "cilium-agent restarted for wireguard peer drift",
+	}) {
+		c.d.CycleResult(wdeps.CheckCiliumWG, "abort")
+		return
 	}
 	c.d.CycleResult(wdeps.CheckCiliumWG, "ok")
 }

@@ -198,3 +198,18 @@ func TestManagedCheckPromSweepManagedCarryForward(t *testing.T) {
 		t.Fatalf("expected carried failure with Infra, got %+v last=%v", res, chk.Emitted().Last())
 	}
 }
+
+func TestManagedCheckSpecNameVsCheckName(t *testing.T) {
+	t.Parallel()
+	mc := NewManagedCheck(&Deps{Name: "cluster-health-probes"}, CheckSpec{Name: "edge-ingress-differential-probe"})
+	if got := mc.CheckName(); got != "cluster-health-probes" {
+		t.Fatalf("CheckName() = %q, want cluster-health-probes", got)
+	}
+	if got := mc.SpecName(); got != "edge-ingress-differential-probe" {
+		t.Fatalf("SpecName() = %q, want edge-ingress-differential-probe", got)
+	}
+	fallback := NewManagedCheck(&Deps{Name: "standalone-mod"}, CheckSpec{})
+	if got := fallback.SpecName(); got != "standalone-mod" {
+		t.Fatalf("SpecName() fallback = %q, want standalone-mod", got)
+	}
+}

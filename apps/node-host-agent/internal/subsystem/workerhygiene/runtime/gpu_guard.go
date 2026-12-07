@@ -219,6 +219,10 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Past the window: bounce the plugin pods (hold + cooldown gated).
 	// GPUHealEnabled gates the REMEDY only — detection keeps running.
 	cooldown := time.Duration(c.d.Cfg.Wave2.GPUGuardBounceCooldownMin) * time.Minute
+	reportCadence := cooldown
+	if reportCadence <= 0 {
+		reportCadence = 15 * time.Minute
+	}
 	// Same no-op guard as the CSI bounce: filter already-Terminating
 	// plugin pods BEFORE spending the cooldown or stamping
 	// LocalRemediation. A set of pods that is on its way out has
@@ -229,9 +233,32 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			livePods = append(livePods, p)
 		}
 	}
-	if c.d.Cfg.Wave2.GPUHealEnabled && len(livePods) > 0 && e != nil && e.APIOK &&
-		!c.d.HoldLocalAction(ctx) &&
-		c.d.State.RateTrySpend("last-gpu-plugin-bounce", cooldown) {
+	c.d.State.SuspectLog("gpu-pcie-guard-desync", fmt.Sprintf(
+		"suspect: gpu-pcie-guard live=%d allocatable=%d capacity=%d pluginPods=%d livePluginPods=%d (%.0fm >= %dm)",
+		live, alloc, capacity, len(pods), len(livePods), desyncFor.Minutes(),
+		c.d.Cfg.Wave2.GPUGuardDesyncMin), reportCadence)
+	if c.d.State.RateTrySpend("last-gpu-desync-event", reportCadence) {
+		c.emitGPUDesevent(ctx, live, alloc, capacity, len(pods))
+	}
+	switch {
+	case !c.d.Cfg.Wave2.GPUHealEnabled:
+		c.d.State.SuspectLog("gpu-pcie-guard-skip-heal",
+			"suspect: gpu-pcie-guard heal disabled (detect-only) — skip plugin bounce",
+			reportCadence)
+	case len(livePods) == 0:
+		c.d.State.SuspectLog("gpu-pcie-guard-skip-nopods",
+			"suspect: gpu-pcie-guard no live device-plugin pods — skip plugin bounce",
+			reportCadence)
+	case c.d.CycleHoldLocalAction(ctx, e):
+		c.d.State.SuspectLog("gpu-pcie-guard-skip-hold",
+			"suspect: gpu-pcie-guard plugin bounce held by maintenance window — skip",
+			reportCadence)
+	case !c.d.State.RateTrySpend("last-gpu-plugin-bounce", cooldown):
+		c.d.State.SuspectLog("gpu-pcie-guard-skip-cooldown", fmt.Sprintf(
+			"suspect: gpu-pcie-guard plugin bounce in cooldown (<%dm) — skip",
+			c.d.Cfg.Wave2.GPUGuardBounceCooldownMin),
+			reportCadence)
+	default:
 		c.d.StampLocalRemediation(ctx)
 		for _, p := range livePods {
 			c.d.State.AppendLog(fmt.Sprintf(
@@ -245,7 +272,6 @@ func (c *GPUGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			}
 			c.d.Actions.WithLabelValues(wdeps.CheckGPUGuard, "pod_delete").Inc()
 		}
-		c.emitGPUDesevent(ctx, live, alloc, capacity, len(pods))
 	}
 	c.d.CycleResult(wdeps.CheckGPUGuard, "ok")
 }

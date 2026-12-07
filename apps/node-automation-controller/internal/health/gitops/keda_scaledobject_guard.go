@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -38,16 +37,22 @@ type kedaScaledObjectGuardCheck struct {
 	// it runs the annotation-backed variant — stamped on the
 	// ScaledObject under kube.AnnoFirstSeenKedaScaledObject.
 	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 }
 
 // NewKedaScaledObjectGuardCheck builds the keda guard — its state is
 // the seen/emitted ledgers; rescue cooldowns ride the shared
 // Deps.Heals set.
 func NewKedaScaledObjectGuardCheck(d *probefw.Deps) probefw.Check {
+	c := &kedaScaledObjectGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameKedaScaledObjectGuard,
+		Gauge:     kedaScaledObjectUnhealthyGauge,
+		WhyPrefix: fmt.Sprintf("scaledobjects unhealthy >=%s: ", kedaUnhealthyMinAge),
+		Run:       c.run,
+	})
+}
+
+func newKedaScaledObjectGuardCheckForTest(d *probefw.Deps) *kedaScaledObjectGuardCheck {
 	return &kedaScaledObjectGuardCheck{Deps: d}
 }
 
@@ -82,14 +87,14 @@ func init() {
 // back to max(minReplicaCount, 1), 30m cooldown, maintenance-gated —
 // SKIPPED when kube.IsIntentionallyDownscaled proves the zero is the
 // go-kube-downscaler's doing, not a wedge.
-func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
+func (p *kedaScaledObjectGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	// The ScaledObject scan needs dyn — a missing client is a wiring
 	// bug, not "no signal" (same posture as the scylla check).
 	if r := p.RequireDyn("keda scaledobject guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := p.Now()
+	log := sc.Log
+	now := sc.Now
 	sos, err := p.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -98,15 +103,12 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 		// returning Pass early leaks the series pinned at 1. (The
 		// Infra path below deliberately skips the reconcile — an
 		// unevaluated sweep carries last state, per Carry.)
-		var rep probefw.SweepReport
 		p.seen.Prune(func(string) bool { return false })
-		return rep.Result(&p.emitted, kedaScaledObjectUnhealthyGauge.DeleteLabelValues,
-			fmt.Sprintf("scaledobjects unhealthy >=%s: ", kedaUnhealthyMinAge), ", ")
+		return sc.Finish()
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list scaledobjects: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	seenKeep := map[string]bool{}
 	var unhealthy []*unstructured.Unstructured
 	for i := range sos {
@@ -165,10 +167,9 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		for _, reason := range reasons {
-			rep.Flag(kedaScaledObjectUnhealthyGauge, key+"/"+reason,
-				[]string{so.GetNamespace(), so.GetName(), reason})
+			sc.Flag(key+"/"+reason, so.GetNamespace(), so.GetName(), reason)
 		}
-		rep.Find(key + "(" + strings.Join(reasons, ",") + ")")
+		sc.Report.Find(key + "(" + strings.Join(reasons, ",") + ")")
 		unhealthy = append(unhealthy, so)
 	}
 	p.seen.Prune(func(k string) bool { return seenKeep[k] })
@@ -187,8 +188,7 @@ func (p *kedaScaledObjectGuardCheck) Run(ctx context.Context) probefw.Result {
 			grantSpent = true
 		}
 	}
-	return rep.Result(&p.emitted, kedaScaledObjectUnhealthyGauge.DeleteLabelValues,
-		fmt.Sprintf("scaledobjects unhealthy >=%s: ", kedaUnhealthyMinAge), ", ")
+	return sc.Finish()
 }
 
 // rescueZeroTarget lifts a wedged-at-zero scale target back to

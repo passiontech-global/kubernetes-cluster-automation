@@ -129,7 +129,7 @@ func (c *Collector) collectClocksource(ch chan<- prometheus.Metric) {
 	if degraded {
 		v = 1
 	}
-	ch <- prometheus.MustNewConstMetric(descClocksourceNonTSC,
+	emitConstMetric(ch, descClocksourceNonTSC,
 		prometheus.GaugeValue, v, c.cfg.NodeName, current)
 }
 
@@ -289,11 +289,11 @@ func (c *Collector) collectConntrack(ch chan<- prometheus.Metric) {
 		if mode, ok := fsx.ReadUintFile(c.cfg.IPVSConnReuseModeFile); ok {
 			switch mode {
 			case 0:
-				ch <- prometheus.MustNewConstMetric(descIPVSConnReuseRisk,
+				emitConstMetric(ch, descIPVSConnReuseRisk,
 					prometheus.GaugeValue, 1, c.cfg.NodeName, "ipvs_conn_reuse_dead_pod_risk")
 			case 1:
 				if rel := c.readKernelRelease(); rel != "" && kernelfail.KernelVersionBelow(rel, 5, 9) {
-					ch <- prometheus.MustNewConstMetric(descIPVSConnReuseRisk,
+					emitConstMetric(ch, descIPVSConnReuseRisk,
 						prometheus.GaugeValue, 1, c.cfg.NodeName, "ipvs_conn_reuse_syn_drop_risk")
 				}
 			}

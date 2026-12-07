@@ -60,12 +60,14 @@ import (
 type stateStore interface {
 	Path(name string) string
 	Exists(name string) bool
+	RAMLatches() []string
 	Epoch(path string) int64
 	Enter(name, extra string)
 	InitHeartbeatFiles() error
 	ReconcileBoot(currentBootID string) hoststate.BootReconcileResult
 	IsRebootPending(currentBootID string) bool
 	ClearRebootPending()
+	LatchMeta(name string) string
 }
 
 var _ stateStore = (*hoststate.Store)(nil)
@@ -121,6 +123,7 @@ type Reporter struct {
 	// on every steady-state cycle once handled.
 	bootID               string
 	bootReconciled       bool
+	lastReconciledBootID string
 	rebootCleared        bool
 	spotProviderFound    bool
 	spotProvider         string
@@ -312,12 +315,15 @@ func (r *Reporter) Cycle(ctx context.Context) {
 	// still clean up pre-reboot boot-scoped latches in time.
 	if r.state != nil && !r.bootReconciled {
 		if bootID := r.hostBootID(); bootID != "" {
-			if res := r.state.ReconcileBoot(bootID); res.Rebooted {
-				logger().Warn("nodereporter: host OS reboot detected — cleared pre-reboot boot-scoped latches",
-					"node", r.cfg.NodeName,
-					"previousBootID", res.PreviousBootID,
-					"currentBootID", res.CurrentBootID,
-					"clearedLatches", res.ClearedLatches)
+			if r.lastReconciledBootID != bootID || r.heartbeatInit {
+				if res := r.state.ReconcileBoot(bootID); res.Rebooted {
+					logger().Warn("nodereporter: host OS reboot detected — cleared pre-reboot boot-scoped latches",
+						"node", r.cfg.NodeName,
+						"previousBootID", res.PreviousBootID,
+						"currentBootID", res.CurrentBootID,
+						"clearedLatches", res.ClearedLatches)
+				}
+				r.lastReconciledBootID = bootID
 			}
 			if r.heartbeatInit {
 				r.bootReconciled = true

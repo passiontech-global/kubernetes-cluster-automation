@@ -1,94 +1,58 @@
-// offline_defrag.go — the planned-downtime defrag (the stage-3
-// fallback): stop k0scontroller, respawn the same etcd binary
-// standalone on the same data-dir, defrag, SIGTERM it, restart the
-// service — plus the health probe it polls and the production
-// TempEtcd impl (tempEtcdProc / startTempEtcdExec).
+// offline_defrag.go — the planned-downtime defrag (stage-3 fallback):
+// stop k0scontroller, wait for etcd to exit, compact <data-dir>/member/snap/db
+// natively via go.etcd.io/bbolt (preserving Raft WAL, cluster ID, member ID,
+// and peerURLs untouched), then restart k0scontroller and wait until healthy.
 package etcdmaint
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 
+	"go.etcd.io/bbolt"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+)
+
+const (
+	offlineCompactTxMaxSize = 16 << 20
+	offlineCompactLockWait  = 5 * time.Second
 )
 
 // waitHealthy polls `endpoint health` up to tries times (1s cadence)
-// — the post-stop/start equivalent of the script's `ss -tln | grep
-// :2379` loop, but asserting an actual healthy member. It probes the
-// LIVE endpoint (certArgs): only the post-restart wait uses it.
+// on the live endpoint.
 func (r *rescuer) waitHealthy(ctx context.Context, tries int) error {
-	return r.waitHealthyVia(ctx, tries, r.etcdctl, "etcd")
-}
-
-// waitTempHealthy is waitHealthy aimed at the standalone defrag
-// etcd — etcdctlTemp's bare loopback endpoint, no certs.
-func (r *rescuer) waitTempHealthy(ctx context.Context, tries int) error {
-	return r.waitHealthyVia(ctx, tries, r.etcdctlTemp, "standalone etcd")
-}
-
-// waitHealthyVia is the shared health-poll body: call is the
-// etcdctl flavour (live certArgs vs temp loopback endpoint) and
-// what names the member in the timeout error.
-func (r *rescuer) waitHealthyVia(ctx context.Context, tries int,
-	call func(context.Context, string, ...string) ([]byte, error),
-	what string) error {
 	if cycle.Poll(ctx, tries, time.Second, func() bool {
-		_, err := call(ctx, healthProbeTimeout,
-			"endpoint", "health")
+		_, err := r.etcdctl(ctx, healthProbeTimeout, "endpoint", "health")
 		return err == nil
 	}, r.cfg.SleepFn) {
 		return nil
 	}
-	return fmt.Errorf("%s still unhealthy after %ds", what, tries)
+	return fmt.Errorf("etcd still unhealthy after %ds", tries)
 }
 
-// verifySingleMember refuses offline defrag (which runs etcd with
-// --force-new-cluster=true) unless the live cluster has exactly 1 member.
-// Calling --force-new-cluster on a multi-member HA cluster would drop peers
-// and split-brain the cluster.
-func (r *rescuer) verifySingleMember(ctx context.Context) error {
-	out, err := r.etcdctl(ctx, healthProbeTimeout, "member", "list", "-w", "json")
-	if err != nil {
-		return fmt.Errorf("etcdctl member list: %w", err)
-	}
-	members, err := ParseMemberListJSON(out)
-	if err != nil {
-		return err
-	}
-	if len(members) != 1 {
-		return fmt.Errorf("offline defrag refused: cluster has %d members (only single-member clusters are safe with --force-new-cluster)", len(members))
-	}
-	return nil
-}
-
-// offlineDefrag is the script's `systemctl stop -> standalone etcd ->
-// defrag -> kill -> systemctl start` block. Once the service is
-// stopped the deferred restart ALWAYS runs — the script under set -e
-// would have left the control plane down on any mid-block failure.
+// offlineDefrag stops the control-plane service, waits for the etcd PID
+// holding the bbolt data-dir to exit, runs native offline bbolt compaction on
+// <data-dir>/member/snap/db, and restarts the service via defer even on error
+// or context cancellation.
 func (r *rescuer) offlineDefrag(ctx context.Context) (err error) {
 	pid, flags, err := r.findEtcdProcess()
 	if err != nil {
 		return err // service never stopped — nothing to restore
 	}
-	if err := r.verifySingleMember(ctx); err != nil {
-		return err // refuse before stopping etcd on multi-member or unverified clusters
-	}
+	dataDir := flagValue(flags, "--data-dir", filepath.Join(r.cfg.K0sDir, "etcd"))
 	_, _ = fmt.Fprintf(r.out,
 		">>> etcd pid=%d data-dir=%s quota-backend-bytes=%s\n",
 		pid,
-		flagValue(flags, "--data-dir", filepath.Join(r.cfg.K0sDir, "etcd")),
+		dataDir,
 		flagValue(flags, "--quota-backend-bytes", defaultQuotaFlag))
 
 	if _, serr := r.systemctl(ctx, "stop"); serr != nil {
 		return fmt.Errorf("systemctl stop %s: %w", r.cfg.Svc, serr)
 	}
-	_, _ = fmt.Fprintf(r.out, ">>> %s stopped — starting standalone etcd\n",
+	_, _ = fmt.Fprintf(r.out, ">>> %s stopped — compacting bbolt offline\n",
 		r.cfg.Svc)
 	// From here the service is down: ALWAYS start it again and wait
 	// for the k0s-managed etcd to come back healthy, even when a
@@ -117,172 +81,113 @@ func (r *rescuer) offlineDefrag(ctx context.Context) (err error) {
 		return werr
 	}
 
-	// The starter creates a private 0700 dir + O_EXCL 0600 log under
-	// this parent (never a fixed /tmp/etcd-standalone.log — see
-	// startTempEtcdExec). The file survives the run for post-mortem.
-	_, _ = fmt.Fprintf(r.out,
-		">>> standalone etcd log: %s/etcd-standalone-*/etcd-standalone-*.log\n",
-		os.TempDir())
-	tmp, terr := r.cfg.StartTempEtcd(ctx, r.etcdBin,
-		tempEtcdArgs(flags, filepath.Join(r.cfg.K0sDir, "etcd")),
-		os.TempDir())
-	if terr != nil {
-		return fmt.Errorf("start standalone etcd: %w", terr)
-	}
-	if herr := r.waitTempHealthy(ctx, tempEtcdHealthTries); herr != nil {
-		if kerr := tmp.Kill(); kerr != nil { // SIGTERM — grace before reap
-			_, _ = fmt.Fprintf(r.out, "(kill standalone etcd: %v)\n", kerr)
-		}
-		_ = tmp.Wait()
-		return fmt.Errorf("standalone etcd never came up: %w", herr)
-	}
-
-	_, derr := r.etcdctlTemp(ctx, offlineDefragTimeout, "defrag")
-	if kerr := tmp.Kill(); kerr != nil {
-		_, _ = fmt.Fprintf(r.out, "(kill standalone etcd: %v)\n", kerr)
-	}
-	_ = tmp.Wait()
-	if derr != nil {
+	dbPath := filepath.Join(dataDir, "member", "snap", "db")
+	_, _ = fmt.Fprintf(r.out, ">>> compacting etcd bbolt backend: %s\n", dbPath)
+	if derr := r.cfg.OfflineCompactFn(ctx, dbPath); derr != nil {
 		return fmt.Errorf("offline defrag: %w", derr)
 	}
 	_, _ = fmt.Fprintln(r.out, ">>> offline defrag done")
 	return nil
 }
 
-// tempEtcdPeerURL is the throwaway peer port the standalone defrag
-// etcd binds — paired with tempEtcdClientURL (plumbing.go) so the
-// whole member lives on loopback ports nothing else uses.
-const tempEtcdPeerURL = "http://127.0.0.1:22380"
-
-// tempEtcdArgs builds the fully isolated argv for the standalone
-// defrag etcd. The captured live flags CANNOT be reused verbatim:
-// their --listen-*/--advertise-*/--initial-* entries still name the
-// real :2379/:2380 member — a temp etcd inheriting them would try
-// to serve (and rejoin) the live cluster shape while
-// k0scontroller is stopped, and its client listener would answer on
-// the production port with throwaway state. Only --data-dir,
-// --quota-backend-bytes and --name carry over; every URL and the
-// cluster bootstrap are pinned to loopback throwaway ports and
-// --force-new-cluster re-initializes the single-member store from
-// the existing data-dir (the disaster-recovery flag etcd documents
-// for exactly this offline-rewrite case).
-func tempEtcdArgs(flags []string, dataDirDef string) []string {
-	name := flagValue(flags, "--name", "default")
-	return []string{
-		"--data-dir=" + flagValue(flags, "--data-dir", dataDirDef),
-		"--name=" + name,
-		"--quota-backend-bytes=" +
-			flagValue(flags, "--quota-backend-bytes", defaultQuotaFlag),
-		"--initial-cluster=" + name + "=" + tempEtcdPeerURL,
-		"--listen-peer-urls=" + tempEtcdPeerURL,
-		"--initial-advertise-peer-urls=" + tempEtcdPeerURL,
-		"--listen-client-urls=" + tempEtcdClientURL,
-		"--advertise-client-urls=" + tempEtcdClientURL,
-		"--force-new-cluster=true",
+// compactBBoltFile performs native offline bbolt compaction on dbPath by
+// streaming live pages into a temporary sibling file under the same directory
+// via bbolt.Compact, syncing, and atomically renaming over dbPath. Raft WAL,
+// cluster ID, and member peerURLs in neighboring etcd files are never touched.
+func compactBBoltFile(ctx context.Context, dbPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-}
-
-// --- production TempEtcd impl ---
-
-// tempEtcdProc wraps an exec.Cmd + its log file as a TempEtcd. Kill is
-// the script's `kill "$STANDALONE"` (SIGTERM — etcd flushes and drops
-// the bbolt data-dir lock on a clean shutdown); Wait gives it
-// killGracePeriod before escalating to SIGKILL.
-type tempEtcdProc struct {
-	cmd *exec.Cmd
-	log *os.File
-}
-
-func (t *tempEtcdProc) Kill() error {
-	if t.cmd.Process == nil {
-		return nil
-	}
-	return t.cmd.Process.Signal(syscall.SIGTERM)
-}
-
-func (t *tempEtcdProc) Wait() error {
-	if t.log != nil {
-		defer func() { _ = t.log.Close() }()
-	}
-	done := make(chan error, 1)
-	go func() { done <- t.cmd.Wait() }()
-	var err error
-	select {
-	case err = <-done:
-	case <-time.After(killGracePeriod):
-		if t.cmd.Process != nil {
-			_ = t.cmd.Process.Kill()
-		}
-		err = <-done
-	}
-	return err
-}
-
-// startTempEtcdExec is the default TempEtcdStarter: etcd's stdout and
-// stderr land in a fresh log file under parentDir (the script's
-// /tmp/etcd-standalone.log role). CommandContext (not a bare Command)
-// means a cancelled ctx also kills the standalone — it holds the
-// data-dir lock, and leaving it would block the deferred
-// `systemctl start` from recovering etcd.
-//
-// The log is NOT a fixed, predictable name under the shared /tmp
-// opened as root: a pre-planted symlink/fifo at that path races the
-// O_TRUNC (clobbering the link target) and fs.protected_regular=2
-// makes the root-owned open EACCES outright. Instead a fresh 0700
-// dir is created (MkdirTemp — a name no attacker can pre-plant) and
-// the log opened with os.CreateTemp's O_EXCL semantics inside it,
-// chmod'd 0600 — etcd output carries peer URLs/flags and must not
-// be world-readable.
-func startTempEtcdExec(ctx context.Context, bin string,
-	args []string, parentDir string) (TempEtcd, error) {
-	if parentDir == "" {
-		parentDir = os.TempDir()
-	}
-	d, err := os.MkdirTemp(parentDir, "etcd-standalone-")
+	info, err := os.Stat(dbPath)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("stat etcd db %s: %w", dbPath, err)
 	}
-	// MkdirTemp creates 0700 already; the Chmod re-asserts it in
-	// case a umask/override weakened the parent's semantics.
-	if err := os.Chmod(d, 0o700); err != nil {
-		_ = os.Remove(d)
-		return nil, err
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("etcd db %s is not a regular file", dbPath)
 	}
-	f, err := os.CreateTemp(d, "etcd-standalone-*.log")
+
+	src, err := bbolt.Open(dbPath, 0o600, &bbolt.Options{
+		ReadOnly: true,
+		Timeout:  offlineCompactLockWait,
+	})
 	if err != nil {
-		_ = os.Remove(d)
-		return nil, err
+		return fmt.Errorf("open source bbolt %s: %w", dbPath, err)
 	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.RemoveAll(d)
-		return nil, err
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	// Scrub the sd_notify vars: on a standalone host the temp etcd
-	// must not inherit NOTIFY_SOCKET and sd_notify back into OUR
-	// unit on exit (systemd>=255 auto-sends EXIT_STATUS on exec) —
-	// the same hazard hostexec.RunEnv exists for.
-	cmd.Env = hostexec.ScrubSystemdEnv(os.Environ())
-	// A cancelled ctx must NOT SIGKILL etcd mid-defrag — a hard kill
-	// on live bbolt data files risks corruption and leaves the
-	// data-dir lock unreleased. Send SIGTERM (the script's
-	// `kill "$STANDALONE"` parity: etcd flushes and drops the lock
-	// cleanly), and only escalate to SIGKILL if the killGracePeriod
-	// WaitDelay elapses.
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
+	srcClosed := false
+	defer func() {
+		if !srcClosed {
+			_ = src.Close()
 		}
-		return cmd.Process.Signal(syscall.SIGTERM)
+	}()
+
+	dir := filepath.Dir(dbPath)
+	tmpFile, err := os.CreateTemp(dir, ".db.compact.*")
+	if err != nil {
+		return fmt.Errorf("create staging db in %s: %w", dir, err)
 	}
-	cmd.WaitDelay = killGracePeriod
-	cmd.Stdout = f
-	cmd.Stderr = f
-	if err := cmd.Start(); err != nil {
-		_ = f.Close()
-		_ = os.RemoveAll(d)
-		return nil, err
+	tmpPath := tmpFile.Name()
+	if cerr := tmpFile.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close staging db %s: %w", tmpPath, cerr)
 	}
-	return &tempEtcdProc{cmd: cmd, log: f}, nil
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o600
+	}
+	dst, err := bbolt.Open(tmpPath, perm, &bbolt.Options{
+		Timeout:      offlineCompactLockWait,
+		NoSync:       true,
+		NoGrowSync:   true,
+		PageSize:     src.Info().PageSize,
+		FreelistType: bbolt.FreelistMapType,
+	})
+	if err != nil {
+		return fmt.Errorf("open destination bbolt %s: %w", tmpPath, err)
+	}
+	dstClosed := false
+	defer func() {
+		if !dstClosed {
+			_ = dst.Close()
+		}
+	}()
+
+	if err := bbolt.Compact(dst, src, offlineCompactTxMaxSize); err != nil {
+		return fmt.Errorf("bbolt compact %s: %w", dbPath, err)
+	}
+	if err := dst.Sync(); err != nil {
+		return fmt.Errorf("sync compacted bbolt %s: %w", tmpPath, err)
+	}
+	dstClosed = true
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("close compacted bbolt %s: %w", tmpPath, err)
+	}
+	srcClosed = true
+	if err := src.Close(); err != nil {
+		return fmt.Errorf("close source bbolt %s: %w", dbPath, err)
+	}
+	if err := chownFromStat(tmpPath, info); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		return fmt.Errorf("chmod compacted bbolt %s: %w", tmpPath, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dbPath); err != nil {
+		return fmt.Errorf("replace etcd db %s: %w", dbPath, err)
+	}
+	renamed = true
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }

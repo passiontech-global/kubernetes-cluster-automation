@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // ctx is the sweep context every test in the package shares.
@@ -1956,6 +1958,73 @@ func TestDeadNodeSweeperMaintenanceGatesOnlyHeuristicBranchB(t *testing.T) {
 		}
 		if got := testutil.QueueErrorCount(t, s.queue) - before; got != 1 {
 			t.Fatalf("error metric delta = %v, want 1", got)
+		}
+	})
+}
+
+func TestDeadNodeSweeperFleetFaultCorrelatorVetoesAndOrthogonalPassthrough(t *testing.T) {
+	ctx := context.Background()
+	deadProbe := func(_ context.Context, node string) (bool, error) {
+		return node == "w-canary" || strings.HasPrefix(node, "w-ok"), nil
+	}
+
+	t.Run("SharedNetworkFault vetoes heuristic fencing", func(t *testing.T) {
+		now := time.Now()
+		w1 := unknownNode("w1", 45*time.Minute)
+		w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
+		w2.Status.Conditions = append(w2.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.HostNetworkProblems),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
+		w3.Status.Conditions = append(w3.Status.Conditions, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.NebulaIsolated),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(now),
+		})
+		canary := testutil.Node("w-canary", corev1.ConditionTrue, nil)
+
+		cs := fake.NewSimpleClientset(w1, w2, w3, canary, stuckTerminatingPod("web", "web-1", "w1", 20*time.Minute))
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("SharedNetworkFault must veto heuristic dead-node fencing")
+		}
+	})
+
+	t.Run("ZoneFault vetoes dead node in faulted zone while orthogonal healthy-zone node still fences", func(t *testing.T) {
+		// az-a has 2/2 degraded workers (ZoneFault); az-b has 5/6 healthy workers and 1 dead node w-dead-b.
+		za1 := unknownNode("za-1", 45*time.Minute)
+		za1.Labels = map[string]string{corev1.LabelTopologyZone: "az-a"}
+		za2 := testutil.Node("za-2", corev1.ConditionFalse, nil)
+		za2.Labels = map[string]string{corev1.LabelTopologyZone: "az-a"}
+
+		zbDead := unknownNode("zb-dead", 45*time.Minute)
+		zbDead.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+		var objs []runtime.Object
+		objs = append(objs, za1, za2, zbDead,
+			stuckTerminatingPod("web", "web-a", "za-1", 20*time.Minute),
+			stuckTerminatingPod("web", "web-b", "zb-dead", 20*time.Minute),
+		)
+		for i := range 5 {
+			okNode := testutil.Node(fmt.Sprintf("w-ok-%d", i), corev1.ConditionTrue, nil)
+			okNode.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+			objs = append(objs, okNode)
+		}
+
+		cs := fake.NewSimpleClientset(objs...)
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		if err := s.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "za-1").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("ZoneFault(az-a) must veto fencing za-1")
+		}
+		if !kube.HasTaint(testutil.GetNode(t, cs, "zb-dead").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("healthy-zone dead node zb-dead must still be fenced")
 		}
 	})
 }

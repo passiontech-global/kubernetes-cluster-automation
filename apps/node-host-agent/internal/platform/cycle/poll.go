@@ -22,9 +22,6 @@ import (
 // default) or an injected seam such as etcdmaint's cfg.SleepFn.
 func Poll(ctx context.Context, tries int, interval time.Duration,
 	check func() bool, sleep func(time.Duration)) bool {
-	if sleep == nil {
-		sleep = time.Sleep
-	}
 	for range tries {
 		if check() {
 			return true
@@ -32,7 +29,20 @@ func Poll(ctx context.Context, tries int, interval time.Duration,
 		if err := ctx.Err(); err != nil {
 			return false
 		}
-		sleep(interval)
+		if sleep != nil {
+			sleep(interval)
+			continue
+		}
+		if interval <= 0 {
+			continue
+		}
+		t := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
 	}
 	return false
 }

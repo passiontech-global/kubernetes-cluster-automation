@@ -13,7 +13,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -24,14 +23,13 @@ import (
 // localPVStrandedCheck is the localpv-stranded-pods local-PV dead-node diagnostic,
 // ephemeral-PVC rescue and provisioner watchdog.
 type localPVStrandedCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 
 	// localpv-stranded-pods watchdog state (serial sweep — unguarded):
-	//   - localPVEmitted: "ns/pod/pvc/node/reason" gauge tuples held
-	//     at 1 — pruned via DeleteLabelValues when not re-seen (same
-	//     hygiene as stsZeroEmitted).
 	//   - pvcStalledEmitted: "ns/pvc/storageclass" gauge tuples held
-	//     at 1 — same lifecycle.
+	//     at 1 — same lifecycle as the primary ManagedCheck ledger.
+	//   - strandedStatefulEmitted: stateful-split-brain ledger for
+	//     stranded-stateful-pod tuples — pruned via DeleteLabelValues.
 	//   - localPVHealed: "ns/pvc" → last ephemeral-PVC heal — the
 	//     30m cooldown (in-RAM: the PVC is deleted, nothing durable
 	//     can carry the stamp).
@@ -39,24 +37,23 @@ type localPVStrandedCheck struct {
 	//     the in-RAM half of the 1h cooldown (the
 	//     passiontech.dev/last-localpv-provisioner-heal stamp on the
 	//     provisioner Deployment is the durable half).
-	localPVEmitted    state.GaugeLedger[string]
-	pvcStalledEmitted state.GaugeLedger[string]
-	// strandedStatefulEmitted is the stateful-split-brain ledger for the
-	// stranded-stateful-pod tuples — a pod whose node comes back
-	// (or whose claim rebinds) loses its series via
-	// DeleteLabelValues, same hygiene as localPVEmitted.
+	pvcStalledEmitted       state.GaugeLedger[string]
 	strandedStatefulEmitted state.GaugeLedger[string]
 	localPVHealed           state.CooldownSet
 	pvcProvHealed           state.CooldownSet
 	ephemeralHealSeries     map[string][3]string
 }
 
-// newLocalPVStrandedCheck builds the localpv-stranded-pods check — every ledger is
-// zero-value ready, so the constructor carries no initialization
-// (the state-map literals retired with the monolithic
-// newClusterHealthProber).
+// NewLocalPVStrandedCheck builds the localpv-stranded-pods check backed by
+// probefw.NewManagedCheck.
 func NewLocalPVStrandedCheck(d *probefw.Deps) probefw.Check {
-	return &localPVStrandedCheck{Deps: d}
+	c := &localPVStrandedCheck{deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLocalPVStranded,
+		Gauge:     localPVStrandedPodsGauge,
+		WhyPrefix: "localpv-stranded/stalled volumes: ",
+		Run:       c.run,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +209,32 @@ func strandedNodeReason(nodes map[string]*corev1.Node, name string) string {
 	return ""
 }
 
+// localPVIsLocalOrHostpath reports whether the PV/PVC represents a node-local
+// or hostpath volume (as opposed to replicated/networked CSI storage).
+func localPVIsLocalOrHostpath(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
+	if pv == nil {
+		return false
+	}
+	if pv.Spec.Local != nil || pv.Spec.HostPath != nil {
+		return true
+	}
+	if prov := strings.ToLower(pv.Annotations["pv.kubernetes.io/provisioned-by"]); strings.Contains(prov, "local") || strings.Contains(prov, "hostpath") {
+		return true
+	}
+	if pv.Spec.CSI != nil {
+		drv := strings.ToLower(pv.Spec.CSI.Driver)
+		if strings.Contains(drv, "local") || strings.Contains(drv, "hostpath") {
+			return true
+		}
+	}
+	sc := pv.Spec.StorageClassName
+	if sc == "" && pvc != nil && pvc.Spec.StorageClassName != nil {
+		sc = *pvc.Spec.StorageClassName
+	}
+	scLower := strings.ToLower(sc)
+	return strings.Contains(scLower, "local") || strings.Contains(scLower, "hostpath")
+}
+
 // ephemeralLocalPV reports whether the workload's local volume is
 // disposable: concourse-worker workdirs (rebuilt by the init
 // container on the new node) or anything explicitly annotated
@@ -247,9 +270,10 @@ func ephemeralLocalPV(pod *corev1.Pod, pvc *corev1.PersistentVolumeClaim) bool {
 //	   pvc_provisioning_stalled signal. =1 fires and — outside
 //	   maintenance, past the 1h cooldown — the provisioner pod is
 //	   deleted to force a resync.
-func (p *localPVStrandedCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *localPVStrandedCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 
 	// localPVHealed keys "ns/pvc" — claim names outlive the PVC
 	// object the heal deletes, so bound the map once per sweep at
@@ -271,22 +295,22 @@ func (p *localPVStrandedCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	// stranded/stalled/statefulRep accumulate each live gauge key's
+	// sc.Report/stalledRep/statefulRep accumulate each live gauge key's
 	// label values — the reports feed the ledgers so no key gets
 	// SplitN'd apart.
-	var stranded, stalledRep, statefulRep probefw.SweepReport
+	var stalledRep, statefulRep probefw.SweepReport
 	heals := scanStrandedPods(snap, now,
-		&stranded, &stalledRep, &statefulRep)
+		&sc.Report, &stalledRep, &statefulRep)
 
 	// Prune the gauges' series for tuples not re-seen — same
 	// DeleteLabelValues hygiene as stsZeroEmitted; the ledgers hold
 	// the label tuples so no key gets re-split.
-	stranded.Close(&p.localPVEmitted,
-		localPVStrandedPodsGauge.DeleteLabelValues)
 	stalledRep.Close(&p.pvcStalledEmitted,
 		pvcProvisioningStalledGauge.DeleteLabelValues)
 	statefulRep.Close(&p.strandedStatefulEmitted,
 		localPVStrandedStatefulPodGauge.DeleteLabelValues)
+
+	res := sc.Finish()
 
 	// Heals run last — after the gauge ledgers reconcile — the
 	// monolithic Run's exact sequence: alert state lands before
@@ -296,7 +320,7 @@ func (p *localPVStrandedCheck) Run(ctx context.Context) probefw.Result {
 		p.healLocalPVProvisioner(ctx, log, now)
 	}
 
-	return stranded.Verdict("localpv-stranded/stalled volumes: ", ", ")
+	return res
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +345,7 @@ type localPVSnapshot struct {
 // wrapped "list <resource>" errors become Result.Infra verbatim.
 func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*localPVSnapshot, error) {
 	snap := &localPVSnapshot{}
-	nodes, err := p.AllNodes(ctx)
+	nodes, err := p.deps.AllNodes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
@@ -340,7 +364,7 @@ func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*loc
 	// aborts the check. AllPersistentVolumes rides the shared
 	// snapshot memo so a second PV consumer in the same sweep
 	// does not re-list the fleet.
-	pvs, err := p.AllPersistentVolumes(ctx)
+	pvs, err := p.deps.AllPersistentVolumes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list persistentvolumes: %w", err)
 	}
@@ -349,7 +373,7 @@ func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*loc
 		snap.pvsByName[pvs[i].Name] = &pvs[i]
 	}
 	snap.pvcsByKey = map[string]*corev1.PersistentVolumeClaim{}
-	pvcs, err := p.AllPVCs(ctx)
+	pvcs, err := p.deps.AllPVCs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list persistentvolumeclaims: %w", err)
 	}
@@ -359,7 +383,7 @@ func (p *localPVStrandedCheck) collectLocalPVSnapshot(ctx context.Context) (*loc
 
 	// Pending pods only — the old status.phase=Pending FieldSelector,
 	// evaluated client-side over the shared sweep snapshot.
-	snap.pods, err = p.AllPods(ctx)
+	snap.pods, err = p.deps.AllPods(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
@@ -394,12 +418,24 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 			if pvc == nil {
 				continue
 			}
-			// Branch A — bound local PV on an unavailable node.
+			// Branch A — bound local PV where ALL NodeAffinity hostnames are unavailable.
 			if age >= localPVStrandedMinAge &&
 				pvc.Status.Phase == corev1.ClaimBound &&
 				pvc.Spec.VolumeName != "" {
 				if pv := snap.pvsByName[pvc.Spec.VolumeName]; pv != nil {
-					for _, node := range localPVNodeNames(pv) {
+					nodeNames := localPVNodeNames(pv)
+					hasHealthyNode := false
+					for _, node := range nodeNames {
+						if strandedNodeReason(snap.nodesByName, node) == "" {
+							hasHealthyNode = true
+							break
+						}
+					}
+					if hasHealthyNode {
+						continue
+					}
+					isLocalPV := localPVIsLocalOrHostpath(pv, pvc)
+					for _, node := range nodeNames {
 						reason := strandedNodeReason(snap.nodesByName, node)
 						if reason == "" {
 							continue
@@ -426,7 +462,8 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 						// Confirmed-gone nodes only: NotReady/
 						// cordoned can come back — a missing or
 						// fenced (out-of-service) node cannot.
-						if ephemeralLocalPV(pod, pvc) &&
+						if isLocalPV &&
+							ephemeralLocalPV(pod, pvc) &&
 							(reason == strandedReasonMissingNode ||
 								reason == strandedReasonOutOfService) &&
 							age >= localPVEphemeralHealMinAge {

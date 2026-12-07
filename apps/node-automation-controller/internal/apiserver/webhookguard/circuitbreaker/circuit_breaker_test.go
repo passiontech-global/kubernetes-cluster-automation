@@ -23,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 // tripThreshold picks the faster partition window only when raw
@@ -310,5 +311,47 @@ func TestH13EvalRecoverPreservesStreakOnFailedRestorePatch(t *testing.T) {
 	got, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "rec-mwc", metav1.GetOptions{})
 	if *got.Webhooks[0].FailurePolicy != admissionv1.Fail {
 		t.Fatalf("expected FailurePolicy restored to Fail, got %v", *got.Webhooks[0].FailurePolicy)
+	}
+}
+
+func TestM5BrokenWebhookMarkedNeverFailOpenRestoresFail(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	// Dead Service (0 endpoints) + already circuit-broken webhook that now carries
+	// AnnoWebhookNeverFailOpen=true: must restore Fail instead of re-asserting Ignore.
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "never-fail-open-mwc",
+			Annotations: map[string]string{
+				guardstate.CircuitBrokenAnno:  "h.example.com",
+				kube.AnnoWebhookNeverFailOpen: "true",
+			},
+		},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:          "h.example.com",
+			FailurePolicy: ptr.To(admissionv1.Ignore),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "apps", Name: "dead-svc"},
+			},
+		}},
+	}
+	cs := fake.NewSimpleClientset(mwc)
+	g := &guardstate.Guard{
+		CS:             cs,
+		Queue:          "admission-webhook-guard",
+		Now:            func() time.Time { return now },
+		EndpointProber: func(context.Context, string, int32) bool { return false },
+	}
+	var b Breaker
+	if err := b.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	got, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "never-fail-open-mwc", metav1.GetOptions{})
+	if *got.Webhooks[0].FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected FailurePolicy restored to Fail, got %v", *got.Webhooks[0].FailurePolicy)
+	}
+	if _, exists := got.Annotations[guardstate.CircuitBrokenAnno]; exists {
+		t.Fatalf("expected CircuitBrokenAnno cleared, got %v", got.Annotations)
 	}
 }

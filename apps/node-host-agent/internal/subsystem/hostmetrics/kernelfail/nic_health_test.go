@@ -5,9 +5,11 @@
 package kernelfail
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -401,5 +403,95 @@ func TestNICCleanHoldTouchesHeldMtime(t *testing.T) {
 	}
 	if !fi2.ModTime().Equal(nf.now) {
 		t.Fatalf("post-restart !nicCovered mtime = %v, want %v", fi2.ModTime(), nf.now)
+	}
+}
+
+func TestNICHealthSoftnetAndEthtoolRingTelemetry(t *testing.T) {
+	f := kfixture(t)
+	nf := seedNICFixture(t, f)
+	nf.setCounters(t, 1, 0, 0)
+	textDir := t.TempDir()
+	f.r.deps.TextfileDir = textDir
+
+	softnetPath := filepath.Join(f.r.deps.ProcRoot, "net", "softnet_stat")
+	writePrefailFile(t, softnetPath,
+		"00010000 00000005 00000010 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
+
+	var missed uint64 = 100
+	var noBuf uint64 = 20
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) == 3 && argv[0] == "ethtool" && argv[1] == "-S" && argv[2] == "eth0" {
+			return fmt.Sprintf("NIC statistics:\n     rx_missed_errors: %d\n     rx_no_buffer_count: %d\n", missed, noBuf), nil
+		}
+		return "", nil
+	}
+
+	// Baseline tick + 5m delta jump -> HostNetworkProblems + textfile gauges.
+	f.r.updateNICHealth()
+	nf.now = nf.now.Add(5 * time.Minute)
+	missed += 15
+	noBuf += 5
+	writePrefailFile(t, softnetPath,
+		"00020000 00000085 00000020 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
+	f.r.updateNICHealth()
+
+	if !f.r.deps.Store.Exists(latchdefs.LatchHostNetworkProblems) {
+		t.Fatal("expected LatchHostNetworkProblems on ethtool rx ring drop delta >=10")
+	}
+	promBytes, err := os.ReadFile(filepath.Join(textDir, nicHealthPromName))
+	if err != nil {
+		t.Fatalf("read nic telemetry prom: %v", err)
+	}
+	s := string(promBytes)
+	if !strings.Contains(s, "node_host_agent_nic_softnet_dropped_delta 128") ||
+		!strings.Contains(s, "node_host_agent_nic_ring_drops_delta{iface=\"eth0\"} 20") {
+		t.Fatalf("unexpected nic telemetry prom:\n%s", s)
+	}
+	if strings.Contains(s, "# HELP node_host_agent_nic_rx_missed_errors{") ||
+		strings.Contains(s, "# TYPE node_host_agent_nic_rx_missed_errors{") ||
+		!strings.Contains(s, "# HELP node_host_agent_nic_rx_missed_errors ") {
+		t.Fatalf("invalid HELP/TYPE header with label set in prom:\n%s", s)
+	}
+
+	// Softnet dropped surge >= 100 for 3 ticks feeds NetstackDropPressure.
+	for i := 0; i < 4; i++ {
+		val := fmt.Sprintf("%08x", 0x100*i)
+		writePrefailFile(t, softnetPath,
+			"00030000 "+val+" 00000010 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
+		f.r.updateNetstackDropPressure()
+	}
+	if !f.r.deps.Store.Exists(latchdefs.LatchNetstackDropPressure) {
+		t.Fatal("expected LatchNetstackDropPressure on softnet_stat drop surge")
+	}
+}
+
+func TestNICRingDropsSkipsMixedSourceAndMissingBaseline(t *testing.T) {
+	f := kfixture(t)
+	nf := seedNICFixture(t, f)
+	nf.setCounters(t, 1, 0, 0)
+
+	// Sysfs fallback has historical rx_missed_errors=0 while ethtool reports rx_no_buffer_count=50.
+	// T0: ethtool fails -> sysfs fallback (0, source=sysfs).
+	// T1 (+5m): ethtool succeeds (0 + 50, source=ethtool) -> must NOT fabricate +50 delta!
+	sysMissed := filepath.Join(f.r.deps.SysClassNetDir, "eth0", "statistics", "rx_missed_errors")
+	writePrefailFile(t, sysMissed, "0\n")
+
+	var ethtoolOK bool
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) == 3 && argv[0] == "ethtool" && argv[1] == "-S" {
+			if !ethtoolOK {
+				return "", fmt.Errorf("transient ethtool timeout")
+			}
+			return "NIC statistics:\n     rx_missed_errors: 0\n     rx_no_buffer_count: 50\n", nil
+		}
+		return "", nil
+	}
+
+	f.r.updateNICHealth()
+	nf.now = nf.now.Add(5 * time.Minute)
+	ethtoolOK = true
+	f.r.updateNICHealth()
+	if f.r.deps.Store.Exists(latchdefs.LatchHostNetworkProblems) {
+		t.Fatal("mixed sysfs->ethtool ring drop baseline falsely latched HostNetworkProblems")
 	}
 }

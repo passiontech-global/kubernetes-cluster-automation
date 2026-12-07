@@ -43,12 +43,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -84,20 +82,22 @@ type cjForbidZombieCheck struct {
 	// annotation (NODE_AUTOMATION_CRONJOB_FORBID_KILL_RUNAWAY,
 	// default off — resolved once at construction).
 	killRunaway bool
-
-	// zombieSeen tracks "<ns>/<cj>/<job>" first sightings for the
-	// 15m zombie window; pruned each complete sweep.
-	zombieSeen state.FirstSeenLedger
-	// stallEmitted is the gauge ledger for the stalled series.
-	stallEmitted state.GaugeLedger[string]
 }
 
 // NewCronJobForbidZombieCheck builds the check.
 func NewCronJobForbidZombieCheck(d *probefw.Deps) probefw.Check {
-	return &cjForbidZombieCheck{
+	c := &cjForbidZombieCheck{
 		Deps:        d,
 		killRunaway: envx.Gate("NODE_AUTOMATION_CRONJOB_FORBID_KILL_RUNAWAY", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameCronJobForbidZombie,
+		Gauge:           cjForbidStalledGauge,
+		WhyPrefix:       "cronjob forbid zombie: ",
+		JoinSep:         "; ",
+		FirstSeenMinAge: cjZombieMinAge,
+		Run:             c.run,
+	})
 }
 
 var (
@@ -113,32 +113,26 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(cjForbidStalledGauge)
 }
 
-// Run sweeps Forbid CronJobs for zombie active refs and runaway Jobs.
-func (p *cjForbidZombieCheck) Run(ctx context.Context) probefw.Result {
-	p.stallEmitted.Begin()
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	var rep probefw.SweepReport
+// run sweeps Forbid CronJobs for zombie active refs and runaway Jobs.
+func (p *cjForbidZombieCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	cjList, err := p.AllCronJobs(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("cronjob forbid zombie: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 	jobList, err := p.AllJobs(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("cronjob forbid zombie: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 	podList, err := p.AllPods(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("cronjob forbid zombie: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 	nodeList, err := p.AllNodes(ctx)
 	if err != nil {
-		rep.InfraErr(err)
-		return rep.Verdict("cronjob forbid zombie: ", "; ")
+		return probefw.Result{Infra: err}
 	}
 
 	liveNodes := map[string]bool{}
@@ -161,7 +155,6 @@ func (p *cjForbidZombieCheck) Run(ctx context.Context) probefw.Result {
 		podsByJob[key] = append(podsByJob[key], pod)
 	}
 
-	seen := map[string]bool{}
 	for i := range cjList {
 		cj := &cjList[i]
 		if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
@@ -175,26 +168,25 @@ func (p *cjForbidZombieCheck) Run(ctx context.Context) probefw.Result {
 			if ref.Name == "" {
 				continue
 			}
-			p.sweepActiveJob(ctx, log, now, &rep, cj, ref,
-				jobsByKey, podsByJob, liveNodes, seen)
+			p.sweepActiveJob(ctx, log, now, sc, cj, ref,
+				jobsByKey, podsByJob, liveNodes)
 		}
 	}
 
-	p.zombieSeen.Prune(func(key string) bool { return seen[key] })
-	rep.Close(&p.stallEmitted, cjForbidStalledGauge.DeleteLabelValues)
-	return rep.Verdict("cronjob forbid zombie: ", "; ")
+	return sc.Finish()
 }
 
 // sweepActiveJob evaluates one status.active entry: zombie evidence
 // first (auto-heal), then the runaway threshold (gauge always, kill
 // opt-in).
 func (p *cjForbidZombieCheck) sweepActiveJob(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport,
+	log logr.Logger, now time.Time, sc *probefw.SweepContext,
 	cj *batchv1.CronJob, ref corev1.ObjectReference,
 	jobsByKey map[string]*batchv1.Job,
 	podsByJob map[string][]*corev1.Pod,
-	liveNodes map[string]bool, seen map[string]bool) {
+	liveNodes map[string]bool) {
 
+	rep := &sc.Report
 	jobName := ref.Name
 	jobKey := cj.Namespace + "/" + jobName
 	job := jobsByKey[jobKey]
@@ -224,9 +216,7 @@ func (p *cjForbidZombieCheck) sweepActiveJob(ctx context.Context,
 	}
 	if zombie {
 		zKey := cj.Namespace + "/" + cj.Name + "/" + jobName
-		first, tracked := p.zombieSeen.Observe(zKey, now)
-		seen[zKey] = true
-		if tracked && now.Sub(first) >= cjZombieMinAge {
+		if sc.PersistedSilent(zKey) {
 			rep.Set(cjForbidStalledGauge, 1,
 				cj.Namespace+"/"+cj.Name+"/"+cjStallZombie,
 				[]string{cj.Namespace, cj.Name, cjStallZombie})

@@ -250,7 +250,7 @@ func TestHandlerPostHMACDedupAndBadHMACIsolation(t *testing.T) {
 		t.Fatalf("post-TTL redelivery status = %d, want 202", rec.Code)
 	}
 
-	// 5. Unhandled event (SignatureReader path) deduplicates post-HMAC too.
+	// 5. WD-1: Unhandled events (SignatureReader path) must NOT pollute the shared dedup set.
 	const pingGUID = "11111111-2222-3333-4444-555555555555"
 	ping1 := signedRequest(t, "ping", `{"zen":"ok"}`)
 	ping1.Header.Set("X-GitHub-Delivery", pingGUID)
@@ -263,8 +263,11 @@ func TestHandlerPostHMACDedupAndBadHMACIsolation(t *testing.T) {
 	ping2.Header.Set("X-GitHub-Delivery", pingGUID)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, ping2)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"skipped":"duplicate"`) {
-		t.Fatalf("duplicate ping = (%d, %q), want 200 skipped:duplicate", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("second ping status = %d, want 202 (unhandled events skip dedup)", rec.Code)
+	}
+	if calls := spy.callCount(); calls != 2 {
+		t.Fatalf("SeenOrMark called %d times, want 2 (only the 2 non-duplicate pushes, never unhandled ping)", calls)
 	}
 
 	if got := h.Wait(t.Context()); got != 0 {
@@ -279,9 +282,45 @@ func TestHandlerPostHMACDedupAndBadHMACIsolation(t *testing.T) {
 	if got := testutil.ToFloat64(deliveriesTotal.WithLabelValues("push", "ignored")); got != ignoredBefore+1 {
 		t.Fatalf("push ignored = %v, want %v", got, ignoredBefore+1)
 	}
-	if got := testutil.ToFloat64(deliveriesDeduplicatedTotal); got != dedupBefore+2 {
-		t.Fatalf("deduplicated metric = %v, want %v", got, dedupBefore+2)
+	if got := testutil.ToFloat64(deliveriesDeduplicatedTotal); got != dedupBefore+1 {
+		t.Fatalf("deduplicated metric = %v, want %v", got, dedupBefore+1)
 	}
+}
+
+func TestHandlerUnhandledFloodDoesNotEvictHandledDedup(t *testing.T) {
+	b := &fakeBackend{resources: testIndex(), status: http.StatusOK}
+	deduper := newTTLDeliveryDeduper(5*time.Minute, 4)
+	h := NewWithOptions(testSecret, b, Options{Deduper: deduper})
+
+	const pushGUID = "push-guid-protected"
+	req1 := signedRequest(t, "push", pushBody)
+	req1.Header.Set("X-GitHub-Delivery", pushGUID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req1)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("initial push status = %d, want 202", rec.Code)
+	}
+
+	// Flood more unhandled events than deduper capacity (4).
+	for i := range 10 {
+		req := signedRequest(t, "check_run", `{"action":"completed"}`)
+		req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("unhandled-guid-%d", i))
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		if r.Code != http.StatusAccepted {
+			t.Fatalf("unhandled %d status = %d, want 202", i, r.Code)
+		}
+	}
+
+	// Original push GUID must still be deduplicated.
+	reqDup := signedRequest(t, "push", pushBody)
+	reqDup.Header.Set("X-GitHub-Delivery", pushGUID)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDup)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"skipped":"duplicate"`) {
+		t.Fatalf("push redelivery = (%d, %q), want 200 skipped:duplicate", rec.Code, rec.Body.String())
+	}
+	_ = h.Wait(t.Context())
 }
 
 func TestHandlerConcurrentDuplicateDeliveriesRaceFree(t *testing.T) {

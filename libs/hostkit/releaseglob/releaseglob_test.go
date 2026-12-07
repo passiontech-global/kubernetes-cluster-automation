@@ -26,6 +26,125 @@ func TestDiffSets(t *testing.T) {
 	}
 }
 
+func TestParseReleaseWorkflowLibs(t *testing.T) {
+	t.Run("ignores_comments_and_accepts_any_scalar_quoting", func(t *testing.T) {
+		yml := `
+name: Release demo
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/demo/**"
+      # - "libs/hostkit/stale_commented/**"
+      - 'libs/hostkit/envx/**'
+      - libs/hostkit/logx/**
+      - "libs/hostkit/go.mod"
+      - 'libs/hostkit/go.sum'
+      - '!**/*.md'
+jobs:
+  release:
+    uses: ./.github/workflows/release-app.yml
+    with:
+      app: demo
+      # lib_paths: "libs/hostkit/shadowed/**"
+      lib_paths: 'libs/hostkit/envx/** libs/hostkit/logx/** libs/hostkit/go.mod libs/hostkit/go.sum'
+`
+		pathsGlobs, libPathsGlobs, err := parseReleaseWorkflowLibs(yml)
+		if err != nil {
+			t.Fatalf("parseReleaseWorkflowLibs: %v", err)
+		}
+		want := map[string]bool{
+			"libs/hostkit/envx":   true,
+			"libs/hostkit/logx":   true,
+			"libs/hostkit/go.mod": true,
+			"libs/hostkit/go.sum": true,
+		}
+		if m, s := diffSets(want, pathsGlobs); len(m) > 0 || len(s) > 0 {
+			t.Fatalf("pathsGlobs mismatch: missing=%v stale=%v", m, s)
+		}
+		if m, s := diffSets(want, libPathsGlobs); len(m) > 0 || len(s) > 0 {
+			t.Fatalf("libPathsGlobs mismatch: missing=%v stale=%v", m, s)
+		}
+	})
+
+	t.Run("rejects_negated_libs_glob", func(t *testing.T) {
+		yml := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx/**"
+      - "!libs/hostkit/envx/**"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/envx/**"
+`
+		if _, _, err := parseReleaseWorkflowLibs(yml); err == nil {
+			t.Fatal("expected error for negated !libs/ glob, got nil")
+		}
+	})
+
+	t.Run("rejects_missing_keys", func(t *testing.T) {
+		yml := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx/**"
+jobs:
+  release:
+    with: {}
+`
+		if _, _, err := parseReleaseWorkflowLibs(yml); err == nil {
+			t.Fatal("expected error for missing lib_paths, got nil")
+		}
+	})
+
+	t.Run("rejects_bare_dir_without_glob_suffix", func(t *testing.T) {
+		ymlPaths := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/envx/**"
+`
+		if _, _, err := parseReleaseWorkflowLibs(ymlPaths); err == nil {
+			t.Fatal("expected error for bare directory in on.push.paths without /**")
+		}
+		ymlLibPaths := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/envx/**"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/envx"
+`
+		if _, _, err := parseReleaseWorkflowLibs(ymlLibPaths); err == nil {
+			t.Fatal("expected error for bare directory in with.lib_paths without /**")
+		}
+	})
+
+	t.Run("rejects_glob_suffix_on_module_files", func(t *testing.T) {
+		yml := `
+on:
+  push:
+    paths:
+      - "libs/hostkit/go.mod/**"
+jobs:
+  release:
+    with:
+      lib_paths: "libs/hostkit/go.mod"
+`
+		if _, _, err := parseReleaseWorkflowLibs(yml); err == nil {
+			t.Fatal("expected error for /** on libs/hostkit/go.mod")
+		}
+	})
+}
+
 func TestAllAppDockerfilesHostkitCopies(t *testing.T) {
 	for _, app := range []string{
 		"fence-agents",

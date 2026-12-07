@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
@@ -37,6 +39,10 @@ const (
 	defaultMaxListPages = 1000
 	maxErrorBodyBytes   = 300
 	maxResponseXMLBytes = 16 << 20
+	maxS3Attempts       = 3
+	s3RetryBaseDelay    = 100 * time.Millisecond
+	s3RetryMaxDelay     = 10 * time.Second
+	abortTimeout        = 15 * time.Second
 )
 
 // HTTPError is returned when R2/S3 responds with an unexpected HTTP status.
@@ -97,9 +103,16 @@ func (c *Client) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	c.defaultClientOnce.Do(func() {
+		tr := httpx.PooledTransport(4, nil)
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.TLSHandshakeTimeout = 15 * time.Second
+		tr.ResponseHeaderTimeout = 60 * time.Second
+		tr.ExpectContinueTimeout = 2 * time.Second
 		c.defaultClient.Store(&http.Client{
-			Timeout:   120 * time.Second,
-			Transport: httpx.PooledTransport(4, nil),
+			// Per-phase transport timeouts govern slow/stalled connections
+			// without cutting off legitimate large backup transfers mid-stream.
+			Timeout:   0,
+			Transport: tr,
 		})
 	})
 	return c.defaultClient.Load()
@@ -174,22 +187,25 @@ func EncodeURI(s string, keepSlash bool) string {
 	return b.String()
 }
 
-// EncodeQueryParams sorts query parameters by key (then value) and encodes them per SigV4.
+// EncodeQueryParams encodes query parameter keys/values per SigV4 and sorts
+// the encoded pairs by key (then value).
 func EncodeQueryParams(params [][2]string) string {
 	if len(params) == 0 {
 		return ""
 	}
-	sorted := make([][2]string, len(params))
-	copy(sorted, params)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i][0] == sorted[j][0] {
-			return sorted[i][1] < sorted[j][1]
+	encoded := make([][2]string, len(params))
+	for i, kv := range params {
+		encoded[i] = [2]string{EncodeURI(kv[0], false), EncodeURI(kv[1], false)}
+	}
+	sort.Slice(encoded, func(i, j int) bool {
+		if encoded[i][0] == encoded[j][0] {
+			return encoded[i][1] < encoded[j][1]
 		}
-		return sorted[i][0] < sorted[j][0]
+		return encoded[i][0] < encoded[j][0]
 	})
-	parts := make([]string, 0, len(sorted))
-	for _, kv := range sorted {
-		parts = append(parts, EncodeURI(kv[0], false)+"="+EncodeURI(kv[1], false))
+	parts := make([]string, len(encoded))
+	for i, kv := range encoded {
+		parts[i] = kv[0] + "=" + kv[1]
 	}
 	return strings.Join(parts, "&")
 }
@@ -333,12 +349,80 @@ func (c *Client) doBytes(
 	return resp.StatusCode, resp.Header, respBody, nil
 }
 
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func retryWait(ctx context.Context, hdr http.Header, attempt int) bool {
+	d := s3RetryBaseDelay << attempt
+	if d > s3RetryMaxDelay || d <= 0 {
+		d = s3RetryMaxDelay
+	}
+	if hdr != nil {
+		if ra := strings.TrimSpace(hdr.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+				rd := time.Duration(secs) * time.Second
+				if rd > s3RetryMaxDelay {
+					rd = s3RetryMaxDelay
+				}
+				d = rd
+			}
+		}
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *Client) doBytesRetry(
+	ctx context.Context,
+	op, method, canonicalURI, canonicalQS string,
+	body []byte,
+	contentType string,
+) (int, http.Header, []byte, error) {
+	for attempt := range maxS3Attempts {
+		status, hdr, respBody, err := c.doBytes(ctx, op, method, canonicalURI, canonicalQS, body, contentType)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		if !isRetryableStatus(status) || attempt+1 >= maxS3Attempts {
+			return status, hdr, respBody, nil
+		}
+		if !retryWait(ctx, hdr, attempt) {
+			return status, hdr, respBody, ctx.Err()
+		}
+	}
+	return 0, nil, nil, nil
+}
+
 func truncateErrBody(b []byte) string {
 	s := string(b)
-	if len(s) > maxErrorBodyBytes {
-		return s[:maxErrorBodyBytes]
+	if len(s) <= maxErrorBodyBytes {
+		return s
 	}
-	return s
+	end := 0
+	for end < len(s) {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if end+size > maxErrorBodyBytes {
+			break
+		}
+		end += size
+	}
+	return s[:end]
 }
 
 type listBucketResultXML struct {
@@ -369,7 +453,7 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, maxPages int)
 			params = append(params, [2]string{"continuation-token", token})
 		}
 		qs := EncodeQueryParams(params)
-		status, _, body, err := c.doBytes(ctx, "ListObjectsV2", http.MethodGet, canonicalURI, qs, nil, "")
+		status, _, body, err := c.doBytesRetry(ctx, "ListObjectsV2", http.MethodGet, canonicalURI, qs, nil, "")
 		if err != nil {
 			return nil, err
 		}
@@ -381,14 +465,23 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, maxPages int)
 			return nil, fmt.Errorf("R2 ListObjectsV2 XML decode: %w", err)
 		}
 		for _, obj := range parsed.Contents {
-			key := strings.TrimSpace(obj.Key)
+			key := obj.Key
 			lmRaw := strings.TrimSpace(obj.LastModified)
-			sz, _ := strconv.ParseInt(strings.TrimSpace(obj.Size), 10, 64)
+			var sz int64
+			if rawSz := strings.TrimSpace(obj.Size); rawSz != "" {
+				parsedSz, perr := strconv.ParseInt(rawSz, 10, 64)
+				if perr != nil {
+					return nil, fmt.Errorf("R2 ListObjectsV2 invalid Size %q for key %q: %w", rawSz, key, perr)
+				}
+				sz = parsedSz
+			}
 			var lmUnix int64
 			if lmRaw != "" {
-				if t, err := parseS3Timestamp(lmRaw); err == nil {
-					lmUnix = t.Unix()
+				t, perr := parseS3Timestamp(lmRaw)
+				if perr != nil {
+					return nil, fmt.Errorf("R2 ListObjectsV2 invalid LastModified %q for key %q: %w", lmRaw, key, perr)
 				}
+				lmUnix = t.Unix()
 			}
 			items = append(items, ObjectMeta{
 				Key:              key,
@@ -487,10 +580,37 @@ type completeMultipartUploadXML struct {
 	Parts   []completeMultipartPart `xml:"Part"`
 }
 
+func (c *Client) putSliceRetry(
+	ctx context.Context,
+	op, canonicalURI, canonicalQS string,
+	f *os.File,
+	offset, length int64,
+	contentType string,
+) (int, http.Header, []byte, error) {
+	for attempt := range maxS3Attempts {
+		status, hdr, body, err := c.putSlice(ctx, op, canonicalURI, canonicalQS, f, offset, length, contentType)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		if !isRetryableStatus(status) || attempt+1 >= maxS3Attempts {
+			return status, hdr, body, nil
+		}
+		if !retryWait(ctx, hdr, attempt) {
+			return status, hdr, body, ctx.Err()
+		}
+	}
+	return 0, nil, nil, nil
+}
+
 // PutFile uploads filePath to key using single PutObject (<=50 MiB) or S3
 // Multipart Upload (>50 MiB, 16 MiB parts, aborting on failure).
 func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string) (int64, error) {
-	info, err := os.Stat(filePath)
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
 		return 0, err
 	}
@@ -498,11 +618,6 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 	if size <= 0 {
 		return 0, errors.New("refusing to upload empty backup file")
 	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
 
 	canonicalURI := c.objectCanonicalURI(key)
 	if contentType == "" {
@@ -510,7 +625,7 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 	}
 
 	if size <= c.multipartThreshold() {
-		status, _, body, err := c.putSlice(ctx, "PutObject", canonicalURI, "", f, 0, size, contentType)
+		status, _, body, err := c.putSliceRetry(ctx, "PutObject", canonicalURI, "", f, 0, size, contentType)
 		if err != nil {
 			return 0, err
 		}
@@ -521,7 +636,7 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 	}
 
 	// Multipart upload
-	initStatus, _, initBody, err := c.doBytes(ctx, "CreateMultipartUpload", http.MethodPost, canonicalURI, "uploads=", nil, contentType)
+	initStatus, _, initBody, err := c.doBytesRetry(ctx, "CreateMultipartUpload", http.MethodPost, canonicalURI, "uploads=", nil, contentType)
 	if err != nil {
 		return 0, err
 	}
@@ -539,7 +654,9 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 
 	abort := func() {
 		qs := EncodeQueryParams([][2]string{{"uploadId", uploadID}})
-		_, _, _, _ = c.doBytes(context.Background(), "AbortMultipartUpload", http.MethodDelete, canonicalURI, qs, nil, "")
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer cancel()
+		_, _, _, _ = c.doBytes(abortCtx, "AbortMultipartUpload", http.MethodDelete, canonicalURI, qs, nil, "")
 	}
 
 	partSize := c.multipartPartSize()
@@ -552,7 +669,7 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 			{"partNumber", strconv.Itoa(partNum)},
 			{"uploadId", uploadID},
 		})
-		pStatus, pHdr, pBody, err := c.putSlice(ctx, fmt.Sprintf("UploadPart#%d", partNum), canonicalURI, qsPart, f, offset, partLen, "")
+		pStatus, pHdr, pBody, err := c.putSliceRetry(ctx, fmt.Sprintf("UploadPart#%d", partNum), canonicalURI, qsPart, f, offset, partLen, "")
 		if err != nil {
 			abort()
 			return 0, err
@@ -618,47 +735,58 @@ func (c *Client) GetFile(ctx context.Context, key, dstPath string) (int64, error
 		return 0, err
 	}
 	canonicalURI := c.objectCanonicalURI(key)
-	hdr := SignHeaders(http.MethodGet, parsed.Host, canonicalURI, "",
-		c.AccessKey, c.SecretKey, EmptySHA256, c.region(), nil, c.now())
-
 	targetURL := parsed.Scheme + "://" + parsed.Host + canonicalURI
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header = hdr
-	req.Host = parsed.Host
 
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("R2 GetObject request: %w", httpx.StripURLError(err))
+	for attempt := range maxS3Attempts {
+		hdr := SignHeaders(http.MethodGet, parsed.Host, canonicalURI, "",
+			c.AccessKey, c.SecretKey, EmptySHA256, c.region(), nil, c.now())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header = hdr
+		req.Host = parsed.Host
+
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return 0, fmt.Errorf("R2 GetObject request: %w", httpx.StripURLError(err))
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _, _ := httpx.ReadBounded(resp.Body, maxErrorBodyBytes)
+			_ = resp.Body.Close()
+			if isRetryableStatus(resp.StatusCode) && attempt+1 < maxS3Attempts {
+				if !retryWait(ctx, resp.Header, attempt) {
+					return 0, ctx.Err()
+				}
+				continue
+			}
+			return 0, &HTTPError{StatusCode: resp.StatusCode, Op: "GetObject", Body: truncateErrBody(body)}
+		}
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = resp.Body.Close()
+			return 0, err
+		}
+		n, copyErr := io.Copy(out, resp.Body)
+		closeErr := out.Close()
+		_ = resp.Body.Close()
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			return 0, copyErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(dstPath)
+			return 0, closeErr
+		}
+		return n, nil
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		body, _, _ := httpx.ReadBounded(resp.Body, maxErrorBodyBytes)
-		return 0, &HTTPError{StatusCode: resp.StatusCode, Op: "GetObject", Body: truncateErrBody(body)}
-	}
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	n, copyErr := io.Copy(out, resp.Body)
-	closeErr := out.Close()
-	if copyErr != nil {
-		_ = os.Remove(dstPath)
-		return 0, copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(dstPath)
-		return 0, closeErr
-	}
-	return n, nil
+	return 0, nil
 }
 
 // DeleteObject deletes key and returns the HTTP status code.
 func (c *Client) DeleteObject(ctx context.Context, key string) (int, string, error) {
 	canonicalURI := c.objectCanonicalURI(key)
-	status, _, body, err := c.doBytes(ctx, "DeleteObject", http.MethodDelete, canonicalURI, "", nil, "")
+	status, _, body, err := c.doBytesRetry(ctx, "DeleteObject", http.MethodDelete, canonicalURI, "", nil, "")
 	if err != nil {
 		return 0, "", err
 	}

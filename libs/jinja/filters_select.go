@@ -46,6 +46,7 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 	// divide by zero) must surface, not degrade to Undefined.
 	out := make([]any, 0, len(items))
 	var totalBytes, totalElems int
+	active := map[any]bool{}
 	for _, it := range items {
 		fv, err := applyFilter(name, it, args[1:], kw, s)
 		if err != nil {
@@ -55,20 +56,75 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 			}
 			return nil, err
 		}
-		if str, ok := fv.(string); ok {
-			totalBytes += len(str)
-			if totalBytes > maxStringBytes {
-				return nil, fmt.Errorf("map(%s): cumulative output exceeds %d bytes", name, maxStringBytes)
-			}
-		} else if n, ok := seqLen(fv); ok && n > 0 {
-			totalElems += n
-			if totalElems > maxSeqElems {
-				return nil, fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
-			}
+		if err := chargeMapValue(fv, name, 0, active, &totalElems, &totalBytes); err != nil {
+			return nil, err
 		}
 		out = append(out, fv)
 	}
 	return &List{out}, nil
+}
+
+func chargeMapValue(v any, name string, depth int, active map[any]bool, totalElems, totalBytes *int) error {
+	if depth > walkMaxDepth {
+		return nil
+	}
+	if str, ok := v.(string); ok {
+		*totalBytes += len(str)
+		if *totalBytes > maxStringBytes {
+			return fmt.Errorf("map(%s): cumulative output exceeds %d bytes", name, maxStringBytes)
+		}
+		return nil
+	}
+	if r, ok := v.(intRange); ok {
+		*totalElems += r.count
+		if *totalElems > maxSeqElems {
+			return fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
+		}
+		return nil
+	}
+	if l, ok := v.(*List); ok && l != nil {
+		if active[l] {
+			return nil
+		}
+		active[l] = true
+		defer delete(active, l)
+	} else if m, ok := v.(*OMap); ok && m != nil {
+		if active[m] {
+			return nil
+		}
+		active[m] = true
+		defer delete(active, m)
+	}
+	if sv, ok := asSeq(v); ok {
+		n := sv.len()
+		*totalElems += n
+		if *totalElems > maxSeqElems {
+			return fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
+		}
+		for i := range n {
+			if err := chargeMapValue(sv.at(i), name, depth+1, active, totalElems, totalBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if mv, ok := asMap(v); ok {
+		*totalElems += mv.len()
+		if *totalElems > maxSeqElems {
+			return fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
+		}
+		for _, k := range mv.keys() {
+			*totalBytes += len(k)
+			if *totalBytes > maxStringBytes {
+				return fmt.Errorf("map(%s): cumulative output exceeds %d bytes", name, maxStringBytes)
+			}
+			val, _ := mv.get(k)
+			if err := chargeMapValue(val, name, depth+1, active, totalElems, totalBytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func selectAttrKey(v any, path string) any {

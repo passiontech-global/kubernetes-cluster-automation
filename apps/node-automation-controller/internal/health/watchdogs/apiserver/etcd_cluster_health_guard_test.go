@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -151,7 +152,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 		t.Fatalf("expected learner_stuck gauge=1 after 16m, got %v", got)
 	}
 
-	evs, err := cs.EventsV1().Events(etcdEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 6 {
 		t.Fatalf("expected 6 EtcdClusterIssue Warning events, got %d err=%v", len(evs.Items), err)
 	}
@@ -387,5 +388,208 @@ func TestEtcdClusterHealthGuardEscalatesCorruptAndLeaderLearner(t *testing.T) {
 	}
 	if sevByReason[etcdReasonLeaderChurn] != "error" || sevByReason[etcdReasonLearnerStuck] != "error" {
 		t.Fatalf("expected leader_churn & learner_stuck severity=error, got %+v", evts)
+	}
+}
+
+func TestEtcdClusterHealthGuardControlPlaneFreezeAndDegradedNoClear(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	hasLeaderZero := false
+	upCount := 3.0
+	promErr := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		if promErr {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var samples []probetest.PromTestSample
+		switch {
+		case strings.Contains(q, "etcd_server_has_leader") && hasLeaderZero:
+			samples = []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 0},
+			}
+		case strings.Contains(q, "sum(up{"):
+			samples = []probetest.PromTestSample{
+				{Labels: map[string]string{}, Value: upCount},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType": "vector",
+				"result": func() []map[string]any {
+					out := make([]map[string]any, 0, len(samples))
+					for _, s := range samples {
+						out = append(out, map[string]any{
+							"metric": s.Labels,
+							"value":  []any{float64(base.Unix()), fmt.Sprintf("%g", s.Value)},
+						})
+					}
+					return out
+				}(),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	makeCP := func(name string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+
+	cs := fake.NewSimpleClientset(makeCP("cp-0"), makeCP("cp-1"), makeCP("cp-2"))
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	pol := heal.NewPolicy()
+	pgCfg := heal.DefaultPartitionGuardConfig()
+	pgCfg.Now = func() time.Time { return d.Now() }
+	pol.ConfigurePartitionGuard(pgCfg)
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	// Healthy baseline -> not frozen.
+	probetest.FreezeNow(d, base)
+	if res := probetest.Drive(t, context.Background(), d, chk); !res.Pass {
+		t.Fatalf("healthy etcd must pass, got %+v", res)
+	}
+	if frozen, _ := pol.PartitionFrozen(); frozen {
+		t.Fatal("healthy etcd must not freeze PartitionGuard")
+	}
+
+	// Leader loss (etcd_server_has_leader == 0) -> trips ControlPlaneFreezeGate immediately!
+	hasLeaderZero = true
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	resLeader := probetest.Drive(t, context.Background(), d, chk)
+	if resLeader.Pass {
+		t.Fatal("expected fail on etcd_server_has_leader == 0")
+	}
+	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != etcdCPFreezeLeaderReason {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, %q)", frozen, reason, etcdCPFreezeLeaderReason)
+	}
+
+	// Prometheus degraded (500 on required query) must NOT call ClearControlPlane!
+	hasLeaderZero = false
+	promErr = true
+	probetest.FreezeNow(d, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	probetest.FreezeNow(d, base.Add(6*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != etcdCPFreezeLeaderReason {
+		t.Fatalf("degraded Prometheus must never clear CP freeze, got (%v, %q)", frozen, reason)
+	}
+
+	// Prometheus recovers & healthy -> 1st clean sweep stays frozen, 2nd clean sweep >=3m clears!
+	promErr = false
+	probetest.FreezeNow(d, base.Add(7*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("1st clean sweep must stay frozen (hysteresis)")
+	}
+	probetest.FreezeNow(d, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, context.Background(), d, chk)
+	if frozen, reason := pol.PartitionFrozen(); frozen {
+		t.Fatalf("expected clear after 2 clean sweeps >=3m, still frozen (%q)", reason)
+	}
+
+	// Quorum loss: 1/3 etcd targets up (< quorum 2) -> trips etcd_quorum_lost!
+	upCount = 1.0
+	probetest.FreezeNow(d, base.Add(12*time.Minute))
+	resQuorum := probetest.Drive(t, context.Background(), d, chk)
+	if resQuorum.Pass {
+		t.Fatal("expected fail on etcd quorum loss (1/3 up)")
+	}
+	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != etcdCPFreezeQuorumReason {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, %q)", frozen, reason, etcdCPFreezeQuorumReason)
+	}
+}
+
+func TestEtcdClusterHealthGuardNoHighWaterMarkOnScaleDown(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var upCount, targetCount float64 = 6, 6
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		var samples []probetest.PromTestSample
+		switch {
+		case strings.Contains(q, "sum(up{"):
+			samples = []probetest.PromTestSample{{Value: upCount}}
+		case strings.Contains(q, "count(up{"):
+			samples = []probetest.PromTestSample{{Value: targetCount}}
+		case strings.Contains(q, "etcd_mvcc_db_total_size_in_bytes"):
+			samples = []probetest.PromTestSample{{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 1024}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType": "vector",
+				"result": func() []map[string]any {
+					out := make([]map[string]any, 0, len(samples))
+					for _, s := range samples {
+						out = append(out, map[string]any{
+							"metric": s.Labels,
+							"value":  []any{float64(base.Unix()), fmt.Sprintf("%g", s.Value)},
+						})
+					}
+					return out
+				}(),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	// External/managed etcd (0 CP nodes in this cluster): starts at 6/6, then legitimately scales down to 3/3.
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	pol := heal.NewPolicy()
+	pgCfg := heal.DefaultPartitionGuardConfig()
+	pgCfg.Now = func() time.Time { return d.Now() }
+	pol.ConfigurePartitionGuard(pgCfg)
+	d.Policy = pol
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	probetest.FreezeNow(d, base)
+	if res := probetest.Drive(t, context.Background(), d, chk); !res.Pass {
+		t.Fatalf("6/6 healthy etcd should pass, got %+v", res)
+	}
+
+	// Scale down / child cluster deleted -> 3/3 targets up. Must NOT trip etcd_quorum_lost!
+	upCount, targetCount = 3, 3
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	if res := probetest.Drive(t, context.Background(), d, chk); !res.Pass {
+		t.Fatalf("3/3 healthy etcd after scale-down must pass (no monotonic maxSeenUpMembers trap), got %+v", res)
+	}
+	if frozen, _ := pol.PartitionFrozen(); frozen {
+		t.Fatal("must NOT freeze PartitionGuard after legitimate etcd target scale-down")
+	}
+
+	// 2 of 3 down (1/3 up with count(up)=3) -> MUST still catch real quorum loss!
+	upCount, targetCount = 1, 3
+	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	if res := probetest.Drive(t, context.Background(), d, chk); res.Pass {
+		t.Fatal("expected fail on 1/3 etcd targets up")
+	}
+	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != etcdCPFreezeQuorumReason {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, %q)", frozen, reason, etcdCPFreezeQuorumReason)
 	}
 }

@@ -337,3 +337,32 @@ func TestDirWatcherPollResetOnExit(t *testing.T) {
 	cancel2()
 	<-done2
 }
+
+func TestDirWatcherSymlinkRoot(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-vars")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "defaults.yaml"), []byte("a: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "vars-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &DirWatcher{Dirs: []string{linkDir}}
+	if !w.Changed() {
+		t.Fatal("initial Changed should see files under symlinked root")
+	}
+	if w.Changed() {
+		t.Fatal("unchanged symlinked root should not report Changed")
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "defaults.yaml"), []byte("a: 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Changed() {
+		t.Fatal("DirWatcher missed modification inside symlinked root")
+	}
+}

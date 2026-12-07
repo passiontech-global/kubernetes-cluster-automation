@@ -35,7 +35,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -47,15 +46,9 @@ import (
 // deploymentRolloutWedgeCheck is the wedged-rollout detector +
 // three-stage unwedger.
 type deploymentRolloutWedgeCheck struct {
-	*probefw.Deps
-
 	antiaffinityUnwedgeEnabled bool
 
-	// emitted is the emitted-gauge ledger.
-	emitted             state.GaugeLedger[string]
 	antiAffinityEmitted state.GaugeLedger[string]
-	// eventHealed dedupes the cluster Event per window.
-	eventHealed state.CooldownSet
 	// nudgeHeals is the in-RAM half of the template-nudge cooldown —
 	// the persisted half rides kube.AnnoLastDeploymentUnstick on the
 	// Deployment (heal.PersistedCooledDown reads the wider of both).
@@ -65,10 +58,17 @@ type deploymentRolloutWedgeCheck struct {
 
 // NewDeploymentRolloutWedgeCheck builds the check.
 func NewDeploymentRolloutWedgeCheck(d *probefw.Deps) probefw.Check {
-	return &deploymentRolloutWedgeCheck{
-		Deps:                       d,
+	c := &deploymentRolloutWedgeCheck{
 		antiaffinityUnwedgeEnabled: envx.Gate("NODE_AUTOMATION_DEPLOYMENT_ANTIAFFINITY_UNWEDGE_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameDeploymentRolloutWedge,
+		Gauge:         deploymentRolloutWedgeGauge,
+		WhyPrefix:     "deployments rollout-wedged: ",
+		EventCooldown: rolloutWedgeEventCooldown,
+		EventMaxSweep: 20,
+		Run:           c.run,
+	})
 }
 
 const (
@@ -124,17 +124,17 @@ type rsCensusRow struct {
 	creationTime time.Time
 }
 
-// Run scans every Deployment for the wedge signatures and runs the
+// run scans every Deployment for the wedge signatures and runs the
 // three-stage unwedger on each confirmed target.
-func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventHealed.PruneExpired(now, rolloutWedgeEventCooldown)
+func (p *deploymentRolloutWedgeCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	p.nudgeHeals.PruneExpired(now, max(rolloutWedgeNudgeCooldown, rolloutWedgeRSZeroCooldown))
 	p.antiAffinityHeals.PruneExpired(now, rolloutWedgeRSZeroCooldown)
-	var rep, aaRep probefw.SweepReport
+	var aaRep probefw.SweepReport
 
-	deps, err := p.AllDeployments(ctx)
+	depsList, err := deps.AllDeployments(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list deployments: %w", err)}
 	}
@@ -142,7 +142,7 @@ func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 	// signature needs spec.replicas/status.conditions, so this
 	// check reads the sweep's lazy AllTypedReplicaSets census
 	// (ResourceVersion="0", memoized once per sweep).
-	rss, err := p.AllTypedReplicaSets(ctx)
+	rss, err := deps.AllTypedReplicaSets(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list replicasets: %w", err)}
 	}
@@ -190,8 +190,8 @@ func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 		workersChecked     bool
 		schedulableWorkers int
 	)
-	for i := range deps {
-		d := &deps[i]
+	for i := range depsList {
+		d := &depsList[i]
 		// An explicit zero is not a wedged rollout — there is nothing
 		// to roll, so no stage may act on it. Read annotations through
 		// the sweep overlay so a stamp recorded earlier this sweep is
@@ -228,14 +228,13 @@ func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 		}
 		key := d.Namespace + "/" + d.Name
 		for _, reason := range reasons {
-			rep.Flag(deploymentRolloutWedgeGauge, key+"/"+reason,
-				[]string{d.Namespace, d.Name, reason})
+			sc.Flag(key+"/"+reason, d.Namespace, d.Name, reason)
 		}
 		antiAffinity := false
 		if hasPDE && !isHelmManagedDeployment(ctx, d) && rollingUpdateMaxSurgeZeroUnavail(d) && len(rsList) > 1 {
 			if !workersChecked {
 				workersChecked = true
-				if nodes, nerr := p.AllNodes(ctx); nerr == nil {
+				if nodes, nerr := deps.AllNodes(ctx); nerr == nil {
 					for ni := range nodes {
 						n := &nodes[ni]
 						if kube.NodeReady(n) && !n.Spec.Unschedulable && !kube.IsControlPlane(n) {
@@ -245,33 +244,32 @@ func (p *deploymentRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 			if schedulableWorkers > 0 && d.Spec.Replicas != nil && int(*d.Spec.Replicas) >= schedulableWorkers &&
-				p.hasAntiAffinityPendingPod(ctx, d.Namespace, rsList) {
+				hasAntiAffinityPendingPod(ctx, deps, d.Namespace, rsList) {
 				antiAffinity = true
 				aaRep.Flag(deploymentAntiAffinityWedgeGauge, key, []string{d.Namespace, d.Name})
 				reasons = append(reasons, "antiaffinity_maxsurge_deadlock")
-				p.emitAntiAffinityWedgeEvent(ctx, log, d, schedulableWorkers, now)
+				emitAntiAffinityWedgeEvent(ctx, sc, d, schedulableWorkers)
 			}
 		}
 		finding := key + "(" + strings.Join(reasons, ",") + ")"
 		findings = append(findings, finding)
-		rep.Find(finding)
+		sc.Report.Find(finding)
 		wedged = append(wedged, wedgedDep{dep: d, rsList: rsList, antiAffinity: antiAffinity})
 	}
 	aaUnwedges := 0
 	for _, w := range wedged {
-		actedAA, err := p.unwedgeDeployment(ctx, log, w.dep, w.rsList, w.antiAffinity, aaUnwedges < rolloutWedgeMaxAntiAffinityUnwedge, now)
+		actedAA, err := p.unwedgeDeployment(ctx, deps, log, w.dep, w.rsList, w.antiAffinity, aaUnwedges < rolloutWedgeMaxAntiAffinityUnwedge, now)
 		if actedAA {
 			aaUnwedges++
 		}
 		if err != nil {
-			rep.InfraErr(err)
+			sc.Report.InfraErr(err)
 			break
 		}
 	}
-	p.emitWedgeEvent(ctx, log, findings, now)
+	emitWedgeEvent(ctx, sc, findings)
 	aaRep.Close(&p.antiAffinityEmitted, deploymentAntiAffinityWedgeGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, deploymentRolloutWedgeGauge.DeleteLabelValues,
-		"deployments rollout-wedged: ", ", ")
+	return sc.Finish()
 }
 
 // unwedgeDeployment runs at most ONE stage per sweep for one wedged

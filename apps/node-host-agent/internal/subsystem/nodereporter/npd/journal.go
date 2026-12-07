@@ -15,6 +15,8 @@ package npd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
@@ -93,10 +95,25 @@ func (m *Monitor) SyncKubeletJournal(ctx context.Context, s Sink) error {
 		return err
 	}
 	var failed []journalwatch.Entry
-	for _, e := range entries {
-		if !m.matchEventRules(ctx, s, kubeletJournalRules, e.Msg) {
-			failed = append(failed, e)
+	var errs []error
+	for i, e := range entries {
+		if ctx.Err() != nil {
+			failed = append(failed, entries[i:]...)
+			errs = append(errs, ctx.Err())
+			break
 		}
+		key := entryEmitKey(journalSubKubelet, e)
+		done := m.requeueDone(key)
+		if err := m.matchEventRulesDone(ctx, s, kubeletJournalRules, e.Msg, &done); err != nil {
+			failed = append(failed, e)
+			errs = append(errs, err)
+			m.saveRequeueDone(key, done)
+		} else {
+			m.clearRequeueDone(key)
+		}
+	}
+	if len(failed) == 0 {
+		m.clearSubscriberRequeueDone(journalSubKubelet)
 	}
 	// The shared cursor already advanced at fetch time — entries
 	// whose Event emit failed go back on the subscriber's pending
@@ -105,29 +122,45 @@ func (m *Monitor) SyncKubeletJournal(ctx context.Context, s Sink) error {
 	if err := m.journal.Requeue(journalSubKubelet, failed); err != nil {
 		logger().Error("nodereporter: journal requeue failed",
 			"subscriber", journalSubKubelet, "error", err)
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("kubelet journal sync: %w", errors.Join(errs...))
 	}
 	return nil
 }
 
-// matchEventRules applies a temporary rule set to one line: every
+// matchEventRulesDone applies a temporary rule set to one line: every
 // matching rule emits/aggregates an Event and increments
 // problem_counter ONLY after EmitEvent succeeds (matching
 // nodereporter/events.go applyRules) so requeued lines are not
-// double-counted. Returns false when any matched Event write failed
-// so the caller requeues the entry.
-func (m *Monitor) matchEventRules(ctx context.Context, s Sink, rules []rule, msg string) bool {
-	ok := true
+// double-counted, skipping reasons already recorded in done.
+func (m *Monitor) matchEventRulesDone(ctx context.Context, s Sink, rules []rule, msg string, done *map[string]bool) error {
+	var errs []error
 	for _, r := range rules {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		if !r.re.MatchString(msg) {
+			continue
+		}
+		if done != nil && (*done)[r.reason] {
 			continue
 		}
 		if err := s.EmitEvent(ctx, r.reason, msg); err != nil {
 			logger().Error("nodereporter: event emit failed",
 				"reason", r.reason, "error", err)
-			ok = false
+			errs = append(errs, err)
 			continue
+		}
+		if done != nil {
+			if *done == nil {
+				*done = make(map[string]bool)
+			}
+			(*done)[r.reason] = true
 		}
 		s.BumpCounter(r.reason)
 	}
-	return ok
+	return errors.Join(errs...)
 }

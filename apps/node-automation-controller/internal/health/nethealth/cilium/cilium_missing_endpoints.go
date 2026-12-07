@@ -15,7 +15,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -29,23 +28,22 @@ import (
 // ciliumMissingEndpointsCheck is the CiliumEndpoint split-brain
 // watchdog.
 type ciliumMissingEndpointsCheck struct {
-	*probefw.Deps
-
 	// streak counts consecutive sweeps each pod lacked a programmed
 	// CEP — the 2-cycle persistence the signature requires before the
 	// gauge or a delete fires (UID-keyed so a recreate re-arms).
 	streak state.StreakLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 }
 
-// NewCiliumMissingEndpointsCheck builds the missing-CEP check — its
-// state is the streak/emitted ledgers; pod and agent-delete
-// cooldowns ride the shared Deps.Heals set.
+// NewCiliumMissingEndpointsCheck builds the missing-CEP check backed by
+// probefw.NewManagedCheck; pod and agent-delete cooldowns ride Deps.Heals.
 func NewCiliumMissingEndpointsCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumMissingEndpointsCheck{Deps: d}
+	c := &ciliumMissingEndpointsCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumMissingEndpoints,
+		Gauge:     ciliumMissingCEPPodsGauge,
+		WhyPrefix: fmt.Sprintf("pods missing a programmed CiliumEndpoint across %d sweeps: ", ciliumCEPMinStreak),
+		Run:       c.run,
+	})
 }
 
 const (
@@ -149,18 +147,18 @@ func ciliumCEPUnprogrammed(cep *unstructured.Unstructured, pod *corev1.Pod) bool
 // node's cilium agent (the agent's informer died — restarting one
 // daemon heals every workload on the node at once); fewer than that
 // delete each affected pod so its replacement lands a clean CEP.
-func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
+func (p *ciliumMissingEndpointsCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	// The CEP census needs dyn — a missing client is a wiring bug,
 	// not "no signal" (same posture as the scylla check).
-	if r := p.RequireDyn("cilium endpoint check"); r != nil {
+	if r := sc.Deps.RequireDyn("cilium endpoint check"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := p.Now()
+	log := sc.Log
+	now := sc.Now
 	// Paged like every cluster-wide list — the CEP census rides the
 	// per-sweep unstructured snapshot (one memoized LIST per sweep,
 	// raw error kept for the NoMatch/NotFound interpretation below).
-	ceps, err := p.AllUnstructured(ctx, k8smeta.GVRCiliumEndpoint)
+	ceps, err := sc.Deps.AllUnstructured(ctx, k8smeta.GVRCiliumEndpoint)
 	switch {
 	case kube.IsCRDAbsent(err):
 		// No Cilium on this cluster — still reconcile the ledgers:
@@ -168,11 +166,8 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// and returning Pass early would leak the series pinned at
 		// 1. (The Infra path below deliberately skips the reconcile —
 		// an unevaluated sweep carries last state, per Carry.)
-		var rep probefw.SweepReport
 		p.streak.Prune(func(string) bool { return false })
-		return rep.Result(&p.emitted, ciliumMissingCEPPodsGauge.DeleteLabelValues,
-			fmt.Sprintf("pods missing a programmed CiliumEndpoint across %d sweeps: ",
-				ciliumCEPMinStreak), ", ")
+		return sc.Finish()
 	case apierrors.IsForbidden(err):
 		// RBAC denies the CEP census — expected wherever the opt-in
 		// cilium-identity grant is absent (Calico clusters never get
@@ -182,11 +177,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// CarryLedger leaves empty ledgers as Pass=true while keeping
 		// non-empty carried failures at FAIL consistent with the gauge.
 		log.V(1).Info("cilium endpoint census skipped (403)", "error", err)
-		var rep probefw.SweepReport
-		rep.CarryLedger(&p.emitted, "ciliumendpoint list forbidden (403)")
-		return rep.Result(&p.emitted, ciliumMissingCEPPodsGauge.DeleteLabelValues,
-			fmt.Sprintf("pods missing a programmed CiliumEndpoint across %d sweeps: ",
-				ciliumCEPMinStreak), ", ")
+		return sc.CarryFinish("ciliumendpoint list forbidden (403)")
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list ciliumendpoints: %w", err)}
 	}
@@ -195,12 +186,11 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		cep := &ceps[i]
 		cepByKey[cep.GetNamespace()+"/"+cep.GetName()] = cep
 	}
-	pods, err := p.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
 	streakKeep := map[string]bool{}
 	missingByNode := map[string]int{}
 	var confirmed []*corev1.Pod
@@ -222,13 +212,12 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		if p.streak.Hit(sig) < ciliumCEPMinStreak {
 			continue // inside the persistence window
 		}
-		rep.Flag(ciliumMissingCEPPodsGauge, key,
-			[]string{pod.Namespace, pod.Name, pod.Spec.NodeName})
+		sc.Emit(key, []string{pod.Namespace, pod.Name, pod.Spec.NodeName},
+			pod.Namespace+"/"+pod.Name+"@"+pod.Spec.NodeName)
 		missingByNode[pod.Spec.NodeName]++
 		confirmed = append(confirmed, pod)
 	}
 	p.streak.Prune(func(k string) bool { return streakKeep[k] })
-	rep.Close(&p.emitted, ciliumMissingCEPPodsGauge.DeleteLabelValues)
 
 	// Heal — a node-level miss pattern means the agent lost its
 	// endpoint informer; per-pod deletes there would churn workloads
@@ -254,7 +243,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// denied, cooled-down or failed heal leaves the wedge
 		// live, and marking the node healed would suppress the
 		// per-pod deletes that are the remaining remedy.
-		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: "agent/" + node, Pod: agent, Cooldown: ciliumCEPHealCool, Now: now, Scope: heal.ScopeNode}) {
+		if sc.Deps.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: "agent/" + node, Pod: agent, Cooldown: ciliumCEPHealCool, Now: now, Scope: heal.ScopeNode}) {
 			agentHealed[node] = true
 		}
 	}
@@ -273,25 +262,20 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// The cooldown keys on the pod's controller — the recreated
 		// pod carries a fresh suffix, so a "<ns>/<pod>" key lets the
 		// same workload's re-heal fire every sweep.
-		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: ciliumCEPHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
+		sc.Deps.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: ciliumCEPHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
 	}
-	for _, pod := range confirmed {
-		rep.Find(pod.Namespace + "/" + pod.Name + "@" + pod.Spec.NodeName)
-	}
-	return rep.Verdict(fmt.Sprintf(
-		"pods missing a programmed CiliumEndpoint across %d sweeps: ",
-		ciliumCEPMinStreak), ", ")
+	return sc.Finish()
 }
 
 // ciliumAgentPodOnNode finds the Running cilium agent pod scheduled
-// on node — the k8s-app=cilium DaemonSet member.
+// on node using the shared Cilium agent matcher.
 func ciliumAgentPodOnNode(pods []corev1.Pod, node string) *corev1.Pod {
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil ||
 			pod.Spec.NodeName != node ||
 			pod.Status.Phase != corev1.PodRunning ||
-			pod.Labels["k8s-app"] != "cilium" {
+			!isCiliumAgentPod(pod) {
 			continue
 		}
 		return pod

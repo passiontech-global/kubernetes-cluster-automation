@@ -244,6 +244,30 @@ func (d *Deps) InvalidateJobs(ctx context.Context) {
 	}
 }
 
+// InvalidateHPAs drops the HorizontalPodAutoscaler census — an HPA spec
+// patch mid-sweep must be visible to later checks. A no-op outside a sweep.
+func (d *Deps) InvalidateHPAs(ctx context.Context) {
+	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
+		s.hpas.reset()
+	}
+}
+
+// InvalidateControllerRevisions drops the ControllerRevision census — a
+// ControllerRevision GC delete mid-sweep must be visible to later checks.
+func (d *Deps) InvalidateControllerRevisions(ctx context.Context) {
+	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
+		s.controllerRevisions.reset()
+	}
+}
+
+// InvalidateEvents drops the Event census — an Event GC delete mid-sweep
+// must be visible to later checks. A no-op outside a sweep.
+func (d *Deps) InvalidateEvents(ctx context.Context) {
+	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
+		s.events.reset()
+	}
+}
+
 // InvalidateUnstructured drops every per-GVR dynamic memo — the
 // unstructured twin for checks that patched a CR (CSV, InstallPlan,
 // HelmRelease, Argo Rollout) mid-sweep.

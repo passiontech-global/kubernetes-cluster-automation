@@ -21,7 +21,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -47,10 +46,6 @@ type argoCDAppStuckCheck struct {
 	// restart resumes them; a resolved signature's key is cleared
 	// so a later stall re-arms the window.
 	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1.
-	emitted state.GaugeLedger[string]
 	// downscaledSeen memoizes one sweep's downscale verdicts: an
 	// Application's status.resources lists each workload once, but N
 	// stuck apps sharing a workload (or one app re-evaluated across
@@ -67,14 +62,31 @@ type argoCDAppStuckCheck struct {
 	downscaledSeen           map[string]bool
 }
 
-// newArgoCDAppStuckCheck builds the argocd-app-stuck check — its state is the
+// NewArgoCDAppStuckCheck builds the argocd-app-stuck check — its state is the
 // seen/emitted ledgers (zero value usable); heal cooldowns ride the
 // shared Deps.Heals set.
 func NewArgoCDAppStuckCheck(d *probefw.Deps) probefw.Check {
-	return &argoCDAppStuckCheck{
+	c := &argoCDAppStuckCheck{
 		Deps:                     d,
 		repoServerOOMHealEnabled: envx.Gate(argocdRepoServerEphemeralHealEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameArgoCDAppStuck,
+		Gauge: argoCDAppStuckGauge,
+		Run:   c.run,
+	})
+}
+
+func newArgoCDAppStuckCheckForTest(d *probefw.Deps) (*argoCDAppStuckCheck, probefw.Check) {
+	c := &argoCDAppStuckCheck{
+		Deps:                     d,
+		repoServerOOMHealEnabled: envx.Gate(argocdRepoServerEphemeralHealEnv, true),
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameArgoCDAppStuck,
+		Gauge: argoCDAppStuckGauge,
+		Run:   c.run,
+	})
 }
 
 const (
@@ -122,12 +134,12 @@ func init() {
 // intentionally downscaled (replicas:0 + downscaler/* annotations)
 // is excused — sleep is not stuck evidence. An absent Application
 // CRD is a clean pass (ArgoCD not installed).
-func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *argoCDAppStuckCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if r := p.RequireDyn("argocd app check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	apps, err := p.AllUnstructured(ctx, argocdAppGVR)
 	crdAbsent := kube.IsCRDAbsent(err)
 	switch {
@@ -142,7 +154,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	seenKeep := map[string]bool{}
-	var rep probefw.SweepReport
+	rep := &sc.Report
 	comparisonErrors := 0
 	p.downscaledSeen = map[string]bool{} // per-sweep memo, reset each Run
 	for i := range apps {
@@ -271,7 +283,7 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 		p.refreshArgoCDApp(ctx, log, app, now)
 	}
 	p.seen.Prune(func(k string) bool { return seenKeep[k] })
-	rep.Close(&p.emitted, argoCDAppStuckGauge.DeleteLabelValues)
+	rep.Close(sc.Check.Emitted(), argoCDAppStuckGauge.DeleteLabelValues)
 
 	// >=2 simultaneous transient ComparisonErrors = shared stale repo-server
 	// cache — restart the oldest repo-server pod to flush it.

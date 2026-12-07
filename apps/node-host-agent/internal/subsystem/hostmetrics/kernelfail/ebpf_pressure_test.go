@@ -268,3 +268,60 @@ func TestEBPFJITPressureThreadsContext(t *testing.T) {
 		t.Fatalf("RunHostCmd ctx value = %v, want %q (caller ctx not threaded)", gotVal, "sentinel")
 	}
 }
+
+func TestEBPFJITCachedScanDedupAndReadErrorHoldsLatch(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+
+	var (
+		alloc, limit uint64 = 900, 1000 // 90% >= 80%
+		jitOK        bool   = true
+		scanAt              = now
+		jitErr       error
+	)
+	f.deps.EBPFJITSnapshot = func() (uint64, uint64, bool, time.Time, error) {
+		return alloc, limit, jitOK, scanAt, jitErr
+	}
+	r := New(f.deps)
+	latchFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchEBPFPressure)
+
+	// Four re-reads of the same scanAt must NOT latch.
+	for range 4 {
+		r.updateEBPFPressure(t.Context())
+	}
+	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
+		t.Fatal("latched from repeated reads of cached JIT snapshot")
+	}
+
+	// Three distinct scanAt ticks latch.
+	for range ebpfConfirmTicks {
+		scanAt = scanAt.Add(time.Minute)
+		r.updateEBPFPressure(t.Context())
+	}
+	if _, err := os.Stat(latchFile); err != nil {
+		t.Fatalf("expected LatchEBPFPressure after 3 fresh JIT scans: %v", err)
+	}
+
+	// Transient read error (inconclusive) must HOLD latch instead of clearing.
+	streakBeforeErr := r.ebpfJITStreak
+	jitOK = false
+	jitErr = os.ErrPermission
+	r.updateEBPFPressure(t.Context())
+	if _, err := os.Stat(latchFile); err != nil {
+		t.Fatalf("read error cleared LatchEBPFPressure: %v", err)
+	}
+	if r.ebpfJITStreak != streakBeforeErr {
+		t.Fatalf("ebpfJITStreak = %d, want preserved %d on read error", r.ebpfJITStreak, streakBeforeErr)
+	}
+
+	// Recovery below 60% clears cleanly.
+	jitOK = true
+	jitErr = nil
+	alloc = 500
+	scanAt = scanAt.Add(time.Minute)
+	r.updateEBPFPressure(t.Context())
+	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
+		t.Fatal("expected LatchEBPFPressure to exit below 60% after recovery")
+	}
+}

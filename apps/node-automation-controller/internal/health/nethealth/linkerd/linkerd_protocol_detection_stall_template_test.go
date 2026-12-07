@@ -59,7 +59,7 @@ func TestPatchLinkerdTemplateNoOwnerRef(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "bare"}}
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -77,7 +77,7 @@ func TestPatchLinkerdTemplateJob(t *testing.T) {
 	pod := patchPod("apps", "etl-abc", "Job", "etl")
 	cs := fake.NewSimpleClientset(job)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if !covered || !patched {
@@ -107,7 +107,7 @@ func TestPatchLinkerdTemplateCronJob(t *testing.T) {
 	pod := patchPod("apps", "nightly-abc", "CronJob", "nightly")
 	cs := fake.NewSimpleClientset(cj)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if !covered || !patched {
@@ -132,7 +132,7 @@ func TestPatchLinkerdTemplateUnknownOwnerKind(t *testing.T) {
 	pod := patchPod("apps", "x-abc", "Widget", "w1")
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -168,7 +168,7 @@ func TestPatchLinkerdTemplateReplicaSetHopFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset(tc.objs...)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+			chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 			covered, patched := patchTemplate(t, chk, tc.pod, cs)
 			if covered || patched {
 				t.Fatalf("%s resolved a patch: covered=%v patched=%v", tc.name, covered, patched)
@@ -192,7 +192,7 @@ func TestPatchLinkerdTemplateRolloutGoneFromCensus(t *testing.T) {
 	kinds := maps.Clone(testutil.DynListKinds())
 	kinds[k8smeta.GVRArgoRollout] = "RolloutList"
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(kinds))
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -216,7 +216,7 @@ func TestPatchLinkerdTemplateCensusMisses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset()
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+			chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 			pod := patchPod("apps", "p-"+tc.name, tc.ownerKind, tc.ownerName)
 			covered, patched := patchTemplate(t, chk, pod, cs)
 			if covered || patched {
@@ -237,7 +237,7 @@ func TestPatchLinkerdTemplateCensusError(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	pod := patchPod("apps", "p1", "Deployment", "web")
 	covered, patched := patchTemplate(t, chk, pod, cs)
@@ -262,7 +262,7 @@ func TestPatchLinkerdTemplateRSDeploymentCensusError(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -282,7 +282,7 @@ func TestPatchLinkerdTemplatePatchRefused(t *testing.T) {
 			return true, nil, errors.New("forbidden")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -301,7 +301,7 @@ func TestPatchLinkerdTemplatePatchFailureIsAttempted(t *testing.T) {
 			return true, nil, errors.New("forbidden")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	_, _, _, attempted := chk.patchLinkerdTemplate(t.Context(), logr.Discard(),
 		patchPod("apps", "web-x1", "Deployment", "web"), []int{5432},
@@ -324,7 +324,7 @@ func TestPatchLinkerdTemplateJobGetFails(t *testing.T) {
 	pod := patchPod("apps", "etl-x1", "Job", "ghost-job")
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -343,7 +343,7 @@ func TestPatchTemplatePortsSkipInboundAlreadyCovers(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	existing := map[string]string{
 		"config.linkerd.io/skip-inbound-ports": "5432",
@@ -372,7 +372,7 @@ func TestPatchTemplatePortsSkipOutboundAlreadyCovers(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	existing := map[string]string{
 		"config.linkerd.io/skip-outbound-ports": "5432",
@@ -393,7 +393,7 @@ func TestPatchTemplatePortsMergesExistingCoverage(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	existing := map[string]string{
 		"config.linkerd.io/opaque-ports": "6379",

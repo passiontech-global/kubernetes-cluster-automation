@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
@@ -42,6 +43,7 @@ func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(vapLive, vapbValid, vapbDangling, mapbDangling)
+	testutil.EmulateEventsV1Validation(cs)
 	s, g, now := newTestSweeperAndGuard(t, cs)
 
 	// Sweep 1: both dangling bindings gauged = 1, valid = 0, Warning Events emitted.

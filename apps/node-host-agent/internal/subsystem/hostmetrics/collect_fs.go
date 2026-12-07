@@ -288,7 +288,7 @@ func (c *Collector) collectFilesystem(ch chan<- prometheus.Metric, sc scrapeCtx)
 				"mount recovered",
 				"mount", mount)
 		}
-		ch <- prometheus.MustNewConstMetric(descFSProbeStalled,
+		emitConstMetric(ch, descFSProbeStalled,
 			prometheus.GaugeValue, v, c.cfg.NodeName, mount)
 		if !ok {
 			continue
@@ -297,17 +297,17 @@ func (c *Collector) collectFilesystem(ch chan<- prometheus.Metric, sc scrapeCtx)
 		if st.Flags&unix.ST_RDONLY != 0 {
 			ro = 1
 		}
-		ch <- prometheus.MustNewConstMetric(descFSReadonly,
+		emitConstMetric(ch, descFSReadonly,
 			prometheus.GaugeValue, ro, c.cfg.NodeName, mount)
-		ch <- prometheus.MustNewConstMetric(descFSInodesTotal,
+		emitConstMetric(ch, descFSInodesTotal,
 			prometheus.GaugeValue, float64(st.Files), c.cfg.NodeName, mount)
-		ch <- prometheus.MustNewConstMetric(descFSInodesFree,
+		emitConstMetric(ch, descFSInodesFree,
 			prometheus.GaugeValue, float64(st.Ffree), c.cfg.NodeName, mount)
 		if st.Files > 0 && st.Ffree <= st.Files {
 			// Ffree > Files wraps uint64 — pseudo/network filesystems
 			// can report free inodes above the total.
 			used := float64(st.Files-st.Ffree) / float64(st.Files)
-			ch <- prometheus.MustNewConstMetric(descFSInodesRatio,
+			emitConstMetric(ch, descFSInodesRatio,
 				prometheus.GaugeValue, used, c.cfg.NodeName, mount)
 		}
 	}

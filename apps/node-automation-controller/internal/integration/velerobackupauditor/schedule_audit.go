@@ -39,9 +39,13 @@ import (
 func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 	latest map[string]*unstructured.Unstructured,
 	activeSchedules map[string]bool,
+	bslCache map[string]bool,
 	log logr.Logger) (bool, int, error) {
 	pausedNow := map[string]bool{}
-	bslCache := map[string]bool{}
+	a.veleroCoverages = nil
+	if bslCache == nil {
+		bslCache = map[string]bool{}
+	}
 	count := 0
 	err := a.veleroListEach(ctx, veleroScheduleGVR,
 		func(page []unstructured.Unstructured) error {
@@ -56,6 +60,10 @@ func (a *veleroBackupAuditor) auditSchedules(ctx context.Context,
 				// unpause means a re-pause restarts the clock, and the UID in
 				// the key keeps a delete+recreate from inheriting pause time.
 				isPaused, _ := k8smeta.NestedBool(s.Object, "spec", "paused")
+				phase, _ := k8smeta.NestedString(s.Object, "status", "phase")
+				if !isPaused && s.GetDeletionTimestamp() == nil && phase != "FailedValidation" {
+					a.veleroCoverages = append(a.veleroCoverages, extractVeleroScheduleCoverage(s))
+				}
 				if isPaused {
 					lk := pausedLedgerKey(string(s.GetUID()), ns, name)
 					pausedNow[lk] = true
@@ -159,7 +167,7 @@ func (a *veleroBackupAuditor) flagBadBackup(ctx context.Context,
 					since = t
 				}
 			}
-			flag = a.now.Now().Sub(since) > veleroStuckMaxAge
+			flag = !since.IsZero() && a.now.Now().Sub(since) > veleroStuckMaxAge
 		}
 		if flag {
 			a.seenBad.Set(metrics.VeleroBackupEmptyOrErrored, 1,
@@ -233,21 +241,41 @@ func veleroBackupDoneAt(b *unstructured.Unstructured) time.Time {
 
 // scheduleRunsWeeklyOrMonthly reports whether the Schedule's cron
 // restricts its runs to specific days — day-of-month (monthly) or
-// day-of-week (weekly) fields other than "*". Such cadences
-// legitimately hold a newest backup older than the 36h stale
-// horizon between runs, so flagBadBackup exempts them. An
-// unparseable or absent cron reads as NOT exempt — a Schedule we
-// cannot prove is infrequent still gets the stale check.
+// day-of-week (weekly) fields other than "*" — or uses an @every
+// interval exceeding the 36h stale horizon.
 func scheduleRunsWeeklyOrMonthly(s *unstructured.Unstructured) bool {
 	cron, _ := k8smeta.NestedString(s.Object, "spec", "schedule")
-	cron = strings.TrimSpace(cron)
-	// Macro cadences: the weekly-or-slower aliases exempt; the
-	// daily-or-faster ones (@hourly/@daily/@reboot) do not.
-	switch cron {
+	return cronRunsWeeklyOrMonthly(cron)
+}
+
+// cronRunsWeeklyOrMonthly parses Velero/CNPG/Everest cron strings
+// (including leading CRON_TZ= / TZ= directives, macros, @every <dur>,
+// and 5- or 6-field schedules) and reports whether healthy intervals can
+// legitimately exceed 36h.
+func cronRunsWeeklyOrMonthly(cron string) bool {
+	f := strings.Fields(strings.TrimSpace(cron))
+	for len(f) > 0 && (strings.HasPrefix(f[0], "CRON_TZ=") || strings.HasPrefix(f[0], "TZ=")) {
+		f = f[1:]
+	}
+	if len(f) == 0 {
+		return false
+	}
+	// Macro cadences & @every intervals: weekly-or-slower aliases and
+	// @every intervals longer than the 36h stale horizon are exempt.
+	switch f[0] {
 	case "@weekly", "@monthly", "@yearly", "@annually":
 		return true
+	case "@every":
+		if len(f) >= 2 {
+			if d, err := time.ParseDuration(f[1]); err == nil && d > veleroMissingBackupMaxAge {
+				return true
+			}
+		}
+		return false
 	}
-	f := strings.Fields(cron)
+	if strings.HasPrefix(f[0], "@") {
+		return false
+	}
 	// 5-field cron (min hour dom mon dow) or 6-field with a
 	// leading seconds field (sec min hour dom mon dow) — pick the
 	// day-of-month / day-of-week slots for either shape.
@@ -309,10 +337,7 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 			"schedule", schedKey, "failedBackup", latestBackup.GetName())
 		return
 	}
-	bslName, _ := k8smeta.NestedString(s.Object, "spec", "template", "storageLocation")
-	if bslName == "" {
-		bslName = "default"
-	}
+	bslName := a.resolveScheduleBSL(ctx, s, ns, bslCache)
 	if !a.isBSLAvailable(ctx, ns, bslName, bslCache, log) {
 		log.Info("skip velero backup retry: target BSL not Available",
 			"schedule", schedKey, "bsl", ns+"/"+bslName, "failedBackup", latestBackup.GetName())
@@ -381,6 +406,43 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 	log.Info("ACTION: auto-retried failed velero scheduled backup",
 		"schedule", schedKey, "failedBackup", latestBackup.GetName(),
 		"retryBackup", retryBackup.GetName(), "bsl", bslName)
+}
+
+// resolveScheduleBSL picks schedule.spec.template.storageLocation when set,
+// else the cluster's spec.default=true BSL (from auditBSLs or a one-shot
+// list fallback), finally defaulting to "default" (M-27).
+func (a *veleroBackupAuditor) resolveScheduleBSL(ctx context.Context,
+	s *unstructured.Unstructured, ns string, bslCache map[string]bool) string {
+	if bslName, _ := k8smeta.NestedString(s.Object, "spec", "template", "storageLocation"); bslName != "" {
+		return bslName
+	}
+	if a.defaultBSLByNS != nil {
+		if def := a.defaultBSLByNS[ns]; def != "" {
+			return def
+		}
+		return "default"
+	}
+	if _, knownDefault := bslCache[ns+"/default"]; !knownDefault && a.dyn != nil {
+		var defName string
+		err := a.veleroListEach(ctx, veleroBSLGVR,
+			func(page []unstructured.Unstructured) error {
+				for i := range page {
+					bsl := &page[i]
+					if bsl.GetNamespace() != ns {
+						continue
+					}
+					if isDef, _ := k8smeta.NestedBool(bsl.Object, "spec", "default"); isDef {
+						defName = bsl.GetName()
+						return nil
+					}
+				}
+				return nil
+			})
+		if err == nil && defName != "" {
+			return defName
+		}
+	}
+	return "default"
 }
 
 // isBSLAvailable checks whether the named BackupStorageLocation in ns

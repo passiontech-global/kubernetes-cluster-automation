@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -20,17 +21,20 @@ import (
 )
 
 func (c *schedPreemptGuardCheck) reconcileBatchResumes(
-	ctx context.Context, log logr.Logger, now time.Time,
+	ctx context.Context, sc *probefw.SweepContext,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
-	jobs, jobsErr := c.AllJobs(ctx)
-	cronJobs, cjErr := c.AllCronJobs(ctx)
+	jobs, jobsErr := deps.AllJobs(ctx)
+	cronJobs, cjErr := deps.AllCronJobs(ctx)
 	stillHeld := false
 	if jobsErr == nil {
 		dirty := false
 		for i := range jobs {
 			j := &jobs[i]
-			resumed := c.resumeBatchObject(ctx, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now)
+			resumed := resumeBatchObject(ctx, deps, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now)
 			if resumed {
 				dirty = true
 			} else if j.Spec.Suspend != nil && *j.Spec.Suspend && kube.EffectiveAnno(ctx, j, schedPreemptAnnoPauseUntil) != "" {
@@ -38,14 +42,14 @@ func (c *schedPreemptGuardCheck) reconcileBatchResumes(
 			}
 		}
 		if dirty {
-			c.InvalidateJobs(ctx)
+			deps.InvalidateJobs(ctx)
 		}
 	}
 	if cjErr == nil {
 		dirty := false
 		for i := range cronJobs {
 			cj := &cronJobs[i]
-			resumed := c.resumeBatchObject(ctx, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now)
+			resumed := resumeBatchObject(ctx, deps, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now)
 			if resumed {
 				dirty = true
 			} else if cj.Spec.Suspend != nil && *cj.Spec.Suspend && kube.EffectiveAnno(ctx, cj, schedPreemptAnnoPauseUntil) != "" {
@@ -53,21 +57,24 @@ func (c *schedPreemptGuardCheck) reconcileBatchResumes(
 			}
 		}
 		if dirty {
-			c.InvalidateCronJobs(ctx)
+			deps.InvalidateCronJobs(ctx)
 		}
 	}
 	c.resumeClean = jobsErr == nil && cjErr == nil && !stillHeld
 }
 
 func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
-	ctx context.Context, log logr.Logger, pauseTargets map[string]schedPreemptOwner, now time.Time,
+	ctx context.Context, sc *probefw.SweepContext, pauseTargets map[string]schedPreemptOwner,
 ) {
 	if len(pauseTargets) == 0 {
 		return
 	}
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
-	jobs, _ := c.AllJobs(ctx)
-	cronJobs, _ := c.AllCronJobs(ctx)
+	jobs, _ := deps.AllJobs(ctx)
+	cronJobs, _ := deps.AllCronJobs(ctx)
 
 	jobByKey := make(map[string]*batchv1.Job, len(jobs))
 	for i := range jobs {
@@ -86,13 +93,13 @@ func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
 	jobsDirty, cjDirty := false, false
 	suspendJob := func(j *batchv1.Job) {
 		if j != nil && j.DeletionTimestamp == nil && (j.Spec.Suspend == nil || !*j.Spec.Suspend) &&
-			c.suspendBatchObject(ctx, log, j, "Job", j.Namespace, j.Name, "suspend-preemption-storm-job", now) {
+			suspendBatchObject(ctx, deps, log, j, "Job", j.Namespace, j.Name, "suspend-preemption-storm-job", now) {
 			jobsDirty = true
 		}
 	}
 	suspendCJ := func(cj *batchv1.CronJob) {
 		if cj != nil && cj.DeletionTimestamp == nil && (cj.Spec.Suspend == nil || !*cj.Spec.Suspend) &&
-			c.suspendBatchObject(ctx, log, cj, "CronJob", cj.Namespace, cj.Name, "suspend-preemption-storm-cronjob", now) {
+			suspendBatchObject(ctx, deps, log, cj, "CronJob", cj.Namespace, cj.Name, "suspend-preemption-storm-cronjob", now) {
 			cjDirty = true
 		}
 	}
@@ -117,16 +124,16 @@ func (c *schedPreemptGuardCheck) reconcileBatchSuspends(
 	}
 	if jobsDirty {
 		c.resumeClean = false
-		c.InvalidateJobs(ctx)
+		deps.InvalidateJobs(ctx)
 	}
 	if cjDirty {
 		c.resumeClean = false
-		c.InvalidateCronJobs(ctx)
+		deps.InvalidateCronJobs(ctx)
 	}
 }
 
-func (c *schedPreemptGuardCheck) resumeBatchObject(
-	ctx context.Context, log logr.Logger, obj metav1.Object, suspend *bool,
+func resumeBatchObject(
+	ctx context.Context, deps *probefw.Deps, log logr.Logger, obj metav1.Object, suspend *bool,
 	kind, ns, name, action string, now time.Time,
 ) bool {
 	if suspend == nil || !*suspend {
@@ -141,9 +148,9 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 		return false
 	}
 	// M10: respect cluster-wide maintenance hold before unsuspending.
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		deps.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -154,18 +161,18 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now, Policy: c.Policy,
+		CS: deps.CS, Obj: obj, Action: action, Now: now, Policy: deps.Policy,
 	}, func(pctx context.Context) error {
 		if kind == "CronJob" {
-			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+			_, err := deps.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 			return err
 		}
-		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		_, err := deps.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 		return err
 	})
 	if perr != nil {
 		if !schedPreemptAbsorbPatchErr(perr) {
-			c.IncError(ctx)
+			deps.IncError(ctx)
 			log.Error(perr, "failed to auto-resume batch workload after preemption pause TTL", "kind", kind, "target", ns+"/"+name)
 		}
 		return false
@@ -178,22 +185,22 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 	return true
 }
 
-func (c *schedPreemptGuardCheck) suspendBatchObject(
-	ctx context.Context, log logr.Logger, obj metav1.Object,
+func suspendBatchObject(
+	ctx context.Context, deps *probefw.Deps, log logr.Logger, obj metav1.Object,
 	kind, ns, name, action string, now time.Time,
 ) bool {
 	healKey := probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, kind+"/"+ns+"/"+name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: schedPreemptHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &deps.Heals, Key: healKey, Cooldown: schedPreemptHealCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		deps.IncError(ctx)
 		return false
 	}
 	if !proceed {
 		return false
 	}
 	targetKey := ns + "." + kind + "." + name
-	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
-		c.RefundGrant(ctx, now)
+	if allowed, reason := deps.TryAcquireTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
+		deps.RefundGrant(ctx, now)
 		log.Info("DEFER: scheduler-preemption-storm-guard target circuit open",
 			"kind", kind, "target", ns+"/"+name, "reason", reason)
 		return false
@@ -202,24 +209,25 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	untilStamp := now.Add(schedPreemptPauseTTL).UTC().Format(time.RFC3339)
 	patchBytes, err := schedPreemptSuspendPatch(true, untilStamp)
 	if err != nil {
-		c.RefundTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now)
-		c.RefundGrant(ctx, now)
+		deps.RefundTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now)
+		deps.RefundGrant(ctx, now)
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now, Policy: c.Policy,
+		CS: deps.CS, Obj: obj, Action: action, Now: now, Policy: deps.Policy,
+		FluxKind: strings.ToLower(kind), FluxKey: ns + "/" + name,
 		BudgetGranted: true, TargetModule: CheckNameSchedulerPreemptionStormGuard, TargetKey: targetKey,
 	}, func(pctx context.Context) error {
 		if kind == "CronJob" {
-			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+			_, err := deps.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 			return err
 		}
-		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		_, err := deps.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 		return err
 	})
 	if perr != nil {
 		if !schedPreemptAbsorbPatchErr(perr) {
-			c.IncError(ctx)
+			deps.IncError(ctx)
 			log.Error(perr, "failed to suspend preemption-storm batch workload", "kind", kind, "target", ns+"/"+name)
 		}
 		return false
@@ -227,7 +235,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	if !executed {
 		return false
 	}
-	c.Heals.Stamp(healKey, now)
+	deps.Heals.Stamp(healKey, now)
 	probefw.MergeAnnoPatchLocally(ctx, obj, patchBytes)
 	log.Info("ACTION: suspended batch preemptor during preemption storm",
 		"kind", kind, "target", ns+"/"+name, "pauseUntil", untilStamp)

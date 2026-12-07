@@ -66,11 +66,13 @@ const (
 // PartitionGuardConfig configures the centralized cluster partition
 // freeze guard.
 type PartitionGuardConfig struct {
-	Enabled    bool
-	TripRatio  float64
-	ClearRatio float64
-	Window     time.Duration
-	MinNodes   int
+	Enabled                   bool
+	DisableControlPlaneFreeze bool
+	TripRatio                 float64
+	ClearRatio                float64
+	Window                    time.Duration
+	MinNodes                  int
+	Now                       func() time.Time
 }
 
 // DefaultPartitionGuardConfig returns the default-on configuration.
@@ -118,16 +120,34 @@ type workerObs struct {
 }
 
 // PartitionGuard tracks worker Node Ready and NodeCondition transitions
-// across sweeps to detect correlated cluster partitions/outages.
+// across sweeps to detect correlated cluster partitions/outages, and tracks
+// control-plane quorum/readiness degradation via ControlPlaneFreezeGate.
 type PartitionGuard struct {
-	obsMu    sync.Mutex // serializes ObserveNodes (transition + outside-lock hook delivery)
+	obsMu    sync.Mutex // serializes ObserveNodes/CP trips (transition + outside-lock hook delivery)
 	mu       sync.Mutex
 	cfg      PartitionGuardConfig
 	workers  map[string]*workerObs
 	frozen   bool
 	reason   string
 	tripCond corev1.NodeConditionType // empty when tripped by NotReady
-	hook     func(PartitionGuardSignal)
+
+	workerFrozen        bool
+	workerReason        string
+	workerAffected      int
+	workerTotal         int
+	workerClearReason   string
+	workerClearAffected int
+	workerClearRatio    float64
+
+	cpTotal           int
+	cpNodeFrozen      bool
+	cpNodeReason      string
+	cpNodeAffected    int
+	cpNodeCleanStreak int
+	cpNodeCleanSince  time.Time
+	cpTrips           map[string]*cpTripEntry
+
+	hook func(PartitionGuardSignal)
 }
 
 // NewPartitionGuard constructs a PartitionGuard from cfg.
@@ -135,7 +155,15 @@ func NewPartitionGuard(cfg PartitionGuardConfig) *PartitionGuard {
 	return &PartitionGuard{
 		cfg:     normalizePartitionConfig(cfg),
 		workers: make(map[string]*workerObs),
+		cpTrips: make(map[string]*cpTripEntry),
 	}
+}
+
+func (g *PartitionGuard) nowTime() time.Time {
+	if g != nil && g.cfg.Now != nil {
+		return g.cfg.Now()
+	}
+	return time.Now()
 }
 
 // SetHook registers fn to be invoked outside the mutex on freeze trip
@@ -155,8 +183,18 @@ func (g *PartitionGuard) IsFrozen() bool {
 		return false
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.cfg.Enabled && g.frozen
+	if !g.cfg.Enabled {
+		g.mu.Unlock()
+		return false
+	}
+	sig := g.recomputeFreezeLocked(g.nowTime())
+	frozen := g.frozen
+	hook := g.hook
+	g.mu.Unlock()
+	if sig != nil && hook != nil {
+		hook(*sig)
+	}
+	return frozen
 }
 
 // Status returns the current frozen state and trip reason.
@@ -165,18 +203,29 @@ func (g *PartitionGuard) Status() (frozen bool, reason string) {
 		return false, ""
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.cfg.Enabled && g.frozen, g.reason
+	if !g.cfg.Enabled {
+		g.mu.Unlock()
+		return false, ""
+	}
+	sig := g.recomputeFreezeLocked(g.nowTime())
+	frozen, reason = g.frozen, g.reason
+	hook := g.hook
+	g.mu.Unlock()
+	if sig != nil && hook != nil {
+		hook(*sig)
+	}
+	return frozen, reason
 }
 
 // ObserveNodes evaluates a fresh cluster node snapshot against prior
-// worker observations, tripping or clearing the cluster-wide heal freeze.
+// worker observations and control-plane quorum/readiness state, tripping or
+// clearing the cluster-wide heal freeze.
 func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 	if g == nil {
 		return
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = g.nowTime()
 	}
 
 	g.obsMu.Lock()
@@ -184,17 +233,21 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 
 	g.mu.Lock()
 	if !g.cfg.Enabled {
-		wasFrozen := g.frozen
-		g.frozen = false
-		g.reason = ""
+		g.workerFrozen = false
+		g.workerReason = ""
 		g.tripCond = ""
+		g.clearCPNodeStateLocked()
+		clear(g.cpTrips)
+		sig := g.recomputeFreezeLocked(now)
 		hook := g.hook
 		g.mu.Unlock()
-		if wasFrozen && hook != nil {
-			hook(PartitionGuardSignal{Frozen: false, Reason: "disabled"})
+		if sig != nil && hook != nil {
+			hook(*sig)
 		}
 		return
 	}
+
+	g.observeControlPlaneNodesLocked(nodes, now)
 
 	cut := now.Add(-g.cfg.Window)
 	liveWorkers := make([]*corev1.Node, 0, len(nodes))
@@ -316,16 +369,20 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 		}
 	}
 
-	var sig *PartitionGuardSignal
 	hook := g.hook
 
+	g.workerTotal = total
 	if total < g.cfg.MinNodes {
-		if g.frozen {
-			g.frozen = false
-			g.reason = ""
+		if g.workerFrozen {
+			g.workerFrozen = false
+			g.workerReason = ""
+			g.workerAffected = 0
 			g.tripCond = ""
-			sig = &PartitionGuardSignal{Frozen: false, Reason: "below_min_nodes", Total: total}
+			g.workerClearReason = "below_min_nodes"
+			g.workerClearAffected = 0
+			g.workerClearRatio = 0
 		}
+		sig := g.recomputeFreezeLocked(now)
 		g.mu.Unlock()
 		if sig != nil && hook != nil {
 			hook(*sig)
@@ -333,19 +390,32 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 		return
 	}
 
-	if !g.frozen {
+	if g.workerFrozen {
+		// Hysteresis clear: evaluate only the condition/signal that tripped
+		// the guard so unrelated pre-existing NotReady nodes cannot pin a
+		// condition:<X> freeze after X clears.
+		activeCount := notReadyNow
+		if g.tripCond != "" {
+			activeCount = condNowCount[g.tripCond]
+		}
+		activeRatio := float64(activeCount) / float64(total)
+		if activeRatio < g.cfg.ClearRatio {
+			g.workerClearReason = g.workerReason
+			g.workerClearAffected = activeCount
+			g.workerClearRatio = activeRatio
+			g.workerFrozen = false
+			g.workerReason = ""
+			g.workerAffected = 0
+			g.tripCond = ""
+		}
+	}
+	if !g.workerFrozen {
 		notReadyRatio := float64(notReadyInWindow) / float64(total)
 		if notReadyInWindow >= g.cfg.MinNodes && notReadyRatio >= g.cfg.TripRatio {
-			g.frozen = true
-			g.reason = "not_ready"
+			g.workerFrozen = true
+			g.workerReason = "not_ready"
+			g.workerAffected = notReadyInWindow
 			g.tripCond = ""
-			sig = &PartitionGuardSignal{
-				Frozen:   true,
-				Reason:   g.reason,
-				Ratio:    notReadyRatio,
-				Affected: notReadyInWindow,
-				Total:    total,
-			}
 		} else {
 			// Check newly asserted shared NodeConditions in deterministic order.
 			var bestCond corev1.NodeConditionType
@@ -359,41 +429,14 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 				}
 			}
 			if bestCond != "" {
-				g.frozen = true
+				g.workerFrozen = true
 				g.tripCond = bestCond
-				g.reason = fmt.Sprintf("condition:%s", bestCond)
-				sig = &PartitionGuardSignal{
-					Frozen:   true,
-					Reason:   g.reason,
-					Ratio:    float64(bestCount) / float64(total),
-					Affected: bestCount,
-					Total:    total,
-				}
-			}
-		}
-	} else {
-		// Hysteresis clear: evaluate only the condition/signal that tripped
-		// the guard so unrelated pre-existing NotReady nodes cannot pin a
-		// condition:<X> freeze after X clears.
-		activeCount := notReadyNow
-		if g.tripCond != "" {
-			activeCount = condNowCount[g.tripCond]
-		}
-		activeRatio := float64(activeCount) / float64(total)
-		if activeRatio < g.cfg.ClearRatio {
-			prevReason := g.reason
-			g.frozen = false
-			g.reason = ""
-			g.tripCond = ""
-			sig = &PartitionGuardSignal{
-				Frozen:   false,
-				Reason:   prevReason,
-				Ratio:    activeRatio,
-				Affected: activeCount,
-				Total:    total,
+				g.workerReason = fmt.Sprintf("condition:%s", bestCond)
+				g.workerAffected = bestCount
 			}
 		}
 	}
+	sig := g.recomputeFreezeLocked(now)
 	g.mu.Unlock()
 
 	if sig != nil && hook != nil {

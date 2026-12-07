@@ -65,7 +65,7 @@ func TestWorkflowComputeGuardPresenceGate(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
-	chk := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+	chk := NewWorkflowComputeGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
@@ -103,7 +103,7 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
 		pDry := probetest.NewDeps(fake.NewSimpleClientset(), dynDry)
 		probetest.FreezeNow(pDry, now)
-		res := probetest.Drive(t, t.Context(), pDry, NewWorkflowComputeGuardCheck(pDry).(*wfCompGuardCheck))
+		res := probetest.Drive(t, t.Context(), pDry, NewWorkflowComputeGuardCheck(pDry))
 		if res.Pass {
 			t.Fatal("expected FAIL on Argo bloat + aged + archiving stuck")
 		}
@@ -123,7 +123,7 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
 		pLive := probetest.NewDeps(fake.NewSimpleClientset(), dynLive)
 		probetest.FreezeNow(pLive, now)
-		_ = probetest.Drive(t, t.Context(), pLive, NewWorkflowComputeGuardCheck(pLive).(*wfCompGuardCheck))
+		_ = probetest.Drive(t, t.Context(), pLive, NewWorkflowComputeGuardCheck(pLive))
 		listLive, _ := dynLive.Resource(k8smeta.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
 		if len(listLive.Items) != 492 {
 			t.Fatalf("expected cap 10 workflows deleted (502 -> 492), got %d", len(listLive.Items))
@@ -158,7 +158,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 			},
 		}}
 		p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), rs))
-		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p)
 		probetest.FreezeNow(p, now)
 		res := probetest.Drive(t, t.Context(), p, chkPWfCompGuardCheck)
 		if res.Pass {
@@ -225,7 +225,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		cs := fake.NewSimpleClientset(sparkExec, flinkTM)
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
 		p := probetest.NewDeps(cs, dyn)
-		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p)
 		p.Cfg.HTTPContent.URL = ""
 		cur := now
 		p.Now = func() time.Time { return cur }
@@ -342,7 +342,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
 		p := probetest.NewDeps(cs, dyn)
 		p.Now = func() time.Time { return cur }
-		chk := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		chk := NewWorkflowComputeGuardCheck(p)
 
 		for _, offset := range []time.Duration{0, 15 * time.Minute} {
 			cur = now.Add(offset)
@@ -371,7 +371,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
 		p := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(p, now)
-		res := probetest.Drive(t, t.Context(), p, NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck))
+		res := probetest.Drive(t, t.Context(), p, NewWorkflowComputeGuardCheck(p))
 		if res.Pass {
 			t.Fatal("expected FAIL on aged workflows")
 		}
@@ -427,7 +427,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		})
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
 		p := probetest.NewDeps(cs, dyn)
-		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p)
 		p.Cfg.HTTPContent.URL = ""
 		p.Now = func() time.Time { return cur }
 		chk := chkPWfCompGuardCheck
@@ -478,7 +478,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p)
 		p.Cfg.HTTPContent.URL = ""
 		p.Now = func() time.Time { return now }
 		chk := chkPWfCompGuardCheck

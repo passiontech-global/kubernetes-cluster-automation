@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -272,42 +273,17 @@ func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
 		strings.Join(desynced, " "))) {
 		return true, false
 	}
-	if ctx.Err() != nil {
+	desyncedList := strings.Join(desynced, " ")
+	if killCiliumAgentGated(ctx, c.d, e, agentTasks, &c.svcFails, ciliumAgentKillSpec{
+		checkName:    wdeps.CheckCiliumLRP,
+		actionMetric: "agent_kill",
+		heldLog:      fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s (%dx) — emergency restart held by maintenance window, skip", desyncedList, c.svcFails),
+		cooldownLog:  fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s (%dx) but agent restart in cooldown (<30m), skip", desyncedList, c.svcFails),
+		actionLog:    fmt.Sprintf(latchdefs.ActionCiliumAgentKill+" container - BPF service-map desync %s (0 backends for ready endpoints, persisted %dx)", desyncedList, c.svcFails),
+		noTaskLog:    fmt.Sprintf("suspect: cilium-lrp-dns BPF service-map desync %s but no live agent task to kill (kubelet retries itself)", desyncedList),
+		envoyReason:  "cilium-agent restarted for BPF service-map desync",
+	}) {
 		return false, true
-	}
-	held := c.d.CycleHoldEmergencyHeal(ctx, e)
-	if ctx.Err() != nil {
-		return false, true
-	}
-	if held {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) — emergency restart held by maintenance window, skip",
-			strings.Join(desynced, " "), c.svcFails))
-		return true, false
-	}
-	if !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval) {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s (%dx) but agent restart in cooldown (<30m), skip",
-			strings.Join(desynced, " "), c.svcFails))
-		return true, false
-	}
-	c.d.StampLocalRemediation(ctx)
-	// Budget spent atomically BEFORE acting (rate_spend parity).
-	if killCiliumAgent(c.d, agentTasks) {
-		c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumAgentKill+
-			" container - BPF service-map desync %s (0 backends for ready endpoints, persisted %dx)",
-			strings.Join(desynced, " "), c.svcFails))
-		c.svcFails = 0
-		c.d.Actions.WithLabelValues(wdeps.CheckCiliumLRP, "agent_kill").Inc()
-		// This check runs after CiliumEnvoyCheck in the dispatch —
-		// the shared flag won't be seen until next cycle, so bounce
-		// envoy inline for the xDS resync.
-		restartEnvoyAfterAgentKill(c.d, e, wdeps.CheckCiliumLRP,
-			"cilium-agent restarted for BPF service-map desync")
-	} else {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-lrp-dns BPF service-map desync %s but no live agent task to kill (kubelet retries itself)",
-			strings.Join(desynced, " ")))
 	}
 	return true, false
 }
@@ -327,29 +303,57 @@ func (c *CiliumLRPCheck) serviceDesyncChecked(ctx context.Context,
 // legitimately reports 0; that's a real verdict, not a missing one.
 func (c *CiliumLRPCheck) serviceReadyEndpoints(ctx context.Context,
 	ns, name string) (ready int, ok bool) {
-	if c.d == nil || c.d.Cfg.Client == nil {
+	if c.d == nil {
 		return 0, false
 	}
-	// ResourceVersion "0": serve the LIST from the apiserver's watch
-	// cache — a read-only best-effort scan re-run every cycle, so
-	// watch-cache lag cannot move a verdict on its own and the
-	// per-cycle quorum read is skipped.
-	slices, err := c.d.Cfg.Client.DiscoveryV1().EndpointSlices(ns).
-		List(ctx, metav1.ListOptions{
-			LabelSelector:   endpointSliceServiceLabel + "=" + name,
-			ResourceVersion: "0",
-		})
-	if err == nil && len(slices.Items) > 0 {
-		for i := range slices.Items {
-			for _, ep := range slices.Items[i].Endpoints {
-				// nil Ready defaults true — only an explicit
-				// ready=false endpoint is excluded.
-				if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
-					ready++
+	censusOK := false
+	if c.d.Cfg.Census != nil {
+		var censusSlices []kubeutil.CensusEndpointSlice
+		censusSlices, censusOK = c.d.Cfg.Census.EndpointSlices(ctx)
+		if censusOK {
+			matched := false
+			for i := range censusSlices {
+				sl := &censusSlices[i]
+				if sl.Namespace != ns || sl.ServiceName != name {
+					continue
+				}
+				matched = true
+				for _, ep := range sl.Endpoints {
+					if ep.Ready == nil || *ep.Ready {
+						ready++
+					}
 				}
 			}
+			if matched {
+				return ready, true
+			}
 		}
-		return ready, true
+	}
+	if c.d.Cfg.Client == nil {
+		return 0, false
+	}
+	if !censusOK {
+		// ResourceVersion "0": serve the LIST from the apiserver's watch
+		// cache — a read-only best-effort scan re-run every cycle, so
+		// watch-cache lag cannot move a verdict on its own and the
+		// per-cycle quorum read is skipped.
+		slices, err := c.d.Cfg.Client.DiscoveryV1().EndpointSlices(ns).
+			List(ctx, metav1.ListOptions{
+				LabelSelector:   endpointSliceServiceLabel + "=" + name,
+				ResourceVersion: "0",
+			})
+		if err == nil && len(slices.Items) > 0 {
+			for i := range slices.Items {
+				for _, ep := range slices.Items[i].Endpoints {
+					// nil Ready defaults true — only an explicit
+					// ready=false endpoint is excluded.
+					if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+						ready++
+					}
+				}
+			}
+			return ready, true
+		}
 	}
 	ep, err := c.d.Cfg.Client.CoreV1().Endpoints(ns).Get(ctx, name,
 		metav1.GetOptions{})

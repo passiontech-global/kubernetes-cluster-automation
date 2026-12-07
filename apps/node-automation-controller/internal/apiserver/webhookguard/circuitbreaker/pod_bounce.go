@@ -171,7 +171,7 @@ func (b *Breaker) deleteBouncePod(ctx context.Context, snap *guardstate.Snapshot
 	svcKey string, target *corev1.Pod, now time.Time, reason string) {
 	g := snap.G
 	log := logf.FromContext(ctx)
-	proceed, unverifiable, _, refused, err := heal.EvictPodV(ctx, log,
+	proceed, unverifiable, _, refused, err := heal.EvictPodV(heal.WithSkipRegistryAuthFreeze(ctx), log,
 		g.Verdict, g.CS, g.Dyn, &b.bounceAt, svcKey, BounceCooldown,
 		target, now)
 	if !proceed {

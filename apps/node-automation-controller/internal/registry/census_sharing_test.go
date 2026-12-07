@@ -1,7 +1,14 @@
 package registry
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"maps"
+	"math/big"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +42,11 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-svc"}},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-tls", UID: "uid-web-tls", ResourceVersion: "1"},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.crt": testSelfSignedCertPEM(t, now)},
+		},
 		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:         "apps",
@@ -127,19 +139,20 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 	}
 
 	// Pass 1 (cold census): filtered modules (admission-webhook-guard status.phase=Running,
-	// evicted-pod-janitor status.phase=Failed, zombie-sidecar-reaper status.phase=Running +
-	// job-name label selector) avoid warming SharedCensus with an unfiltered cluster Pod LIST;
-	// the first unfiltered module (pdb-deadlock-watchdog) warms SharedCensus once for the
-	// remaining modules (4 pod LISTs total, only 1 unfiltered).
-	if got := podLists.Load(); got != 4 {
-		t.Fatalf("cold shared census pod LISTs across 8 modules = %d, want 4 (selectors=%v)", got, podFieldSelectors)
+	// evicted-pod-janitor status.phase=Failed, zombie-sidecar-reaper status.phase=Running,
+	// cilium-identity-auditor status.phase!=Failed,status.phase!=Succeeded) avoid warming
+	// SharedCensus with an unfiltered cluster Pod LIST; the first active unfiltered module
+	// (cert-drift-auditor) warms SharedCensus once for Pass 2 (5 pod LISTs total, only 1 unfiltered).
+	if got := podLists.Load(); got != 5 {
+		t.Fatalf("cold shared census pod LISTs across 8 modules = %d, want 5 (selectors=%v)", got, podFieldSelectors)
 	}
-	if len(podFieldSelectors) != 4 ||
+	if len(podFieldSelectors) != 5 ||
 		podFieldSelectors[0] != "status.phase=Running" ||
 		podFieldSelectors[1] != "status.phase=Failed" ||
 		podFieldSelectors[2] != "status.phase=Running" ||
-		podFieldSelectors[3] != "" {
-		t.Fatalf("cold pod FieldSelectors = %v, want [status.phase=Running status.phase=Failed status.phase=Running \"\"]", podFieldSelectors)
+		podFieldSelectors[3] != "status.phase!=Failed,status.phase!=Succeeded" ||
+		podFieldSelectors[4] != "" {
+		t.Fatalf("cold pod FieldSelectors = %v, want [status.phase=Running status.phase=Failed status.phase=Running status.phase!=Failed,status.phase!=Succeeded \"\"]", podFieldSelectors)
 	}
 	if got := sliceLists.Load(); got != 1 {
 		t.Fatalf("shared census endpointslice LISTs across 8 modules = %d, want 1", got)
@@ -159,8 +172,8 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 			t.Fatalf("module %q warm run: %v", p.Name, err)
 		}
 	}
-	if got := podLists.Load(); got != 4 {
-		t.Fatalf("warm shared census pod LISTs = %d, want 4 (0 additional)", got)
+	if got := podLists.Load(); got != 5 {
+		t.Fatalf("warm shared census pod LISTs = %d, want 5 (0 additional)", got)
 	}
 	if got := sliceLists.Load(); got != 1 {
 		t.Fatalf("warm shared census endpointslice LISTs = %d, want 1 (0 additional)", got)
@@ -168,4 +181,23 @@ func TestPeriodicModulesShareSharedCensus(t *testing.T) {
 	if got := svcLists.Load(); got != 1 {
 		t.Fatalf("warm shared census service LISTs = %d, want 1 (0 additional)", got)
 	}
+}
+
+func testSelfSignedCertPEM(t *testing.T, now time.Time) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "web-svc.apps.svc"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }

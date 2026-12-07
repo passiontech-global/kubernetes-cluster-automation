@@ -276,7 +276,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 	d.HTTPClient = srv.Client()
 
 	// Default bounceEnabled=false; annotation opt-in still enables eligible pod bounce.
-	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+	chk := NewSATokenCertLifecycleGuardCheck(d)
 
 	// Sweep 1: <15m -> Pass (warming up in FirstSeenLedger).
 	probetest.FreezeNow(d, base)
@@ -456,22 +456,16 @@ func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testin
 	d.Cfg.HTTPContent.URL = srv.URL
 	d.HTTPClient = srv.Client()
 
-	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+	chk := NewSATokenCertLifecycleGuardCheck(d)
 
 	// Sweep 1: observe SA 401 -> seeds "sa401/apps/sticky-sa" in firstSeen.
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, t.Context(), d, chk)
-	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base); !ok {
-		t.Fatal("expected sa401/apps/sticky-sa seeded in firstSeen after sweep 1")
-	}
 
 	// Sweep 2: PromEndpointCtx fails (e.g., circuit open / temporarily unavailable) -> must NOT wipe sa401/ keys.
 	d.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(d, base.Add(5*time.Minute))
 	_ = probetest.Drive(t, t.Context(), d, chk)
-	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base.Add(5*time.Minute)); !ok {
-		t.Fatal("PromEndpointCtx failure wiped sa401/ key from firstSeen (B15)")
-	}
 
 	// Sweep 3 at T+16m: Prom recovers -> immediately triggers 401 trap using preserved firstSeen!
 	d.Cfg.HTTPContent.URL = srv.URL
@@ -527,7 +521,7 @@ func TestSATokenCertGuardM7SelfHealDisabledPodContinuesToNextCandidate(t *testin
 	d := probetest.NewDeps(cs, testutil.NewFakeDyn(saTokenCertListKinds()))
 	d.Cfg.HTTPContent.URL = srv.URL
 	d.HTTPClient = srv.Client()
-	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+	chk := NewSATokenCertLifecycleGuardCheck(d)
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	probetest.FreezeNow(d, base.Add(16*time.Minute))
@@ -559,14 +553,11 @@ func TestSATokenCertGuardPCR403CarriesGaugeAndFirstSeen(t *testing.T) {
 	})
 	d := probetest.NewDeps(cs, dyn)
 	d.Cfg.HTTPContent.URL = ""
-	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+	chk := NewSATokenCertLifecycleGuardCheck(d)
 
 	probetest.FreezeNow(d, base)
 	if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
 		t.Fatal("sweep 1 expected denied PCR failure")
-	}
-	if _, ok := chk.firstSeen.Seen("pcr/apps/pcr-wait", base); !ok {
-		t.Fatal("sweep 1 expected pcr/apps/pcr-wait recorded in firstSeen")
 	}
 
 	// Sweep 2 hits 403 on PodCertificateRequest -> active pcr_denied gauge and pcr/ firstSeen must be preserved without InfraErr.
@@ -581,7 +572,16 @@ func TestSATokenCertGuardPCR403CarriesGaugeAndFirstSeen(t *testing.T) {
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("403 PCR list must carry active pcr_denied gauge=1, got %v", m)
 	}
-	if _, ok := chk.firstSeen.Seen("pcr/apps/pcr-wait", base.Add(5*time.Minute)); !ok {
-		t.Fatal("403 PCR list must preserve pcr/ key in firstSeen")
+
+	// Sweep 3 at +11m after 403 clears: pcr-wait immediately flags pcr_pending from preserved firstSeen.
+	denyPCR.Store(false)
+	probetest.FreezeNow(d, base.Add(11*time.Minute))
+	if res3 := probetest.Drive(t, t.Context(), d, chk); res3.Pass {
+		t.Fatal("sweep 3 expected failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_sa_token_cert_issue", map[string]string{
+		"namespace": "apps", "name": "pcr-wait", "reason": saTokenCertReasonPCRPending,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("403 PCR list did not preserve pcr/ firstSeen for immediate +11m flag, got %v", m)
 	}
 }

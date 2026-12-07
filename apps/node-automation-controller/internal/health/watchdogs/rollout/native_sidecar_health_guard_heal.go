@@ -18,6 +18,7 @@ import (
 
 func (c *nativeSidecarHealthGuardCheck) healFindings(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	allPods []corev1.Pod,
 	findings []nativeSidecarFinding,
@@ -55,7 +56,7 @@ func (c *nativeSidecarHealthGuardCheck) healFindings(
 		case nativeSidecarReasonSilentOOMLoop:
 			if !nodesLoaded {
 				nodesLoaded = true
-				nodes, err := c.AllNodes(ctx)
+				nodes, err := deps.AllNodes(ctx)
 				if err != nil {
 					log.Info("WARN: list nodes failed — native sidecar resize skipped", "error", err)
 				} else {
@@ -66,17 +67,17 @@ func (c *nativeSidecarHealthGuardCheck) healFindings(
 					nodeUsedMem = probefw.NodeAllocatedResource(allPods, corev1.ResourceMemory)
 				}
 			}
-			outcome := c.tryResizeSidecar(ctx, log, pod, f.sidecar, nodeByName, nodeUsedMem, now)
+			outcome := c.tryResizeSidecar(ctx, deps, log, pod, f.sidecar, nodeByName, nodeUsedMem, now)
 			switch outcome {
 			case nativeSidecarResizeApplied, nativeSidecarResizeDryRun:
 				healedPod[pod.UID] = true
 			case nativeSidecarResizeFallback:
-				if c.tryBounceControllerPod(ctx, log, pod, readyByOwner, now) {
+				if tryBounceControllerPod(ctx, deps, log, pod, readyByOwner, now) {
 					healedPod[pod.UID] = true
 				}
 			}
 		case nativeSidecarReasonStartupWedge:
-			if c.tryBounceControllerPod(ctx, log, pod, readyByOwner, now) {
+			if tryBounceControllerPod(ctx, deps, log, pod, readyByOwner, now) {
 				healedPod[pod.UID] = true
 			}
 		}
@@ -94,6 +95,7 @@ const (
 
 func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	pod *corev1.Pod,
 	sidecar string,
@@ -102,7 +104,7 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 	now time.Time,
 ) nativeSidecarResizeOutcome {
 	podKey := pod.Namespace + "/" + pod.Name
-	outcome, curLimit, newLimit, origLimit, rerr := c.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
+	outcome, curLimit, newLimit, origLimit, rerr := deps.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
 		CheckName:     CheckNameNativeSidecarHealthGuard,
 		Pod:           pod,
 		Container:     sidecar,
@@ -114,7 +116,7 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 		MaxMultiplier: nativeSidecarMaxMultiplier,
 		NodeByName:    nodeByName,
 		NodeUsed:      nodeUsedMem,
-		Heals:         &c.Heals,
+		Heals:         &deps.Heals,
 		HealKey:       probefw.SelfHealKey(CheckNameNativeSidecarHealthGuard, podKey+"/"+sidecar),
 		Cooldown:      nativeSidecarCooldown,
 		OrigLimits:    c.origLimits,
@@ -132,6 +134,12 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 	case probefw.ResizeDryRun:
 		return nativeSidecarResizeDryRun
 	case probefw.ResizeCapReached:
+		resizeKey := probefw.SelfHealKey(CheckNameNativeSidecarHealthGuard, podKey+"/"+sidecar)
+		if deps.Heals.CooledDown(resizeKey, nativeSidecarCooldown, now) {
+			log.V(1).Info("native-sidecar 2x memory limit cap reached — still in resize cooldown, skipping bounce",
+				"pod", podKey, "sidecar", sidecar, "limit", curLimit.String())
+			return nativeSidecarResizeSkipped
+		}
 		log.V(1).Info("native-sidecar 2x memory limit cap reached — falling back to pod bounce",
 			"pod", podKey, "sidecar", sidecar, "limit", curLimit.String())
 		return nativeSidecarResizeFallback
@@ -139,7 +147,11 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 		log.Info("SKIP: native-sidecar resize — insufficient node memory headroom, falling back",
 			"pod", podKey, "node", pod.Spec.NodeName, "neededBytes", newLimit.Value()-curLimit.Value())
 		return nativeSidecarResizeFallback
-	case probefw.ResizeActivePending, probefw.ResizeContainerMissing:
+	case probefw.ResizeActivePending:
+		log.V(1).Info("native-sidecar in-place resize active/pending — skipping bounce",
+			"pod", podKey, "sidecar", sidecar)
+		return nativeSidecarResizeSkipped
+	case probefw.ResizeContainerMissing:
 		return nativeSidecarResizeFallback
 	case probefw.ResizeUnsupportedOrGone:
 		log.Info("SKIP: native-sidecar /resize unsupported or rejected — falling back to bounce",
@@ -154,8 +166,9 @@ func (c *nativeSidecarHealthGuardCheck) tryResizeSidecar(
 	}
 }
 
-func (c *nativeSidecarHealthGuardCheck) tryBounceControllerPod(
+func tryBounceControllerPod(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	pod *corev1.Pod,
 	readyByOwner map[types.UID]int,
@@ -175,7 +188,7 @@ func (c *nativeSidecarHealthGuardCheck) tryBounceControllerPod(
 			"pod", pod.Namespace+"/"+pod.Name, "readySiblings", siblings)
 		return false
 	}
-	outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+	outcome := deps.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 		Check:     CheckNameNativeSidecarHealthGuard,
 		TargetKey: kube.PodControllerKey(pod),
 		Pod:       pod,

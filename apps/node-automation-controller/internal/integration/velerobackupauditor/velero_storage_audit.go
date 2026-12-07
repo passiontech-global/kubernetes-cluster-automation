@@ -29,16 +29,26 @@ import (
 // Available means backups run to an unreachable bucket and the next
 // restore has nothing to read. A missing CRD is a quiet no-op.
 func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
-	log logr.Logger) error {
+	log logr.Logger) (map[string]bool, error) {
+	avail := map[string]bool{}
+	defaultBSL := map[string]string{}
 	err := a.veleroListEach(ctx, veleroBSLGVR,
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
 				bsl := &page[i]
 				ns, name := bsl.GetNamespace(), bsl.GetName()
 				phase, _ := k8smeta.NestedString(bsl.Object, "status", "phase")
+				isDefault, _ := k8smeta.NestedBool(bsl.Object, "spec", "default")
+				if isDefault {
+					if prev, exists := defaultBSL[ns]; !exists || (phase == "Available" && !avail[ns+"/"+prev]) {
+						defaultBSL[ns] = name
+					}
+				}
 				if phase == "Available" {
+					avail[ns+"/"+name] = true
 					continue
 				}
+				avail[ns+"/"+name] = false
 				k := pausedKey{ns, name}
 				a.seenBSL.Set(metrics.VeleroBSLUnavailable, 1, k, ns, name)
 				log.Info("velero BSL unavailable — backups/restore at risk",
@@ -50,10 +60,11 @@ func (a *veleroBackupAuditor) auditBSLs(ctx context.Context,
 	case kube.IsCRDAbsent(err):
 		// CRD absent — nothing to audit.
 	case err != nil:
-		return fmt.Errorf("list velero backupstoragelocations: %w", err)
+		return nil, fmt.Errorf("list velero backupstoragelocations: %w", err)
 	}
+	a.defaultBSLByNS = defaultBSL
 	a.seenBSL.Prune(metrics.VeleroBSLUnavailable.DeleteLabelValues)
-	return nil
+	return avail, nil
 }
 
 // auditBackupRepositories is the backup-health repo audit: the

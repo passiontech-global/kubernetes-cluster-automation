@@ -20,6 +20,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -49,9 +50,9 @@ func TestCheckRabbitMQSuspendedUnderCountUnsafe(t *testing.T) {
 	peer := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -76,9 +77,9 @@ func TestCheckRabbitMQSuspendedUnreadySiblingUnsafe(t *testing.T) {
 	starting.Status.ContainerStatuses[0].Started = nil // still launching
 	cs := fake.NewSimpleClientset(sts, stuck, peer, starting)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -103,9 +104,9 @@ func TestCheckRabbitMQSuspendedMaintenanceDefers(t *testing.T) {
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(cordoned, sts, stuck, peer1, peer2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

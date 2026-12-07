@@ -142,9 +142,9 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, vpaOff, vpaInitial, vpaAutoCPU, vpaCustom, vpaMemOnly)
 		cs := fake.NewSimpleClientset(hpaOff, hpaInit, hpaCPU, hpaCustom, hpaCPUForMemVPA)
 		p := probetest.NewDeps(cs, dyn)
-		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p)
 		chk := chkPAutoscalerPostureCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for VPA Auto + HPA CPU conflict")
 		}
@@ -168,7 +168,7 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 	})
 
 	t.Run("KEDA cpu trigger + VPA flagged, prometheus trigger skipped", func(t *testing.T) {
-		vpaCPU := autoscalerPostureTestVPA("keda-ns", "vpa-worker", "InPlaceOrRecreate", "Deployment", "worker", []string{})
+		vpaCPU := autoscalerPostureTestVPA("keda-ns", "vpa-worker", "InPlaceOrRecreate", "Deployment", "worker", nil)
 		vpaProm := autoscalerPostureTestVPA("keda-ns", "vpa-queue", "", "Deployment", "queue-worker", nil)
 		soCPU := autoscalerPostureTestScaledObj("keda-ns", "so-worker", "Deployment", "worker", "cpu")
 		soProm := autoscalerPostureTestScaledObj("keda-ns", "so-queue", "Deployment", "queue-worker", "prometheus")
@@ -178,9 +178,9 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, vpaCPU, vpaProm, soCPU, soProm)
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, dyn)
-		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p)
 		chk := chkPAutoscalerPostureCheck
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for VPA + KEDA cpu trigger conflict")
 		}
@@ -264,9 +264,9 @@ func TestAutoscalerQuotaPostureGuardResourceQuotaWithoutLimitRange(t *testing.T)
 	dyn := testutil.NewFakeDyn(kinds)
 	cs := fake.NewSimpleClientset(nsMissing, nsWithLR, nsTerm, nsSys, rqTeamA, rqTeamB, lrTeamB, rqPodsOnly, rqTerm, rqSys)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for team-a ResourceQuota without LimitRange")
 	}
@@ -297,7 +297,7 @@ func TestAutoscalerQuotaPostureGuardResourceQuotaWithoutLimitRange(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected PASS after LimitRange added to team-a, got %+v", res2)
 	}
@@ -322,9 +322,9 @@ func TestAutoscalerQuotaPostureGuard403And404Skip(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected PASS with nil Infra on 404/403 skip, got %+v", res)
 	}
@@ -356,9 +356,9 @@ func TestAutoscalerQuotaPostureGuardScopesAndKEDAMemUtil(t *testing.T) {
 	dyn := testutil.NewFakeDyn(kinds, vpaMem, soMemUtil)
 	cs := fake.NewSimpleClientset(rqBestEffort, rqTerm)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for VPA + KEDA memory-utilization conflict")
 	}
@@ -491,7 +491,7 @@ func TestAutoscalerQuotaPostureGuardGitOpsReplicaConflictAndClamping(t *testing.
 	cs := fake.NewSimpleClientset(depClamped, hpaClamped, depIgnored, hpaSafe, stsDual, hpaSts)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
 	// Sweep 1: static conflicts flagged, active_clamping not yet >=10m.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -616,7 +616,7 @@ func TestAutoscalerQuotaPostureGuardVPAUnschedulableAndThrash(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -772,7 +772,7 @@ func TestAutoscalerQuotaPostureGuardRecentSyncAndHPABlockedNoDuplicate(t *testin
 	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), argoNoSync)
 	cs := fake.NewSimpleClientset(dep, hpa)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
 	// Sweep 1 + Sweep 2 (+12m) with zero sync timestamp -> conflict fires, active_clamping MUST NOT fire.
 	probetest.FreezeNow(p, base)
@@ -868,7 +868,7 @@ func TestAutoscalerPostureOptionalCRD403CarriesLedgerGauges(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(node, dep, hpa)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -891,5 +891,47 @@ func TestAutoscalerPostureOptionalCRD403CarriesLedgerGauges(t *testing.T) {
 		"namespace": "prod", "vpa": "web-vpa", "reason": vpaReasonCPUExceedsAlloc,
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("403 VPA list must carry vpa_unschedulable_recommendation gauge=1 via Ledger, got %v", m)
+	}
+}
+
+func TestAutoscalerQuotaPostureGuardM38EmptyControlledResources(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1", Labels: map[string]string{"node-role.kubernetes.io/worker": ""}},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("4Gi"),
+			},
+		},
+	}
+	// controlledResources: [] explicitly opts out of container CPU/memory management.
+	vpa := autoscalerPostureTestVPA("prod", "empty-res-vpa", "Auto", "Deployment", "web", []string{})
+	_ = unstructured.SetNestedSlice(vpa.Object, []any{
+		map[string]any{
+			"containerName": "app",
+			"target":        map[string]any{"cpu": "500m", "memory": "512Mi"},
+		},
+	}, "status", "recommendation", "containerRecommendations")
+
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+			Metrics: []autoscalingv2.MetricSpec{{
+				Type:     autoscalingv2.ResourceMetricSourceType,
+				Resource: &autoscalingv2.ResourceMetricSource{Name: corev1.ResourceCPU},
+			}},
+		},
+	}
+
+	kinds := maps.Clone(testutil.DynListKinds())
+	kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
+	dyn := testutil.NewFakeDyn(kinds, vpa)
+	cs := fake.NewSimpleClientset(node, hpa)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
+		t.Fatalf("M38 expected Pass=true when VPA has controlledResources:[], got %+v", res)
 	}
 }

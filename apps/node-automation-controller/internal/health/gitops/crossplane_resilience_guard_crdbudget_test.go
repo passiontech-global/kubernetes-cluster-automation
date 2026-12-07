@@ -23,6 +23,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func crossplaneCRDBudgetObj(name, group, kind, rv string) *unstructured.Unstructured {
@@ -100,13 +101,13 @@ func TestCrossplaneCRDBudgetOptInDefaultFalseAndNeverDeletesCRDs(t *testing.T) {
 
 	d := probetest.NewDeps(cs, dyn)
 	d.CRDSize = sizeTbl
-	chk := NewCrossplaneResilienceGuardCheck(d).(*crossplaneResilienceGuardCheck)
-	if chk.crdBudgetPauseEnabled {
+	inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+	if inner.crdBudgetPauseEnabled {
 		t.Fatal("crdBudgetPauseEnabled must default to false (opt-in)")
 	}
-	probetest.FreezeNow(chk.Deps, now)
+	probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL verdict when CRD OpenAPI byte budget exceeded, got %+v", res)
 	}
@@ -181,10 +182,10 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		pol.ConfigureTargetBreaker(3, time.Hour)
 		pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
 		d.Policy = pol
-		chk := NewCrossplaneResilienceGuardCheck(d).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewCrossplaneResilienceGuardCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL verdict when CRD count exceeds 400, got %+v", res)
 		}
@@ -290,9 +291,9 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		polDry := heal.NewPolicy()
 		polDry.ConfigureDryRun(false, map[string]bool{CheckNameCrossplaneResilienceGuard: true})
 		dDry.Policy = polDry
-		chkDry := NewCrossplaneResilienceGuardCheck(dDry).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chkDry.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkDry.Deps, chkDry)
+		chkDry := NewCrossplaneResilienceGuardCheck(dDry)
+		probetest.FreezeNow(chkDry.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkDry.(*probefw.ManagedCheck).Deps(), chkDry)
 		gotHRDry, _ := dynDry.Resource(k8smeta.GVRHelmReleaseV2).Namespace("crossplane-system").Get(t.Context(), "crossplane-widgets", metav1.GetOptions{})
 		suspDry, _, _ := unstructured.NestedBool(gotHRDry.Object, "spec", "suspend")
 		if suspDry {
@@ -310,9 +311,9 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		pol403 := heal.NewPolicy()
 		pol403.ConfigureBudget(10, time.Hour)
 		d403.Policy = pol403
-		chk403 := NewCrossplaneResilienceGuardCheck(d403).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chk403.Deps, now)
-		res403 := probetest.Drive(t, t.Context(), chk403.Deps, chk403)
+		chk403 := NewCrossplaneResilienceGuardCheck(d403)
+		probetest.FreezeNow(chk403.(*probefw.ManagedCheck).Deps(), now)
+		res403 := probetest.Drive(t, t.Context(), chk403.(*probefw.ManagedCheck).Deps(), chk403)
 		if res403.Infra != nil {
 			t.Fatalf("expected nil Infra on 403 RBAC failure, got %+v", res403)
 		}
@@ -356,10 +357,10 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		polSparse := heal.NewPolicy()
 		polSparse.ConfigureBudget(5, time.Hour)
 		dSparse.Policy = polSparse
-		chkSparse := NewCrossplaneResilienceGuardCheck(dSparse).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chkSparse.Deps, now)
+		chkSparse := NewCrossplaneResilienceGuardCheck(dSparse)
+		probetest.FreezeNow(chkSparse.(*probefw.ManagedCheck).Deps(), now)
 
-		resSparse := probetest.Drive(t, t.Context(), chkSparse.Deps, chkSparse)
+		resSparse := probetest.Drive(t, t.Context(), chkSparse.(*probefw.ManagedCheck).Deps(), chkSparse)
 		if resSparse.Pass {
 			t.Fatalf("expected FAIL when unstripped openAPIV3Schema bytes >128MiB on Get fallback, got %+v", resSparse)
 		}
@@ -387,10 +388,10 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		polBulk := heal.NewPolicy()
 		polBulk.ConfigureBudget(5, time.Hour)
 		dBulk.Policy = polBulk
-		chkBulk := NewCrossplaneResilienceGuardCheck(dBulk).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chkBulk.Deps, now)
+		chkBulk := NewCrossplaneResilienceGuardCheck(dBulk)
+		probetest.FreezeNow(chkBulk.(*probefw.ManagedCheck).Deps(), now)
 
-		resBulk := probetest.Drive(t, t.Context(), chkBulk.Deps, chkBulk)
+		resBulk := probetest.Drive(t, t.Context(), chkBulk.(*probefw.ManagedCheck).Deps(), chkBulk)
 		if resBulk.Pass {
 			t.Fatalf("expected FAIL when unstripped paginated CRDs exceed 128MiB, got %+v", resBulk)
 		}
@@ -443,10 +444,10 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureBudget(10, time.Hour)
 		d.Policy = pol
-		chk := NewCrossplaneResilienceGuardCheck(d).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewCrossplaneResilienceGuardCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on 130MiB CRD, got %+v", res)
 		}
@@ -471,5 +472,39 @@ func TestCrossplaneCRDBudgetPauseEnabledAndGuards(t *testing.T) {
 		if _, ok := sizeTbl.Lookup("buckets.s3.aws.upbound.io", "1"); ok {
 			t.Fatal("expected CRDSizeTable NOT to record stale list RV=1 when Get returned RV=2")
 		}
+	})
+
+	t.Run("M13 records overlay annotations for paused Provider and HelmRelease within sweep", func(t *testing.T) {
+		crossplaneCRDBudgetExceededGauge.Reset()
+		objs := make([]runtime.Object, 0, 405)
+		for i := range 401 {
+			objs = append(objs, crossplaneCRDBudgetObj(
+				fmt.Sprintf("r%d.aws.upbound.io", i), "aws.upbound.io", fmt.Sprintf("R%d", i), "1"))
+		}
+		hr := crossplaneTestHelmRelease("crossplane-system", "crossplane-aws-ec2", "provider-aws-ec2")
+		hr.SetUID("uid-hr-overlay")
+		prov := crossplaneHealthyProvider("provider-aws-ec2")
+		prov.SetUID("uid-prov-overlay")
+		objs = append(objs, hr, prov)
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, objs...)
+		d := probetest.NewDeps(cs, dyn)
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		pol.ConfigureTargetBreaker(3, time.Hour)
+		d.Policy = pol
+		chk := NewCrossplaneResilienceGuardCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
+
+		sctx := probetest.SweepCtx(t.Context(), d)
+		_ = chk.Run(sctx)
+		if got := kube.EffectiveAnno(sctx, prov, crossplanePausedAnno); got != "true" {
+			t.Fatalf("EffectiveAnno(prov, %s) = %q, want true", crossplanePausedAnno, got)
+		}
+		if got := kube.EffectiveAnno(sctx, hr, crossplaneCRDBudgetPrevSuspendAnno); got != "false" {
+			t.Fatalf("EffectiveAnno(hr, %s) = %q, want false", crossplaneCRDBudgetPrevSuspendAnno, got)
+		}
+		probetest.VerifySweep(sctx)
 	})
 }

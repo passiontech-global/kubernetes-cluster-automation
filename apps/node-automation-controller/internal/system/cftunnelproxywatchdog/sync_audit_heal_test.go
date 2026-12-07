@@ -183,3 +183,46 @@ func TestAuditControllerSyncErrorsClearsWhenScaledToZero(t *testing.T) {
 		t.Fatalf("expected syncErrStreak reset to 0, got %d", w.syncErrStreak.Count(w.namespace))
 	}
 }
+
+func TestM7AuditControllerSyncErrorsAdvancesAllReplicaWatermarks(t *testing.T) {
+	metrics.CFTunnelGatewaySyncError.DeleteLabelValues("cloudflare-tunnel-system")
+	t.Cleanup(func() {
+		metrics.CFTunnelGatewaySyncError.DeleteLabelValues("cloudflare-tunnel-system")
+	})
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cf-ctrl-0",
+			Namespace: "cloudflare-tunnel-system",
+			Labels:    map[string]string{"app.kubernetes.io/name": "cloudflare-tunnel-gateway-controller"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	p2 := p1.DeepCopy()
+	p2.Name = "cf-ctrl-1"
+
+	cs := fake.NewSimpleClientset(p1, p2)
+	calls := 0
+	cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() != "log" {
+			return false, nil, nil
+		}
+		calls++
+		if calls == 1 {
+			return true, &runtime.Unknown{Raw: []byte("2026-12-01T09:59:00Z sync failed: status=500\n")}, nil
+		}
+		return true, &runtime.Unknown{Raw: []byte("2026-12-01T09:59:30Z INFO steady\n")}, nil
+	})
+	w := &cfTunnelProxyWatchdog{
+		cs:        cs,
+		dyn:       natestutil.NewDynamicClient(),
+		queue:     "cf-tunnel-proxy-watchdog",
+		namespace: "cloudflare-tunnel-system",
+		now:       shared.NewClock(func() time.Time { return now }),
+	}
+	w.auditControllerSyncErrors(t.Context())
+	if len(w.syncLogLastScanTS) != 2 {
+		t.Fatalf("M7: scanned replica watermarks = %d (%v), want 2", len(w.syncLogLastScanTS), w.syncLogLastScanTS)
+	}
+}

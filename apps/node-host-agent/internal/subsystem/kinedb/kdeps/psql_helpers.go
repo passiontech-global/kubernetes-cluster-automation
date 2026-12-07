@@ -75,3 +75,15 @@ func (d *Deps) QueryXidAge(ctx context.Context, pg, user, pass, appName string) 
 	}
 	return v, nil
 }
+
+// SeqNameExpr returns the SQL expression resolving table's id sequence name
+// via pg_get_serial_sequence OID lookup with a <table>_id_seq fallback.
+// kine.id frequently has no OWNED BY link, so pg_get_serial_sequence() returns
+// NULL; both SELECT and pg_sequences WHERE clauses share this expression.
+func SeqNameExpr(table string) string {
+	tblQ := SQLQuote(table)
+	seqByOID := "(SELECT c.relname FROM pg_class c WHERE c.oid = " +
+		"pg_get_serial_sequence(" + tblQ + ", 'id')::regclass)"
+	seqFallbackQ := SQLQuote(table + "_id_seq")
+	return "COALESCE(" + seqByOID + ", " + seqFallbackQ + ")"
+}

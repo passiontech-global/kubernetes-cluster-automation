@@ -276,7 +276,8 @@ func parseYAMLSeqMapItem(lines []yamlLine, idx, seqIndent int, firstKey, firstVa
 		idx++
 	} else {
 		idx++
-		if idx < len(lines) && lines[idx].indent > mapIndent {
+		if idx < len(lines) && (lines[idx].indent > mapIndent ||
+			(lines[idx].indent == mapIndent && (lines[idx].text == "-" || strings.HasPrefix(lines[idx].text, "- ")))) {
 			if lines[idx].text == "-" || strings.HasPrefix(lines[idx].text, "- ") {
 				val, idx, err = parseYAMLSeq(lines, idx, lines[idx].indent)
 			} else {

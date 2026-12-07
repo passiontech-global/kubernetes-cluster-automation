@@ -7,9 +7,7 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -19,11 +17,13 @@ import (
 
 func (c *oomResizeGuardCheck) applyResizeRelief(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	allPods []corev1.Pod,
 	candidates []oomResizeCandidate,
-	now time.Time,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	var eligible []oomResizeCandidate
 	for _, cand := range candidates {
 		if probefw.IsK0smotronHostedCPNamespace(cand.pod.Namespace) {
@@ -45,7 +45,7 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 		return
 	}
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := deps.AllNodes(ctx)
 	if err != nil {
 		log.Info("WARN: list nodes failed — oom inplace resize skipped", "error", err)
 		return
@@ -65,7 +65,7 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 	for _, cand := range eligible {
 		pod := cand.pod
 		podKey := pod.Namespace + "/" + pod.Name
-		outcome, curLimit, newLimit, origLimit, rerr := c.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
+		outcome, curLimit, newLimit, origLimit, rerr := deps.ResizeContainerInPlace(ctx, log, probefw.ResizeContainerOpts{
 			CheckName:     CheckNameOOMInplaceResizeGuard,
 			Pod:           pod,
 			Container:     cand.container,
@@ -76,7 +76,7 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 			MaxMultiplier: oomResizeMaxMultiplier,
 			NodeByName:    nodeByName,
 			NodeUsed:      nodeUsedMem,
-			Heals:         &c.Heals,
+			Heals:         &deps.Heals,
 			HealKey:       probefw.SelfHealKey(CheckNameOOMInplaceResizeGuard, podKey+"/"+cand.container),
 			Cooldown:      oomResizeCooldown,
 			OrigLimits:    c.origLimits,

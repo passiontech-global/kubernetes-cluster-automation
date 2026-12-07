@@ -148,4 +148,11 @@ func TestServerActionBackendToleratesNoSuchBackend(t *testing.T) {
 	if ok {
 		t.Fatal("expected accepted=false on rejected primary")
 	}
+
+	if _, err := c.ServerActionBackend(context.Background(), "api\nquit", "enable", "srv", false); err == nil {
+		t.Fatal("expected injection guard error for newline in backend name")
+	}
+	if rows, err := ParseShowStat("# pxname,svname,status,addr\napi_back,srv1,UP,1.2.3.4:6443\n", "api_back", nil, false, nil); err != nil || len(rows) != 1 || rows[0].Name != "srv1" {
+		t.Fatalf("ParseShowStat = (%+v, %v)", rows, err)
+	}
 }

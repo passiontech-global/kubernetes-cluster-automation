@@ -49,18 +49,18 @@ func TestApiserverDarkFailedTaintRefundsBudgetAndTargetBreaker(t *testing.T) {
 	probetest.FreezeNow(p, now)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 
-	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.Drive(t, t.Context(), p, check)
 	now = now.Add(11 * time.Minute)
 	probetest.FreezeNow(p, now)
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, now)
-	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.Drive(t, t.Context(), p, check)
 
 	// Clear transient 409 conflict: PatchObject refunded budget & RefundTarget refunded target breaker, so next sweep taints w1!
 	failTaint = false
 	now = now.Add(time.Minute)
 	probetest.FreezeNow(p, now)
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, now)
-	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.Drive(t, t.Context(), p, check)
 
 	n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if len(n1.Spec.Taints) == 0 {
@@ -93,7 +93,7 @@ func TestApiserverDarkPatch409DoesNotDoubleRefundSiblingBudget(t *testing.T) {
 	probetest.FreezeNow(p, now)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 
-	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.Drive(t, t.Context(), p, check)
 	now = now.Add(11 * time.Minute)
 	probetest.FreezeNow(p, now)
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, now)
@@ -103,7 +103,7 @@ func TestApiserverDarkPatch409DoesNotDoubleRefundSiblingBudget(t *testing.T) {
 	if !ok || unverifiable {
 		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 	}
-	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.Drive(t, t.Context(), p, check)
 
 	ok1, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: p.Dyn, Key: "probe-1", Now: now})
 	ok2, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: p.Dyn, Key: "probe-2", Now: now})

@@ -8,7 +8,9 @@ package probee
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -93,13 +95,27 @@ func PGWireProbeWithTLS(ctx context.Context, hostport string, timeout time.Durat
 		}
 		switch sslReply[0] {
 		case 'S':
-			// sslmode=require/prefer/allow/verify-ca accept self-signed/internal
-			// PgBouncer/Postgres certs (mirrors libpq sslmode=require without CA).
+			// sslmode=require/prefer/allow skip certificate verification (libpq parity);
+			// verify-ca validates the chain against trusted CAs without hostname matching;
+			// verify-full validates both chain and DNS/IP SAN match.
 			tlsCfg := &tls.Config{
 				InsecureSkipVerify: mode != "verify-full",
+				ServerName:         host,
 			}
-			if net.ParseIP(host) == nil {
-				tlsCfg.ServerName = host
+			if mode == "verify-ca" {
+				tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+					if len(cs.PeerCertificates) == 0 {
+						return errors.New("probee: missing peer certificate")
+					}
+					opts := x509.VerifyOptions{
+						Intermediates: x509.NewCertPool(),
+					}
+					for _, ic := range cs.PeerCertificates[1:] {
+						opts.Intermediates.AddCert(ic)
+					}
+					_, err := cs.PeerCertificates[0].Verify(opts)
+					return err
+				}
 			}
 			tlsConn := tls.Client(conn, tlsCfg)
 			if err := tlsConn.HandshakeContext(ctx); err != nil {

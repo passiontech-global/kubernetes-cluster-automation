@@ -69,10 +69,10 @@ func ReadySiblings(byOwner map[types.UID]int, pod *corev1.Pod) int {
 		return 0
 	}
 	siblings := byOwner[ref.UID]
-	// The census counts Ready pods; the degraded pod may still be
+	// The census counts PodRunningReady pods; the degraded pod may still be
 	// one of them — discount self so the guard requires a
 	// GENUINELY separate sibling.
-	if kube.PodReadyCond(pod) {
+	if PodRunningReady(pod) {
 		siblings--
 	}
 	return siblings

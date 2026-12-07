@@ -116,11 +116,12 @@ func fluxProgPruneAction(liveObjects map[string]bool) func(labelValues ...string
 
 func (p *operatorWorkqueueCheck) scanFluxProgressingStuck(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	fluxProgRep *probefw.SweepReport,
 ) map[string]bool {
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	p.ensureFluxProgState()
 	liveKeys := map[string]bool{}
 	liveObjects := map[string]bool{}
@@ -169,7 +170,7 @@ func (p *operatorWorkqueueCheck) scanFluxProgressingStuck(
 			if evNS == "" {
 				evNS = "default"
 			}
-			probefw.EmitWarningDeduped(ctx, p.CS, log, &p.csiEventCooldown, "flux-prog/"+objKey, fluxProgEventCooldown, now, k8sevents.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, p.CS, log, sc.Check.EventCooldown(), "flux-prog/"+objKey, fluxProgEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("flux-prog."+spec.kind+"."+ns+"."+name, objKey, now),
 				Namespace: evNS,
 				Regarding: corev1.ObjectReference{

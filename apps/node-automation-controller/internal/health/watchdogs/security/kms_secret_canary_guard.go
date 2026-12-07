@@ -26,7 +26,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -64,16 +63,12 @@ func init() {
 }
 
 type kmsCanaryCheck struct {
-	*probefw.Deps
-
 	canaryNS string
 	interval time.Duration
 	seq      uint64
 
-	runCooldown   state.CooldownSet
-	eventCooldown state.CooldownSet
-	emitted       state.GaugeLedger[string]
-	lastFindings  []string
+	runCooldown  state.CooldownSet
+	lastFindings []string
 }
 
 // NewKMSCanaryGuardCheck constructs the kms-secret-canary-guard check.
@@ -84,19 +79,22 @@ func NewKMSCanaryGuardCheck(d *probefw.Deps) probefw.Check {
 	}
 	interval := envx.GetenvDuration("NODE_AUTOMATION_KMS_CANARY_INTERVAL", kmsCanaryDefaultInterval)
 
-	return &kmsCanaryCheck{
-		Deps:     d,
+	c := &kmsCanaryCheck{
 		canaryNS: ns,
 		interval: interval,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameKMSCanaryGuard,
+		Gauge:         kmsCanaryUnhealthyGauge,
+		WhyPrefix:     "kms secret canary failed: ",
+		EventCooldown: kmsCanaryEventCooldown,
+		Run:           c.run,
+	})
 }
 
-func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, kmsCanaryEventCooldown)
-
-	var rep probefw.SweepReport
+func (c *kmsCanaryCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	// Subtract a small tolerance so 5m sweep jitter does not alias into a 10m cadence.
 	effectiveInterval := c.interval
@@ -104,14 +102,13 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 		effectiveInterval -= min(15*time.Second, effectiveInterval/10)
 	}
 	if c.runCooldown.CooledDown("canary", effectiveInterval, now) {
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
+		for k, lv := range sc.Last() {
+			sc.Report.Carry(k, lv)
 		}
 		for _, f := range c.lastFindings {
-			rep.Find(f)
+			sc.Report.Find(f)
 		}
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		return sc.Finish()
 	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKMSCanaryGuard)
@@ -120,33 +117,30 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 	nonce := fmt.Sprintf("%d-%d", now.UnixNano(), c.seq)
 	wantBytes := []byte(nonce)
 
-	canaryErr := c.kmsCanaryWriteAndRead(ctx, now, wantBytes)
+	canaryErr := c.kmsCanaryWriteAndRead(ctx, sc.Deps, now, wantBytes)
 	switch {
 	case canaryErr == nil:
 		c.lastFindings = nil
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		return sc.Finish()
 
 	case apierrors.IsForbidden(canaryErr):
 		log.V(1).Info("KMS secret canary skipped (403 Forbidden)", "namespace", c.canaryNS, "error", canaryErr)
 		c.lastFindings = nil
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		return sc.Finish()
 
 	case errors.Is(canaryErr, errKMSCanaryMismatch):
 		detail := fmt.Sprintf("%s/%s (%s: %v)", c.canaryNS, kmsCanarySecretName, kmsCanaryReasonMismatch, canaryErr)
-		rep.Emit(kmsCanaryUnhealthyGauge, c.canaryNS+"/"+kmsCanaryReasonMismatch,
+		sc.Emit(c.canaryNS+"/"+kmsCanaryReasonMismatch,
 			[]string{c.canaryNS, kmsCanaryReasonMismatch}, detail)
-		c.kmsCanaryEmitWarning(ctx, log, now, detail)
-		c.lastFindings = slices.Clone(rep.Findings())
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		c.kmsCanaryEmitWarning(ctx, sc, detail)
+		c.lastFindings = slices.Clone(sc.Report.Findings())
+		return sc.Finish()
 
 	case kmsCanaryIsKMSError(canaryErr):
-		brokenNS := c.kmsCanaryIsolateNamespaces(ctx, log)
+		brokenNS := c.kmsCanaryIsolateNamespaces(ctx, sc.Deps, log)
 		for _, ns := range brokenNS {
 			nsDetail := ns + " (LIST Secrets 500/KMS error)"
-			rep.Emit(kmsCanaryUnhealthyGauge, ns+"/"+kmsCanaryReasonNS500,
+			sc.Emit(ns+"/"+kmsCanaryReasonNS500,
 				[]string{ns, kmsCanaryReasonNS500}, nsDetail)
 		}
 		canaryDetail := fmt.Sprintf("%s/%s (%s: %v)", c.canaryNS, kmsCanarySecretName, kmsCanaryReasonDecrypt, canaryErr)
@@ -154,27 +148,25 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 			canaryDetail = fmt.Sprintf("%s/%s (%s: %v; affected namespaces=[%s])",
 				c.canaryNS, kmsCanarySecretName, kmsCanaryReasonDecrypt, canaryErr, strings.Join(brokenNS, ","))
 		}
-		rep.Emit(kmsCanaryUnhealthyGauge, c.canaryNS+"/"+kmsCanaryReasonDecrypt,
+		sc.Emit(c.canaryNS+"/"+kmsCanaryReasonDecrypt,
 			[]string{c.canaryNS, kmsCanaryReasonDecrypt}, canaryDetail)
-		c.kmsCanaryEmitWarning(ctx, log, now, canaryDetail)
-		c.lastFindings = slices.Clone(rep.Findings())
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		c.kmsCanaryEmitWarning(ctx, sc, canaryDetail)
+		c.lastFindings = slices.Clone(sc.Report.Findings())
+		return sc.Finish()
 
 	default:
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
+		for k, lv := range sc.Last() {
+			sc.Report.Carry(k, lv)
 		}
-		rep.InfraErr(fmt.Errorf("kms canary %s/%s: %w", c.canaryNS, kmsCanarySecretName, canaryErr))
-		return rep.Result(&c.emitted, kmsCanaryUnhealthyGauge.DeleteLabelValues,
-			"kms secret canary failed: ", ", ")
+		sc.Report.InfraErr(fmt.Errorf("kms canary %s/%s: %w", c.canaryNS, kmsCanarySecretName, canaryErr))
+		return sc.Finish()
 	}
 }
 
 var errKMSCanaryMismatch = errors.New("quorum read payload mismatch")
 
-func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Time, payload []byte) error {
-	secrets := c.CS.CoreV1().Secrets(c.canaryNS)
+func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, d *probefw.Deps, now time.Time, payload []byte) error {
+	secrets := d.CS.CoreV1().Secrets(c.canaryNS)
 	dryRunSkipped := false
 	writeErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		existing, err := secrets.Get(ctx, kmsCanarySecretName, metav1.GetOptions{ResourceVersion: ""})
@@ -191,11 +183,11 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Tim
 				},
 			}
 			executed, cerr := heal.CreateObject(ctx, heal.MutationOpts{
-				CS:     c.CS,
+				CS:     d.CS,
 				Obj:    sec,
 				Action: "kms-canary-write",
 				Now:    now,
-				Policy: c.Policy,
+				Policy: d.Policy,
 			}, func(cctx context.Context) error {
 				_, err := secrets.Create(cctx, sec, metav1.CreateOptions{})
 				return err
@@ -216,11 +208,11 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Tim
 			}
 			updated.Data[kmsCanaryDataKey] = payload
 			executed, uerr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:     c.CS,
+				CS:     d.CS,
 				Obj:    existing,
 				Action: "kms-canary-write",
 				Now:    now,
-				Policy: c.Policy,
+				Policy: d.Policy,
 			}, func(pctx context.Context) error {
 				_, err := secrets.Update(pctx, updated, metav1.UpdateOptions{})
 				return err
@@ -252,8 +244,8 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Tim
 	return nil
 }
 
-func (c *kmsCanaryCheck) kmsCanaryIsolateNamespaces(ctx context.Context, log logr.Logger) []string {
-	namespaces, err := c.AllNamespaces(ctx)
+func (c *kmsCanaryCheck) kmsCanaryIsolateNamespaces(ctx context.Context, d *probefw.Deps, log logr.Logger) []string {
+	namespaces, err := d.AllNamespaces(ctx)
 	if err != nil {
 		log.V(1).Info("KMS canary isolation namespace list failed", "error", err)
 		return nil
@@ -276,7 +268,7 @@ func (c *kmsCanaryCheck) kmsCanaryIsolateNamespaces(ctx context.Context, log log
 		if ctx.Err() != nil {
 			break
 		}
-		_, listErr := c.CS.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{
+		_, listErr := d.CS.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{
 			Limit: kmsCanaryListPageLimit,
 		})
 		if listErr == nil || apierrors.IsForbidden(listErr) {
@@ -313,12 +305,11 @@ func kmsCanaryIsKMSError(err error) bool {
 
 func (c *kmsCanaryCheck) kmsCanaryEmitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	note string,
 ) {
 	cooldownKey := "kms-canary." + c.canaryNS
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, kmsCanaryEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace: c.canaryNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -326,8 +317,7 @@ func (c *kmsCanaryCheck) kmsCanaryEmitWarning(
 			Namespace:  c.canaryNS,
 			Name:       kmsCanarySecretName,
 		},
-		Reason:            kmsCanaryEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+		Reason: kmsCanaryEventReason,
+		Note:   note,
 	})
 }

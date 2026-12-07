@@ -248,6 +248,31 @@ func TestResolveAffected(t *testing.T) {
 	}
 }
 
+func TestCombinedJSON(t *testing.T) {
+	res := AffectedResult{
+		KoApps:             []string{"webhook-dispatcher"},
+		DockerApps:         []string{"fence-agents", "webhook-dispatcher"},
+		GovulncheckModules: []string{"libs/hostkit"},
+	}
+	got, err := res.CombinedJSON()
+	if err != nil {
+		t.Fatalf("CombinedJSON: %v", err)
+	}
+	want := `{"ko":["webhook-dispatcher"],"docker_matrix":{"app":["fence-agents","webhook-dispatcher"]},"govulncheck":["libs/hostkit"]}`
+	if got != want {
+		t.Fatalf("CombinedJSON = %s, want %s", got, want)
+	}
+
+	empty, err := (AffectedResult{}).CombinedJSON()
+	if err != nil {
+		t.Fatalf("empty CombinedJSON: %v", err)
+	}
+	wantEmpty := `{"ko":[],"docker_matrix":{"app":[]},"govulncheck":[]}`
+	if empty != wantEmpty {
+		t.Fatalf("empty CombinedJSON = %s, want %s", empty, wantEmpty)
+	}
+}
+
 func TestReadChangedLines(t *testing.T) {
 	lines, err := ReadChangedLines(strings.NewReader("a.go\nb.go\n"))
 	if err != nil {

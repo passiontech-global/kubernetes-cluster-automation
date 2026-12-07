@@ -39,7 +39,7 @@ func TestCSISidecarWatchdogPresenceGatedNoOp(t *testing.T) {
 
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, base)
-	chk := NewOperatorWorkqueueCheck(d)
+	chk := newOpWorkqueueTestHarness(d)
 	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when no fresh CSI leases exist, got %+v", res)
@@ -87,7 +87,7 @@ func TestCSISidecarWatchdogAttacherStallEvictsAndCooldowns(t *testing.T) {
 	})
 
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(d)
 
 	// Sweep 1 at base: records zero-progress start, does not trigger before >=15m.
 	probetest.FreezeNow(d, base)
@@ -124,7 +124,7 @@ func TestCSISidecarWatchdogAttacherStallEvictsAndCooldowns(t *testing.T) {
 	t3 := t2.Add(9 * time.Minute)
 	gotLease.Spec.RenewTime = &metav1.MicroTime{Time: t3.Add(-10 * time.Second)}
 	_, _ = cs.CoordinationV1().Leases("kube-system").Update(t.Context(), gotLease, metav1.UpdateOptions{})
-	chkRestarted := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chkRestarted := newOpWorkqueueTestHarness(d)
 	chkRestarted.csiZeroProg = map[string]csiZeroProgTrack{
 		"kube-system/" + leaseName + "/va/va-stuck": {sig: "10|attached=false", since: base},
 	}
@@ -199,7 +199,7 @@ func TestCSISidecarWatchdogProvisionerResizerSnapshotterAndProgressReset(t *test
 
 	cs := fake.NewSimpleClientset(scImmediate, scWFFC, pvcPendingImmediate, pvcPendingWFFC, pvcResize, lProv, lResz, lSnap)
 	d := probetest.NewDeps(cs, probetest.OpDyn(vsStuck, vscStuck))
-	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(d)
 
 	// Sweep 1: baseline.
 	probetest.FreezeNow(d, base)
@@ -364,7 +364,7 @@ func TestCSISidecarWatchdogMultiCSIIsolationAndNilSC(t *testing.T) {
 	objs := append([]runtime.Object{scEBS, pvcEBSPend, pvcMissingSCPend, pvcNilSCResize, pvcEBSResize}, leases...)
 	cs := fake.NewSimpleClientset(objs...)
 	d := probetest.NewDeps(cs, probetest.OpDyn(vscEBS, vscContentEBS, vsViaClass, vsViaContent, vsUnresolvable))
-	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(d)
 
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, t.Context(), d, chk)
@@ -516,7 +516,7 @@ func TestCSISidecarWatchdogStaticEmptyStorageClassAndSnapContentBlocked(t *testi
 	})
 
 	d := probetest.NewDeps(cs, dyn)
-	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(d)
 
 	// Sweep 1 at base.
 	probetest.FreezeNow(d, base)

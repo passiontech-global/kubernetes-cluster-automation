@@ -28,7 +28,7 @@ func fixture(t *testing.T) *env {
 	// test that reaches etcdguard without wireEtcdGuard's own pin.
 	// Tests exercising the gate itself override Cfg.StatFSFn after
 	// wiring.
-	f.Cfg.StatFSFn = func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }
+	f.Cfg.StatFSFn = func(string) (int64, int64, error) { return 10 << 30, 20 << 30, nil }
 	h, err := controllerhygiene.New(f.Cfg, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)

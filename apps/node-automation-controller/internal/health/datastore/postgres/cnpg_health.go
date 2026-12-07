@@ -82,8 +82,9 @@ func cnpgPhaseKey(phase string) string {
 // the ONLY write is the fenced-instance annotation unfence below,
 // gated on the shared heal preamble.
 func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
-	ctx context.Context, log logr.Logger, rep *probefw.SweepReport,
-	clusters []*unstructured.Unstructured, cnpgForbidden bool, now time.Time) {
+	ctx context.Context, sc *probefw.SweepContext,
+	clusters []*unstructured.Unstructured, cnpgForbidden bool) {
+	log, rep, now := sc.Log, &sc.Report, sc.Now
 
 	minAge := p.cnpgUnhealthyMinAge
 	if minAge <= 0 {
@@ -196,7 +197,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 	p.checkCNPGStandbyReseed(ctx, log, clusters, now)
 
 	// (7) max_slot_wal_keep_size posture audit (observe-only, ON).
-	p.checkCNPGMaxSlotWALKeepSizePosture(ctx, log, rep, &postureRep, clusters, now)
+	p.checkCNPGMaxSlotWALKeepSizePosture(ctx, sc, &postureRep, clusters)
 
 	// Resolved signatures re-arm: a phase that lands or a count that
 	// catches up drops its first-seen entry so a later flap measures
@@ -208,12 +209,11 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 
 func (p *postgresWALArchiveGuardCheck) checkCNPGMaxSlotWALKeepSizePosture(
 	ctx context.Context,
-	log logr.Logger,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	postureRep *probefw.SweepReport,
 	clusters []*unstructured.Unstructured,
-	now time.Time,
 ) {
+	rep, now := &sc.Report, sc.Now
 	for _, cr := range clusters {
 		if cr == nil || cr.GetDeletionTimestamp() != nil {
 			continue
@@ -228,22 +228,23 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGMaxSlotWALKeepSizePosture(
 			ns, name, reason)
 		postureRep.Flag(cnpgMaxSlotWALKeepSizePostureGauge, key, []string{ns, name, reason})
 		rep.Find(detail)
-		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown,
-			probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "max-slot-wal/"+ns+"/"+name),
-			pgEventCooldown, now, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("cnpg-slot-wal-"+name, key, now),
-				Namespace: ns,
-				Reason:    "CNPGMaxSlotWALKeepSizeRisk",
-				Note:      detail,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "postgresql.cnpg.io/v1",
-					Kind:       "Cluster",
-					Namespace:  ns,
-					Name:       name,
-					UID:        cr.GetUID(),
-				},
-				ReportingInstance: p.Name,
-			})
+		if sc.Events != nil {
+			sc.Events.Emit(ctx,
+				probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "max-slot-wal/"+ns+"/"+name),
+				k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("cnpg-slot-wal-"+name, key, now),
+					Namespace: ns,
+					Reason:    "CNPGMaxSlotWALKeepSizeRisk",
+					Note:      detail,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "postgresql.cnpg.io/v1",
+						Kind:       "Cluster",
+						Namespace:  ns,
+						Name:       name,
+						UID:        cr.GetUID(),
+					},
+				})
+		}
 	}
 }
 

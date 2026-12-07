@@ -48,6 +48,20 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
+type hcpGuardianTestHarness struct {
+	*HCPGuardianCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *hcpGuardianTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newHCPGuardianTestHarness(d *probefw.Deps) *hcpGuardianTestHarness {
+	c, mc := newHCPGuardianCheckWithSpec(d)
+	return &hcpGuardianTestHarness{HCPGuardianCheck: c, mc: mc}
+}
+
 func newHCPMgmtDeps(cs *fake.Clientset, dyn dynamic.Interface) *probefw.Deps {
 	fd := cs.Discovery().(*discoveryfake.FakeDiscovery)
 	fd.Resources = append(fd.Resources, &metav1.APIResourceList{
@@ -207,13 +221,13 @@ users:
 
 func TestHCPGuardianAbsentCRDAndEmptyClusterPass(t *testing.T) {
 	d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("absent CRD must pass cleanly, got %+v", res)
 	}
 
 	d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynamicClientWithCRDs())
-	chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
+	chk2 := newHCPGuardianTestHarness(d2)
 	if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty CRD list must pass cleanly, got %+v", res)
 	}
@@ -239,7 +253,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		base := time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
 
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		chk.logTailEnabled = false
 		var cycle int64
 		chk.podProbeFn = func(_ context.Context, pod *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
@@ -293,7 +307,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC)
 
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		chk.logTailEnabled = false
 		var cycle int64
 		chk.podProbeFn = func(_ context.Context, pod *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
@@ -332,7 +346,7 @@ func TestHCPGuardianWatchCacheWedgeAndHardFence(t *testing.T) {
 		d := newHCPMgmtDeps(cs, dyn)
 		base := time.Date(2026, 12, 4, 2, 30, 0, 0, time.UTC)
 
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		chk.logTailEnabled = false
 		var cycle int64
 		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
@@ -392,7 +406,7 @@ func TestHCPGuardianLiveTLSHTTPKubeconfigProbe(t *testing.T) {
 	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.logTailEnabled = false
 	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
@@ -430,7 +444,7 @@ func TestHCPGuardianOOMAndLogTailSignatures(t *testing.T) {
 	d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 	probetest.FreezeNow(d, base)
 
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
 		return podRVProbeResult{liveRV: 100, cacheRV: 100}
 	}
@@ -478,7 +492,7 @@ func TestHCPGuardianPKICertExpiryAndStallAudit(t *testing.T) {
 	d := newHCPMgmtDeps(cs, dyn)
 	probetest.FreezeNow(d, base)
 
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	// First sweep: PKI expiry triggers immediately, stalls start observing.
 	res1 := probetest.Drive(t, t.Context(), d, chk)
 	if res1.Pass || !strings.Contains(res1.Why, "expires at") {
@@ -531,7 +545,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpAvail))
 		base := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(d, base)
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("v1beta2 Available=True must pass, got %+v", res)
 		}
@@ -550,7 +564,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		}
 		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcpUnavail))
 		probetest.FreezeNow(d2, base)
-		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
+		chk2 := newHCPGuardianTestHarness(d2)
 		_ = probetest.Drive(t, t.Context(), d2, chk2)
 		probetest.FreezeNow(d2, base.Add(20*time.Minute))
 		res2 := probetest.Drive(t, t.Context(), d2, chk2)
@@ -573,7 +587,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		base := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
 
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		chk.logTailEnabled = false
 		var cycle int64
 		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
@@ -644,7 +658,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		cs := fake.NewSimpleClientset(caSec)
 		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 
 		res1 := probetest.Drive(t, t.Context(), d, chk)
 		if res1.Pass || !strings.Contains(res1.Why, "expires at") {
@@ -686,7 +700,7 @@ func TestHCPGuardianV1Beta2AvailableAndKubeconfigAndPKIInfraAndLogPairing(t *tes
 		d := newHCPMgmtDeps(cs, testutil.NewDynWithCRDs(kcp))
 		probetest.FreezeNow(d, base)
 
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		chk.podProbeFn = func(_ context.Context, _ *corev1.Pod, _ string, _ *rest.Config) podRVProbeResult {
 			return podRVProbeResult{liveRV: 100, cacheRV: 100}
 		}
@@ -771,7 +785,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 
 		d := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused))
 		probetest.FreezeNow(d, base)
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 
 		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("paused RemoteMachine sweep 1 must pass, got %+v", res)
@@ -789,7 +803,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		// Adding an unpaused unready RemoteMachine in the same cluster still alerts past stallMinAge.
 		d2 := newHCPMgmtDeps(fake.NewSimpleClientset(), testutil.NewDynWithCRDs(kcp, rmPaused, rmUnpaused))
 		probetest.FreezeNow(d2, base)
-		chk2 := NewHCPGuardianCheck(d2).(*HCPGuardianCheck)
+		chk2 := newHCPGuardianTestHarness(d2)
 		if res := probetest.Drive(t, t.Context(), d2, chk2); !res.Pass {
 			t.Fatalf("sweep 1 must wait for stallMinAge, got %+v", res)
 		}
@@ -834,7 +848,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 			),
 		)
 		probetest.FreezeNow(d, base)
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep 1 must pass, got %+v", res)
 		}
@@ -861,7 +875,7 @@ func TestHCPGuardianSkipsPausedCAPIObjects(t *testing.T) {
 		rm := makeRemoteMachine(ns, "rm-toggle", cluster, false)
 		dyn := testutil.NewDynWithCRDs(kcp, rm)
 		d := newHCPMgmtDeps(fake.NewSimpleClientset(), dyn)
-		chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(d)
 
 		probetest.FreezeNow(d, base)
 		_ = probetest.Drive(t, t.Context(), d, chk)
@@ -992,7 +1006,7 @@ func TestHCPGuardianRemoteMachineForbiddenContinuesKCPAudit(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(pod, buildTestKubeconfigSecret(ns, cluster, []byte("unused"), "tok"))
 	d := newHCPMgmtDeps(cs, dyn)
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.logTailEnabled = false
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 		return podRVProbeResult{liveRV: 100, cacheRV: 100}
@@ -1082,7 +1096,7 @@ func TestHCPGuardianNoOpOnNonManagementCluster(t *testing.T) {
 		},
 	})
 	d := probetest.NewDeps(cs, dyn)
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("non-management cluster must no-op cleanly, got %+v", res)
@@ -1151,7 +1165,7 @@ func TestHCPGuardianEscalateCriticalPathsAndCooldown(t *testing.T) {
 	cs := fake.NewSimpleClientset(podWedgedOOM, certSec, buildTestKubeconfigSecret(ns, cluster, []byte("ca"), "tok"))
 	d := newHCPMgmtDeps(cs, dyn)
 	d.Policy = pol
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.logTailEnabled = false
 	var rvStep atomic.Int64
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
@@ -1256,7 +1270,7 @@ func TestHCPGuardianKMCMemoryPressurePromCarryAndNonManagement(t *testing.T) {
 	d.HTTPClient = promSrv.Client()
 	probetest.FreezeNow(d, base)
 
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.logTailEnabled = false
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 		return podRVProbeResult{liveRV: 100, cacheRV: 100}
@@ -1398,7 +1412,7 @@ func TestHCPGuardianKMCMemoryPressureExcludesPausedCNPGAndNaNInf(t *testing.T) {
 	d.HTTPClient = promSrv.Client()
 	probetest.FreezeNow(d, base)
 
-	chk := NewHCPGuardianCheck(d).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(d)
 	chk.logTailEnabled = false
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 		return podRVProbeResult{liveRV: 100, cacheRV: 100}

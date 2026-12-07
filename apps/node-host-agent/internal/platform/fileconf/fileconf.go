@@ -30,11 +30,10 @@ package fileconf
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // Parse turns raw conf bytes into a T. A nil/empty slice means the
@@ -120,42 +119,83 @@ func New[T any](path string, parse Parse[T], initial T, opts Options) *Reloader[
 // each consumer cycle. Safe for concurrent use; when T is a pointer
 // type the returned value is SHARED across callers and retained by
 // the reloader — consumers must not mutate it.
+const maxConfReadBytes = 16 << 20
+
 func (r *Reloader[T]) Get() T {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.opts.BlankPathHolds && r.Path == "" {
+	path := r.Path
+	if r.opts.BlankPathHolds && path == "" {
 		return r.cur
 	}
-	// Stat-gate the read+parse: FileStatKey fingerprints
-	// (dev,ino,size,mtime) — hostconfig's atomic-rename writes
-	// always land a new inode, so an unchanged key proves cur is
-	// still the freshest parse. Only SUCCESSFUL loads populate
-	// okKey. The !r.loadErr term keeps the gate honest after a
-	// failed load: an in-place corruption inside the stat
-	// fingerprint (same dev/ino/size/mtime — coarse mtimes make
-	// that reachable) would otherwise early-return the stale cur
-	// forever, swallowing the retry Load owes every Get.
-	key := missingKey
-	if sk, err := fsx.FileStatKey(r.Path); err == nil {
-		key = sk
-	} else if !os.IsNotExist(err) {
-		key = "" // non-ENOENT stat failure — don't cache, let Load report it
+	// Open once, fstat, and read from the same FD so an intervening
+	// atomic rename cannot pair an old FileStatKey with new bytes (M9).
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if r.okKey == missingKey && !r.loadErr {
+				return r.cur
+			}
+			if v, perr := r.parse(nil); perr == nil {
+				if r.loadErr {
+					r.loadErr = false
+					if r.opts.RecoveredMsg != "" {
+						r.opts.Log.Info(r.opts.RecoveredMsg, "path", path)
+					}
+				}
+				r.cur = v
+				r.okKey = missingKey
+			} else if r.opts.WarnEveryGet || !r.loadErr {
+				r.loadErr = true
+				r.opts.Log.Warn(r.opts.WarnMsg, "path", path, "error", perr)
+			}
+			return r.cur
+		}
+		if r.opts.WarnEveryGet || !r.loadErr {
+			r.loadErr = true
+			r.opts.Log.Warn(r.opts.WarnMsg, "path", path, "error", fmt.Errorf("read %s: %w", path, err))
+		}
+		return r.cur
+	}
+	defer func() { _ = f.Close() }()
+
+	key := ""
+	if fi, serr := f.Stat(); serr == nil {
+		if sk, kerr := fileStatKeyFromInfo(path, fi); kerr == nil {
+			key = sk
+		}
 	}
 	if key != "" && key == r.okKey && !r.loadErr {
 		return r.cur
 	}
-	if v, err := Load(r.Path, r.parse); err == nil {
+
+	data, rerr := io.ReadAll(io.LimitReader(f, maxConfReadBytes+1))
+	if rerr != nil {
+		if r.opts.WarnEveryGet || !r.loadErr {
+			r.loadErr = true
+			r.opts.Log.Warn(r.opts.WarnMsg, "path", path, "error", fmt.Errorf("read %s: %w", path, rerr))
+		}
+		return r.cur
+	}
+	if len(data) > maxConfReadBytes {
+		if r.opts.WarnEveryGet || !r.loadErr {
+			r.loadErr = true
+			r.opts.Log.Warn(r.opts.WarnMsg, "path", path, "error", fmt.Errorf("read %s: exceeded %d bytes", path, maxConfReadBytes))
+		}
+		return r.cur
+	}
+	if v, perr := r.parse(data); perr == nil {
 		if r.loadErr {
 			r.loadErr = false
 			if r.opts.RecoveredMsg != "" {
-				r.opts.Log.Info(r.opts.RecoveredMsg, "path", r.Path)
+				r.opts.Log.Info(r.opts.RecoveredMsg, "path", path)
 			}
 		}
 		r.cur = v
 		r.okKey = key
 	} else if r.opts.WarnEveryGet || !r.loadErr {
 		r.loadErr = true
-		r.opts.Log.Warn(r.opts.WarnMsg, "path", r.Path, "error", err)
+		r.opts.Log.Warn(r.opts.WarnMsg, "path", path, "error", perr)
 	}
 	return r.cur
 }

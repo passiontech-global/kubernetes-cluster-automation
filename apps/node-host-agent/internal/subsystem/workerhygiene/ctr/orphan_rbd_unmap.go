@@ -146,7 +146,7 @@ func (c *OrphanRBDUnmapCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.SuspectLog(wdeps.CheckOrphanRBDUnmap+"-held",
 			fmt.Sprintf("suspect: %s unmap held — cluster maintenance in progress", wdeps.CheckOrphanRBDUnmap),
 			orphanRBDLogCadence)

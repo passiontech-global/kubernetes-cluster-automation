@@ -404,12 +404,25 @@ func TestRunGracefulShutdown(t *testing.T) {
 			return resp.StatusCode, string(b)
 		}
 
+		waitReadyz200 := func(url string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				code, body := getStatus(url)
+				if code == http.StatusOK && body == "ok" {
+					return
+				}
+				if code != http.StatusServiceUnavailable || time.Now().After(deadline) {
+					t.Fatalf("public /readyz = (%d, %q), want (200, ok)", code, body)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+
 		if code, body := getStatus("http://" + bound.pub + "/healthz"); code != http.StatusOK || body != "ok" {
 			t.Fatalf("public /healthz = (%d, %q), want (200, ok)", code, body)
 		}
-		if code, body := getStatus("http://" + bound.pub + "/readyz"); code != http.StatusOK || body != "ok" {
-			t.Fatalf("public /readyz = (%d, %q), want (200, ok)", code, body)
-		}
+		waitReadyz200("http://" + bound.pub + "/readyz")
 		if code, _ := getStatus("http://" + bound.pub + "/metrics"); code != http.StatusNotFound {
 			t.Fatalf("public /metrics = %d, want 404", code)
 		}
@@ -513,17 +526,26 @@ func TestRunGracefulShutdown(t *testing.T) {
 		}
 
 		client := &http.Client{Timeout: 2 * time.Second}
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+started.pub+"/readyz", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("GET /readyz: %v", err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("/readyz status = %d, want 200", resp.StatusCode)
+		// Poll /readyz briefly: "starting webhook-dispatcher" logs right after
+		// bindServers and before serveAndShutdownWithPprof flips ready=true.
+		readyzDeadline := time.Now().Add(5 * time.Second)
+		for {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+started.pub+"/readyz", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET /readyz: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+			if resp.StatusCode != http.StatusServiceUnavailable || time.Now().After(readyzDeadline) {
+				t.Fatalf("/readyz status = %d, want 200", resp.StatusCode)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 
 		cancel()

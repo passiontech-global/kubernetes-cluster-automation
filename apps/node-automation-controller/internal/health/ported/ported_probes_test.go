@@ -47,7 +47,7 @@ func chPod(ns, name string, phase corev1.PodPhase, age time.Duration) *corev1.Po
 func TestProbeDNS(t *testing.T) {
 	t.Setenv("HEALTH_DNS_HOSTNAMES", "svc-a.ns.svc,svc-b.ns.svc")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := NewDNSStatusCheck(p).(*dnsStatusCheck)
+	chk := NewDNSStatusCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected pass, got %+v", res)
 	}
@@ -79,7 +79,7 @@ func TestProbeHTTPContent(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := NewHTTPContentCheck(p).(*httpContentCheck)
+	chk := NewHTTPContentCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
@@ -119,7 +119,7 @@ func TestProbeHTTPContentBodyCapInconclusive(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := NewHTTPContentCheck(p).(*httpContentCheck)
+	chk := NewHTTPContentCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -226,7 +226,7 @@ func TestProbePodRestarts(t *testing.T) {
 func TestProbePodStatus(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(
 		chPod("kube-system", "stuck", corev1.PodPending, 15*time.Minute)), probetest.OpDyn())
-	chk := NewPodStatusCheck(p).(*podStatusCheck)
+	chk := NewPodStatusCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected FAIL on old Pending pod")
 	}
@@ -234,7 +234,7 @@ func TestProbePodStatus(t *testing.T) {
 	// Younger than SKIP_DURATION -> ignored (image still pulling).
 	p = probetest.NewDeps(fake.NewSimpleClientset(
 		chPod("kube-system", "fresh", corev1.PodPending, 5*time.Minute)), probetest.OpDyn())
-	chk = NewPodStatusCheck(p).(*podStatusCheck)
+	chk = NewPodStatusCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatal("young Pending pod must be skipped")
 	}
@@ -242,7 +242,7 @@ func TestProbePodStatus(t *testing.T) {
 	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodUnknown} {
 		p = probetest.NewDeps(fake.NewSimpleClientset(
 			chPod("kube-system", "dead", phase, time.Hour)), probetest.OpDyn())
-		chk = NewPodStatusCheck(p).(*podStatusCheck)
+		chk = NewPodStatusCheck(p)
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected FAIL on phase %s", phase)
 		}
@@ -251,7 +251,7 @@ func TestProbePodStatus(t *testing.T) {
 	p = probetest.NewDeps(fake.NewSimpleClientset(
 		chPod("kube-system", "ok", corev1.PodRunning, time.Hour),
 		chPod("kube-system", "done", corev1.PodSucceeded, time.Hour)), probetest.OpDyn())
-	chk = NewPodStatusCheck(p).(*podStatusCheck)
+	chk = NewPodStatusCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatal("Running+Succeeded must pass")
 	}
@@ -277,21 +277,21 @@ func quota(ns, name, used, hard string) *corev1.ResourceQuota {
 func TestProbeResourceQuota(t *testing.T) {
 	// 95% of hard -> FAIL.
 	p := probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "950m", "1")), probetest.OpDyn())
-	chkPResourceQuotaCheck := NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	chkPResourceQuotaCheck := NewResourceQuotaCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); res.Pass {
 		t.Fatal("expected FAIL at 0.95 used/hard")
 	}
 
 	// Boundary: exactly at threshold is a pass (only '>' fails).
 	p = probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "900m", "1")), probetest.OpDyn())
-	chkPResourceQuotaCheck = NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	chkPResourceQuotaCheck = NewResourceQuotaCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); !res.Pass {
 		t.Fatal("used/hard == threshold must pass")
 	}
 
 	// No usage recorded -> used=0 -> pass.
 	p = probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "", "1")), probetest.OpDyn())
-	chkPResourceQuotaCheck = NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	chkPResourceQuotaCheck = NewResourceQuotaCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); !res.Pass {
 		t.Fatal("absent Used entry must pass")
 	}

@@ -79,6 +79,36 @@ func TestBuildDesiredSpecsAndValidation(t *testing.T) {
 		t.Fatalf("specs[1] = %+v", specs[1])
 	}
 
+	// groups: null must derive default groups, whereas explicit groups: [] stays empty.
+	nullVsEmpty := map[string]any{
+		"null-groups": map[string]any{
+			"name":       "null_01",
+			"ip":         "103.186.101.30",
+			"hub":        true,
+			"site":       "datahub",
+			"groups":     nil,
+			"nebula_key": b64Key32(4),
+		},
+		"empty-groups": map[string]any{
+			"name":       "empty_01",
+			"ip":         "103.186.101.31",
+			"hub":        true,
+			"site":       "datahub",
+			"groups":     []any{},
+			"nebula_key": b64Key32(5),
+		},
+	}
+	gSpecs, err := BuildDesiredSpecs(nullVsEmpty, defaults)
+	if err != nil {
+		t.Fatalf("BuildDesiredSpecs null/empty groups: %v", err)
+	}
+	if !slices.Equal(gSpecs[0].Groups, []string{}) {
+		t.Fatalf("empty-groups got %v, want []", gSpecs[0].Groups)
+	}
+	if !slices.Equal(gSpecs[1].Groups, []string{"lighthouse", "site-datahub"}) {
+		t.Fatalf("null-groups got %v, want [lighthouse site-datahub]", gSpecs[1].Groups)
+	}
+
 	// Missing nebula_key fails
 	bad := map[string]any{"bad": map[string]any{"name": "bad_01", "ip": "1.2.3.4"}}
 	if _, err := BuildDesiredSpecs(bad, defaults); err == nil {

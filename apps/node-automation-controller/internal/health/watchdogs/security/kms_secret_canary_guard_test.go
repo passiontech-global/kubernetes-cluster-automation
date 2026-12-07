@@ -49,17 +49,17 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		})
 
 		p := kmsCanaryTestProber(t, cs, now)
-		chk := NewKMSCanaryGuardCheck(p).(*kmsCanaryCheck)
+		chk := NewKMSCanaryGuardCheck(p)
 
 		// First sweep writes + reads canary Secret.
-		res1 := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res1 := probetest.Drive(t, context.Background(), p, chk)
 		if !res1.Pass || secretWrites != 1 {
 			t.Fatalf("expected PASS and 1 write on first run, got res=%+v writes=%d", res1, secretWrites)
 		}
 
 		// Second sweep 2m later must skip write/read due to 5m interval.
 		probetest.FreezeNow(p, now.Add(2*time.Minute))
-		res2 := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res2 := probetest.Drive(t, context.Background(), p, chk)
 		if !res2.Pass || secretWrites != 1 {
 			t.Fatalf("expected rate-limited skip (writes still 1), got res=%+v writes=%d", res2, secretWrites)
 		}
@@ -67,7 +67,7 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		// Third sweep at +4m50s (within 15s jitter tolerance of 5m) performs a fresh Update + quorum Get
 		// instead of aliasing into a 10m cadence.
 		probetest.FreezeNow(p, now.Add(4*time.Minute+50*time.Second))
-		res3 := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res3 := probetest.Drive(t, context.Background(), p, chk)
 		if !res3.Pass || secretWrites != 2 {
 			t.Fatalf("expected fresh update at +4m50s (writes=2), got res=%+v writes=%d", res3, secretWrites)
 		}
@@ -77,18 +77,20 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_KMS_CANARY_NAMESPACE", "")
 		t.Setenv("POD_NAMESPACE", "custom-ops")
 
+		var gotNS string
 		cs := fake.NewSimpleClientset()
-		cs.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		cs.PrependReactor("get", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+			gotNS = a.GetNamespace()
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, kmsCanarySecretName, errors.New("forbidden"))
 		})
 
 		p := kmsCanaryTestProber(t, cs, now)
-		chk := NewKMSCanaryGuardCheck(p).(*kmsCanaryCheck)
-		if chk.canaryNS != "custom-ops" {
-			t.Fatalf("expected POD_NAMESPACE fallback custom-ops, got %q", chk.canaryNS)
-		}
+		chk := NewKMSCanaryGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
+		if gotNS != "custom-ops" {
+			t.Fatalf("expected POD_NAMESPACE fallback custom-ops, got %q", gotNS)
+		}
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected graceful PASS on 403 Forbidden, got %+v", res)
 		}
@@ -121,9 +123,9 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		})
 
 		p := kmsCanaryTestProber(t, cs, now)
-		chk := NewKMSCanaryGuardCheck(p).(*kmsCanaryCheck)
+		chk := NewKMSCanaryGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL on KMS 500 error, got %+v", res)
@@ -153,7 +155,7 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 
 		// Rate-limited second run within interval carries held findings without hitting API again.
 		probetest.FreezeNow(p, now.Add(time.Minute))
-		res2 := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res2 := probetest.Drive(t, context.Background(), p, chk)
 		if res2.Pass || !strings.Contains(res2.Why, "broken-kms-ns") || len(isolatedNamespaces) != 3 {
 			t.Fatalf("expected carried failure during rate-limit without extra LISTs, got res=%+v lists=%d", res2, len(isolatedNamespaces))
 		}
@@ -179,9 +181,9 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		})
 
 		p := kmsCanaryTestProber(t, cs, now)
-		chk := NewKMSCanaryGuardCheck(p).(*kmsCanaryCheck)
+		chk := NewKMSCanaryGuardCheck(p)
 
-		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
+		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass || res.Infra != nil || attempts != 2 {
 			t.Fatalf("expected 409 Conflict retry to pass in 2 attempts, got res=%+v attempts=%d", res, attempts)
 		}
@@ -216,9 +218,9 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 				})
 
 				p := kmsCanaryTestProber(t, cs, now)
-				chk := NewKMSCanaryGuardCheck(p).(*kmsCanaryCheck)
+				chk := NewKMSCanaryGuardCheck(p)
 
-				sctx := heal.WithForceDryRun(probetest.SweepCtx(context.Background(), chk.Deps))
+				sctx := heal.WithForceDryRun(probetest.SweepCtx(context.Background(), p))
 				res := chk.Run(sctx)
 				probetest.VerifySweep(sctx)
 				if !res.Pass || res.Infra != nil || writes != 0 {

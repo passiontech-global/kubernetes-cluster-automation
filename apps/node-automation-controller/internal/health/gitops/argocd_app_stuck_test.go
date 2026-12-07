@@ -50,7 +50,7 @@ func TestArgoCDAppStuckProgressingRefreshPatch(t *testing.T) {
 	dyn := testutil.NewDynamicClient(app)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk := NewArgoCDAppStuckCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
@@ -101,7 +101,7 @@ func TestArgoCDAppStuckSkipsDownscaledWorkload(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk := NewArgoCDAppStuckCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
@@ -151,7 +151,7 @@ func TestArgoCDAppStuckSkipsDownscaledRollout(t *testing.T) {
 		&unstructured.Unstructured{Object: rollout})
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk := NewArgoCDAppStuckCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
@@ -196,7 +196,7 @@ func TestArgoCDAppStuckSkipsDownscaledStatefulSet(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(sts)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk := NewArgoCDAppStuckCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
@@ -238,7 +238,7 @@ func TestArgoCDAppStuckZeroReplicaNoAnnotationStillFlags(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk := NewArgoCDAppStuckCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
@@ -441,10 +441,10 @@ func TestArgoCDAppStuckCRDAbsentPrunesLedgers(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	inner, chk := newArgoCDAppStuckCheckForTest(p)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "gone-app", "progressing>45m0s")
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("precondition: stuck app must FAIL: %+v", res)
 	}
 
@@ -459,10 +459,10 @@ func TestArgoCDAppStuckCRDAbsentPrunesLedgers(t *testing.T) {
 				schema.GroupResource{Group: "argoproj.io", Resource: "applications"}, "")
 		})
 	crdGone = true
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("absent CRD must pass: %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&chk.seen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&inner.seen); len(keys) != 0 {
 		t.Fatalf("seen ledger keys survived CRD absence: %v", keys)
 	}
 	if m := probetest.FindMetric(t, "node_automation_argocd_app_stuck",
@@ -658,7 +658,7 @@ func TestArgoCDMixedComparisonErrorsThreshold(t *testing.T) {
 		dyn := testutil.NewDynamicClient(appPerm, appTrans)
 		cs := fake.NewSimpleClientset(newRepoPod())
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+		chk := NewArgoCDAppStuckCheck(p)
 		probetest.FreezeNow(p, base)
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-perm", "comparison_error")
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-trans-1", "comparison_error")
@@ -681,7 +681,7 @@ func TestArgoCDMixedComparisonErrorsThreshold(t *testing.T) {
 		dyn := testutil.NewDynamicClient(appPerm, appTrans1, appTrans2)
 		cs := fake.NewSimpleClientset(newRepoPod())
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+		chk := NewArgoCDAppStuckCheck(p)
 		probetest.FreezeNow(p, base)
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-perm-2", "comparison_error")
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-trans-a", "comparison_error")
@@ -765,9 +765,9 @@ func TestArgoCDAppStuckRolloutOverlayDownscaled(t *testing.T) {
 	}
 	dyn := probetest.OpDyn(app, ro)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+	chk, _ := newArgoCDAppStuckCheckForTest(p)
 
-	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	ros, err := chk.AllUnstructured(sctx, k8smeta.GVRArgoRollout)
 	if err != nil || len(ros) != 1 {
 		t.Fatalf("AllUnstructured rollouts = %d, err=%v", len(ros), err)

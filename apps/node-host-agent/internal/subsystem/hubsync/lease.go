@@ -102,32 +102,18 @@ func (l *lease) peerExpired(holder string, cur *coordv1.Lease, now time.Time) bo
 	}
 	switch {
 	case holder != l.observedHolder || l.observedRenew.IsZero():
-		rem := curRenew.Add(dur).Sub(now)
-		if rem < 0 {
-			rem = 0
-		} else if rem > dur {
-			rem = dur
-		}
+		// First observation of this holder: grant full local dur regardless
+		// of cross-node wall-clock skew (client-go leaderelection semantics).
 		l.observedHolder = holder
 		l.observedRenew = curRenew
 		l.observedDur = dur
-		l.peerDeadline = now.Add(rem)
-	case curRenew.After(l.observedRenew):
-		// Peer actively renewed since last observation — grant full local dur
-		// regardless of wall-clock skew between nodes.
+		l.peerDeadline = now.Add(dur)
+	case !curRenew.Equal(l.observedRenew):
+		// Peer updated RenewTime (forward or backward on its clock) — grant
+		// full local dur regardless of wall-clock skew between nodes.
 		l.observedRenew = curRenew
 		l.observedDur = dur
 		l.peerDeadline = now.Add(dur)
-	case curRenew.Before(l.observedRenew):
-		rem := curRenew.Add(dur).Sub(now)
-		if rem < 0 {
-			rem = 0
-		} else if rem > dur {
-			rem = dur
-		}
-		l.observedRenew = curRenew
-		l.observedDur = dur
-		l.peerDeadline = now.Add(rem)
 	default:
 		if dur != l.observedDur {
 			l.peerDeadline = l.peerDeadline.Add(dur - l.observedDur)

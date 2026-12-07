@@ -79,12 +79,6 @@ func (m *Maint) buildHeavyScript(freeze bool) string {
 	return kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_locked", b.String())
 }
 
-// buildLockProbe renders a try-lock/unlock probe for work that runs
-// outside psql (pg_repack) — a busy lock skips the caller this cycle.
-func (m *Maint) buildLockProbe() string {
-	return kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_probe", "")
-}
-
 // deadTuplePct returns n_dead_tup as a percentage of estimated rows —
 // 0 when the stats view has no rows for the table (fresh stats or an
 // empty table never triggers repack).
@@ -233,17 +227,16 @@ func (m *Maint) readSizes(ctx context.Context, pg, user, pass string,
 
 // reapInvalidIndexes — invalid-index-reaper: drop the invalid index shells an
 // interrupted REINDEX CONCURRENTLY / pg_repack leaves on the kine
-// table. Only the *_ccnew / *_ccold names PostgreSQL itself mints
-// are auto-dropped — any other invalid index is noted and kept for
-// an operator (dropping a live application's index would be data
-// loss of a different kind). DROP INDEX CONCURRENTLY cannot run in
-// a transaction, so each drop is its own -qc statement under the
-// long budget (CONCURRENTLY waits on concurrent snapshots).
+// table. Must run inside MaintMu + advisory lock 20260921 (H-11) and
+// exclude any index currently active in pg_stat_progress_create_index.
+// Only the *_ccnew / *_ccold names PostgreSQL itself mints are auto-dropped —
+// any other invalid index is noted and kept for an operator.
 func (m *Maint) reapInvalidIndexes(ctx context.Context, pg, user, pass string,
 	res *Result, note func(string)) {
 	out, err := m.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameMaint, fmt.Sprintf(
 		"SELECT indexrelid::regclass::text FROM pg_index "+
-			"WHERE NOT indisvalid AND indrelid = %s::regclass",
+			"WHERE NOT indisvalid AND indrelid = %s::regclass "+
+			"AND indexrelid NOT IN (SELECT index_relid FROM pg_stat_progress_create_index WHERE index_relid IS NOT NULL)",
 		kdeps.SQLQuote(m.d.Cfg.Table)))
 	if err != nil {
 		note(fmt.Sprintf("invalid-index-list-fail: %v", err))
@@ -268,10 +261,15 @@ func (m *Maint) reapInvalidIndexes(ctx context.Context, pg, user, pass string,
 			logger().Warn("kinedb: invalid index on kine table kept (not a reindex orphan)",
 				"index", base)
 		default:
-			if _, derr := m.d.ExecLongEnv(ctx, m.d.PsqlMaintEnv(pass, kdeps.AppNameMaint), m.d.PsqlMaintArgs(pg, user, false,
-				"-qc", "DROP INDEX CONCURRENTLY IF EXISTS "+
-					kdeps.SQLIdent(base)), ""); derr != nil {
+			dropScript := kdeps.WrapAdvisoryLockScript(m.d.Cfg.AdvisoryLockID, "km_reap_locked",
+				"DROP INDEX CONCURRENTLY IF EXISTS "+kdeps.SQLIdent(base)+";\n")
+			sout, derr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, dropScript)
+			if derr != nil {
 				note(fmt.Sprintf("drop-index-%s-fail: %v", base, derr))
+				continue
+			}
+			if strings.Contains(sout, kdeps.LockBusyMarker) {
+				note(fmt.Sprintf("drop-index-%s-skipped: compact-guard advisory lock busy", base))
 				continue
 			}
 			res.invalidDropped++

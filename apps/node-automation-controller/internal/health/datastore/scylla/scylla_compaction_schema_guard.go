@@ -21,13 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -41,16 +39,13 @@ import (
 // scyllaCompactionSchemaGuardCheck is the compaction/schema
 // split-brain watchdog.
 type scyllaCompactionSchemaGuardCheck struct {
-	*probefw.Deps
-
 	schemaSplitHealEnabled bool
 	schemaHealBreaker      *heal.TargetBreaker
 
-	// emittedBacklog/emittedSplit are the emitted-gauge ledgers —
+	// emittedSplit/emittedShard/emittedOverload are the emitted-gauge ledgers —
 	// tuples that stop being reported get DeleteLabelValues'd rather
 	// than leaking stale values (zero value usable; the serial sweep
-	// needs no lock). emittedShard/emittedOverload are the scylla-shard-imbalance
-	// twins for the shard-imbalance and overload-stall gauges.
+	// needs no lock).
 	// shardImbalanceSeen is the scylla-shard-imbalance first-seen ledger —
 	// "ns/pod" → first sweep the hot-partition skew showed; it must
 	// persist scyllaShardImbalanceMinAge before the gauge fires.
@@ -62,7 +57,6 @@ type scyllaCompactionSchemaGuardCheck struct {
 	// and CooldownSet.Last carries only a time.Time — there is no
 	// cooldown semantics here at all (the entry is read every sweep,
 	// never suppressed), so the ledger types don't fit.
-	emittedBacklog     state.GaugeLedger[string]
 	emittedSplit       state.GaugeLedger[string]
 	emittedShard       state.GaugeLedger[string]
 	emittedOverload    state.GaugeLedger[string]
@@ -94,11 +88,15 @@ type scyllaPodEvidence struct {
 // NewScyllaCompactionSchemaGuardCheck builds the guard and resolves
 // NODE_AUTOMATION_SCYLLA_SCHEMA_SPLIT_HEAL_ENABLED (opt-in default false).
 func NewScyllaCompactionSchemaGuardCheck(d *probefw.Deps) probefw.Check {
-	return &scyllaCompactionSchemaGuardCheck{
-		Deps:                   d,
+	p := &scyllaCompactionSchemaGuardCheck{
 		schemaSplitHealEnabled: envx.Gate(EnvScyllaSchemaSplitHealEnabled, false),
 		schemaHealBreaker:      heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameScyllaCompactionSchemaGuard,
+		Gauge: scyllaCompactionBacklogGauge,
+		Run:   p.run,
+	})
 }
 
 const (
@@ -215,7 +213,7 @@ const (
 // signature the page carries. ok=false on fetch/parse failure —
 // inconclusive, not healthy (a dead endpoint and a sick pod are
 // indistinguishable from here).
-func (p *scyllaCompactionSchemaGuardCheck) scyllaPodMetrics(ctx context.Context,
+func (p *scyllaCompactionSchemaGuardCheck) scyllaPodMetrics(ctx context.Context, d *probefw.Deps,
 	pod *corev1.Pod) (*scyllaScrape, bool) {
 
 	sc := &scyllaScrape{
@@ -229,7 +227,7 @@ func (p *scyllaCompactionSchemaGuardCheck) scyllaPodMetrics(ctx context.Context,
 	// saves the parse call on non-matching lines; acceptance semantics
 	// are byte-identical to the old per-family scans.
 	var readTimeouts, queueOverloads, cacheDrops float64
-	err := probefw.StreamPodMetrics(ctx, p.HTTPClient,
+	err := probefw.StreamPodMetrics(ctx, d.HTTPClient,
 		pod.Status.PodIP, scyllaMetricsPort, scyllaMetricsTimeout, 16<<20,
 		func(r io.Reader) error {
 			scanner := bufio.NewScanner(r)
@@ -319,9 +317,9 @@ func scyllaLabelValue(line, key string) (string, bool) {
 // path), and divergent coordinator schema versions across members
 // mean a schema change stalled mid-propagation — the split-brain
 // that drops writes on the minority side.
-func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	pods, err := p.AllPods(ctx)
+func (p *scyllaCompactionSchemaGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d, log := sc.Deps, sc.Log
+	pods, err := d.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
@@ -359,9 +357,9 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 						"pod", pod.Namespace+"/"+pod.Name, "panic", r)
 				}
 			}()
-			sc, ok := p.scyllaPodMetrics(ctx, pod)
+			scRes, ok := p.scyllaPodMetrics(ctx, d, pod)
 			if ok {
-				scrapes[j] = sc
+				scrapes[j] = scRes
 			}
 			return nil
 		})
@@ -374,8 +372,8 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		podKey := pod.Namespace + "/" + pod.Name
 		ck := pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		memberLive[podKey] = true
-		sc := scrapes[j]
-		if sc == nil {
+		scrape := scrapes[j]
+		if scrape == nil {
 			// A dead metrics endpoint is inconclusive — the pod may
 			// be mid-restart; never read as healthy OR sick. Carry
 			// last sweep's evidence so the flap can't prune live
@@ -388,27 +386,27 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 				&overloadRep, clusterVersions, shardLive)
 			continue
 		}
-		if len(sc.versions) == 0 {
+		if len(scrape.versions) == 0 {
 			clusterScrapeIncomplete[ck] = true
 		}
-		ev := scyllaPodEvidence{backlog: sc.backlog, versions: sc.versions}
-		if sc.backlog > scyllaCompactionBacklogMax {
-			backlogRep.Set(scyllaCompactionBacklogGauge, sc.backlog,
+		ev := scyllaPodEvidence{backlog: scrape.backlog, versions: scrape.versions}
+		if scrape.backlog > scyllaCompactionBacklogMax {
+			backlogRep.Set(scyllaCompactionBacklogGauge, scrape.backlog,
 				podKey,
 				[]string{pod.Namespace, pod.Name})
 			backlogRep.Find(fmt.Sprintf(
-				"%s/%s=%.0f", pod.Namespace, pod.Name, sc.backlog))
+				"%s/%s=%.0f", pod.Namespace, pod.Name, scrape.backlog))
 			ev.backlogHot = true
 		}
 		// scylla-shard-imbalance — hot-partition skew: the busiest shard saturated
 		// while the pod's average shard idles, persisting 10m.
-		if max, avg, n := shardSkew(sc.shards); n >= scyllaShardImbalanceMinSets &&
+		if max, avg, n := shardSkew(scrape.shards); n >= scyllaShardImbalanceMinSets &&
 			max >= scyllaShardHotUtil && avg <= scyllaShardAvgUtilMax {
 			shardLive[podKey] = true
 			ev.shardSkewed = true
 			ev.shardDetail = fmt.Sprintf("%s/%s max_shard=%.2f avg_shard=%.2f",
 				pod.Namespace, pod.Name, max, avg)
-			if probefw.Persisted(&p.shardImbalanceSeen, podKey, p.Now(),
+			if probefw.Persisted(&p.shardImbalanceSeen, podKey, sc.Now,
 				scyllaShardImbalanceMinAge, log) {
 				shardRep.Emit(scyllaShardImbalanceGauge, podKey,
 					[]string{pod.Namespace, pod.Name}, ev.shardDetail)
@@ -418,7 +416,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		// scylla-shard-imbalance — stall counters: a positive delta since the last
 		// scrape is a stall in progress; a drop means the pod
 		// restarted its counters, not evidence either way.
-		ev.overload = p.scyllaOverloadDelta(&overloadRep, pod, sc.overload)
+		ev.overload = p.scyllaOverloadDelta(&overloadRep, pod, scrape.overload)
 		p.carryLast[podKey] = ev
 		ck = pod.Namespace + "/" + pod.Labels[scyllaClusterLabel]
 		set := clusterVersions[ck]
@@ -426,7 +424,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 			set = map[string]map[float64]bool{}
 			clusterVersions[ck] = set
 		}
-		set[pod.Name] = sc.versions
+		set[pod.Name] = scrape.versions
 	}
 	// Resolved pods drop out of the imbalance window, the counter
 	// baselines and the carry evidence — a fresh occurrence re-arms
@@ -456,7 +454,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 		stsLoaded = true
 		var stsList []appsv1.StatefulSet
-		stsList, stsErr = p.AllStatefulSets(ctx)
+		stsList, stsErr = d.AllStatefulSets(ctx)
 		if stsErr != nil {
 			log.V(1).Info("scylla schema-split: list statefulsets failed (fail-closed)", "error", stsErr)
 			return false
@@ -480,7 +478,7 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 				if p.schemaHealBreaker != nil {
 					p.schemaHealBreaker.RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
 				}
-				heal.ResolvePolicy(ctx, p.Policy).RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
+				heal.ResolvePolicy(ctx, d.Policy).RecordTargetHealthy(CheckNameScyllaCompactionSchemaGuard, ck)
 			}
 			continue
 		}
@@ -496,10 +494,12 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	if p.schemaSplitHealEnabled && len(splitClusters) > 0 {
 		slices.Sort(splitClusters)
-		p.maybeHealSingleDivergentSchemaPods(ctx, log, pods, splitClusters, clusterVersions, clusterScrapeIncomplete)
+		if ensureSTS() {
+			p.maybeHealSingleDivergentSchemaPods(ctx, sc, podsByCluster, stsReplicasByName, stsByCluster, splitClusters, clusterVersions, clusterScrapeIncomplete)
+		}
 	}
 
-	backlogRep.Close(&p.emittedBacklog, scyllaCompactionBacklogGauge.DeleteLabelValues)
+	backlogRep.Close(sc.Check.Emitted(), scyllaCompactionBacklogGauge.DeleteLabelValues)
 	splitRep.Close(&p.emittedSplit, scyllaSchemaSplitGauge.DeleteLabelValues)
 	shardRep.Close(&p.emittedShard, scyllaShardImbalanceGauge.DeleteLabelValues)
 	overloadRep.Close(&p.emittedOverload, scyllaOverloadStallGauge.DeleteLabelValues)
@@ -513,28 +513,23 @@ func (p *scyllaCompactionSchemaGuardCheck) Run(ctx context.Context) probefw.Resu
 
 func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 	ctx context.Context,
-	log logr.Logger,
-	allPods []corev1.Pod,
+	sc *probefw.SweepContext,
+	podsByCluster map[string]map[string]*corev1.Pod,
+	stsReplicasByName map[string]int,
+	stsByCluster map[string]map[string]int,
 	splitClusters []string,
 	clusterVersions map[string]map[string]map[float64]bool,
 	clusterScrapeIncomplete map[string]bool,
 ) {
-	if p.CS == nil {
+	d, log, now := sc.Deps, sc.Log, sc.Now
+	if d.CS == nil {
 		return
 	}
-	stsList, stsErr := p.AllStatefulSets(ctx)
-	if stsErr != nil {
-		log.V(1).Info("skip scylla schema-split heal: list statefulsets failed", "error", stsErr)
-		return
-	}
-	stsReplicasByName, stsByCluster := buildScyllaSTSReplicaMaps(stsList)
-	podsByCluster := indexScyllaPodsByCluster(allPods)
 
 	if p.schemaHealBreaker == nil {
 		p.schemaHealBreaker = heal.NewTargetBreaker(scyllaSchemaHealBreakerLimit, scyllaSchemaHealBreakerWindow)
 	}
-	now := p.Now()
-	pol := heal.ResolvePolicy(ctx, p.Policy)
+	pol := heal.ResolvePolicy(ctx, d.Policy)
 
 	for _, ck := range splitClusters {
 		if clusterScrapeIncomplete[ck] {
@@ -655,7 +650,7 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 			continue
 		}
 
-		deleted := p.DeletePodHeal(ctx, log, probefw.PodHealOpts{
+		deleted := d.DeletePodHeal(ctx, log, probefw.PodHealOpts{
 			Check:     CheckNameScyllaCompactionSchemaGuard,
 			TargetKey: ck,
 			Pod:       divPod,
@@ -669,7 +664,7 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 			continue
 		}
 
-		if evErr := k8sevents.EmitNormalEvent(ctx, p.CS, k8sevents.WarningEvent{
+		if evErr := k8sevents.EmitNormalEvent(ctx, d.CS, k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("scylla-schema-split-heal", divPod.Namespace+"/"+divPod.Name, now),
 			Namespace: divPod.Namespace,
 			Reason:    scyllaSchemaHealEventReason,
@@ -682,7 +677,7 @@ func (p *scyllaCompactionSchemaGuardCheck) maybeHealSingleDivergentSchemaPods(
 				Name:       divPod.Name,
 				UID:        divPod.UID,
 			},
-			ReportingInstance: p.Name,
+			ReportingInstance: sc.Check.CheckName(),
 			Now:               now,
 		}); evErr != nil {
 			log.Info("WARN: scylla schema-split heal normal event failed (RBAC?)",

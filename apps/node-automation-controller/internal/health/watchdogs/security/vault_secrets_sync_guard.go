@@ -41,7 +41,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -63,6 +62,7 @@ const (
 	vaultSyncEventCooldown  = 30 * time.Minute
 	vaultSyncMaxEventsSweep = 20
 	vaultSyncNudgeCooldown  = 30 * time.Minute
+	vaultSyncMaxNudgesSweep = 10
 	vaultSyncNudgeAnno      = "passiontech.dev/vault-sync-nudge"
 	vaultSyncEventReason    = "VaultSecretsDegraded"
 
@@ -111,21 +111,24 @@ func init() {
 }
 
 type vaultSyncGuardCheck struct {
-	*probefw.Deps
-
 	nudgeEnabled  bool
 	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	nudgeCooldown state.CooldownSet
 }
 
 // NewVaultSecretsSyncGuardCheck constructs the vault-secrets-sync-guard check.
 func NewVaultSecretsSyncGuardCheck(d *probefw.Deps) probefw.Check {
-	return &vaultSyncGuardCheck{
-		Deps:         d,
+	c := &vaultSyncGuardCheck{
 		nudgeEnabled: envx.Gate(vaultSyncNudgeEnv, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameVaultSecretsSyncGuard,
+		Gauge:         vaultSyncDegradedGauge,
+		WhyPrefix:     "vault secrets sync degraded: ",
+		EventCooldown: vaultSyncEventCooldown,
+		EventMaxSweep: vaultSyncMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type vaultSyncCR struct {
@@ -145,23 +148,21 @@ type vaultSyncFinding struct {
 	nudgeCR    *vaultSyncCR
 }
 
-func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, vaultSyncEventCooldown)
+func (c *vaultSyncGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	c.nudgeCooldown.PruneExpired(now, vaultSyncNudgeCooldown)
 
-	var rep probefw.SweepReport
 	var crs []vaultSyncCR
 	failedKinds := map[string]bool{}
 
-	if c.Dyn != nil {
+	if sc.Deps.Dyn != nil {
 		for _, sp := range vaultSyncSpecs {
 			kind := sp.kind
-			items, avail, blocked := c.ListOptionalCRD(ctx, log, sp.gvr, probefw.OptionalCRDOpts{
+			items, avail, blocked := sc.Deps.ListOptionalCRD(ctx, log, sp.gvr, probefw.OptionalCRDOpts{
 				Kind:   kind,
-				Rep:    &rep,
-				Ledger: &c.emitted,
+				Rep:    &sc.Report,
+				Ledger: sc.Check.Emitted(),
 				CarryPred: func(_ string, lv []string) bool {
 					return len(lv) > 0 && lv[0] == kind
 				},
@@ -180,14 +181,14 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	pods, podErr := c.AllPods(ctx)
+	pods, podErr := sc.Deps.AllPods(ctx)
 	if podErr != nil {
 		if apierrors.IsForbidden(podErr) {
 			log.V(1).Info("Pod list skipped (403) in vault-secrets-sync-guard", "error", podErr)
 		} else {
-			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+			sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 		}
-		rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("pod list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && (lv[0] == "Vault" || lv[0] == "Pod")
 		})
 	}
@@ -216,10 +217,9 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 					return true
 				}
 			}
-			return false
+			return podErr != nil && strings.HasPrefix(k, "init/")
 		})
-		return rep.Result(&c.emitted, vaultSyncDegradedGauge.DeleteLabelValues,
-			"vault secrets sync degraded: ", ", ")
+		return sc.Finish()
 	}
 
 	liveFirstSeen := map[string]bool{}
@@ -242,7 +242,7 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	promRes := probefw.PromSweep(ctx, sc.Deps, probefw.PromSweepOpts{
 		Queries: vaultSyncPromQueries,
 	})
 	if !promRes.Skipped() {
@@ -298,13 +298,12 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		return false
 	})
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, vaultSyncEventCooldown, vaultSyncMaxEventsSweep, cmp.Or(c.Name, CheckNameVaultSecretsSyncGuard), now)
 	deduped := vaultSyncDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
-		rep.Emit(vaultSyncDegradedGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
+		if !sc.Events.Capped() {
+			c.emitWarning(ctx, sc.Events, f)
 		}
 	}
 
@@ -312,12 +311,11 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		if vaultSealed {
 			log.Info("SKIP: vault secrets sync nudge suppressed — Vault is sealed")
 		} else {
-			c.nudgeWedgedCRs(ctx, log, now, deduped)
+			c.nudgeWedgedCRs(ctx, sc.Deps, log, now, deduped)
 		}
 	}
 
-	return rep.Result(&c.emitted, vaultSyncDegradedGauge.DeleteLabelValues,
-		"vault secrets sync degraded: ", ", ")
+	return sc.Finish()
 }
 
 func vaultSyncIsVaultOrInjectorPod(p *corev1.Pod) bool {
@@ -354,14 +352,27 @@ func vaultSyncIsServerPod(p *corev1.Pod) bool {
 		return true
 	}
 	name := strings.ToLower(p.Name)
-	if strings.Contains(name, "agent-injector") || strings.Contains(name, "secrets-operator") {
+	if strings.Contains(name, "agent-injector") || strings.Contains(name, "secrets-operator") ||
+		strings.Contains(name, "csi-provider") || strings.Contains(name, "config-operator") {
 		return false
 	}
 	appLabel := strings.ToLower(cmp.Or(p.Labels["app.kubernetes.io/name"], p.Labels["app"]))
-	if appLabel == "vault" {
+	if appLabel == "vault" || strings.EqualFold(p.Labels["component"], "server") {
 		return true
 	}
-	return name == "vault" || (strings.HasPrefix(name, "vault-") && p.Labels["component"] != "webhook")
+	if appLabel != "" && appLabel != "vault" {
+		return false
+	}
+	if name == "vault" || strings.HasPrefix(name, "vault-server") {
+		return true
+	}
+	if strings.HasPrefix(name, "vault-") && p.Labels["component"] != "webhook" {
+		rest := strings.TrimPrefix(name, "vault-")
+		if len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *vaultSyncGuardCheck) evaluateVaultCR(
@@ -503,15 +514,20 @@ func (c *vaultSyncGuardCheck) emitWarning(ctx context.Context, em *k8sevents.Eve
 
 func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	findings []vaultSyncFinding,
 ) {
-	if c.Dyn == nil {
+	if d.Dyn == nil {
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameVaultSecretsSyncGuard)
+	nudged := 0
 	for _, f := range findings {
+		if nudged >= vaultSyncMaxNudgesSweep {
+			break
+		}
 		if f.nudgeCR == nil {
 			continue
 		}
@@ -522,15 +538,16 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		if c.nudgeCooldown.CooledDown(healKey, vaultSyncNudgeCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: healKey, Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
 			continue
 		}
-		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now); !allowed {
+		if allowed, reason := d.TryAcquireTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now); !allowed {
+			d.RefundGrant(ctx, now)
 			log.Info("DEFER: vault sync nudge target circuit open", "target", targetKey, "reason", reason)
 			continue
 		}
@@ -543,31 +560,36 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			},
 		})
 		if err != nil {
-			c.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
+			d.RefundGrant(ctx, now)
+			d.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
 			continue
 		}
 
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:           c.CS,
-			Obj:          u,
-			Action:       "nudge-vault-sync",
-			Now:          now,
-			TargetModule: CheckNameVaultSecretsSyncGuard,
-			TargetKey:    targetKey,
-			Policy:       c.Policy,
+			CS:            d.CS,
+			Obj:           u,
+			Action:        "nudge-vault-sync",
+			Now:           now,
+			BudgetGranted: true,
+			FluxKind:      strings.ToLower(cr.kind),
+			FluxKey:       u.GetNamespace() + "/" + u.GetName(),
+			TargetModule:  CheckNameVaultSecretsSyncGuard,
+			TargetKey:     targetKey,
+			Policy:        d.Policy,
 		}, func(pctx context.Context) error {
-			_, err := c.Dyn.Resource(cr.gvr).Namespace(u.GetNamespace()).Patch(
+			_, err := d.Dyn.Resource(cr.gvr).Namespace(u.GetNamespace()).Patch(
 				pctx, u.GetName(), types.MergePatchType, patchBytes, metav1.PatchOptions{})
 			return err
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(perr, "vault secrets sync nudge patch failed", "target", targetKey)
 			continue
 		}
 		if executed {
+			nudged++
 			c.nudgeCooldown.Stamp(healKey, now)
 			probefw.MergeAnnoPatchLocally(ctx, u, patchBytes)
 			log.Info("PATCH: stamped sync-nudge annotation on wedged Vault CR", "target", targetKey)

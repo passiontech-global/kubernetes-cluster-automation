@@ -18,11 +18,10 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -42,10 +41,10 @@ const (
 
 func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 	ctx context.Context,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 ) (bool, bool) {
-	svcs, svcErr := c.AllServices(ctx)
-	pods, podErr := c.AllPods(ctx)
+	svcs, svcErr := sc.Deps.AllServices(ctx)
+	pods, podErr := sc.Deps.AllPods(ctx)
 
 	hasRedis := false
 	hasClickHouse := false
@@ -64,7 +63,7 @@ func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 			}
 		}
 	} else if !apierrors.IsForbidden(svcErr) {
-		rep.InfraErr(fmt.Errorf("list services: %w", svcErr))
+		sc.Report.InfraErr(fmt.Errorf("list services: %w", svcErr))
 	}
 
 	if podErr == nil {
@@ -82,14 +81,14 @@ func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 			}
 		}
 	} else if !apierrors.IsForbidden(podErr) {
-		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", podErr))
 	}
 
 	if svcErr != nil || podErr != nil {
 		carryRedis := !hasRedis
 		carryCH := !hasClickHouse
 		if carryRedis || carryCH {
-			rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("datastore presence list failed", func(_ string, lv []string) bool {
 				return len(lv) > 3 && ((carryRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
 					(carryCH && lv[0] == "clickhouse"))
 			})
@@ -101,20 +100,18 @@ func (c *dsWedgeGuardCheck) discoverRedisAndClickHouse(
 
 func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	hasRedis bool,
 	hasClickHouse bool,
 	sw probefw.PromSweepResult,
 ) {
 	if sw.Skipped() || sw.Err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
 				(hasClickHouse && lv[0] == "clickhouse"))
 		})
 		if sw.Err != nil && !sw.Unconfigured {
-			rep.InfraErr(sw.Err)
+			sc.Report.InfraErr(sw.Err)
 		}
 		return
 	}
@@ -124,30 +121,31 @@ func (c *dsWedgeGuardCheck) evalRedisPersistenceAndClickHouse(
 		if !ok && res.Err == nil {
 			res.Err = errors.New("missing prometheus result redis")
 		}
-		c.recordRedisBgsaveMisconf(ctx, log, now, res, rep)
+		c.recordRedisBgsaveMisconf(ctx, sc, res)
 	}
 	if hasClickHouse {
 		res, ok := sw.ByName("clickhouse")
 		if !ok && res.Err == nil {
 			res.Err = errors.New("missing prometheus result clickhouse")
 		}
-		c.recordClickHouseReadonly(ctx, log, now, res, rep)
+		c.recordClickHouseReadonly(ctx, sc, res)
 	}
 }
 
 func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	res probefw.PromQueryResult,
-	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus redis/valkey misconf query failed", func(_ string, lv []string) bool {
+		sc.Log.Info("WARN: redis/valkey misconf prom query failed — signal skipped", "error", res.Err)
+		sc.Report.InfraErr(res.Err)
+		sc.CarryLedgerWhere("prometheus redis/valkey misconf query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value != 0 {
 			continue
@@ -157,38 +155,42 @@ func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 		metricName := s.Metric["__name__"]
 
 		key := "valkey/" + ns + "/" + target + "/" + dsWedgeReasonBgsaveMisconf
-		rep.Emit(dsWedgeGauge, key,
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		sc.Emit(key,
 			[]string{"valkey", ns, target, dsWedgeReasonBgsaveMisconf},
 			fmt.Sprintf("Redis/Valkey %s/%s %s (%s=0)", ns, target, dsWedgeReasonBgsaveMisconf, cmp.Or(metricName, "bgsave/aof")))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
-			"dswedge.redis.misconf."+ns+"."+target, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: ns,
+		if sc.Events != nil {
+			sc.Events.Emit(ctx, "dswedge.redis.misconf."+ns+"."+target, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
 					Name:       ns,
 				},
-				Reason:            dsWedgeEventRedisMisconf,
-				Note:              fmt.Sprintf("Redis/Valkey %s/%s persistence snapshot/AOF failed (%s=0; risk of MISCONF write refusal)", ns, target, cmp.Or(metricName, "bgsave/aof")),
-				ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
-				Now:               now,
+				Reason: dsWedgeEventRedisMisconf,
+				Note:   fmt.Sprintf("Redis/Valkey %s/%s persistence snapshot/AOF failed (%s=0; risk of MISCONF write refusal)", ns, target, cmp.Or(metricName, "bgsave/aof")),
 			})
+		}
 	}
 }
 
 func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	res probefw.PromQueryResult,
-	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus clickhouse query failed", func(_ string, lv []string) bool {
+		sc.Log.Info("WARN: clickhouse prom query failed — signal skipped", "error", res.Err)
+		sc.Report.InfraErr(res.Err)
+		sc.CarryLedgerWhere("prometheus clickhouse query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "clickhouse"
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			continue
@@ -201,22 +203,25 @@ func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 		target := cmp.Or(s.Label("cluster", "chi", "service"), s.Pod(), s.Label("instance"), "clickhouse")
 
 		key := "clickhouse/" + ns + "/" + target + "/" + reason
-		rep.Emit(dsWedgeGauge, key,
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		sc.Emit(key,
 			[]string{"clickhouse", ns, target, reason},
 			fmt.Sprintf("ClickHouse %s/%s %s (%.2g)", ns, target, reason, s.Value))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
-			"dswedge.clickhouse."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: ns,
+		if sc.Events != nil {
+			sc.Events.Emit(ctx, "dswedge.clickhouse."+ns+"."+target+"."+reason, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
 					Name:       ns,
 				},
-				Reason:            dsWedgeEventClickHouseReadonly,
-				Note:              fmt.Sprintf("ClickHouse %s/%s reports %s (value=%.2g; Keeper/ZooKeeper readonly-table wedge)", ns, target, reason, s.Value),
-				ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
-				Now:               now,
+				Reason: dsWedgeEventClickHouseReadonly,
+				Note:   fmt.Sprintf("ClickHouse %s/%s reports %s (value=%.2g; Keeper/ZooKeeper readonly-table wedge)", ns, target, reason, s.Value),
 			})
+		}
 	}
 }
 
@@ -252,8 +257,8 @@ func dsWedgeMatchesWorkload(name string, labels map[string]string, ctrs []corev1
 	return false
 }
 
-func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (hasKafka, hasValkey bool, podErr, svcErr error) {
-	pods, podErr := c.AllPods(ctx)
+func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context, d *probefw.Deps) (hasKafka, hasValkey bool, podErr, svcErr error) {
+	pods, podErr := d.AllPods(ctx)
 	if podErr == nil {
 		for i := range pods {
 			p := &pods[i]
@@ -271,7 +276,7 @@ func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (h
 			}
 		}
 	}
-	svcs, svcErr := c.AllServices(ctx)
+	svcs, svcErr := d.AllServices(ctx)
 	if svcErr == nil {
 		for i := range svcs {
 			svc := &svcs[i]
@@ -294,18 +299,19 @@ func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (h
 
 func (c *dsWedgeGuardCheck) recordValkeyResult(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	res probefw.PromQueryResult,
 	reason string,
-	rep *probefw.SweepReport,
 ) {
 	if res.Err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus valkey query failed", func(_ string, lv []string) bool {
+		sc.Log.Info("WARN: valkey prom query failed — signal skipped", "reason", reason, "error", res.Err)
+		sc.Report.InfraErr(res.Err)
+		sc.CarryLedgerWhere("prometheus valkey query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == reason
 		})
 		return
 	}
+	seen := map[string]bool{}
 	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || s.Value <= 0 {
 			continue
@@ -313,20 +319,24 @@ func (c *dsWedgeGuardCheck) recordValkeyResult(
 		ns := cmp.Or(s.Namespace(), "default")
 		target := cmp.Or(s.Label("cluster", "service"), s.Pod(), "valkey")
 		key := "valkey/" + ns + "/" + target + "/" + reason
-		rep.Emit(dsWedgeGauge, key,
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		sc.Emit(key,
 			[]string{"valkey", ns, target, reason},
 			fmt.Sprintf("Valkey/Redis %s/%s %s (%.0f)", ns, target, reason, s.Value))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, k8sevents.WarningEvent{
-			Namespace: ns,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Namespace",
-				Name:       ns,
-			},
-			Reason:            dsWedgeEventValkeyWedged,
-			Note:              fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
-			ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
-			Now:               now,
-		})
+		if sc.Events != nil {
+			sc.Events.Emit(ctx, "dswedge.valkey."+ns+"."+target+"."+reason, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       ns,
+				},
+				Reason: dsWedgeEventValkeyWedged,
+				Note:   fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
+			})
+		}
 	}
 }

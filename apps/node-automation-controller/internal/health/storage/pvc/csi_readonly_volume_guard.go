@@ -261,8 +261,16 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 	}
 
 	policy := heal.ResolvePolicy(ctx, sc.Deps.Policy)
+	corr, _ := sc.Deps.FleetFaultCorrelator(ctx)
 
 	halted, haltReason, haltTargetKind, haltTargetName, haltSummary := checkCSIReadonlyBlastRadius(roNodes, roPVCsByNode)
+	if !halted && corr.SharedStorageFault {
+		halted = true
+		haltReason = "correlated_shared_storage_fault"
+		haltTargetKind = "Cluster"
+		haltTargetName = "storage-csi"
+		haltSummary = corr.StorageEvidence
+	}
 	if halted {
 		sc.Log.Info("HALT: correlated read-only CSI volumes — aborting all evictions",
 			"reason", haltReason, "roNodes", len(roNodes), "summary", haltSummary)
@@ -294,11 +302,28 @@ func (c *csiReadonlyVolumeCheck) run(ctx context.Context, sc *probefw.SweepConte
 		return sc.Finish()
 	}
 
+	var nodeByName map[string]*corev1.Node
+	if len(corr.ZoneFaults) > 0 {
+		if nodes, nerr := sc.Deps.AllNodes(ctx); nerr == nil {
+			nodeByName = make(map[string]*corev1.Node, len(nodes))
+			for i := range nodes {
+				nodeByName[nodes[i].Name] = &nodes[i]
+			}
+		}
+	}
+
 	readyByOwner := probefw.ReadyByOwner(pods)
 	evictedCount := 0
 	for _, cand := range candidates {
 		if evictedCount >= csiReadonlyMaxEvictPerSweep {
 			break
+		}
+		if n := nodeByName[cand.node]; n != nil {
+			if zone, zf := corr.NodeInFaultedZone(n); zf {
+				sc.Log.Info("VETO: ZoneFault freezes csi-readonly eviction in faulted zone",
+					"pod", cand.pod.Namespace+"/"+cand.pod.Name, "node", cand.node, "zone", zone)
+				continue
+			}
 		}
 		pod := cand.pod
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||

@@ -124,10 +124,10 @@ func TestPVCLifecyclePendingDeadlockClassificationAndRecovery(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(scFast, scWFFC, pvcMissingSC, pvcFailProv, pvcWFFC, pvcTimeout, pvcFresh, pvcTerm, evFail, podWFFC)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatal("expected failure for deadlocked pending PVCs")
 	}
@@ -155,7 +155,7 @@ func TestPVCLifecyclePendingDeadlockClassificationAndRecovery(t *testing.T) {
 		u.Status.Phase = corev1.ClaimBound
 		_, _ = cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 	}
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range [][2]string{
@@ -222,10 +222,10 @@ func TestPVCLifecyclePodFSGroupStall(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(boundPVC, stalledPod, freshPod, optOutPod, mountErrPod, mountEv)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatal("expected failure for pod-stalled")
 	}
@@ -244,7 +244,7 @@ func TestPVCLifecyclePodFSGroupStall(t *testing.T) {
 	u.Status.ContainerStatuses = nil
 	_, _ = cs.CoreV1().Pods("data").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	if _, ok := podFSGroupStallSeries(t, "data", "pod-stalled"); ok {
@@ -285,10 +285,10 @@ func TestPVCLifecycleReleasedPVAnd403_DoesNotListVolumeSnapshots(t *testing.T) {
 	cs := fake.NewSimpleClientset(pvStale, pvYoung, pvTerminating)
 	dyn := probetest.OpDyn()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatal("expected failure for stale released PV")
 	}
@@ -311,7 +311,7 @@ func TestPVCLifecycleReleasedPVAnd403_DoesNotListVolumeSnapshots(t *testing.T) {
 	cs.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "", errors.New("forbidden"))
 	})
-	res403 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res403 := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res403.Pass || res403.Infra != nil || res403.Why == "" {
 		t.Fatalf("403 sweep with held pv-stale must FAIL with Why and nil Infra, got %+v", res403)
 	}
@@ -381,10 +381,10 @@ func TestPVCLifecycleReleasedPVUsesLastPhaseTransitionTime(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(pvJustReleased, pvStaleTransition, pvNilTransition, pvZeroTransition)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, now)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failure with nil Infra for stale Released PVs, got %+v", res)
 	}
@@ -405,7 +405,7 @@ func TestPVCLifecycleReleasedPVUsesLastPhaseTransitionTime(t *testing.T) {
 	_ = cs.CoreV1().PersistentVolumes().Delete(t.Context(), "pv-stale-transition", metav1.DeleteOptions{})
 	_ = cs.CoreV1().PersistentVolumes().Delete(t.Context(), "pv-nil-transition", metav1.DeleteOptions{})
 	_ = cs.CoreV1().PersistentVolumes().Delete(t.Context(), "pv-zero-transition", metav1.DeleteOptions{})
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("sweep with only pv-just-released must pass with nil Infra, got %+v", res)
 	}
 	for _, pvName := range []string{"pv-just-released", "pv-stale-transition", "pv-nil-transition", "pv-zero-transition"} {
@@ -421,8 +421,8 @@ func TestPVCLifecycleSkipsPodListOnEmptyCluster(t *testing.T) {
 		return true, nil, errors.New("pods must not be listed when no Pending/Bound PVC exists")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("empty cluster must pass without touching pods: %+v", res)
 	}
@@ -513,13 +513,13 @@ func TestPVCLifecycleImmediateSCNotMisclassifiedAsWaitForFirstConsumer(t *testin
 	}
 	cs := fake.NewSimpleClientset(scImm, pvcImm, pod, evSched)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 	probetest.FreezeNow(p, now)
 	t.Cleanup(func() {
 		pvcPendingDeadlockGauge.DeleteLabelValues("apps", "pvc-imm", pvcDeadlockPendingTimeout)
 		pvcPendingDeadlockGauge.DeleteLabelValues("apps", "pvc-imm", pvcDeadlockWaitForFirstConsumer)
 	})
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatalf("expected pending PVC failure, got %+v", res)
 	}
@@ -548,20 +548,19 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 			return true, nil, errors.New("apiserver timeout")
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-		chk := chkPPvcLifecycleGuardCheck
+		chk := &pvcLifecycleGuardCheck{Deps: p, csiTaintEnabled: true}
 		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 		// Patch error consumes the 1 budget grant AND the 1 TargetBreaker slot (no refund on err!=nil).
 		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now, "w1")
-		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); proceed {
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "probe", now); proceed {
 			t.Fatal("API error on TaintNode must NOT refund budget grant")
 		}
 
 		// Re-arm budget and verify TargetBreaker opens for w1 and refunds the unused budget grant.
 		heal.ConfigureBudget(1, time.Hour)
 		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now.Add(time.Minute), "w1")
-		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now.Add(time.Minute)); !proceed {
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "probe", now.Add(time.Minute)); !proceed {
 			t.Fatal("TargetBreaker denial must refund the unused budget grant")
 		}
 	})
@@ -584,8 +583,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 			return false, nil, nil
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-		chk := chkPPvcLifecycleGuardCheck
+		chk := &pvcLifecycleGuardCheck{Deps: p, csiTaintEnabled: true}
 		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
@@ -593,7 +591,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 			t.Fatal("409 Conflict must return false")
 		}
 		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); !proceed {
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "probe", now); !proceed {
 			t.Fatal("409 Conflict on TaintNode must refund budget grant")
 		}
 
@@ -617,7 +615,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 			return false, nil, nil
 		})
 		pAudit := probetest.NewDeps(csAudit, probetest.OpDyn())
-		chkAudit := NewPVCLifecycleGuardCheck(pAudit).(*pvcLifecycleGuardCheck)
+		chkAudit := &pvcLifecycleGuardCheck{Deps: pAudit, csiTaintEnabled: true}
 		sctxAudit := probetest.SweepCtx(t.Context(), chkAudit.Deps)
 		if chkAudit.maybeTaintCSIPressureNode(sctxAudit, logr.Discard(), now, "w-audit") {
 			t.Fatal("self-heal=audit must not report tainted")
@@ -625,7 +623,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 		if patchCalls != 0 {
 			t.Fatalf("expected 0 node patches under self-heal=audit, got %d", patchCalls)
 		}
-		if proceed, _ := heal.Gate(sctxAudit, logr.Discard(), nil, csAudit, chkAudit.Dyn, "probe-audit", now); !proceed {
+		if proceed, _ := heal.Gate(sctxAudit, logr.Discard(), nil, csAudit, chkAudit.Deps.Dyn, "probe-audit", now); !proceed {
 			t.Fatal("dry-run suppression must refund budget grant")
 		}
 	})
@@ -649,8 +647,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(heldNode, pod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-		chk := chkPPvcLifecycleGuardCheck
+		chk := &pvcLifecycleGuardCheck{Deps: p, rwoHealEnabled: true}
 		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 		// L1 hold active -> heal.DeletePod defers cleanly without deleting and refunds budget grant.
@@ -658,7 +655,7 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "old-pod", metav1.GetOptions{}); err != nil {
 			t.Fatalf("L1-held pod should not be deleted, err=%v", err)
 		}
-		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); !proceed {
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "probe", now); !proceed {
 			t.Fatal("L1-hold deferral must refund budget grant")
 		}
 
@@ -759,7 +756,7 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(sts, stsEmptyVCT, pvcLive, pvcScaledDown, pvcAbsent, pvcStandalone1, pvcStandalone2, pvcEmptyVCT, pvcMounted, podMounted)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 		chk := chkPPvcLifecycleGuardCheck
 		// First sweep arms 7d ledger without failing.
 		probetest.FreezeNow(p, base)
@@ -810,7 +807,7 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(pvcAnnotated, pvcUnannotated)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 		chk := chkPPvcLifecycleGuardCheck
 		probetest.FreezeNow(p, base)
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -881,7 +878,7 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(stsOrd, pvcOrd, stsDown, pvcDown, pvcYoung)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 		probetest.FreezeNow(p, base)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		// Replace pvcYoung with a new UID at +1d; old UID key must not unlock immediate GC.
@@ -900,26 +897,31 @@ func TestPVCLifecycleHealsCooldownSetsPruneExpired(t *testing.T) {
 	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	st := &pvcLifecycleGuardCheck{Deps: p}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNamePVCLifecycleGuard,
+		WhyPrefix: "pvc lifecycle guard: ",
+		Run:       st.run,
+	})
 
-	chk.rwoHeals.Stamp("stale-rwo", base.Add(-2*rwoDeadlockHealCooldown))
-	chk.csiHeals.Stamp("stale-csi", base.Add(-2*csiTaintCooldown))
-	chk.orphanSTSHeals.Stamp("stale-orphan", base.Add(-2*orphanSTSPVCCooldown))
-	chk.orphanSTSHeals.Stamp("fresh-orphan", base.Add(-10*time.Minute))
+	st.rwoHeals.Stamp("stale-rwo", base.Add(-2*rwoDeadlockHealCooldown))
+	st.csiHeals.Stamp("stale-csi", base.Add(-2*csiTaintCooldown))
+	st.orphanSTSHeals.Stamp("stale-orphan", base.Add(-2*orphanSTSPVCCooldown))
+	st.orphanSTSHeals.Stamp("fresh-orphan", base.Add(-10*time.Minute))
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	if chk.rwoHeals.CooledDown("stale-rwo", rwoDeadlockHealCooldown, base) {
+	if st.rwoHeals.CooledDown("stale-rwo", rwoDeadlockHealCooldown, base) {
 		t.Fatal("stale rwoHeals entry should have been pruned")
 	}
-	if chk.csiHeals.CooledDown("stale-csi", csiTaintCooldown, base) {
+	if st.csiHeals.CooledDown("stale-csi", csiTaintCooldown, base) {
 		t.Fatal("stale csiHeals entry should have been pruned")
 	}
-	if chk.orphanSTSHeals.CooledDown("stale-orphan", orphanSTSPVCCooldown, base) {
+	if st.orphanSTSHeals.CooledDown("stale-orphan", orphanSTSPVCCooldown, base) {
 		t.Fatal("stale orphanSTSHeals entry should have been pruned")
 	}
-	if !chk.orphanSTSHeals.CooledDown("fresh-orphan", orphanSTSPVCCooldown, base) {
+	if !st.orphanSTSHeals.CooledDown("fresh-orphan", orphanSTSPVCCooldown, base) {
 		t.Fatal("fresh orphanSTSHeals entry should be retained")
 	}
 }
@@ -950,7 +952,7 @@ func TestScanOrphanSTSPVCsPagedAndMemoizedPerNamespace(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(pvc1, pvc2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)

@@ -271,8 +271,20 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 		}
 	}
 
-	// Blast-radius halt guard: >=2 nodes OR >=50% nodes sharing the same export/fstype.
+	corr, _ := sc.Deps.FleetFaultCorrelator(ctx)
+	nodeByName := make(map[string]*corev1.Node, len(nodes))
+	for i := range nodes {
+		nodeByName[nodes[i].Name] = &nodes[i]
+	}
+
+	// Blast-radius halt guard: >=2 nodes OR >=50% nodes sharing the same export/fstype,
+	// OR FleetFaultCorrelator SharedStorageFault.
 	halted, haltReason, haltSummary := checkStaleMountBlastRadius(staleNodes, exportStaleNodes, exportAllNodes)
+	if !halted && corr.SharedStorageFault {
+		halted = true
+		haltReason = "correlated_shared_storage_fault"
+		haltSummary = corr.StorageEvidence
+	}
 	if halted {
 		sc.Report.Find(haltSummary)
 		sc.Log.Info("HALT: correlated network stale mounts — freezing all evictions",
@@ -314,6 +326,13 @@ func (c *staleMountEvictCheck) run(ctx context.Context, sc *probefw.SweepContext
 			break
 		}
 		pod := cand.pod
+		if n := nodeByName[cand.node]; n != nil {
+			if zone, zf := corr.NodeInFaultedZone(n); zf {
+				sc.Log.Info("VETO: ZoneFault freezes stale-mount eviction in faulted zone",
+					"pod", pod.Namespace+"/"+pod.Name, "node", cand.node, "zone", zone)
+				continue
+			}
+		}
 		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
 			probefw.IsK0smotronHostedCPNamespace(pod.Namespace) {
 			continue

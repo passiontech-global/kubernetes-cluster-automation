@@ -268,6 +268,12 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 			"hr", key, "secret", live.Namespace+"/"+live.Name, "wantUID", pending.UID, "liveUID", live.UID)
 		return false, nil
 	}
+	if live.DeletionTimestamp != nil {
+		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
+		log.Info("skip: pending release secret already terminating",
+			"hr", key, "secret", live.Namespace+"/"+live.Name)
+		return false, nil
+	}
 	if st := live.Labels["status"]; !strings.HasPrefix(st, "pending-") {
 		heal.ResolvePolicy(ctx, nil).RefundGrant(nowT)
 		log.Info("skip: pending release secret no longer pending — refusing delete",
@@ -280,11 +286,15 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		delOpts.Preconditions.ResourceVersion = &rv
 	}
 
+	targetObj := metav1.Object(live)
+	if heal.ObjectSelfHealMode(ctx, hr) != "" {
+		targetObj = hr
+	}
 	log.Info("ACTION: delete stuck pending release secret",
 		"hr", key, "secret", live.Name, "status", live.Labels["status"], "rev", pendingRev)
 	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
 		CS:            u.cs,
-		Obj:           live,
+		Obj:           targetObj,
 		Action:        "delete-pending-helm-secret",
 		Now:           nowT,
 		BudgetGranted: true,

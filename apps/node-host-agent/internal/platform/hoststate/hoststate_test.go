@@ -948,6 +948,53 @@ func TestPruneExpiredBudgetsReChecksUnderLock(t *testing.T) {
 	wg.Wait()
 }
 
+func TestLatchMetaRAMFallbackShadowsStaleDiskAndClearsOnDiskWriteOrExit(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	name := "node-overloaded"
+	s.Enter(name, "")
+	s.SetLatchMeta(name, "wchan_class=kernel_other")
+	if got := s.LatchMeta(name); got != "wchan_class=kernel_other" {
+		t.Fatalf("initial LatchMeta = %q, want wchan_class=kernel_other", got)
+	}
+
+	// Simulate an ENOSPC/EROFS RAM fallback update while stale disk metadata
+	// still exists at MetaPath(name).
+	metaKey := filepath.Clean(s.MetaPath(name))
+	s.shared.ramMu.Lock()
+	if s.shared.ramMeta == nil {
+		s.shared.ramMeta = map[string]string{}
+	}
+	s.shared.ramMeta[metaKey] = "wchan_class=remote_storage"
+	s.shared.ramMu.Unlock()
+
+	if got := s.LatchMeta(name); got != "wchan_class=remote_storage" {
+		t.Fatalf("RAM fallback LatchMeta = %q, want wchan_class=remote_storage (must shadow stale disk)", got)
+	}
+
+	// A subsequent successful disk write clears the RAM fallback entry.
+	s.SetLatchMeta(name, "wchan_class=memory_reclaim")
+	s.shared.ramMu.RLock()
+	_, stillInRAM := s.shared.ramMeta[metaKey]
+	s.shared.ramMu.RUnlock()
+	if stillInRAM {
+		t.Fatal("expected ramMeta entry cleared after successful disk SetLatchMeta")
+	}
+	if got := s.LatchMeta(name); got != "wchan_class=memory_reclaim" {
+		t.Fatalf("post-disk-write LatchMeta = %q, want wchan_class=memory_reclaim", got)
+	}
+
+	// Exit clears both disk metadata and any RAM fallback entry.
+	s.shared.ramMu.Lock()
+	s.shared.ramMeta[metaKey] = "wchan_class=stale_ram"
+	s.shared.ramMu.Unlock()
+	if !s.Exit(name, nil) {
+		t.Fatal("expected Exit to succeed")
+	}
+	if got := s.LatchMeta(name); got != "" {
+		t.Fatalf("post-Exit LatchMeta = %q, want empty", got)
+	}
+}
+
 func TestStoreNilAndZeroSharedGuards(t *testing.T) {
 	for _, s := range []*Store{nil, {Dir: t.TempDir()}} {
 		_ = s.Path("x")

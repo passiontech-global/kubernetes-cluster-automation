@@ -22,10 +22,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -67,11 +64,32 @@ type svcCIDRCheck struct {
 	warnPct       int
 	critPct       int
 
-	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
-// NewServiceCIDRExhaustionGuardCheck constructs the service-cidr-exhaustion-guard check.
+func loadSvcCIDRThresholds() (int, int) {
+	warnPct := envx.GetenvIntMin("NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT", svcCIDRDefaultWarnPct, 1)
+	if warnPct > 100 {
+		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT > 100, clamping to 100",
+			"key", "NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT", "value", warnPct)
+		warnPct = 100
+	}
+	critPct := envx.GetenvIntMin("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT", svcCIDRDefaultCritPct, 1)
+	if critPct > 100 {
+		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT > 100, clamping to 100",
+			"key", "NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT", "value", critPct)
+		critPct = 100
+	}
+	if critPct < warnPct {
+		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT < WARN_PCT, clamping crit to warn",
+			"warn", warnPct, "crit", critPct)
+		critPct = warnPct
+	}
+	return warnPct, critPct
+}
+
+// NewServiceCIDRExhaustionGuardCheck constructs the service-cidr-exhaustion-guard
+// check backed by probefw.NewManagedCheck.
 func NewServiceCIDRExhaustionGuardCheck(d *probefw.Deps) probefw.Check {
 	fallbackRaw := envx.Getenv("NODE_AUTOMATION_SERVICE_CLUSTER_CIDRS", "")
 	var fallback []string
@@ -95,25 +113,9 @@ func NewServiceCIDRExhaustionGuardCheck(d *probefw.Deps) probefw.Check {
 		npRangeRaw = fmt.Sprintf("%d-%d", npMin, npMax)
 	}
 
-	warnPct := envx.GetenvIntMin("NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT", svcCIDRDefaultWarnPct, 1)
-	if warnPct > 100 {
-		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT > 100, clamping to 100",
-			"key", "NODE_AUTOMATION_SERVICE_CIDR_WARN_PCT", "value", warnPct)
-		warnPct = 100
-	}
-	critPct := envx.GetenvIntMin("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT", svcCIDRDefaultCritPct, 1)
-	if critPct > 100 {
-		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT > 100, clamping to 100",
-			"key", "NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT", "value", critPct)
-		critPct = 100
-	}
-	if critPct < warnPct {
-		envx.Warnf("NODE_AUTOMATION_SERVICE_CIDR_CRIT_PCT < WARN_PCT, clamping crit to warn",
-			"warn", warnPct, "crit", critPct)
-		critPct = warnPct
-	}
+	warnPct, critPct := loadSvcCIDRThresholds()
 
-	return &svcCIDRCheck{
+	c := &svcCIDRCheck{
 		Deps:          d,
 		fallbackCIDRs: fallback,
 		nodePortMin:   npMin,
@@ -122,6 +124,12 @@ func NewServiceCIDRExhaustionGuardCheck(d *probefw.Deps) probefw.Check {
 		warnPct:       warnPct,
 		critPct:       critPct,
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameServiceCIDRExhaustionGuard,
+		Gauge:     svcCIDRExhaustionGauge,
+		WhyPrefix: "service pool exhaustion: ",
+		Run:       c.run,
+	})
 }
 
 type svcCIDRPool struct {
@@ -133,29 +141,27 @@ type svcCIDRPool struct {
 	nsCounts  map[string]int
 }
 
-func (c *svcCIDRCheck) Run(ctx context.Context) probefw.Result {
+func (c *svcCIDRCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, svcCIDREventCooldown)
 
-	var rep probefw.SweepReport
-
 	prefixes, discoverErr := c.svcCIDRDiscoverPrefixes(ctx, log)
 	if discoverErr != nil {
-		rep.InfraErr(discoverErr)
-		rep.CarryLedgerWhere(&c.emitted, "servicecidr list error", func(k string, _ []string) bool {
+		sc.Report.InfraErr(discoverErr)
+		sc.CarryLedgerWhere("servicecidr list error", func(k string, _ []string) bool {
 			return strings.HasPrefix(k, "cluster_ip/")
 		})
 	}
 
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "service list error")
+		sc.CarryLedger("service list error")
 		if !apierrors.IsForbidden(err) {
-			rep.InfraErr(fmt.Errorf("list services: %w", err))
+			sc.Report.InfraErr(fmt.Errorf("list services: %w", err))
 		}
-		return rep.Result(&c.emitted, svcCIDRExhaustionGauge.DeleteLabelValues,
-			"service pool exhaustion: ", ", ")
+		return sc.Finish()
 	}
 
 	pools := make([]*svcCIDRPool, 0, len(prefixes))
@@ -212,7 +218,7 @@ func (c *svcCIDRCheck) Run(ctx context.Context) probefw.Result {
 		key := "cluster_ip/" + pool.label + "/" + severity
 		detail := fmt.Sprintf("cluster_ip %s %.1f%% (%d/%d) [%s] top=%s",
 			pool.label, pct, used, pool.capacity, severity, topNS)
-		rep.Emit(svcCIDRExhaustionGauge, key, []string{"cluster_ip", pool.label, severity}, detail)
+		sc.Emit(key, []string{"cluster_ip", pool.label, severity}, detail)
 		c.svcCIDREmitWarning(ctx, log, now, "cluster_ip", pool.label, severity, pct, used, pool.capacity, topNS)
 	}
 
@@ -226,13 +232,12 @@ func (c *svcCIDRCheck) Run(ctx context.Context) probefw.Result {
 			key := "nodeport/" + c.nodePortLabel + "/" + severity
 			detail := fmt.Sprintf("nodeport %s %.1f%% (%d/%d) [%s] top=%s",
 				c.nodePortLabel, pct, usedNP, nodePortCap, severity, topNS)
-			rep.Emit(svcCIDRExhaustionGauge, key, []string{"nodeport", c.nodePortLabel, severity}, detail)
+			sc.Emit(key, []string{"nodeport", c.nodePortLabel, severity}, detail)
 			c.svcCIDREmitWarning(ctx, log, now, "nodeport", c.nodePortLabel, severity, pct, usedNP, nodePortCap, topNS)
 		}
 	}
 
-	return rep.Result(&c.emitted, svcCIDRExhaustionGauge.DeleteLabelValues,
-		"service pool exhaustion: ", ", ")
+	return sc.Finish()
 }
 
 func (c *svcCIDRCheck) svcCIDRDiscoverPrefixes(ctx context.Context, log logr.Logger) ([]netip.Prefix, error) {
@@ -240,12 +245,7 @@ func (c *svcCIDRCheck) svcCIDRDiscoverPrefixes(ctx context.Context, log logr.Log
 	var listErr error
 
 	if c.CS != nil {
-		items, err := kube.ListAll(ctx,
-			metav1.ListOptions{
-				Limit:           kube.DefaultListPageSize,
-				ResourceVersion: "0",
-			},
-			svcCIDRPageFunc(c.CS))
+		items, err := c.AllServiceCIDRs(ctx)
 		switch {
 		case err == nil:
 			for i := range items {
@@ -283,16 +283,6 @@ func (c *svcCIDRCheck) svcCIDRDiscoverPrefixes(ctx context.Context, log logr.Log
 		return out[i].String() < out[j].String()
 	})
 	return out, listErr
-}
-
-func svcCIDRPageFunc(cs kubernetes.Interface) kube.PageFunc[networkingv1.ServiceCIDR] {
-	return func(ctx context.Context, o metav1.ListOptions) ([]networkingv1.ServiceCIDR, string, error) {
-		page, err := cs.NetworkingV1().ServiceCIDRs().List(ctx, o)
-		if err != nil {
-			return nil, "", err
-		}
-		return page.Items, page.GetContinue(), nil
-	}
 }
 
 // svcCIDRUsableCapacity computes usable host addresses for pfx without int64 overflow.
@@ -434,7 +424,7 @@ func (c *svcCIDRCheck) svcCIDREmitWarning(
 		poolType, poolLabel, pct, used, capacity, severity, topNS)
 
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcCIDREventCooldown, now, k8sevents.WarningEvent{
-		Namespace: "kube-system",
+		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Namespace",

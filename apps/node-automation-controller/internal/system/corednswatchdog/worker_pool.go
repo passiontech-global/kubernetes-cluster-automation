@@ -21,7 +21,7 @@ import (
 // finish. Each index runs exactly once; visit must only touch its own
 // index (results slots) plus goroutine-safe seams — shared state
 // (streak ledgers, maps) stays in the caller's sequential pass.
-func boundedForEach(n []string, visit func(i int)) {
+func boundedForEach(ctx context.Context, n []string, visit func(i int)) {
 	if len(n) == 0 {
 		return
 	}
@@ -29,7 +29,7 @@ func boundedForEach(n []string, visit func(i int)) {
 	for i := range indices {
 		indices[i] = i
 	}
-	outcomes := poolx.RunBounded(context.Background(), probePoolSize, indices, func(_ context.Context, idx int) error {
+	outcomes := poolx.RunBounded(ctx, probePoolSize, indices, func(_ context.Context, idx int) error {
 		visit(idx)
 		return nil
 	})

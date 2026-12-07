@@ -16,6 +16,7 @@ import (
 	"github.com/go-logr/logr"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -74,7 +75,7 @@ func TestPerconaDegradedQuorumPersists(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -99,7 +100,7 @@ func TestPerconaFullSizePasses(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
@@ -116,7 +117,7 @@ func TestPerconaSmallClusterSkipsDegraded(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn(
 		pxcCluster("db", "pxc-two", 1, 2)))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
@@ -177,7 +178,7 @@ func TestPerconaPatroniLeaderLock(t *testing.T) {
 	// No <cr>-leader Endpoints — the endpoints DCS surface is absent
 	// (vacant-by-default), the Lease's empty holder is the evidence.
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
@@ -203,7 +204,7 @@ func TestPerconaPatroniBothSurfacesAbsentNoLock(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset(pgMember("db", "pg-main-0", "pg-main"))
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(perconaPatroniLockMinAge+time.Minute))
@@ -235,7 +236,7 @@ func TestPerconaPatroniHeldLeasePasses(t *testing.T) {
 func TestPerconaPatroniNoPodsNoLock(t *testing.T) {
 	cs := fake.NewSimpleClientset() // no pods, no lease objects
 	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	chk := NewPerconaQuorumCheck(p)
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
@@ -406,5 +407,47 @@ func TestPerconaPresenceGateSkipsPromQL(t *testing.T) {
 	}
 	if promHits.Load() != 0 {
 		t.Fatalf("expected 0 wsrep PromQL queries when Percona absent, got %d", promHits.Load())
+	}
+}
+
+func TestPatroniLeaderPrefersEndpointSlicesOverEndpoints(t *testing.T) {
+	cr := testutil.Unstructured(
+		k8smeta.GVRPerconaPGCluster.GroupVersion().WithKind("PerconaPGCluster"),
+		"db", "pg-main",
+		map[string]any{
+			"spec": map[string]any{
+				"proxy": map[string]any{"pgBouncer": map[string]any{"size": int64(2)}},
+			},
+		},
+	)
+	leaderLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg-main-leader"},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr.To("pg-main-0")},
+	}
+	esReady := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "db", Name: "pg-main-pgbouncer-1",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "pg-main-pgbouncer"},
+		},
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.9"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	cs := fake.NewSimpleClientset(leaderLease, esReady)
+	var epGets atomic.Int32
+	cs.Fake.PrependReactor("get", "endpoints", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if ga, ok := a.(ktesting.GetAction); ok && ga.GetName() == "pg-main-pgbouncer" {
+			epGets.Add(1)
+		}
+		return false, nil, nil
+	})
+	c := &perconaQuorumCheck{Deps: &probefw.Deps{CS: cs}}
+	vacant, inconclusive := c.patroniLeaderVacant(t.Context(), logr.Discard(), &probefw.SweepReport{}, cr)
+	if vacant || inconclusive {
+		t.Fatalf("patroniLeaderVacant=(%v,%v), want (false,false) from Ready EndpointSlice", vacant, inconclusive)
+	}
+	if epGets.Load() != 0 {
+		t.Fatalf("expected 0 live pgbouncer Endpoints.Get calls when EndpointSlice exists, got %d", epGets.Load())
 	}
 }

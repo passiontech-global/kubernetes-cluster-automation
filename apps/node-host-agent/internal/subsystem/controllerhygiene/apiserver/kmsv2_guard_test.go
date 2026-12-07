@@ -442,6 +442,53 @@ spec:
 	})
 }
 
+// H-07: when KMSv2 is not configured locally, transient/auth HTTP codes
+// (401/403/429/503/504) or generic 500s without "kms-provider-" must NEVER
+// set configured=true, latch StateKMSv2Unhealthy, or restart k0scontroller.
+// A 500 body explicitly mentioning "kms-provider-" IS evidence and latches.
+func TestKMSv2GuardH07AbsentKMSIgnoresTransientNon2xx(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		wantLatched bool
+	}{
+		{"401_unauthorized", http.StatusUnauthorized, "Unauthorized", false},
+		{"403_forbidden", http.StatusForbidden, "Forbidden", false},
+		{"429_apf_throttled", http.StatusTooManyRequests, "Too Many Requests", false},
+		{"503_starting", http.StatusServiceUnavailable, "apiserver not ready", false},
+		{"504_timeout", http.StatusGatewayTimeout, "gateway timeout", false},
+		{"500_generic_without_kms_marker", http.StatusInternalServerError, "internal error", false},
+		{"500_explicit_kms_provider", http.StatusInternalServerError, "[-]kms-provider-0 failed: reason withheld", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			e.H.Cfg.K0sRunDir = t.TempDir() // no kms.sock, no enc config
+			setupKMSHTTP(t, e, 2, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/healthz/kms-provider-0" {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			})
+			for range 4 {
+				runKMSCheck(e)
+			}
+			latched := e.H.State.Exists(cdeps.StateKMSv2Unhealthy)
+			if latched != tc.wantLatched {
+				t.Fatalf("latched=%v want %v (logs:\n%s)", latched, tc.wantLatched, e.LogLines())
+			}
+			if !tc.wantLatched && len(e.Rst) != 0 {
+				t.Fatalf("unexpected restart on non-KMS cluster: %v", e.Rst)
+			}
+			if tc.wantLatched && len(e.Rst) != 1 {
+				t.Fatalf("expected restart for explicit kms-provider- 500, restarts=%v", e.Rst)
+			}
+		})
+	}
+}
+
 func TestKMSv2GuardAdversarialTier5(t *testing.T) {
 	t.Run("oversized_configs_fail_bounded", func(t *testing.T) {
 		for _, target := range []string{"k0s_yaml", "encryption_provider_config"} {

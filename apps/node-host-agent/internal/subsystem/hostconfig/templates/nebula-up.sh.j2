@@ -66,9 +66,12 @@ if [ "$OVERLAY" = nebula ]; then
   # keep-list (node bi go khoi mesh / doi site / relay go khoi list).
   # Giu nguyen rules cho dst ngoai mesh.
   ip rule list pref 1500 | sed -n "s|.*to \([0-9./]*\).*lookup \([0-9]*\).*|\1 \2|p" | while read -r d t; do
+    case "$t" in
+      0|252|253|254|255) continue ;;
+    esac
     case " {{ interdc_targets | join(' ') }} {{ interdc_egress_relays | default([]) | join(' ') }} {{ interdc_marker_base }}.0/24 " in
       *" $d "*) [ "$t" = "$PUB" ] || ip rule del pref 1500 to "$d" lookup "$t" 2>/dev/null ;;
-      *) ip rule del pref 1500 to "$d" lookup "$t" 2>/dev/null ;;
+      *) [ "$t" != "$PUB" ] || ip rule del pref 1500 to "$d" lookup "$t" 2>/dev/null ;;
     esac
   done
   for d in {{ interdc_targets | join(' ') }} {{ interdc_marker_base }}.0/24; do

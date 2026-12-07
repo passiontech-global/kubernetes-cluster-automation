@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +17,8 @@ import (
 
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/s3v4"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/telegram"
@@ -202,17 +203,16 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 	dctx, cancel := context.WithTimeout(ctx, pgDumpTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(dctx, "pg_dump",
-		"-h", host, "-p", port, "-U", "postgres", "-d", "postgres",
-		"-Fc", "-Z", "6", "-f", dumpPath)
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"PGPASSWORD="+password,
 		"PGCONNECT_TIMEOUT=15",
 		"PGOPTIONS=-c lock_timeout=30s -c statement_timeout=15min",
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := hostexec.RunCombinedEnv(dctx, env,
+		"pg_dump", "-h", host, "-p", port, "-U", "postgres", "-d", "postgres",
+		"-Fc", "-Z", "6", "-f", dumpPath); err != nil {
 		_ = os.Remove(dumpPath)
-		return fmt.Errorf("pg_dump %s:%s: %w: %s", host, port, err, tailLines(string(out), 20))
+		return fmt.Errorf("pg_dump %s:%s: %w: %s", host, port, err, tailLines(out, 20))
 	}
 	info, err := os.Stat(dumpPath)
 	if err != nil || info.Size() <= 0 {
@@ -220,11 +220,10 @@ func defaultPGDump(ctx context.Context, host, port, password, dumpPath string) e
 		return fmt.Errorf("pg_dump %s:%s produced empty file", host, port)
 	}
 
-	vcmd := exec.CommandContext(dctx, "pg_restore", "-l", dumpPath)
-	tocBytes, err := vcmd.CombinedOutput()
-	if err != nil || len(tocBytes) == 0 {
+	tocOut, err := hostexec.RunCombined(dctx, "pg_restore", "-l", dumpPath)
+	if err != nil || len(tocOut) == 0 {
 		_ = os.Remove(dumpPath)
-		return fmt.Errorf("pg_restore -l %s:%s failed: %w: %s", host, port, err, tailLines(string(tocBytes), 20))
+		return fmt.Errorf("pg_restore -l %s:%s failed: %w: %s", host, port, err, tailLines(tocOut, 20))
 	}
 	return nil
 }
@@ -235,27 +234,6 @@ func tailLines(s string, maxLines int) string {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return strings.Join(lines, " ")
-}
-
-func splitHostPortDefault(hp, defPort string) (string, string) {
-	if i := strings.LastIndex(hp, ":"); i > 0 {
-		return hp[:i], hp[i+1:]
-	}
-	return hp, defPort
-}
-
-func safeInt64(s string, def int64) int64 {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return def
-	}
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return v
-	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return int64(f)
-	}
-	return def
 }
 
 // Run executes one kine-backup cycle and upserts the status ConfigMap.
@@ -277,8 +255,8 @@ func Run(ctx context.Context, cfg Config) error {
 	var priorLastSuccess, priorRetained int64
 	if cs != nil {
 		if cm, err := kubeutil.GetConfigMap(ctx, cs, cfg.Namespace, cfg.StatusConfigMap); err == nil && cm != nil {
-			priorLastSuccess = max(0, safeInt64(cm.Data["last_success_ts"], 0))
-			priorRetained = max(0, safeInt64(cm.Data["retained_count"], 0))
+			priorLastSuccess = max(0, kubeutil.SafeInt64(cm.Data["last_success_ts"], 0))
+			priorRetained = max(0, kubeutil.SafeInt64(cm.Data["retained_count"], 0))
 		}
 	}
 
@@ -425,7 +403,7 @@ func Run(ctx context.Context, cfg Config) error {
 				} else {
 					var lastErr error
 					for _, hp := range cfg.DBHosts {
-						h, p := splitHostPortDefault(hp, "5432")
+						h, p := hostctx.SplitHostPortDefault(hp, "5432")
 						_, _ = fmt.Fprintf(cfg.Out, "[pg-dump] dumping %s:%s ...\n", h, p)
 						if err := cfg.DumpFunc(ctx, h, p, pgPW, dumpPath); err == nil {
 							dumpOK = true
@@ -468,7 +446,9 @@ func Run(ctx context.Context, cfg Config) error {
 								runErr = err
 								note = err.Error()
 							} else {
-								_ = os.Remove(dumpPath)
+								if !cfg.UseExistingDump {
+									_ = os.Remove(dumpPath)
+								}
 								uploadPath = encPath
 								ext = ".dump.age"
 							}
@@ -479,7 +459,9 @@ func Run(ctx context.Context, cfg Config) error {
 						tsSlug := cfg.Now().UTC().Format("20060102T150405Z")
 						objectKey = fmt.Sprintf("%skine-%s-%s%s", cfg.R2Prefix, cfg.ClusterName, tsSlug, ext)
 						uploadedSz, err := writer.PutFile(ctx, objectKey, uploadPath, "application/octet-stream")
-						_ = os.Remove(uploadPath)
+						if uploadPath != dumpPath || !cfg.UseExistingDump {
+							_ = os.Remove(uploadPath)
+						}
 						if err != nil {
 							runErr = err
 							note = err.Error()
@@ -523,42 +505,48 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.ClusterName, cfg.Mode, enabled, state, lastRunOK, sizeBytes, durationSeconds,
 		fallbackTriggered, pruneOK, retainedCount, prunedCount, note)
 
-	if cs != nil {
-		cmData := map[string]string{
-			"cluster":            cfg.ClusterName,
-			"mode":               cfg.Mode,
-			"state":              state,
-			"enabled":            strconv.Itoa(enabled),
-			"last_success_ts":    strconv.FormatInt(lastSuccessTS, 10),
-			"last_run_ts":        strconv.FormatInt(endTS, 10),
-			"last_run_ok":        strconv.Itoa(lastRunOK),
-			"size_bytes":         strconv.FormatInt(sizeBytes, 10),
-			"duration_seconds":   strconv.FormatInt(durationSeconds, 10),
-			"fallback_triggered": strconv.Itoa(fallbackTriggered),
-			"prune_ok":           strconv.Itoa(pruneOK),
-			"retained_count":     strconv.Itoa(retainedCount),
-			"pruned_count":       strconv.Itoa(prunedCount),
-			"object_key":         objectKey,
-			"note":               note,
-			"updated":            strconv.FormatInt(endTS, 10),
+	if cs != nil || state == "failed" || fallbackTriggered == 1 || pruneOK == 0 {
+		rctx, rcancel := hostctx.ReportCtx(ctx, 15*time.Second)
+		defer rcancel()
+		if cs != nil {
+			cmData := map[string]string{
+				"cluster":            cfg.ClusterName,
+				"mode":               cfg.Mode,
+				"state":              state,
+				"enabled":            strconv.Itoa(enabled),
+				"last_success_ts":    strconv.FormatInt(lastSuccessTS, 10),
+				"last_run_ts":        strconv.FormatInt(endTS, 10),
+				"last_run_ok":        strconv.Itoa(lastRunOK),
+				"size_bytes":         strconv.FormatInt(sizeBytes, 10),
+				"duration_seconds":   strconv.FormatInt(durationSeconds, 10),
+				"fallback_triggered": strconv.Itoa(fallbackTriggered),
+				"prune_ok":           strconv.Itoa(pruneOK),
+				"retained_count":     strconv.Itoa(retainedCount),
+				"pruned_count":       strconv.Itoa(prunedCount),
+				"object_key":         objectKey,
+				"note":               note,
+				"updated":            strconv.FormatInt(endTS, 10),
+			}
+			if err := kubeutil.UpsertConfigMap(rctx, cs, cfg.Namespace, cfg.StatusConfigMap, commonLabels, nil, cmData); err != nil {
+				if runErr == nil {
+					runErr = fmt.Errorf("upsert status ConfigMap %s/%s: %w", cfg.Namespace, cfg.StatusConfigMap, err)
+				} else {
+					_, _ = fmt.Fprintf(cfg.ErrOut, "[backup] status ConfigMap upsert failed: %v\n", err)
+				}
+			}
+		} else if runErr == nil {
+			runErr = errors.New("kubernetes client unavailable for status ConfigMap upsert")
 		}
-		if err := kubeutil.UpsertConfigMap(ctx, cs, cfg.Namespace, cfg.StatusConfigMap, commonLabels, nil, cmData); err != nil {
-			if runErr == nil {
-				runErr = fmt.Errorf("upsert status ConfigMap %s/%s: %w", cfg.Namespace, cfg.StatusConfigMap, err)
-			} else {
-				_, _ = fmt.Fprintf(cfg.ErrOut, "[backup] status ConfigMap upsert failed: %v\n", err)
+
+		if state == "failed" || fallbackTriggered == 1 || pruneOK == 0 {
+			msg := formatTelegramMessage(cfg.ClusterName, cfg.Mode, state, fallbackTriggered, note, objectKey, pruneOK)
+			if terr := telegram.SendHTML(rctx, cfg.HTTPClient, cfg.TelegramAPIBase,
+				cfg.TelegramBotToken, cfg.TelegramChatID, cfg.TelegramThreadID, msg); terr != nil {
+				_, _ = fmt.Fprintf(cfg.ErrOut, "[backup] telegram notify skipped/failed: %v\n", terr)
 			}
 		}
 	} else if runErr == nil {
 		runErr = errors.New("kubernetes client unavailable for status ConfigMap upsert")
-	}
-
-	if state == "failed" || fallbackTriggered == 1 || pruneOK == 0 {
-		msg := formatTelegramMessage(cfg.ClusterName, cfg.Mode, state, fallbackTriggered, note, objectKey, pruneOK)
-		if terr := telegram.SendHTML(ctx, cfg.HTTPClient, cfg.TelegramAPIBase,
-			cfg.TelegramBotToken, cfg.TelegramChatID, cfg.TelegramThreadID, msg); terr != nil {
-			_, _ = fmt.Fprintf(cfg.ErrOut, "[backup] telegram notify skipped/failed: %v\n", terr)
-		}
 	}
 
 	return runErr
@@ -585,10 +573,7 @@ func formatTelegramMessage(cluster, mode, state string, fallbackTriggered int, n
 	if objKey != "" {
 		lines = append(lines, fmt.Sprintf("• <b>Object:</b> <code>%s</code>", esc(objKey)))
 	}
-	detail := note
-	if len(detail) > 500 {
-		detail = detail[:500]
-	}
+	detail := hostctx.TruncateRunes(note, 500)
 	lines = append(lines, "• <b>Detail:</b> "+esc(detail))
 	return strings.Join(lines, "\n")
 }

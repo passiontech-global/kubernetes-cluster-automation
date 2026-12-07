@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
@@ -31,7 +32,7 @@ func (s *Sweeper) Sweep(ctx context.Context) {
 	start := s.cfg.Clock.Now()
 	defer func() { s.duration.Set(s.cfg.Clock.Now().Sub(start).Seconds()) }()
 
-	fi, err := os.Stat(s.cfg.BaseDir)
+	baseDir, err := filepath.EvalSymlinks(s.cfg.BaseDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Error("ABORT: cannot stat base dir", "base", s.cfg.BaseDir, "error", err)
@@ -42,21 +43,38 @@ func (s *Sweeper) Sweep(ctx context.Context) {
 		s.cycles.WithLabelValues("ok").Inc()
 		return
 	}
+	if baseDir != "/" {
+		baseDir = strings.TrimRight(baseDir, "/")
+		if baseDir == "" {
+			baseDir = "/"
+		}
+	}
+	fi, err := os.Stat(baseDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Error("ABORT: cannot stat base dir", "base", baseDir, "error", err)
+			s.cycles.WithLabelValues("abort").Inc()
+			return
+		}
+		log.Info("skip cycle: base dir absent", "base", baseDir)
+		s.cycles.WithLabelValues("ok").Inc()
+		return
+	}
 	if !fi.IsDir() {
-		log.Info("skip cycle: base dir absent", "base", s.cfg.BaseDir)
+		log.Info("skip cycle: base dir absent", "base", baseDir)
 		s.cycles.WithLabelValues("ok").Inc()
 		return
 	}
 
-	uStart, err := s.cfg.statfsFn(s.cfg.BaseDir)
+	uStart, err := s.cfg.statfsFn(baseDir)
 	if err == nil {
 		log.Info("nodefs used before sweep", "gib", float64(uStart)/(1<<30))
 	} else {
 		log.Debug("nodefs statfs failed — before/after usage unavailable",
-			"base", s.cfg.BaseDir, "error", err)
+			"base", baseDir, "error", err)
 	}
 
-	dirs, pvByName, ok := s.loadCycleInputs(ctx, log)
+	dirs, pvByName, ok := s.loadCycleInputs(ctx, log, baseDir)
 	if !ok {
 		return
 	}
@@ -100,14 +118,14 @@ func (s *Sweeper) Sweep(ctx context.Context) {
 			return
 		}
 		ndir++
-		if s.sweepCandidate(ctx, log, d, pvByName, mounts, mountsErr, &ndel) {
+		if s.sweepCandidate(ctx, log, baseDir, d, pvByName, mounts, mountsErr, &ndel) {
 			break
 		}
 	}
 
 	s.dirsExamined.Set(float64(ndir))
 	s.cycles.WithLabelValues("ok").Inc()
-	uEnd, err := s.cfg.statfsFn(s.cfg.BaseDir)
+	uEnd, err := s.cfg.statfsFn(baseDir)
 	if err == nil {
 		log.Info("sweep done", "dirs", ndir, "deleted", ndel,
 			"nodefsGiB_before", float64(uStart)/(1<<30),
@@ -117,10 +135,10 @@ func (s *Sweeper) Sweep(ctx context.Context) {
 	log.Info("sweep done", "dirs", ndir, "deleted", ndel)
 }
 
-func (s *Sweeper) loadCycleInputs(ctx context.Context, log *slog.Logger) ([]os.DirEntry, map[string]*corev1.PersistentVolume, bool) {
+func (s *Sweeper) loadCycleInputs(ctx context.Context, log *slog.Logger, baseDir string) ([]os.DirEntry, map[string]*corev1.PersistentVolume, bool) {
 	// PV list once per cycle. An empty list while pvc-* dirs exist on
 	// disk is abnormal → ABORT the whole cycle (fail closed).
-	dirs, err := s.listPVDirs()
+	dirs, err := s.listPVDirsAt(baseDir)
 	if err != nil {
 		log.Error("ABORT: cannot list base dir", "error", err)
 		s.cycles.WithLabelValues("abort").Inc()
@@ -160,6 +178,7 @@ func (s *Sweeper) loadCycleInputs(ctx context.Context, log *slog.Logger) ([]os.D
 func (s *Sweeper) sweepCandidate(
 	ctx context.Context,
 	log *slog.Logger,
+	baseDir string,
 	d os.DirEntry,
 	pvByName map[string]*corev1.PersistentVolume,
 	mounts []string,
@@ -210,8 +229,8 @@ func (s *Sweeper) sweepCandidate(
 		*ndel++
 	}
 
-	dirPath := filepath.Join(s.cfg.BaseDir, name)
-	if !s.pvGoneAndUnmounted(ctx, log, name, dirPath, mounts, mountsErr) {
+	dirPath := filepath.Join(baseDir, name)
+	if !s.pvGoneAndUnmounted(ctx, log, baseDir, name, dirPath, mounts, mountsErr) {
 		return false
 	}
 	// The PV delete above may have just spent the last
@@ -222,16 +241,16 @@ func (s *Sweeper) sweepCandidate(
 		return true
 	}
 
-	u0, _ := s.cfg.statfsFn(s.cfg.BaseDir)
+	u0, _ := s.cfg.statfsFn(baseDir)
 	log.Info("DELETE: PV absent, dir older than min age",
 		"dir", dirPath, "pv", name)
-	if err := removeDirOneFilesystem(s.cfg.BaseDir, name); err != nil {
+	if err := removeDirOneFilesystem(baseDir, name); err != nil {
 		log.Error("rm dir failed", "dir", name, "error", err)
 		return false
 	}
 	*ndel++
 	s.dirsDeleted.Inc()
-	u1, err := s.cfg.statfsFn(s.cfg.BaseDir)
+	u1, err := s.cfg.statfsFn(baseDir)
 	if err == nil && u1 < u0 {
 		freed := u0 - u1
 		s.bytesFreed.Add(float64(freed))
@@ -339,6 +358,7 @@ func (s *Sweeper) releaseStalePV(
 	log.Info("PV Released+Delete, claimRef gone — deleting PV object",
 		"pv", name, "pvc", orDash(cns)+"/"+orDash(cname))
 	rv := livePV.ResourceVersion
+	alreadyDeleting := livePV.DeletionTimestamp != nil
 	if len(livePV.Finalizers) > 0 {
 		fpatch, _ := json.Marshal([]map[string]any{
 			{"op": "test", "path": "/metadata/uid",
@@ -358,9 +378,17 @@ func (s *Sweeper) releaseStalePV(
 			s.skips.WithLabelValues(skipPVPatchFailed).Inc()
 			return false
 		}
-		if patchedPV != nil && patchedPV.ResourceVersion != "" {
-			rv = patchedPV.ResourceVersion
+		if patchedPV != nil {
+			if patchedPV.ResourceVersion != "" {
+				rv = patchedPV.ResourceVersion
+			}
+			if patchedPV.DeletionTimestamp != nil {
+				alreadyDeleting = true
+			}
 		}
+	}
+	if alreadyDeleting {
+		return true
 	}
 	apiCtx, cancel = s.apiCtx(ctx)
 	// UID + ResourceVersion precondition: between the quorum GET
@@ -374,7 +402,7 @@ func (s *Sweeper) releaseStalePV(
 	err = s.cfg.Client.CoreV1().PersistentVolumes().
 		Delete(apiCtx, name, delOpts)
 	cancel()
-	if err != nil {
+	if err != nil && !apierrors.IsNotFound(err) {
 		log.Info("SKIP: delete pv failed", "dir", name, "error", err)
 		s.skips.WithLabelValues(skipPVDeleteFailed).Inc()
 		return false
@@ -392,7 +420,7 @@ func claimRefEqual(a, b *corev1.ObjectReference) bool {
 func (s *Sweeper) pvGoneAndUnmounted(
 	ctx context.Context,
 	log *slog.Logger,
-	name, dirPath string,
+	baseDir, name, dirPath string,
 	mounts []string,
 	mountsErr error,
 ) bool {
@@ -450,7 +478,7 @@ func (s *Sweeper) pvGoneAndUnmounted(
 		return false
 	}
 	var baseSt, dirSt unix.Stat_t
-	if err := unix.Lstat(s.cfg.BaseDir, &baseSt); err != nil {
+	if err := unix.Lstat(baseDir, &baseSt); err != nil {
 		log.Info("SKIP: cannot lstat base dir before rm",
 			"dir", name, "error", err)
 		s.skips.WithLabelValues(skipStatError).Inc()
@@ -496,56 +524,64 @@ func removeDirOneFilesystem(baseDir, name string) error {
 }
 
 func removeDirWithDev(parentFD int, name string, expectedDev uint64) error {
-	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return err
-	}
-	if st.Dev != expectedDev {
-		_ = unix.Close(fd)
-		return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", name, st.Dev, expectedDev)
-	}
-	f := os.NewFile(uintptr(fd), name)
-	defer func() { _ = f.Close() }()
 	for {
-		entries, rerr := f.ReadDir(256)
-		for _, ent := range entries {
-			ename := ent.Name()
+		fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			_ = unix.Close(fd)
+			return err
+		}
+		if st.Dev != expectedDev {
+			_ = unix.Close(fd)
+			return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", name, st.Dev, expectedDev)
+		}
+		f := os.NewFile(uintptr(fd), name)
+		names, rerr := f.Readdirnames(256)
+		var delErr error
+		processed := 0
+		for _, ename := range names {
 			if ename == "." || ename == ".." {
 				continue
 			}
+			processed++
 			var est unix.Stat_t
 			if err := unix.Fstatat(fd, ename, &est, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					continue
 				}
-				return err
+				delErr = err
+				break
 			}
 			if est.Mode&unix.S_IFMT == unix.S_IFDIR {
 				if est.Dev != expectedDev {
-					return fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", ename, est.Dev, expectedDev)
+					delErr = fmt.Errorf("cross-device mount detected at %q (dev=%d expected=%d)", ename, est.Dev, expectedDev)
+					break
 				}
 				if err := removeDirWithDev(fd, ename, expectedDev); err != nil {
-					return err
+					delErr = err
+					break
 				}
 				continue
 			}
 			if err := unix.Unlinkat(fd, ename, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return err
+				delErr = err
+				break
 			}
 		}
-		if errors.Is(rerr, io.EOF) || len(entries) == 0 {
-			break
+		_ = f.Close()
+		if delErr != nil {
+			return delErr
 		}
-		if rerr != nil {
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			return rerr
 		}
+		if processed == 0 {
+			break
+		}
 	}
-	_ = f.Close()
 	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
 }
 

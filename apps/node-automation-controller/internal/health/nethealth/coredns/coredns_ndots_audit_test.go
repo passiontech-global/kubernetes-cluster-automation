@@ -117,7 +117,7 @@ func TestCoreDNSNdotsAudit_BreachAndEventCooldown(t *testing.T) {
 		makeNdotsSTS("data", "worker-pool", 3, false),
 		makeNdotsSTS("data", "worker-tuned", 3, true),
 	)
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	ch := newFwdSatTestCheck(d, 2)
 	base := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(d, base)
 
@@ -207,7 +207,7 @@ func TestCoreDNSNdotsAudit_ThresholdsAndNaNHandling(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := ndotsDeps(t, 0, tc.ratio, tc.qps, makeNdotsDeploy("prod", "web", 4, false, false))
-			ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+			ch := newFwdSatTestCheck(d, 2)
 			res := probetest.Drive(t, t.Context(), d, ch)
 			if res.Pass != tc.wantPass {
 				t.Fatalf("Pass = %v, want %v (res=%+v)", res.Pass, tc.wantPass, res)
@@ -228,7 +228,7 @@ func TestCoreDNSNdotsAudit_ThresholdsAndNaNHandling(t *testing.T) {
 		d := probetest.NewDeps(fake.NewSimpleClientset(makeNdotsDeploy("prod", "web", 4, false, false)), probetest.OpDyn())
 		d.Cfg.HTTPContent.URL = srv.URL
 		d.HTTPClient = srv.Client()
-		ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+		ch := newFwdSatTestCheck(d, 2)
 		res := probetest.Drive(t, t.Context(), d, ch)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("NaN response must pass cleanly without Infra error: %+v", res)
@@ -253,7 +253,7 @@ func TestCoreDNSNdotsAudit_LongNamesSameSweepNoEventCollision(t *testing.T) {
 		makeNdotsDeploy(ns, name2, 3, false, false),
 	)
 	d.Name = CheckNameCoreDNSForwardSaturation
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	ch := newFwdSatTestCheck(d, 2)
 	now := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(d, now)
 
@@ -298,7 +298,7 @@ func TestCoreDNSNdotsEvent403DoesNotIncError(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "events.k8s.io", Resource: "events"}, "", errors.New("forbidden"))
 	})
 
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	ch := newFwdSatTestCheck(d, 2)
 	now := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(d, now)
 

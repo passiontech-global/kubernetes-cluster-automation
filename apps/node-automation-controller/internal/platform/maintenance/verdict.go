@@ -33,18 +33,32 @@ const (
 	verdictErrorTTL = 5 * time.Second
 )
 
+// SignalKind classifies which Cluster Maintenance Mutex signal produced a
+// held verdict (in canonical a -> b -> c -> d priority order).
+type SignalKind uint8
+
+const (
+	SignalNone SignalKind = iota
+	SignalNodeCordon
+	SignalKuredLock
+	SignalAutopilotPlan
+	SignalMedik8sRemediation
+)
+
 // Scope is the tiered maintenance verdict: Held is the boolean the
 // classic mutex contract needs; ClusterWide marks signals that hold
 // EVERY node (autopilot Plan, unscoped kured lock, unresolvable
 // medik8s CR); Nodes names the specific nodes under hold (fresh
 // cordons, node-scoped kured locks, medik8s remediation targets).
 // Why is the first held signal's evidence string in canonical
-// a→b→c→d order, matching the short-circuit verdict's wording.
+// a→b→c→d order, matching the short-circuit verdict's wording, and
+// Signal records its typed SignalKind.
 type Scope struct {
 	Held        bool
 	ClusterWide bool
 	Nodes       map[string]bool
 	Why         string
+	Signal      SignalKind
 }
 
 // evalFlight is one in-flight Scope evaluation: the leader computes
@@ -209,12 +223,13 @@ func maintenanceScope(ctx context.Context, cs kubernetes.Interface,
 	if err != nil {
 		return Scope{}, fmt.Errorf("list nodes (maintenance mutex): %w", err)
 	}
-	all, names, why, readErr := maintenanceTargets(ctx, cs, dyn,
+	all, names, why, sig, readErr := maintenanceTargets(ctx, cs, dyn,
 		nodes, now, kube.NodeCordonActiveMaxAge)
 	sc := Scope{
 		ClusterWide: all,
 		Nodes:       names,
 		Why:         why,
+		Signal:      sig,
 	}
 	sc.Held = all || len(names) > 0
 	if readErr != nil && !all {

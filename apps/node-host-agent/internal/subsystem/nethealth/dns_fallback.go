@@ -64,51 +64,69 @@ func (n *NetHealth) pinFiles() []string {
 // caller must not treat "unchanged" as "applied" for latch/condition
 // purposes.
 func (n *NetHealth) renderHostsBlock(block string) (changed bool, err error) {
-	data, rerr := os.ReadFile(n.cfg.HostsFile)
-	if rerr != nil {
-		logger().Warn("nethealth: hosts file unreadable — dns-fallback "+
-			"block left untouched",
-			"path", n.cfg.HostsFile,
-			"error", rerr)
-		return false, rerr
+	return n.renderHostsBlockCtx(context.Background(), block)
+}
+
+func (n *NetHealth) renderHostsBlockCtx(ctx context.Context, block string) (changed bool, err error) {
+	if block == "" {
+		// Fast-path: when clearing the block, avoid creating/locking .hosts.lock
+		// if /etc/hosts exists and has no node-watchdog-dns marker (also avoids
+		// failing on read-only /etc when nothing needs removing).
+		if cur, rerr := os.ReadFile(n.cfg.HostsFile); rerr == nil && !strings.Contains(string(cur), hostsBlockBegin) {
+			return false, nil
+		}
 	}
-	next, changed := fileconf.RenderTailHostsBlock(string(data), dnsHostsBlockSpec, block, func(tail []string) []string {
-		// BEGIN without END (truncated/corrupted file): rescue foreign
-		// entries before the (re-)written block, dropping stale pins for
-		// managed DNSFallback names so they cannot shadow fresh pins.
-		managed := map[string]bool{}
-		if n.cfg.Watchdog != nil {
-			for _, e := range n.cfg.Watchdog.DNSFallback {
-				managed[e.Name] = true
-			}
+	err = fileconf.EditHostsLocked(ctx, n.cfg.HostsFile, func(cur []byte, exists bool) ([]byte, bool, error) {
+		if !exists {
+			return nil, false, os.ErrNotExist
 		}
-		var kept []string
-		dropped := 0
-		for _, line := range tail {
-			if managedPinLine(line, managed) {
-				dropped++
-				continue
+		next, didChange := fileconf.RenderTailHostsBlock(string(cur), dnsHostsBlockSpec, block, func(tail []string) []string {
+			// BEGIN without END (truncated/corrupted file): rescue foreign
+			// entries before the (re-)written block, dropping stale pins for
+			// managed DNSFallback names so they cannot shadow fresh pins.
+			managed := map[string]bool{}
+			if n.cfg.Watchdog != nil {
+				for _, e := range n.cfg.Watchdog.DNSFallback {
+					managed[e.Name] = true
+				}
 			}
-			kept = append(kept, line)
+			var kept []string
+			dropped := 0
+			for _, line := range tail {
+				if managedPinLine(line, managed) {
+					dropped++
+					continue
+				}
+				kept = append(kept, line)
+			}
+			logger().Warn("nethealth: unterminated "+hostsBlockBegin+" block "+
+				"in hosts file — treating EOF as block end, keeping the "+
+				"tail outside the managed block",
+				"path", n.cfg.HostsFile,
+				"stalePinsDropped", dropped)
+			return kept
+		})
+		if !didChange {
+			return nil, false, nil
 		}
-		logger().Warn("nethealth: unterminated "+hostsBlockBegin+" block "+
-			"in hosts file — treating EOF as block end, keeping the "+
-			"tail outside the managed block",
-			"path", n.cfg.HostsFile,
-			"stalePinsDropped", dropped)
-		return kept
+		changed = true
+		return []byte(next), true, nil
 	})
-	if !changed {
-		return false, nil
+	if err != nil {
+		if os.IsNotExist(err) {
+			logger().Warn("nethealth: hosts file unreadable — dns-fallback "+
+				"block left untouched",
+				"path", n.cfg.HostsFile,
+				"error", err)
+		} else {
+			logger().Warn("nethealth: hosts file update failed — dns-fallback "+
+				"block not applied",
+				"path", n.cfg.HostsFile,
+				"error", err)
+		}
+		return false, err
 	}
-	if werr := fsx.WriteFileAtomic(n.cfg.HostsFile, next); werr != nil {
-		logger().Warn("nethealth: hosts file write failed — dns-fallback "+
-			"block not applied",
-			"path", n.cfg.HostsFile,
-			"error", werr)
-		return false, werr
-	}
-	return true, nil
+	return changed, nil
 }
 
 // managedPinLine reports whether a hosts-file line pins one of the
@@ -144,7 +162,7 @@ func (n *NetHealth) checkDNSFallback(ctx context.Context) {
 		// exiting the latch then would claim disengagement while
 		// kubelet still resolves against the pins. The exit waits
 		// for a cycle where the write lands.
-		if changed, rerr := n.renderHostsBlock(""); rerr == nil {
+		if changed, rerr := n.renderHostsBlockCtx(ctx, ""); rerr == nil {
 			if changed {
 				n.state.AppendLog("ACTION: /etc/hosts dns-fallback block removed (map empty)")
 			}
@@ -285,7 +303,7 @@ func (n *NetHealth) checkDNSFallback(ctx context.Context) {
 		}
 	}
 	if block.Len() != 0 {
-		changed, rerr := n.renderHostsBlock(block.String())
+		changed, rerr := n.renderHostsBlockCtx(ctx, block.String())
 		if rerr != nil {
 			// The block did not land — kubelet still resolves against
 			// the dead resolver. Entering the latch here would claim
@@ -304,12 +322,12 @@ func (n *NetHealth) checkDNSFallback(ctx context.Context) {
 			n.state.Enter(latchdefs.LatchDNSFallback, "")
 		}
 	} else {
-		changed, rerr := n.renderHostsBlock("")
+		changed, rerr := n.renderHostsBlockCtx(ctx, "")
 		if rerr != nil {
 			// Symmetric honesty: the block may still be in the file —
 			// exiting the latch would claim the remediation ended
 			// while the pins are still live.
-			n.state.SuspectLog("dnsfb-hosts-write", fmt.Sprintf(
+			n.state.SuspectLog("dnsfb-hosts-remove", fmt.Sprintf(
 				"suspect: dns-fallback hosts block removal failed (%v) — condition kept",
 				rerr), suspectLogCadence)
 		} else {

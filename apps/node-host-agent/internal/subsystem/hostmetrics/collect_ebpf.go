@@ -76,6 +76,7 @@ type vmallocSnapshot struct {
 	at    time.Time
 	alloc uint64
 	ok    bool
+	err   error
 }
 
 type ebpfJITCache struct {
@@ -87,17 +88,17 @@ type ebpfJITCache struct {
 // ebpfVMallocAlloc returns the cached bpf_jit_alloc_exec sum from
 // /proc/vmallocinfo, refreshing at most once per EBPFScanInterval via
 // singleflight so scrapes and kernelfail share one vmap scan.
-func (c *Collector) ebpfVMallocAlloc(interval time.Duration) (uint64, bool) {
+func (c *Collector) ebpfVMallocAlloc(interval time.Duration) (uint64, bool, time.Time, error) {
 	if c.cfg.ProcRoot == "" {
-		return 0, false
+		return 0, false, time.Time{}, nil
 	}
 	now := c.cfg.Clock.Now()
 	c.ebpf.mu.Lock()
 	if !c.ebpf.snap.at.IsZero() && interval > 0 {
 		if age := now.Sub(c.ebpf.snap.at); age >= 0 && age < interval {
-			alloc, ok := c.ebpf.snap.alloc, c.ebpf.snap.ok
+			s := c.ebpf.snap
 			c.ebpf.mu.Unlock()
-			return alloc, ok
+			return s.alloc, s.ok, s.at, s.err
 		}
 	}
 	c.ebpf.mu.Unlock()
@@ -113,11 +114,12 @@ func (c *Collector) ebpfVMallocAlloc(interval time.Duration) (uint64, bool) {
 		}
 		c.ebpf.mu.Unlock()
 
-		alloc, ok := kernelfail.SumVMallocBPFExec(c.cfg.ProcRoot)
+		alloc, ok, rerr := kernelfail.SumVMallocBPFExecStatus(c.cfg.ProcRoot)
 		s := vmallocSnapshot{
 			at:    c.cfg.Clock.Now(),
 			alloc: alloc,
 			ok:    ok,
+			err:   rerr,
 		}
 		c.ebpf.mu.Lock()
 		c.ebpf.snap = s
@@ -125,24 +127,24 @@ func (c *Collector) ebpfVMallocAlloc(interval time.Duration) (uint64, bool) {
 		return s, nil
 	})
 	if err != nil {
-		return 0, false
+		return 0, false, time.Time{}, err
 	}
-	return snap.alloc, snap.ok
+	return snap.alloc, snap.ok, snap.at, snap.err
 }
 
 // ebpfJITUsage reads bpf_jit_alloc_exec allocations from /proc/vmallocinfo
 // (60s singleflight cached) and the /proc/sys/net/core/bpf_jit_limit ceiling
-// under ProcRoot.
-func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool) {
-	limit, ok := kernelfail.ReadBPFJITLimit(c.cfg.ProcRoot)
-	if !ok {
-		return 0, 0, false
+// under ProcRoot, returning the snapshot timestamp and any read error.
+func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool, scanAt time.Time, err error) {
+	limit, lok, lerr := kernelfail.ReadBPFJITLimitStatus(c.cfg.ProcRoot)
+	if !lok {
+		return 0, 0, false, time.Time{}, lerr
 	}
-	alloc, ok := c.ebpfVMallocAlloc(c.cfg.EBPFScanInterval)
-	if !ok {
-		return 0, 0, false
+	alloc, aok, scanAt, aerr := c.ebpfVMallocAlloc(c.cfg.EBPFScanInterval)
+	if !aok {
+		return 0, 0, false, scanAt, aerr
 	}
-	return alloc, limit, true
+	return alloc, limit, true, scanAt, nil
 }
 
 // collectEBPF emits the unique-id counts — 0 is real data (a node
@@ -151,15 +153,15 @@ func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool) {
 // allocation/limit gauges when vmallocinfo + bpf_jit_limit are readable.
 func (c *Collector) collectEBPF(ch chan<- prometheus.Metric) {
 	if progs, maps, ok := c.ebpfSnapshot(); ok {
-		ch <- prometheus.MustNewConstMetric(descEBPFProgs,
+		emitConstMetric(ch, descEBPFProgs,
 			prometheus.GaugeValue, float64(progs), c.cfg.NodeName)
-		ch <- prometheus.MustNewConstMetric(descEBPFMaps,
+		emitConstMetric(ch, descEBPFMaps,
 			prometheus.GaugeValue, float64(maps), c.cfg.NodeName)
 	}
-	if alloc, limit, ok := c.ebpfJITUsage(); ok {
-		ch <- prometheus.MustNewConstMetric(descEBPFJITAllocBytes,
+	if alloc, limit, ok, _, _ := c.ebpfJITUsage(); ok {
+		emitConstMetric(ch, descEBPFJITAllocBytes,
 			prometheus.GaugeValue, float64(alloc), c.cfg.NodeName)
-		ch <- prometheus.MustNewConstMetric(descEBPFJITLimitBytes,
+		emitConstMetric(ch, descEBPFJITLimitBytes,
 			prometheus.GaugeValue, float64(limit), c.cfg.NodeName)
 	}
 }

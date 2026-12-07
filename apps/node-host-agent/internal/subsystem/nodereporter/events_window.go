@@ -199,8 +199,10 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 		// partial line can never complete — keeping it would
 		// concatenate the fresh file's first line onto a dead
 		// fragment.
-		tail = readTailBytes(r.cfg.WatchdogLogFile+".1",
-			r.logOffset, maxLogReadBytes)
+		if generationChanged && r.logFi != nil {
+			tail = readMatchedTailBytes(r.cfg.WatchdogLogFile+".1",
+				r.logOffset, maxLogReadBytes, r.logFi)
+		}
 		if len(tail) == 0 {
 			r.logPending = nil
 			// Distinguish an exact-EOF rename rotation (where .1 is
@@ -272,6 +274,32 @@ func isExactEOFRotation(path string, offset int64, prevFi os.FileInfo) bool {
 		return false
 	}
 	return prevFi == nil || os.SameFile(prevFi, fi)
+}
+
+// readMatchedTailBytes drains the rotated .1 generation's unread tail only
+// when its open fd matches prevFi (os.SameFile), guarding against reading an
+// unrelated older .1 or copytruncate backup.
+func readMatchedTailBytes(path string, offset, max int64, prevFi os.FileInfo) []byte {
+	if prevFi == nil {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !os.SameFile(prevFi, fi) || offset >= fi.Size() {
+		return nil
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, max))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	return data
 }
 
 // readTailBytes drains up to max bytes of path starting at offset —

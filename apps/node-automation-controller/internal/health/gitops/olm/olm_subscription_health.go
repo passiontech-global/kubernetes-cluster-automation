@@ -15,7 +15,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -51,7 +50,6 @@ type olmHealthCheck struct {
 	//     passiontech.dev/last-installplan-approve stamp on the plan is
 	//     the durable half).
 	olmFirstSeen  state.FirstSeenLedger
-	olmEmitted    state.GaugeLedger[string]
 	olmHealed     state.CooldownSet
 	csvPatched    state.CooldownSet
 	plansApproved state.CooldownSet
@@ -60,7 +58,21 @@ type olmHealthCheck struct {
 // newOlmHealthCheck builds the olm-subscription-health check — the ledgers arm
 // lazily on first use (the GaugeLedger zero value is ready).
 func NewOlmHealthCheck(d *probefw.Deps) probefw.Check {
-	return &olmHealthCheck{Deps: d}
+	c := &olmHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameOLMHealth,
+		Gauge: olmUnhealthyResourcesGauge,
+		Run:   c.run,
+	})
+}
+
+func newOlmHealthCheckForTest(d *probefw.Deps) (*olmHealthCheck, probefw.Check) {
+	c := &olmHealthCheck{Deps: d}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:  CheckNameOLMHealth,
+		Gauge: olmUnhealthyResourcesGauge,
+		Run:   c.run,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -149,8 +161,8 @@ func init() {
 // olm_unhealthy_resources=1 fires; a CSV stuck or cert-overdue past
 // olmHealMinAge additionally deletes the olm-operator pod (outside
 // maintenance, 1h cooldown) to force the missed reconciliation.
-func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
+func (p *olmHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
 	if p.Policy != nil {
 		ctx = heal.WithPolicy(ctx, p.Policy)
 	}
@@ -159,7 +171,7 @@ func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
 	if r := p.RequireDyn("olm health check"); r != nil {
 		return *r
 	}
-	now := p.Now()
+	now := sc.Now
 	p.olmHealed.PruneExpired(now, olmHealCooldown)
 	// The W20 write-heal ledgers ride InstallPlan names that rotate
 	// with every operator upgrade — same ephemeral-key leak bound as
@@ -174,10 +186,10 @@ func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: lerr}
 	}
 
-	var rep probefw.SweepReport
-	healReasons := p.evaluateOLMUnhealthy(ctx, log, scan, now, &rep)
+	rep := &sc.Report
+	healReasons := p.evaluateOLMUnhealthy(ctx, log, scan, now, rep)
 	p.clearOLMResolvedStamps(ctx, log, scan)
-	rep.Close(&p.olmEmitted, olmUnhealthyResourcesGauge.DeleteLabelValues)
+	rep.Close(sc.Check.Emitted(), olmUnhealthyResourcesGauge.DeleteLabelValues)
 
 	// olm-csv-autopatch durable patches — independent of the unhealthy gauge:
 	// CSV spec re-assertions (argocd-operator probes, NMO
@@ -291,39 +303,27 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 			"pod", target.Namespace+"/"+target.Name)
 		return
 	}
+	p.Census.MarkPodDeleted(target.UID)
 	for _, r := range reasons {
 		olmOperatorHealsTotal.WithLabelValues(r).Inc()
 	}
 	log.Info("DELETE: olm-operator pod heal — forcing CSV/cert resync",
 		"pod", target.Namespace+"/"+target.Name)
 	// Persist the stamp on the Deployment — the durable half of the
-	// cooldown. A patch failure leaves the in-RAM half (the delivered
-	// delete already stamped olmHealed) holding; nil ledger because
-	// the in-RAM key is the per-controller cooldown stamped above.
-	// The Deployment object feeds RecordAnnoPatch so the stamp lands
-	// on the sweep overlay — later checks reading olmHealAnno via
-	// EffectiveAnno see this heal, not the pre-patch snapshot.
-	// Best-effort GET: a failure still stamps, just without overlay
-	// visibility.
-	var depObj metav1.Object
-	// Census lookup, not a live GET — the shared deployments
-	// snapshot already paid the LIST this sweep; a miss reads the
-	// same as the old NotFound (depObj stays nil, stamp lands
-	// without overlay visibility).
-	if dep, err := p.Deployment(ctx, olmOperatorNS,
-		olmOperatorPodPrefix); err == nil && dep != nil {
-		depObj = dep
-	}
-	if err := heal.StampPersisted(ctx, depObj,
-		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().Deployments(olmOperatorNS).
-				Patch(ctx, olmOperatorPodPrefix, types.MergePatchType, data,
-					metav1.PatchOptions{})
-			return err
-		},
-		olmHealAnno, nil, "", now); err != nil {
-		p.IncError(ctx)
-		log.Error(err, "persist olm-operator heal stamp failed",
-			"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+	// cooldown. When dep is absent from the census (e.g. unit fixtures
+	// without the Deployment), skip the Patch to avoid a guaranteed 404.
+	if dep != nil {
+		if err := heal.StampPersisted(ctx, dep,
+			func(ctx context.Context, data []byte) error {
+				_, err := p.CS.AppsV1().Deployments(olmOperatorNS).
+					Patch(ctx, olmOperatorPodPrefix, types.MergePatchType, data,
+						metav1.PatchOptions{})
+				return err
+			},
+			olmHealAnno, nil, "", now); err != nil {
+			p.IncError(ctx)
+			log.Error(err, "persist olm-operator heal stamp failed",
+				"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
+		}
 	}
 }

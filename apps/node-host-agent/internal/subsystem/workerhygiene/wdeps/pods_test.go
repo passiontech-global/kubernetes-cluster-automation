@@ -184,6 +184,18 @@ func TestCanEvictPod(t *testing.T) {
 		t.Fatal("StatefulSet pod should be evictable when AllowStatefulOwner=true")
 	}
 
+	ds := plain()
+	ds.OwnerReferences[0].Kind = "DaemonSet"
+	if !wdeps.OwnedByDaemonSet(ds) || !wdeps.IsEvictProtectedPod(ds) {
+		t.Fatal("DaemonSet pod must be OwnedByDaemonSet and IsEvictProtectedPod")
+	}
+	if wdeps.OwnedByStatefulSet(ds) {
+		t.Fatal("DaemonSet must not be in StatefulOwnerKinds")
+	}
+	if wdeps.CanEvictPod(ds, wdeps.EvictPolicy{AllowStatefulOwner: true}) {
+		t.Fatal("DaemonSet pod must never be evictable even when AllowStatefulOwner=true")
+	}
+
 	bare := plain()
 	bare.OwnerReferences = nil
 	if wdeps.CanEvictPod(bare, wdeps.EvictPolicy{RequireController: true}) {

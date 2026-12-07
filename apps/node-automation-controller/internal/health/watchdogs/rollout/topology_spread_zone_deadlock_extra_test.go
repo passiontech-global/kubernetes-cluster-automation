@@ -111,7 +111,7 @@ func TestTopologyRelaxClearMinDomainsAndExactRestore(t *testing.T) {
 	}
 }
 
-func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake.Clientset, *topologySpreadZoneDeadlockCheck, *probefw.Deps) {
+func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake.Clientset, *probefw.ManagedCheck, *probefw.Deps) {
 	t.Helper()
 	now := *nowp
 	md := int32(2)
@@ -150,7 +150,7 @@ func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pending)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return *nowp }
-	return cs, NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck), p
+	return cs, NewTopologySpreadZoneDeadlockCheck(p).(*probefw.ManagedCheck), p
 }
 
 // A freshly cordoned worker is a NODE-SCOPED maintenance hold. The
@@ -167,11 +167,11 @@ func TestTopologyRelaxProceedsOnCordonedZone(t *testing.T) {
 	}}
 	cs, chk, _ := topologyRelaxFixture(t, &now, nB)
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); !res.Pass {
 		t.Fatalf("T=0: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps(), chk); res.Pass {
 		t.Fatalf("expected deadlock once the cordoned zone persisted >=10m: %+v", res)
 	}
 	got, _ := cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
@@ -197,9 +197,9 @@ func TestTopologyRestoreAfterZoneDeleted(t *testing.T) {
 	nB := zoneWorkerNode("worker-b", "az-b", false, false) // dead zone
 	cs, chk, p := topologyRelaxFixture(t, &now, nB)
 
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // T=0 start window
+	probetest.Drive(t, t.Context(), chk.Deps(), chk) // T=0 start window
 	now = now.Add(10 * time.Minute)
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // relax
+	probetest.Drive(t, t.Context(), chk.Deps(), chk) // relax
 	got, _ := cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
 	if got.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatal("expected relaxed constraint before zone deletion")
@@ -210,9 +210,9 @@ func TestTopologyRestoreAfterZoneDeleted(t *testing.T) {
 	p.InvalidateNodes(context.Background())
 	p.InvalidateDeployments(context.Background())
 	now = now.Add(10 * time.Minute)
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // start the all-healthy window
+	probetest.Drive(t, t.Context(), chk.Deps(), chk) // start the all-healthy window
 	now = now.Add(30 * time.Minute)
-	probetest.Drive(t, t.Context(), chk.Deps, chk) // restore
+	probetest.Drive(t, t.Context(), chk.Deps(), chk) // restore
 
 	got, _ = cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
 	c := got.Spec.Template.Spec.TopologySpreadConstraints[0]
@@ -536,10 +536,9 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				return false, nil, nil
 			})
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-			chk := chkPTopologySpreadZoneDeadlockCheck
+			chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.deps)
 
 			// Exhaust sibling/bare keys first -> must NOT block our duty-prefixed key.
 			heal.FluxPatchGate(pc.fluxKind, obj, "other-duty:"+pc.wKey, now)
@@ -555,7 +554,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			// Reset cooldown/key/budget for second call which hits FluxPatchGate limit (#2 == max=2).
 			heal.ConfigureBudget(1, time.Hour)
 			chk.healCooldowns = state.CooldownSet{}
-			sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx2 := probetest.SweepCtx(t.Context(), chk.deps)
 			invoke(sctx2, chk, &rep, now.Add(time.Minute))
 			if patches != 1 {
 				t.Fatalf("FluxPatchGate denial did not block second patch: patches=%d", patches)
@@ -563,7 +562,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			if !kube.TryReserveWorkloadKey(sctx2, pc.wKey) {
 				t.Fatalf("FluxPatchGate denial leaked workload key %q", pc.wKey)
 			}
-			if proceed, _ := chk.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now.Add(time.Minute)}); !proceed {
+			if proceed, _ := chk.deps.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now.Add(time.Minute)}); !proceed {
 				t.Fatal("FluxPatchGate denial did not refund budget grant")
 			}
 		})
@@ -584,10 +583,9 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				return false, nil, nil
 			})
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-			chk := chkPTopologySpreadZoneDeadlockCheck
+			chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.deps)
 
 			if !kube.TryReserveWorkloadKey(sctx, pc.wKey) {
 				t.Fatal("failed to pre-reserve key")
@@ -597,13 +595,13 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			if patches != 0 {
 				t.Fatalf("pre-reserved workload got patched: patches=%d", patches)
 			}
-			if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
+			if proceed, _ := chk.deps.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
 				t.Fatal("TryReserveWorkloadKey denial did not refund budget grant")
 			}
 
 			// Verify FluxPatchGate was NOT stamped (next un-reserved call at max=2 succeeds).
 			heal.ConfigureBudget(1, time.Hour)
-			sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx2 := probetest.SweepCtx(t.Context(), chk.deps)
 			invoke(sctx2, chk, &rep, now.Add(time.Minute))
 			if patches != 1 {
 				t.Fatalf("expected 1 patch after reservation cleared, got %d (FluxPatchGate stamped during denial)", patches)
@@ -620,10 +618,9 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				return true, nil, errors.New("apiserver error")
 			})
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-			chk := chkPTopologySpreadZoneDeadlockCheck
+			chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.deps)
 
 			var rep probefw.SweepReport
 			invoke(sctx, chk, &rep, now)
@@ -646,10 +643,9 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				sts := makeSTS(false, false)
 				cs := fake.NewSimpleClientset(dep, sts)
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-				chk := chkPTopologySpreadZoneDeadlockCheck
+				chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 				now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-				sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+				sctx := probetest.SweepCtx(t.Context(), chk.deps)
 				var rep probefw.SweepReport
 
 				wKey := "apps/Deployment/api"
@@ -663,7 +659,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				if !kube.TryReserveWorkloadKey(sctx, wKey) {
 					t.Fatalf("!ok path leaked workload key %q", wKey)
 				}
-				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
+				if proceed, _ := chk.deps.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
 					t.Fatal("!ok path did not refund budget grant")
 				}
 			})
@@ -756,18 +752,17 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					return false, nil, nil
 				})
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 				p.Now = func() time.Time { return now }
-				chk := chkPTopologySpreadZoneDeadlockCheck
-				res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+				chk := NewTopologySpreadZoneDeadlockCheck(p)
+				res1 := probetest.Drive(t, t.Context(), p, chk)
 				if !res1.Pass {
 					t.Fatalf("T=0 Run = %+v, want Pass", res1)
 				}
 
 				now = now.Add(10 * time.Minute)
-				sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
+				sctx2 := probetest.SweepCtx(t.Context(), p)
 				if tc.overlayOpt {
-					cached, err := chk.AllStatefulSets(sctx2)
+					cached, err := p.AllStatefulSets(sctx2)
 					if err != nil || len(cached) != 1 {
 						t.Fatalf("AllStatefulSets = (%d, %v)", len(cached), err)
 					}
@@ -907,12 +902,11 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 				}
 
 				p := probetest.NewDeps(cs, probetest.OpDyn())
-				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-				chk := chkPTopologySpreadZoneDeadlockCheck
+				chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 				if tc.nilDyn {
-					chk.Dyn = nil
+					p.Dyn = nil
 				}
-				sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+				sctx := probetest.SweepCtx(t.Context(), chk.deps)
 				defer probetest.VerifySweep(sctx)
 
 				wKey := "apps/StatefulSet/db"
@@ -920,7 +914,7 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					chk.healCooldowns.Stamp(wKey, base.Add(-5*time.Minute))
 				}
 				if tc.exhaustBudget {
-					if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
+					if proceed, _ := chk.deps.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
 						t.Fatal("failed to pre-spend heal budget")
 					}
 				}
@@ -953,7 +947,7 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 						tscs[1].WhenUnsatisfiable != corev1.DoNotSchedule || tscs[2].WhenUnsatisfiable != corev1.ScheduleAnyway {
 						t.Fatalf("unexpected relaxed constraints: %+v", tscs)
 					}
-					list, err := chk.AllStatefulSets(sctx)
+					list, err := chk.deps.AllStatefulSets(sctx)
 					if err != nil || len(list) == 0 || list[0].Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 						t.Fatalf("InvalidateStatefulSets did not refresh snapshot: list=%+v err=%v", list, err)
 					}
@@ -1052,7 +1046,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 				if !chk.healCooldowns.CooledDown("apps/StatefulSet/db", topologyPatchCooldown, base) {
 					t.Fatal("healCooldowns not stamped for restored STS")
 				}
-				list, err := chk.AllStatefulSets(sctx)
+				list, err := chk.deps.AllStatefulSets(sctx)
 				if err != nil || len(list) != 1 || list[0].Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 					t.Fatalf("InvalidateStatefulSets did not refresh snapshot: list=%+v err=%v", list, err)
 				}
@@ -1384,11 +1378,11 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			}
 
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+			chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
 			if tc.nilDyn {
-				chk.Dyn = nil
+				p.Dyn = nil
 			}
-			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.deps)
 			defer probetest.VerifySweep(sctx)
 
 			if tc.activeCooldown == "both" {
@@ -1396,7 +1390,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 				chk.healCooldowns.Stamp("apps/StatefulSet/db", base.Add(-5*time.Minute))
 			}
 			if tc.exhaustBudget {
-				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
+				if proceed, _ := chk.deps.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
 					t.Fatal("failed to pre-spend heal budget")
 				}
 			}
@@ -1469,8 +1463,8 @@ func TestTopologyPatchAbsorbs403And404And409WithoutInfraErr(t *testing.T) {
 				return true, nil, tc.err
 			})
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
-			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
+			chk := &topologySpreadZoneDeadlockCheck{deps: p, relaxEnabled: true}
+			sctx := probetest.SweepCtx(t.Context(), chk.deps)
 			defer probetest.VerifySweep(sctx)
 
 			var rep probefw.SweepReport

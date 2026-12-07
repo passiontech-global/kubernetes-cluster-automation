@@ -36,7 +36,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -307,28 +306,6 @@ func (r *Runner) loadHwEvidence() {
 	}
 }
 
-// meminfoHardwareCorruptedKB reads the "HardwareCorrupted:" field
-// of /proc/meminfo — kB of poisoned pages the kernel isolated.
-// ok=false when the field is absent (older kernels) or the file
-// unreadable — inconclusive evidence must not move the latch.
-func meminfoHardwareCorruptedKB(procRoot string) (uint64, bool) {
-	data, err := os.ReadFile(filepath.Join(procRoot, "meminfo"))
-	if err != nil {
-		return 0, false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] == "HardwareCorrupted:" {
-			v, err := strconv.ParseUint(f[1], 10, 64)
-			if err != nil {
-				return 0, false
-			}
-			return v, true
-		}
-	}
-	return 0, false
-}
-
 // edacMC is one memory controller's parsed counters.
 type edacMC struct {
 	name string
@@ -369,7 +346,7 @@ func (r *Runner) edacCounters() []edacMC {
 func (r *Runner) acuteEvidence(now time.Time) (hw, gpu, gpuRemap []string) {
 	pruned := false
 	for class, a := range r.hw.acute {
-		if now.Sub(a.at) >= hwAcuteEvidenceTTL {
+		if !strings.HasPrefix(class, gpuRowRemapAcutePrefix) && now.Sub(a.at) >= hwAcuteEvidenceTTL {
 			delete(r.hw.acute, class)
 			pruned = true
 			continue
@@ -402,9 +379,12 @@ func (r *Runner) updateHardwareHealth() {
 
 	var corruptedKB uint64
 	var corruptedOK bool
-	if corruptedKB, corruptedOK = meminfoHardwareCorruptedKB(r.deps.ProcRoot); corruptedOK && corruptedKB > 0 {
-		evidence = append(evidence,
-			fmt.Sprintf("meminfo HardwareCorrupted=%d kB", corruptedKB))
+	if m := r.readProcMeminfo(); m.hasHWCorrupted {
+		corruptedKB, corruptedOK = m.hardwareCorruptedKB, true
+		if corruptedKB > 0 {
+			evidence = append(evidence,
+				fmt.Sprintf("meminfo HardwareCorrupted=%d kB", corruptedKB))
+		}
 	}
 	eds := r.edacCounters()
 	var ue, ce uint64

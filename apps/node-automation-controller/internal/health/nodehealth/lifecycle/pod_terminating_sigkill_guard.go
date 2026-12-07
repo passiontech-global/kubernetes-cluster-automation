@@ -28,10 +28,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -75,19 +73,17 @@ func init() {
 }
 
 type podTerminatingSigkillGuardCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 
 	cleanupEnabled          bool
 	jobTrackingStripEnabled bool
 	sandboxNoIPHealDisabled bool
 
-	termEmitted          state.GaugeLedger[string]
 	sigkillEmitted       state.GaugeLedger[string]
 	jobTrackingEmitted   state.GaugeLedger[string]
 	jobTrackingFirstSeen state.FirstSeenLedger
 	jobTrackingStreak    state.StreakLedger
 	sandboxNoIPFirstSeen state.FirstSeenLedger
-	eventCooldown        state.CooldownSet
 }
 
 // NewPodTerminatingSigkillGuard constructs the pod-terminating-sigkill-guard check,
@@ -95,12 +91,21 @@ type podTerminatingSigkillGuardCheck struct {
 // NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED, and
 // NODE_AUTOMATION_POD_SANDBOX_NOIP_HEAL_ENABLED once at construction.
 func NewPodTerminatingSigkillGuard(d *probefw.Deps) probefw.Check {
-	return &podTerminatingSigkillGuardCheck{
-		Deps:                    d,
+	c := &podTerminatingSigkillGuardCheck{
+		deps:                    d,
 		cleanupEnabled:          envx.Gate("NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED", false),
 		jobTrackingStripEnabled: envx.Gate("NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED", true),
 		sandboxNoIPHealDisabled: !envx.Gate("NODE_AUTOMATION_POD_SANDBOX_NOIP_HEAL_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNamePodTerminatingSigkillGuard,
+		Gauge:         podTerminatingStuckGauge,
+		Delete:        podTerminatingStuckGauge.DeleteLabelValues,
+		WhyPrefix:     "pod terminating/sigkill issues: ",
+		EventCooldown: podTerminatingEventCooldown,
+		EventMaxSweep: podTerminatingMaxEventsPerSweep,
+		Run:           c.run,
+	})
 }
 
 type podTerminatingFinding struct {
@@ -121,33 +126,33 @@ type podSigkillFinding struct {
 	runDuration    time.Duration
 }
 
-func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, podTerminatingEventCooldown, podTerminatingMaxEventsPerSweep, cmp.Or(c.Name, CheckNamePodTerminatingSigkillGuard), now)
+func (c *podTerminatingSigkillGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := c.deps.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := c.deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
 	var termRep, sigkillRep, jobTrackingRep, summaryRep probefw.SweepReport
 
-	vas, vaErr := c.AllVolumeAttachments(ctx)
+	vas, vaErr := c.deps.AllVolumeAttachments(ctx)
 	vaVerified := vaErr == nil || kube.IsCRDAbsent(vaErr)
 	if vaErr != nil && !apierrors.IsForbidden(vaErr) && !kube.IsCRDAbsent(vaErr) {
 		summaryRep.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
 	}
-	pvcs, pvcErr := c.AllPVCs(ctx)
+	pvcs, pvcErr := c.deps.AllPVCs(ctx)
 	pvcVerified := pvcErr == nil
 	if pvcErr != nil && !apierrors.IsForbidden(pvcErr) {
 		summaryRep.InfraErr(fmt.Errorf("list pvcs: %w", pvcErr))
 	}
-	pvs, pvErr := c.AllPersistentVolumes(ctx)
+	pvs, pvErr := c.deps.AllPersistentVolumes(ctx)
 	pvVerified := pvErr == nil
 	if pvErr != nil && !apierrors.IsForbidden(pvErr) {
 		summaryRep.InfraErr(fmt.Errorf("list pvs: %w", pvErr))
@@ -278,7 +283,7 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 
 	c.scanJobTrackingAndIndexedDeadlocks(ctx, log, now, em, pods, &jobTrackingRep, &summaryRep)
 
-	termRep.Close(&c.termEmitted, podTerminatingStuckGauge.DeleteLabelValues)
+	termRep.Close(sc.Check.Emitted(), podTerminatingStuckGauge.DeleteLabelValues)
 	sigkillRep.Close(&c.sigkillEmitted, podNonOOMSigkillGauge.DeleteLabelValues)
 	jobTrackingRep.Close(&c.jobTrackingEmitted, jobTrackingWedgeGauge.DeleteLabelValues)
 	return summaryRep.Verdict("pod terminating/sigkill issues: ", ", ")

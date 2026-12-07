@@ -22,6 +22,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -55,9 +56,9 @@ func TestDBOperatorHealBouncesOperatorPod(t *testing.T) {
 	opPod := dbOpPod("pxc-operator", "pxc-operator-7d9f4d5b8c-x1", base.Add(-time.Hour))
 	cs := fake.NewSimpleClientset(sts, svc, opPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -84,9 +85,9 @@ func TestDBOperatorHealFindsAliasedPodNames(t *testing.T) {
 	decoy := dbOpPod("everest", "mariadb-operator-5d4c3b2a-z3", base.Add(-3*time.Hour))
 	cs := fake.NewSimpleClientset(sts, svc, decoy, aliased)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -115,14 +116,14 @@ func TestDBOperatorHealCooldownSuppressesRepeat(t *testing.T) {
 	cs := fake.NewSimpleClientset(sts, svc, replacement)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	ch := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	ch.stsZeroSince.
+	ch := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
+	ch.FirstSeen().
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 	// The shared Deps heals ledger keys on the operator name — a
 	// stamp 10m old sits inside the 30m cooldown.
-	ch.Heals.Stamp("pxc-operator", base.Add(-10*time.Minute))
+	p.Heals.Stamp("pxc-operator", base.Add(-10*time.Minute))
 
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, ch); res.Pass {
 		t.Fatal("still-masterless STS must keep FAILING")
 	}
 	if _, err := cs.CoreV1().Pods("pxc-operator").
@@ -148,9 +149,9 @@ func TestDBOperatorHealNoRunningPodDefers(t *testing.T) {
 	pending.Status.Conditions = nil
 	cs := fake.NewSimpleClientset(sts, svc, pending)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

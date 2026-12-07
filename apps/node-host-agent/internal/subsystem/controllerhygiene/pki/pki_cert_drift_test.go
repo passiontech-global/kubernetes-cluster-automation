@@ -86,6 +86,20 @@ func TestSAPubFingerprintTextfile(t *testing.T) {
 	if !strings.Contains(string(data), want2) {
 		t.Fatalf("drifted fingerprint not exported:\n%s", data)
 	}
+
+	// H-19: canonical # HELP strings must match hostmetrics/domains.go verbatim.
+	wantSAHelp := "# HELP " + pki.SAPubMetric + " SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."
+	if !strings.Contains(string(data), wantSAHelp) {
+		t.Fatalf("sa.pub HELP mismatch (want %q):\n%s", wantSAHelp, data)
+	}
+	if fpData, err := os.ReadFile(filepath.Join(e.H.Cfg.TextfileDir, pki.FrontProxyPromFile)); err != nil {
+		t.Fatal(err)
+	} else {
+		wantFPHelp := "# HELP " + pki.FrontProxyCAMetric + " SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."
+		if !strings.Contains(string(fpData), wantFPHelp) {
+			t.Fatalf("front-proxy HELP mismatch (want %q):\n%s", wantFPHelp, fpData)
+		}
+	}
 }
 
 // A missing sa.pub emits headers-only — the series goes absent,

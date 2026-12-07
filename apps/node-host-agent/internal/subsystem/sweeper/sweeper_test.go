@@ -4,6 +4,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1413,4 +1414,128 @@ func TestRemoveDirOneFilesystemRefusesCrossDeviceAndSymlinks(t *testing.T) {
 	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
 		t.Fatalf("dir still exists after removeDirOneFilesystem: %v", statErr)
 	}
+}
+
+func TestRemoveDirOver256EntriesAndNestedDirs(t *testing.T) {
+	base := t.TempDir()
+	name := pvcUUID
+	dir := filepath.Join(base, name)
+	sub := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 320 {
+		p := filepath.Join(dir, fmt.Sprintf("file-%03d", i))
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 10 {
+		p := filepath.Join(sub, fmt.Sprintf("sub-%02d", i))
+		if err := os.WriteFile(p, []byte("y"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeDirOneFilesystem(base, name); err != nil {
+		t.Fatalf("removeDirOneFilesystem(>256 entries) failed: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("dir still exists after removal: %v", err)
+	}
+}
+
+func TestSweepResolvesSymlinkedBaseDirAndRespectsMounts(t *testing.T) {
+	root := t.TempDir()
+	realBase := filepath.Join(root, "real-openebs")
+	if err := os.MkdirAll(realBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symBase := filepath.Join(root, "sym-openebs")
+	if err := os.Symlink(realBase, symBase); err != nil {
+		t.Fatal(err)
+	}
+
+	orphanName := "pvc-11111111-1111-1111-1111-111111111111"
+	mountedName := "pvc-22222222-2222-2222-2222-222222222222"
+	orphanDir := mkPVC(t, realBase, orphanName, 2*time.Hour)
+	mountedDir := mkPVC(t, realBase, mountedName, 2*time.Hour)
+
+	livePV := mkPV("pvc-99999999-9999-9999-9999-999999999999", "Bound", corev1.PersistentVolumeReclaimDelete, "ns", "c")
+	s, _, mountsFile := fixture(t, fake.NewClientset(livePV))
+	s.cfg.BaseDir = symBase
+	// Mount entry uses the canonical realBase path while BaseDir is a symlink.
+	if err := os.WriteFile(mountsFile, []byte("/dev/sdb "+mountedDir+" ext4 rw 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Sweep(context.Background())
+
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan %s to be deleted through symlinked BaseDir, stat err=%v", orphanDir, err)
+	}
+	if _, err := os.Stat(mountedDir); err != nil {
+		t.Fatalf("mounted dir %s should be preserved: %v", mountedDir, err)
+	}
+}
+
+func TestReleaseStalePVTerminatingOrAlreadyGone(t *testing.T) {
+	t.Run("DeletionTimestamp already set skips redundant Delete after finalizer strip", func(t *testing.T) {
+		now := metav1.Now()
+		pv := mkPV(pvcUUID, "Released", corev1.PersistentVolumeReclaimDelete, "app", "old-data")
+		pv.Finalizers = []string{"kubernetes.io/pv-protection"}
+		pv.DeletionTimestamp = &now
+		cs := fake.NewClientset()
+		f := &staleCacheFakeServer{
+			staleList:   []corev1.PersistentVolume{*pv.DeepCopy()},
+			livePVs:     map[string]*corev1.PersistentVolume{pvcUUID: pv.DeepCopy()},
+			patchedToRV: "2",
+		}
+		f.install(cs)
+		// Simulate apiserver GC removing the terminating PV after its finalizers are stripped.
+		cs.PrependReactor("get", "persistentvolumes",
+			func(act k8stesting.Action) (bool, runtime.Object, error) {
+				ga := act.(k8stesting.GetAction)
+				f.mu.Lock()
+				live := f.livePVs[ga.GetName()]
+				if live != nil && len(live.Finalizers) == 0 && live.DeletionTimestamp != nil {
+					delete(f.livePVs, ga.GetName())
+					f.mu.Unlock()
+					return true, nil, apierrors.NewNotFound(corev1.Resource("persistentvolumes"), ga.GetName())
+				}
+				f.mu.Unlock()
+				return false, nil, nil
+			})
+
+		s, base, _ := fixture(t, cs)
+		dir := mkPVC(t, base, pvcUUID, 2*time.Hour)
+		s.Sweep(context.Background())
+
+		if got := len(f.deleteCalls); got != 0 {
+			t.Fatalf("deleteCalls = %d, want 0 when DeletionTimestamp is already set", got)
+		}
+		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected orphan dir deleted after finalizer strip triggered GC, err=%v", statErr)
+		}
+	})
+
+	t.Run("NotFound on Delete still proceeds cleanly", func(t *testing.T) {
+		pv := mkPV(pvcUUID, "Released", corev1.PersistentVolumeReclaimDelete, "app", "old-data")
+		cs := fake.NewClientset(pv)
+		cs.PrependReactor("delete", "persistentvolumes",
+			func(_ k8stesting.Action) (bool, runtime.Object, error) {
+				// Simulate concurrent apiserver GC removing the PV before Delete arrives.
+				_ = cs.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("persistentvolumes"), "", pvcUUID)
+				return true, nil, apierrors.NewNotFound(corev1.Resource("persistentvolumes"), pvcUUID)
+			})
+		s, base, _ := fixture(t, cs)
+		dir := mkPVC(t, base, pvcUUID, 2*time.Hour)
+		s.Sweep(context.Background())
+
+		if got := skipCount(t, s, skipPVDeleteFailed); got != 0 {
+			t.Fatalf("skipPVDeleteFailed = %v, want 0 on NotFound", got)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected dir removed when PV Delete returned NotFound, err=%v", err)
+		}
+	})
 }

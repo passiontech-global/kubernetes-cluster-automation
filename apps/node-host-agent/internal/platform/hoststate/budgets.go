@@ -37,6 +37,9 @@ func (s *Store) Epoch(path string) int64 {
 			v = n
 		}
 	}
+	if s == nil || s.shared == nil {
+		return v
+	}
 	s.shared.ramMu.RLock()
 	ram := s.shared.ramEpochs[filepath.Clean(path)]
 	s.shared.ramMu.RUnlock()
@@ -61,6 +64,9 @@ func (s *Store) WriteEpochFileNoSync(path string, epoch int64) bool {
 }
 
 func (s *Store) writeEpochFileWith(path string, epoch int64, noSync bool) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	var err error
 	if noSync {
 		err = writeEpochFileNoSync(path, epoch)
@@ -123,6 +129,9 @@ func writeEpochFileNoSync(path string, epoch int64) error {
 // unparseable, or older than interval — lib.sh rate_ok parity
 // (garbage → 0 → ok). dir="" means s.Dir.
 func (s *Store) RateOK(name string, interval time.Duration) bool {
+	if s == nil || s.shared == nil {
+		return true
+	}
 	return s.RateOKIn(s.Dir, name, interval)
 }
 
@@ -145,6 +154,9 @@ func rateSpendKey(dir, name string) string { return dir + "\x00" + name }
 // cause. Runs under s.shared.mu so a racing RateSpendIn cannot
 // slip a spend between the read and the caller's act.
 func (s *Store) RateOKIn(dir, name string, interval time.Duration) bool {
+	if s == nil || s.shared == nil {
+		return true
+	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 	return s.rateOKInLocked(dir, name, interval)
@@ -201,11 +213,17 @@ func (s *Store) rateOKInLocked(dir, name string, interval time.Duration) bool {
 // note). The spend is recorded on the action ATTEMPT, so a failing
 // remediation cannot spam retries every cycle.
 func (s *Store) RateSpend(name string) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.RateSpendIn(s.Dir, name)
 }
 
 // RateSpendIn is RateSpend with an explicit dir.
 func (s *Store) RateSpendIn(dir, name string) {
+	if s == nil || s.shared == nil {
+		return
+	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 	s.rateSpendInLocked(dir, name)
@@ -276,6 +294,9 @@ func (s *Store) clearBudgetIfExpiredLocked(name string, cutoff int64) {
 // spend lands BEFORE the caller acts — a failed action still
 // consumed the budget (lib.sh rate_spend parity).
 func (s *Store) RateTrySpend(name string, interval time.Duration) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
 	if !s.rateOKInLocked(s.Dir, name, interval) {
@@ -291,6 +312,9 @@ func (s *Store) RateTrySpend(name string, interval time.Duration) bool {
 // returns (false, true) once minAge has elapsed, or (false, false)
 // while still cooling down.
 func (s *Store) ConfirmMarker(marker string, minAge time.Duration) (firstSeen, confirmed bool) {
+	if s == nil || s.shared == nil {
+		return false, false
+	}
 	// Epoch (not os.Stat) so a marker whose disk write hit
 	// ENOSPC/EROFS still counts as seen — the RAM fallback table is
 	// part of the same state contract, and os.Stat alone would

@@ -255,7 +255,7 @@ func mustAtoi32(t *testing.T, s string) int32 {
 	return n
 }
 
-func setupKonnGuardianFixture(t *testing.T, ns, cluster string, now time.Time, objs ...runtime.Object) (*fake.Clientset, *probefw.Deps, *HCPGuardianCheck, *unstructured.Unstructured) {
+func setupKonnGuardianFixture(t *testing.T, ns, cluster string, now time.Time, objs ...runtime.Object) (*fake.Clientset, *probefw.Deps, *hcpGuardianTestHarness, *unstructured.Unstructured) {
 	t.Helper()
 	t.Setenv("HCP_KONNECTIVITY_DRY_RUN_CLUSTERS", "")
 	kcp := makeKCP(ns, cluster, cluster, true, "")
@@ -271,7 +271,7 @@ func setupKonnGuardianFixture(t *testing.T, ns, cluster string, now time.Time, o
 	dyn := tu.NewDynWithCRDs(kcp)
 	p := newHCPMgmtDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	chk := NewHCPGuardianCheck(p).(*HCPGuardianCheck)
+	chk := newHCPGuardianTestHarness(p)
 	chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 		return podRVProbeResult{liveRV: 100, cacheRV: 100}
 	}
@@ -459,7 +459,7 @@ func TestHCPKonnectivityDryRunClustersAndModuleDryRun(t *testing.T) {
 		pod0 := "kmc-" + cluster + "-0"
 		cs, p, _, _ := setupKonnGuardianFixture(t, ns, cluster, now)
 		t.Setenv("HCP_KONNECTIVITY_DRY_RUN_CLUSTERS", "staging,production")
-		chk := NewHCPGuardianCheck(p).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(p)
 		chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 			return podRVProbeResult{liveRV: 100, cacheRV: 100}
 		}
@@ -513,7 +513,7 @@ func TestHCPKonnectivityDryRunClustersAndModuleDryRun(t *testing.T) {
 		dyn := tu.NewDynWithCRDs(kcp)
 		p := newHCPMgmtDeps(cs, dyn)
 		probetest.FreezeNow(p, now)
-		chk := NewHCPGuardianCheck(p).(*HCPGuardianCheck)
+		chk := newHCPGuardianTestHarness(p)
 		chk.podProbeFn = func(context.Context, *corev1.Pod, string, *rest.Config) podRVProbeResult {
 			return podRVProbeResult{liveRV: 100, cacheRV: 100}
 		}
@@ -589,7 +589,7 @@ func TestHCPKonnectivityDryRunClustersAndModuleDryRun(t *testing.T) {
 func TestHCPKonnectivityHardFences(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 
-	setupConfirmed := func(t *testing.T, cluster string, extraObjs ...runtime.Object) (*fake.Clientset, *probefw.Deps, *HCPGuardianCheck, *unstructured.Unstructured, string) {
+	setupConfirmed := func(t *testing.T, cluster string, extraObjs ...runtime.Object) (*fake.Clientset, *probefw.Deps, *hcpGuardianTestHarness, *unstructured.Unstructured, string) {
 		t.Helper()
 		ns := "kmc-clusters"
 		pod0 := "kmc-" + cluster + "-0"

@@ -41,7 +41,44 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
+
+type sprawlTestHarness struct {
+	*apiObjectSprawlReportGCCheck
+	mc *probefw.ManagedCheck
+}
+
+func (h *sprawlTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
+
+func newSprawlTestHarness(d *probefw.Deps) *sprawlTestHarness {
+	c := &apiObjectSprawlReportGCCheck{
+		Deps: d,
+		kineCadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-kine",
+		},
+		historyCadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-history",
+		},
+		historyGCEnabled:        envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
+		orphanScrapeGCEnabled:   envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
+		crdCountThreshold:       envx.GetenvIntMin(EnvKineCRDCountThreshold, kineCRDCountDefault, 1),
+		crdTotalBytesThreshold:  int64(envx.GetenvIntMin(EnvKineCRDTotalBytesThreshold, kineCRDTotalBytesDefault, 1)),
+		openAPIV3BytesThreshold: int64(envx.GetenvIntMin(EnvKineOpenAPIV3BytesThreshold, kineOpenAPIV3BytesDefault, 1)),
+	}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameAPIObjectSprawlReportGC,
+		Gauge:     apiObjectCountGauge,
+		WhyPrefix: "api object sprawl: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
+	return &sprawlTestHarness{apiObjectSprawlReportGCCheck: c, mc: mc}
+}
 
 // sprawlReport builds an unstructured report CR owned by ownerRef,
 // created `age` ago. kind must pluralize to the GVR's resource — the
@@ -368,7 +405,7 @@ func TestSprawlGCHelmFailedAndBase64JSONSizePrune(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(b64v1, b64v2, b64v3, b64v4, initFail1, initFail2)
 	p := probetest.NewDeps(cs, sprawlDyn())
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
@@ -426,7 +463,7 @@ func TestSprawlGCKineLargeObjects(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(bigCM, smallCM, bigSecret)
 	p := probetest.NewDeps(cs, sprawlDyn())
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
@@ -582,7 +619,7 @@ func TestSprawlGCKineLargeObjectsCRDInfraErrorKeepsSeries(t *testing.T) {
 	dyn := sprawlDyn(chart).(*dynamicfake.FakeDynamicClient)
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "helmchart", "flux-system", "big-chart")
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("large HelmChart must fail the check: %+v", res)
@@ -626,7 +663,7 @@ func TestSprawlGCKineLargeObjectsCadenceCarryForward(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(bigCM)
 	p := probetest.NewDeps(cs, sprawlDyn())
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("audit cycle must flag the large object: %+v", res)
@@ -677,7 +714,7 @@ func TestSprawlGCKineGaugeScopeSeparate(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(liveReplicaSet("apps", "rs-census"), bigCM)
 	p := probetest.NewDeps(cs, sprawlDyn(rep))
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("large object must fail the check: %+v", res)
@@ -690,10 +727,10 @@ func TestSprawlGCKineGaugeScopeSeparate(t *testing.T) {
 		t.Fatal("kine large-object tuple missing from its own ledger")
 	}
 	// Counts ledger: exactly the census tuple, no kine keys leaked in.
-	if got := chk.emittedObjects.Last(); len(got) != 1 {
+	if got := chk.mc.Emitted().Last(); len(got) != 1 {
 		t.Fatalf("counts ledger holds %v, want only the census tuple", got)
 	}
-	if _, ok := chk.emittedObjects.Last()["vulnerabilityreports/apps"]; !ok {
+	if _, ok := chk.mc.Emitted().Last()["vulnerabilityreports/apps"]; !ok {
 		t.Fatal("census tuple missing from the counts ledger")
 	}
 }
@@ -824,7 +861,7 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 	})
 	repErr := sprawlReport(k8smeta.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-err", 3*time.Hour, ownerMissing)
 	pErr := probetest.NewDeps(csErr, sprawlDyn(repErr))
-	chkErr := NewAPIObjectSprawlReportGCCheck(pErr).(*apiObjectSprawlReportGCCheck)
+	chkErr := newSprawlTestHarness(pErr)
 	if chkErr.reportOwnerGone(probetest.SweepCtx(t.Context(), pErr), repErr) {
 		t.Fatal("reportOwnerGone must fail closed on p.Pod error")
 	}
@@ -853,7 +890,7 @@ func TestSprawlGCReportAndCICensusUseRV0(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected result: %+v", res)
@@ -955,7 +992,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		d.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeK0smotronChild, Now: func() time.Time { return base }})
 		probetest.FreezeNow(d, base)
 
-		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(d)
 		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
 			return 2048, 25 * time.Millisecond, nil
 		}
@@ -1033,7 +1070,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		dNoAPI.Cfg.HTTPContent.URL = promNoAPI.URL
 		dNoAPI.HTTPClient = promNoAPI.Client()
 		probetest.FreezeNow(dNoAPI, base)
-		chkNoAPI := NewAPIObjectSprawlReportGCCheck(dNoAPI).(*apiObjectSprawlReportGCCheck)
+		chkNoAPI := newSprawlTestHarness(dNoAPI)
 		if res := probetest.Drive(t, t.Context(), dNoAPI, chkNoAPI); !res.Pass {
 			t.Fatalf("below Tier 1 threshold with !HasAPIServerMetrics must pass, got %+v", res)
 		}
@@ -1095,7 +1132,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		dTier2.HTTPClient = promHighRSS.Client()
 		probetest.FreezeNow(dTier2, base)
 
-		chkTier2 := NewAPIObjectSprawlReportGCCheck(dTier2).(*apiObjectSprawlReportGCCheck)
+		chkTier2 := newSprawlTestHarness(dTier2)
 		chkTier2.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
 			return 0, 0, errors.New("403 forbidden")
 		}
@@ -1193,7 +1230,7 @@ func TestSprawlKineCRDOpenAPIBudgetTier1AndTier2Correlation(t *testing.T) {
 		d.Topology = kube.NewTopologyDetector(kube.TopologyOpts{Mode: kube.TopologyModeK0smotronMgmt, Now: func() time.Time { return base }})
 		probetest.FreezeNow(d, base)
 
-		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(d)
 		chk.kineCadence = probefw.HeavyCadence{Interval: 30 * time.Minute}
 		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
 			return 1024, 10 * time.Millisecond, nil
@@ -1283,7 +1320,7 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		d := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(bigCRD))
 		d.CRDSize = tbl
 		probetest.FreezeNow(d, base)
-		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(d)
 		chk.kineCadence = probefw.HeavyCadence{Interval: 30 * time.Minute}
 		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
 			return 1024, 10 * time.Millisecond, nil
@@ -1350,7 +1387,7 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		d.HTTPClient = promSrv.Client()
 		probetest.FreezeNow(d, base)
 
-		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(d)
 		chk.kineCadence = probefw.HeavyCadence{Interval: 30 * time.Minute}
 		chk.openAPIV3ProbeFn = func(context.Context) (int64, time.Duration, error) {
 			return 1024, 10 * time.Millisecond, nil
@@ -1389,7 +1426,7 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		d := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(crdOK))
 		d.CRDSize = tbl
 		probetest.FreezeNow(d, base)
-		chk := NewAPIObjectSprawlReportGCCheck(d).(*apiObjectSprawlReportGCCheck)
+		chk := newSprawlTestHarness(d)
 		chk.kineCadence = probefw.HeavyCadence{Interval: 30 * time.Minute}
 
 		// 1. Healthy baseline sets bytes=2048, latency=25ms.
@@ -1455,10 +1492,10 @@ func TestKineLargeObjectsCRDFourOhThreeTier2LimitErrAndOpenAPITimeout(t *testing
 		if err != nil {
 			t.Fatalf("kubernetes client: %v", err)
 		}
-		chkHTTP := NewAPIObjectSprawlReportGCCheck(probetest.NewDeps(
+		chkHTTP := newSprawlTestHarness(probetest.NewDeps(
 			httpCS,
 			sprawlDyn(crdOK),
-		)).(*apiObjectSprawlReportGCCheck)
+		))
 		chkHTTP.openAPIV3ProbeTimeout = 30 * time.Millisecond
 
 		srvMode.Store(1)

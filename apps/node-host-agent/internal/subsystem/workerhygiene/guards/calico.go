@@ -11,13 +11,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -31,6 +36,7 @@ const (
 	calicoRouteStallPodGrace     = 2 * time.Minute
 	calicoRouteStallAgentMinAge  = 5 * time.Minute
 	calicoVethGCMinAge           = 15 * time.Minute
+	calicoVethMaxReapPerCycle    = 10
 	// calicoProbeTimeout is the felix readiness probe deadline (5s,
 	// curl --max-time 5 parity with the other admin probes).
 	calicoProbeTimeout = 5 * time.Second
@@ -355,22 +361,42 @@ func podTooYoungForRestart(p *corev1.Pod, now time.Time, minAge time.Duration) b
 // node.Annotations["projectcalico.org/IPv4Address"] host IP != Node InternalIP
 // across ConsecNeeded cycles bounces the calico-node pod under the shared
 // last-calico-restart budget.
-func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
-	if felix == nil || c.d.Cfg.Client == nil || c.d.Cfg.NodeName == "" {
-		c.ipDriftFails = 0
-		return
+func (c *CalicoCheck) localCensusNode(ctx context.Context) (kubeutil.CensusNode, bool) {
+	if c.d.Cfg.Census != nil {
+		nodes, ok := c.d.Cfg.Census.Nodes(ctx)
+		if !ok {
+			return kubeutil.CensusNode{}, false
+		}
+		for i := range nodes {
+			if nodes[i].Name == c.d.Cfg.NodeName {
+				return nodes[i], true
+			}
+		}
+		return kubeutil.CensusNode{}, false
+	}
+	if c.d.Cfg.Client == nil {
+		return kubeutil.CensusNode{}, false
 	}
 	node, err := c.d.Cfg.Client.CoreV1().Nodes().Get(ctx, c.d.Cfg.NodeName, metav1.GetOptions{ResourceVersion: "0"})
 	if err != nil {
-		// Transient API failure — inconclusive, keep streak.
+		return kubeutil.CensusNode{}, false
+	}
+	return kubeutil.ProjectNode(node), true
+}
+
+func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, e *wdeps.CycleEnv, felix *corev1.Pod) {
+	if felix == nil || c.d.Cfg.NodeName == "" || (c.d.Cfg.Client == nil && c.d.Cfg.Census == nil) {
+		c.ipDriftFails = 0
+		return
+	}
+	node, ok := c.localCensusNode(ctx)
+	if !ok {
+		// Transient API failure / census unsynced — inconclusive, keep streak.
 		return
 	}
 	var internalIP string
-	for _, addr := range node.Status.Addresses {
-		if addr.Type == corev1.NodeInternalIP && addr.Address != "" {
-			internalIP = addr.Address
-			break
-		}
+	if len(node.InternalIPs) > 0 {
+		internalIP = node.InternalIPs[0]
 	}
 	calicoIP, _, _ := strings.Cut(strings.TrimSpace(node.Annotations["projectcalico.org/IPv4Address"]), "/")
 	if internalIP == "" || calicoIP == "" || calicoIP == internalIP {
@@ -458,6 +484,13 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv
 	if err != nil {
 		return
 	}
+	var (
+		refsLoaded    bool
+		refsOK        bool
+		routeRefs     map[string]bool
+		peerIfIndices map[int]bool
+		reaped        int
+	)
 	for _, ent := range entries {
 		name := ent.Name()
 		if !strings.HasPrefix(name, "cali") {
@@ -491,6 +524,17 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv
 				name, int(calicoVethGCMinAge.Minutes())))
 			continue
 		}
+		if !refsLoaded {
+			refsLoaded = true
+			routeRefs, peerIfIndices, refsOK = collectCalicoLiveRefs(d, env)
+		}
+		if !refsOK {
+			break
+		}
+		if routeRefs[name] || isLiveNetnsPeer(d.Cfg.SysClassNet, name, peerIfIndices) {
+			d.State.ClearBudget("veth-seen-" + name)
+			continue
+		}
 		if d.CycleHoldLocalAction(ctx, env) {
 			d.State.AppendLog("cleanup: calico-hygiene orphan veth delete held — cluster maintenance in progress")
 			break
@@ -508,12 +552,127 @@ func gcCalicoOrphanVeths(d *wdeps.Deps, ctx context.Context, env *wdeps.CycleEnv
 			"ACTION: calico-hygiene deleted orphan veth %s - carrier down >%dm (CNI DEL leak)",
 			name, int(calicoVethGCMinAge.Minutes())))
 		d.Actions.WithLabelValues(wdeps.CheckCalico, "veth_delete").Inc()
+		reaped++
+		if reaped >= calicoVethMaxReapPerCycle {
+			break
+		}
 	}
 	// Prune markers for ifaces that no longer exist.
 	d.State.PruneMarkers("veth-seen-", func(name string) bool {
 		_, err := os.Stat(filepath.Join(d.Cfg.SysClassNet, name))
 		return err == nil || !os.IsNotExist(err)
 	})
+}
+
+// collectCalicoLiveRefs gathers cali* interfaces referenced by host IPv4/IPv6
+// routing tables and peer ifindex values inside non-host (pod) network
+// namespaces. Fail-closed (ok=false) on unreadable non-missing proc route files.
+func collectCalicoLiveRefs(d *wdeps.Deps, env *wdeps.CycleEnv) (map[string]bool, map[int]bool, bool) {
+	routeRefs := map[string]bool{}
+	if !readProcRouteIfaces(d.Proc.File(1, "net", "route"), 0, routeRefs) {
+		return nil, nil, false
+	}
+	if !readProcRouteIfaces(d.Proc.File(1, "net", "ipv6_route"), 9, routeRefs) {
+		return nil, nil, false
+	}
+	peerIdx := collectPodNetnsPeerIfIndices(d, env)
+	return routeRefs, peerIdx, true
+}
+
+func readProcRouteIfaces(path string, ifaceCol int, out map[string]bool) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return os.IsNotExist(err) || procfs.IsGone(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	start := 0
+	if ifaceCol == 0 && len(lines) > 0 {
+		// /proc/net/route carries a header line ("Iface\tDestination\t...");
+		// /proc/net/ipv6_route has no header.
+		start = 1
+	}
+	for _, line := range lines[start:] {
+		fields := strings.Fields(line)
+		if len(fields) <= ifaceCol {
+			continue
+		}
+		iface := fields[ifaceCol]
+		if strings.HasPrefix(iface, "cali") {
+			out[iface] = true
+		}
+	}
+	return true
+}
+
+func collectPodNetnsPeerIfIndices(d *wdeps.Deps, env *wdeps.CycleEnv) map[int]bool {
+	out := map[int]bool{}
+	var pids []int
+	if env != nil && env.PidsOnce != nil {
+		pids = env.PidsOnce()
+	} else {
+		pids, _ = d.Proc.PIDs()
+	}
+	hostIno, hasHostIno := netnsInode(d.Proc.File(1, "ns", "net"))
+	seenNS := map[uint64]bool{}
+	if hasHostIno {
+		seenNS[hostIno] = true
+	}
+	useNetlink := (d.Cfg.ProcRoot == "" || d.Cfg.ProcRoot == "/proc") && os.Geteuid() == 0
+	for _, pid := range pids {
+		if pid <= 1 {
+			continue
+		}
+		ino, ok := netnsInode(d.Proc.File(pid, "ns", "net"))
+		if ok {
+			if seenNS[ino] {
+				continue
+			}
+			seenNS[ino] = true
+		} else if hasHostIno {
+			continue
+		}
+		if useNetlink {
+			_ = netlinkx.InNetNS(pid, func() error {
+				links, err := netlink.LinkList()
+				if err != nil {
+					return err
+				}
+				for _, l := range links {
+					if pi := l.Attrs().ParentIndex; pi > 0 {
+						out[pi] = true
+					}
+				}
+				return nil
+			})
+		}
+		netDir := d.Proc.File(pid, "root", "sys", "class", "net")
+		ifaces, err := os.ReadDir(netDir)
+		if err != nil {
+			continue
+		}
+		for _, iface := range ifaces {
+			raw, err := os.ReadFile(filepath.Join(netDir, iface.Name(), "iflink"))
+			if err != nil {
+				continue
+			}
+			if idx, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && idx > 0 {
+				out[idx] = true
+			}
+		}
+	}
+	return out
+}
+
+func isLiveNetnsPeer(sysClassNet, name string, peerIfIndices map[int]bool) bool {
+	if len(peerIfIndices) == 0 {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(sysClassNet, name, "ifindex"))
+	if err != nil {
+		return false
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	return err == nil && idx > 0 && peerIfIndices[idx]
 }
 
 func exitCalicoVethLeakLatch(d *wdeps.Deps) {

@@ -21,7 +21,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -34,10 +33,6 @@ import (
 type linkerdSidecarOOMCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// evented dedupes the LinkerdSidecarOOMKilled K8s Event per pod
 	// per termination count — a new OOM kill (restart bump) re-fires
 	// while a repeating status is reported once.
@@ -55,9 +50,15 @@ type linkerdSidecarOOMCheck struct {
 }
 
 // NewLinkerdSidecarOOMGuardCheck builds the linkerd-sidecar-oom-guard
-// check — its only state is the emitted-gauge ledger + event dedup.
+// check backed by probefw.NewManagedCheck.
 func NewLinkerdSidecarOOMGuardCheck(d *probefw.Deps) probefw.Check {
-	return &linkerdSidecarOOMCheck{Deps: d}
+	c := &linkerdSidecarOOMCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameLinkerdSidecarOOMGuard,
+		Gauge:     linkerdSidecarOOMGauge,
+		WhyPrefix: "linkerd-proxy OOMKilled inside 30m: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -129,14 +130,14 @@ func init() {
 // nativeSidecar pods report the proxy under initContainerStatuses,
 // classic sidecars under containerStatuses; scanning only one shape
 // blinds the check to the other half of the fleet.
-func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *linkerdSidecarOOMCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	var rep probefw.SweepReport
 	live := map[string]bool{}
 	for i := range pods {
 		pod := &pods[i]
@@ -149,7 +150,7 @@ func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
 		}
 		key := pod.Namespace + "/" + pod.Name
 		live[key] = true
-		rep.Emit(linkerdSidecarOOMGauge, key,
+		sc.Emit(key,
 			[]string{pod.Namespace, pod.Name},
 			fmt.Sprintf("%s (restarts=%d)", key, hits))
 		if p.evented.Add(fmt.Sprintf("%s/%s/%d", key, pod.UID, hits)) {
@@ -164,8 +165,7 @@ func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
 		}
 		return false
 	})
-	res := rep.Result(&p.emitted, linkerdSidecarOOMGauge.DeleteLabelValues,
-		"linkerd-proxy OOMKilled inside 30m: ", ", ")
+	res := sc.Finish()
 
 	// linkerd-init-deadlock — the init-order deadlock detector rides the same pod
 	// census as its own gauge/window/event (the oom emitted ledger
@@ -211,6 +211,16 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 	// be allowed to mature across sweeps, and pruning against the
 	// fired set would reset it every sweep (dead detector).
 	shape := map[string]bool{}
+	type deadlockCand struct {
+		pod      *corev1.Pod
+		offender corev1.ContainerStatus
+		key      string
+		arm      bool
+		scanIdx  int
+	}
+	var cands []deadlockCand
+	var scanPods []*corev1.Pod
+	var scanOffenders []string
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil {
@@ -231,22 +241,49 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 		// (a first crash whose backoff has not bumped the counter
 		// yet). A log read failure is inconclusive — not a flag.
 		arm := offender.RestartCount >= linkerdInitDeadlockRestarts
+		scanIdx := -1
 		if !arm && offender.Name != "" {
-			matched, err := kube.ReadPodLogTail(ctx, p.CS, pod,
-				kube.PodLogOpts{
-					// offender is an INIT container status — without
-					// Container the read resolves to a regular
-					// container (PodInitializing 400 on a Pending
-					// pod), never seeing the dial-refused line.
-					Container:    offender.Name,
-					TailLines:    probefw.DefaultTailLines,
-					SinceSeconds: 900,
-					MaxBytes:     probefw.LogMaxBytes,
-					Timeout:      probefw.LogTimeout,
-				}, func(line string) bool {
-					return strings.Contains(line, linkerdInitDeadlockRefused)
-				})
-			if err != nil {
+			scanIdx = len(scanPods)
+			scanPods = append(scanPods, pod)
+			scanOffenders = append(scanOffenders, offender.Name)
+		}
+		cands = append(cands, deadlockCand{
+			pod:      pod,
+			offender: offender,
+			key:      key,
+			arm:      arm,
+			scanIdx:  scanIdx,
+		})
+	}
+	var scans []kube.PodLogScan[bool]
+	if len(scanPods) > 0 {
+		offenderByPod := make(map[*corev1.Pod]string, len(scanPods))
+		for i, pod := range scanPods {
+			offenderByPod[pod] = scanOffenders[i]
+		}
+		scans = kube.ScanPodLogs(ctx, scanPods, linkerdH2LogWorkers,
+			func(sctx context.Context, pod *corev1.Pod) (bool, error) {
+				return kube.ReadPodLogTail(sctx, p.CS, pod,
+					kube.PodLogOpts{
+						// offender is an INIT container status — without
+						// Container the read resolves to a regular
+						// container (PodInitializing 400 on a Pending
+						// pod), never seeing the dial-refused line.
+						Container:    offenderByPod[pod],
+						TailLines:    probefw.DefaultTailLines,
+						SinceSeconds: 900,
+						MaxBytes:     probefw.LogMaxBytes,
+						Timeout:      probefw.LogTimeout,
+					}, func(line string) bool {
+						return strings.Contains(line, linkerdInitDeadlockRefused)
+					})
+			})
+	}
+	for _, cand := range cands {
+		pod, offender, key := cand.pod, cand.offender, cand.key
+		if !cand.arm && cand.scanIdx >= 0 {
+			sc := scans[cand.scanIdx]
+			if sc.Err != nil {
 				// Inconclusive, not clean — carry the pod's held
 				// deadlock series so a kubelet log flap cannot
 				// read as recovery. deadlockSince keeps its
@@ -262,7 +299,7 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 				}
 				continue
 			}
-			if !matched {
+			if !sc.Value {
 				continue
 			}
 		}
@@ -373,7 +410,7 @@ func (p *linkerdSidecarOOMCheck) emitDeadlockEvent(
 
 	now := p.Now()
 	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
-		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
+		Name:      k8sevents.TruncatedEventName(pod.Name, pod.Namespace+"/"+pod.Name, now),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -413,7 +450,7 @@ func (p *linkerdSidecarOOMCheck) emitOOMEvent(
 
 	now := p.Now()
 	if err := k8sevents.EmitWarningEvent(ctx, p.CS, k8sevents.WarningEvent{
-		Name:      fmt.Sprintf("%s.%x", pod.Name, now.UnixNano()),
+		Name:      k8sevents.TruncatedEventName(pod.Name, pod.Namespace+"/"+pod.Name, now),
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",

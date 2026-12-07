@@ -1,7 +1,7 @@
 //go:build linux
 
 // sockdiag_actions_linux.go — NETLINK_SOCK_DIAG destroy and listener-census
-// operations (DestroyListenersOnPort, DestroyStuckSynSent, ListenAddrs) split
+// operations (DestroyConnectedBySport, DestroyStuckSynSent, ListenAddrs) split
 // out of sockdiag_linux.go.
 package netlinkx
 
@@ -55,20 +55,6 @@ type sockMatch struct {
 	id      [sockidLen]byte
 }
 
-// DestroyListenersOnPort kills every TCP LISTEN socket bound to
-// port in pid's netns — the in-process `ss -K` listener helper.
-// Returns the number of sockets destroyed; a socket that vanished between
-// dump and destroy is not an error (the kernel simply matches nothing).
-func DestroyListenersOnPort(pid int, port uint16) (int, error) {
-	var killed int
-	err := InNetNS(pid, func() error {
-		var err error
-		killed, err = destroyListeners(port)
-		return err
-	})
-	return killed, err
-}
-
 // DestroyConnectedBySport kills connected TCP sockets (ESTABLISHED,
 // CLOSE_WAIT, FIN_WAIT1, FIN_WAIT2, CLOSING, LAST_ACK — explicitly excluding
 // TCP_LISTEN) with source port sport in pid's netns, matching `ss -K sport = :<port>`.
@@ -89,14 +75,14 @@ func DestroyConnectedBySport(pid int, sport uint16) (int, error) {
 // in-flight connect the kernel's own retransmit timer will resolve,
 // while retrans >= 4 means the peer is unreachable and the socket
 // pins an ephemeral port for minutes. maxKills bounds the destroy
-// storm per call. Same dump→sockid→SOCK_DESTROY sequence as
-// destroyListeners, filtered to TCP_SYN_SENT on both families.
+// storm per call. Same dump→sockid→SOCK_DESTROY sequence,
+// filtered to TCP_SYN_SENT on both families.
 // Returns the number of sockets destroyed.
 func DestroyStuckSynSent(pid int, minRetrans uint8, maxKills int) (int, error) {
 	var killed int
 	err := InNetNS(pid, func() error {
 		var err error
-		killed, err = destroyByState(pid, tcpStateSynSent, minRetrans, maxKills)
+		killed, err = destroyByState(tcpStateSynSent, minRetrans, maxKills)
 		return err
 	})
 	return killed, err
@@ -104,62 +90,99 @@ func DestroyStuckSynSent(pid int, minRetrans uint8, maxKills int) (int, error) {
 
 // destroyByState dumps the TCP table filtered to one idiag state
 // and SOCK_DESTROYs every sockid it finds whose idiag_retrans
-// reaches minRetrans — the generalized form of destroyListeners
-// (which is the LISTEN special case with a port filter). Runs
-// inside the caller's (already-scoped) netns.
-func destroyByState(pid int, state uint8, minRetrans uint8,
+// reaches minRetrans. Runs inside the caller's (already-scoped) netns.
+func destroyByState(state uint8, minRetrans uint8,
 	maxKills int) (int, error) {
-	fd, err := diagSock()
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
-
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	buf := *bufp
-
 	var matches []sockMatch
 	stateMask := uint32(1) << state
-	seq := uint32(0)
-	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		seq++
-		dumpSeq := seq
-		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
-			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
-			0, sa); err != nil {
-			return 0, fmt.Errorf("sock_diag send %d: %w", family, err)
-		}
-		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return collectStateSocketsWithSeq(b, dumpSeq, family, state, &matches)
-		}); err != nil {
-			if family == unix.AF_INET6 && noInet6Family(err) {
-				continue
+	if err := withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		matches = matches[:0]
+		sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+		seq := uint32(0)
+		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
+			seq++
+			dumpSeq := seq
+			if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
+				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
+				0, sa); err != nil {
+				return fmt.Errorf("sock_diag send %d: %w", family, err)
 			}
-			return 0, err
+			if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
+				return collectStateSocketsWithSeq(b, dumpSeq, family, state, &matches)
+			}); err != nil {
+				if family == unix.AF_INET6 && noInet6Family(err) {
+					continue
+				}
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 
 	// Only wedged sockets die: idiag_retrans >= minRetrans, capped
 	// at maxKills per call so one cycle cannot storm the kernel.
+	return destroyMatchedSockets(diagSock, wedgedSynSent(matches, minRetrans, maxKills))
+}
+
+func destroyMatchedSockets(openSock func() (int, error), targets []sockMatch) (int, error) {
+	if len(targets) == 0 {
+		return 0, nil
+	}
+	fd, err := openSock()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	}()
+	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+	bufp := diagBufPool.Get().(*[]byte)
+	defer diagBufPool.Put(bufp)
+	buf := *bufp
+
 	killed := 0
-	for i, m := range wedgedSynSent(matches, minRetrans, maxKills) {
+	var firstErr error
+	for i, m := range targets {
+		if fd < 0 {
+			var oerr error
+			fd, oerr = openSock()
+			if oerr != nil {
+				fd = -1
+				if firstErr == nil {
+					firstErr = oerr
+				}
+				return killed, firstErr
+			}
+		}
 		seq := uint32(100 + i)
 		req := diagRequest(seq, m.family, 0xFFF, &m.id,
 			unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
-		if err := unix.Sendto(fd, req, 0, sa); err != nil {
-			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
+		if serr := unix.Sendto(fd, req, 0, sa); serr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sock_diag destroy send: %w", serr)
+			}
+			_ = unix.Close(fd)
+			fd = -1
+			continue
 		}
 		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStepWithSeq(seq, &destroyed)); err != nil {
-			return killed, err
+		if rerr := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStepWithSeq(seq, &destroyed)); rerr != nil {
+			if firstErr == nil {
+				firstErr = rerr
+			}
+			_ = unix.Close(fd)
+			fd = -1
+			continue
 		}
 		if destroyed {
 			killed++
 		}
 	}
-	return killed, nil
+	return killed, firstErr
 }
 
 // wedgedSynSent selects the sockids eligible for SOCK_DESTROY:
@@ -207,14 +230,6 @@ func collectStateSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, st
 	return done, err
 }
 
-// destroyListeners runs the dump+destroy sequence inside the
-// caller's (already-scoped) netns.
-func destroyListeners(port uint16) (int, error) {
-	return destroyPortSockets(1<<tcpStateListen, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
-		return collectPortSocketsWithSeq(b, expectedSeq, family, 1<<tcpStateListen, port, matches)
-	})
-}
-
 func destroyConnectedBySport(sport uint16) (int, error) {
 	return destroyPortSockets(connectedTCPStateMask, func(b []byte, expectedSeq uint32, family uint8, matches *[]sockMatch) (bool, error) {
 		return collectPortSocketsWithSeq(b, expectedSeq, family, connectedTCPStateMask, sport, matches)
@@ -222,54 +237,34 @@ func destroyConnectedBySport(sport uint16) (int, error) {
 }
 
 func destroyPortSockets(stateMask uint32, collect func([]byte, uint32, uint8, *[]sockMatch) (bool, error)) (int, error) {
-	fd, err := diagSock()
-	if err != nil {
+	var matches []sockMatch
+	if err := withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		matches = matches[:0]
+		sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+		seq := uint32(0)
+		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
+			seq++
+			dumpSeq := seq
+			if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
+				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
+				0, sa); err != nil {
+				return fmt.Errorf("sock_diag send %d: %w", family, err)
+			}
+			if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
+				return collect(b, dumpSeq, family, &matches)
+			}); err != nil {
+				if family == unix.AF_INET6 && noInet6Family(err) {
+					continue // kernel has no IPv6 — nothing v6 to kill
+				}
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	defer func() { _ = unix.Close(fd) }()
-	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	buf := *bufp
-
-	var matches []sockMatch
-	seq := uint32(0)
-	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		seq++
-		dumpSeq := seq
-		if err := unix.Sendto(fd, diagRequest(dumpSeq, family, stateMask, nil,
-			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
-			0, sa); err != nil {
-			return 0, fmt.Errorf("sock_diag send %d: %w", family, err)
-		}
-		if err := diagRecvLoop(fd, buf, fmt.Sprintf("sock_diag recv %d", family), func(b []byte) (bool, error) {
-			return collect(b, dumpSeq, family, &matches)
-		}); err != nil {
-			if family == unix.AF_INET6 && noInet6Family(err) {
-				continue // kernel has no IPv6 — nothing v6 to kill
-			}
-			return 0, err
-		}
-	}
-
-	killed := 0
-	for i, m := range matches {
-		seq := uint32(100 + i)
-		req := diagRequest(seq, m.family, 0xFFF, &m.id,
-			unix.SOCK_DESTROY, unix.NLM_F_REQUEST|unix.NLM_F_ACK)
-		if err := unix.Sendto(fd, req, 0, sa); err != nil {
-			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
-		}
-		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStepWithSeq(seq, &destroyed)); err != nil {
-			return killed, err
-		}
-		if destroyed {
-			killed++
-		}
-	}
-	return killed, nil
+	return destroyMatchedSockets(diagSock, matches)
 }
 
 // collectPortSockets folds one recv batch of the dump into matches
@@ -293,13 +288,6 @@ func collectPortSocketsWithSeq(buf []byte, expectedSeq uint32, family uint8, sta
 		}
 	})
 	return done, err
-}
-
-// collectPortListeners folds one recv batch of the dump into
-// matches — LISTEN-state TCP sockets whose idiag_sport equals port.
-// Returns done=true on NLMSG_DONE (same contract as parseDiagMsgs).
-func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sockMatch) (bool, error) {
-	return collectPortSockets(buf, family, 1<<tcpStateListen, port, matches)
 }
 
 // collectPortConnected folds one recv batch of the dump into matches —
@@ -362,52 +350,45 @@ func ListenAddrs(pid int) (map[string]struct{}, error) {
 }
 
 func listenAddrsDump(out map[string]struct{}) error {
-	fd, err := diagSock()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
-
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	buf := *bufp
-
-	seq := uint32(30)
-	for _, spec := range []struct {
-		family uint8
-		proto  uint8
-	}{
-		{unix.AF_INET, unix.IPPROTO_TCP},
-		{unix.AF_INET, unix.IPPROTO_UDP},
-		{unix.AF_INET6, unix.IPPROTO_TCP},
-		{unix.AF_INET6, unix.IPPROTO_UDP},
-	} {
-		seq++
-		states := uint32(1) << tcpStateListen
-		if spec.proto == unix.IPPROTO_UDP {
-			states = uint32(0xFFF) &^ (uint32(1) << 1 /* TCP_ESTABLISHED */)
-		}
-		if err := unix.Sendto(fd, diagRequestProto(seq, spec.family,
-			spec.proto, states, nil,
-			unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
-			0, sa); err != nil {
-			return fmt.Errorf("sock_diag send %d/%d: %w",
-				spec.family, spec.proto, err)
-		}
-		dumpSeq := seq
-		if err := diagRecvLoop(fd, buf,
-			fmt.Sprintf("sock_diag recv %d/%d", spec.family, spec.proto),
-			func(b []byte) (bool, error) {
-				return parseListenAddrs(b, dumpSeq, spec.proto, out)
-			}); err != nil {
-			if spec.family == unix.AF_INET6 && noInet6Family(err) {
-				continue // kernel has no IPv6 — not an error
+	return withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		clear(out)
+		sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+		seq := uint32(30)
+		for _, spec := range []struct {
+			family uint8
+			proto  uint8
+		}{
+			{unix.AF_INET, unix.IPPROTO_TCP},
+			{unix.AF_INET, unix.IPPROTO_UDP},
+			{unix.AF_INET6, unix.IPPROTO_TCP},
+			{unix.AF_INET6, unix.IPPROTO_UDP},
+		} {
+			seq++
+			states := uint32(1) << tcpStateListen
+			if spec.proto == unix.IPPROTO_UDP {
+				states = uint32(0xFFF) &^ (uint32(1) << 1 /* TCP_ESTABLISHED */)
 			}
-			return err
+			if err := unix.Sendto(fd, diagRequestProto(seq, spec.family,
+				spec.proto, states, nil,
+				unix.SOCK_DIAG_BY_FAMILY, unix.NLM_F_REQUEST|unix.NLM_F_DUMP),
+				0, sa); err != nil {
+				return fmt.Errorf("sock_diag send %d/%d: %w",
+					spec.family, spec.proto, err)
+			}
+			dumpSeq := seq
+			if err := diagRecvLoop(fd, buf,
+				fmt.Sprintf("sock_diag recv %d/%d", spec.family, spec.proto),
+				func(b []byte) (bool, error) {
+					return parseListenAddrs(b, dumpSeq, spec.proto, out)
+				}); err != nil {
+				if spec.family == unix.AF_INET6 && noInet6Family(err) {
+					continue // kernel has no IPv6 — not an error
+				}
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // parseListenAddrs folds one dump batch into out — TCP rows only

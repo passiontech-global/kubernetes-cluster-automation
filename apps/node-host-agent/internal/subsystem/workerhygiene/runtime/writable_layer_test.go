@@ -46,6 +46,10 @@ func TestWritableLayerScanGatedByDiskPressure(t *testing.T) {
 			cfg.Disk.WLayerSnapshotsDir = snaps
 			wdepstest.WriteFile(t,
 				filepath.Join(snaps, "7", "fs", "big.bin"), strings.Repeat("x", 4096))
+			wdepstest.WriteFile(t,
+				filepath.Join(snaps, "committed-layer", "fs", "base.bin"), strings.Repeat("y", 8192))
+			wdepstest.WriteFile(t, cfg.MountinfoFile,
+				"10 1 0:50 / "+cfg.CtrTaskRoot+"/t-7/rootfs rw - overlay overlay rw,upperdir="+snaps+"/7/fs\n")
 			d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
 			d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
 				cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
@@ -117,5 +121,37 @@ func TestWritableLayerInitContainerLimitDoesNotExemptRegularContainer(t *testing
 	}
 	if len(evs.Items) != 1 || evs.Items[0].Reason != "ContainerWritableLayerBloat" {
 		t.Fatalf("expected ContainerWritableLayerBloat event when only InitContainer has limit, got %+v", evs.Items)
+	}
+}
+
+func TestWritableLayerSkipsCommittedImageLayers(t *testing.T) {
+	f := wdepstest.New(t)
+	cfg := f.Cfg
+	cfg.ApplyDefaults()
+	f.DiskUsed = 0.90
+	cfg.Disk.WLayerBloatThresholdBytes = 100
+	snaps := filepath.Join(cfg.K0sDataDir, "containerd", "io.containerd.snapshotter.v1.overlayfs", "snapshots")
+	cfg.Disk.WLayerSnapshotsDir = snaps
+	wdepstest.WriteFile(t, filepath.Join(snaps, "committed-only", "fs", "big.bin"), strings.Repeat("x", 500))
+	wdepstest.WriteFile(t, cfg.MountinfoFile, "1 1 0:1 / / rw - ext4 /dev/vda1 rw\n")
+
+	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
+		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	f.Bind(d)
+	d.Cycles, d.Actions = subframe.Counters("wl-test", "cycles", "actions")
+	w := &WritableLayerCheck{d: d}
+
+	var walked []string
+	w.writableLayerScan(context.Background(), &wdeps.CycleEnv{
+		APIOK:        true,
+		WorkerActive: true,
+		WalkOnce: func(root string) (int64, bool) {
+			walked = append(walked, root)
+			return 500, false
+		},
+	})
+	if len(walked) != 0 {
+		t.Fatalf("committed image layer without active upperdir mount must not be walked, got %v", walked)
 	}
 }

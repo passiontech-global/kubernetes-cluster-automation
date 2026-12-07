@@ -10,7 +10,6 @@
 package security
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -21,7 +20,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -59,16 +57,20 @@ func init() {
 }
 
 type workloadAdmissionBlockGuardCheck struct {
-	*probefw.Deps
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen state.FirstSeenLedger
 }
 
 // NewWorkloadAdmissionBlockGuardCheck builds the workload-admission-block-guard check.
 func NewWorkloadAdmissionBlockGuardCheck(d *probefw.Deps) probefw.Check {
-	return &workloadAdmissionBlockGuardCheck{Deps: d}
+	c := &workloadAdmissionBlockGuardCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameWorkloadAdmissionBlockGuard,
+		Gauge:         workloadAdmissionBlockedGauge,
+		WhyPrefix:     "workload admission blocked: ",
+		EventCooldown: admissionBlockEventCooldown,
+		EventMaxSweep: admissionBlockMaxEventsSweep,
+		Run:           c.run,
+	})
 }
 
 type admissionBlockCandidate struct {
@@ -99,16 +101,15 @@ func eventStartTime(e *corev1.Event) time.Time {
 	return e.CreationTimestamp.Time
 }
 
-func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, admissionBlockEventCooldown)
+func (c *workloadAdmissionBlockGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	holdKinds := map[string]bool{}
 
 	// Full typed ReplicaSet list (AllReplicaSets is PartialObjectMetadata-only;
 	// AllTypedReplicaSets uses ResourceVersion="0" and memoizes per sweep).
-	rss, err := c.AllTypedReplicaSets(ctx)
+	rss, err := sc.Deps.AllTypedReplicaSets(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("WARN: ReplicaSet list skipped (403)", "error", err)
@@ -118,7 +119,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 			return probefw.Result{Infra: fmt.Errorf("list replicasets: %w", err)}
 		}
 	}
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := sc.Deps.AllStatefulSets(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("WARN: StatefulSet list skipped (403)", "error", err)
@@ -128,7 +129,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 			return probefw.Result{Infra: fmt.Errorf("list statefulsets: %w", err)}
 		}
 	}
-	dss, err := c.AllDaemonSets(ctx)
+	dss, err := sc.Deps.AllDaemonSets(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("WARN: DaemonSet list skipped (403)", "error", err)
@@ -235,7 +236,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 	var failedCreateByObj map[string]failedCreateInfo
 	eventsBlocked := false
 	if len(candidates) > 0 {
-		evs, err := c.EventsWithReason(ctx, "FailedCreate")
+		evs, err := sc.Deps.EventsWithReason(ctx, "FailedCreate")
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				log.V(1).Info("WARN: FailedCreate event list skipped (403)", "error", err)
@@ -251,7 +252,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 				ev := &evs[i]
 				evTime := k8sevents.EventTime(ev)
 				d := now.Sub(evTime)
-				if d < 0 || d > admissionBlockEventMaxAge {
+				if d < -time.Minute || d > admissionBlockEventMaxAge {
 					continue
 				}
 				ns := ev.InvolvedObject.Namespace
@@ -272,8 +273,6 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
-	var rep probefw.SweepReport
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionBlockEventCooldown, admissionBlockMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadAdmissionBlockGuard), now)
 	liveKeys := map[string]bool{}
 
 	for _, cand := range candidates {
@@ -311,14 +310,13 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 			continue
 		}
 
-		rep.Flag(workloadAdmissionBlockedGauge, workloadKey+"/"+reason, []string{cand.ns, cand.kind, cand.name, reason})
-		rep.Find(fmt.Sprintf("%s (%s)", workloadKey, reason))
+		sc.Emit(workloadKey+"/"+reason, []string{cand.ns, cand.kind, cand.name, reason}, fmt.Sprintf("%s (%s)", workloadKey, reason))
 
 		cooldownKey := "admblock." + cand.kind + "." + cand.ns + "." + cand.name + "." + reason
 		note := fmt.Sprintf("%s %s/%s blocked from pod creation (%s): %s",
 			cand.kind, cand.ns, cand.name, reason, msg)
-		if !em.Capped() {
-			em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+		if !sc.Events.Capped() {
+			sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 				Namespace: cand.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "apps/v1",
@@ -334,7 +332,9 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 
 	for kind := range holdKinds {
-		carryAdmissionBlockByKind(&rep, &c.emitted, kind)
+		sc.CarryLedgerWhere(kind+" list skipped", func(_ string, lv []string) bool {
+			return len(lv) >= 2 && lv[1] == kind
+		})
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -344,14 +344,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 		kind, _, _ := strings.Cut(k, "/")
 		return holdKinds[kind]
 	})
-	return rep.Result(&c.emitted, workloadAdmissionBlockedGauge.DeleteLabelValues,
-		"workload admission blocked: ", ", ")
-}
-
-func carryAdmissionBlockByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	rep.CarryLedgerWhere(ledger, kind+" list skipped", func(_ string, lv []string) bool {
-		return len(lv) >= 2 && lv[1] == kind
-	})
+	return sc.Finish()
 }
 
 func classifyAdmissionBlockReason(msg string) string {

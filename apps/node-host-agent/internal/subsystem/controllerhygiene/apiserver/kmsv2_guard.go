@@ -11,13 +11,14 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -209,41 +210,8 @@ func (c *KMSv2Check) discoverKMSv2() (sockets []string, providerCount int, confi
 	return sockets, providerCount, configured, ""
 }
 
-func procHasRootUID(statusPath string) bool {
-	ruid, euid, err := procfs.ReadStatusUIDs(statusPath)
-	return err == nil && ruid == 0 && euid == 0
-}
-
 func findAPIServerCmdline(d *cdeps.Deps) ([]string, bool) {
-	pids, err := d.Proc.PIDs()
-	if err != nil {
-		return nil, false
-	}
-	slices.Sort(pids)
-	for _, pid := range pids {
-		st, ok := d.Proc.Stat(pid)
-		if !ok || len(st.Fields) == 0 {
-			continue
-		}
-		// Never touch mm-backed cmdline on D/Z/X/x tasks.
-		switch st.Fields[0] {
-		case "D", "Z", "X", "x":
-			continue
-		}
-		if !st.HasComm || st.Comm != "kube-apiserver" {
-			continue
-		}
-		// Anti-spoof: only trust the real root-owned kube-apiserver inside
-		// k0scontroller.service (never a container/unprivileged process
-		// spoofing comm="kube-apiserver").
-		if !d.Proc.CgroupContains(pid, cdeps.K0sControllerCgroupSubstr) ||
-			d.Proc.CgroupContains(pid, "kubepods") ||
-			!procHasRootUID(d.Proc.File(pid, "status")) {
-			continue
-		}
-		return d.Proc.Cmdline(pid), true
-	}
-	return nil, false
+	return d.FindAPIServerCmdline()
 }
 
 func (c *KMSv2Check) findEncryptionConfigFromProc() string {
@@ -324,6 +292,10 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 			}
 			continue
 		}
+		var body []byte
+		if !kmsConfigured && resp.StatusCode == http.StatusInternalServerError {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, kmsHealthzMaxRead))
+		}
 		httpx.DrainAndClose(resp.Body, kmsHealthzMaxRead)
 		_ = resp.Body.Close()
 		cancel()
@@ -331,8 +303,21 @@ func (c *KMSv2Check) probeHealthzProviders(ctx context.Context, count int, kmsCo
 		if resp.StatusCode == http.StatusNotFound {
 			continue
 		}
-		configured = true
-		if resp.StatusCode/100 != 2 {
+		if resp.StatusCode/100 == 2 {
+			configured = true
+			continue
+		}
+		if kmsConfigured {
+			configured = true
+			reasons = append(reasons, fmt.Sprintf("/healthz/kms-provider-%d HTTP %d", i, resp.StatusCode))
+			continue
+		}
+		// When !kmsConfigured, only treat HTTP 500 whose bounded body
+		// explicitly names kms-provider- as evidence KMSv2 is configured;
+		// ignore 401/403/429/503/504 or generic 500s.
+		if resp.StatusCode == http.StatusInternalServerError &&
+			bytes.Contains(body, []byte("kms-provider-")) {
+			configured = true
 			reasons = append(reasons, fmt.Sprintf("/healthz/kms-provider-%d HTTP %d", i, resp.StatusCode))
 		}
 	}

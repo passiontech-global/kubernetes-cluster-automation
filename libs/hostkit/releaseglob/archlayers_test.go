@@ -145,6 +145,11 @@ depguard:
       deny:
         - {pkg: "os", desc: "no os"}
       deny_matrices: [grp]
+    - name: zero_indent_seq
+      files:
+      - "**/zero/**"
+      deny:
+        - {pkg: "io", desc: "no io"}
 `
 	cfg, err := ParseArchLayers(sample)
 	if err != nil {

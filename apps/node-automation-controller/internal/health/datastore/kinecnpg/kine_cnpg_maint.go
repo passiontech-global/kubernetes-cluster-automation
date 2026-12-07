@@ -15,7 +15,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -40,6 +39,7 @@ const (
 	defaultReindexWindow   = "02:00-04:00"
 	defaultSSLMode         = "require"
 	reindexWindowCooldown  = 20 * time.Hour
+	historyCleanCooldown   = time.Hour
 	urgentBloatIndexRatio  = 3
 	urgentBloatMinIdxBytes = 1 << 30
 	statsQueryTimeout      = 15 * time.Second
@@ -249,6 +249,7 @@ func parseTargets(raw, defaultWindow string) ([]targetConfig, error) {
 // KineCNPGMaintCheck implements periodic Kine CNPG primary stats export,
 // advisory-locked emergency compaction, and scheduled CONCURRENTLY reindexing.
 type KineCNPGMaintCheck struct {
+	*probefw.ManagedCheck
 	*probefw.Deps
 
 	targetsRaw     string
@@ -271,8 +272,14 @@ type KineCNPGMaintCheck struct {
 	lastReindexAt      map[string]time.Time
 	lastUrgentReidx    map[string]time.Time
 	historyCleanCursor map[string]int64
+	lastHistoryClean   map[string]historyCleanState
 	opener             sessionOpener
 	pauseSleepFn       func(ctx context.Context, d time.Duration) error
+}
+
+type historyCleanState struct {
+	compactRev int64
+	at         time.Time
 }
 
 // NewKineCNPGMaintCheck constructs kine-cnpg-maint and resolves all env knobs once.
@@ -283,12 +290,12 @@ func NewKineCNPGMaintCheck(d *probefw.Deps) probefw.Check {
 	watchTail := int64(envx.GetenvIntMin("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", defaultWatchTail, 100))
 	chunkRevs := int64(envx.GetenvIntMin("NODE_AUTOMATION_KINE_CNPG_CHUNK_REVS", defaultChunkRevs, 1000))
 	maxChunks := envx.GetenvIntMin("NODE_AUTOMATION_KINE_CNPG_MAX_CHUNKS", defaultMaxChunks, 1)
-	chunkPause := envx.GetenvDuration("NODE_AUTOMATION_KINE_CNPG_CHUNK_PAUSE", defaultChunkPause)
+	chunkPause := envx.Duration("NODE_AUTOMATION_KINE_CNPG_CHUNK_PAUSE", defaultChunkPause)
 	defWindow := envx.Getenv("NODE_AUTOMATION_KINE_CNPG_REINDEX_WINDOW", defaultReindexWindow)
 	defSSL := envx.Getenv("NODE_AUTOMATION_KINE_CNPG_SSL_MODE", defaultSSLMode)
 
 	targets, parseErr := parseTargets(targetsRaw, defWindow)
-	return &KineCNPGMaintCheck{
+	c := &KineCNPGMaintCheck{
 		Deps:               d,
 		targetsRaw:         targetsRaw,
 		targets:            targets,
@@ -304,9 +311,15 @@ func NewKineCNPGMaintCheck(d *probefw.Deps) probefw.Check {
 		lastReindexAt:      map[string]time.Time{},
 		lastUrgentReidx:    map[string]time.Time{},
 		historyCleanCursor: map[string]int64{},
+		lastHistoryClean:   map[string]historyCleanState{},
 		opener:             openPGXSession,
 		pauseSleepFn:       sleepCtx,
 	}
+	c.ManagedCheck = probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameKineCNPGMaint,
+		Run:  c.run,
+	})
+	return c
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -330,8 +343,7 @@ func (c *KineCNPGMaintCheck) PerCheckTimeout() time.Duration {
 	return maintCheckTimeout
 }
 
-// Run audits and maintains each configured CNPG Kine primary cluster.
-func (c *KineCNPGMaintCheck) Run(ctx context.Context) probefw.Result {
+func (c *KineCNPGMaintCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKineCNPGMaint)
 	if c.Policy != nil {
 		ctx = heal.WithPolicy(ctx, c.Policy)
@@ -353,8 +365,8 @@ func (c *KineCNPGMaintCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Pass: true}
 	}
 
-	log := logf.FromContext(ctx)
-	now := c.Now()
+	log := sc.Log
+	now := sc.Now
 	opener := c.opener
 	if opener == nil {
 		opener = openPGXSession
@@ -449,13 +461,17 @@ func (c *KineCNPGMaintCheck) runClusterMaint(
 	if invErr != nil {
 		log.Error(invErr, "list invalid kine indexes failed", "cluster", key)
 		summaryRep.InfraErr(fmt.Errorf("cluster %s list invalid indexes: %w", key, invErr))
+		if lv, ok := c.invalidIdxEmit.Last()[key]; ok {
+			invalidRep.Carry(key, lv)
+		}
 	} else {
 		invalidRep.Set(kineCNPGInvalidIndexesGauge, float64(len(invalids)), key, []string{key})
 	}
 
 	// Emergency paced chunked compaction when horizon/rows exceeds thresholds.
+	compacted := false
 	if horizon > c.retainedMax || st.rows > c.rowsMax {
-		c.runCompaction(ctx, log, sess, tgt, st, horizon, summaryRep)
+		compacted = c.runCompaction(ctx, log, sess, tgt, st, horizon, summaryRep)
 	}
 
 	// Scheduled REINDEX TABLE CONCURRENTLY during per-cluster maintenance window,
@@ -466,6 +482,22 @@ func (c *KineCNPGMaintCheck) runClusterMaint(
 	scheduledDue := tgt.window.contains(actionNow) && actionNow.Sub(c.lastReindexAt[key]) >= reindexWindowCooldown
 	urgentBloat := isUrgentIndexBloat(st.heapBytes, st.indexBytes) && actionNow.Sub(c.lastUrgentReidx[key]) >= reindexWindowCooldown
 	if scheduledDue || urgentBloat {
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < maintQueryTimeout {
+			log.Info("skip kine-cnpg reindex: insufficient remaining check deadline",
+				"cluster", key, "remaining", time.Until(deadline).Round(time.Second), "need", maintQueryTimeout)
+			return
+		}
+		if compacted || invErr != nil {
+			refCtx, refCancel := context.WithTimeout(ctx, statsQueryTimeout)
+			freshInvalids, refErr := sess.ListInvalidIndexes(refCtx, tgt.table)
+			refCancel()
+			if refErr == nil {
+				invalids = freshInvalids
+				invalidRep.Set(kineCNPGInvalidIndexesGauge, float64(len(invalids)), key, []string{key})
+			} else {
+				log.Error(refErr, "refresh invalid kine indexes before reindex failed", "cluster", key)
+			}
+		}
 		if c.runReindex(ctx, log, sess, tgt, invalids, urgentBloat && !scheduledDue, summaryRep) {
 			if scheduledDue {
 				c.lastReindexAt[key] = actionNow
@@ -511,11 +543,11 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	initial kineStats,
 	initialHorizon int64,
 	summaryRep *probefw.SweepReport,
-) {
+) bool {
 	key := tgt.clusterKey()
 	gateNow := c.Now()
 	if !c.allowSQLMaint(ctx, log, "compact-kine-cnpg:"+key, key+"/compact", gateNow) {
-		return
+		return false
 	}
 	lockCtx, lockCancel := context.WithTimeout(ctx, maintQueryTimeout)
 	defer lockCancel()
@@ -524,13 +556,13 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	if err != nil {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s advisory lock: %w", key, err))
-		return
+		return false
 	}
 	if !acquired {
 		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg emergency compaction: advisory lock busy", "cluster", key)
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "skipped_lock_busy").Inc()
-		return
+		return false
 	}
 	defer func() {
 		uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -545,17 +577,17 @@ func (c *KineCNPGMaintCheck) runCompaction(
 	if err != nil {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s re-read stats under lock: %w", key, err))
-		return
+		return false
 	}
 	horizon := cur.head - cur.compactRev
 	if cur.head <= c.watchTail {
 		c.RefundGrant(ctx, gateNow)
 		log.Info("skip kine-cnpg compaction: head inside watch tail", "cluster", key, "head", cur.head, "tail", c.watchTail)
-		return
+		return false
 	}
 	if horizon <= c.retainedMax && cur.rows <= c.rowsMax {
 		c.RefundGrant(ctx, gateNow)
-		return
+		return false
 	}
 
 	target := cur.head - c.watchTail
@@ -576,12 +608,18 @@ func (c *KineCNPGMaintCheck) runCompaction(
 				curLo = cursor
 				firstChunkInclusive = false
 			} else {
+				if last, ok := c.lastHistoryClean[key]; ok && last.compactRev == cur.compactRev && gateNow.Sub(last.at) < historyCleanCooldown {
+					c.RefundGrant(ctx, gateNow)
+					log.Info("skip kine-cnpg below-horizon history sweep: cooled down after 0-row pass",
+						"cluster", key, "compactRev", cur.compactRev)
+					return false
+				}
 				curLo = cur.minID
 				firstChunkInclusive = true
 			}
 		} else {
 			c.RefundGrant(ctx, gateNow)
-			return
+			return false
 		}
 	}
 
@@ -598,32 +636,53 @@ func (c *KineCNPGMaintCheck) runCompaction(
 		if cerr != nil {
 			kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 			summaryRep.InfraErr(fmt.Errorf("cluster %s compact chunk (%d..%d): %w", key, curLo, next, cerr))
-			return
+			return true
 		}
 		totalDeleted += deleted
 		curLo = next
 		if !advanceMarker {
 			c.historyCleanCursor[key] = curLo
+			if deleted > 0 && c.lastHistoryClean != nil {
+				delete(c.lastHistoryClean, key)
+			}
 		}
 		if curLo < target && chunks+1 < c.maxChunks {
 			if serr := sleepFn(lockCtx, c.chunkPause); serr != nil {
 				kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 				summaryRep.InfraErr(serr)
-				return
+				return true
 			}
+		}
+	}
+
+	if !advanceMarker && curLo >= target {
+		delete(c.historyCleanCursor, key)
+		if totalDeleted == 0 {
+			if c.lastHistoryClean == nil {
+				c.lastHistoryClean = map[string]historyCleanState{}
+			}
+			c.lastHistoryClean[key] = historyCleanState{
+				compactRev: cur.compactRev,
+				at:         c.Now(),
+			}
+			kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
+			log.Info("kine-cnpg below-horizon history sweep completed with 0 rows deleted",
+				"cluster", key, "compactRev", cur.compactRev, "rowsBefore", cur.rows)
+			return true
 		}
 	}
 
 	if verr := sess.VacuumAnalyze(lockCtx, tgt.table); verr != nil {
 		kineCNPGCompactionRunsTotal.WithLabelValues(key, "error").Inc()
 		summaryRep.InfraErr(fmt.Errorf("cluster %s VACUUM (ANALYZE): %w", key, verr))
-		return
+		return true
 	}
 	kineCNPGCompactionRunsTotal.WithLabelValues(key, "ok").Inc()
 	log.Info("kine-cnpg emergency compaction completed",
 		"cluster", key, "initialHorizon", initialHorizon, "deleted", totalDeleted,
 		"rowsBefore", cur.rows, "cursor", curLo, "advanceMarker", advanceMarker)
 	_ = initial
+	return true
 }
 
 func nextChunkHi(curLo, target, chunkRevs int64) int64 {

@@ -131,5 +131,6 @@ func (d *Deps) RefreshWatchdogConf() {
 	} else {
 		d.Cfg.CCMLeaseLoss.Servers = nil
 	}
+	d.Cfg.Watchdog = wd
 	d.WdApplied = wd
 }

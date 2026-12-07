@@ -25,21 +25,7 @@ type TimedSeenSet struct {
 func (s *TimedSeenSet) SetMaxEntries(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.maxEntries = normalizeMaxEntries(n)
-	if limit := resolveMaxEntries(s.maxEntries); limit > 0 {
-		for len(s.seen) > limit {
-			if k, _, ok := s.idx.popOldest(); ok {
-				delete(s.seen, k)
-			} else {
-				break
-			}
-		}
-		if len(s.seen) == 0 {
-			s.seen = nil
-			s.idx.clear()
-			s.maxAt = time.Time{}
-		}
-	}
+	setTimeMapMaxEntries(&s.seen, &s.idx, &s.maxAt, &s.maxEntries, n)
 }
 
 // SetTTL configures an optional default expiry window for Add and
@@ -94,17 +80,7 @@ func (s *TimedSeenSet) addLocked(key string, now time.Time) bool {
 		}
 		s.seen[key] = now
 		s.idx.upsert(key, now)
-		if s.maxAt.IsZero() || now.After(s.maxAt) {
-			s.maxAt = now
-		} else if prev.Equal(s.maxAt) {
-			var newMax time.Time
-			for _, at := range s.seen {
-				if newMax.IsZero() || at.After(newMax) {
-					newMax = at
-				}
-			}
-			s.maxAt = newMax
-		}
+		updateTimeMaxAt(&s.maxAt, prev, true, now, s.seen)
 		return true
 	}
 
@@ -116,9 +92,7 @@ func (s *TimedSeenSet) addLocked(key string, now time.Time) bool {
 	}
 	s.seen[key] = now
 	s.idx.upsert(key, now)
-	if s.maxAt.IsZero() || now.After(s.maxAt) {
-		s.maxAt = now
-	}
+	updateTimeMaxAt(&s.maxAt, time.Time{}, false, now, s.seen)
 	return true
 }
 
@@ -154,13 +128,7 @@ func (s *TimedSeenSet) evictForInsertLocked(now time.Time, limit int) {
 			s.maxAt = newMax
 		}
 	}
-	for len(s.seen) >= limit {
-		k, _, ok := s.idx.popOldest()
-		if !ok {
-			break
-		}
-		delete(s.seen, k)
-	}
+	evictTimeMapOverflow(s.seen, &s.idx, limit)
 	if len(s.seen) == 0 {
 		s.seen = nil
 		s.idx.clear()
@@ -209,13 +177,7 @@ func (s *TimedSeenSet) Len() int {
 func (s *TimedSeenSet) Forget(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.seen, key)
-	s.idx.remove(key)
-	if len(s.seen) == 0 {
-		s.seen = nil
-		s.idx.clear()
-		s.maxAt = time.Time{}
-	}
+	forgetTimeMapKey(&s.seen, &s.idx, &s.maxAt, key)
 }
 
 // Clear drops every tracked key.
@@ -233,20 +195,7 @@ func (s *TimedSeenSet) Clear() {
 func (s *TimedSeenSet) Prune(live func(key string) bool) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pruned := 0
-	for k := range s.seen {
-		if !live(k) {
-			delete(s.seen, k)
-			s.idx.remove(k)
-			pruned++
-		}
-	}
-	if len(s.seen) == 0 {
-		s.seen = nil
-		s.idx.clear()
-		s.maxAt = time.Time{}
-	}
-	return pruned
+	return pruneTimeMap(&s.seen, &s.idx, &s.maxAt, live)
 }
 
 // PruneExpired evicts every entry older than maxAge (or further in the
@@ -259,39 +208,9 @@ func (s *TimedSeenSet) PruneExpired(now time.Time, maxAge time.Duration) int {
 }
 
 func (s *TimedSeenSet) pruneExpiredLocked(now time.Time, maxAge time.Duration) int {
-	pruned := 0
-	for {
-		k, at, ok := s.idx.peekOldest()
-		if !ok {
-			break
-		}
-		if now.Sub(at) > maxAge {
-			s.idx.popOldest()
-			delete(s.seen, k)
-			pruned++
-			continue
-		}
-		break
-	}
-	if !s.maxAt.IsZero() && now.Sub(s.maxAt) < -cooldownFutureSkew {
-		var newMax time.Time
-		for k, at := range s.seen {
-			if delta := now.Sub(at); delta > maxAge || delta < -cooldownFutureSkew {
-				delete(s.seen, k)
-				s.idx.remove(k)
-				pruned++
-				continue
-			}
-			if newMax.IsZero() || at.After(newMax) {
-				newMax = at
-			}
-		}
-		s.maxAt = newMax
-	}
-	if len(s.seen) == 0 {
+	pruned, empty := pruneExpiredTimeMap(s.seen, &s.idx, &s.maxAt, now, maxAge)
+	if empty {
 		s.seen = nil
-		s.idx.clear()
-		s.maxAt = time.Time{}
 	}
 	return pruned
 }

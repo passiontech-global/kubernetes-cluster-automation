@@ -32,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -75,32 +74,52 @@ type fluxImgGuardCheck struct {
 
 	breakEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	runHistory    map[string][]time.Time
-	lastSeenRun   map[string]time.Time
-	wedgedRepos   map[string]bool
+	firstSeen   state.FirstSeenLedger
+	runHistory  map[string][]time.Time
+	lastSeenRun map[string]time.Time
+	wedgedRepos map[string]bool
 }
 
 // NewFluxImageAutomationGuard constructs the flux-image-automation-guard check,
 // resolving NODE_AUTOMATION_FLUX_IMAGE_AUTO_BREAK_ENABLED once at construction.
 func NewFluxImageAutomationGuard(d *probefw.Deps) probefw.Check {
-	return &fluxImgGuardCheck{
+	c := &fluxImgGuardCheck{
 		Deps:         d,
 		breakEnabled: envx.Gate("NODE_AUTOMATION_FLUX_IMAGE_AUTO_BREAK_ENABLED", false),
 		runHistory:   map[string][]time.Time{},
 		lastSeenRun:  map[string]time.Time{},
 		wedgedRepos:  map[string]bool{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameFluxImageAutomationGuard,
+		Gauge:         fluxImgUnhealthyGauge,
+		WhyPrefix:     "flux image automation issues: ",
+		EventCooldown: fluxImgEventCooldown,
+		Run:           c.run,
+	})
 }
 
-func (c *fluxImgGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, fluxImgEventCooldown)
+func newFluxImageAutomationGuardForTest(d *probefw.Deps) (*fluxImgGuardCheck, probefw.Check) {
+	c := &fluxImgGuardCheck{
+		Deps:         d,
+		breakEnabled: envx.Gate("NODE_AUTOMATION_FLUX_IMAGE_AUTO_BREAK_ENABLED", false),
+		runHistory:   map[string][]time.Time{},
+		lastSeenRun:  map[string]time.Time{},
+		wedgedRepos:  map[string]bool{},
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameFluxImageAutomationGuard,
+		Gauge:         fluxImgUnhealthyGauge,
+		WhyPrefix:     "flux image automation issues: ",
+		EventCooldown: fluxImgEventCooldown,
+		Run:           c.run,
+	})
+}
 
-	var rep probefw.SweepReport
+func (c *fluxImgGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+
 	if c.Dyn == nil {
 		return probefw.Result{Infra: fmt.Errorf("no dynamic client — %s unverifiable", CheckNameFluxImageAutomationGuard)}
 	}
@@ -109,9 +128,9 @@ func (c *fluxImgGuardCheck) Run(ctx context.Context) probefw.Result {
 	liveAutos := map[string]bool{}
 	liveRepos := map[string]bool{}
 
-	repoFailed := c.scanImageRepositories(ctx, log, now, &rep, liveFirstSeen, liveRepos)
-	policyFailed := c.scanImagePolicies(ctx, log, now, &rep, liveFirstSeen)
-	autoFailed := c.scanImageUpdateAutomations(ctx, log, now, &rep, liveFirstSeen, liveAutos)
+	repoFailed := c.scanImageRepositories(ctx, log, now, sc, liveFirstSeen, liveRepos)
+	policyFailed := c.scanImagePolicies(ctx, log, now, sc, liveFirstSeen)
+	autoFailed := c.scanImageUpdateAutomations(ctx, log, now, sc, liveFirstSeen, liveAutos)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -144,15 +163,14 @@ func (c *fluxImgGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	return rep.Result(&c.emitted, fluxImgUnhealthyGauge.DeleteLabelValues,
-		"flux image automation issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *fluxImgGuardCheck) scanImageRepositories(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 	liveRepos map[string]bool,
 ) bool {
@@ -163,15 +181,15 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("ImageRepository list skipped (403)", "error", err)
-			rep.CarryLedgerWhere(&c.emitted, "imagerepository list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("imagerepository list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "ImageRepository"
 			})
 			return true
 		}
-		rep.CarryLedgerWhere(&c.emitted, "imagerepository list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("imagerepository list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImageRepository"
 		})
-		rep.InfraErr(fmt.Errorf("list imagerepositories: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list imagerepositories: %w", err))
 		return true
 	}
 
@@ -190,20 +208,20 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 		}
 		if ready.Status == "False" {
 			if fluxImgIsRateLimit429(ready.Message) {
-				rep.Emit(fluxImgUnhealthyGauge, "ImageRepository/"+repoKey+"/"+fluxImgReasonRegistry429,
+				sc.Emit("ImageRepository/"+repoKey+"/"+fluxImgReasonRegistry429,
 					[]string{ns, "ImageRepository", name, fluxImgReasonRegistry429},
 					fmt.Sprintf("ImageRepository %s registry 429: %s", repoKey, ready.Message))
-				c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageRepository", ns, name, obj.GetUID(),
+				c.emitWarning(ctx, sc, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageRepository", ns, name, obj.GetUID(),
 					fmt.Sprintf("Flux ImageRepository %s hit registry 429 rate limit: %s", repoKey, ready.Message))
 				continue
 			}
 			c.wedgedRepos[repoKey] = true
 			fsKey := "imgrepo/" + repoKey
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, ready.LastTransitionTime, now, fluxImgNotReadyMinAge, liveFirstSeen, log) {
-				rep.Emit(fluxImgUnhealthyGauge, "ImageRepository/"+repoKey+"/"+fluxImgReasonNotReady,
+				sc.Emit("ImageRepository/"+repoKey+"/"+fluxImgReasonNotReady,
 					[]string{ns, "ImageRepository", name, fluxImgReasonNotReady},
 					fmt.Sprintf("ImageRepository %s Ready=False >=%s (%s)", repoKey, fluxImgNotReadyMinAge, ready.Reason))
-				c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageRepository", ns, name, obj.GetUID(),
+				c.emitWarning(ctx, sc, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageRepository", ns, name, obj.GetUID(),
 					fmt.Sprintf("Flux ImageRepository %s Ready=False >=%s: %s", repoKey, fluxImgNotReadyMinAge, ready.Message))
 			}
 			continue
@@ -223,7 +241,7 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) bool {
 	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImagePolicyGVRs, c.SafeAllUnstructured)
@@ -233,15 +251,15 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("ImagePolicy list skipped (403)", "error", err)
-			rep.CarryLedgerWhere(&c.emitted, "imagepolicy list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("imagepolicy list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "ImagePolicy"
 			})
 			return true
 		}
-		rep.CarryLedgerWhere(&c.emitted, "imagepolicy list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("imagepolicy list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImagePolicy"
 		})
-		rep.InfraErr(fmt.Errorf("list imagepolicies: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list imagepolicies: %w", err))
 		return true
 	}
 
@@ -259,10 +277,10 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, ready.LastTransitionTime, now, fluxImgNotReadyMinAge, liveFirstSeen, log) {
 			continue
 		}
-		rep.Emit(fluxImgUnhealthyGauge, "ImagePolicy/"+ns+"/"+name+"/"+fluxImgReasonNotReady,
+		sc.Emit("ImagePolicy/"+ns+"/"+name+"/"+fluxImgReasonNotReady,
 			[]string{ns, "ImagePolicy", name, fluxImgReasonNotReady},
 			fmt.Sprintf("ImagePolicy %s/%s Ready=False >=%s (%s)", ns, name, fluxImgNotReadyMinAge, ready.Reason))
-		c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImagePolicy", ns, name, obj.GetUID(),
+		c.emitWarning(ctx, sc, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImagePolicy", ns, name, obj.GetUID(),
 			fmt.Sprintf("Flux ImagePolicy %s/%s Ready=False >=%s: %s", ns, name, fluxImgNotReadyMinAge, ready.Message))
 	}
 	return false
@@ -272,7 +290,7 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 	liveAutos map[string]bool,
 ) bool {
@@ -283,15 +301,15 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("ImageUpdateAutomation list skipped (403)", "error", err)
-			rep.CarryLedgerWhere(&c.emitted, "imageupdateautomation list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("imageupdateautomation list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "ImageUpdateAutomation"
 			})
 			return true
 		}
-		rep.CarryLedgerWhere(&c.emitted, "imageupdateautomation list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("imageupdateautomation list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImageUpdateAutomation"
 		})
-		rep.InfraErr(fmt.Errorf("list imageupdateautomations: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list imageupdateautomations: %w", err))
 		return true
 	}
 
@@ -312,10 +330,10 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 		if ready, hasReady := fluxImgReadyCond(obj); hasReady && ready.Status == "False" {
 			fsKey := "imgauto/" + key
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, ready.LastTransitionTime, now, fluxImgNotReadyMinAge, liveFirstSeen, log) {
-				rep.Emit(fluxImgUnhealthyGauge, "ImageUpdateAutomation/"+key+"/"+fluxImgReasonNotReady,
+				sc.Emit("ImageUpdateAutomation/"+key+"/"+fluxImgReasonNotReady,
 					[]string{ns, "ImageUpdateAutomation", name, fluxImgReasonNotReady},
 					fmt.Sprintf("ImageUpdateAutomation %s Ready=False >=%s (%s)", key, fluxImgNotReadyMinAge, ready.Reason))
-				c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
+				c.emitWarning(ctx, sc, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
 					fmt.Sprintf("Flux ImageUpdateAutomation %s Ready=False >=%s: %s", key, fluxImgNotReadyMinAge, ready.Message))
 			}
 		}
@@ -323,14 +341,14 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 		// 2) Commit-revert loop check (>=5 automation runs inside 1h window).
 		runs := c.recordAutomationRun(key, obj, now)
 		if runs >= fluxImgLoopThreshold {
-			rep.Emit(fluxImgUnhealthyGauge, "ImageUpdateAutomation/"+key+"/"+fluxImgReasonCommitLoop,
+			sc.Emit("ImageUpdateAutomation/"+key+"/"+fluxImgReasonCommitLoop,
 				[]string{ns, "ImageUpdateAutomation", name, fluxImgReasonCommitLoop},
 				fmt.Sprintf("ImageUpdateAutomation %s commit-loop (%d runs/1h)", key, runs))
-			c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
+			c.emitWarning(ctx, sc, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
 				fmt.Sprintf("Flux ImageUpdateAutomation %s hit %d runs within 1h (possible commit-revert storm)", key, runs))
 
 			if c.shouldBreakAutomation(ctx, obj) {
-				c.suspendLoopingAutomation(ctx, log, now, gvr, obj, runs)
+				c.suspendLoopingAutomation(ctx, sc, gvr, obj, runs)
 			}
 		}
 	}
@@ -372,12 +390,13 @@ func (c *fluxImgGuardCheck) shouldBreakAutomation(ctx context.Context, obj *unst
 
 func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured,
 	runs int,
 ) {
+	log := sc.Log
+	now := sc.Now
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxImageAutomationGuard)
 	ns, name := obj.GetNamespace(), obj.GetName()
 	healKey := probefw.SelfHealKey(CheckNameFluxImageAutomationGuard, "suspend/"+ns+"/"+name)
@@ -420,7 +439,7 @@ func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 		c.Heals.Stamp(healKey, now)
 		c.InvalidateUnstructuredGVR(ctx, gvr)
 		kube.RecordAnnoPatch(ctx, obj, payload)
-		c.emitWarning(ctx, log, now, fluxImgEventLoopBroken, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
+		c.emitWarning(ctx, sc, fluxImgEventLoopBroken, gvr.GroupVersion().String(), "ImageUpdateAutomation", ns, name, obj.GetUID(),
 			fmt.Sprintf("Suspended ImageUpdateAutomation %s/%s after %d runs/1h", ns, name, runs))
 		log.Info("ACTION: suspended looping Flux ImageUpdateAutomation",
 			"automation", ns+"/"+name, "runs1h", runs)
@@ -510,14 +529,13 @@ func fluxImgIsRateLimit429(msg string) bool {
 
 func (c *fluxImgGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	reason, apiVersion, kind, ns, name string,
 	uid types.UID,
 	note string,
 ) {
 	cdKey := "fluximg." + kind + "." + ns + "." + name + "." + reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, fluxImgEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

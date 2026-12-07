@@ -284,9 +284,10 @@ type ProcFDEntry struct {
 // ProcFDSnapshot caches /proc/*/fd ReadDir + Readlink across runtime guards
 // within a single cycle (OPT-3).
 type ProcFDSnapshot struct {
-	ByPID   map[int][]ProcFDEntry
-	NonGone bool
-	OK      bool
+	ByPID        map[int][]ProcFDEntry
+	NonGoneByPID map[int]bool
+	NonGone      bool
+	OK           bool
 }
 
 // CycleProcFDs returns the cycle's /proc/<pid>/fd snapshot, memoized onto e
@@ -301,8 +302,9 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 		return ProcFDSnapshot{OK: false}
 	}
 	snap := ProcFDSnapshot{
-		ByPID: make(map[int][]ProcFDEntry, len(pids)),
-		OK:    true,
+		ByPID:        make(map[int][]ProcFDEntry, len(pids)),
+		NonGoneByPID: make(map[int]bool),
+		OK:           true,
 	}
 	for _, pid := range pids {
 		fdDir := d.Proc.File(pid, "fd")
@@ -310,6 +312,7 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 		if err != nil {
 			if !procfs.IsGone(err) {
 				snap.NonGone = true
+				snap.NonGoneByPID[pid] = true
 			}
 			continue
 		}
@@ -319,6 +322,7 @@ func (d *Deps) CycleProcFDs(e *CycleEnv) ProcFDSnapshot {
 			if lerr != nil {
 				if !procfs.IsGone(lerr) {
 					snap.NonGone = true
+					snap.NonGoneByPID[pid] = true
 				}
 				continue
 			}

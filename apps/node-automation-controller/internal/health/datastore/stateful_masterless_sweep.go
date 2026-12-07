@@ -19,7 +19,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -32,6 +31,7 @@ import (
 // list and the keep-sets the ledgers prune against.
 type masterlessSweep struct {
 	p          *statefulMasterlessCheck
+	sc         *probefw.SweepContext
 	log        logr.Logger
 	now        time.Time
 	skew       *siteSkewSweep
@@ -48,14 +48,14 @@ type masterlessSweep struct {
 // cluster-wide lists (any failure is an infra error — "0 ready" is
 // indistinguishable from "no data"), the shared ready-endpoint
 // rollup, the site-skew arming and the candidate pairing.
-func (p *statefulMasterlessCheck) beginMasterlessSweep(ctx context.Context) (*masterlessSweep, error) {
-	log := logf.FromContext(ctx)
+func (p *statefulMasterlessCheck) beginMasterlessSweep(ctx context.Context, sc *probefw.SweepContext) (*masterlessSweep, error) {
+	log := sc.Log
 
-	stsList, err := p.AllStatefulSets(ctx)
+	stsList, err := sc.Deps.AllStatefulSets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list statefulsets: %w", err)
 	}
-	svcList, err := p.AllServices(ctx)
+	svcList, err := sc.Deps.AllServices(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list services: %w", err)
 	}
@@ -68,15 +68,16 @@ func (p *statefulMasterlessCheck) beginMasterlessSweep(ctx context.Context) (*ma
 	// split-brain and site-skew signatures can place each endpoint.
 	// The census rides the per-sweep snapshot — this check was the
 	// last one paying its own cluster-wide list.
-	esSlices, err := p.AllEndpointSlices(ctx)
+	esSlices, err := sc.Deps.AllEndpointSlices(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list endpointslices: %w", err)
 	}
 
 	s := &masterlessSweep{
 		p:         p,
+		sc:        sc,
 		log:       log,
-		now:       p.Now(),
+		now:       sc.Now,
 		ready:     kube.ReadyEndpointsByService(esSlices),
 		seen:      map[string]bool{},
 		evaluated: map[string]bool{},
@@ -84,13 +85,13 @@ func (p *statefulMasterlessCheck) beginMasterlessSweep(ctx context.Context) (*ma
 	// stateful-split-brain(ii) — arm the cross-DC site-skew sweep: the census
 	// reads, the multi-zone gate and the trigger bookkeeping live
 	// in site_skew.go.
-	s.skew = p.siteSkew.begin(ctx, log, p.Deps)
+	s.skew = p.siteSkew.begin(ctx, log, sc.Deps)
 	// Candidates: a ready STS paired with a master-role Service
 	// routing to its pods, plus CNPG Clusters — CloudNativePG owns
 	// bare Pods (no StatefulSet), so its clusters are aggregated from
 	// the pod census's cnpg.io/cluster label instead.
 	s.candidates = masterlessCandidates(stsList, svcList)
-	pods, perr := p.AllPods(ctx)
+	pods, perr := sc.Deps.AllPods(ctx)
 	if perr != nil {
 		return nil, fmt.Errorf("list pods: %w", perr)
 	}
@@ -192,24 +193,24 @@ func cnpgMasterlessCandidates(pods []corev1.Pod,
 // annotation plus the merge-patch closure writing it — the
 // StatefulSet for STS-backed workloads, the Service itself for a
 // CNPG Cluster (which has no StatefulSet to stamp).
-func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
+func (p *statefulMasterlessCheck) stampTarget(d *probefw.Deps, now time.Time, c masterSvc) (metav1.Object,
 	func(ctx context.Context, data []byte) error) {
 
 	patchViaHeal := func(ctx context.Context, obj metav1.Object, fn func(context.Context) error) error {
 		ctx = heal.WithModuleIfUnset(ctx, CheckNameStatefulMasterless)
 		_, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
+			CS:     d.CS,
 			Obj:    obj,
 			Action: "stamp-stateful-masterless",
-			Now:    p.Now(),
-			Policy: p.Policy,
+			Now:    now,
+			Policy: d.Policy,
 		}, fn)
 		return err
 	}
 	if c.sts != nil {
 		return c.sts, func(ctx context.Context, data []byte) error {
 			return patchViaHeal(ctx, c.sts, func(pctx context.Context) error {
-				_, err := p.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(pctx,
+				_, err := d.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(pctx,
 					c.sts.Name, types.MergePatchType, data,
 					metav1.PatchOptions{})
 				return err
@@ -218,7 +219,7 @@ func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
 	}
 	return c.svcObj, func(ctx context.Context, data []byte) error {
 		return patchViaHeal(ctx, c.svcObj, func(pctx context.Context) error {
-			_, err := p.CS.CoreV1().Services(c.ns).Patch(pctx,
+			_, err := d.CS.CoreV1().Services(c.ns).Patch(pctx,
 				c.svc, types.MergePatchType, data,
 				metav1.PatchOptions{})
 			return err
@@ -233,13 +234,14 @@ func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
 // gauge emit and the heal-due collection.
 func (s *masterlessSweep) evalCandidates(ctx context.Context) {
 	p := s.p
+	firstSeen := s.sc.Check.FirstSeen()
 	for _, c := range s.candidates {
 		key := c.ns + "/" + c.svc + "/" + c.workloadName()
 		s.evaluated[key] = true
 		// The persisted first-seen stamp lands on the StatefulSet
 		// when one exists; a CNPG Cluster has no STS so its stamp
 		// rides the Service itself.
-		stampObj, patch := p.stampTarget(c)
+		stampObj, patch := p.stampTarget(s.sc.Deps, s.now, c)
 		eps := s.ready[c.ns+"/"+c.svc]
 		// stateful-split-brain(i)/(ii) — the split-brain streak and the cross-DC
 		// pin accounting, one signature per file.
@@ -253,7 +255,7 @@ func (s *masterlessSweep) evalCandidates(ctx context.Context) {
 			// ledger Forget already landed, the annotation retry
 			// is Warn-only.
 			if err := heal.ClearPersistedFirstSeen(ctx, s.log,
-				&p.stsZeroSince, stampObj,
+				firstSeen, stampObj,
 				kube.AnnoFirstSeenStatefulMasterless, key,
 				patch); err != nil {
 				s.log.Info("WARN: masterless first-seen clear failed",
@@ -268,7 +270,7 @@ func (s *masterlessSweep) evalCandidates(ctx context.Context) {
 		// persisted (annotation-backed) variant — the stamp on the
 		// STS survives an operator restart that would otherwise
 		// re-arm the gauge and heal windows mid-wedge.
-		if !heal.FirstSeenPersisted(ctx, s.log, &p.stsZeroSince, stampObj,
+		if !heal.FirstSeenPersisted(ctx, s.log, firstSeen, stampObj,
 			kube.AnnoFirstSeenStatefulMasterless, key,
 			masterlessZeroMinAge, s.now, patch) {
 			continue
@@ -280,7 +282,7 @@ func (s *masterlessSweep) evalCandidates(ctx context.Context) {
 		// FirstSeenPersisted Seeds a resumed persisted stamp back
 		// into the ledger (a streak that crossed a restart keeps
 		// its full age).
-		if age, _ := p.stsZeroSince.Seen(key, s.now); age >= masterlessHealMinAge {
+		if age, _ := firstSeen.Seen(key, s.now); age >= masterlessHealMinAge {
 			s.due = append(s.due, masterlessDue{svc: c, since: s.now.Add(-age)})
 		}
 	}
@@ -292,9 +294,9 @@ func (s *masterlessSweep) evalCandidates(ctx context.Context) {
 func (s *masterlessSweep) closeReports() {
 	p := s.p
 	s.skew.close()
-	p.stsZeroSince.Prune(func(k string) bool { return s.seen[k] })
+	s.sc.Check.FirstSeen().Prune(func(k string) bool { return s.seen[k] })
 	p.splitBrain.streak.Prune(func(k string) bool { return s.evaluated[k] })
-	s.rep.Close(&p.stsZeroEmitted, statefulServiceZeroEndpointsGauge.DeleteLabelValues)
+	s.rep.Close(s.sc.Check.Emitted(), statefulServiceZeroEndpointsGauge.DeleteLabelValues)
 	s.multiRep.Close(&p.splitBrain.emitted, statefulServiceMultipleMastersGauge.DeleteLabelValues)
 }
 
@@ -311,9 +313,9 @@ func (s *masterlessSweep) healDue(ctx context.Context) {
 	p := s.p
 	for _, d := range s.due {
 		if d.svc.cnpg == "" && dragonflyOwned(d.svc.sts) {
-			p.healDragonflyOperator(ctx, s.log, d.svc, s.now)
+			p.healDragonflyOperator(ctx, s.sc.Deps, s.log, d.svc, s.now)
 			if s.now.Sub(d.since) >= dragonflyReplicaDeadlockMinAge {
-				p.healDragonflyReplicaDeadlock(ctx, s.log, d.svc, s.now)
+				p.healDragonflyReplicaDeadlock(ctx, s.sc.Deps, s.log, d.svc, s.now)
 			}
 			continue
 		}
@@ -334,9 +336,9 @@ func (s *masterlessSweep) healDue(ctx context.Context) {
 			op = dbOperatorFor(d.svc.sts)
 		}
 		if op != "" {
-			p.healDBOperator(ctx, s.log, d.svc, op, s.now)
+			p.healDBOperator(ctx, s.sc.Deps, s.log, d.svc, op, s.now)
 		} else {
-			p.logStatefulPodRoles(ctx, s.log, d.svc)
+			p.logStatefulPodRoles(ctx, s.sc.Deps, s.log, d.svc)
 		}
 	}
 }

@@ -268,3 +268,27 @@ func TestRefreshWatchdogConfNormalizesModesAndBackend(t *testing.T) {
 			d.Cfg.Sig13.Mode, d.Cfg.KineTTL.Mode, d.Cfg.KinePool.Mode, d.Cfg.OOMLoop.Mode, d.Cfg.CCMLeaseLoss.BackendName)
 	}
 }
+
+// M-16: RefreshWatchdogConf updates d.Cfg.Watchdog so live WD_SIG_* opt-in
+// toggles (such as WD_SIG_AUDIT_LOG_RELIEF) take effect without restarting.
+func TestRefreshWatchdogConfUpdatesCfgWatchdogForSignals(t *testing.T) {
+	rel := newReloader(t, "WD_SIG_AUDIT_LOG_RELIEF=off\n")
+	d := &Deps{
+		Cfg: Config{
+			Watchdog:    rel.Get(),
+			WatchdogSrc: rel,
+		},
+		WdApplied: rel.Get(),
+	}
+	if d.Cfg.Watchdog.OptInActive("audit-log-relief", false) {
+		t.Fatal("expected audit-log-relief off initially")
+	}
+
+	if err := os.WriteFile(rel.Path, []byte("WD_SIG_AUDIT_LOG_RELIEF=on\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.RefreshWatchdogConf()
+	if !d.Cfg.Watchdog.OptInActive("audit-log-relief", false) {
+		t.Fatal("M-16: live reload did not update d.Cfg.Watchdog for WD_SIG_AUDIT_LOG_RELIEF")
+	}
+}

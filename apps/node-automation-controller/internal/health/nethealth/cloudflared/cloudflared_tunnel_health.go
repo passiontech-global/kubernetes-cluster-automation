@@ -39,11 +39,6 @@ type cloudflaredTunnelHealthCheck struct {
 	// the 2-cycle persistence before a delete fires (UID-keyed so a
 	// recreate re-arms).
 	streak state.StreakLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; one goroutine runs a given check
-	// per sweep).
-	emitted state.GaugeLedger[string]
 	// podsSeen carries each Running connector's last-seen UID
 	// ("ns/name" → UID) — the A3 bounce detector: a UID change on
 	// the same key means the tunnel endpoint was REPLACED, and the
@@ -54,11 +49,16 @@ type cloudflaredTunnelHealthCheck struct {
 	podsSeen map[string]string
 }
 
-// NewCloudflaredTunnelHealthCheck builds the cloudflared check — its
-// state is the streak/emitted ledgers; pod-delete cooldowns ride the
-// shared Deps.Heals set.
+// NewCloudflaredTunnelHealthCheck builds the cloudflared check backed by
+// probefw.NewManagedCheck; pod-delete cooldowns ride the shared Deps.Heals set.
 func NewCloudflaredTunnelHealthCheck(d *probefw.Deps) probefw.Check {
-	return &cloudflaredTunnelHealthCheck{Deps: d}
+	c := &cloudflaredTunnelHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCloudflaredTunnelHealth,
+		Gauge:     cloudflaredTunnelDegradedGauge,
+		WhyPrefix: "cloudflared pods with a dead tunnel across " + strconv.Itoa(cfTunnelMinStreak) + " sweeps: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -188,7 +188,8 @@ func (p *cloudflaredTunnelHealthCheck) cfTunnelLogQUICStorm(ctx context.Context,
 // the flush or the fresh connector's re-dial clears them — counted
 // on cloudflared_endpoint_bounced_total so the host-side flush has
 // an audit trail to pair with.
-func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
+func (p *cloudflaredTunnelHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	pods, err := p.AllPods(ctx)
@@ -199,7 +200,6 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 	// absorb the traffic" proof.
 	readyByOwner := probefw.ReadyByOwner(pods)
 
-	var rep probefw.SweepReport
 	streakKeep := map[string]bool{}
 	seenKeep := map[string]bool{} // podsSeen rebuild set — Running connectors only
 	type cfCandidate struct {
@@ -281,9 +281,9 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 			log.Info("WARN: cloudflared metrics + logs both unreadable — wedge unverifiable",
 				"pod", key, "error", res.lerr)
 			streakKeep[sig] = true
-			if lv, held := p.emitted.Last()[key]; held {
-				rep.Carry(key, lv)
-				rep.Find(key + "(evidence unverifiable — carried)")
+			if lv, held := sc.Last()[key]; held {
+				sc.Report.Carry(key, lv)
+				sc.Report.Find(key + "(evidence unverifiable — carried)")
 			}
 			continue
 		}
@@ -295,8 +295,7 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 		if p.streak.Hit(sig) < cfTunnelMinStreak {
 			continue
 		}
-		rep.Emit(cloudflaredTunnelDegradedGauge, key,
-			[]string{pod.Namespace, pod.Name}, key)
+		sc.Emit(key, []string{pod.Namespace, pod.Name}, key)
 		degraded = append(degraded, pod)
 	}
 	p.streak.Prune(func(k string) bool { return streakKeep[k] })
@@ -305,7 +304,7 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 			delete(p.podsSeen, k) // connector gone — a future key re-arms cold
 		}
 	}
-	rep.Close(&p.emitted, cloudflaredTunnelDegradedGauge.DeleteLabelValues)
+	res := sc.Finish()
 
 	for _, pod := range degraded {
 		// The degraded pod can still report Ready (the gray-failure
@@ -316,6 +315,5 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 		p.SafePodDelete(ctx, log, CheckNameCloudflaredTunnelHealth,
 			pod, readyByOwner, 1, cfTunnelHealCool, now)
 	}
-	return rep.Verdict("cloudflared pods with a dead tunnel across "+
-		strconv.Itoa(cfTunnelMinStreak)+" sweeps: ", ", ")
+	return res
 }

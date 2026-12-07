@@ -8,7 +8,6 @@ package kubeletreaper
 import (
 	"context"
 	"fmt"
-	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // leaseVerdict is run()'s single kube-node-lease read for one failed
@@ -86,37 +84,16 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", listed.Name, err)
 	}
-	// L1<->L3 yield: node-host-agent stamps
-	// passiontech.dev/local-remediation-until (+3m) before
-	// restarting a node-local service — the cluster side defers
+	// L1<->L3 yield: node-host-agent marks local remediation via
+	// passiontech.dev/local-remediation-until (+3m) or heartbeat-proven
+	// LocalRemediationInProgress==True — the cluster side defers
 	// remote tainting while L1 self-heals first (this reaper is
-	// the last resort, not a racer). The stamp is read off the
-	// fresh Get, not the listed snapshot. An absent, unparseable
-	// or expired stamp yields nothing; returning before
-	// freshFail.Observe also keeps the persistence window from
-	// burning while the agent owns the episode.
-	if until, ok := kube.ParseAnnoTime(
-		node.Annotations[nodecond.AnnoLocalRemediationUntil]); ok &&
-		until.After(r.now.Now()) {
+	// the last resort, not a racer). Read off the fresh Get, not the
+	// listed snapshot; returning before freshFail.Observe keeps the
+	// persistence window from burning while the agent owns the episode.
+	if held, signal := heal.NodeInLocalRemediation(ctx, node, r.now.Now()); held {
 		log.Info("YIELD: node-host-agent local remediation in flight — taint deferred",
-			"node", listed.Name, "until", until.Format(time.RFC3339))
-		return nil
-	}
-	// The live L1 signal the annotation above was meant to be:
-	// node-host-agent marks NodeCondition LocalRemediationInProgress
-	// on nodes/status before restarting a node-local service —
-	// trusted while its heartbeat stays inside the protocol's 3m
-	// lease (a frozen heartbeat means the episode ended or the
-	// reporter died). The agent's ClusterRole grants nodes/status
-	// patch only, never nodes metadata patch, so nothing has
-	// stamped local-remediation-until since the shell operator
-	// retired — without this read the reaper races L1 self-heal.
-	if c := kube.NodeCondition(node, nodecond.CondLocalRemediation); c != nil &&
-		c.Status == corev1.ConditionTrue &&
-		kube.CondHeartbeatLive(c, kubeletReaperLocalRemediationLease, r.now.Now()) {
-		log.Info("YIELD: node-host-agent local remediation in flight — taint deferred",
-			"node", listed.Name,
-			"heartbeat", c.LastHeartbeatTime.Time.Format(time.RFC3339))
+			"node", listed.Name, "signal", signal)
 		return nil
 	}
 	if kube.NodeActivelyCordoned(node, r.now.Now()) {

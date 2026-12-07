@@ -69,10 +69,25 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 			continue
 		}
 		c, _ := k8smeta.ConditionOf(k.Object, "Ready")
-		if c.Status != "False" || !strings.Contains(strings.ToLower(c.Message), "field is immutable") {
+		if c.Status != "False" {
 			continue
 		}
-		m := immutableJobRe.FindStringSubmatch(c.Message)
+		// Require both `Job.batch "<name>" is invalid` and `field is
+		// immutable` within the same error line/clause (M-25), so an
+		// unrelated Job error in a multi-resource failure cannot match a
+		// different resource's immutability error.
+		var m []string
+		for _, seg := range strings.FieldsFunc(c.Message, func(r rune) bool {
+			return r == '\n' || r == ';'
+		}) {
+			if !strings.Contains(strings.ToLower(seg), "field is immutable") {
+				continue
+			}
+			if found := immutableJobRe.FindStringSubmatch(seg); found != nil {
+				m = found
+				break
+			}
+		}
 		if m == nil {
 			continue
 		}

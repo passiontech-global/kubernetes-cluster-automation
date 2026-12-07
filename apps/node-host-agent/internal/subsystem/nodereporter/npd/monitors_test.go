@@ -265,8 +265,8 @@ func TestJournalEmitErrorRequeues(t *testing.T) {
 		calls++
 		return journalJSON(e.now.UnixMicro(), `err="node \"n1\" not found"`), nil
 	}
-	if err := e.m.SyncKubeletJournal(context.Background(), s); err != nil {
-		t.Fatal(err)
+	if err := e.m.SyncKubeletJournal(context.Background(), s); err == nil {
+		t.Fatal("expected error when EmitEvent fails")
 	}
 	if got := s.counter("KubeletNodeNotFound"); got != 0 {
 		t.Fatalf("counter on failed emit = %v, want 0", got)
@@ -812,7 +812,8 @@ func (s *flakySink) EmitEvent(ctx context.Context, reason, note string) error {
 }
 
 // TestKubeletJournalEmitErrorSkipsCounter: a refused Event emit
-// must not fail the scan AND must not bump problem_counter (since
+// TestKubeletJournalEmitErrorSkipsCounter: a refused Event write
+// surfaces an error AND must not bump problem_counter (since
 // the entry is requeued for retry).
 func TestKubeletJournalEmitErrorSkipsCounter(t *testing.T) {
 	e := fixture(t)
@@ -820,8 +821,8 @@ func TestKubeletJournalEmitErrorSkipsCounter(t *testing.T) {
 	e.journalFetch = func(_ context.Context, args ...string) (string, error) {
 		return journalJSON(e.now.UnixMicro(), `err="node \"n1\" not found"`), nil
 	}
-	if err := e.m.SyncKubeletJournal(context.Background(), s); err != nil {
-		t.Fatalf("sink errors must not fail the sync: %v", err)
+	if err := e.m.SyncKubeletJournal(context.Background(), s); err == nil {
+		t.Fatal("expected sync error when EmitEvent fails")
 	}
 	if got := s.counter("KubeletNodeNotFound"); got != 0 {
 		t.Fatalf("counter = %v, want 0 when EmitEvent fails", got)
@@ -897,8 +898,8 @@ func TestKernelDeadlockEmitErrorStillLatches(t *testing.T) {
 	s := newFlakySink(2)
 	deadlock := "INFO: task jbd2/vda1-8:1 blocked for more than 120 seconds."
 	e.appendKmsg(t, "6,1,3540000000,-;"+deadlock)
-	if err := e.m.SyncKernelMonitor(context.Background(), s); err != nil {
-		t.Fatal(err)
+	if err := e.m.SyncKernelMonitor(context.Background(), s); err == nil {
+		t.Fatal("expected sync error when EmitEvent fails")
 	}
 	if !e.m.kernelDeadlock {
 		t.Fatal("KernelDeadlock not latched despite the sink error")
@@ -947,8 +948,8 @@ func TestReadonlyMountsEmitErrorKeepsCondition(t *testing.T) {
 			"/dev/vdb1 /var/lib/k0s ext4 rw,relatime 0 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.m.SyncReadonlyMounts(context.Background(), s); err != nil {
-		t.Fatal(err)
+	if err := e.m.SyncReadonlyMounts(context.Background(), s); err == nil {
+		t.Fatal("expected sync error when EmitEvent fails")
 	}
 	if !e.m.readonlyFS {
 		t.Fatal("readonly flip lost to the sink error")
@@ -975,5 +976,79 @@ func TestSeedConditionsSetsReadonlyEventSent(t *testing.T) {
 	}
 	if got := len(e.sink.eventsByReason("ReadonlyFilesystemDetected")); got != 0 {
 		t.Fatalf("seeded ReadonlyFilesystem re-emitted %d ReadonlyFilesystemDetected events", got)
+	}
+}
+
+type selectiveErrSink struct {
+	fakeSink
+	failReason string
+}
+
+func (s *selectiveErrSink) EmitEvent(ctx context.Context, reason, note string) error {
+	if reason == s.failReason {
+		return errors.New("injected emit failure for " + reason)
+	}
+	return s.fakeSink.EmitEvent(ctx, reason, note)
+}
+
+func TestKernelJournalMultiRulePartialFailureAndCancelledCtxRequeue(t *testing.T) {
+	e := fixture(t)
+	// Point kmsg to missing file so kernel monitor permanently uses kernelJournal fallback.
+	e.cfg.KmsgFile = filepath.Join(e.cfg.HostRoot, "no-such-kmsg")
+	e.cfg.HostRoot = filepath.Join(e.cfg.HostRoot, "empty-host")
+	e.m.kernelJournal.PollEvery = time.Hour
+
+	line := `INFO: task jbd2/vda1-8:1 blocked for more than 120 seconds.`
+	line2 := `EXT4-fs error (device vda1): journal entry 2`
+	e.journalFetch = func(_ context.Context, _ ...string) (string, error) {
+		return journalKernelJSON(e.now.UnixMicro(), line) + "\n" +
+			journalKernelJSON(e.now.Add(time.Second).UnixMicro(), line2), nil
+	}
+
+	// Partial failure on entry 1: TaskHung succeeds, KernelDeadlock fails.
+	sel := &selectiveErrSink{
+		fakeSink:   fakeSink{counters: map[string]int{}, latches: map[string]string{}},
+		failReason: "KernelDeadlock",
+	}
+	if err := e.m.SyncKernelMonitor(context.Background(), sel); err == nil {
+		t.Fatal("expected error when KernelDeadlock emit fails")
+	}
+	if got := sel.counter("TaskHung"); got != 1 {
+		t.Fatalf("TaskHung counter = %v, want 1", got)
+	}
+	if got := sel.counter("KernelDeadlock"); got != 0 {
+		t.Fatalf("KernelDeadlock counter = %v, want 0", got)
+	}
+	if got := sel.counter("Ext4Error"); got != 1 {
+		t.Fatalf("Ext4Error counter = %v, want 1", got)
+	}
+
+	// Retry requeued entry 1 with failing reason cleared: KernelDeadlock lands, TaskHung is NOT double-counted!
+	sel.failReason = ""
+	if err := e.m.SyncKernelMonitor(context.Background(), sel); err != nil {
+		t.Fatalf("retry SyncKernelMonitor failed: %v", err)
+	}
+	if got := sel.counter("TaskHung"); got != 1 {
+		t.Fatalf("TaskHung counter after requeue = %v, want 1 (must not double-count)", got)
+	}
+	if got := sel.counter("KernelDeadlock"); got != 1 {
+		t.Fatalf("KernelDeadlock counter after requeue = %v, want 1", got)
+	}
+
+	// Verify cancelled context mid-batch in SyncKubeletJournal requeues and returns context.Canceled.
+	e.m.journal.PollEvery = time.Hour
+	e.journalFetch = func(_ context.Context, _ ...string) (string, error) {
+		return journalJSON(e.now.UnixMicro(), `err="node \"n2\" not found"`), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.m.SyncKubeletJournal(ctx, e.sink); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SyncKubeletJournal(canceled) = %v, want context.Canceled", err)
+	}
+	if err := e.m.SyncKubeletJournal(context.Background(), e.sink); err != nil {
+		t.Fatalf("retry SyncKubeletJournal failed: %v", err)
+	}
+	if got := e.sink.counter("KubeletNodeNotFound"); got != 1 {
+		t.Fatalf("KubeletNodeNotFound = %v, want 1 after canceled ctx requeue", got)
 	}
 }

@@ -232,7 +232,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 				detail := fmt.Sprintf("pvc/%s (scaled_down_sts_pvc sts=%s %s >%s)", pvcKey, stsName, reason, pvcScaledDownSTSMinAge)
 				scaledDownRep.Flag(pvcScaledDownSTSPostureGauge, pvcKey, []string{pvc.Namespace, pvc.Name, stsName})
 				summaryRep.Find(detail)
-				probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "scaled-down-sts-pvc/"+pvcKey,
+				probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "scaled-down-sts-pvc/"+pvcKey,
 					pvcExtEventCooldown, now, k8sevents.WarningEvent{
 						Name:      k8sevents.TruncatedEventName("scaled-sts-pvc."+pvc.Name, pvcKey, now),
 						Namespace: pvc.Namespace,
@@ -269,7 +269,7 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 
 		orphanRep.Flag(orphanSTSPVCGauge, pvcKey, []string{pvc.Namespace, pvc.Name, stsName})
 		summaryRep.Find(fmt.Sprintf("pvc/%s (orphan_sts_pvc sts=%s %s)", pvcKey, stsName, reason))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "orphan-sts-pvc/"+pvcKey,
+		probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "orphan-sts-pvc/"+pvcKey,
 			pvcExtEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("orphan-sts-pvc."+pvc.Name, pvcKey, now),
 				Namespace: pvc.Namespace,

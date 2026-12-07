@@ -28,7 +28,7 @@ import (
 func TestAutoscalerNodeClaimGuardCleanNoOpWhenCRDsAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -103,7 +103,7 @@ func TestAutoscalerNodeClaimGuardDetectsAndGCsOrphan(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -164,7 +164,7 @@ func TestAutoscalerNodeClaimGuardDryRunSuppressesGC(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -212,7 +212,7 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 	csQuiet := fake.NewSimpleClientset()
 	pQuiet := probetest.NewDeps(csQuiet, dyn)
 	probetest.FreezeNow(pQuiet, base)
-	if res := probetest.Drive(t, t.Context(), pQuiet, NewAutoscalerNodeClaimGuard(pQuiet).(*nodeClaimGuardCheck)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), pQuiet, NewAutoscalerNodeClaimGuard(pQuiet)); !res.Pass {
 		t.Fatalf("expected Pass without Unschedulable Pending pods, got %+v", res)
 	}
 
@@ -220,7 +220,7 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 	cs := fake.NewSimpleClientset(unschedPod)
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	res := probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
+	res := probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p))
 	if res.Pass || !strings.Contains(res.Why, "NodePool/general cpu limit") {
 		t.Fatalf("expected NodePool CPU saturation failure, got %+v", res)
 	}
@@ -232,7 +232,7 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 		map[string]string{"nodepool": "general", "resource": "memory"}); g != nil {
 		t.Fatalf("expected memory gauge absent (<95%%), got %v", g)
 	}
-	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != nodeClaimPoolSaturatedEventReason {
 		t.Fatalf("expected KarpenterNodePoolLimitSaturated event, got %+v (err=%v)", evs, err)
 	}
@@ -305,7 +305,7 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	csOff := fake.NewSimpleClientset(objs...)
 	pOff := probetest.NewDeps(csOff, dynOff)
 	probetest.FreezeNow(pOff, base)
-	resOff := probetest.Drive(t, t.Context(), pOff, NewAutoscalerNodeClaimGuard(pOff).(*nodeClaimGuardCheck))
+	resOff := probetest.Drive(t, t.Context(), pOff, NewAutoscalerNodeClaimGuard(pOff))
 	if resOff.Pass {
 		t.Fatalf("expected FAIL on consolidation thrash")
 	}
@@ -327,7 +327,7 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	csOn := fake.NewSimpleClientset(objs...)
 	pOn := probetest.NewDeps(csOn, dynOn)
 	probetest.FreezeNow(pOn, base)
-	chk := NewAutoscalerNodeClaimGuard(pOn).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(pOn)
 
 	resOn := probetest.Drive(t, t.Context(), pOn, chk)
 	if resOn.Pass {
@@ -437,7 +437,7 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 		})
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		// Sweep 1: sets spot-pool thrash gauge=1.
@@ -509,7 +509,7 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 		dyn := testutil.NewFakeDyn(kinds, np)
 		cs := fake.NewSimpleClientset(dep, fluxPod)
 		p := probetest.NewDeps(cs, dyn)
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -570,10 +570,10 @@ func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *te
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, base)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	// Put first sorted orphan (nc-a) in cooldown; nc-b must still be GC'd.
-	chk.Heals.Stamp(probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "nc-a"), base.Add(-1*time.Minute))
+	p.Heals.Stamp(probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "nc-a"), base.Add(-1*time.Minute))
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
@@ -629,7 +629,7 @@ func TestAutoscalerNodeClaimGuardM11TOCTOUAndBudgetIsolation(t *testing.T) {
 	p.Policy.ConfigureBudget(1, time.Hour)
 	probetest.FreezeNow(p, base)
 
-	_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
+	_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p))
 	if list, _ := dyn.Resource(k8smeta.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{}); len(list.Items) != 1 {
 		t.Fatalf("M11: TOCTOU recovered NodeClaim must NOT be deleted, got %d", len(list.Items))
 	}
@@ -666,7 +666,7 @@ func TestAutoscalerNodeClaimGuardM11TOCTOUAndBudgetIsolation(t *testing.T) {
 	p2.Policy.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, "Deployment/apps/web", base.Add(-time.Minute))
 	probetest.FreezeNow(p2, base)
 
-	_ = probetest.Drive(t, t.Context(), p2, NewAutoscalerNodeClaimGuard(p2).(*nodeClaimGuardCheck))
+	_ = probetest.Drive(t, t.Context(), p2, NewAutoscalerNodeClaimGuard(p2))
 	if ok, _ := p2.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "budget-intact", Cooldown: time.Minute, Now: base}); !ok {
 		t.Fatal("M11: pod TTL cleanup must SkipBudget and leave fleet budget intact")
 	}

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -23,10 +22,12 @@ import (
 
 func (c *livenessCascadeGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	f livenessCascadeFinding,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	w := f.workload
 	cdKey := "livenesscascade." + w.ns + "." + w.kind + "." + w.name
 	cLabel := "unknown"
@@ -35,7 +36,7 @@ func (c *livenessCascadeGuardCheck) emitWarning(
 	}
 	note := fmt.Sprintf("Liveness probe cascade on %s %s/%s: %d/%d pods failed liveness and restarted in 5m (containers=%s)",
 		w.kind, w.ns, w.name, f.affectedPods, f.totalPods, cLabel)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, livenessCascadeEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,
@@ -44,9 +45,8 @@ func (c *livenessCascadeGuardCheck) emitWarning(
 			Name:       w.name,
 			UID:        w.uid,
 		},
-		Reason:            livenessCascadeEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+		Reason: livenessCascadeEventReason,
+		Note:   note,
 	})
 }
 
@@ -69,19 +69,21 @@ func (c *livenessCascadeGuardCheck) shouldBreakWorkload(ctx context.Context, ns 
 
 func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	f livenessCascadeFinding,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	w := f.workload
 	if kube.EffectiveAnno(ctx, w.obj, kube.AnnoLivenessCascadeHold) != "" {
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameLivenessProbeCascadeGuard)
 	healKey := probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, w.ns+"/"+w.kind+"/"+w.name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: livenessCascadeHealCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Heals: &deps.Heals, Key: healKey, Cooldown: livenessCascadeHealCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		deps.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -104,12 +106,12 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	}
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
-		c.RefundGrant(ctx, now)
-		c.IncError(ctx)
+		deps.RefundGrant(ctx, now)
+		deps.IncError(ctx)
 		return
 	}
 
-	patched, attempted, perr := c.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+	patched, attempted, perr := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
 		Kind:            w.kind,
 		Namespace:       w.ns,
 		Name:            w.name,
@@ -121,13 +123,13 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 		FluxGateKey:     w.ns + "/" + w.name,
 		WorkloadKey:     w.ns + "/" + w.kind + "/" + w.name,
 		BudgetGranted:   true,
-		Heals:           &c.Heals,
+		Heals:           &deps.Heals,
 		HealKey:         healKey,
 		RecordAnnoPatch: true,
 	})
 	if perr != nil {
 		if attempted {
-			c.IncError(ctx)
+			deps.IncError(ctx)
 		}
 		log.Error(perr, "liveness cascade break patch failed",
 			"workload", w.ns+"/"+w.kind+"/"+w.name)
@@ -141,13 +143,15 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 
 func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	workloads map[string]livenessCascadeWorkload,
 	cascading map[string]bool,
 	podsByWorkload map[string][]*corev1.Pod,
 	livenessFailPods map[string][]string,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	wKeys := make([]string, 0, len(workloads))
 	for wk := range workloads {
 		wKeys = append(wKeys, wk)
@@ -180,9 +184,9 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 			continue
 		}
 
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), Now: now})
+		proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), Now: now})
 		if unverifiable {
-			c.IncError(ctx)
+			deps.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -206,11 +210,11 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		}
 		payload, err := json.Marshal(patchDoc)
 		if err != nil {
-			c.RefundGrant(ctx, now)
-			c.IncError(ctx)
+			deps.RefundGrant(ctx, now)
+			deps.IncError(ctx)
 			continue
 		}
-		patched, attempted, perr := c.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+		patched, attempted, perr := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
 			Kind:            w.kind,
 			Namespace:       w.ns,
 			Name:            w.name,
@@ -226,7 +230,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		})
 		if perr != nil {
 			if attempted {
-				c.IncError(ctx)
+				deps.IncError(ctx)
 			}
 			log.Error(perr, "liveness cascade hold clear failed",
 				"workload", w.ns+"/"+w.kind+"/"+w.name)

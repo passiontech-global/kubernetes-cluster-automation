@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -115,10 +116,10 @@ func TestFluxGitRepositoryIndexLockHandling(t *testing.T) {
 		p2 := sourceControllerPod("source-controller-1", true, false)
 		cs := fake.NewSimpleClientset(p1, p2)
 		dyn := probetest.OpDyn(gr)
-		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn)).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS when index.lock <10m, got %+v", res)
 		}
@@ -138,10 +139,10 @@ func TestFluxGitRepositoryIndexLockHandling(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureBudget(5, time.Hour)
 		d.Policy = pol
-		chk := NewFluxKustomizationHealthCheck(d).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewFluxKustomizationHealthCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL verdict for stale index.lock, got %+v", res)
 		}
@@ -159,9 +160,9 @@ func TestFluxGitRepositoryIndexLockHandling(t *testing.T) {
 		sole := sourceControllerPod("source-controller-0", true, false)
 		csSole := fake.NewSimpleClientset(sole)
 		dynSole := probetest.OpDyn(gr)
-		chkSole := NewFluxKustomizationHealthCheck(probetest.NewDeps(csSole, dynSole)).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chkSole.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkSole.Deps, chkSole)
+		chkSole := NewFluxKustomizationHealthCheck(probetest.NewDeps(csSole, dynSole))
+		probetest.FreezeNow(chkSole.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkSole.(*probefw.ManagedCheck).Deps(), chkSole)
 		if evs := countPodEvictions(csSole); len(evs) != 0 {
 			t.Fatalf("0 Ready siblings must block bounce, got %v", evs)
 		}
@@ -192,10 +193,10 @@ func TestFluxGitRepositoryIndexLockHandling(t *testing.T) {
 		pol := heal.NewPolicy()
 		pol.ConfigureEscalation(heal.EscalationConfig{WebhookURL: srv.URL, Cooldown: time.Millisecond})
 		d.Policy = pol
-		chk := NewFluxKustomizationHealthCheck(d).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewFluxKustomizationHealthCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL verdict, got %+v", res)
 		}
@@ -285,10 +286,10 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 		pol.ConfigureBudget(5, time.Hour)
 		pol.ConfigureTargetBreaker(3, time.Hour)
 		d.Policy = pol
-		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewArgoCDAppStuckCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL verdict, got %+v", res)
 		}
@@ -308,10 +309,10 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(evictedPod, soleLive)
 		dyn := probetest.OpDyn(app)
-		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn)).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if evs := countPodEvictions(cs); len(evs) != 0 {
 			t.Fatalf("0 Ready siblings must block bounce, got %v", evs)
 		}
@@ -333,9 +334,9 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 			},
 		}
 		csMaint := fake.NewSimpleClientset(evictedPod, live0, live1, kuredDS)
-		chkMaint := NewArgoCDAppStuckCheck(probetest.NewDeps(csMaint, probetest.OpDyn(app))).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chkMaint.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
+		chkMaint := NewArgoCDAppStuckCheck(probetest.NewDeps(csMaint, probetest.OpDyn(app)))
+		probetest.FreezeNow(chkMaint.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkMaint.(*probefw.ManagedCheck).Deps(), chkMaint)
 		if evs := countPodEvictions(csMaint); len(evs) != 0 {
 			t.Fatalf("maintenance lock must block bounce, got %v", evs)
 		}
@@ -348,9 +349,9 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 		polBrk.ConfigureTargetBreaker(1, time.Hour)
 		_, _ = polBrk.TryAcquireTarget(CheckNameArgoCDAppStuck, "argocd/argocd-repo-server-rs", now)
 		dBrk.Policy = polBrk
-		chkBrk := NewArgoCDAppStuckCheck(dBrk).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chkBrk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkBrk.Deps, chkBrk)
+		chkBrk := NewArgoCDAppStuckCheck(dBrk)
+		probetest.FreezeNow(chkBrk.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkBrk.(*probefw.ManagedCheck).Deps(), chkBrk)
 		if evs := countPodEvictions(csBrk); len(evs) != 0 {
 			t.Fatalf("open TargetBreaker must block bounce, got %v", evs)
 		}
@@ -376,9 +377,9 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 		live0 := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
 		live1 := testArgoRepoPod("argocd-repo-server-1", corev1.PodRunning, true, "", "", 30*time.Minute, now)
 		csEmpty := fake.NewSimpleClientset(emptyEvicted, live0, live1)
-		chkEmpty := NewArgoCDAppStuckCheck(probetest.NewDeps(csEmpty, probetest.OpDyn(permApp))).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chkEmpty.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkEmpty.Deps, chkEmpty)
+		chkEmpty := NewArgoCDAppStuckCheck(probetest.NewDeps(csEmpty, probetest.OpDyn(permApp)))
+		probetest.FreezeNow(chkEmpty.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkEmpty.(*probefw.ManagedCheck).Deps(), chkEmpty)
 		if evs := countPodEvictions(csEmpty); len(evs) != 0 {
 			t.Fatalf("empty-message Evicted + permanent ComparisonError must not bounce live pods, got %v", evs)
 		}
@@ -392,9 +393,9 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 		polMulti := heal.NewPolicy()
 		polMulti.ConfigureBudget(10, time.Hour)
 		dMulti.Policy = polMulti
-		chkMulti := NewArgoCDAppStuckCheck(dMulti).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chkMulti.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkMulti.Deps, chkMulti)
+		chkMulti := NewArgoCDAppStuckCheck(dMulti)
+		probetest.FreezeNow(chkMulti.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkMulti.(*probefw.ManagedCheck).Deps(), chkMulti)
 		for _, tName := range []string{"argocd-repo-server-ev1", "argocd-repo-server-ev2"} {
 			if _, err := csMulti.CoreV1().Pods("argocd").Get(t.Context(), tName, metav1.GetOptions{}); err == nil {
 				t.Fatalf("expected evicted tombstone %s to be deleted", tName)
@@ -406,9 +407,9 @@ func TestArgoCDRepoServerEphemeralEvictionBounceAndGuards(t *testing.T) {
 		_ = unstructured.SetNestedField(grSusp.Object, true, "spec", "suspend")
 		grActiveNoPod := gitRepoWithLock("flux-system", "active-repo", "stale .git/index.lock", now.Add(-15*time.Minute))
 		csFlux := fake.NewSimpleClientset()
-		chkFlux := NewFluxKustomizationHealthCheck(probetest.NewDeps(csFlux, probetest.OpDyn(grSusp, grActiveNoPod))).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chkFlux.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chkFlux.Deps, chkFlux)
+		chkFlux := NewFluxKustomizationHealthCheck(probetest.NewDeps(csFlux, probetest.OpDyn(grSusp, grActiveNoPod)))
+		probetest.FreezeNow(chkFlux.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chkFlux.(*probefw.ManagedCheck).Deps(), chkFlux)
 		if m := probetest.FindMetric(t, "node_automation_flux_source_git_lock_stale", map[string]string{
 			"namespace": "flux-system", "name": "suspended-repo", "backing": "unknown",
 		}); m != nil {
@@ -444,9 +445,9 @@ func TestArgoCDTombstoneGCZeroBudgetAndMaintenanceExempt(t *testing.T) {
 		pol.SetBudgetExhaustedHook(func() { exhausted++ })
 		d.Policy = pol
 
-		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewArgoCDAppStuckCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 
 		if evs := countPodEvictions(cs); len(evs) != 1 {
 			t.Fatalf("expected 1 live pod bounce, got %v", evs)
@@ -486,9 +487,9 @@ func TestArgoCDTombstoneGCZeroBudgetAndMaintenanceExempt(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn(app))
 		pol := heal.NewPolicy()
 		d.Policy = pol
-		chk := NewArgoCDAppStuckCheck(d).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewArgoCDAppStuckCheck(d)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 
 		if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-ev1", metav1.GetOptions{}); err == nil {
 			t.Fatal("expected tombstone in argocd deleted despite maintenance mutex")
@@ -515,10 +516,10 @@ func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
 		soleLive := testArgoRepoPod("argocd-repo-server-0", corev1.PodRunning, true, "", "", time.Hour, now)
 		cs := fake.NewSimpleClientset(evictedPod, soleLive)
 		dyn := probetest.OpDyn(app)
-		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn)).(*argoCDAppStuckCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewArgoCDAppStuckCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res1.Pass {
 			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
 		}
@@ -526,7 +527,7 @@ func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("403"))
 		})
-		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res2.Pass {
 			t.Fatalf("sweep 2 with carried active ephemeral gauge MUST remain Pass=false, got %+v", res2)
 		}
@@ -545,10 +546,10 @@ func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
 		p := sourceControllerPod("source-controller-0", true, true)
 		cs := fake.NewSimpleClientset(p)
 		dyn := probetest.OpDyn(gr)
-		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn)).(*fluxKustomizationHealthCheck)
-		probetest.FreezeNow(chk.Deps, now)
+		chk := NewFluxKustomizationHealthCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
 
-		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res1.Pass {
 			t.Fatalf("sweep 1 expected FAIL, got %+v", res1)
 		}
@@ -557,7 +558,7 @@ func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("403"))
 		})
-		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res2.Pass {
 			t.Fatalf("sweep 2a (pod 403) with carried gitlock gauge MUST remain Pass=false, got %+v", res2)
 		}
@@ -566,7 +567,7 @@ func TestCarriedActiveGaugesReturnPassFalse(t *testing.T) {
 		dyn.PrependReactor("list", "gitrepositories", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "source.toolkit.fluxcd.io", Resource: "gitrepositories"}, "", errors.New("403"))
 		})
-		res3 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res3 := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res3.Pass {
 			t.Fatalf("sweep 2b (gitrepository 403) with carried gitlock gauge MUST remain Pass=false, got %+v", res3)
 		}

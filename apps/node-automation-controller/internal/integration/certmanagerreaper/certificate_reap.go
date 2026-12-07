@@ -216,6 +216,25 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 		return false
 	}
 
+	if r.verdict != nil || r.cs != nil {
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
+			Scope:      heal.ScopeClusterWideOnly,
+			SkipBudget: true,
+			Verdict:    r.verdict,
+			CS:         r.cs,
+			Dyn:        r.dyn,
+			Key:        key,
+			Now:        now,
+		})
+		if unverifiable {
+			metrics.IncError(r.queue)
+			return false
+		}
+		if !proceed {
+			return false
+		}
+	}
+
 	// The wedged-challenge cross-check rides the sweep's Confirm
 	// phase — the live re-vet right before the delete. A pending
 	// Order with no wedged Challenge is kept (issuance still
@@ -228,6 +247,9 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 				if !stuckChallengeForOrder(o, chals.Items, now) {
 					log.Info("KEEP: pending order but no wedged challenge — "+
 						"issuance still progressing", "cert", key, "order", o.GetName())
+					return false, nil
+				}
+				if !r.acmePreCheckOrder(ctx, log, cert, o, chals.Items) {
 					return false, nil
 				}
 				return true, nil
@@ -292,4 +314,26 @@ func certExpiringSoon(cert *unstructured.Unstructured, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// certIssuedAfterReset reports whether a Ready certificate's status.notBefore
+// is strictly newer than the last reset timestamp (handles short-lived certs
+// whose notAfter/renewalTime always remains inside the expiry/renewal window).
+func certIssuedAfterReset(cert *unstructured.Unstructured, mem *certReset) bool {
+	nb, ok := k8smeta.NestedString(cert.Object, "status", "notBefore")
+	if !ok || nb == "" {
+		return false
+	}
+	notBefore, err := time.Parse(time.RFC3339, nb)
+	if err != nil {
+		return false
+	}
+	var last time.Time
+	if mem != nil && !mem.last.IsZero() {
+		last = mem.last
+	}
+	if anno := certResetFromAnnotation(cert); anno != nil && anno.last.After(last) {
+		last = anno.last
+	}
+	return !last.IsZero() && notBefore.After(last)
 }

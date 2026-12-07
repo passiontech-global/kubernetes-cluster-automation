@@ -134,6 +134,8 @@ const (
 
 	// Phase 3 self-healing guards — appended strictly at the tail.
 	CheckCiliumCTFlush = "cilium-ct-flush" // S3 L3-authorized Cilium BPF conntrack flush
+	// P14: opt-in runaway-stateless pod PID/inotify shedder.
+	CheckKernelResourceShed = "kernel-resource-shed"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every
@@ -212,9 +214,12 @@ type CycleEnv struct {
 
 	podByUID map[string]*corev1.Pod
 
-	mountEntries []MountEntry
-	mountLines   int
-	mountParsed  bool
+	mountEntries      []MountEntry
+	mountLines        int
+	mountParsed       bool
+	snapshotUpperDirs []string
+	snapshotMountIDs  map[string]string
+	snapshotMountDone bool
 
 	leases     []CtrLease
 	leasesErr  error

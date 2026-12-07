@@ -25,11 +25,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -64,25 +63,28 @@ func init() {
 }
 
 type mountedSecretReloadGuardCheck struct {
-	*probefw.Deps
-
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	reloadHeals   state.CooldownSet
-	hashes        map[string]string
-	cadence       probefw.HeavyCadence
+	reloadHeals state.CooldownSet
+	hashes      map[string]string
 }
 
 // NewMountedSecretReloadGuardCheck constructs the mounted-secret-reload-guard check.
 func NewMountedSecretReloadGuardCheck(d *probefw.Deps) probefw.Check {
-	return &mountedSecretReloadGuardCheck{
-		Deps:   d,
+	c := &mountedSecretReloadGuardCheck{
 		hashes: map[string]string{},
-		cadence: probefw.HeavyCadence{
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameMountedSecretReloadGuard,
+		Gauge:         mountedSecretDriftGauge,
+		WhyPrefix:     "mounted secret drift: ",
+		JoinSep:       ", ",
+		EventCooldown: mountedSecretEventCooldown,
+		EventMaxSweep: mountedSecretMaxEventsScan,
+		HeavyCadence: &probefw.HeavyCadence{
 			Interval:   probefw.HeavyScanInterval,
 			StaggerKey: CheckNameMountedSecretReloadGuard,
 		},
-	}
+		Run: c.run,
+	})
 }
 
 type mountedSecretWorkload struct {
@@ -90,22 +92,10 @@ type mountedSecretWorkload struct {
 	secrets []string
 }
 
-func (c *mountedSecretReloadGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, mountedSecretEventCooldown)
-	c.reloadHeals.PruneExpired(now, mountedSecretReloadCooldown)
+func (c *mountedSecretReloadGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.reloadHeals.PruneExpired(sc.Now, mountedSecretReloadCooldown)
 
-	if c.cadence.StaggerKey == "" {
-		c.cadence.StaggerKey = CheckNameMountedSecretReloadGuard
-	}
-	return c.cadence.RunIn(ctx, now, func() probefw.Result {
-		return c.runScan(ctx, log, now)
-	})
-}
-
-func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Logger, now time.Time) probefw.Result {
-	workloads, _, err := collectDriftWorkloads(ctx, c.Deps, true)
+	workloads, _, err := collectDriftWorkloads(ctx, sc.Deps, true)
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}
@@ -118,7 +108,7 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 			continue
 		}
 		if probefw.IsDBQuorumWorkload(w.template) {
-			log.V(1).Info("mounted-secret-reload-guard honoring explicit opt-in on DB quorum workload",
+			sc.Log.V(1).Info("mounted-secret-reload-guard honoring explicit opt-in on DB quorum workload",
 				"workload", w.kind+"/"+w.ns+"/"+w.name)
 		}
 		secs := w.refs.nonSubPathSecs
@@ -131,20 +121,15 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 		}
 	}
 
-	fetched, err := fetchDriftRefs(ctx, c.Deps, log, driftFetchOpts{
+	fetched, err := fetchDriftRefs(ctx, sc.Deps, sc.Log, driftFetchOpts{
 		CheckTag: CheckNameMountedSecretReloadGuard,
 	}, nil, needSecs)
 	if err != nil {
-		var rep probefw.SweepReport
-		rep.CarryLedger(&c.emitted, "secret get error")
-		rep.InfraErr(err)
-		return rep.Result(&c.emitted, mountedSecretDriftGauge.DeleteLabelValues,
-			"mounted secret drift: ", ", ")
+		return sc.CarryInfraFinish("secret get error", err)
 	}
 	secretData := fetched.secrets
 	forbiddenSecs := fetched.forbiddenSecs
 
-	var rep probefw.SweepReport
 	seenKeys := map[string]bool{}
 	reloads := 0
 	eventsEmitted := 0
@@ -153,7 +138,7 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 		key := w.kind + "/" + w.ns + "/" + w.name
 		if workloadUsesForbiddenSecret(w.ns, w.secrets, forbiddenSecs) {
 			seenKeys[key] = true
-			rep.CarryLedgerWhere(&c.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
+			sc.Report.CarryLedgerWhere(sc.Check.Emitted(), "secret get forbidden (403)", func(k string, _ []string) bool {
 				return k == key
 			})
 			continue
@@ -180,21 +165,21 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 		}
 
 		mayPatch := reloads < mountedSecretMaxReloadsScan
-		reloaded, attempted := c.reloadWorkload(ctx, log, w, digest, now, mayPatch)
+		reloaded, attempted := c.reloadWorkload(ctx, sc, w, digest, mayPatch)
 		if attempted {
 			reloads++
 		}
 		if reloaded {
 			c.hashes[key] = digest
 			if eventsEmitted < mountedSecretMaxEventsScan {
-				if c.emitNormalEvent(ctx, log, w, digest, now) {
+				if c.emitNormalEvent(ctx, sc, w, digest) {
 					eventsEmitted++
 				}
 			}
 		} else {
-			rep.Emit(mountedSecretDriftGauge, key, []string{w.ns, w.kind, w.name}, key)
+			sc.Emit(key, []string{w.ns, w.kind, w.name}, key)
 			if eventsEmitted < mountedSecretMaxEventsScan {
-				if c.emitWarningEvent(ctx, log, w, digest, now) {
+				if c.emitWarningEvent(ctx, sc, w, digest) {
 					eventsEmitted++
 				}
 			}
@@ -207,8 +192,7 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 		}
 	}
 
-	return rep.Result(&c.emitted, mountedSecretDriftGauge.DeleteLabelValues,
-		"mounted secret drift: ", ", ")
+	return sc.Finish()
 }
 
 func mountedSecretOptedIn(ns string, annos map[string]string) bool {
@@ -269,20 +253,22 @@ func computeMountedSecretsDigest(ns string, secretNames []string, secretData map
 
 func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	w mountedSecretWorkload,
 	digest string,
-	now time.Time,
 	mayPatch bool,
 ) (bool, bool) {
 	if !mayPatch {
 		return false, false
 	}
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	key := w.kind + "/" + w.ns + "/" + w.name
 	ck := probefw.SelfHealKey(CheckNameMountedSecretReloadGuard, key)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: annoLastMountedSecretReload, Heals: &c.reloadHeals, Key: ck, Cooldown: mountedSecretReloadCooldown, Now: now})
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: annoLastMountedSecretReload, Heals: &c.reloadHeals, Key: ck, Cooldown: mountedSecretReloadCooldown, Now: now})
 	if unverifiable {
-		c.IncError(ctx)
+		deps.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
@@ -290,7 +276,7 @@ func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 	}
 
 	payload := mountedSecretPatchPayload(now, digest)
-	patched, attempted, err := c.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+	patched, attempted, err := deps.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
 		Kind:            w.kind,
 		Namespace:       w.ns,
 		Name:            w.name,
@@ -308,7 +294,9 @@ func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 		RecordAnnoPatch: true,
 	})
 	if err != nil {
-		c.IncError(ctx)
+		if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			deps.IncError(ctx)
+		}
 		log.Error(err, "mounted secret reload patch failed", "workload", key)
 		return false, attempted
 	}
@@ -340,19 +328,19 @@ func mountedSecretPatchPayload(now time.Time, digest string) []byte {
 
 func (c *mountedSecretReloadGuardCheck) emitNormalEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	w mountedSecretWorkload,
 	digest string,
-	now time.Time,
 ) bool {
 	cdKey := "reloaded:" + w.kind + ":" + w.ns + ":" + w.name + ":" + digest[:12]
-	if c.eventCooldown.CooledDown(cdKey, mountedSecretEventCooldown, now) {
+	evCooldown := sc.Check.EventCooldown()
+	if evCooldown.CooledDown(cdKey, mountedSecretEventCooldown, sc.Now) {
 		return false
 	}
 	note := fmt.Sprintf("Rolled %s %s/%s after non-subPath mounted Secret change (hash=%s)",
 		w.kind, w.ns, w.name, digest[:12])
-	err := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
-		Name:      k8sevents.TruncatedEventName(cdKey, cdKey, now),
+	err := k8sevents.EmitNormalEvent(ctx, sc.Deps.CS, k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName(cdKey, cdKey, sc.Now),
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,
@@ -363,28 +351,27 @@ func (c *mountedSecretReloadGuardCheck) emitNormalEvent(
 		},
 		Reason:            mountedSecretNormalReason,
 		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameMountedSecretReloadGuard),
-		Now:               now,
+		ReportingInstance: sc.Check.CheckName(),
+		Now:               sc.Now,
 	})
 	if err != nil {
-		log.Info("WARN: mounted secret reload normal event failed (RBAC?)", "error", err)
+		sc.Log.Info("WARN: mounted secret reload normal event failed (RBAC?)", "error", err)
 		return false
 	}
-	c.eventCooldown.Stamp(cdKey, now)
+	evCooldown.Stamp(cdKey, sc.Now)
 	return true
 }
 
 func (c *mountedSecretReloadGuardCheck) emitWarningEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	w mountedSecretWorkload,
 	digest string,
-	now time.Time,
 ) bool {
 	cdKey := "drift:" + w.kind + ":" + w.ns + ":" + w.name
 	note := fmt.Sprintf("Mounted Secret digest changed for %s %s/%s (hash=%s); rollout deferred or blocked",
 		w.kind, w.ns, w.name, digest[:12])
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mountedSecretEventCooldown, now, k8sevents.WarningEvent{
+	return probefw.EmitWarningDeduped(ctx, sc.Deps.CS, sc.Log, sc.Check.EventCooldown(), cdKey, mountedSecretEventCooldown, sc.Now, k8sevents.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: w.apiVersion,
@@ -395,6 +382,6 @@ func (c *mountedSecretReloadGuardCheck) emitWarningEvent(
 		},
 		Reason:            mountedSecretWarningReason,
 		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameMountedSecretReloadGuard),
+		ReportingInstance: sc.Check.CheckName(),
 	})
 }

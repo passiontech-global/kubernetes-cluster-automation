@@ -80,9 +80,15 @@ type serviceEndpointsHygieneGuardCheck struct {
 	eventCooldown state.CooldownSet
 }
 
-// NewServiceEndpointsHygieneGuard constructs the service-endpoints-hygiene-guard check.
+// NewServiceEndpointsHygieneGuard constructs the service-endpoints-hygiene-guard
+// check backed by probefw.NewManagedCheck.
 func NewServiceEndpointsHygieneGuard(d *probefw.Deps) probefw.Check {
-	return &serviceEndpointsHygieneGuardCheck{Deps: d}
+	c := &serviceEndpointsHygieneGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameServiceEndpointsHygieneGuard,
+		WhyPrefix: "service/endpoints hygiene issues: ",
+		Run:       c.run,
+	})
 }
 
 type endpointsOverCapFinding struct {
@@ -103,21 +109,22 @@ type headlessPublishFinding struct {
 	total    int
 }
 
-func (c *serviceEndpointsHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *serviceEndpointsHygieneGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, svcEndpointsEventCooldown, svcEndpointsMaxEventsSweep, cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard), now)
 
-	var epRep, stsRep, summaryRep probefw.SweepReport
+	var epRep, stsRep probefw.SweepReport
 
-	epFindings := c.scanEndpointsOverCapacity(ctx, log, &epRep, &summaryRep)
-	stsFindings := c.scanStatefulSetHeadlessServices(ctx, log, &stsRep, &summaryRep)
+	epFindings := c.scanEndpointsOverCapacity(ctx, log, &epRep, &sc.Report)
+	stsFindings := c.scanStatefulSetHeadlessServices(ctx, log, &stsRep, &sc.Report)
 
 	c.emitHygieneEvents(ctx, em, epFindings, stsFindings)
 
 	epRep.Close(&c.epEmitted, endpointsOverCapacityGauge.DeleteLabelValues)
 	stsRep.Close(&c.stsEmitted, headlessPublishNotReadyGauge.DeleteLabelValues)
-	return summaryRep.Verdict("service/endpoints hygiene issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *serviceEndpointsHygieneGuardCheck) scanEndpointsOverCapacity(
@@ -126,10 +133,7 @@ func (c *serviceEndpointsHygieneGuardCheck) scanEndpointsOverCapacity(
 	epRep, summaryRep *probefw.SweepReport,
 ) []endpointsOverCapFinding {
 	//nolint:staticcheck // SA1019: check explicitly audits core/v1 Endpoints over-capacity annotation and address truncation.
-	eps, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, kube.Endpoints(c.CS, metav1.NamespaceAll))
+	eps, err := c.AllEndpoints(ctx)
 	if err != nil {
 		switch {
 		case apierrors.IsForbidden(err):

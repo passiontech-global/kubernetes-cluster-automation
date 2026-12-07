@@ -231,21 +231,36 @@ func (fc *dbusFrameConn) readNextFrame() error {
 // deadline-free for signal traffic. The net.Conn comes back beside
 // the godbus.Conn so systemConnLocked can arm the same bound across
 // Subscribe, which likewise runs under b.mu.
+func handshakeDeadline(ctx context.Context) time.Time {
+	dl := time.Now().Add(dbusHandshakeTimeout)
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		return cdl
+	}
+	return dl
+}
+
 func dialSystemdPrivate(ctx context.Context, path string) (*godbus.Conn, net.Conn, error) {
 	d := net.Dialer{Timeout: dbusHandshakeTimeout}
 	nc, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := nc.SetDeadline(time.Now().Add(dbusHandshakeTimeout)); err != nil {
+	if err := nc.SetDeadline(handshakeDeadline(ctx)); err != nil {
 		_ = nc.Close()
 		return nil, nil, err
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = nc.Close()
+	})
 	c, err := godbus.NewConn(newDBusFrameConn(nc))
 	if err == nil {
 		err = c.Auth([]godbus.Auth{
 			godbus.AuthExternal(strconv.Itoa(os.Getuid())),
 		})
+	}
+	stopCancel()
+	if ctx.Err() != nil && err == nil {
+		err = ctx.Err()
 	}
 	// Clear BEFORE inspecting err: a failed handshake still leaves
 	// the reader goroutine parked on this conn until Close, and a
@@ -342,7 +357,7 @@ func (b *dbusBackend) systemConnLocked(ctx context.Context) (*sdbus.Conn, error)
 	// arm the handshake bound on both transports so a wedged PID 1
 	// cannot park the mutex (and every later systemd.Client call)
 	// on a Subscribe reply that never comes.
-	deadline := time.Now().Add(dbusHandshakeTimeout)
+	deadline := handshakeDeadline(ctx)
 	var armErr error
 	for _, nc := range []net.Conn{netSys, netSig} {
 		if nc == nil {
@@ -360,7 +375,18 @@ func (b *dbusBackend) systemConnLocked(ctx context.Context) (*sdbus.Conn, error)
 	if armErr != nil {
 		subErr = armErr
 	} else {
+		stopSubCancel := context.AfterFunc(ctx, func() {
+			for _, nc := range []net.Conn{netSys, netSig} {
+				if nc != nil {
+					_ = nc.Close()
+				}
+			}
+		})
 		subErr = conn.Subscribe()
+		stopSubCancel()
+		if ctx.Err() != nil && subErr == nil {
+			subErr = ctx.Err()
+		}
 	}
 	for _, nc := range []net.Conn{netSys, netSig} {
 		if nc == nil {

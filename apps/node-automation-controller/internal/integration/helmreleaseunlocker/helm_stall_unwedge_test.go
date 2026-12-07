@@ -834,3 +834,21 @@ func TestH16PodsOwnedBySkipsTerminalPods(t *testing.T) {
 		t.Fatalf("podsOwnedBy returned %d pods, want only [run-1]", len(got))
 	}
 }
+
+func TestM23UnwedgeDoesNotBurnAttemptOn409RSConflict(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	hr, objs := stallFixture()
+	dyn := newDynFake(hr)
+	cs := kfake.NewSimpleClientset(objs...)
+	cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "connect-old", nil)
+	})
+	u := newStallUnlockerAt(cs, dyn, now, time.Hour, "ops/connect")
+	u.now = shared.NewClock(func() time.Time { return now })
+	if err := u.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if att := u.stall.attempts["ops/connect"]; att != nil && att.count != 0 {
+		t.Fatalf("stall attempts incremented to %d on RS patch conflict (acted=false), want 0", att.count)
+	}
+}

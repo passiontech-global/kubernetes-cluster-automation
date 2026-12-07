@@ -89,7 +89,7 @@ func TestCPUCFSThrottleGuardSustainedDetectionAndInplaceResize(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
-	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
+	chk := NewCPUCFSThrottleGuard(p)
 
 	// Sweep 1: first seen -> Pass, no resize yet.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -174,7 +174,7 @@ func TestCPUCFSThrottleGuardRespectsDryRunAnd2xCap(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, base)
-	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
+	chk := NewCPUCFSThrottleGuard(p)
 
 	probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
@@ -210,20 +210,32 @@ func TestCPUCFSPrunesOrigLimitsWhenPromHitsEmpty(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, time.Now())
 
-	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
 	liveKey := cpuCFSOrigLimitKey(livePod, "app")
 	staleKey := "kube-system/gone-pod/gone-uid/app"
-	chk.origLimits[liveKey] = resource.MustParse("100m")
-	chk.origLimits[staleKey] = resource.MustParse("200m")
+	state := &cpuCFSGuardCheck{
+		origLimits: map[string]resource.Quantity{
+			liveKey:  resource.MustParse("100m"),
+			staleKey: resource.MustParse("200m"),
+		},
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:            CheckNameCPUCFSThrottleGuard,
+		Gauge:           cpuCFSThrottledGauge,
+		WhyPrefix:       "cpu cfs throttling sustained: ",
+		JoinSep:         ", ",
+		EventCooldown:   cpuCFSEventCooldown,
+		FirstSeenMinAge: cpuCFSSustainMinAge,
+		Run:             state.run,
+	})
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass on empty Prom hits, got %+v", res)
 	}
-	if _, ok := chk.origLimits[liveKey]; !ok {
+	if _, ok := state.origLimits[liveKey]; !ok {
 		t.Fatal("live pod origLimits entry was wrongly pruned")
 	}
-	if _, ok := chk.origLimits[staleKey]; ok {
+	if _, ok := state.origLimits[staleKey]; ok {
 		t.Fatal("stale origLimits entry for deleted pod was NOT pruned when hits=0")
 	}
 }

@@ -154,7 +154,7 @@ func TestFluxKustHealthCheckFailedGate(t *testing.T) {
 
 	// Workload ready → nudge lands.
 	p := probetest.NewDeps(fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 2)), probetest.OpDyn(mk()))
-	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk := NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -168,7 +168,7 @@ func TestFluxKustHealthCheckFailedGate(t *testing.T) {
 
 	// Workload unready → no nudge.
 	p = probetest.NewDeps(fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 0)), probetest.OpDyn(mk()))
-	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk = NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -204,7 +204,7 @@ func TestFluxKustHealthCheckFailedGateRollout(t *testing.T) {
 
 	// Rollout ready → nudge lands.
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(mk(), rollout(2, 2)))
-	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk := NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -218,7 +218,7 @@ func TestFluxKustHealthCheckFailedGateRollout(t *testing.T) {
 
 	// Rollout unready → no nudge.
 	p = probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(mk(), rollout(2, 0)))
-	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk = NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -254,7 +254,7 @@ func TestFluxKustHealthCheckFailedGateStatefulSet(t *testing.T) {
 
 	// StatefulSet ready → nudge lands.
 	p := probetest.NewDeps(fake.NewSimpleClientset(readySTS(3, 3)), probetest.OpDyn(mk()))
-	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk := NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -268,7 +268,7 @@ func TestFluxKustHealthCheckFailedGateStatefulSet(t *testing.T) {
 
 	// StatefulSet unready → no nudge.
 	p = probetest.NewDeps(fake.NewSimpleClientset(readySTS(3, 1)), probetest.OpDyn(mk()))
-	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk = NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
@@ -307,7 +307,7 @@ func TestFluxKustHealthCooldown(t *testing.T) {
 	k := shKust("flux-system", "apps", "False", "ArtifactFailed",
 		base.Add(-time.Hour))
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
-	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
+	chk := NewFluxKustomizationHealthCheck(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

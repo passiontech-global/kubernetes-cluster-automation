@@ -26,9 +26,7 @@ package ctr
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -123,7 +121,7 @@ func runcCmdlineQualifiesChecked(d *wdeps.Deps, pid int, comm string) (qualifies
 			(st.Fields[0] == "D" || st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
 			return false, false
 		}
-	} else if procFileReadNonENOENT(d.Proc.File(pid, "stat")) {
+	} else if procfs.FileReadNonENOENT(d.Proc.File(pid, "stat")) {
 		return false, true
 	}
 	parts := d.Proc.Cmdline(pid)
@@ -136,10 +134,10 @@ func runcCmdlineQualifiesChecked(d *wdeps.Deps, pid int, comm string) (qualifies
 			if st.Fields[0] == "D" || st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x" {
 				return false, false
 			}
-		} else if procFileReadNonENOENT(d.Proc.File(pid, "stat")) {
+		} else if procfs.FileReadNonENOENT(d.Proc.File(pid, "stat")) {
 			return false, true
 		}
-		if procFileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
+		if procfs.FileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
 			return false, true
 		}
 		return false, false
@@ -182,7 +180,7 @@ func hasContainerdShimAncestor(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 	for range 4 {
 		st, sok := d.Proc.Stat(cur)
 		if !sok {
-			if procFileReadNonENOENT(d.Proc.File(cur, "stat")) {
+			if procfs.FileReadNonENOENT(d.Proc.File(cur, "stat")) {
 				return false, true
 			}
 			return false, false
@@ -196,7 +194,7 @@ func hasContainerdShimAncestor(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 		}
 		pst, pok := d.Proc.Stat(ppid)
 		if !pok {
-			if procFileReadNonENOENT(d.Proc.File(ppid, "stat")) {
+			if procfs.FileReadNonENOENT(d.Proc.File(ppid, "stat")) {
 				return false, true
 			}
 			return false, false
@@ -220,7 +218,7 @@ func hasContainerdShimAncestor(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 				return inScope, false
 			}
 			argv := d.Proc.Cmdline(ppid)
-			if len(argv) == 0 && procFileReadNonENOENT(d.Proc.File(ppid, "cmdline")) {
+			if len(argv) == 0 && procfs.FileReadNonENOENT(d.Proc.File(ppid, "cmdline")) {
 				return false, true
 			}
 			_, _, inScope := ctrShimScope(d, argv)
@@ -229,17 +227,6 @@ func hasContainerdShimAncestor(d *wdeps.Deps, pid int) (ok, inconclusive bool) {
 		cur = ppid
 	}
 	return false, false
-}
-
-func procFileReadNonENOENT(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return !procfs.IsGone(err)
-	}
-	var b [1]byte
-	_, rerr := f.Read(b[:])
-	_ = f.Close()
-	return rerr != nil && !errors.Is(rerr, io.EOF) && !procfs.IsGone(rerr)
 }
 
 // scanHungRuntimes returns the pids currently qualifying as hung:
@@ -265,7 +252,7 @@ func (c *HungRuncCheck) scanHungRuntimes(e *wdeps.CycleEnv, now time.Time,
 			st, ok = c.d.Proc.Stat(pid)
 		}
 		if !ok {
-			if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+			if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 				if unreadable == nil {
 					unreadable = map[int]bool{}
 				}

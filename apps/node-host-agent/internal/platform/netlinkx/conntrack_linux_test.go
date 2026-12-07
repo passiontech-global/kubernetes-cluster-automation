@@ -5,9 +5,13 @@ package netlinkx
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -384,23 +388,66 @@ func BenchmarkConntrackParseMixedTableUnfiltered(b *testing.B) {
 	}
 }
 
-func BenchmarkConntrackParseMixedTableFiltered(b *testing.B) {
-	dump := benchMixedCtDump(1000)
-	filter := ConntrackFilter{Proto: unix.IPPROTO_UDP, DNATOnly: true}
-	b.ReportAllocs()
-	for b.Loop() {
-		var matched int
-		for _, raw := range dump {
-			_, ok, err := ParseConntrackNetlinkMsgFiltered(raw, filter)
-			if err != nil {
-				b.Fatal(err)
+type fakeNetfilterHandle struct {
+	timeoutErr error
+	closed     int
+}
+
+func (f *fakeNetfilterHandle) SetSocketTimeout(time.Duration) error { return f.timeoutErr }
+func (f *fakeNetfilterHandle) Close()                               { f.closed++ }
+
+type fakeNetfilterSocket struct {
+	sendErr error
+	recvErr error
+	closed  int
+}
+
+func (f *fakeNetfilterSocket) SetSendTimeout(*unix.Timeval) error    { return f.sendErr }
+func (f *fakeNetfilterSocket) SetReceiveTimeout(*unix.Timeval) error { return f.recvErr }
+func (f *fakeNetfilterSocket) Close()                                { f.closed++ }
+
+func TestConntrackInNetNSQuarantineAndTimeoutChecks(t *testing.T) {
+	// Restore failure must quarantine the locked OS thread (unlocks == 0) and close handle.
+	var locks, unlocks, closedFds int
+	fh := &fakeNetfilterHandle{}
+	ops := netnsOps{
+		sameNetNS:  func(int) (bool, error) { return false, nil },
+		openSelf:   func() (io.Closer, int, error) { return fakeCloser{&closedFds}, 11, nil },
+		openTarget: func(int) (io.Closer, int, error) { return fakeCloser{&closedFds}, 22, nil },
+		setns: func(fd, _ int) error {
+			if fd == 11 {
+				return unix.EIO
 			}
-			if ok {
-				matched++
-			}
-		}
-		if matched == 0 {
-			b.Fatal("expected matches")
-		}
+			return nil
+		},
+		lockThread:   func() { locks++ },
+		unlockThread: func() { unlocks++ },
+	}
+	if _, err := openConntrackHandleInNS(42, ops, func() (netfilterHandleOps, error) {
+		return fh, nil
+	}); err == nil || !strings.Contains(err.Error(), "restore netns") || locks != 1 || unlocks != 0 || fh.closed != 1 {
+		t.Fatalf("handle restore fail: err=%v locks=%d unlocks=%d fh.closed=%d", err, locks, unlocks, fh.closed)
+	}
+
+	// SetSocketTimeout error must close handle and return error.
+	fh2 := &fakeNetfilterHandle{timeoutErr: errors.New("timeout fail")}
+	if _, err := openConntrackHandleInNS(1, netnsOps{sameNetNS: func(int) (bool, error) { return true, nil }}, func() (netfilterHandleOps, error) {
+		return fh2, nil
+	}); err == nil || fh2.closed != 1 {
+		t.Fatalf("handle timeout fail: err=%v closed=%d", err, fh2.closed)
+	}
+
+	// SetSendTimeout / SetReceiveTimeout errors must close socket and return error.
+	fsSend := &fakeNetfilterSocket{sendErr: errors.New("send fail")}
+	if _, err := openConntrackSocketInNS(1, netnsOps{sameNetNS: func(int) (bool, error) { return true, nil }}, func() (netfilterSocketOps, error) {
+		return fsSend, nil
+	}); err == nil || fsSend.closed != 1 {
+		t.Fatalf("socket send timeout fail: err=%v closed=%d", err, fsSend.closed)
+	}
+	fsRecv := &fakeNetfilterSocket{recvErr: errors.New("recv fail")}
+	if _, err := openConntrackSocketInNS(1, netnsOps{sameNetNS: func(int) (bool, error) { return true, nil }}, func() (netfilterSocketOps, error) {
+		return fsRecv, nil
+	}); err == nil || fsRecv.closed != 1 {
+		t.Fatalf("socket recv timeout fail: err=%v closed=%d", err, fsRecv.closed)
 	}
 }

@@ -290,6 +290,47 @@ func TestCtrTasksInitKillRefusesStarttimeMismatch(t *testing.T) {
 	if !strings.Contains(e.LogLines(t), "kill refused (recycled pid?)") {
 		t.Fatalf("expected kill refused log:\n%s", e.LogLines(t))
 	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("task dir removed despite init kill refusal on starttime mismatch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "wedged-seen-"+id)); err != nil {
+		t.Fatalf("confirmation marker missing after init kill refusal: %v", err)
+	}
+}
+
+func TestCtrTasksInitKillRefusesWhenWantPIDZeroAndLiveProcInCgroup(t *testing.T) {
+	e := fixture(t)
+	id := "0fa11ce" + strings.Repeat("b", 57)
+	dir := filepath.Join(e.CtrDir, id)
+	// Missing init.pid initially, but aged wedged-seen marker exists (wantPID == 0).
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
+	oldMarker := e.Now.Add(-10 * time.Minute)
+	wdepstest.WriteFile(t, filepath.Join(e.StateDir, "wedged-seen-"+id),
+		fmt.Sprintf("%d\n", oldMarker.Unix()))
+
+	// Live process exists inside id's cgroup while wantPID == 0.
+	e.MkProc(t, 9109, "S", "app", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9109", "cgroup"),
+		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-"+id+".scope\n")
+
+	e.H.Cycle(context.Background())
+
+	if len(e.Kills) != 0 {
+		t.Fatalf("killed process when wantPID==0: %+v", e.Kills)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("removed task dir while live proc existed in cgroup with wantPID==0: %v", err)
+	}
+	markerData, err := os.ReadFile(filepath.Join(e.StateDir, "wedged-seen-"+id))
+	if err != nil {
+		t.Fatalf("confirmation marker missing after wantPID==0 refusal: %v", err)
+	}
+	if strings.TrimSpace(string(markerData)) == fmt.Sprintf("%d", oldMarker.Unix()) {
+		t.Fatalf("expected wedged-seen marker to be refreshed from %d, still %q", oldMarker.Unix(), string(markerData))
+	}
 }
 
 func TestCtrTasksOrphanShim(t *testing.T) {

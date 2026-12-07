@@ -143,10 +143,12 @@ func TestZombieSidecarReaperMetaFollowupBounded(t *testing.T) {
 		}
 	})
 
-	t.Run("above_cap_falls_back_to_single_list_no_n_plus_1_gets", func(t *testing.T) {
+	t.Run("above_cap_falls_back_to_single_list_with_live_shutdown_confirm", func(t *testing.T) {
 		lists, gets, calls := runCase(t, 6)
-		if lists != 1 || gets != 0 || calls == 0 {
-			t.Fatalf("got lists=%d gets=%d shutdownCalls=%d, want lists=1 gets=0 shutdownCalls>0", lists, gets, calls)
+		// 1 Pod LIST instead of N+1 metadata pre-gets, plus 1 live quorum
+		// Pod.Get per shutdown attempt (H-4) before POST /shutdown.
+		if lists != 1 || gets != 6 || calls != 6 {
+			t.Fatalf("got lists=%d gets=%d shutdownCalls=%d, want lists=1 gets=6 shutdownCalls=6", lists, gets, calls)
 		}
 	})
 }
@@ -1227,6 +1229,46 @@ func TestZombieSidecarHardeningH23H24M27M28(t *testing.T) {
 		}
 		if !testutil.PodExists(t, cs, "jobs", "non-job-pod") {
 			t.Fatal("non-job pod was falsely reaped")
+		}
+	})
+
+	t.Run("H4_skips_shutdown_when_live_quorum_pod_changed_IP_or_became_non_zombie", func(t *testing.T) {
+		stale := zsrPod("jobs", "zombie-changed-ip", 10*time.Minute, 0)
+		stale.Status.PodIP = "10.0.0.9"
+		live := stale.DeepCopy()
+		live.Status.PodIP = "10.0.0.42"
+		cs := fake.NewSimpleClientset(live)
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &corev1.PodList{Items: []corev1.Pod{*stale}}, nil
+		})
+		probe := &zsrShutdownProbe{}
+		r := zsrReaper(cs, probe)
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(probe.calls) != 0 {
+			t.Fatalf("H4: shutdown sent to stale PodIP snapshot: calls=%v", probe.calls)
+		}
+	})
+
+	t.Run("M16_work_queue_job_without_JobComplete_vetoes_reap", func(t *testing.T) {
+		wqJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "jobs", Name: "job-x"},
+			Spec:       batchv1.JobSpec{Parallelism: ptr.To(int32(3))}, // Completions == nil -> Work Queue Job
+			Status:     batchv1.JobStatus{Succeeded: 1},
+		}
+		cs := fake.NewSimpleClientset(wqJob)
+		r := zsrReaper(cs, &zsrShutdownProbe{})
+		p := zsrPod("jobs", "wq-0", 10*time.Minute, 0)
+		if r.jobAllowsReap(ctx, p) {
+			t.Fatal("M16: Work Queue Job with Succeeded>=1 and no JobComplete condition must veto reap")
+		}
+		wqJob.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		if _, err := cs.BatchV1().Jobs("jobs").UpdateStatus(ctx, wqJob, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if !r.jobAllowsReap(ctx, p) {
+			t.Fatal("M16: Work Queue Job with JobComplete=True should allow reap")
 		}
 	})
 }

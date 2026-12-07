@@ -51,6 +51,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -84,7 +85,8 @@ const (
 
 // NetHealth runs the network checks on one ticker.
 type NetHealth struct {
-	cfg Config
+	cfg    Config
+	kubeMu sync.Mutex
 
 	// state is the shared hoststate Store — every state-*/last-*/
 	// dnsfb-*/egress-*/fail2ban-* file and the watchdog log append
@@ -293,6 +295,19 @@ func (n *NetHealth) cniReclaimUptimeOK() bool {
 	return err != nil || (up >= minUptimeSeconds && up > networkdReloadWindow.Seconds())
 }
 
+func (n *NetHealth) resolveKube() {
+	n.kubeMu.Lock()
+	defer n.kubeMu.Unlock()
+	if n.cfg.Client == nil && n.cfg.KubeClientFn != nil {
+		if cs, err := n.cfg.KubeClientFn(); err == nil && cs != nil {
+			n.cfg.Client = cs
+		}
+	}
+	if n.cfg.Census == nil && n.cfg.Client != nil && n.cfg.CensusFn != nil {
+		n.cfg.Census = n.cfg.CensusFn(n.cfg.Client)
+	}
+}
+
 // Cycle runs one round of all checks through the declared dispatch
 // table. Each check honours the runner's per-module kill switch:
 // WD_SIG_<NAME>=off in the conf skips it (SignalEnabled), and the
@@ -302,6 +317,7 @@ func (n *NetHealth) Cycle(ctx context.Context) {
 	// Deferred so even an early-returned cycle proves the loop is
 	// alive (BUG-H1 — Store.StampLastRun no-ops on an empty dir).
 	defer n.state.StampLastRun()
+	n.resolveKube()
 	// cfg.Watchdog is owned by the Cycle goroutine alone: only
 	// in-cycle checks read the field, and only when WatchdogSrc
 	// is wired does BeginCycle move it. Off-Cycle goroutines

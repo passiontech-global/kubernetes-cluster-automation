@@ -295,11 +295,68 @@ const (
 	// AnnoHealState stores the compact JSON snapshot of heal.Budget and
 	// heal.TargetBreaker on the dedicated sibling heal-state Lease.
 	AnnoHealState = "passiontech.dev/heal-state"
-
 	// AnnoLastHCPKonnHeal records the RFC3339 timestamp of the last
 	// hub-side k0smotron-hcp-guardian Konnectivity pod delete per
 	// K0smotronControlPlane for durable 30m per-CP cooldown enforcement.
 	AnnoLastHCPKonnHeal = "passiontech.dev/hcp-konn-heal-last"
+	// AnnoFluxSuspendExemptUntil records an RFC3339 timestamp until which
+	// a suspended Flux/ArgoCD GitOps resource is exempted from
+	// flux-suspend-watchdog findings.
+	AnnoFluxSuspendExemptUntil = "passiontech.dev/suspend-exempt-until"
+	// AnnoFluxAutoResumeAt records an explicit RFC3339 TTL timestamp after
+	// which flux-suspend-watchdog clears spec.suspend=false and removes the
+	// annotation.
+	AnnoFluxAutoResumeAt = "passiontech.dev/auto-resume-at"
+	// AnnoImagePullRefresherCronJob references "<ns>/<name>" of the CronJob
+	// that imagepull-secret-auditor instantiates as a one-shot Job when the
+	// annotated pull Secret expires or fails live auth.
+	AnnoImagePullRefresherCronJob = "passiontech.dev/refresher-cronjob"
+	// AnnoRebootOrchestratorLock records the singleton coordination lock held
+	// by node-reboot-orchestrator on the active maintenance-reboot Node.
+	AnnoRebootOrchestratorLock = "passiontech.dev/reboot-orchestrator-lock"
+	// AnnoRebootRequestNonce carries the one-time nonce verified by
+	// node-host-agent's rebootexec subsystem before executing a reboot.
+	AnnoRebootRequestNonce = "passiontech.dev/reboot-request-nonce"
+	// AnnoRebootRequestBootID binds a reboot request to the Node's current
+	// /proc/sys/kernel/random/boot_id so reboots are at-most-once per boot.
+	AnnoRebootRequestBootID = "passiontech.dev/reboot-request-boot-id"
+	// AnnoLastRebootOrchestrated stamps the RFC3339 completion time of the
+	// last coordinated maintenance reboot on the Node (24h cooldown).
+	AnnoLastRebootOrchestrated = "passiontech.dev/last-reboot-orchestrated"
+	// AnnoFenceHistory persists RFC3339 fence timestamps (capped to 10) on
+	// the Node for dead-node-sweeper's hardware fence-loop breaker.
+	AnnoFenceHistory = "passiontech.dev/fence-history"
+	// AnnoSecurityAuditExempt opts a Pod out of runtime-security-drift-guard
+	// findings when set to "true".
+	AnnoSecurityAuditExempt = "passiontech.dev/security-audit-exempt"
+	// AnnoExpectedImageDigest specifies expected container image digests on
+	// a Pod or workload for runtime-security-drift-guard verification.
+	AnnoExpectedImageDigest = "passiontech.dev/expected-image-digest"
+	// AnnoImagePolicyRef references a Flux ImagePolicy for
+	// runtime-security-drift-guard digest verification.
+	AnnoImagePolicyRef = "passiontech.dev/image-policy"
+	// AnnoStatefulQuorumGate configures opt-out ("ignore"/"exempt"/"false")
+	// or explicit critical participation ("critical") on a cluster CR,
+	// StatefulSet, or Namespace for stateful-quorum-maintenance-gate.
+	AnnoStatefulQuorumGate = "passiontech.dev/stateful-quorum-gate"
+	// AnnoAutoPauseBadRollout opts a Deployment into (or out of with "false")
+	// rollout-regression-breaker automatic rollout pausing.
+	AnnoAutoPauseBadRollout = "passiontech.dev/auto-pause-bad-rollout"
+	// AnnoRolloutRegressionPausedRev records the ReplicaSet revision paused
+	// by rollout-regression-breaker.
+	AnnoRolloutRegressionPausedRev = "passiontech.dev/rollout-regression-paused-rev"
+	// AnnoRolloutRegressionPausedGen records the Deployment generation paused
+	// by rollout-regression-breaker.
+	AnnoRolloutRegressionPausedGen = "passiontech.dev/rollout-regression-paused-gen"
+	// AnnoRolloutRegressionPausedTpl records the normalized pod template hash
+	// paused by rollout-regression-breaker so a new roll unpauses cleanly.
+	AnnoRolloutRegressionPausedTpl = "passiontech.dev/rollout-regression-paused-template"
+	// AnnoPVCAutoExpandMaxSize caps pvc-auto-expand expansion with an explicit
+	// Kubernetes resource.Quantity size (e.g. "50Gi").
+	AnnoPVCAutoExpandMaxSize = "passiontech.dev/pvc-auto-expand-max-size"
+	// AnnoBackupExempt opts a Bound StatefulSet PVC (or owning StatefulSet)
+	// out of velero-backup-auditor's unbacked PVC alert when set to "true".
+	AnnoBackupExempt = "passiontech.dev/backup-exempt"
 )
 
 // ---------------------------------------------------------------------------
@@ -337,6 +394,9 @@ const (
 	// TaintZoneGrayFailure is zone-gray-failure-guard's PreferNoSchedule
 	// taint applied to workers in a degraded availability zone.
 	TaintZoneGrayFailure = "passiontech.dev/zone-gray-failure"
+	// TaintHardwareFailed marks a node whose automated fence budget exhausted
+	// in dead-node-sweeper's hardware fence-loop breaker (true:NoSchedule).
+	TaintHardwareFailed = "passiontech.dev/hardware-failed"
 )
 
 // RemediationTaints is the canonical list of EVERY remediation

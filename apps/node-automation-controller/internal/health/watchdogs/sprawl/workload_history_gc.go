@@ -225,6 +225,9 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 		if deletedByKind[sprawlKindReplicaSetZero] > 0 {
 			p.InvalidateReplicaSets(ctx)
 		}
+		if deletedByKind[sprawlKindControllerRevOrphan] > 0 {
+			p.InvalidateControllerRevisions(ctx)
+		}
 	}
 
 	var lastCarry []historyCarry

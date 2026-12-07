@@ -964,8 +964,13 @@ exit 0
 				return nil
 			})
 			b, _ := os.ReadFile(sb.toolLog)
-			if strings.Contains(string(b), "snapshot save") {
-				t.Fatalf("snapshot save ran despite CORRUPT alarm:\n%s", string(b))
+			for line := range strings.SplitSeq(string(b), "\n") {
+				if !strings.HasPrefix(line, "etcdctl ") {
+					continue
+				}
+				if strings.Contains(line, "premaint-") || strings.Contains(line, " defrag") || strings.Contains(line, " compact") || strings.Contains(line, "alarm disarm") {
+					t.Fatalf("pre-maintenance snapshot or rescue ran despite CORRUPT alarm:\n%s", string(b))
+				}
 			}
 		})
 

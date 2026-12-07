@@ -8,10 +8,10 @@ package percona
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -28,9 +28,10 @@ import (
 // no path to one even if it exists. The signature only counts while
 // >=1 member pod is Running: zero pods is a different failure class.
 func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
-	log logr.Logger, rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	pgClusters []*unstructured.Unstructured,
-	degradedLive map[string]bool, now time.Time) {
+	degradedLive map[string]bool) {
+	log, now := sc.Log, sc.Now
 
 	for _, cr := range pgClusters {
 		if perconaClusterPaused(cr) {
@@ -39,7 +40,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 		ns, name := cr.GetNamespace(), cr.GetName()
 		running, err := p.perconaPGRunningPods(ctx, ns, name)
 		if err != nil {
-			rep.InfraErr(err)
+			sc.Report.InfraErr(err)
 			// Can't tell — the pod census failed so the lock verdict
 			// is unverifiable, not resolved: keep the patroni
 			// first-seen stamp and carry any emitted tuple, or one
@@ -47,9 +48,9 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 			// 10m window.
 			degradedLive["patroni/"+ns+"/"+name] = true
 			gkey := "PerconaPGCluster/" + ns + "/" + name
-			if lv, held := p.perconaDegradedEmitted.Last()[gkey]; held {
-				rep.Carry(gkey, lv)
-				rep.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
+			if lv, held := sc.Last()[gkey]; held {
+				sc.Report.Carry(gkey, lv)
+				sc.Report.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
 					"(carried — pod census failed)",
 					ns, name, perconaPatroniLockMinAge))
 			}
@@ -58,7 +59,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 		if running == 0 {
 			continue
 		}
-		vacant, inconclusive := p.patroniLeaderVacant(ctx, log, rep, cr)
+		vacant, inconclusive := p.patroniLeaderVacant(ctx, log, &sc.Report, cr)
 		switch {
 		case inconclusive:
 			// Can't tell — a Lease/Endpoints read failed, so the
@@ -70,9 +71,9 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 			// above follows).
 			degradedLive["patroni/"+ns+"/"+name] = true
 			gkey := "PerconaPGCluster/" + ns + "/" + name
-			if lv, held := p.perconaDegradedEmitted.Last()[gkey]; held {
-				rep.Carry(gkey, lv)
-				rep.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
+			if lv, held := sc.Last()[gkey]; held {
+				sc.Report.Carry(gkey, lv)
+				sc.Report.Find(fmt.Sprintf("%s/%s patroni leader lock >=%s "+
 					"(carried — patroni surface read failed)",
 					ns, name, perconaPatroniLockMinAge))
 			}
@@ -85,7 +86,7 @@ func (p *perconaQuorumCheck) checkPatroniLeaderLock(ctx context.Context,
 				perconaPatroniLockMinAge, log) {
 				// Ledger key is the LABEL TUPLE — see the degraded
 				// branch in Run.
-				rep.Emit(perconaClusterDegradedGauge,
+				sc.Emit(
 					"PerconaPGCluster/"+ns+"/"+name,
 					[]string{"PerconaPGCluster", ns, name},
 					fmt.Sprintf("%s/%s patroni leader lock >=%s",
@@ -182,11 +183,16 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 	}
 
 	// Pooler path: when the CR deploys pgbouncer, an empty pooler
-	// Endpoints leaves clients with no route to whatever primary
-	// Patroni believes exists.
+	// EndpointSlice/Endpoints leaves clients with no route to whatever
+	// primary Patroni believes exists. Prefer the sweep-memoized
+	// EndpointSlices census and fall back to live Endpoints only when
+	// EndpointSlices are unavailable or empty.
 	if _, ok := k8smeta.NestedMap(cr.Object,
 		"spec", "proxy", "pgBouncer"); !ok {
 		return false, false
+	}
+	if slices, sliceErr := p.EndpointSlicesForService(ctx, ns, name+"-pgbouncer"); sliceErr == nil && len(slices) > 0 {
+		return endpointSlicesVacant(slices), false
 	}
 	pooler, err := p.CS.CoreV1().Endpoints(ns).Get(ctx,
 		name+"-pgbouncer", metav1.GetOptions{})
@@ -202,6 +208,18 @@ func (p *perconaQuorumCheck) patroniLeaderVacant(ctx context.Context,
 			ns, name+"-pgbouncer", err))
 		return false, true
 	}
+}
+
+func endpointSlicesVacant(slices []*discoveryv1.EndpointSlice) bool {
+	for _, sl := range slices {
+		for i := range sl.Endpoints {
+			ep := &sl.Endpoints[i]
+			if (ep.Conditions.Ready == nil || *ep.Conditions.Ready) && len(ep.Addresses) > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // corev1EndpointsVacant reports whether an Endpoints object routes

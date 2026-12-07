@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,11 +54,13 @@ type initWedgeHealCandidate struct {
 
 func (c *initWedgeGuardCheck) reconcileInitWedgeAutoHeal(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pods []corev1.Pod,
-	now time.Time,
-	em *k8sevents.EventEmitter,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	em := sc.Events
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameInitContainerWedgeGuard)
 	c.evictCooldown.PruneExpired(now, initWedgeEvictCooldown)
 	if !c.evictEnabled {
@@ -107,7 +108,7 @@ func (c *initWedgeGuardCheck) reconcileInitWedgeAutoHeal(
 		}
 
 		targetKey := kube.PodControllerKey(pod)
-		out := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		out := deps.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameInitContainerWedgeGuard,
 			HealKey:          "init-wedge/" + targetKey,
 			TargetKey:        targetKey,
@@ -121,23 +122,25 @@ func (c *initWedgeGuardCheck) reconcileInitWedgeAutoHeal(
 		switch out {
 		case probefw.EvictApplied:
 			initWedgeEvictsTotal.WithLabelValues(pod.Namespace, cand.reason).Inc()
-			_ = em.Emit(ctx, "init-evict/"+pod.Namespace+"/"+pod.Name, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("init-wedge-evict", pod.Name, now),
-				Namespace: pod.Namespace,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Pod",
-					Namespace:  pod.Namespace,
-					Name:       pod.Name,
-					UID:        pod.UID,
-				},
-				Reason: "InitContainerWedgeEvict",
-				Note: fmt.Sprintf("Evicted pod %s/%s stuck >%s in %s",
-					pod.Namespace, pod.Name, initWedgeHealMinAge, cand.reason),
-			})
+			if em != nil {
+				_ = em.Emit(ctx, "init-evict/"+pod.Namespace+"/"+pod.Name, k8sevents.WarningEvent{
+					Name:      k8sevents.TruncatedEventName("init-wedge-evict", pod.Name, now),
+					Namespace: pod.Namespace,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Pod",
+						Namespace:  pod.Namespace,
+						Name:       pod.Name,
+						UID:        pod.UID,
+					},
+					Reason: "InitContainerWedgeEvict",
+					Note: fmt.Sprintf("Evicted pod %s/%s stuck >%s in %s",
+						pod.Namespace, pod.Name, initWedgeHealMinAge, cand.reason),
+				})
+			}
 			return
 		case probefw.EvictTargetCircuitOpen:
-			heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+			heal.ResolvePolicy(ctx, deps.Policy).Escalate(ctx, heal.EscalationEvent{
 				SourceModule:      CheckNameInitContainerWedgeGuard,
 				Severity:          "warning",
 				GuardrailReason:   "init_container_wedge_breaker_open",

@@ -131,10 +131,6 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	if rerr := os.Remove(hwEvPath); rerr != nil && !os.IsNotExist(rerr) {
 		s.log().Debug("pre-reboot hw-evidence remove failed", "path", hwEvPath, "error", rerr)
 	}
-	drainLedgerPath := filepath.Join(s.Dir, haproxyDrainLedgerFile)
-	if rerr := os.Remove(drainLedgerPath); rerr != nil && !os.IsNotExist(rerr) {
-		s.log().Debug("pre-reboot haproxy-drain-ledger remove failed", "path", drainLedgerPath, "error", rerr)
-	}
 	// Only advance boot-id once npd-reboot-pending is safely persisted on
 	// disk: if pendingPath failed to write, keep the old boot-id on disk
 	// so a crash before nodereporter syncs still re-detects the reboot.
@@ -148,7 +144,11 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	s.shared.mu.Unlock()
 
 	if l := lookupSharedHAProxyDrainLedger(s.Dir); l != nil {
-		l.SetBootID(currentBootID)
+		if rerr := l.ResetForBoot(currentBootID); rerr != nil {
+			s.log().Debug("pre-reboot haproxy-drain-ledger remove failed", "path", filepath.Join(s.Dir, haproxyDrainLedgerFile), "error", rerr)
+		}
+	} else if rerr := removeDrainLedgerLocked(s.Dir); rerr != nil {
+		s.log().Debug("pre-reboot haproxy-drain-ledger remove failed", "path", filepath.Join(s.Dir, haproxyDrainLedgerFile), "error", rerr)
 	}
 
 	// AppendLog re-enters s.shared.mu for rotation checks — must stay outside mu.

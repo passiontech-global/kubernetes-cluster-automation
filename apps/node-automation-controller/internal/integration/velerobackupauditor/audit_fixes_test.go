@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kfake "k8s.io/client-go/kubernetes/fake"
@@ -350,3 +352,169 @@ func TestVeleroConflictDoesNotIncrementErrorMetric(t *testing.T) {
 }
 
 var errConflictTest = errors.New("resourceVersion mismatch")
+
+func TestH6H14M27M28M29VeleroAuditFixes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("H6_pvbAgentPod_skips_failed_and_terminating_pods", func(t *testing.T) {
+		term := metav1.NewTime(now.Add(-time.Minute))
+		pods := []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "node-agent-failed", Labels: map[string]string{"name": "node-agent"}},
+				Spec:       corev1.PodSpec{NodeName: "w1"},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "node-agent-term", DeletionTimestamp: &term, Labels: map[string]string{"name": "node-agent"}},
+				Spec:       corev1.PodSpec{NodeName: "w1"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "node-agent-live", Labels: map[string]string{"name": "node-agent"}},
+				Spec:       corev1.PodSpec{NodeName: "w1"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+		}
+		pvb := testutil.Unstructured(veleroPVBGVR.GroupVersion().WithKind("PodVolumeBackup"), "velero", "pvb-1", map[string]any{
+			"spec": map[string]any{"node": "w1"},
+		})
+		a := newVeleroAuditor(newDynFake(), now)
+		got, err := a.pvbAgentPod(t.Context(), pvb, &veleroAgentPodCache{loaded: true, pods: pods})
+		if err != nil {
+			t.Fatalf("pvbAgentPod: %v", err)
+		}
+		if got == nil || got.Name != "node-agent-live" {
+			t.Fatalf("pvbAgentPod = %v, want node-agent-live", got)
+		}
+	})
+
+	t.Run("H14_velero_v112_stuck_phases_and_active_retry_block", func(t *testing.T) {
+		defer metrics.VeleroBackupStuck.Reset()
+		metrics.VeleroBackupStuck.Reset()
+		bFinalizing := testutil.Unstructured(veleroBackupGVR.GroupVersion().WithKind("Backup"), "velero", "daily-final", map[string]any{
+			"status": map[string]any{"phase": "Finalizing", "startTimestamp": now.Add(-7 * time.Hour).UTC().Format(time.RFC3339)},
+		})
+		bFinalizing.SetLabels(map[string]string{veleroScheduleLabel: "daily"})
+		bWaitPlugin := testutil.Unstructured(veleroBackupGVR.GroupVersion().WithKind("Backup"), "velero", "daily-wait", map[string]any{
+			"status": map[string]any{"phase": "WaitingForPluginOperationsPartiallyFailed", "startTimestamp": now.Add(-7 * time.Hour).UTC().Format(time.RFC3339)},
+		})
+		bWaitPlugin.SetLabels(map[string]string{veleroScheduleLabel: "daily2"})
+		dyn := newDynFake(bFinalizing, bWaitPlugin)
+		a := newVeleroAuditor(dyn, now)
+		_, active, stuck, err := a.collectBackups(t.Context())
+		if err != nil {
+			t.Fatalf("collectBackups: %v", err)
+		}
+		if err := a.auditInFlightTransfers(t.Context(), stuck); err != nil {
+			t.Fatalf("auditInFlightTransfers: %v", err)
+		}
+		if !active["velero/daily"] || !active["velero/daily2"] {
+			t.Fatalf("activeSchedules = %v, want velero/daily and velero/daily2", active)
+		}
+		if got := ptestutil.ToFloat64(metrics.VeleroBackupStuck.WithLabelValues("velero", "daily-final")); got != 1 {
+			t.Fatalf("VeleroBackupStuck Finalizing = %v, want 1", got)
+		}
+		if got := ptestutil.ToFloat64(metrics.VeleroBackupStuck.WithLabelValues("velero", "daily-wait")); got != 1 {
+			t.Fatalf("VeleroBackupStuck WaitingForPluginOperationsPartiallyFailed = %v, want 1", got)
+		}
+	})
+
+	t.Run("M27_custom_default_bsl_used_when_storageLocation_empty", func(t *testing.T) {
+		sched := testutil.Unstructured(veleroScheduleGVR.GroupVersion().WithKind("Schedule"), "velero", "nightly", map[string]any{
+			"spec": map[string]any{"schedule": "0 2 * * *"},
+		})
+		failed := testutil.Unstructured(veleroBackupGVR.GroupVersion().WithKind("Backup"), "velero", "nightly-failed", map[string]any{
+			"status": map[string]any{"phase": "Failed", "completionTimestamp": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)},
+		})
+		failed.SetLabels(map[string]string{veleroScheduleLabel: "nightly"})
+		failed.SetCreationTimestamp(metav1.NewTime(now.Add(-2 * time.Hour)))
+		bsl := testutil.Unstructured(veleroBSLGVR.GroupVersion().WithKind("BackupStorageLocation"), "velero", "ceph-rgw", map[string]any{
+			"spec":   map[string]any{"default": true},
+			"status": map[string]any{"phase": "Available"},
+		})
+		dyn := newDynFake(sched, failed, bsl)
+		a := newVeleroAuditor(dyn, now)
+		a.retryEnabled = true
+		if err := a.run(t.Context()); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		list, _ := dyn.Resource(veleroBackupGVR).Namespace("velero").List(t.Context(), metav1.ListOptions{})
+		if len(list.Items) != 2 {
+			t.Fatalf("backups count = %d, want 2 (retry created using custom default BSL)", len(list.Items))
+		}
+	})
+
+	t.Run("M28_cron_tz_and_every_parsing", func(t *testing.T) {
+		for _, tc := range []struct {
+			cron string
+			want bool
+		}{
+			{"CRON_TZ=UTC 0 2 * * 0", true},
+			{"TZ=America/New_York @weekly", true},
+			{"CRON_TZ=UTC @every 48h", true},
+			{"@every 12h", false},
+			{"CRON_TZ=UTC 0 2 * * *", false},
+		} {
+			s := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"schedule": tc.cron}}}
+			if got := scheduleRunsWeeklyOrMonthly(s); got != tc.want {
+				t.Fatalf("scheduleRunsWeeklyOrMonthly(%q) = %v, want %v", tc.cron, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("M29_cnpg_and_everest_stuck_phases_and_weekly_stale_exemption", func(t *testing.T) {
+		defer metrics.DBBackupUnhealthy.Reset()
+		metrics.DBBackupUnhealthy.Reset()
+		sbWeekly := testutil.Unstructured(cnpgScheduledBackupGVR.GroupVersion().WithKind("ScheduledBackup"), "data", "pg-weekly", map[string]any{
+			"spec": map[string]any{"schedule": "0 0 2 * * 0", "cluster": map[string]any{"name": "pg-main"}},
+		})
+		cnpgCompletedOld := testutil.Unstructured(cnpgBackupGVR.GroupVersion().WithKind("Backup"), "data", "pg-done", map[string]any{
+			"spec":   map[string]any{"cluster": map[string]any{"name": "pg-main"}},
+			"status": map[string]any{"phase": "completed", "stoppedAt": now.Add(-72 * time.Hour).UTC().Format(time.RFC3339), "backupId": "b1"},
+		})
+		cnpgCompletedOld.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
+		cnpgPending := testutil.Unstructured(cnpgBackupGVR.GroupVersion().WithKind("Backup"), "data", "pg-pend", map[string]any{
+			"spec":   map[string]any{"cluster": map[string]any{"name": "pg-main"}},
+			"status": map[string]any{"phase": "pending", "startedAt": now.Add(-7 * time.Hour).UTC().Format(time.RFC3339)},
+		})
+		cnpgPending.SetCreationTimestamp(metav1.NewTime(now.Add(-7 * time.Hour)))
+
+		evWeekly := testutil.Unstructured(everestDBClusterGVR.GroupVersion().WithKind("DatabaseCluster"), "data", "ev-main", map[string]any{
+			"spec": map[string]any{"backup": map[string]any{
+				"enabled":   true,
+				"schedules": []any{map[string]any{"enabled": true, "schedule": "0 2 * * 0"}},
+			}},
+		})
+		evSucceededOld := testutil.Unstructured(everestDBBackupGVR.GroupVersion().WithKind("DatabaseClusterBackup"), "data", "ev-done", map[string]any{
+			"spec":   map[string]any{"dbClusterName": "ev-main"},
+			"status": map[string]any{"state": "Succeeded", "completionTime": now.Add(-72 * time.Hour).UTC().Format(time.RFC3339)},
+		})
+		evSucceededOld.SetCreationTimestamp(metav1.NewTime(now.Add(-72 * time.Hour)))
+		evNewStuck := testutil.Unstructured(everestDBBackupGVR.GroupVersion().WithKind("DatabaseClusterBackup"), "data", "ev-new", map[string]any{
+			"spec":   map[string]any{"dbClusterName": "ev-main"},
+			"status": map[string]any{"state": "New"},
+		})
+		evNewStuck.SetCreationTimestamp(metav1.NewTime(now.Add(-7 * time.Hour)))
+
+		dyn := newDynFake(sbWeekly, cnpgCompletedOld, cnpgPending, evWeekly, evSucceededOld, evNewStuck)
+		a := newVeleroAuditor(dyn, now)
+		if err := a.auditCNPGBackups(t.Context()); err != nil {
+			t.Fatalf("auditCNPGBackups: %v", err)
+		}
+		if err := a.auditEverestBackups(t.Context()); err != nil {
+			t.Fatalf("auditEverestBackups: %v", err)
+		}
+		if got := ptestutil.ToFloat64(metrics.DBBackupUnhealthy.WithLabelValues("data", "pg-main", "stale")); got != 0 {
+			t.Fatalf("CNPG weekly stale = %v, want 0", got)
+		}
+		if got := ptestutil.ToFloat64(metrics.DBBackupUnhealthy.WithLabelValues("data", "pg-main", "stuck")); got != 1 {
+			t.Fatalf("CNPG pending stuck = %v, want 1", got)
+		}
+		if got := ptestutil.ToFloat64(metrics.DBBackupUnhealthy.WithLabelValues("data", "ev-main", "stale")); got != 0 {
+			t.Fatalf("Everest weekly stale = %v, want 0", got)
+		}
+		if got := ptestutil.ToFloat64(metrics.DBBackupUnhealthy.WithLabelValues("data", "ev-main", "stuck")); got != 1 {
+			t.Fatalf("Everest New stuck = %v, want 1", got)
+		}
+	})
+}

@@ -180,6 +180,8 @@ func (c *cyc) groupBase() {
 	c.convergeTHP()
 	// Weekly fstrim.timer drop-in + enablement (gated by fstrim_timer_enabled).
 	c.convergeFstrimTimer()
+	// P14 opt-in boot-time-safe NIC RX ring sizing (never live-flaps active pods).
+	c.convergeNICRing()
 	// A4 assert: effective == expected (informational fail like
 	// ansible) — best-effort verify; the apply failures above are
 	// what count the group error. Skipped entirely when

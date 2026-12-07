@@ -6,7 +6,7 @@ package cilium
 import (
 	"context"
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -54,7 +54,20 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
 		return
 	}
-	initEps := strings.Count(string(body), "reserved:init")
+	eps, err := ParseCiliumEndpoints(body)
+	if err != nil {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: cilium-init-stuck /v1/endpoint parse failed: %v — inconclusive, keeping state",
+			err))
+		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
+		return
+	}
+	initEps := 0
+	for i := range eps {
+		if slices.Contains(eps[i].IdentityLabels, "reserved:init") {
+			initEps++
+		}
+	}
 	if initEps == 0 {
 		c.Fails = 0
 		c.d.State.Exit(latchdefs.LatchCiliumInitStuck, nil)
@@ -68,38 +81,20 @@ func (c *CiliumInitCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	// Wedge confirmed — latch before any gate like the shell.
 	c.d.State.Enter(latchdefs.LatchCiliumInitStuck, fmt.Sprintf("init_eps=%d", initEps))
-	switch {
-	case !e.APIOK:
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-init-stuck init_eps=%d %dx but API unreachable — skip kill (agent still cannot resync even after restart)",
-			initEps, c.Fails))
-	case c.d.State.Exists(latchdefs.LatchNodeOverloaded):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-init-stuck init_eps=%d %dx but node overloaded — skip kill",
-			initEps, c.Fails))
-	case c.d.CycleHoldEmergencyHeal(ctx, e):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-init-stuck init_eps=%d %dx — emergency restart held by maintenance window, skip",
-			initEps, c.Fails))
-	case !c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-init-stuck init_eps=%d %dx but restart cooldown — skip kill",
-			initEps, c.Fails))
-	default:
-		c.d.StampLocalRemediation(ctx)
-		// Budget already spent atomically by the rateTrySpend case —
-		// the feeder goroutine competes for the same file.
-		if killCiliumAgent(c.d, tasks) {
-			c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumAgentKill+
-				" container - init_eps=%d %dx (kubelet will restart -> informer resync)",
-				initEps, c.Fails))
-			c.Fails = 0
-			c.d.Actions.WithLabelValues(wdeps.CheckCiliumInit, "sigkill").Inc()
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-init-stuck init_eps=%d %dx, no running task to kill (kubelet retries itself)",
-				initEps, c.Fails))
-		}
+	if killCiliumAgentGated(ctx, c.d, e, tasks, &c.Fails, ciliumAgentKillSpec{
+		checkName:         wdeps.CheckCiliumInit,
+		actionMetric:      "sigkill",
+		requireAPIOK:      true,
+		apiUnreachableLog: fmt.Sprintf("suspect: cilium-init-stuck init_eps=%d %dx but API unreachable — skip kill (agent still cannot resync even after restart)", initEps, c.Fails),
+		checkOverloaded:   true,
+		overloadedLog:     fmt.Sprintf("suspect: cilium-init-stuck init_eps=%d %dx but node overloaded — skip kill", initEps, c.Fails),
+		heldLog:           fmt.Sprintf("suspect: cilium-init-stuck init_eps=%d %dx — emergency restart held by maintenance window, skip", initEps, c.Fails),
+		cooldownLog:       fmt.Sprintf("suspect: cilium-init-stuck init_eps=%d %dx but restart cooldown — skip kill", initEps, c.Fails),
+		actionLog:         fmt.Sprintf(latchdefs.ActionCiliumAgentKill+" container - init_eps=%d %dx (kubelet will restart -> informer resync)", initEps, c.Fails),
+		noTaskLog:         fmt.Sprintf("suspect: cilium-init-stuck init_eps=%d %dx, no running task to kill (kubelet retries itself)", initEps, c.Fails),
+	}) {
+		c.d.CycleResult(wdeps.CheckCiliumInit, "abort")
+		return
 	}
 	c.d.CycleResult(wdeps.CheckCiliumInit, "ok")
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func csiROPVC(ns, name, pvName string) *corev1.PersistentVolumeClaim {
@@ -465,5 +466,74 @@ func TestCSIReadonlyVolumeGuardRespectsDryRunAndMaintenance(t *testing.T) {
 	_ = probetest.Drive(t, t.Context(), dMaint, NewCSIReadonlyVolumeGuardCheck(dMaint))
 	if len(*evMaint) != 0 {
 		t.Fatalf("maintenance mutex must suppress eviction, got %v", *evMaint)
+	}
+}
+
+func TestCSIReadonlyVolumeGuardFleetFaultCorrelatorVetoAndPassthrough(t *testing.T) {
+	csiReadonlyDetectedGauge.Reset()
+	csiReadonlyEvictedTotal.Reset()
+	t.Cleanup(func() {
+		csiReadonlyDetectedGauge.Reset()
+		csiReadonlyEvictedTotal.Reset()
+	})
+	t.Setenv(EnvCSIReadonlyEvictEnabled, "true")
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "node_host_agent_csi_volume_readonly") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"node": "w1", "pod_uid": "uid-p1", "pv": "pv-1"}, Value: 1,
+			}}
+		}
+		return nil
+	})
+
+	w1 := staleMountNode("w1", false)
+	w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.FilesystemReadOnly),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(now),
+	})
+	w2 := staleMountNode("w2", false)
+	w2.Status.Conditions = append(w2.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.KernelHungTasks),
+		Status:            corev1.ConditionTrue,
+		Message:           "wchan_class=remote_storage",
+		LastHeartbeatTime: metav1.NewTime(now),
+	})
+	pod := staleMountPod("apps", "p1", "uid-p1", "w1", "rs-1", true, nil, "pvc-1")
+	pvc := csiROPVC("apps", "pvc-1", "pv-1")
+
+	cs := fake.NewSimpleClientset(w1, w2, pod, pvc)
+	evicted, _ := recordEvictionsWithUID(cs)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, now)
+
+	// SharedStorageFault halts even single-pod RO CSI eviction.
+	res := probetest.Drive(t, t.Context(), d, NewCSIReadonlyVolumeGuardCheck(d))
+	if res.Pass {
+		t.Fatal("expected FAIL detection")
+	}
+	if len(*evicted) != 0 {
+		t.Fatalf("SharedStorageFault must halt CSI readonly eviction, got %v", *evicted)
+	}
+
+	// Clear SharedStorageFault (only UpstreamNTPFault remains — orthogonal!) -> eviction proceeds!
+	for _, nName := range []string{"w1", "w2"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), nName, metav1.GetOptions{})
+		n.Status.Conditions = []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			{Type: corev1.NodeConditionType(nodecond.ClockUnsynchronized), Status: corev1.ConditionTrue, LastHeartbeatTime: metav1.NewTime(now)},
+		}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{})
+	}
+	res2 := probetest.Drive(t, t.Context(), d, NewCSIReadonlyVolumeGuardCheck(d))
+	if res2.Pass {
+		t.Fatal("expected FAIL detection")
+	}
+	if len(*evicted) != 1 || (*evicted)[0] != "apps/p1" {
+		t.Fatalf("orthogonal UpstreamNTPFault must allow single-node CSI readonly eviction, got %v", *evicted)
 	}
 }

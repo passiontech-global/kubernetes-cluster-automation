@@ -101,16 +101,22 @@ type serviceLBLifecycleGuardCheck struct {
 	*probefw.Deps
 
 	firstSeen       state.FirstSeenLedger
-	emitted         state.GaugeLedger[string]
 	poolWarnEmitted state.GaugeLedger[string]
 	poolFailEmitted state.GaugeLedger[string]
 	vipEmitted      state.GaugeLedger[string]
 	eventCooldown   state.CooldownSet
 }
 
-// NewServiceLBLifecycleGuardCheck constructs the service-lb-lifecycle-guard check.
+// NewServiceLBLifecycleGuardCheck constructs the service-lb-lifecycle-guard check
+// backed by probefw.NewManagedCheck.
 func NewServiceLBLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
-	return &serviceLBLifecycleGuardCheck{Deps: d}
+	c := &serviceLBLifecycleGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameServiceLBLifecycleGuard,
+		Gauge:     serviceLBLifecycleStuckGauge,
+		WhyPrefix: "service/ingress lb lifecycle stuck: ",
+		Run:       c.run,
+	})
 }
 
 type serviceLBFinding struct {
@@ -123,7 +129,8 @@ type serviceLBFinding struct {
 	detail     string
 }
 
-func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *serviceLBLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, svcLBEventCooldown, svcLBMaxEventsPerSweep, cmp.Or(c.Name, CheckNameServiceLBLifecycleGuard), now)
@@ -145,7 +152,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	var rep, poolWarnRep, poolFailRep, vipRep, summaryRep probefw.SweepReport
+	var poolWarnRep, poolFailRep, vipRep probefw.SweepReport
 	var findings []serviceLBFinding
 	liveFirstSeen := map[string]bool{}
 	staticVIPs := map[string][]*corev1.Service{}
@@ -225,7 +232,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	case apierrors.IsForbidden(ingErr):
 		log.V(1).Info("Ingress list skipped (403)", "error", ingErr)
-		rep.CarryLedgerTo(&c.emitted, "ingress list forbidden (403)", &summaryRep, func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("ingress list forbidden (403)", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "Ingress"
 		})
 	case kube.IsCRDAbsent(ingErr):
@@ -251,21 +258,19 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for _, f := range findings {
 		tupleKey := f.ns + "/" + f.kind + "/" + f.name + "/" + f.reason
-		rep.Flag(serviceLBLifecycleStuckGauge, tupleKey,
-			[]string{f.ns, f.kind, f.name, f.reason})
-		summaryRep.Find(fmt.Sprintf("%s/%s/%s (%s)", f.ns, f.kind, f.name, f.reason))
+		sc.Flag(tupleKey, f.ns, f.kind, f.name, f.reason)
+		sc.Report.Find(fmt.Sprintf("%s/%s/%s (%s)", f.ns, f.kind, f.name, f.reason))
 	}
 
 	c.emitEvents(ctx, em, findings)
 
-	c.auditVIPConflicts(ctx, log, now, staticVIPs, &vipRep, &summaryRep)
-	c.auditLBIPPools(ctx, log, now, allocatedIPSet, &poolWarnRep, &poolFailRep, &summaryRep)
+	c.auditVIPConflicts(ctx, log, now, staticVIPs, &vipRep, &sc.Report)
+	c.auditLBIPPools(ctx, log, now, allocatedIPSet, &poolWarnRep, &poolFailRep, &sc.Report)
 
-	rep.Close(&c.emitted, serviceLBLifecycleStuckGauge.DeleteLabelValues)
 	poolWarnRep.Close(&c.poolWarnEmitted, serviceLBIPPoolWarningGauge.DeleteLabelValues)
 	poolFailRep.Close(&c.poolFailEmitted, serviceLBIPPoolExhaustedGauge.DeleteLabelValues)
 	vipRep.Close(&c.vipEmitted, serviceLBVIPConflictGauge.DeleteLabelValues)
-	return summaryRep.Verdict("service/ingress lb lifecycle stuck: ", ", ")
+	return sc.Finish()
 }
 
 func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, findings []serviceLBFinding) {
@@ -487,7 +492,7 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 		}
 		pct := (float64(used) * 100.0) / float64(capacity)
 		key := pool.kind + "/" + pool.ns + "/" + pool.name
-		evNS := cmp.Or(pool.ns, "kube-system")
+		evNS := cmp.Or(pool.ns, "default")
 		apiVer := "metallb.io/v1beta1"
 		if pool.kind == "CiliumLoadBalancerIPPool" {
 			apiVer = "cilium.io/v2"
@@ -558,9 +563,11 @@ func parseCiliumLBPool(obj *unstructured.Unstructured) (parsedLBPool, bool) {
 		}
 		startS, _ := k8smeta.NestedString(bm, "start")
 		stopS, _ := k8smeta.NestedString(bm, "stop")
-		if startS != "" && stopS != "" {
+		if startS != "" {
 			if a, errA := netip.ParseAddr(strings.TrimSpace(startS)); errA == nil {
-				if b, errB := netip.ParseAddr(strings.TrimSpace(stopS)); errB == nil {
+				if stopS == "" {
+					spans = append(spans, lbAddrSpan{start: a, end: a})
+				} else if b, errB := netip.ParseAddr(strings.TrimSpace(stopS)); errB == nil {
 					spans = append(spans, lbAddrSpan{start: a, end: b})
 				}
 			}

@@ -70,6 +70,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
@@ -78,6 +79,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -135,7 +137,10 @@ type ciliumIdentityAuditor struct {
 	// from object age — an identity must LOOK orphaned across ≥2
 	// consecutive sweeps. Pruned when the identity is referenced
 	// again or vanishes; a restart re-arms it, biasing conservative.
-	orphanFirstSeen state.FirstSeenLedger
+	orphanFirstSeen    state.FirstSeenLedger
+	cepOrphanFirstSeen state.FirstSeenLedger
+	maintenance        *maintenance.Verdict
+	verdictFallback    maintenance.Verdict
 	// now is the clock seam — tests pin it so the grace/minAge
 	// windows are deterministic.
 	now shared.Clock
@@ -152,14 +157,15 @@ type ciliumIdentityAuditor struct {
 func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, gcEnabledFromEnv, func(gcEnabled bool) error {
 		a := &ciliumIdentityAuditor{
-			cs:         d.CS,
-			meta:       d.Meta,
-			nodeReader: d.CachedClient(),
-			census:     d.Census,
-			dyn:        d.Dyn,
-			gcEnabled:  gcEnabled,
-			now:        shared.SystemClock,
-			queue:      d.Name,
+			cs:          d.CS,
+			meta:        d.Meta,
+			nodeReader:  d.CachedClient(),
+			census:      d.Census,
+			dyn:         d.Dyn,
+			gcEnabled:   gcEnabled,
+			maintenance: d.Maintenance,
+			now:         shared.SystemClock,
+			queue:       d.Name,
 		}
 		logf.Log.WithName(a.queue).Info("registered", "gcEnabled", a.gcEnabled)
 		return shared.AddPeriodic(d.Mgr, a.queue, 15*time.Minute, a.run)
@@ -178,12 +184,12 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
 
-	// Stream CiliumIdentity pages via ListEach: only totalIDs, the
-	// streaming security-label profiler, and flat (created, uid, selfHeal)
-	// metadata for non-reserved identities are retained, avoiding
-	// PartialObjectMetadata / map clones for up to 65k identities (R7b).
+	// Stream CiliumIdentity pages via ListEach: only totalIDs and flat
+	// (created, uid, selfHeal) metadata for non-reserved identities are retained
+	// on pass 1. When totalIDs > ciliumActiveIdentityWarn, a targeted streaming
+	// second pass populates securityLabelProfiler so top-3 is exact while healthy
+	// sweeps skip profiler hashing/allocations entirely (Wave 2.1).
 	var totalIDs int
-	var profiler securityLabelProfiler
 	idMeta := map[string]identitySummary{}
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
@@ -192,7 +198,6 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 			for i := range page {
 				id := &page[i]
 				totalIDs++
-				profiler.observe(id)
 				if reservedIdentity(id) {
 					continue
 				}
@@ -207,24 +212,29 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list ciliumidentities: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
-	// Table occupancy gauge — the last-successful-list reading
-	// stays when a list fails (a failed sweep returns before this
-	// point, so the series mirrors real observed state, never a
-	// fabricated zero). Past the warn threshold the count alone is
-	// insufficient signal — profile security-label cardinality and
-	// name the keys minting identities (each distinct label SET is
-	// one identity; the top keys are the workload attributes
-	// inflating the table).
 	metrics.CiliumActiveIdentities.Set(float64(totalIDs))
 	if totalIDs > ciliumActiveIdentityWarn {
-		log.Info("CiliumIdentity count above warn threshold — top "+
-			"security-label keys by distinct values",
-			"total", totalIDs, "threshold", ciliumActiveIdentityWarn,
-			"topLabelKeys", profiler.top(3))
+		var profiler securityLabelProfiler
+		if perr := kube.ListEach(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.DynamicPage(a.dyn.Resource(ciliumIdentityGVR)),
+			func(page []unstructured.Unstructured) error {
+				for i := range page {
+					profiler.observe(&page[i])
+				}
+				return nil
+			}); perr != nil {
+			log.V(1).Info("cilium identity label profiler re-pass failed", "error", perr)
+		} else {
+			log.Info("CiliumIdentity count above warn threshold — top "+
+				"security-label keys by distinct values",
+				"total", totalIDs, "threshold", ciliumActiveIdentityWarn,
+				"topLabelKeys", profiler.top(3))
+		}
 	}
-	profiler = securityLabelProfiler{}
 
 	used := map[string]struct{}{}
+	podUIDByKey := map[string]types.UID{}
 
 	// Pods FIRST, CEP/CES after — the TOCTOU order matters: cilium-
 	// agent writes CiliumEndpoints/CiliumEndpointSlices
@@ -246,13 +256,10 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	// direction anyway (it can only delay a delete, never cause
 	// one). Fake clientsets ignore the field selector — harmless:
 	// fixtures carry no terminal pods with the annotation.
-	if a.census != nil {
-		pods, err := a.census.Pods(ctx, a.cs)
-		if err != nil {
-			return fmt.Errorf("list pods: %w", err)
-		}
+	if pods, warm := a.census.WarmPods(); warm {
 		for i := range pods {
 			p := &pods[i]
+			podUIDByKey[p.Namespace+"/"+p.Name] = p.UID
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 				continue
 			}
@@ -273,6 +280,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 			return fmt.Errorf("list pods: %w", err) // wrapper IncErrors — a returned error must not count itself
 		}
 		for i := range pods {
+			podUIDByKey[pods[i].Namespace+"/"+pods[i].Name] = pods[i].UID
 			if v := strings.TrimSpace(
 				pods[i].Annotations[ciliumIDAnnotation]); v != "" {
 				used[v] = struct{}{}
@@ -287,13 +295,22 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	// as one cluster-wide unstructured slice. The spec-path read keeps
 	// the list full-object; metadata lists cannot see
 	// .spec.endpoints[].identity-id.
+	cepOrphanSet := map[string]bool{}
+	var cepCandidates []cepOrphanCandidate
 	err = kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
 		kube.DynamicPage(a.dyn.Resource(ciliumEndpointGVR).Namespace(metav1.NamespaceAll)),
 		func(page []unstructured.Unstructured) error {
 			for i := range page {
-				if id := endpointIdentityID(&page[i]); id != "" {
+				ep := &page[i]
+				if id := endpointIdentityID(ep); id != "" {
 					used[id] = struct{}{}
+				}
+				if cand, ok := inspectCiliumEndpointOrphan(ep, podUIDByKey); ok {
+					cepKey := cand.key()
+					cepOrphanSet[cepKey] = true
+					a.cepOrphanFirstSeen.Observe(cepKey, now)
+					cepCandidates = append(cepCandidates, cand)
 				}
 			}
 			return nil
@@ -301,6 +318,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list ciliumendpoints: %w", err) // wrapper IncErrors — a returned error must not count itself
 	}
+	a.cepOrphanFirstSeen.Prune(func(k string) bool { return cepOrphanSet[k] })
 
 	// CiliumEndpointSlice is cluster-scoped in upstream cilium.io/v2alpha1:
 	// list without .Namespace(...) and read top-level endpoints[].id (C1).
@@ -350,25 +368,25 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 
 	if len(orphans) == 0 {
 		log.Info("sweep done: identities clean", "total", len(idMeta))
-		return nil
-	}
-	slices.Sort(orphans)
-	sample := orphans
-	if len(sample) > ciliumOrphanSamples {
-		sample = sample[:ciliumOrphanSamples]
-	}
-	if len(orphans) > ciliumOrphanMax {
-		// Real leak — surface through the existing alert path.
-		metrics.IncError(a.queue)
-		log.Info("ORPHANED cilium identities above threshold — identity "+
-			"leak, 65k range exhaustion risk",
-			"orphans", len(orphans), "total", len(idMeta),
-			"threshold", ciliumOrphanMax, "sample", sample,
-			"gcEnabled", a.gcEnabled)
 	} else {
-		log.Info("orphaned cilium identities detected — below threshold",
-			"orphans", len(orphans), "total", len(idMeta),
-			"sample", sample, "gcEnabled", a.gcEnabled)
+		slices.Sort(orphans)
+		sample := orphans
+		if len(sample) > ciliumOrphanSamples {
+			sample = sample[:ciliumOrphanSamples]
+		}
+		if len(orphans) > ciliumOrphanMax {
+			// Real leak — surface through the existing alert path.
+			metrics.IncError(a.queue)
+			log.Info("ORPHANED cilium identities above threshold — identity "+
+				"leak, 65k range exhaustion risk",
+				"orphans", len(orphans), "total", len(idMeta),
+				"threshold", ciliumOrphanMax, "sample", sample,
+				"gcEnabled", a.gcEnabled)
+		} else {
+			log.Info("orphaned cilium identities detected — below threshold",
+				"orphans", len(orphans), "total", len(idMeta),
+				"sample", sample, "gcEnabled", a.gcEnabled)
+		}
 	}
 
 	if !a.gcEnabled {
@@ -379,5 +397,13 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 		// behavior (they have been orphaned for days, not seconds).
 		return nil
 	}
-	return a.gcOrphans(ctx, orphans, idMeta, now)
+	if len(orphans) > 0 {
+		if err := a.gcOrphans(ctx, orphans, idMeta, now); err != nil {
+			return err
+		}
+	}
+	if len(cepCandidates) > 0 {
+		return a.gcOrphanCiliumEndpoints(ctx, cepCandidates, now)
+	}
+	return nil
 }

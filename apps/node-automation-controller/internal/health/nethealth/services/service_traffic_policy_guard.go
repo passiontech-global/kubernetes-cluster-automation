@@ -38,7 +38,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -105,15 +104,22 @@ type serviceTrafficPolicyGuardCheck struct {
 	prestopEmitted state.GaugeLedger[string]
 }
 
-// NewServiceTrafficPolicyGuardCheck builds the service-traffic-policy-guard check.
+// NewServiceTrafficPolicyGuardCheck builds the service-traffic-policy-guard check
+// backed by probefw.NewManagedCheck.
 func NewServiceTrafficPolicyGuardCheck(d *probefw.Deps) probefw.Check {
-	return &serviceTrafficPolicyGuardCheck{
+	c := &serviceTrafficPolicyGuardCheck{
 		Deps:             d,
 		localHealEnabled: envx.Gate(EnvServiceTrafficLocalHealEnabled, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameServiceTrafficPolicyGuard,
+		WhyPrefix: "service traffic policy guard: ",
+		Run:       c.run,
+	})
 }
 
-func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *serviceTrafficPolicyGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 
@@ -130,7 +136,7 @@ func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
-	var policyRep, stuckRep, prestopRep, summaryRep probefw.SweepReport
+	var policyRep, stuckRep, prestopRep probefw.SweepReport
 
 	slicesBySvc := make(map[string][]*discoveryv1.EndpointSlice)
 	for i := range slices {
@@ -152,14 +158,14 @@ func (c *serviceTrafficPolicyGuardCheck) Run(ctx context.Context) probefw.Result
 		nodeByName[n.Name] = n
 	}
 
-	c.auditLocalTrafficPolicy(ctx, log, now, svcs, slicesBySvc, nodeByName, &policyRep, &summaryRep)
-	c.auditStuckTerminatingSlices(ctx, log, now, slices, &stuckRep, &summaryRep)
-	c.auditMissingPreStop(ctx, log, svcs, &prestopRep, &summaryRep)
+	c.auditLocalTrafficPolicy(ctx, log, now, svcs, slicesBySvc, nodeByName, &policyRep, &sc.Report)
+	c.auditStuckTerminatingSlices(ctx, log, now, slices, &stuckRep, &sc.Report)
+	c.auditMissingPreStop(ctx, log, svcs, &prestopRep, &sc.Report)
 
 	policyRep.Close(&c.policyEmitted, serviceTrafficPolicyDegradedGauge.DeleteLabelValues)
 	stuckRep.Close(&c.stuckEmitted, endpointSliceTerminatingStuckGauge.DeleteLabelValues)
 	prestopRep.Close(&c.prestopEmitted, workloadMissingPreStopGauge.DeleteLabelValues)
-	return summaryRep.Verdict("service traffic policy guard: ", ", ")
+	return sc.Finish()
 }
 
 func (c *serviceTrafficPolicyGuardCheck) auditLocalTrafficPolicy(
@@ -352,7 +358,8 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			pod.Status.Phase != corev1.PodRunning ||
 			pod.Annotations["kubernetes.io/config.mirror"] != "" ||
 			ctrl == nil || ctrl.Kind == "Job" ||
-			probefw.IsDBQuorumWorkload(pod.Labels) {
+			probefw.IsDBQuorumWorkload(pod.Labels) ||
+			serviceLocalPodBooting(pod) {
 			continue
 		}
 		unreadySince, unready := probefw.PodUnreadySince(pod)
@@ -388,7 +395,7 @@ func (c *serviceTrafficPolicyGuardCheck) maybeHealWedgedLocalEndpointPod(
 			Heals:            &c.Heals,
 			Cooldown:         serviceLocalHealCooldown,
 			Now:              now,
-			Scope:            heal.ScopeNode,
+			Scope:            probefw.ScopeForPodOwner(pod),
 			UseTargetBreaker: true,
 		}) == probefw.EvictApplied {
 			if evErr := k8sevents.EmitNormalEvent(ctx, c.CS, k8sevents.WarningEvent{
@@ -732,4 +739,20 @@ func collectIngressServiceRefs(ing *networkingv1.Ingress, out map[string]bool) {
 			}
 		}
 	}
+}
+
+// serviceLocalPodBooting reports whether any container in pod is still
+// starting up (Started != nil && !*Started, e.g. startupProbe not yet passed).
+func serviceLocalPodBooting(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		if st := pod.Status.ContainerStatuses[i].Started; st != nil && !*st {
+			return true
+		}
+	}
+	for i := range pod.Status.InitContainerStatuses {
+		if st := pod.Status.InitContainerStatuses[i].Started; st != nil && !*st {
+			return true
+		}
+	}
+	return false
 }

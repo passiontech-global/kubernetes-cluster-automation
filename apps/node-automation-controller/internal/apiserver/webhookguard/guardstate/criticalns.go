@@ -210,7 +210,13 @@ func HeartbeatRuleHits(rule admissionv1.RuleWithOperations) []string {
 				continue
 			}
 		case res == "*" || res == "*/*":
-			// Wildcard resources cover every group by definition.
+			if rule.Scope != nil && *rule.Scope == admissionv1.ClusterScope {
+				if !RuleGroupMatches(rule.APIGroups, "") {
+					continue
+				}
+			} else if !RuleGroupMatches(rule.APIGroups, "") && !RuleGroupMatches(rule.APIGroups, "coordination.k8s.io") {
+				continue
+			}
 		default:
 			if !RuleGroupMatches(rule.APIGroups, "") {
 				continue

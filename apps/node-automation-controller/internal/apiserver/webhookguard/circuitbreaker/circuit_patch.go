@@ -192,6 +192,14 @@ func (e *circuitEval) evalHook(h guardstate.WebhookView) {
 	// backend that is still dead, not a recovered one; effective > 0
 	// implies raw > 0, spelled out for symmetry with the freeze),
 	// AND Prometheus latency/5xx metrics must no longer be breached.
+	case isBroken && e.neverFailOpen:
+		e.b.clearHealthyStreak(key)
+		e.flip(h, admissionv1.Fail)
+		delete(e.broken, h.Name)
+		e.recovered = append(e.recovered, h.Name)
+		e.log.Info("CIRCUIT-RECOVER: webhook marked never-fail-open — restoring failurePolicy=Fail",
+			"kind", e.kind, "config", e.cfgName, "webhook", h.Name,
+			"service", svcRefString(h.Service))
 	case isBroken && svcEffective > 0 && svcRaw > 0 && !unresponsive && !e.blind && !e.latencyHold[h.Name]:
 		e.evalRecover(h, key, svc)
 	case isBroken:

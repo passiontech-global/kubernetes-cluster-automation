@@ -25,13 +25,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -53,23 +51,24 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(workloadDanglingRefGauge)
 }
 
-type workloadDanglingRefsGuardCheck struct {
-	*probefw.Deps
-
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	cadence       probefw.HeavyCadence
-}
+type workloadDanglingRefsGuardCheck struct{}
 
 // NewWorkloadDanglingRefsGuardCheck constructs the workload-dangling-refs-guard check.
 func NewWorkloadDanglingRefsGuardCheck(d *probefw.Deps) probefw.Check {
-	return &workloadDanglingRefsGuardCheck{
-		Deps: d,
-		cadence: probefw.HeavyCadence{
+	c := &workloadDanglingRefsGuardCheck{}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameWorkloadDanglingRefsGuard,
+		Gauge:         workloadDanglingRefGauge,
+		WhyPrefix:     "workload dangling refs: ",
+		JoinSep:       ", ",
+		EventCooldown: danglingRefsEventCooldown,
+		EventMaxSweep: danglingRefsMaxEventsSweep,
+		HeavyCadence: &probefw.HeavyCadence{
 			Cycles:     probefw.HeavyScanCycles,
 			StaggerKey: CheckNameWorkloadDanglingRefsGuard,
 		},
-	}
+		Run: c.run,
+	})
 }
 
 type danglingRefWorkload struct {
@@ -91,164 +90,130 @@ type danglingRefEventTarget struct {
 	missing []string
 }
 
-func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, danglingRefsEventCooldown, danglingRefsMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadDanglingRefsGuard), now)
-	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
-		c.cadence.Cycles = probefw.HeavyScanCycles
-	}
-	if c.cadence.StaggerKey == "" {
-		c.cadence.StaggerKey = CheckNameWorkloadDanglingRefsGuard
+func (c *workloadDanglingRefsGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	workloads, err := c.collectActiveWorkloads(ctx, sc.Deps)
+	if err != nil {
+		return probefw.Result{Infra: err}
 	}
 
-	return c.cadence.RunIn(ctx, now, func() probefw.Result {
-		workloads, err := c.collectActiveWorkloads(ctx)
-		if err != nil {
-			return probefw.Result{Infra: err}
+	var needSA, needPC, needRC, needCM, needSec bool
+	for _, w := range workloads {
+		if w.sa != "" {
+			needSA = true
 		}
+		if w.pc != "" {
+			needPC = true
+		}
+		if w.rc != "" {
+			needRC = true
+		}
+		if len(w.cms) > 0 {
+			needCM = true
+		}
+		if len(w.secrets) > 0 {
+			needSec = true
+		}
+	}
 
-		var needSA, needPC, needRC, needCM, needSec bool
-		for _, w := range workloads {
-			if w.sa != "" {
-				needSA = true
-			}
-			if w.pc != "" {
-				needPC = true
-			}
-			if w.rc != "" {
-				needRC = true
-			}
-			if len(w.cms) > 0 {
-				needCM = true
-			}
-			if len(w.secrets) > 0 {
-				needSec = true
-			}
-		}
+	saSet, saSkip, err := c.loadServiceAccounts(ctx, sc.Deps, sc.Log, needSA)
+	if err != nil {
+		return probefw.Result{Infra: err}
+	}
+	pcSet, pcSkip, err := c.loadPriorityClasses(ctx, sc.Deps, sc.Log, needPC)
+	if err != nil {
+		return probefw.Result{Infra: err}
+	}
+	rcSet, rcSkip, err := c.loadRuntimeClasses(ctx, sc.Deps, sc.Log, needRC)
+	if err != nil {
+		return probefw.Result{Infra: err}
+	}
+	cmSet, cmSkip, err := c.loadNamespacedMetaSet(ctx, sc.Deps, sc.Log, needCM, "configmaps")
+	if err != nil {
+		return probefw.Result{Infra: err}
+	}
+	secSet, secSkip, err := c.loadNamespacedMetaSet(ctx, sc.Deps, sc.Log, needSec, "secrets")
+	if err != nil {
+		return probefw.Result{Infra: err}
+	}
 
-		saSet, saSkip, err := c.loadServiceAccounts(ctx, log, needSA)
-		if err != nil {
-			return probefw.Result{Infra: err}
-		}
-		pcSet, pcSkip, err := c.loadPriorityClasses(ctx, log, needPC)
-		if err != nil {
-			return probefw.Result{Infra: err}
-		}
-		rcSet, rcSkip, err := c.loadRuntimeClasses(ctx, log, needRC)
-		if err != nil {
-			return probefw.Result{Infra: err}
-		}
-		cmSet, cmSkip, err := c.loadNamespacedMetaSet(ctx, log, needCM, "configmaps")
-		if err != nil {
-			return probefw.Result{Infra: err}
-		}
-		secSet, secSkip, err := c.loadNamespacedMetaSet(ctx, log, needSec, "secrets")
-		if err != nil {
-			return probefw.Result{Infra: err}
-		}
+	var events []danglingRefEventTarget
 
-		var rep probefw.SweepReport
-		var events []danglingRefEventTarget
+	emitMissing := func(w danglingRefWorkload, refKind string, missing []string) {
+		slices.Sort(missing)
+		tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + refKind
+		detail := fmt.Sprintf("%s/%s/%s missing %s [%s]", w.kind, w.ns, w.name, refKind, strings.Join(missing, ","))
+		sc.Emit(tupleKey, []string{w.ns, w.kind, w.name, refKind}, detail)
+		events = append(events, danglingRefEventTarget{w: w, refKind: refKind, missing: missing})
+	}
 
-		emitMissing := func(w danglingRefWorkload, refKind string, missing []string) {
-			slices.Sort(missing)
-			tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + refKind
-			detail := fmt.Sprintf("%s/%s/%s missing %s [%s]", w.kind, w.ns, w.name, refKind, strings.Join(missing, ","))
-			rep.Emit(workloadDanglingRefGauge, tupleKey,
-				[]string{w.ns, w.kind, w.name, refKind}, detail)
-			events = append(events, danglingRefEventTarget{w: w, refKind: refKind, missing: missing})
+	carryIfSkipped := func(w danglingRefWorkload, refKind string) {
+		tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + refKind
+		if lv, ok := sc.Last()[tupleKey]; ok {
+			sc.Report.Carry(tupleKey, lv)
+			sc.Report.Find(fmt.Sprintf("%s/%s/%s missing %s (carried — list forbidden)", w.kind, w.ns, w.name, refKind))
 		}
+	}
 
-		carryIfSkipped := func(w danglingRefWorkload, refKind string) {
-			tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + refKind
-			if lv, ok := c.emitted.Last()[tupleKey]; ok {
-				rep.Carry(tupleKey, lv)
-				rep.Find(fmt.Sprintf("%s/%s/%s missing %s (carried — list forbidden)", w.kind, w.ns, w.name, refKind))
-			}
-		}
-
-		for _, w := range workloads {
-			if w.sa != "" {
-				if saSkip {
-					carryIfSkipped(w, "ServiceAccount")
-				} else if !saSet[w.ns+"/"+w.sa] {
-					emitMissing(w, "ServiceAccount", []string{w.sa})
-				}
-			}
-			if w.pc != "" {
-				if pcSkip {
-					carryIfSkipped(w, "PriorityClass")
-				} else if !pcSet[w.pc] {
-					emitMissing(w, "PriorityClass", []string{w.pc})
-				}
-			}
-			if w.rc != "" {
-				if rcSkip {
-					carryIfSkipped(w, "RuntimeClass")
-				} else if !rcSet[w.rc] {
-					emitMissing(w, "RuntimeClass", []string{w.rc})
-				}
-			}
-			if len(w.cms) > 0 {
-				if cmSkip {
-					carryIfSkipped(w, "ConfigMap")
-				} else if miss := missingNamespaced(w.ns, w.cms, cmSet); len(miss) > 0 {
-					emitMissing(w, "ConfigMap", miss)
-				}
-			}
-			if len(w.secrets) > 0 {
-				if secSkip {
-					carryIfSkipped(w, "Secret")
-				} else if miss := missingNamespaced(w.ns, w.secrets, secSet); len(miss) > 0 {
-					emitMissing(w, "Secret", miss)
-				}
+	for _, w := range workloads {
+		if w.sa != "" {
+			if saSkip {
+				carryIfSkipped(w, "ServiceAccount")
+			} else if !saSet[w.ns+"/"+w.sa] {
+				emitMissing(w, "ServiceAccount", []string{w.sa})
 			}
 		}
-
-		slices.SortFunc(events, func(a, b danglingRefEventTarget) int {
-			if x := cmp.Compare(a.w.ns, b.w.ns); x != 0 {
-				return x
+		if w.pc != "" {
+			if pcSkip {
+				carryIfSkipped(w, "PriorityClass")
+			} else if !pcSet[w.pc] {
+				emitMissing(w, "PriorityClass", []string{w.pc})
 			}
-			if x := cmp.Compare(a.w.kind, b.w.kind); x != 0 {
-				return x
-			}
-			if x := cmp.Compare(a.w.name, b.w.name); x != 0 {
-				return x
-			}
-			return cmp.Compare(a.refKind, b.refKind)
-		})
-
-		for _, ev := range events {
-			if em.Capped() {
-				break
-			}
-			cooldownKey := "danglingref." + ev.w.ns + "." + ev.w.kind + "." + ev.w.name + "." + ev.refKind
-			note := fmt.Sprintf("%s %s/%s references missing %s [%s]",
-				ev.w.kind, ev.w.ns, ev.w.name, ev.refKind, strings.Join(ev.missing, ", "))
-			em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
-				Namespace: ev.w.ns,
-				Regarding: corev1.ObjectReference{
-					APIVersion: ev.w.apiVersion,
-					Kind:       ev.w.kind,
-					Namespace:  ev.w.ns,
-					Name:       ev.w.name,
-					UID:        ev.w.uid,
-				},
-				Reason: danglingRefsEventReason,
-				Note:   note,
-			})
 		}
+		if w.rc != "" {
+			if rcSkip {
+				carryIfSkipped(w, "RuntimeClass")
+			} else if !rcSet[w.rc] {
+				emitMissing(w, "RuntimeClass", []string{w.rc})
+			}
+		}
+		if len(w.cms) > 0 {
+			if cmSkip {
+				carryIfSkipped(w, "ConfigMap")
+			} else if miss := missingNamespaced(w.ns, w.cms, cmSet); len(miss) > 0 {
+				emitMissing(w, "ConfigMap", miss)
+			}
+		}
+		if len(w.secrets) > 0 {
+			if secSkip {
+				carryIfSkipped(w, "Secret")
+			} else if miss := missingNamespaced(w.ns, w.secrets, secSet); len(miss) > 0 {
+				emitMissing(w, "Secret", miss)
+			}
+		}
+	}
 
-		return rep.Result(&c.emitted, workloadDanglingRefGauge.DeleteLabelValues,
-			"workload dangling refs: ", ", ")
+	slices.SortFunc(events, func(a, b danglingRefEventTarget) int {
+		if x := cmp.Compare(a.w.ns, b.w.ns); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.w.kind, b.w.kind); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.w.name, b.w.name); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.refKind, b.refKind)
 	})
+
+	c.emitEvents(ctx, sc.Events, events)
+
+	return sc.Finish()
 }
 
-func (c *workloadDanglingRefsGuardCheck) collectActiveWorkloads(ctx context.Context) ([]danglingRefWorkload, error) {
+func (c *workloadDanglingRefsGuardCheck) collectActiveWorkloads(ctx context.Context, d *probefw.Deps) ([]danglingRefWorkload, error) {
 	var out []danglingRefWorkload
 
-	deps, err := c.AllDeployments(ctx)
+	deps, err := d.AllDeployments(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list deployments: %w", err)
 	}
@@ -262,7 +227,7 @@ func (c *workloadDanglingRefsGuardCheck) collectActiveWorkloads(ctx context.Cont
 		out = append(out, extractWorkloadRefs("apps/v1", "Deployment", d.Namespace, d.Name, d.UID, &d.Spec.Template.Spec))
 	}
 
-	stsList, err := c.AllStatefulSets(ctx)
+	stsList, err := d.AllStatefulSets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list statefulsets: %w", err)
 	}
@@ -276,7 +241,7 @@ func (c *workloadDanglingRefsGuardCheck) collectActiveWorkloads(ctx context.Cont
 		out = append(out, extractWorkloadRefs("apps/v1", "StatefulSet", s.Namespace, s.Name, s.UID, &s.Spec.Template.Spec))
 	}
 
-	dsList, err := c.AllDaemonSets(ctx)
+	dsList, err := d.AllDaemonSets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list daemonsets: %w", err)
 	}
@@ -288,7 +253,7 @@ func (c *workloadDanglingRefsGuardCheck) collectActiveWorkloads(ctx context.Cont
 		out = append(out, extractWorkloadRefs("apps/v1", "DaemonSet", ds.Namespace, ds.Name, ds.UID, &ds.Spec.Template.Spec))
 	}
 
-	cjList, err := c.AllCronJobs(ctx)
+	cjList, err := d.AllCronJobs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list cronjobs: %w", err)
 	}
@@ -381,11 +346,37 @@ func extractWorkloadRefs(apiVersion, kind, ns, name string, uid types.UID, podSp
 	return w
 }
 
-func (c *workloadDanglingRefsGuardCheck) loadServiceAccounts(ctx context.Context, log logr.Logger, needed bool) (map[string]bool, bool, error) {
+func (c *workloadDanglingRefsGuardCheck) emitEvents(ctx context.Context, em *k8sevents.EventEmitter, events []danglingRefEventTarget) {
+	if em == nil {
+		return
+	}
+	for _, ev := range events {
+		if em.Capped() {
+			break
+		}
+		cooldownKey := "danglingref." + ev.w.ns + "." + ev.w.kind + "." + ev.w.name + "." + ev.refKind
+		note := fmt.Sprintf("%s %s/%s references missing %s [%s]",
+			ev.w.kind, ev.w.ns, ev.w.name, ev.refKind, strings.Join(ev.missing, ", "))
+		em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+			Namespace: ev.w.ns,
+			Regarding: corev1.ObjectReference{
+				APIVersion: ev.w.apiVersion,
+				Kind:       ev.w.kind,
+				Namespace:  ev.w.ns,
+				Name:       ev.w.name,
+				UID:        ev.w.uid,
+			},
+			Reason: danglingRefsEventReason,
+			Note:   note,
+		})
+	}
+}
+
+func (c *workloadDanglingRefsGuardCheck) loadServiceAccounts(ctx context.Context, d *probefw.Deps, log logr.Logger, needed bool) (map[string]bool, bool, error) {
 	if !needed {
 		return nil, true, nil
 	}
-	sas, err := c.AllServiceAccounts(ctx)
+	sas, err := d.AllServiceAccounts(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("ServiceAccount list skipped (403)", "error", err)
@@ -400,11 +391,11 @@ func (c *workloadDanglingRefsGuardCheck) loadServiceAccounts(ctx context.Context
 	return out, false, nil
 }
 
-func (c *workloadDanglingRefsGuardCheck) loadPriorityClasses(ctx context.Context, log logr.Logger, needed bool) (map[string]bool, bool, error) {
+func (c *workloadDanglingRefsGuardCheck) loadPriorityClasses(ctx context.Context, d *probefw.Deps, log logr.Logger, needed bool) (map[string]bool, bool, error) {
 	if !needed {
 		return nil, true, nil
 	}
-	pcs, err := c.AllPriorityClasses(ctx)
+	pcs, err := d.AllPriorityClasses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("PriorityClass list skipped", "error", err)
@@ -419,11 +410,11 @@ func (c *workloadDanglingRefsGuardCheck) loadPriorityClasses(ctx context.Context
 	return out, false, nil
 }
 
-func (c *workloadDanglingRefsGuardCheck) loadRuntimeClasses(ctx context.Context, log logr.Logger, needed bool) (map[string]bool, bool, error) {
+func (c *workloadDanglingRefsGuardCheck) loadRuntimeClasses(ctx context.Context, d *probefw.Deps, log logr.Logger, needed bool) (map[string]bool, bool, error) {
 	if !needed {
 		return nil, true, nil
 	}
-	rcs, err := c.AllRuntimeClasses(ctx)
+	rcs, err := d.AllRuntimeClasses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("RuntimeClass list skipped", "error", err)
@@ -438,7 +429,7 @@ func (c *workloadDanglingRefsGuardCheck) loadRuntimeClasses(ctx context.Context,
 	return out, false, nil
 }
 
-func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Context, log logr.Logger, needed bool, resource string) (map[string]bool, bool, error) {
+func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Context, d *probefw.Deps, log logr.Logger, needed bool, resource string) (map[string]bool, bool, error) {
 	if !needed {
 		return nil, true, nil
 	}
@@ -446,13 +437,13 @@ func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Conte
 		items []metav1.PartialObjectMetadata
 		err   error
 	)
-	if resource == "secrets" {
-		items, err = c.AllSecretMeta(ctx)
-	} else {
-		// Pass nil for fallbackDyn: configmaps and secrets are always covered by
-		// typedMetaListers on c.CS, so a 403 from c.CS must surface rather than
-		// falling through to an un-reactored dynamic client in tests.
-		items, err = k8smeta.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
+	switch resource {
+	case "secrets":
+		items, err = d.AllSecretMeta(ctx)
+	case "configmaps":
+		items, err = d.AllConfigMapMeta(ctx)
+	default:
+		items, err = k8smeta.ListPartialOrFallback(ctx, d.Meta, d.CS, nil,
 			corev1.SchemeGroupVersion.WithResource(resource),
 			metav1.NamespaceAll,
 			metav1.ListOptions{

@@ -168,6 +168,14 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 	if e != nil && e.StatsOnce != nil {
 		stats = e.StatsOnce()
 	}
+	kubeSystemUIDs := map[string]bool{}
+	if e != nil && e.APIOK {
+		for i := range e.Pods {
+			if e.Pods[i].Namespace == "kube-system" && e.Pods[i].UID != "" {
+				kubeSystemUIDs[string(e.Pods[i].UID)] = true
+			}
+		}
+	}
 	var worst daemonFDSample
 	scanOK := true
 	for _, pid := range pids {
@@ -181,7 +189,7 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 			scanOK = false
 			continue
 		}
-		daemon := c.matchWatchedDaemon(pid, comm, st, hasStat)
+		daemon := c.matchWatchedDaemon(pid, comm, st, hasStat, kubeSystemUIDs)
 		if daemon == "" {
 			continue
 		}
@@ -210,7 +218,7 @@ func (c *DaemonFDPressureCheck) scanWorstDaemonFD(e *wdeps.CycleEnv) (daemonFDSa
 	return worst, scanOK
 }
 
-func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st procfs.Stat, hasStat bool) string {
+func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st procfs.Stat, hasStat bool, kubeSystemUIDs map[string]bool) string {
 	var (
 		argv     []string
 		readArgv bool
@@ -219,21 +227,43 @@ func (c *DaemonFDPressureCheck) matchWatchedDaemon(pid int, comm string, st proc
 		if comm != d.comm {
 			continue
 		}
-		if d.cmdlineArg == "" {
-			return d.name
-		}
-		if !readArgv {
-			if !hasStat {
-				st, hasStat = c.d.Proc.Stat(pid)
+		if d.cmdlineArg != "" {
+			if !readArgv {
+				if !hasStat {
+					st, hasStat = c.d.Proc.Stat(pid)
+				}
+				argv = c.d.Proc.CmdlineIfUnblocked(pid, st, hasStat)
+				readArgv = true
 			}
-			argv = c.d.Proc.CmdlineIfUnblocked(pid, st, hasStat)
-			readArgv = true
+			if len(argv) <= 1 || argv[1] != d.cmdlineArg {
+				continue
+			}
 		}
-		if len(argv) > 1 && argv[1] == d.cmdlineArg {
+		if c.verifyWatchedDaemonIdentity(pid, d.name, kubeSystemUIDs) {
 			return d.name
 		}
+		return ""
 	}
 	return ""
+}
+
+func (c *DaemonFDPressureCheck) verifyWatchedDaemonIdentity(pid int, daemon string, kubeSystemUIDs map[string]bool) bool {
+	ruid, euid, err := c.d.Proc.StatusUIDs(pid)
+	if err != nil || ruid != 0 || euid != 0 {
+		return false
+	}
+	if daemon == "cilium-agent" {
+		if len(kubeSystemUIDs) == 0 {
+			return false
+		}
+		uid, ok := wdeps.PodUIDForPID(c.d, pid)
+		return ok && kubeSystemUIDs[uid]
+	}
+	cg, err := os.ReadFile(c.d.Proc.File(pid, "cgroup"))
+	if err != nil {
+		return false
+	}
+	return !strings.Contains(string(cg), "kubepods")
 }
 
 func readSoftNofileLimit(path string) (uint64, bool) {

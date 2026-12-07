@@ -94,13 +94,6 @@ const (
 	// the old unconditional skip that suppressed the only scenario
 	// the reaper was built to catch.
 	kubeletReaperLeaseFreshGrace = 4 * time.Minute
-	// kubeletReaperLocalRemediationLease is the L1<->L3 protocol's
-	// trust window for the LocalRemediationInProgress heartbeat —
-	// the same 3m heal.localRemediationLease and
-	// nodecoord.LocalRemediationLease carry (duplicated per module
-	// boundary). The agent re-stamps only when it acts, so a frozen
-	// heartbeat means the episode ended or the reporter died.
-	kubeletReaperLocalRemediationLease = 3 * time.Minute
 )
 
 type kubeletReaper struct {
@@ -167,9 +160,9 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	probeNames := make([]string, 0, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
-			// k0s control planes run no kubelet — the probe would
-			// always fail and taint an innocent node.
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
+			// k0s control planes and virtual nodes (e.g. Liqo virtual-kubelet)
+			// run no local kubelet — probing them would fail and false-taint.
 			log.Info("SKIP-CP", "node", n.Name)
 			continue
 		}
@@ -331,7 +324,7 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	schedulable := map[string]bool{}
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
 			continue
 		}
 		workerNodes++
@@ -344,7 +337,7 @@ func (r *kubeletReaper) run(ctx context.Context) error {
 	sweepErrs := 0
 	for i := range nodes {
 		n := &nodes[i]
-		if kube.IsControlPlane(n) {
+		if kube.IsControlPlane(n) || kube.IsVirtualNode(n) {
 			continue
 		}
 		st := states[n.Name]

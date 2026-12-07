@@ -54,7 +54,7 @@ func (a *veleroBackupAuditor) auditRestores(ctx context.Context) error {
 					"restore", r.GetNamespace()+"/"+r.GetName(), "phase", phase)
 				continue
 			}
-			if phase != "InProgress" {
+			if veleroStuckPhases[phase] != "stuck" || phase == "Deleting" {
 				continue
 			}
 			since := inFlightSince(r)
@@ -140,7 +140,7 @@ func (a *veleroBackupAuditor) bounceWedgedVeleroServer(ctx context.Context,
 	proceed, unverifiable, evicted, refused, err := heal.EvictPodV(
 		ctx, log, a.verdict, a.cs, a.dyn, &a.restoreHealed, key,
 		veleroRestoreHealCooldown, target, now)
-	if !proceed || refused || err != nil || !evicted {
+	if !proceed || refused || (!evicted && err == nil) {
 		heal.ResolvePolicy(ctx, nil).RefundTarget(a.queue, key, now)
 	}
 	if !proceed {

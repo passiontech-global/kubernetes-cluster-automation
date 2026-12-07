@@ -118,12 +118,17 @@ func (r *zombieSidecarReaper) jobAllowsReap(ctx context.Context, p *corev1.Pod) 
 // sibling after the first success would make the job-controller
 // spawn a replacement and re-run work.
 func jobComplete(job *batchv1.Job) bool {
+	if kube.JobHasCondition(job, batchv1.JobComplete) {
+		return true
+	}
+	// A non-fixed Work Queue Job (spec.completions unset with parallelism > 1)
+	// stays active until JobComplete=True regardless of Status.Succeeded.
+	if job.Spec.Completions == nil && job.Spec.Parallelism != nil && *job.Spec.Parallelism > 1 {
+		return false
+	}
 	want := int32(1)
 	if job.Spec.Completions != nil {
 		want = *job.Spec.Completions
 	}
-	if job.Status.Succeeded >= want {
-		return true
-	}
-	return kube.JobHasCondition(job, batchv1.JobComplete)
+	return job.Status.Succeeded >= want
 }

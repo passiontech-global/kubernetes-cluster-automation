@@ -6,8 +6,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"slices"
 	"strings"
@@ -134,7 +132,7 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 			if len(pemBytes) == 0 {
 				continue
 			}
-			if soonest, ok := earliestGWCertNotAfter(pemBytes); ok && soonest.Sub(now) <= gwTLSCertExpiringWindow {
+			if soonest, ok := p.x509Cache.EarliestNotAfter(ref.ns+"/"+ref.name, sec, pemBytes); ok && soonest.Sub(now) <= gwTLSCertExpiringWindow {
 				k := "Gateway/" + ns + "/" + name + "/" + gwReasonTLSCertExpiring
 				live[k] = []string{"Gateway", ns, name, gwReasonTLSCertExpiring}
 				immediate[k] = true
@@ -144,31 +142,6 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 			}
 		}
 	}
-}
-
-func earliestGWCertNotAfter(pemData []byte) (time.Time, bool) {
-	var earliest time.Time
-	has := false
-	rest := pemData
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		if !has || cert.NotAfter.Before(earliest) {
-			earliest = cert.NotAfter
-			has = true
-		}
-	}
-	return earliest, has
 }
 
 type routeAttachmentTuple struct {

@@ -177,12 +177,16 @@ func (c *ciliumDatapathGuard) run(ctx context.Context, sc *probefw.SweepContext)
 	errorNodes := map[string]bool{}
 	healTargetNodes := map[string]bool{}
 	regenQueryErr := false
+	mapOpsQueryErr := false
 
 	for i, q := range ciliumDatapathQueries {
 		res := sw.At(i)
 		if res.Err != nil {
 			if q.reason == "endpoint_regeneration_fail" {
 				regenQueryErr = true
+			}
+			if q.reason == "bpf_map_ops_fail" {
+				mapOpsQueryErr = true
 			}
 			sc.Log.Info("WARN: cilium datapath query failed — signature inconclusive",
 				"reason", q.reason, "error", res.Err)
@@ -262,7 +266,7 @@ func (c *ciliumDatapathGuard) run(ctx context.Context, sc *probefw.SweepContext)
 		}
 	}
 
-	if !regenQueryErr && dropErr == nil {
+	if !regenQueryErr && !mapOpsQueryErr && dropErr == nil {
 		c.evaluateDatapathHeal(ctx, sc, errorNodes, healTargetNodes)
 	}
 
@@ -298,7 +302,7 @@ func (c *ciliumDatapathGuard) evaluateDatapathHeal(
 			"nodes", nodes)
 		if sc.Events != nil && !sc.Events.Capped() {
 			sc.Events.Emit(ctx, "cilium.datapath.multi-node-veto", k8sevents.WarningEvent{
-				Namespace: "kube-system",
+				Namespace: "default",
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
@@ -362,7 +366,7 @@ func (c *ciliumDatapathGuard) evaluateDatapathHeal(
 		}
 	}
 
-	agentsByNode := ciliumEgressGWAgentsByNode(pods)
+	agentsByNode := ciliumAgentPodsByNode(pods)
 	totalCiliumNodes := len(agentsByNode)
 	if totalCiliumNodes == 0 || 100 >= ciliumDatapathMaxPctNodes*totalCiliumNodes {
 		sc.Log.Info("VETO: single-node cilium datapath heal exceeds blast-radius threshold (<15% required)",

@@ -40,10 +40,10 @@ func (c *Collector) collectEgressRelay(ch chan<- prometheus.Metric) {
 		if err == nil && strings.TrimSpace(string(data)) == "relay" {
 			v = 1
 		}
-		ch <- prometheus.MustNewConstMetric(descEgressRelay,
+		emitConstMetric(ch, descEgressRelay,
 			prometheus.GaugeValue, v, r)
 		// Legacy alias: prom_emit's node_watchdog_egress_relay{target}.
-		ch <- prometheus.MustNewConstMetric(descEgressRelayLegacy,
+		emitConstMetric(ch, descEgressRelayLegacy,
 			prometheus.GaugeValue, v, r)
 	}
 }

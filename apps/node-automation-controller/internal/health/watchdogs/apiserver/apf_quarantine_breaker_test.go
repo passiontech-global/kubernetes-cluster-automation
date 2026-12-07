@@ -130,7 +130,7 @@ func TestAPFQuarantineBreakerExemptionsAndObservabilityEligibility(t *testing.T)
 		t.Fatalf("expected no PLC when heal disabled, got err=%v", err)
 	}
 
-	evs, err := cs.EventsV1().Events(apfQuarantineEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 3 {
 		t.Fatalf("expected 3 Warning events, got %d err=%v", len(evs.Items), err)
 	}
@@ -300,7 +300,7 @@ func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
 	}
 
 	// Ensure WarningEvent emitted has valid namespace and reason.
-	evs, err := cs.EventsV1().Events(apfQuarantineEventNamespace).List(context.Background(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Type != corev1.EventTypeWarning {
 		t.Fatalf("expected Warning event, got %+v err=%v", evs.Items, err)
 	}
@@ -383,7 +383,7 @@ func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testi
 			}, nil
 		})
 		d := probetest.NewDeps(cs2, probetest.OpDyn())
-		chk := NewAPFQuarantineBreakerCheck(d).(*apfQuarantineBreakerCheck)
+		chk := &apfQuarantineBreakerCheck{Deps: d, cfg: apfQuarantineConfigFromEnv()}
 		got, err := chk.listQuarantineFlowSchemas(context.Background())
 		if err != nil {
 			t.Fatalf("listQuarantineFlowSchemas error: %v", err)

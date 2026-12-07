@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -92,10 +93,9 @@ func (c *WorkloadIdentityProxyCheck) Run(ctx context.Context, e *wdeps.CycleEnv)
 	}
 
 	detail := strings.Join(failures, "; ")
-	c.Fails++
-	c.d.State.AppendLog(fmt.Sprintf("suspect: %s %s (%d/%d)",
-		wdeps.CheckWorkloadIdentityProxy, detail, c.Fails, wiProxyConfirmFailures))
-	if c.Fails < wiProxyConfirmFailures {
+	if subframe.Pending(wiProxyConfirmFailures, &c.Fails,
+		fmt.Sprintf("suspect: %s %s", wdeps.CheckWorkloadIdentityProxy, detail),
+		c.d.State.AppendLog) {
 		c.d.CycleResult(wdeps.CheckWorkloadIdentityProxy, "ok")
 		return
 	}

@@ -94,6 +94,8 @@ func TestNodeActivelyCordonedPreCordonExempt(t *testing.T) {
 			map[string]string{AnnoPreCordonedBy: "node-hang-precordon"}, false},
 		{"precordoned by anything counts as exempt",
 			map[string]string{AnnoPreCordonedBy: "other-controller"}, false},
+		{"locked by reboot-orchestrator counts as exempt",
+			map[string]string{AnnoRebootOrchestratorLock: `{"state":"LOCKED_AND_CORDONED"}`}, false},
 		{"empty precordon anno is an operator cordon",
 			map[string]string{AnnoPreCordonedBy: ""}, true},
 		{"no precordon anno is an operator cordon", nil, true},

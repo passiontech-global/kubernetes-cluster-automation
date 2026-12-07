@@ -97,7 +97,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 			continue
 		}
 		if !executed {
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				break
 			}
 			continue
@@ -210,7 +210,7 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCrossplaneResilienceGuard, TargetKey: targetKey, Pod: pod, Cooldown: crossplaneHealCooldown, Now: now})
 		if !deleted {
 			c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) {
+			if heal.ResolvePolicy(ctx, c.Policy).IsDryRunContext(ctx) {
 				return
 			}
 			continue
@@ -248,7 +248,7 @@ func (c *crossplaneResilienceGuardCheck) emitProviderWarning(
 	obj *unstructured.Unstructured,
 	provider, reason, detail string,
 ) bool {
-	eventNS := cmp.Or(obj.GetNamespace(), "crossplane-system")
+	eventNS := cmp.Or(obj.GetNamespace(), metav1.NamespaceDefault)
 	cdKey := "crossplane.provider." + provider + "." + reason
 	note := fmt.Sprintf("Crossplane provider %s degraded (%s: %s)", provider, reason, detail)
 	return em.Emit(ctx, cdKey, k8sevents.WarningEvent{
@@ -272,7 +272,7 @@ func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 	provider, kind string,
 	deletingCount int,
 ) bool {
-	eventNS := cmp.Or(obj.GetNamespace(), "crossplane-system")
+	eventNS := cmp.Or(obj.GetNamespace(), metav1.NamespaceDefault)
 	cdKey := "crossplane.massdelete." + provider + "." + kind
 	note := fmt.Sprintf("Crossplane mass-delete cascade detected: %d %s CRs for provider %s deleting with deletionPolicy != Orphan",
 		deletingCount, kind, provider)

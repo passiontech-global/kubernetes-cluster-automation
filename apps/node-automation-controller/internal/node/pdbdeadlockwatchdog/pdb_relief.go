@@ -50,6 +50,10 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 	if patchCand == nil && deleteCand == nil {
 		return
 	}
+	if heal.ObjectSelfHealMode(ctx, pdb) != "" {
+		heal.ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, w.cs, pdb, "relieve-cordoned-pdb", now)
+		return
+	}
 
 	policy := pdb.Spec.UnhealthyPodEvictionPolicy
 	if patchCand != nil && w.cfg.unhealthyEvictionPolicyPatch &&

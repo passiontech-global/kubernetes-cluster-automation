@@ -26,7 +26,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -43,11 +42,6 @@ type linkerdH2StreamGuardCheck struct {
 
 	evictEnabled bool
 
-	// emitted is the storm-gauge ledger and identityEmitted the
-	// identity-gauge ledger — a tuple that stops being reported gets
-	// DeleteLabelValues'd rather than leaking a stale 1 (zero value
-	// usable; the serial sweep needs no lock).
-	emitted         state.GaugeLedger[string]
 	identityEmitted state.GaugeLedger[string]
 	// linkerd-h2-stream-guard — balancerEmitted/oomEmitted are the emitted-gauge
 	// ledgers for the outbound-balancer wedge and proxy-OOMKilled
@@ -138,9 +132,10 @@ func init() {
 // on readyByOwner[ref.UID] >= 2 so at least one genuinely separate
 // Ready replica survives the eviction; the replacement pod is issued
 // a fresh leaf certificate.
-func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *linkerdH2StreamGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
@@ -157,7 +152,7 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	var rep, identityRep, oomRep, balancerRep probefw.SweepReport
+	var identityRep, oomRep, balancerRep probefw.SweepReport
 
 	// Phase 1 — candidate collection plus the cheap OOM report.
 	// The Prometheus prefilter narrows the per-pod log tails to
@@ -193,7 +188,7 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 		// count alone never attributes the kill).
 		if linkerdProxyOOMKilled(pod, now) {
 			oomRep.Flag(linkerdProxyOOMKilledGauge, key, lv)
-			rep.Find(key + "(linkerd-proxy OOMKilled)")
+			sc.Report.Find(key + "(linkerd-proxy OOMKilled)")
 		}
 		if suspect != nil && !suspect[key] {
 			continue
@@ -236,16 +231,16 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 			// Emitted ledger keys ARE the bare "ns/pod" key — a
 			// prefix match on key+"/" can never hit, so the carry
 			// was dead code and a log flap pruned live series.
-			for k, lv := range p.emitted.Last() {
+			for k, lv := range sc.Last() {
 				if k == key {
-					rep.Carry(k, lv)
-					rep.Find(k)
+					sc.Report.Carry(k, lv)
+					sc.Report.Find(k)
 				}
 			}
 			for k, lv := range p.identityEmitted.Last() {
 				if k == key {
 					identityRep.Carry(k, lv)
-					rep.Find(k)
+					sc.Report.Find(k)
 				}
 			}
 			// oomEmitted needs no carry: the OOMKilled shape is
@@ -278,8 +273,7 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 		sigKeep[key+"/storm"] = storm
 		sigKeep[key+"/identity"] = identity
 		if stormPast {
-			rep.Flag(linkerdH2StreamStalledGauge, key, lv)
-			rep.Find(key)
+			sc.Emit(key, lv, key)
 			// The storming pod itself counts toward its owner's
 			// Ready total when it is Ready — a h2 wedge does not
 			// break the HTTP/1.1 probe. SafePodDelete's gate uses
@@ -290,7 +284,7 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 		if identityPast {
 			identityRep.Flag(linkerdProxyIdentityStalledGauge, key, lv)
 			if !stormPast {
-				rep.Find(key)
+				sc.Report.Find(key)
 			}
 			// The safe-evict gate: the stalled pod may still report
 			// Ready (a leaf-cert lapse does not break the HTTP/1.1
@@ -313,7 +307,6 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 	// too fresh) are dropped so a re-entering pod bootstraps
 	// against its own last read.
 	probefw.PruneLogScanAt(p.logScanAt, scanLive)
-	rep.Close(&p.emitted, linkerdH2StreamStalledGauge.DeleteLabelValues)
 	identityRep.Close(&p.identityEmitted, linkerdProxyIdentityStalledGauge.DeleteLabelValues)
 	oomRep.Close(&p.oomEmitted, linkerdProxyOOMKilledGauge.DeleteLabelValues)
 
@@ -321,13 +314,12 @@ func (p *linkerdH2StreamGuardCheck) Run(ctx context.Context) probefw.Result {
 	// whose failure-accrual kept a target dead after it recovered.
 	if hasMeshed {
 		p.scanOutboundBalancers(ctx, log, now, pods, readyByOwner,
-			&rep, &balancerRep)
+			&sc.Report, &balancerRep)
 	}
 	balancerRep.Close(&p.balancerEmitted,
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues)
 
-	return rep.Verdict(
-		"meshed pods with a linkerd-proxy failure signature (h2 stream storm / identity cert stall / OOM kill / outbound balancer wedge): ", ", ")
+	return sc.Finish()
 }
 
 // maybeSafePodDelete runs SafePodDelete only when

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -56,5 +58,48 @@ func TestFail2banMalformedEntries(t *testing.T) {
 			map[string]string{"jail": jail}); ok {
 			t.Fatalf("malformed entry emitted jail=%q", jail)
 		}
+	}
+}
+
+func TestFail2banDeduplicatesJailsAndSanitizesUTF8(t *testing.T) {
+	cfg, dirs := fixture(t)
+	testutil.WriteFile(t, filepath.Join(dirs["state"], "fail2ban-banned"),
+		"sshd=3 sshd=5 bad\xffjail=2\n")
+	c := New(cfg)
+	reg := prometheus.NewRegistry()
+	if err := c.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather failed on duplicate/invalid-UTF8 fail2ban-banned: %v", err)
+	}
+	var gotSSHD, gotSanitized float64
+	var foundSSHD, foundSanitized bool
+	for _, mf := range mfs {
+		if mf.GetName() != "node_fail2ban_banned_ips" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() != "jail" {
+					continue
+				}
+				switch lp.GetValue() {
+				case "sshd":
+					foundSSHD = true
+					gotSSHD = m.GetGauge().GetValue()
+				case "bad\uFFFDjail":
+					foundSanitized = true
+					gotSanitized = m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	if !foundSSHD || gotSSHD != 5 {
+		t.Fatalf("sshd = (%v, %v), want (5, true)", gotSSHD, foundSSHD)
+	}
+	if !foundSanitized || gotSanitized != 2 {
+		t.Fatalf("bad\\uFFFDjail = (%v, %v), want (2, true)", gotSanitized, foundSanitized)
 	}
 }

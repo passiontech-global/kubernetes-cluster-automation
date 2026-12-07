@@ -57,21 +57,42 @@ func (c *SATokenTTLCheck) Name() string { return wdeps.CheckSATokenTTL }
 // segment only, base64url-decoded; ok=false on any malformed input.
 // The token CONTENTS are never logged anywhere in this package.
 func jwtExpUnix(tok string) (int64, bool) {
+	exp, _, _, ok := jwtClaimsUnix(tok)
+	return exp, ok
+}
+
+// jwtClaimsUnix extracts exp and the issuance timestamp (iat, or nbf if iat is
+// unset) from a compact JWT payload.
+func jwtClaimsUnix(tok string) (exp, issued int64, hasIssued, ok bool) {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
-		return 0, false
+		return 0, 0, false, false
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return 0, false
+		return 0, 0, false, false
 	}
 	var claims struct {
 		Exp int64 `json:"exp"`
+		Iat int64 `json:"iat"`
+		Nbf int64 `json:"nbf"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == 0 {
-		return 0, false
+		return 0, 0, false, false
 	}
-	return claims.Exp, true
+	issued = claims.Iat
+	if issued == 0 {
+		issued = claims.Nbf
+	}
+	return claims.Exp, issued, issued > 0 && claims.Exp > issued, true
+}
+
+func projectedTokenVolumeName(tokenFile string) string {
+	dir := filepath.Dir(tokenFile)
+	if filepath.Base(dir) == "..data" {
+		dir = filepath.Dir(dir)
+	}
+	return filepath.Base(dir)
 }
 
 func projectedTokenFiles(podDir string) []string {
@@ -156,7 +177,7 @@ func (c *SATokenTTLCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				}
 				continue
 			}
-			exp, ok := jwtExpUnix(strings.TrimSpace(string(data)))
+			exp, issued, hasIssued, ok := jwtClaimsUnix(strings.TrimSpace(string(data)))
 			if !ok {
 				continue
 			}
@@ -165,10 +186,14 @@ func (c *SATokenTTLCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				minTTL = ttl
 				hasMin = true
 			}
-			if ttl >= float64(c.d.Cfg.Runtime.SATokenMinTTLSec) {
+			effectiveMin := float64(c.d.Cfg.Runtime.SATokenMinTTLSec)
+			if hasIssued {
+				effectiveMin = min(effectiveMin, 0.15*float64(exp-issued))
+			}
+			if ttl >= effectiveMin {
 				continue
 			}
-			c.stall(ctx, pod, tf, int64(ttl))
+			c.stall(ctx, pod, tf, int64(ttl), int64(effectiveMin))
 		}
 	}
 	if tokenReadErr {
@@ -191,7 +216,7 @@ func (c *SATokenTTLCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // rides the SAME dedupe: event names embed UnixNano, so emitting
 // ahead of the gate would spam a new Warning event every cycle.
 func (c *SATokenTTLCheck) stall(ctx context.Context, pod *corev1.Pod,
-	tokenFile string, ttl int64) {
+	tokenFile string, ttl, effectiveMin int64) {
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	if c.d.Cfg.Client == nil {
 		return
@@ -235,19 +260,19 @@ func (c *SATokenTTLCheck) stall(ctx context.Context, pod *corev1.Pod,
 		return
 	}
 	// Report once per nudge window only after Patch succeeded.
-	c.emitEvent(ctx, pod, ttl)
+	c.emitEvent(ctx, pod, ttl, effectiveMin)
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: sa-token-ttl nudged %s/%s (token-resync-at) — projected token %s ttl=%ds",
-		pod.Namespace, pod.Name, filepath.Base(filepath.Dir(tokenFile)), ttl))
+		pod.Namespace, pod.Name, projectedTokenVolumeName(tokenFile), ttl))
 	c.d.Actions.WithLabelValues(wdeps.CheckSATokenTTL, "nudge").Inc()
 }
 
 // emitEvent creates the SATokenRotationStalled Warning event on the
 // pod — events.v1 shape like the SystemOOMVictim emitter.
 func (c *SATokenTTLCheck) emitEvent(ctx context.Context, pod *corev1.Pod,
-	ttl int64) {
+	ttl, effectiveMin int64) {
 	_ = c.d.EmitPodEvent(ctx, pod, "", "SATokenRotationStalled",
 		fmt.Sprintf(
 			"projected service-account token ttl=%ds < %ds floor — kubelet volume rotation appears stalled, resync nudged",
-			ttl, c.d.Cfg.Runtime.SATokenMinTTLSec))
+			ttl, effectiveMin))
 }

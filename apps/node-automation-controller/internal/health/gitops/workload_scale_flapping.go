@@ -26,11 +26,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -38,10 +36,6 @@ import (
 // detector.
 type workloadScaleFlappingCheck struct {
 	*probefw.Deps
-
-	// emitted is the emitted-gauge ledger — a tuple that stops being
-	// reported gets DeleteLabelValues'd rather than leaking a stale 1.
-	emitted state.GaugeLedger[string]
 
 	// stsSpecFlap tracks each StatefulSet's last observed
 	// spec.replicas and its direction reversals inside
@@ -68,7 +62,13 @@ type stsSpecFlapState struct {
 // NewWorkloadScaleFlappingCheck builds the scale-flap check — the
 // emitted ledger is zero-value usable.
 func NewWorkloadScaleFlappingCheck(d *probefw.Deps) probefw.Check {
-	return &workloadScaleFlappingCheck{Deps: d}
+	c := &workloadScaleFlappingCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameWorkloadScaleFlapping,
+		Gauge:     workloadScaleFlappingGauge,
+		WhyPrefix: "workloads scale-flapping: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -149,9 +149,9 @@ type flapKey struct {
 // flip, EXCEPT the pairs a single rolling update produces (see
 // isRolloutPair / the STS mid-rollout gate), and >=6 flips in the
 // window emits the gauge + FAILs the check.
-func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *workloadScaleFlappingCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	census, err := p.AllEvents(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list scaling events: %w", err)}
@@ -230,7 +230,6 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 			scaleFlapEvent{first: scaleEventFirstTime(e, t), t: t, up: up, rs: rs, name: e.Name, count: scaleEventInWindowCount(e, t, now)})
 	}
 
-	var rep probefw.SweepReport
 	// StatefulSet verdicts come from spec.replicas reversals — the
 	// pod create/delete events that used to feed this path measure
 	// status.replicas churn (reschedules fire them with no spec
@@ -242,8 +241,7 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		parts := strings.SplitN(key, "/", 2)
 		k := flapKey{ns: parts[0], kind: "StatefulSet", name: parts[1]}
 		gkey := k.ns + "/" + k.kind + "/" + k.name
-		rep.Emit(workloadScaleFlappingGauge, gkey,
-			[]string{k.ns, k.kind, k.name},
+		sc.Emit(gkey, []string{k.ns, k.kind, k.name},
 			fmt.Sprintf("%s %s/%s(%d spec.replicas flips)",
 				k.kind, k.ns, k.name, n))
 		log.Info("workload scale tug-of-war detected",
@@ -297,15 +295,13 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		key := k.ns + "/" + k.kind + "/" + k.name
-		rep.Emit(workloadScaleFlappingGauge, key,
-			[]string{k.ns, k.kind, k.name},
+		sc.Emit(key, []string{k.ns, k.kind, k.name},
 			fmt.Sprintf("%s %s/%s(%d flips)", k.kind, k.ns, k.name, flips))
 		log.Info("workload scale tug-of-war detected",
 			"namespace", k.ns, "kind", k.kind, "name", k.name,
 			"flips", flips, "window", scaleFlapWindow)
 	}
-	return rep.Result(&p.emitted, workloadScaleFlappingGauge.DeleteLabelValues,
-		"workloads scale-flapping: ", ", ")
+	return sc.Finish()
 }
 
 // trackSTSSpecFlaps folds this sweep's StatefulSet census into the

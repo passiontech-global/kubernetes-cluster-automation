@@ -712,7 +712,11 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 			return &RateLimitError{Msg: "telegram HTTP 429: " + truncateRunes(RedactSensitiveText(string(body)), 200), RetryAfter: ra}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("telegram HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(string(body)), 200))
+			msg := fmt.Sprintf("telegram HTTP %d: %s", resp.StatusCode, truncateRunes(RedactSensitiveText(string(body)), 200))
+			if resp.StatusCode == http.StatusBadRequest && parseMode != "" && isTelegramParseEntityError(string(body)) {
+				return &telegramParseError{msg: msg}
+			}
+			return errors.New(msg)
 		}
 		if readErr != nil {
 			return fmt.Errorf("telegram response read: %w", readErr)
@@ -732,7 +736,11 @@ func (b *Bridge) sendTelegramMessage(ctx context.Context, text, parseMode string
 			if desc == "" {
 				desc = truncateRunes(RedactSensitiveText(string(body)), 200)
 			}
-			return fmt.Errorf("telegram API returned ok=false: %s", desc)
+			msg := "telegram API returned ok=false: " + desc
+			if parseMode != "" && isTelegramParseEntityError(tgResp.Description) {
+				return &telegramParseError{msg: msg}
+			}
+			return errors.New(msg)
 		}
 		return nil
 	}
@@ -751,11 +759,22 @@ func buildFallbackBody(reason, alertSummary string) string {
 	return sb.String()
 }
 
+type telegramParseError struct {
+	msg string
+}
+
+func (e *telegramParseError) Error() string { return e.msg }
+
+func isTelegramParseEntityError(raw string) bool {
+	low := strings.ToLower(raw)
+	return strings.Contains(low, "parse entities") || strings.Contains(low, "can't parse")
+}
+
 func (b *Bridge) sendTelegramWithFallback(ctx context.Context, title, body string, isFallback bool) error {
 	htmlMsg := FormatTelegramHTML(title, b.cfg.ClusterName, body, isFallback)
 	if terr := b.sendTelegramMessage(ctx, htmlMsg, "HTML"); terr != nil {
-		var tgRL *RateLimitError
-		if errors.As(terr, &tgRL) {
+		var parseErr *telegramParseError
+		if !errors.As(terr, &parseErr) {
 			return terr
 		}
 		plainMsg := FormatTelegramPlain(title, b.cfg.ClusterName, body, isFallback)

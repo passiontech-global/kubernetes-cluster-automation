@@ -93,7 +93,7 @@ func (c *PodTeardownCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		// cycle and skip deletes only so remaining Terminating pods
 		// still feed wedged/LatchPodTeardownWedged.
 		if !holdChecked {
-			held = c.d.HoldLocalAction(ctx)
+			held = c.d.CycleHoldLocalAction(ctx, e)
 			holdChecked = true
 		}
 		if held {

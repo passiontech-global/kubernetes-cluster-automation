@@ -52,7 +52,7 @@ func TestGatewayLoadGrantsListErrorInconclusive(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()
@@ -86,7 +86,7 @@ func TestGatewayLoadGrantsToleratesUnservedVersion(t *testing.T) {
 			return false, nil, nil // v1alpha2 falls through to the tracker
 		})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 
 	c := newGatewayRouteCensus()
 	chk.loadGrants(t.Context(), logr.Discard(), c)
@@ -115,7 +115,7 @@ func TestGatewayLoadGrantsForbiddenInconclusive(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("forbidden"))
 		})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()
@@ -142,7 +142,7 @@ func TestGatewayLoadGrantsMemoizesPerCensus(t *testing.T) {
 			return false, nil, nil
 		})
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 
 	c := newGatewayRouteCensus()
 	chk.loadGrants(t.Context(), logr.Discard(), c)
@@ -159,7 +159,7 @@ func TestGatewayLoadGrantsMemoizesPerCensus(t *testing.T) {
 // zero-endpoints finding suppressed.
 func TestGatewayServiceDownscaledVerdict(t *testing.T) {
 	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 	zero, one := int32(0), int32(1)
 	asleep := routeWorkload{
 		templateLabels: map[string]string{"app": "web"},
@@ -227,7 +227,7 @@ func TestGatewayEndpointCensusListErrorCountedOncePerCensus(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
+	chk := &gatewayRouteHealthCheck{Deps: p}
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()

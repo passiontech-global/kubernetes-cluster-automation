@@ -18,6 +18,7 @@ package nodereporter
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -89,9 +90,16 @@ func (r *Reporter) syncLogEvents(ctx context.Context) error {
 		r.stalledLineRules = nil
 	}
 	failIdx := len(batch.lines)
+	var lineErr error
 	for i, line := range batch.lines {
-		if ctx.Err() != nil || !r.processLogLine(ctx, line, i < batch.replayCount) {
+		if ctx.Err() != nil {
 			failIdx = i
+			lineErr = ctx.Err()
+			break
+		}
+		if err := r.processLogLineErr(ctx, line, i < batch.replayCount); err != nil {
+			failIdx = i
+			lineErr = err
 			break
 		}
 	}
@@ -119,6 +127,7 @@ func (r *Reporter) syncLogEvents(ctx context.Context) error {
 			r.logOffset, r.logPending = savedOffset, savedPending
 			r.logScanned, r.logFi = savedScanned, savedFi
 		}
+		return fmt.Errorf("emit watchdog log events: %w", lineErr)
 	}
 	return nil
 }
@@ -130,30 +139,35 @@ func (r *Reporter) syncLogEvents(ctx context.Context) error {
 // parseable timestamp are emitted — unparseable/older lines are skipped
 // so a restart doesn't re-report ancient history.
 func (r *Reporter) processLogLine(ctx context.Context, line []byte, replay bool) bool {
+	return r.processLogLineErr(ctx, line, replay) == nil
+}
+
+func (r *Reporter) processLogLineErr(ctx context.Context, line []byte, replay bool) error {
 	if len(line) == 0 {
-		return true
+		return nil
 	}
 	msg, ts := splitLogLine(line)
 	if replay && (ts.IsZero() || r.cfg.Clock.Now().Sub(ts) > r.cfg.LogLookback) {
-		return true
+		return nil
 	}
-	var ok bool
+	var err error
 	if strings.HasPrefix(msg, latchdefs.StateExitPrefix) {
-		ok = r.applyRules(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed")
+		err = r.applyRulesErr(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed")
 	} else {
-		ok = r.applyRules(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
+		err = r.applyRulesErr(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
 	}
-	if ok {
+	if err == nil {
 		r.stalledLineRules = nil
 	}
-	return ok
+	return err
 }
 
-func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventType, errMsg string) bool {
-	ok := true
+func (r *Reporter) applyRulesErr(ctx context.Context, rules []logRule, msg, eventType, errMsg string) error {
+	var errs []error
 	for _, rule := range rules {
 		if ctx.Err() != nil {
-			return false
+			errs = append(errs, ctx.Err())
+			break
 		}
 		if !rule.re.MatchString(msg) {
 			continue
@@ -166,7 +180,7 @@ func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventTy
 		// inflate the gauge for a line that will replay.
 		if err := r.emitEvent(ctx, rule.reason, msg, eventType); err != nil {
 			logger().Error(errMsg, "reason", rule.reason, "error", err)
-			ok = false
+			errs = append(errs, err)
 			continue
 		}
 		if r.stalledLineRules == nil {
@@ -175,7 +189,7 @@ func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventTy
 		r.stalledLineRules[rule.reason] = true
 		r.problemCounter.WithLabelValues(rule.reason).Inc()
 	}
-	return ok
+	return errors.Join(errs...)
 }
 
 // emitEvent creates or aggregates one Event of the given type on this

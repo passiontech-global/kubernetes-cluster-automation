@@ -125,7 +125,14 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 			if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
 				continue
 			}
+			var subBytes uint64
+			if sub, serr := openSubRootNoSymlink(dirRoot, name); serr == nil {
+				subBytes = diskUsageRoot(ctx, sub)
+				_ = sub.Close()
+			}
 			if err := removeTreeRoot(dirRoot, name); err == nil {
+				p.filesDeleted.WithLabelValues("node-deps").Inc()
+				p.bytesFreed.Add(float64(subBytes))
 				log.Info("node-deps: stale staging dir removed", "entry", name)
 			} else {
 				log.Warn("node-deps: staging dir removal failed",
@@ -141,7 +148,14 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 			continue
 		}
 		if now.Sub(info.ModTime()) > cfg.NodeDepsDirMaxAge {
+			var subBytes uint64
+			if sub, serr := openSubRootNoSymlink(dirRoot, name); serr == nil {
+				subBytes = diskUsageRoot(ctx, sub)
+				_ = sub.Close()
+			}
 			if err := removeTreeRoot(dirRoot, name); err == nil {
+				p.filesDeleted.WithLabelValues("node-deps").Inc()
+				p.bytesFreed.Add(float64(subBytes))
 				log.Info("node-deps: aged cksum dir removed", "entry", name)
 			} else {
 				log.Warn("node-deps: cksum dir removal failed",
@@ -360,5 +374,5 @@ func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Ro
 			"beforeGiB", float64(sz)/(1<<30),
 			"freedGiB", float64(freed)/(1<<30))
 	}
-	return sz - uint64(freed), true
+	return subSat(sz, freed), true
 }

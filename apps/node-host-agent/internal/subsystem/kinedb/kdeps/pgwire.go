@@ -285,11 +285,20 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 	return out.String(), true, nil
 }
 
+// wireDirectLockedScript runs an advisory-locked multi-statement script on a
+// dedicated non-pooled pgx.Conn that is always closed on return so session
+// state (TEMP TABLE kcg_deleted, SET statement_timeout, advisory locks) can
+// never leak across callers (H-10).
 func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName string, lockID int64, body string) (string, bool, error) {
+	connCfg, err := d.buildConnConfigDB(d.Cfg.DirectWireAddr, pgWireDatabase, user, pass, appName, true)
+	if err != nil {
+		d.warnWireFallback(err)
+		return "", false, nil
+	}
 	acqCtx, acqCancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
 	defer acqCancel()
 
-	conn, err := d.pgAcquire(acqCtx, d.Cfg.DirectWireAddr, user, pass, appName, true, true)
+	conn, err := pgx.ConnectConfig(acqCtx, connCfg)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -297,14 +306,36 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 		d.warnWireFallback(err)
 		return "", false, nil
 	}
-	defer conn.Release()
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), wireStaleCloseTimeout)
+		defer closeCancel()
+		_ = conn.Close(closeCtx)
+	}()
 
 	cctx, cancel := context.WithTimeout(ctx, d.Cfg.LongCmdTimeout)
 	defer cancel()
 
-	lres, lerr := conn.Conn().PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
+	var cancelSent bool
+	cancelOnce := func() {
+		if !cancelSent && cctx.Err() != nil {
+			cancelSent = true
+			cancelTimedOutPGXConn(cctx, conn)
+		}
+	}
+
+	stmtMS, lockMS := d.maintTimeoutsMS()
+	setSQL := fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
+	if _, serr := conn.PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
+		cancelOnce()
+		if ctx.Err() != nil && !isWireQueryServerErr(serr) {
+			return "", true, ctx.Err()
+		}
+		return "", true, serr
+	}
+
+	lres, lerr := conn.PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
 	if lerr != nil {
-		cancelAndCloseTimedOutConn(cctx, conn)
+		cancelOnce()
 		if ctx.Err() != nil && !isWireQueryServerErr(lerr) {
 			return "", true, ctx.Err()
 		}
@@ -314,25 +345,38 @@ func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName s
 		return LockBusyMarker + "\n", true, nil
 	}
 	defer func() {
+		if cctx.Err() != nil {
+			cancelOnce()
+			return
+		}
 		uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
 		defer ucancel()
-		_, _ = conn.Conn().PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
+		_, _ = conn.PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
 	}()
 
 	var out strings.Builder
 	for _, stmt := range splitSQLStatements(body) {
 		if err := cctx.Err(); err != nil {
-			cancelAndCloseTimedOutConn(cctx, conn)
+			cancelOnce()
 			return out.String(), true, err
 		}
-		results, serr := conn.Conn().PgConn().Exec(cctx, stmt).ReadAll()
+		results, serr := conn.PgConn().Exec(cctx, stmt).ReadAll()
 		if serr != nil {
-			cancelAndCloseTimedOutConn(cctx, conn)
+			cancelOnce()
 			return out.String(), true, serr
 		}
 		out.WriteString(formatPGResults(results))
 	}
 	return out.String(), true, nil
+}
+
+func cancelTimedOutPGXConn(cctx context.Context, conn *pgx.Conn) {
+	if cctx.Err() == nil || conn == nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+	defer cancel()
+	_ = conn.PgConn().CancelRequest(cancelCtx)
 }
 
 // wireHoldAdvisoryLock holds Cfg.AdvisoryLockID on a dedicated direct pgx.Conn

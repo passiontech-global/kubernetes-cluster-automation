@@ -23,7 +23,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -36,13 +35,9 @@ import (
 type linkerdProtocolDetectionStallCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
-	// driftEmitted is the same ledger for the GitOps-drift gauge —
-	// kept apart from emitted because each GaugeLedger binds ONE
-	// vec's DeleteLabelValues at reconcile time.
+	// driftEmitted reconciles the GitOps-drift gauge — kept apart from the
+	// primary ManagedCheck ledger because each GaugeLedger binds ONE vec's
+	// DeleteLabelValues at reconcile time.
 	driftEmitted state.GaugeLedger[string]
 }
 
@@ -94,14 +89,14 @@ func init() {
 // covered the ports but the running pod predates the annotation
 // (the restart is then the heal). The cooldown keys on the pod's
 // controller; maintenance-gated.
-func (p *linkerdProtocolDetectionStallCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *linkerdProtocolDetectionStallCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
-	var rep probefw.SweepReport
 	// driftNow carries this sweep's live GitOps-drift tuples —
 	// reconciled on the SECOND gauge ledger below (the missing-port
 	// ledger stays bound to its own vec).
@@ -119,15 +114,14 @@ func (p *linkerdProtocolDetectionStallCheck) Run(ctx context.Context) probefw.Re
 			continue
 		}
 		for _, port := range missing {
-			rep.Flag(linkerdOpaquePortMissingGauge,
+			sc.Flag(
 				pod.Namespace+"/"+pod.Name+"/"+strconv.Itoa(port),
-				[]string{pod.Namespace, pod.Name, strconv.Itoa(port)})
+				pod.Namespace, pod.Name, strconv.Itoa(port))
 		}
-		rep.Find(fmt.Sprintf("%s/%s ports=%s",
+		sc.Report.Find(fmt.Sprintf("%s/%s ports=%s",
 			pod.Namespace, pod.Name, joinPorts(missing)))
-		p.healLinkerdOpaquePorts(ctx, log, pod, missing, now, pods, &rep, driftNow)
+		p.healLinkerdOpaquePorts(ctx, log, pod, missing, now, pods, &sc.Report, driftNow)
 	}
 	p.driftEmitted.Reconcile(driftNow, linkerdGitOpsOpaqueDriftGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, linkerdOpaquePortMissingGauge.DeleteLabelValues,
-		"meshed pods exposing unannotated binary ports: ", ", ")
+	return sc.Finish()
 }

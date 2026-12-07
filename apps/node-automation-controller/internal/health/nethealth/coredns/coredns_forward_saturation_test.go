@@ -67,19 +67,35 @@ func corednsDep(replicas int32) *appsv1.Deployment {
 	}
 }
 
+func newFwdSatTestCheck(d *probefw.Deps, boostReplicas int32, marshalFn ...func(any) ([]byte, error)) probefw.Check {
+	c := &coreDNSForwardSaturationCheck{
+		Deps:          d,
+		boostReplicas: boostReplicas,
+	}
+	if len(marshalFn) > 0 {
+		c.marshalFn = marshalFn[0]
+	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCoreDNSForwardSaturation,
+		Gauge:     coreDNSForwardSaturationGauge,
+		WhyPrefix: "coredns forward saturation: ",
+		Run:       c.run,
+	})
+}
+
 func TestCoreDNSFwdSatPersistenceWindow(t *testing.T) {
 	d := fwdSatDeps(t, 5.0, corednsDep(2))
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+	ch := newFwdSatTestCheck(d, 3)
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), d, ch); !res.Pass {
 		t.Fatalf("first breaching sweep must pass inside window: %+v", res)
 	}
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge-time.Minute))
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Minute))
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("sustained rejects past the window must fail")
 	}
@@ -105,14 +121,14 @@ func TestCoreDNSFwdSatBoostWindowIsCooldown(t *testing.T) {
 	// Second sweep inside the boost window must NOT bump again —
 	// the stamp is the persisted cooldown.
 	d := fwdSatDeps(t, 5.0, corednsDep(2))
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+	ch := newFwdSatTestCheck(d, 3)
 	base := time.Now()
 	probetest.FreezeNow(d, base)
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Minute))
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+2*time.Minute))
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	got, _ := d.CS.AppsV1().Deployments("kube-system").
 		Get(t.Context(), "coredns", metav1.GetOptions{})
 	if *got.Spec.Replicas != 5 {
@@ -123,8 +139,8 @@ func TestCoreDNSFwdSatBoostWindowIsCooldown(t *testing.T) {
 
 func TestCoreDNSFwdSatNoRejectsPasses(t *testing.T) {
 	d := fwdSatDeps(t, 0, corednsDep(2))
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+	ch := newFwdSatTestCheck(d, 2)
+	if res := probetest.Drive(t, t.Context(), d, ch); !res.Pass {
 		t.Fatalf("zero rejects must pass: %+v", res)
 	}
 }
@@ -142,12 +158,12 @@ func TestCoreDNSFwdSatFluxGateBlocksBoost(t *testing.T) {
 		APIVersion: "apps/v1",
 	}}
 	d := fwdSatDeps(t, 5.0, dep)
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+	ch := newFwdSatTestCheck(d, 3)
 	base := time.Now()
 	probetest.FreezeNow(d, base)
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Minute))
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	got, _ := d.CS.AppsV1().Deployments("kube-system").
 		Get(t.Context(), "coredns", metav1.GetOptions{})
 	if *got.Spec.Replicas != 2 {
@@ -193,15 +209,15 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				if _, err := d.CS.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
-				ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+				ch := newFwdSatTestCheck(d, 3)
 				base := time.Now()
 
 				probetest.FreezeNow(d, base)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+2*time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during maintenance hold, want 0", hookCalls)
@@ -216,7 +232,7 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+3*time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				got, _ = d.CS.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 				if *got.Spec.Replicas != 5 {
 					t.Fatalf("post-hold replicas=%d, want 5 (phantom sightings leaked during hold)", *got.Spec.Replicas)
@@ -235,18 +251,18 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				})
 
 				d := fwdSatDeps(t, 5.0, fluxDep(2))
-				ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+				ch := newFwdSatTestCheck(d, 3)
 				base := time.Now()
 
 				probetest.FreezeNow(d, base)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				t1 := base.Add(coreDNSFwdSatMinAge + time.Minute)
-				ch.Heals.Stamp(probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "boost"), t1)
+				d.Heals.Stamp(probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "boost"), t1)
 				probetest.FreezeNow(d, t1.Add(time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				probetest.FreezeNow(d, t1.Add(2*time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during cooldown, want 0", hookCalls)
@@ -257,7 +273,7 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				}
 
 				probetest.FreezeNow(d, t1.Add(coreDNSFwdSatBoostWindow+time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				got, _ = d.CS.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 				if *got.Spec.Replicas != 5 {
 					t.Fatalf("post-cooldown replicas=%d, want 5 (phantom sightings leaked during cooldown)", *got.Spec.Replicas)
@@ -272,7 +288,7 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 
 				dep := fluxDep(2)
 				d := fwdSatDeps(t, 5.0, dep)
-				ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+				ch := newFwdSatTestCheck(d, 3)
 				base := time.Now()
 
 				heal.FluxPatchGate("deployment", dep, "deployment-rollout-wedge:kube-system/coredns", base)
@@ -281,9 +297,9 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				heal.FluxPatchGate("deployment", dep, "kube-system/coredns", base)
 
 				probetest.FreezeNow(d, base)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Minute))
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				got, _ := d.CS.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 				if *got.Spec.Replicas != 5 {
@@ -302,14 +318,14 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				})
 
 				d := fwdSatDeps(t, 5.0, fluxDep(2))
-				ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 3}
+				ch := newFwdSatTestCheck(d, 3)
 				base := time.Now()
 				boostNow := base.Add(coreDNSFwdSatMinAge + time.Minute)
 
 				probetest.FreezeNow(d, base)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				probetest.FreezeNow(d, boostNow)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				got, _ := d.CS.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 				if *got.Spec.Replicas != 2 {
@@ -329,19 +345,15 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 				t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
 
 				d := fwdSatDeps(t, 5.0, corednsDep(2))
-				ch := &coreDNSForwardSaturationCheck{
-					Deps:          d,
-					boostReplicas: 3,
-					marshalFn:     func(any) ([]byte, error) { return nil, errors.New("marshal boom") },
-				}
+				ch := newFwdSatTestCheck(d, 3, func(any) ([]byte, error) { return nil, errors.New("marshal boom") })
 				base := time.Now()
 				boostNow := base.Add(coreDNSFwdSatMinAge + time.Minute)
 
 				probetest.FreezeNow(d, base)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 				before := testutil.QueueErrorCount(t, d.Name)
 				probetest.FreezeNow(d, boostNow)
-				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				probetest.Drive(t, t.Context(), d, ch)
 
 				if delta := testutil.QueueErrorCount(t, d.Name) - before; delta != 1 {
 					t.Fatalf("marshal failure IncError delta = %v, want 1", delta)
@@ -375,14 +387,14 @@ func TestCoreDNSFwdSatPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	dUnconf := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	dUnconf.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(dUnconf, base)
-	chUnconf := &coreDNSForwardSaturationCheck{Deps: dUnconf, boostReplicas: 2}
+	chUnconf := newFwdSatTestCheck(dUnconf, 2)
 	if res := probetest.Drive(t, t.Context(), dUnconf, chUnconf); !res.Pass || res.Infra != nil {
 		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
 	}
 
 	// Active saturation followed by errPromCircuitOpen -> carries gauge and sets InfraErr.
 	d := fwdSatDeps(t, 5.0, corednsDep(2))
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	ch := newFwdSatTestCheck(d, 2)
 	probetest.FreezeNow(d, base)
 	_ = probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Second))
@@ -426,7 +438,7 @@ func TestCoreDNSFwdSat403RefundsBudgetAndSkipsIncError(t *testing.T) {
 	d.CS.(*fake.Clientset).PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "coredns", errors.New("forbidden"))
 	})
-	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	ch := newFwdSatTestCheck(d, 2)
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	boostNow := base.Add(coreDNSFwdSatMinAge + time.Minute)
 

@@ -54,6 +54,7 @@ const (
 	cloudNodeStaleCATaintMinAge      = 30 * time.Minute
 	cloudNodeStaleCATaintReapMinAge  = 2 * time.Hour
 	cloudNodeStaleCAReapCooldown     = 30 * time.Minute
+	cloudNodeCAStatusMaxAge          = 15 * time.Minute
 	cloudNodeUninitMinAge            = 15 * time.Minute
 	cloudNodeZombieNotReadyMinAge    = 6 * time.Hour
 	cloudNodeEventCooldown           = 30 * time.Minute
@@ -86,14 +87,16 @@ type cloudNodeCAReapCandidate struct {
 
 func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	liveFirstSeen map[string]bool,
 ) bool {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
 	var cloudNodeRep probefw.SweepReport
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := d.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			cloudNodeRep.CarryLedgerTo(&c.emittedCloudNode, "node list forbidden (403)", rep, nil)
@@ -106,15 +109,15 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 		return false
 	}
 
-	pods, podErr := c.AllPods(ctx)
+	pods, podErr := d.AllPods(ctx)
 	if podErr != nil && !apierrors.IsForbidden(podErr) {
 		rep.InfraErr(fmt.Errorf("list pods for cloud node guard: %w", podErr))
 	}
-	leases, leaseErr := c.AllLeases(ctx)
+	leases, leaseErr := d.AllLeases(ctx)
 	if leaseErr != nil && !apierrors.IsForbidden(leaseErr) {
 		rep.InfraErr(fmt.Errorf("list leases for cloud node guard: %w", leaseErr))
 	}
-	deploys, depErr := c.AllDeployments(ctx)
+	deploys, depErr := d.AllDeployments(ctx)
 	if depErr != nil && !apierrors.IsForbidden(depErr) {
 		rep.InfraErr(fmt.Errorf("list deployments for cloud node guard: %w", depErr))
 	}
@@ -164,7 +167,7 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	leaseNow := c.LeasesFetchedAt(ctx)
+	leaseNow := d.LeasesFetchedAt(ctx)
 	var reapCandidates []cloudNodeCAReapCandidate
 
 	for i := range sortedNodes {
@@ -178,13 +181,13 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 			}
 			since := cloudNodeCATaintSince(t)
 			fsKey := "cloudnode/ca-taint/" + n.Name + "/" + t.Key
-			if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, cloudNodeStaleCATaintMinAge, liveFirstSeen, log) {
+			if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, cloudNodeStaleCATaintMinAge, liveFirstSeen, log) {
 				continue
 			}
 			age := cloudNodeStaleCATaintMinAge
 			if !since.IsZero() {
 				age = now.Sub(since)
-			} else if dur, ok := c.firstSeen.Seen(fsKey, now); ok {
+			} else if dur, ok := sc.Check.FirstSeen().Seen(fsKey, now); ok {
 				age = dur
 			}
 			staleTaintKeys = append(staleTaintKeys, t.Key)
@@ -193,7 +196,7 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 			}
 		}
 		if len(staleTaintKeys) > 0 {
-			c.emitCloudNodeFinding(ctx, log, now, &cloudNodeRep, rep,
+			emitCloudNodeFinding(ctx, sc, &cloudNodeRep,
 				n.Name, cloudNodeReasonStaleCATaint,
 				fmt.Sprintf("Node %s carries stranded ClusterAutoscaler taint(s) [%s] >=%s",
 					n.Name, strings.Join(staleTaintKeys, ", "), cloudNodeStaleCATaintMinAge),
@@ -220,9 +223,9 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 				since = n.CreationTimestamp.Time
 			}
 			fsKey := "cloudnode/uninit-taint/" + n.Name
-			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, cloudNodeUninitMinAge, liveFirstSeen, log) {
+			if probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, cloudNodeUninitMinAge, liveFirstSeen, log) {
 				uninitFlagged = true
-				c.emitCloudNodeFinding(ctx, log, now, &cloudNodeRep, rep,
+				emitCloudNodeFinding(ctx, sc, &cloudNodeRep,
 					n.Name, cloudNodeReasonUninitialized,
 					fmt.Sprintf("Node %s stuck with %s taint >=%s", n.Name, cloudNodeUninitTaintKey, cloudNodeUninitMinAge),
 					cloudNodeEventUninitialized,
@@ -234,8 +237,8 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 		if !uninitFlagged && siblingsHaveProviderID && !kube.IsVirtualNode(n) && strings.TrimSpace(n.Spec.ProviderID) == "" {
 			since := n.CreationTimestamp.Time
 			fsKey := "cloudnode/missing-providerid/" + n.Name
-			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, cloudNodeUninitMinAge, liveFirstSeen, log) {
-				c.emitCloudNodeFinding(ctx, log, now, &cloudNodeRep, rep,
+			if probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, now, cloudNodeUninitMinAge, liveFirstSeen, log) {
+				emitCloudNodeFinding(ctx, sc, &cloudNodeRep,
 					n.Name, cloudNodeReasonUninitialized,
 					fmt.Sprintf("Node %s missing spec.providerID >=%s while sibling nodes carry providerID", n.Name, cloudNodeUninitMinAge),
 					cloudNodeEventUninitialized,
@@ -246,8 +249,8 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 
 		// 4. Zombie NotReady cloud node (detect-only — NEVER auto-delete Node!).
 		if podErr == nil && leaseErr == nil && strings.TrimSpace(n.Spec.ProviderID) != "" && !kube.IsVirtualNode(n) {
-			if isZombie, detail := c.isZombieCloudNode(log, n, leaseByName[n.Name], runningPodsByNode[n.Name], now, leaseNow, liveFirstSeen); isZombie {
-				c.emitCloudNodeFinding(ctx, log, now, &cloudNodeRep, rep,
+			if isZombie, detail := isZombieCloudNode(sc, n, leaseByName[n.Name], runningPodsByNode[n.Name], leaseNow, liveFirstSeen); isZombie {
+				emitCloudNodeFinding(ctx, sc, &cloudNodeRep,
 					n.Name, cloudNodeReasonZombie,
 					detail,
 					cloudNodeEventZombie,
@@ -265,7 +268,7 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 
 	// 3. Dual cluster-autoscaler + karpenter Deployments without disjoint taint isolation.
 	if depErr == nil {
-		c.checkDualAutoscalerConflict(ctx, log, now, deploys, &cloudNodeRep, rep)
+		checkDualAutoscalerConflict(ctx, sc, deploys, &cloudNodeRep)
 	} else {
 		key := cloudNodeClusterConflictLabelVal + "/" + cloudNodeReasonDualAutoscaler
 		if lv, ok := c.emittedCloudNode.Last()[key]; ok {
@@ -276,7 +279,7 @@ func (c *nodeClaimGuardCheck) scanCloudNodeLifecycle(
 
 	// Opt-in stranded CA taint reap (capped at 1 node/sweep).
 	if c.staleCATaintReapEnabled && podErr == nil && len(reapCandidates) > 0 {
-		c.reapStrandedCATaints(ctx, log, now, reapCandidates, hasReadyCAPod, scheduledPodsByNode)
+		reapStrandedCATaints(ctx, d, log, now, reapCandidates, hasReadyCAPod, scheduledPodsByNode)
 	}
 
 	cloudNodeRep.Close(&c.emittedCloudNode, cloudNodeLifecycleIssueGauge.DeleteLabelValues)
@@ -308,12 +311,12 @@ func cloudNodeIsScheduledWorkloadPod(pod *corev1.Pod) bool {
 	return true
 }
 
-func (c *nodeClaimGuardCheck) isZombieCloudNode(
-	log logr.Logger,
+func isZombieCloudNode(
+	sc *probefw.SweepContext,
 	n *corev1.Node,
 	lease *coordinationv1.Lease,
 	runningPods int,
-	now, leaseNow time.Time,
+	leaseNow time.Time,
 	liveFirstSeen map[string]bool,
 ) (bool, string) {
 	if runningPods != 0 {
@@ -328,7 +331,7 @@ func (c *nodeClaimGuardCheck) isZombieCloudNode(
 	}
 	since := readyCond.LastTransitionTime.Time
 	fsKey := "cloudnode/zombie/" + n.Name
-	if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, cloudNodeZombieNotReadyMinAge, liveFirstSeen, log) {
+	if !probefw.ConditionAgeOrPersisted(sc.Check.FirstSeen(), fsKey, since, sc.Now, cloudNodeZombieNotReadyMinAge, liveFirstSeen, sc.Log) {
 		return false, ""
 	}
 	return true, fmt.Sprintf("Zombie cloud Node %s Ready=%s >=%s with expired kube-node-lease, 0 Running pods, providerID=%s",
@@ -346,13 +349,11 @@ func cloudNodeLeaseExpired(lease *coordinationv1.Lease, now time.Time) bool {
 	return now.After(lease.Spec.RenewTime.Time.Add(dur))
 }
 
-func (c *nodeClaimGuardCheck) checkDualAutoscalerConflict(
+func checkDualAutoscalerConflict(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	deploys []appsv1.Deployment,
 	cloudNodeRep *probefw.SweepReport,
-	rep *probefw.SweepReport,
 ) {
 	var caDeploy, karpDeploy *appsv1.Deployment
 	for i := range deploys {
@@ -370,10 +371,10 @@ func (c *nodeClaimGuardCheck) checkDualAutoscalerConflict(
 	if caDeploy == nil || karpDeploy == nil {
 		return
 	}
-	if c.karpenterPoolsTaintIsolated(ctx) {
+	if karpenterPoolsTaintIsolated(ctx, sc.Deps) {
 		return
 	}
-	c.emitCloudNodeFinding(ctx, log, now, cloudNodeRep, rep,
+	emitCloudNodeFinding(ctx, sc, cloudNodeRep,
 		cloudNodeClusterConflictLabelVal, cloudNodeReasonDualAutoscaler,
 		fmt.Sprintf("Dual autoscalers active without disjoint Karpenter NodePool taint isolation: %s/%s and %s/%s",
 			caDeploy.Namespace, caDeploy.Name, karpDeploy.Namespace, karpDeploy.Name),
@@ -400,14 +401,14 @@ func isAutoscalerDeployment(d *appsv1.Deployment, target string) bool {
 	return false
 }
 
-func (c *nodeClaimGuardCheck) karpenterPoolsTaintIsolated(ctx context.Context) bool {
-	if c.Dyn == nil {
+func karpenterPoolsTaintIsolated(ctx context.Context, d *probefw.Deps) bool {
+	if d.Dyn == nil {
 		return false
 	}
 	pools, _, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
 		nodeClaimGVRNodePool,
 		{Group: "karpenter.sh", Version: "v1beta1", Resource: "nodepools"},
-	}, c.SafeAllUnstructured)
+	}, d.SafeAllUnstructured)
 	if err != nil {
 		return false
 	}
@@ -435,8 +436,9 @@ func karpenterNodePoolHasTaints(np *unstructured.Unstructured) bool {
 	return false
 }
 
-func (c *nodeClaimGuardCheck) reapStrandedCATaints(
+func reapStrandedCATaints(
 	ctx context.Context,
+	d *probefw.Deps,
 	log logr.Logger,
 	now time.Time,
 	candidates []cloudNodeCAReapCandidate,
@@ -444,24 +446,28 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 	scheduledPodsByNode map[string]bool,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
+	caActive := hasReadyCAPod
+	if !caActive {
+		caActive = hasFreshCAStatusConfigMap(ctx, d, now) || d.ClusterTopology(ctx).IsHostedControlPlane()
+	}
 	for _, cand := range candidates {
-		// Safety precondition: untaint ONLY when no Ready cluster-autoscaler pod
-		// exists OR the taint is >2h old while non-DaemonSet pods remain scheduled.
-		eligible := !hasReadyCAPod ||
+		// Safety precondition: untaint ONLY when no Ready/off-cluster CA
+		// is active OR the taint is >=2h old while non-DaemonSet pods remain scheduled.
+		eligible := !caActive ||
 			(cand.maxAge >= cloudNodeStaleCATaintReapMinAge && scheduledPodsByNode[cand.node.Name])
 		if !eligible {
 			continue
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "ca-taint/"+cand.node.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
-			Heals:    &c.Heals,
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+			Heals:    &d.Heals,
 			Key:      healKey,
 			Cooldown: cloudNodeStaleCAReapCooldown,
 			Now:      now,
 		})
 		if unverifiable {
-			c.IncError(ctx)
+			d.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -470,15 +476,15 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 
 		taintKeys := slices.Clone(cand.taintKeys)
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
+			CS:            d.CS,
 			Obj:           cand.node,
 			Action:        "untaint-stale-ca-taint",
 			Now:           now,
 			BudgetGranted: true,
-			Policy:        c.Policy,
+			Policy:        d.Policy,
 		}, func(pctx context.Context) error {
 			for _, tk := range taintKeys {
-				if uerr := kube.UntaintNode(pctx, c.CS, cand.node.Name, tk); uerr != nil {
+				if uerr := kube.UntaintNode(pctx, d.CS, cand.node.Name, tk); uerr != nil {
 					return uerr
 				}
 			}
@@ -486,7 +492,7 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 		})
 		if err != nil {
 			if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) && !apierrors.IsForbidden(err) {
-				c.IncError(ctx)
+				d.IncError(ctx)
 			}
 			log.Error(err, "stranded CA taint untaint failed", "node", cand.node.Name, "taints", taintKeys)
 			continue
@@ -494,38 +500,94 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 		if !executed {
 			continue
 		}
-		c.Heals.Stamp(healKey, now)
-		c.InvalidateNodes(ctx)
+		d.Heals.Stamp(healKey, now)
+		d.InvalidateNodes(ctx)
 		log.Info("UNTAINT: removed stranded ClusterAutoscaler taint(s)",
 			"node", cand.node.Name, "taints", taintKeys, "hasReadyCAPod", hasReadyCAPod)
 		return // Hard cap: 1 node per sweep.
 	}
 }
 
-func (c *nodeClaimGuardCheck) emitCloudNodeFinding(
+func hasFreshCAStatusConfigMap(ctx context.Context, d *probefw.Deps, now time.Time) bool {
+	cm, err := d.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
+	if err != nil {
+		// Fail closed on non-NotFound errors (e.g. 403/transient) so we do not
+		// assume an off-cluster CA is absent when its status ConfigMap is unreadable.
+		return !apierrors.IsNotFound(err)
+	}
+	if cm == nil {
+		return false
+	}
+	ts := parseCAStatusTimestamp(cm.Data["status"])
+	if ts.IsZero() {
+		for i := range cm.ManagedFields {
+			if t := cm.ManagedFields[i].Time; t != nil && t.Time.After(ts) {
+				ts = t.Time
+			}
+		}
+	}
+	if ts.IsZero() && !cm.CreationTimestamp.IsZero() {
+		ts = cm.CreationTimestamp.Time
+	}
+	if ts.IsZero() {
+		return strings.TrimSpace(cm.Data["status"]) != ""
+	}
+	return now.Sub(ts) <= cloudNodeCAStatusMaxAge
+}
+
+func parseCAStatusTimestamp(status string) time.Time {
+	const marker = "status at "
+	idx := strings.Index(strings.ToLower(status), marker)
+	if idx < 0 {
+		return time.Time{}
+	}
+	line := status[idx+len(marker):]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ":"))
+	if mono := strings.Index(line, " m="); mono >= 0 {
+		line = strings.TrimSpace(line[:mono])
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if t, err := time.Parse(layout, line); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func emitCloudNodeFinding(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	cloudNodeRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 	nodeLabel, reason, note, eventReason string,
 	regarding corev1.ObjectReference,
 ) {
 	key := nodeLabel + "/" + reason
 	cloudNodeRep.Flag(cloudNodeLifecycleIssueGauge, key, []string{nodeLabel, reason})
-	summaryRep.Find(fmt.Sprintf("%s (%s)", nodeLabel, reason))
+	sc.Report.Find(fmt.Sprintf("%s (%s)", nodeLabel, reason))
 
+	if sc.Events == nil {
+		return
+	}
 	ns := regarding.Namespace
 	if ns == "" {
 		ns = "default"
 	}
 	cdKey := "cloudnode." + reason + "." + nodeLabel
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, cloudNodeEventCooldown, now, k8sevents.WarningEvent{
-		Name:              k8sevents.TruncatedEventName("cloudnode."+nodeLabel+"."+reason, key, now),
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+		Name:              k8sevents.TruncatedEventName("cloudnode."+nodeLabel+"."+reason, key, sc.Now),
 		Namespace:         ns,
 		Regarding:         regarding,
 		Reason:            eventReason,
 		Note:              note,
-		ReportingInstance: c.Name,
+		ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 	})
 }

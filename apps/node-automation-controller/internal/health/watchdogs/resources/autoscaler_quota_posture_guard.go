@@ -20,14 +20,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -82,8 +80,6 @@ func init() {
 }
 
 type autoscalerPostureCheck struct {
-	*probefw.Deps
-
 	vpaConflictDisableEnabled bool
 
 	conflictEmitted      state.GaugeLedger[string]
@@ -93,15 +89,20 @@ type autoscalerPostureCheck struct {
 	flapConflictEmitted  state.GaugeLedger[string]
 	vpaDisableCooldown   state.CooldownSet
 	gitopsClampFirstSeen state.FirstSeenLedger
-	eventCooldown        state.CooldownSet
 }
 
 // NewAutoscalerQuotaPostureGuardCheck constructs the autoscaler-quota-posture-guard check.
 func NewAutoscalerQuotaPostureGuardCheck(d *probefw.Deps) probefw.Check {
-	return &autoscalerPostureCheck{
-		Deps:                      d,
+	c := &autoscalerPostureCheck{
 		vpaConflictDisableEnabled: envx.Gate(autoscalerVPAConflictDisableEnv, false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAutoscalerQuotaPostureGuard,
+		WhyPrefix:     "autoscaler/quota posture issues: ",
+		JoinSep:       ", ",
+		EventCooldown: autoscalerPostureEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type autoscalerPostureTargetKey struct {
@@ -126,39 +127,36 @@ func (m autoscalerPostureResourceMask) overlaps(other autoscalerPostureResourceM
 	return out
 }
 
-func (c *autoscalerPostureCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, autoscalerPostureEventCooldown)
+func (c *autoscalerPostureCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, flapConflictRep probefw.SweepReport
 
-	var conflictRep, quotaRep, gitopsRep, vpaUnschedRep, flapConflictRep, summaryRep probefw.SweepReport
-
-	c.autoscalerPostureAuditConflicts(ctx, log, now, &conflictRep, &summaryRep)
-	c.autoscalerPostureAuditQuotas(ctx, log, now, &quotaRep, &summaryRep)
-	c.autoscalerPostureAuditGitOpsConflicts(ctx, log, now, &gitopsRep, &summaryRep)
-	c.autoscalerPostureAuditVPAUnschedulable(ctx, log, now, &vpaUnschedRep, &summaryRep)
-	c.autoscalerPostureHealFlappingConflicts(ctx, log, now, &flapConflictRep, &summaryRep)
+	c.autoscalerPostureAuditConflicts(ctx, sc, &conflictRep)
+	c.autoscalerPostureAuditQuotas(ctx, sc, &quotaRep)
+	c.autoscalerPostureAuditGitOpsConflicts(ctx, sc, &gitopsRep)
+	c.autoscalerPostureAuditVPAUnschedulable(ctx, sc, &vpaUnschedRep)
+	c.autoscalerPostureHealFlappingConflicts(ctx, sc, &flapConflictRep)
 
 	conflictRep.Close(&c.conflictEmitted, autoscalerPostureConflictGauge.DeleteLabelValues)
 	quotaRep.Close(&c.quotaEmitted, autoscalerPostureQuotaNoLimitRangeGauge.DeleteLabelValues)
 	gitopsRep.Close(&c.gitopsEmitted, autoscalerPostureGitOpsConflictGauge.DeleteLabelValues)
 	vpaUnschedRep.Close(&c.vpaUnschedEmitted, autoscalerPostureVPAUnschedGauge.DeleteLabelValues)
 	flapConflictRep.Close(&c.flapConflictEmitted, autoscalerPostureFlapConflictGauge.DeleteLabelValues)
-	return summaryRep.Verdict("autoscaler/quota posture issues: ", ", ")
+	return sc.Finish()
 }
 
 func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	conflictRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	if c.Dyn == nil {
+	deps := sc.Deps
+	log := sc.Log
+	summaryRep := &sc.Report
+	if deps.Dyn == nil {
 		return
 	}
 
-	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+	vpas, avail, blocked := deps.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
 		Kind:       "VerticalPodAutoscaler",
 		Rep:        conflictRep,
 		SummaryRep: summaryRep,
@@ -213,7 +211,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		resources autoscalerPostureResourceMask
 	}{}
 	hpaBlocked := false
-	hpas, err := c.AllHPAs(ctx)
+	hpas, err := deps.AllHPAs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("HorizontalPodAutoscaler list skipped", "error", err)
@@ -248,7 +246,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		so        *unstructured.Unstructured
 		resources autoscalerPostureResourceMask
 	}{}
-	sos, soAvail, kedaBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
+	sos, soAvail, kedaBlocked := deps.ListOptionalCRD(ctx, log, k8smeta.GVRKedaScaledObject, probefw.OptionalCRDOpts{
 		Kind:       "ScaledObject",
 		Rep:        conflictRep,
 		SummaryRep: summaryRep,
@@ -300,7 +298,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 					[]string{vpa.target.namespace, vpa.obj.GetName(), "HorizontalPodAutoscaler", match.hpa.Name, targetLabel})
 				summaryRep.Find(fmt.Sprintf("VPA %s/%s + HPA %s on %s (%s)",
 					vpa.target.namespace, vpa.obj.GetName(), match.hpa.Name, targetLabel, strings.Join(overlap, "+")))
-				c.autoscalerPostureEmitEvent(ctx, log, now, vpa.target.namespace,
+				autoscalerPostureEmitEvent(ctx, sc, vpa.target.namespace,
 					corev1.ObjectReference{
 						APIVersion: "autoscaling.k8s.io/v1",
 						Kind:       "VerticalPodAutoscaler",
@@ -325,7 +323,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 					[]string{vpa.target.namespace, vpa.obj.GetName(), "ScaledObject", match.so.GetName(), targetLabel})
 				summaryRep.Find(fmt.Sprintf("VPA %s/%s + ScaledObject %s on %s (%s)",
 					vpa.target.namespace, vpa.obj.GetName(), match.so.GetName(), targetLabel, strings.Join(overlap, "+")))
-				c.autoscalerPostureEmitEvent(ctx, log, now, vpa.target.namespace,
+				autoscalerPostureEmitEvent(ctx, sc, vpa.target.namespace,
 					corev1.ObjectReference{
 						APIVersion: "autoscaling.k8s.io/v1",
 						Kind:       "VerticalPodAutoscaler",
@@ -364,8 +362,11 @@ func autoscalerPostureVPAControlledResources(vpa *unstructured.Unstructured) aut
 			continue
 		}
 		resList, hasRes := k8smeta.NestedStringSlice(pm, "controlledResources")
-		if !hasRes || len(resList) == 0 {
+		if !hasRes {
 			return autoscalerPostureResourceMask{cpu: true, memory: true}
+		}
+		if len(resList) == 0 {
+			continue
 		}
 		for _, r := range resList {
 			switch strings.ToLower(r) {
@@ -428,12 +429,13 @@ func autoscalerPostureKEDAResources(so *unstructured.Unstructured) autoscalerPos
 
 func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	quotaRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
-	rqs, err := c.AllResourceQuotas(ctx)
+	deps := sc.Deps
+	log := sc.Log
+	summaryRep := &sc.Report
+	rqs, err := deps.AllResourceQuotas(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("ResourceQuota list skipped", "error", err)
@@ -447,7 +449,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 		return
 	}
 
-	lrs, err := c.AllLimitRanges(ctx)
+	lrs, err := deps.AllLimitRanges(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("LimitRange list skipped", "error", err)
@@ -459,7 +461,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 	}
 
 	nsActive := map[string]bool{}
-	nss, err := c.AllNamespaces(ctx)
+	nss, err := deps.AllNamespaces(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			summaryRep.InfraErr(fmt.Errorf("list namespaces: %w", err))
@@ -502,7 +504,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 		key := rq.Namespace + "/" + rq.Name
 		quotaRep.Flag(autoscalerPostureQuotaNoLimitRangeGauge, key, []string{rq.Namespace, rq.Name})
 		summaryRep.Find(fmt.Sprintf("ResourceQuota %s has compute limits without LimitRange defaults", key))
-		c.autoscalerPostureEmitEvent(ctx, log, now, rq.Namespace,
+		autoscalerPostureEmitEvent(ctx, sc, rq.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "ResourceQuota",
@@ -579,21 +581,22 @@ func autoscalerPostureResourceListHasCompute(rl corev1.ResourceList) bool {
 	return false
 }
 
-func (c *autoscalerPostureCheck) autoscalerPostureEmitEvent(
+func autoscalerPostureEmitEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	eventNS string,
 	regarding corev1.ObjectReference,
 	reason string,
 	cooldownKey string,
 	note string,
 ) {
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, autoscalerPostureEventCooldown, now, k8sevents.WarningEvent{
-		Namespace:         eventNS,
-		Regarding:         regarding,
-		Reason:            reason,
-		Note:              note,
-		ReportingInstance: c.Name,
+	if sc.Events == nil {
+		return
+	}
+	sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+		Namespace: eventNS,
+		Regarding: regarding,
+		Reason:    reason,
+		Note:      note,
 	})
 }

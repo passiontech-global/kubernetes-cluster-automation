@@ -277,4 +277,29 @@ func TestHAProxyDrainLedgerReadOnlyAndLockFailureSemantics(t *testing.T) {
 			t.Fatalf("expected rollback for real owner, got %v", got)
 		}
 	})
+
+	t.Run("reset_for_boot_clears_owners_on_lock_error", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ledger := &HAProxyDrainLedger{
+			dir:  blocker,
+			file: filepath.Join(blocker, haproxyDrainLedgerFile),
+			lock: filepath.Join(blocker, haproxyDrainLockFile),
+			owners: map[string]map[string]map[string]struct{}{
+				"be": {"srv1": {HAProxyOwnerAPIProber: {}}},
+			},
+			bootID: "boot-old",
+		}
+		if err := ledger.ResetForBoot("boot-new"); err == nil {
+			t.Fatal("expected ResetForBoot error when lock path parent is a file")
+		}
+		if len(ledger.owners) != 0 {
+			t.Fatalf("expected l.owners cleared on error, got %+v", ledger.owners)
+		}
+		if ledger.bootID != "boot-new" {
+			t.Fatalf("bootID = %q, want boot-new", ledger.bootID)
+		}
+	})
 }

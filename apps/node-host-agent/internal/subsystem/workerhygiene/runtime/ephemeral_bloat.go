@@ -200,52 +200,19 @@ func (c *EphemeralBloatCheck) scanPodLogContainers(e *wdeps.CycleEnv, podByUID m
 }
 
 func (c *EphemeralBloatCheck) scanUpperdirContainers(e *wdeps.CycleEnv, podByUID map[string]*corev1.Pod, totals map[ephemeralKey]int64) bool {
-	mountIDs := snapshotMountIDs(c.d, e)
-	if mountIDs == nil {
-		// Mountinfo unreadable: cannot separate active container upperdirs
-		// from immutable committed image layers.
-		return true
-	}
-	if len(mountIDs) == 0 {
-		return false
-	}
-	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
-	if _, err := os.Stat(snapRoot); err != nil {
-		return !os.IsNotExist(err)
-	}
-	// Walk only active mounted overlayfs upperdirs keyed in mountIDs instead
-	// of ReadDir-ing every immutable committed image layer under snapRoot.
-	ids := make([]string, 0, len(mountIDs))
-	for id := range mountIDs {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
 	taskInfo := c.cycleTaskIdentityMap(e)
-	readErr := false
-
-	for _, id := range ids {
-		fsDir := filepath.Join(snapRoot, id, "fs")
-		info, serr := os.Stat(fsDir)
-		if serr != nil {
-			if !os.IsNotExist(serr) {
-				readErr = true
-			}
-			continue
-		}
-		if !info.IsDir() {
-			continue
-		}
-		size, truncated := c.d.WalkBudgeted(e, fsDir)
+	truncErr := false
+	readErr := walkActiveOverlayUpperDirs(c.d, e, func(id, _ string, size int64, truncated bool, mountIDs map[string]string) {
 		if truncated {
-			readErr = true
+			truncErr = true
 		}
 		if size <= 0 {
-			continue
+			return
 		}
 		ns, podName, container := c.resolveSnapshotIdentity(id, mountIDs, taskInfo, podByUID)
 		totals[ephemeralKey{namespace: ns, pod: podName, container: container}] += size
-	}
-	return readErr
+	})
+	return readErr || truncErr
 }
 
 type taskIdentity struct {

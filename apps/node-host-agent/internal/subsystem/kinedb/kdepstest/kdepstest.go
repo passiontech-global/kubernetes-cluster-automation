@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,12 +34,20 @@ const TestNow = 1700000000
 
 // RunWithStdin adapts a *testutil.FakeExec to kdeps.Config.Run so
 // FakeExec substring rules and fr.Joined() see SQL sent via stdin.
+// Advisory-lock hold sessions (`pg_sleep(86400)`) with no explicit error
+// or busy-marker reply stay alive until ctx is cancelled so holdAdvisoryLock's
+// H-12 dead-holder check never races the fake runner.
 func RunWithStdin(fr *testutil.FakeExec) func(context.Context, []string, []string, string) (string, error) {
 	return func(ctx context.Context, env, argv []string, stdin string) (string, error) {
 		if stdin != "" {
 			argv = append(slices.Clone(argv), stdin)
 		}
-		return fr.RunStdin(ctx, env, argv, stdin)
+		out, err := fr.RunStdin(ctx, env, argv, stdin)
+		if err == nil && out == "" && strings.Contains(stdin, "pg_sleep(86400)") {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return out, err
 	}
 }
 

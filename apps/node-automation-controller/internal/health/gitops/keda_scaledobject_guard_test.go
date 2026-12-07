@@ -81,10 +81,10 @@ func TestKedaRescueRespectsFluxConflictGate(t *testing.T) {
 	p.Now = func() time.Time { return base }
 	heal.FluxPatchGate("deployment", dep, "keda-scaledobject-guard:apps/Deployment/flux-worker", base)
 	heal.FluxPatchGate("deployment", dep, "keda-scaledobject-guard:apps/Deployment/flux-worker", base)
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewKedaScaledObjectGuardCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(16 * time.Minute)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-worker", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -102,12 +102,12 @@ func TestKedaGuardFlagsUnhealthyPastWindowAndRescuesZero(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	chk := NewKedaScaledObjectGuardCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside window must pass: %+v", res)
 	}
 	base = base.Add(16 * time.Minute)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("unhealthy scaledobject past window must fail: %+v", res)
 	}
@@ -136,10 +136,10 @@ func TestKedaGuardRescuesZeroRollout(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewKedaScaledObjectGuardCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(16 * time.Minute)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("unhealthy scaledobject past window must fail: %+v", res)
 	}
 	got, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").
@@ -161,10 +161,10 @@ func TestKedaGuardSkipsDownscalerManagedZero(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewKedaScaledObjectGuardCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(16 * time.Minute)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("active_unknown scaledobject past window must fail: %+v", res)
 	}
@@ -224,7 +224,7 @@ func TestKedaRescueNoScaleTargetRef(t *testing.T) {
 	unstructured.RemoveNestedField(so.Object, "spec", "scaleTargetRef", "name")
 	cs := fake.NewSimpleClientset(zeroDeploy("apps", "worker", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	var lists int
 	cs.PrependReactor("list", "deployments",
@@ -249,7 +249,7 @@ func TestKedaRescueStatefulSetTarget(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(sts)
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "sts-worker", metav1.GetOptions{})
@@ -275,7 +275,7 @@ func TestKedaRescueHonorsScaleTargetRefKind(t *testing.T) {
 	dep := zeroDeploy("apps", "worker", nil) // the namesake Deployment
 	cs := fake.NewSimpleClientset(sts, dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	gotSts, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "worker", metav1.GetOptions{})
@@ -297,7 +297,7 @@ func TestKedaRescueMinReplicaFloor(t *testing.T) {
 	so := kedaObj("apps", "scaler", "worker", 0, "False", "")
 	cs := fake.NewSimpleClientset(zeroDeploy("apps", "worker", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
@@ -315,7 +315,7 @@ func TestKedaRescueUnresolvableTarget(t *testing.T) {
 	so := kedaObj("apps", "scaler", "ghost", 1, "False", "")
 	cs := fake.NewSimpleClientset(zeroDeploy("apps", "worker", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now()) // must not panic or patch
 	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
@@ -334,7 +334,7 @@ func TestKedaRescueNonZeroTarget(t *testing.T) {
 	dep.Spec.Replicas = ptr.To[int32](3)
 	cs := fake.NewSimpleClientset(dep)
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
@@ -356,7 +356,7 @@ func TestKedaRescueRolloutNoReplicasField(t *testing.T) {
 	dyn := probetest.OpDyn(so, ro)
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	got, err := dyn.Resource(k8smeta.GVRArgoRollout).Namespace("apps").
@@ -380,7 +380,7 @@ func TestKedaRescueDeploymentCensusError(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
 	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
@@ -399,7 +399,7 @@ func TestKedaRescueStatefulSetCensusError(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now()) // must not panic
 }
@@ -415,7 +415,7 @@ func TestKedaRescueRolloutCensusError(t *testing.T) {
 		})
 	cs := fake.NewSimpleClientset()
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now()) // must not panic
 }
@@ -426,7 +426,7 @@ func TestKedaRescueCooldownSkips(t *testing.T) {
 	so := kedaObj("apps", "scaler", "worker", 1, "False", "")
 	cs := fake.NewSimpleClientset(zeroDeploy("apps", "worker", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 	now := time.Now()
 	chk.Heals.Stamp(probefw.SelfHealKey(
 		CheckNameKedaScaledObjectGuard, "apps/Deployment/worker"), now)
@@ -448,7 +448,7 @@ func TestKedaRescuePatchError(t *testing.T) {
 			return true, nil, errors.New("patch rejected")
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn(so))
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := newKedaScaledObjectGuardCheckForTest(p)
 	before := testutil.QueueErrorCount(t, "cluster-health-probes")
 
 	chk.rescueZeroTarget(t.Context(), logr.Discard(), so, time.Now())
@@ -491,16 +491,16 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				dep.ManagedFields = fluxManaged
 				cs := fake.NewSimpleClientset(dep, node)
 				p := probetest.NewDeps(cs, probetest.OpDyn(so))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				probetest.FreezeNow(p, base.Add(16*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				probetest.FreezeNow(p, base.Add(17*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during maintenance hold, want 0", hookCalls)
@@ -515,7 +515,7 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 					t.Fatal(err)
 				}
 				probetest.FreezeNow(p, base.Add(18*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				got, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-hold", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
 					t.Fatalf("post-hold replicas=%d, want 1 (phantom sightings leaked during hold)", *got.Spec.Replicas)
@@ -538,19 +538,19 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				dep.ManagedFields = fluxManaged
 				cs := fake.NewSimpleClientset(dep)
 				p := probetest.NewDeps(cs, probetest.OpDyn(so))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				t1 := base.Add(16 * time.Minute)
-				chk.Heals.Stamp(probefw.SelfHealKey(CheckNameKedaScaledObjectGuard, "apps/Deployment/flux-cool"), t1)
+				p.Heals.Stamp(probefw.SelfHealKey(CheckNameKedaScaledObjectGuard, "apps/Deployment/flux-cool"), t1)
 				probetest.FreezeNow(p, t1.Add(time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				probetest.FreezeNow(p, t1.Add(2*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during cooldown, want 0", hookCalls)
@@ -561,7 +561,7 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				}
 
 				probetest.FreezeNow(p, t1.Add(kedaRescueCooldown+time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				got, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-cool", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
 					t.Fatalf("post-cooldown replicas=%d, want 1 (phantom sightings leaked during cooldown)", *got.Spec.Replicas)
@@ -585,14 +585,14 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				depFree := zeroDeploy("apps", "free-worker", nil)
 				cs := fake.NewSimpleClientset(depFlux, depFree)
 				p := probetest.NewDeps(cs, probetest.OpDyn(soFlux, soFree))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				probetest.FreezeNow(p, base.Add(16*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				gotFlux, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-worker", metav1.GetOptions{})
 				if *gotFlux.Spec.Replicas != 0 {
@@ -615,7 +615,7 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				dep.ManagedFields = fluxManaged
 				cs := fake.NewSimpleClientset(dep)
 				p := probetest.NewDeps(cs, probetest.OpDyn(so))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
@@ -625,9 +625,9 @@ func TestKedaRescueFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				heal.FluxPatchGate("deployment", dep, "apps/flux-worker", base)
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				probetest.FreezeNow(p, base.Add(16*time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-worker", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
@@ -763,17 +763,17 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 				}
 				cs := fake.NewSimpleClientset(newDep(fluxManaged), newSts(fluxManaged))
 				p := probetest.NewDeps(cs, probetest.OpDyn(dynObjs...))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				// Per-sweep rescue cap bounds to 1 rescue per sweep; run 3 sweeps to
 				// rescue each distinct kind without cross-kind FluxPatchGate collision.
 				for step := range order {
 					probetest.FreezeNow(p, base.Add(16*time.Minute+time.Duration(step)*time.Second))
-					probetest.Drive(t, t.Context(), chk.Deps, chk)
+					probetest.Drive(t, t.Context(), p, chk)
 				}
 
 				for _, kind := range order {
@@ -822,7 +822,7 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 				}
 				cs := fake.NewSimpleClientset(newDep(depMF), newSts(stsMF))
 				p := probetest.NewDeps(cs, probetest.OpDyn(dynObjs...))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				for _, ok := range otherKinds {
 					// Start non-Flux siblings at 1 so only the Flux target rescues in Sweep 2.
@@ -845,12 +845,12 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 
 				// Sweep 1: arm persistence window.
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				// Sweep 2: only the Flux target is at 0, so it rescues and records sighting #1.
 				t1 := base.Add(16 * time.Minute)
 				probetest.FreezeNow(p, t1)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				if r := replicasOf(t, cs, p, fluxKind); r != 1 {
 					t.Fatalf("initial Flux %s rescue replicas=%d, want 1", fluxKind, r)
 				}
@@ -863,7 +863,7 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 				}
 				for step := range otherKinds {
 					probetest.FreezeNow(p, t1.Add(time.Minute+time.Duration(step)*time.Second))
-					probetest.Drive(t, t.Context(), chk.Deps, chk)
+					probetest.Drive(t, t.Context(), p, chk)
 				}
 				for _, ok := range otherKinds {
 					if r := replicasOf(t, cs, p, ok); r != 1 {
@@ -873,7 +873,7 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 
 				// Advance past 30m cooldown (still inside 2h Flux window): Flux target must be denied.
 				probetest.FreezeNow(p, t1.Add(kedaRescueCooldown+time.Minute))
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 				if r := replicasOf(t, cs, p, fluxKind); r != 0 {
 					t.Fatalf("Flux %s replicas=%d after cooldown, want 0 (non-Flux loop.forget wiped Flux history)", fluxKind, r)
 				}
@@ -892,18 +892,18 @@ func TestKedaRescueCrossKindIsolation(t *testing.T) {
 				soRo := newSO("c-ro", "Rollout")
 				cs := fake.NewSimpleClientset(newDep(nil), newSts(nil))
 				p := probetest.NewDeps(cs, probetest.OpDyn(newRollout(nil), soDep, soSts, soRo))
-				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+				chkPKedaScaledObjectGuardCheck := NewKedaScaledObjectGuardCheck(p)
 				chk := chkPKedaScaledObjectGuardCheck
 				base := time.Now()
 
 				probetest.FreezeNow(p, base)
-				probetest.Drive(t, t.Context(), chk.Deps, chk)
+				probetest.Drive(t, t.Context(), p, chk)
 
 				t1 := base.Add(16 * time.Minute)
-				chk.Heals.Stamp(probefw.SelfHealKey(CheckNameKedaScaledObjectGuard, "apps/"+cooledKind+"/web"), t1)
+				p.Heals.Stamp(probefw.SelfHealKey(CheckNameKedaScaledObjectGuard, "apps/"+cooledKind+"/web"), t1)
 				for step := range 2 {
 					probetest.FreezeNow(p, t1.Add(time.Minute+time.Duration(step)*time.Second))
-					probetest.Drive(t, t.Context(), chk.Deps, chk)
+					probetest.Drive(t, t.Context(), p, chk)
 				}
 
 				for _, kind := range []string{"Deployment", "StatefulSet", "Rollout"} {
@@ -930,11 +930,11 @@ func TestKedaGuardPerSweepRescueCap(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn(so1, so2))
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	chk := NewKedaScaledObjectGuardCheck(p).(*kedaScaledObjectGuardCheck)
+	chk := NewKedaScaledObjectGuardCheck(p)
 
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(16 * time.Minute) }
-	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
 
 	g1, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "dep-a", metav1.GetOptions{})
 	g2, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "dep-b", metav1.GetOptions{})

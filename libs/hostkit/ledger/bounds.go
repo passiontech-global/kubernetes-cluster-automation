@@ -1,9 +1,6 @@
 package ledger
 
-import (
-	"container/list"
-	"time"
-)
+import "time"
 
 // DefaultMaxEntries is the default entry ceiling applied lazily to
 // zero-value ledgers and KeyedMemo instances to prevent unbounded
@@ -28,61 +25,126 @@ func resolveMaxEntries(configured int) int {
 	return configured
 }
 
-// fifoOrder tracks insertion order for O(1) oldest-key eviction and
-// O(1) delete without altering the underlying map type.
+type fifoSlot[K comparable] struct {
+	key  K
+	live bool
+}
+
+// fifoOrder tracks insertion order for O(1) amortized oldest-key eviction and
+// O(1) delete using a slice-backed ring buffer and index map, avoiding per-node
+// container/list heap allocations.
 type fifoOrder[K comparable] struct {
-	order *list.List
-	elems map[K]*list.Element
+	ring  []fifoSlot[K]
+	head  int
+	tail  int
+	used  int
+	count int
+	pos   map[K]int
+}
+
+func (f *fifoOrder[K]) repack(newCap int) {
+	next := make([]fifoSlot[K], newCap)
+	if f.pos == nil {
+		f.pos = make(map[K]int, f.count)
+	}
+	j := 0
+	for i := range f.used {
+		idx := (f.head + i) % len(f.ring)
+		slot := f.ring[idx]
+		if !slot.live {
+			continue
+		}
+		next[j] = slot
+		f.pos[slot.key] = j
+		j++
+	}
+	f.ring = next
+	f.head = 0
+	f.tail = j
+	f.used = j
+}
+
+func (f *fifoOrder[K]) advanceHead() {
+	for f.used > 0 && !f.ring[f.head].live {
+		f.head = (f.head + 1) % len(f.ring)
+		f.used--
+	}
 }
 
 func (f *fifoOrder[K]) push(key K) {
-	if f.elems != nil {
-		if _, ok := f.elems[key]; ok {
+	if f.pos != nil {
+		if _, ok := f.pos[key]; ok {
 			return
 		}
 	}
-	if f.order == nil {
-		f.order = list.New()
-		f.elems = map[K]*list.Element{}
+	if f.used == len(f.ring) {
+		if len(f.ring) > 0 && f.count*2 <= len(f.ring) {
+			f.repack(len(f.ring))
+		} else {
+			f.repack(max(8, len(f.ring)*2))
+		}
 	}
-	f.elems[key] = f.order.PushBack(key)
+	if f.pos == nil {
+		f.pos = make(map[K]int, 8)
+	}
+	f.ring[f.tail] = fifoSlot[K]{key: key, live: true}
+	f.pos[key] = f.tail
+	f.tail = (f.tail + 1) % len(f.ring)
+	f.used++
+	f.count++
 }
 
 func (f *fifoOrder[K]) remove(key K) {
-	if f.elems == nil {
+	if f.pos == nil {
 		return
 	}
-	el, ok := f.elems[key]
+	idx, ok := f.pos[key]
 	if !ok {
 		return
 	}
-	f.order.Remove(el)
-	delete(f.elems, key)
-	if len(f.elems) == 0 {
-		f.order = nil
-		f.elems = nil
+	delete(f.pos, key)
+	f.ring[idx] = fifoSlot[K]{}
+	f.count--
+	if f.count == 0 {
+		f.clear()
+		return
+	}
+	if idx == f.head {
+		f.advanceHead()
+	}
+	if len(f.ring) > 16 && f.count <= len(f.ring)/4 {
+		f.repack(max(8, f.count*2))
 	}
 }
 
 func (f *fifoOrder[K]) popOldest() (K, bool) {
-	if f.order == nil || f.order.Len() == 0 {
+	if f.count == 0 {
 		var zero K
 		return zero, false
 	}
-	front := f.order.Front()
-	key := front.Value.(K)
-	f.order.Remove(front)
-	delete(f.elems, key)
-	if len(f.elems) == 0 {
-		f.order = nil
-		f.elems = nil
+	f.advanceHead()
+	key := f.ring[f.head].key
+	f.ring[f.head] = fifoSlot[K]{}
+	delete(f.pos, key)
+	f.count--
+	if f.count == 0 {
+		f.clear()
+		return key, true
+	}
+	f.advanceHead()
+	if len(f.ring) > 16 && f.count <= len(f.ring)/4 {
+		f.repack(max(8, f.count*2))
 	}
 	return key, true
 }
 
 func (f *fifoOrder[K]) clear() {
-	f.order = nil
-	f.elems = nil
+	f.ring = nil
+	f.head = 0
+	f.tail = 0
+	f.used = 0
+	f.count = 0
+	f.pos = nil
 }
 
 type timeNode struct {

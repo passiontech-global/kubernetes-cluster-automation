@@ -117,11 +117,8 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	c.fails++
-	if c.fails < 2 {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: kubelet-checkpoint worker unhealthy (%d/2) — awaiting confirmation",
-			c.fails))
+	if c.d.StreakPending(&c.fails,
+		"suspect: kubelet-checkpoint worker unhealthy — awaiting confirmation") {
 		c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "ok")
 		return
 	}
@@ -213,7 +210,7 @@ func (c *CheckpointCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		"ACTION: reset kubelet checkpoint (%s) and restarting k0sworker.service — %s",
 		strings.Join(backedUp, ", "), summary))
 
-	if err := restartK0sWorker(c.d, ctx); err != nil {
+	if err := restartK0sWorkerWithForensics(c.d, ctx, wdeps.CheckKubeletCheckpoint, summary); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: kubelet-checkpoint k0sworker restart failed: %v", err))
 		c.d.CycleResult(wdeps.CheckKubeletCheckpoint, "abort")

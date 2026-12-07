@@ -76,6 +76,8 @@ depguard:
         - kinedb
         - nethealth
         - nodereporter
+        - rebootexec
+        - selffence
         - sweeper
         - workerhygiene
 

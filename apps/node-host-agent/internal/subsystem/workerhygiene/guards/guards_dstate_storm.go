@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -56,6 +57,7 @@ func (c *DstateCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	// function holding the tasks is the triage hint (umount_tree /
 	// wait_transaction_locked / blk_mq_get_tag).
 	wchans := make([]string, 0, 4)
+	dStatePIDs := make([]int, 0, 8)
 	for _, pid := range pids {
 		comm, state, ok := procStatCommState(e, c.d, pid)
 		if !ok {
@@ -68,6 +70,7 @@ func (c *DstateCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 		total++
+		dStatePIDs = append(dStatePIDs, pid)
 		if DstateRuntimeComm(comm) {
 			runtime++
 		}
@@ -93,15 +96,20 @@ func (c *DstateCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckDState, "ok")
 		return
 	}
+	wchanClass := c.d.Proc.ClassifyDStateWchan(dStatePIDs).DominantClass
+	if wchanClass == "" {
+		wchanClass = procfs.WchanClassKernelOther
+	}
+	c.d.State.SetLatchMeta(latchdefs.LatchDStateStorm, "wchan_class="+wchanClass)
 	if c.d.State.EnterFresh(latchdefs.LatchDStateStorm,
-		fmt.Sprintf("count=%d runtime=%d", total, runtime)) {
+		fmt.Sprintf("count=%d runtime=%d wchan_class=%s", total, runtime, wchanClass)) {
 		// NPD contract: nodereporter maps this line to the
 		// KernelHungTasks Event + problem_counter — logged once per
 		// latch entry.
 		c.d.State.AppendLog(fmt.Sprintf(
 			latchdefs.ActionEntryPrefix(latchdefs.LatchDStateStorm)+
-				"count=%d runtime=%d wchan=%s",
-			total, runtime, strings.Join(wchans, ",")))
+				"count=%d runtime=%d wchan=%s wchan_class=%s",
+			total, runtime, strings.Join(wchans, ","), wchanClass))
 	}
 	c.d.CycleResult(wdeps.CheckDState, "ok")
 }

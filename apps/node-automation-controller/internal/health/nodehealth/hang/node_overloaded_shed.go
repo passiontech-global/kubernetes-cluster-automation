@@ -147,9 +147,9 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 
 	// Re-read nodes after uncordonCleared/cordonLatched invalidated the census
 	// so the headroom check reflects the live post-cordon unschedulable state.
-	freshNodes, err := p.AllNodes(ctx)
+	freshNodes, err := p.deps.AllNodes(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list nodes for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
@@ -189,33 +189,33 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 		return
 	}
 
-	pods, err := p.AllPods(ctx)
+	pods, err := p.deps.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list pods for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
-	replicaSets, err := p.AllReplicaSets(ctx)
+	replicaSets, err := p.deps.AllReplicaSets(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list replicasets for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
-	deployments, err := p.AllDeployments(ctx)
+	deployments, err := p.deps.AllDeployments(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list deployments for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
-	statefulSets, err := p.AllStatefulSets(ctx)
+	statefulSets, err := p.deps.AllStatefulSets(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list statefulsets for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
-	pdbs, err := p.AllPDBs(ctx)
+	pdbs, err := p.deps.AllPDBs(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		p.deps.IncError(ctx)
 		log.Info("WARN: list pdbs for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
@@ -254,7 +254,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 			continue
 		}
 		for _, pod := range candidates {
-			res := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			res := p.deps.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 				Check:     CheckNameNodeHang,
 				HealKey:   node.Name,
 				TargetKey: node.Name,
@@ -265,9 +265,9 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 				Now:       now,
 			})
 			switch res {
-			case probefw.EvictUnverifiable, probefw.EvictError, probefw.EvictSkipped, probefw.EvictForbidden, probefw.EvictTargetCircuitOpen:
+			case probefw.EvictUnverifiable, probefw.EvictError, probefw.EvictSkipped, probefw.EvictForbidden, probefw.EvictTargetCircuitOpen, probefw.EvictDryRun:
 				goto nextNode
-			case probefw.EvictNotFound, probefw.EvictDeferred, probefw.EvictDryRun, probefw.EvictSelfHealDisabled:
+			case probefw.EvictNotFound, probefw.EvictDeferred, probefw.EvictSelfHealDisabled:
 				continue
 			case probefw.EvictApplied:
 				log.Info("EVICT: shed stateless workload pod from sustained NodeOverloaded worker",
@@ -287,7 +287,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 func (p *nodeHangCheck) overloadPodCPUMilli(ctx context.Context, log logr.Logger) map[string]float64 {
 	qctx, cancel := context.WithTimeout(ctx, overloadPodCPUQueryTimeout)
 	defer cancel()
-	sw := probefw.PromSweep(qctx, p.Deps, probefw.PromSweepOpts{
+	sw := probefw.PromSweep(qctx, p.deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "overload_pod_cpu", Query: overloadPodCPUQuery}},
 	})
 	if !sw.OK() {

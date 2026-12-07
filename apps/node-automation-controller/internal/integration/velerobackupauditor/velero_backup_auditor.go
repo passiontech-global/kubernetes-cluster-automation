@@ -110,11 +110,16 @@ var (
 // Deleting held past veleroStuckMaxAge means the velero server lost
 // the thread (velero-bsl-audit).
 var veleroStuckPhases = map[string]string{
-	"Failed":           "failed",
-	"PartiallyFailed":  "failed",
-	"FailedValidation": "failed",
-	"InProgress":       "stuck",
-	"Deleting":         "stuck",
+	"Failed":                     "failed",
+	"PartiallyFailed":            "failed",
+	"FailedValidation":           "failed",
+	"New":                        "stuck",
+	"InProgress":                 "stuck",
+	"WaitingForPluginOperations": "stuck",
+	"WaitingForPluginOperationsPartiallyFailed": "stuck",
+	"Finalizing":                "stuck",
+	"FinalizingPartiallyFailed": "stuck",
+	"Deleting":                  "stuck",
 }
 
 const veleroStuckMaxAge = 6 * time.Hour
@@ -321,6 +326,13 @@ type veleroBackupAuditor struct {
 	// destructive (a PVB object AND a live node-agent pod), so they
 	// gate on heal.AllowedV and share one verdict per sweep.
 	verdict *maintenance.Verdict
+	// defaultBSLByNS maps namespace -> name of the BSL with spec.default=true
+	// harvested during auditBSLs for failed-backup auto-retry fallback.
+	defaultBSLByNS map[string]string
+	// P12c: unbacked StatefulSet PVC audit state.
+	seenUnbackedPVC     state.GaugeLedger[pausedKey]
+	veleroCoverages     []veleroScheduleCoverage
+	cnpgCoveredClusters map[string]bool
 }
 
 // veleroInstallNS is the namespace the velero node-agent DaemonSet
@@ -395,6 +407,9 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 	a.seenWedgedPVR.Begin()    // drop any aborted sweep's leftover emissions
 	a.seenDataMovement.Begin() // drop any aborted sweep's leftover emissions
 	a.seenStuckRestore.Begin() // drop any aborted sweep's leftover emissions
+	a.seenUnbackedPVC.Begin()  // drop any aborted sweep's leftover emissions
+	a.veleroCoverages = nil
+	a.cnpgCoveredClusters = nil
 	log := logf.FromContext(ctx)
 
 	// backup-posture-audit — the Everest DB-backup audit is independent of Velero:
@@ -421,8 +436,14 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(dbErr, restoreErr, err)
 	}
+	// Run auditBSLs BEFORE auditSchedules so the BSL availability map feeds
+	// maybeRetryFailedBackup without N per-schedule BSL GETs (Wave 2.1).
+	bslCache, err := a.auditBSLs(ctx, log)
+	if err != nil {
+		return errors.Join(dbErr, restoreErr, err)
+	}
 	a.backupRetried.PruneExpired(a.now.Now(), a.backupRetryCooldown())
-	present, scheduleCount, err := a.auditSchedules(ctx, latest, activeSchedules, log)
+	present, scheduleCount, err := a.auditSchedules(ctx, latest, activeSchedules, bslCache, log)
 	if err != nil {
 		return errors.Join(dbErr, restoreErr, err)
 	}
@@ -449,16 +470,16 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 		a.seenDataMovement.Prune(metrics.VeleroDataMovementWedged.DeleteLabelValues)
 		a.firstSeenPaused.Prune(func(string) bool { return false })
 		a.firstSeenRepoNotReady.Prune(func(string) bool { return false })
+		var pvcErr error
+		if cnpgErr == nil {
+			pvcErr = a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+		}
 		log.Info("skip: velero CRDs not installed")
-		return errors.Join(dbErr, restoreErr)
+		return errors.Join(dbErr, restoreErr, pvcErr)
 	}
 
-	// velero-bsl-audit + backup-health — the storage-side audits run
-	// after the schedule checks; a list failure short-circuits the
-	// remaining audits exactly as the inline code did.
-	if err := a.auditBSLs(ctx, log); err != nil {
-		return errors.Join(dbErr, restoreErr, err)
-	}
+	// backup-health — the BackupRepository audit runs after the schedule
+	// checks; a list failure short-circuits the remaining audits.
 	if err := a.auditBackupRepositories(ctx, log); err != nil {
 		return errors.Join(dbErr, restoreErr, err)
 	}
@@ -476,11 +497,15 @@ func (a *veleroBackupAuditor) run(ctx context.Context) error {
 	// cnpg-backup-audit — the data-mover half of the in-flight audit: mark-only
 	// scan of DataUpload/DataDownload wedges.
 	dmErr := a.auditDataMovement(ctx)
+	var pvcErr error
+	if cnpgErr == nil {
+		pvcErr = a.auditUnbackedStatefulPVCs(ctx, log, a.veleroCoverages)
+	}
 
 	log.Info("sweep done", "schedules", scheduleCount,
 		"paused", len(a.seenPaused.Last()), "badBackups", len(a.seenBad.Last()),
 		"bslUnavailable", len(a.seenBSL.Last()))
-	return errors.Join(dbErr, restoreErr, stuckErr, dmErr)
+	return errors.Join(dbErr, restoreErr, stuckErr, dmErr, pvcErr)
 }
 
 // collectBackups streams the Backup census once, keeping ONLY the
@@ -510,11 +535,13 @@ func (a *veleroBackupAuditor) collectBackups(ctx context.Context) (
 						latest[key] = b.DeepCopy()
 					}
 					switch phase {
-					case "InProgress", "New", "WaitingForPluginOperations":
+					case "InProgress", "New", "WaitingForPluginOperations",
+						"WaitingForPluginOperationsPartiallyFailed",
+						"Finalizing", "FinalizingPartiallyFailed":
 						activeSchedules[key] = true
 					}
 				}
-				if phase == "InProgress" || phase == "Deleting" {
+				if veleroStuckPhases[phase] == "stuck" {
 					stuck = append(stuck, b.DeepCopy())
 				}
 			}

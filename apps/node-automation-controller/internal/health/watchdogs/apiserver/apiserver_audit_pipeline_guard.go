@@ -233,7 +233,7 @@ func runAPIServerAuditPipelineGuard(ctx context.Context, sc *probefw.SweepContex
 		note := fmt.Sprintf("kube-apiserver audit pipeline degraded (%s): %s", q.reason, detail)
 		if sc.Events != nil && !sc.Events.Capped() {
 			sc.Events.Emit(ctx, "apiserver.audit."+q.reason, k8sevents.WarningEvent{
-				Namespace: apiserverAuditEventNamespace,
+				Namespace: "default",
 				Regarding: regarding,
 				Reason:    apiserverAuditEventReason,
 				Note:      note,

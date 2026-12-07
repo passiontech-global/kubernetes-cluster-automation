@@ -20,6 +20,12 @@ import (
 var (
 	// Filesystem/block error signatures (shared with kmsg package).
 	fsErrorRe = kmsg.FSErrorRe
+	// Block-device extractors for filesystem/block error kmsg lines.
+	fsErrDevParenRe  = regexp.MustCompile(`\((?:device|dev)\s+([^\s):,]+)`)
+	fsErrDevOnRe     = regexp.MustCompile(`(?:Buffer I/O error on dev|I/O error, dev)\s+([^\s,]+)`)
+	fsErrXFSDevRe    = regexp.MustCompile(`XFS\s+\(([^)\s]+)\):`)
+	fsErrBtrfsDevRe  = regexp.MustCompile(`BTRFS:\s+error\s+\(device\s+([^\s):,]+)`)
+	fsErrSafeTokenRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	// nf_conntrack table-full — packets are being DROPPED.
 	conntrackFullRe = kmsg.ConntrackFullRe
 	// "Out of memory: Killed process <pid> (<comm>) ..." — global
@@ -87,6 +93,8 @@ func (r *Runner) classifyKernelLine(ctx context.Context, msg string, st *kernelS
 		r.noteNeighborOverflow(msg)
 	case netdevTxTimeoutRe.MatchString(msg):
 		r.noteNetdevTxTimeout(msg)
+	case kmsg.TaskHungRe.MatchString(msg):
+		r.noteHungTaskKmsg(st, msg)
 	}
 }
 
@@ -120,6 +128,27 @@ func isHostOOMComm(comm string) bool {
 	return strings.HasPrefix(comm, "k0s") ||
 		strings.HasPrefix(comm, "cilium-") ||
 		strings.Contains(comm, "containerd")
+}
+
+// extractFSErrorDevice extracts the kernel block device name (e.g. "sda1",
+// "rbd0", "dm-2", "nvme0n1p1") from a filesystem/block error kmsg line.
+func extractFSErrorDevice(msg string) string {
+	for _, re := range []*regexp.Regexp{
+		fsErrBtrfsDevRe,
+		fsErrDevParenRe,
+		fsErrDevOnRe,
+		fsErrXFSDevRe,
+	} {
+		m := re.FindStringSubmatch(msg)
+		if m == nil {
+			continue
+		}
+		dev := strings.TrimPrefix(strings.TrimSpace(m[1]), "/dev/")
+		if dev != "" && fsErrSafeTokenRe.MatchString(dev) {
+			return dev
+		}
+	}
+	return ""
 }
 
 func ctxMemcg(ctx *oomKillCtx) string {

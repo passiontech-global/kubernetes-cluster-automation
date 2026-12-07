@@ -66,17 +66,17 @@ func TestCriticalDSZeroDesiredPersistenceAndRestriction(t *testing.T) {
 		map[string]string{"nvidia.com/gpu.present": "true"})
 	cs := fake.NewSimpleClientset(unrestricted, restricted)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &criticalDaemonSetStarvationCheck{Deps: d}
+	ch := NewCriticalDaemonSetStarvationCheck(d)
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass != true {
+	if res := probetest.Drive(t, t.Context(), d, ch); res.Pass != true {
 		t.Fatalf("first sweep arms the window, must pass: %+v", res)
 	}
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge-time.Minute))
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge+time.Minute))
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("persisted zero-desired must fail the sweep")
 	}
@@ -110,9 +110,9 @@ func TestCriticalDSDeprecatedSelectorHealsCompatLabels(t *testing.T) {
 	n2.Labels["beta.kubernetes.io/arch"] = "amd64"
 	cs := fake.NewSimpleClientset(depDS, alreadyDS, n1, n2)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &criticalDaemonSetStarvationCheck{Deps: d}
+	ch := NewCriticalDaemonSetStarvationCheck(d)
 
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("deprecated-selector signature must flag immediately")
 	}
@@ -139,8 +139,8 @@ func TestCriticalDSNoStarvationPasses(t *testing.T) {
 	healthy.Status.NumberReady = 3
 	cs := fake.NewSimpleClientset(healthy, gaNode("node-a"))
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &criticalDaemonSetStarvationCheck{Deps: d}
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+	ch := NewCriticalDaemonSetStarvationCheck(d)
+	if res := probetest.Drive(t, t.Context(), d, ch); !res.Pass {
 		t.Fatalf("healthy DS must pass: %+v", res)
 	}
 }
@@ -173,13 +173,13 @@ func TestCriticalDSNilRequiredAffinityNoPanic(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(ds, empty)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &criticalDaemonSetStarvationCheck{Deps: d}
+	ch := NewCriticalDaemonSetStarvationCheck(d)
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge+time.Minute))
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("preferred-only/empty-affinity DSes are unrestricted — persisted zero-desired must flag")
 	}
@@ -202,17 +202,17 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 	cs := fake.NewSimpleClientset(depDS, gaNode("node-a"))
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, now)
-	ch := &criticalDaemonSetStarvationCheck{Deps: d}
+	ch := NewCriticalDaemonSetStarvationCheck(d)
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameCriticalDSStarvation: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("expected FAIL on deprecated selector")
 	}
 	heal.ConfigureDryRun(false, nil)
 
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(t.Context(), ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := d.HealAllowed(probetest.SweepCtx(t.Context(), d), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("critical-ds compat-label patch with patched==0 leaked fleet budget grant")
 	}
 
@@ -221,7 +221,7 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 		return true, nil, errors.New("apiserver down")
 	})
 	d.InvalidateDaemonSets(t.Context())
-	resErr := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	resErr := probetest.Drive(t, t.Context(), d, ch)
 	if resErr.Infra == nil {
 		t.Fatal("expected Infra error on daemonsets list failure")
 	}
@@ -240,9 +240,9 @@ func TestCriticalDSCompatLabelCandidatesSortedOrder(t *testing.T) {
 		cs := fake.NewSimpleClientset(dsZ, dsA, gaNode("node-a"))
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, now)
-		ch := &criticalDaemonSetStarvationCheck{Deps: d}
+		ch := NewCriticalDaemonSetStarvationCheck(d)
 
-		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
+		_ = probetest.Drive(t, t.Context(), d, ch)
 		heal.ConfigureBudget(0, 0)
 
 		gotNode, _ := cs.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})

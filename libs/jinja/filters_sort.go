@@ -38,12 +38,17 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 		elem any
 	}
 	pairs := make([]keyed, len(rawItems))
+	var totalSteps int
 	for i, el := range rawItems {
 		k, err := sortKeyOf(el, attribute, caseSensitive)
 		if err != nil {
 			return nil, err
 		}
-		pairs[i] = keyed{skey: newSortKey(k), elem: el}
+		sk, err := newSortKeyAt(k, caseSensitive, 0, &totalSteps)
+		if err != nil {
+			return nil, err
+		}
+		pairs[i] = keyed{skey: sk, elem: el}
 	}
 	// Stable, like python's sorted — equal keys keep relative
 	// order (the chaining idiom in the jinja2 docstring relies
@@ -193,15 +198,34 @@ func sortKeyRank(v any) int {
 // newSortKey decorates one resolved sort key. String keys arrive
 // already case-folded by sortKeyOf (jinja2 ignore_case).
 func newSortKey(v any) sortKey {
+	var steps int
+	sk, err := newSortKeyAt(v, true, 0, &steps)
+	if err != nil {
+		return sortKey{rank: 3, str: Stringify(v)}
+	}
+	return sk
+}
+
+func newSortKeyAt(v any, caseSensitive bool, depth int, steps *int) (sortKey, error) {
+	if stepBudgetExhausted(steps) {
+		return sortKey{}, fmt.Errorf("sort: key exceeds %d steps", walkMaxSteps)
+	}
+	if depth > walkMaxDepth {
+		return sortKey{}, fmt.Errorf("sort: key nesting exceeds %d levels", walkMaxDepth)
+	}
 	if t, ok := v.(sortTuple); ok {
 		// Decorate tuple elements ONCE here — the comparator then
 		// compares sortKey-to-sortKey directly instead of re-running
 		// newSortKey per comparison (O(n log n) re-decoration).
 		tup := make([]sortKey, len(t))
 		for i, e := range t {
-			tup[i] = newSortKey(e)
+			sk, err := newSortKeyAt(e, caseSensitive, depth+1, steps)
+			if err != nil {
+				return sortKey{}, err
+			}
+			tup[i] = sk
 		}
-		return sortKey{rank: 4, tup: tup}
+		return sortKey{rank: 4, tup: tup}, nil
 	}
 	switch sortKeyRank(v) {
 	case 0:
@@ -212,11 +236,11 @@ func newSortKey(v any) sortKey {
 		// order them losslessly instead of collapsing on the float.
 		if i, isInt := asInt64(v); isInt {
 			k.numKind, k.i64, k.num = numInt64, i, float64(i)
-			return k
+			return k, nil
 		}
 		if u, isUint := asUint64(v); isUint {
 			k.numKind, k.u64, k.num = numUint64, u, float64(u)
-			return k
+			return k, nil
 		}
 		f, ok := toFloat(v)
 		if !ok {
@@ -230,30 +254,31 @@ func newSortKey(v any) sortKey {
 			}
 		}
 		k.numKind, k.num = numFloat, f
-		return k
+		return k, nil
 	case 1:
 		s, _ := v.(string)
-		return sortKey{rank: 1, str: s}
-	case 2:
-		// Sequence elements compare on their first item — *List
-		// (template literals/filters) and []any (YAML-decoded vars)
-		// are the same value in two representations.
-		if first, ok := seqSortFirst(v); ok {
-			return sortKey{rank: 2, str: Stringify(first)}
+		if !caseSensitive {
+			s = strings.ToLower(s)
 		}
-		return sortKey{rank: 2, str: Stringify(v)}
+		return sortKey{rank: 1, str: s}, nil
+	case 2:
+		sv, _ := asSeq(v)
+		n := sv.len()
+		if n > walkMaxSteps {
+			return sortKey{}, fmt.Errorf("sort: sequence element exceeds %d steps", walkMaxSteps)
+		}
+		tup := make([]sortKey, n)
+		for i := range n {
+			sk, err := newSortKeyAt(sv.at(i), caseSensitive, depth+1, steps)
+			if err != nil {
+				return sortKey{}, err
+			}
+			tup[i] = sk
+		}
+		return sortKey{rank: 2, tup: tup}, nil
 	default:
-		return sortKey{rank: 3, str: Stringify(v)}
+		return sortKey{rank: 3, str: Stringify(v)}, nil
 	}
-}
-
-// seqSortFirst returns the first element of a sequence sort key, or
-// ok=false for an empty one.
-func seqSortFirst(v any) (any, bool) {
-	if sv, ok := asSeq(v); ok && sv.len() > 0 {
-		return sv.at(0), true
-	}
-	return nil, false
 }
 
 // sortKeyCompare is a strict weak ordering: rank decides cross-type
@@ -264,11 +289,10 @@ func sortKeyCompare(a, b sortKey) int {
 	if a.rank != b.rank {
 		return cmp.Compare(a.rank, b.rank)
 	}
-	if a.rank == 4 {
-		// Both multi-attribute tuples: element-wise like python
-		// tuple ordering — first non-equal pair decides, the
-		// shorter tuple is smaller on a shared prefix. Elements are
-		// already sortKeys (decorated once in newSortKey).
+	if a.rank == 4 || a.rank == 2 {
+		// Multi-attribute tuples (rank 4) and sequence elements (rank 2):
+		// element-wise like python tuple/list ordering — first non-equal
+		// pair decides, the shorter sequence is smaller on a shared prefix.
 		for i := 0; i < min(len(a.tup), len(b.tup)); i++ {
 			if c := sortKeyCompare(a.tup[i], b.tup[i]); c != 0 {
 				return c

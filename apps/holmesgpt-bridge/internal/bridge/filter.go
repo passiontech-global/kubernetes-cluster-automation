@@ -3,13 +3,18 @@
 package bridge
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
+
+const maxAlertmanagerBatchAlerts = 5
 
 var severityRank = map[string]int{
 	"info":     0,
@@ -149,21 +154,23 @@ func FilterFluxPayload(payload map[string]any, minSeverity string) bool {
 }
 
 var (
-	privKeyRE    = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	authHdrRE    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	dsnPassRE    = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
-	tgBotURLRE   = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
-	tgBotTokenRE = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
-	jwtRE        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	awsKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	kvDoubleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
-	kvSingleRE   = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
-	kvBareRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
+	privKeyRE      = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	truncPrivKeyRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
+	authHdrRE      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	dsnPassRE      = regexp.MustCompile(`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?|nats|mongodb(?:\+srv)?)://([^:\s/@]*):([^@\s/]+)@`)
+	tgBotURLRE     = regexp.MustCompile(`/bot\d+:[A-Za-z0-9_-]+`)
+	tgBotTokenRE   = regexp.MustCompile(`\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{35,}`)
+	jwtRE          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	awsKeyRE       = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	kvDoubleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n]){4,}"`)
+	kvSingleRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(["']?\s*[:=]\s*)'(?:\\.|[^'\\\r\n]){4,}'`)
+	kvBareRE       = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?key|secret[_-]?key|bot[_-]?token|client[_-]?secret|auth[_-]?token)\b(\s*[:=]\s*)[^\s'",;}{]{4,}`)
 )
 
 // RedactSensitiveText scrubs credentials, tokens, private keys, and DSN passwords.
 func RedactSensitiveText(text string) string {
 	s := privKeyRE.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
+	s = truncPrivKeyRE.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = authHdrRE.ReplaceAllString(s, "$1 [REDACTED]")
 	s = dsnPassRE.ReplaceAllString(s, "$1://$2:[REDACTED]@")
 	s = tgBotURLRE.ReplaceAllString(s, "/bot[REDACTED]")
@@ -185,8 +192,31 @@ var responseFormatInstructions = []string{
 	"4. Suggested Manual Rollback Commands (use fenced code blocks; e.g., flux suspend, helm rollback, kubectl rollout undo, git revert)",
 }
 
+func sortAlertsBySeverityDesc(alerts []map[string]any) []map[string]any {
+	if len(alerts) <= 1 {
+		return alerts
+	}
+	sorted := slices.Clone(alerts)
+	rankOf := func(a map[string]any) int {
+		labels, _ := a["labels"].(map[string]any)
+		sev := strings.ToLower(strings.TrimSpace(strVal(labels["severity"])))
+		if r, ok := severityRank[sev]; ok {
+			return r
+		}
+		return 0
+	}
+	slices.SortStableFunc(sorted, func(a, b map[string]any) int {
+		return cmp.Compare(rankOf(b), rankOf(a))
+	})
+	return sorted
+}
+
 // BuildAlertmanagerPrompt builds the read-only investigation prompt for Alertmanager alerts.
 func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
+	return buildAlertmanagerPromptWithOmitted(alerts, cluster, 0)
+}
+
+func buildAlertmanagerPromptWithOmitted(alerts []map[string]any, cluster string, extraOmitted int) string {
 	lines := []string{
 		"Cluster: " + cluster,
 		"Source: Alertmanager Firing Alert(s)",
@@ -199,7 +229,8 @@ func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
 		"",
 		"Alerts:",
 	}
-	for i, a := range alerts[:min(5, len(alerts))] {
+	shown := min(maxAlertmanagerBatchAlerts, len(alerts))
+	for i, a := range alerts[:shown] {
 		labels, _ := a["labels"].(map[string]any)
 		ann, _ := a["annotations"].(map[string]any)
 		lines = append(lines, fmt.Sprintf(
@@ -213,6 +244,9 @@ func BuildAlertmanagerPrompt(alerts []map[string]any, cluster string) string {
 			strVal(ann["summary"]),
 			strVal(ann["description"]),
 		))
+	}
+	if totalOmitted := (len(alerts) - shown) + extraOmitted; totalOmitted > 0 {
+		lines = append(lines, fmt.Sprintf("(+%d more alerts omitted)", totalOmitted))
 	}
 	lines = append(lines, responseFormatInstructions...)
 	return strings.Join(lines, "\n")
@@ -250,8 +284,13 @@ func BuildFluxPrompt(ev map[string]any, cluster string) string {
 
 // BuildAlertmanagerFallbackSummary formats raw Alertmanager labels/summary for fallback notifications.
 func BuildAlertmanagerFallbackSummary(alerts []map[string]any) string {
+	return buildAlertmanagerFallbackSummaryWithOmitted(alerts, 0)
+}
+
+func buildAlertmanagerFallbackSummaryWithOmitted(alerts []map[string]any, extraOmitted int) string {
 	var lines []string
-	for i, a := range alerts[:min(5, len(alerts))] {
+	shown := min(maxAlertmanagerBatchAlerts, len(alerts))
+	for i, a := range alerts[:shown] {
 		labels, _ := a["labels"].(map[string]any)
 		ann, _ := a["annotations"].(map[string]any)
 		parts := []string{
@@ -278,6 +317,9 @@ func BuildAlertmanagerFallbackSummary(alerts []map[string]any) string {
 			parts = append(parts, "description="+d)
 		}
 		lines = append(lines, fmt.Sprintf("- [%d] %s", i+1, strings.Join(parts, " ")))
+	}
+	if totalOmitted := (len(alerts) - shown) + extraOmitted; totalOmitted > 0 {
+		lines = append(lines, fmt.Sprintf("(+%d more alerts omitted)", totalOmitted))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -307,14 +349,30 @@ func BuildFluxFallbackSummary(ev map[string]any) string {
 
 // SelfHealPayload is the direct guardrail-escalation webhook payload for POST /webhook/selfheal.
 type SelfHealPayload struct {
-	SourceModule      string `json:"source_module"`
-	Severity          string `json:"severity"`
-	GuardrailReason   string `json:"guardrail_reason"`
-	TargetKind        string `json:"target_kind"`
-	TargetNamespace   string `json:"target_namespace"`
-	TargetName        string `json:"target_name"`
-	EvidenceSummary   string `json:"evidence_summary"`
-	ManualRunbookHint string `json:"manual_runbook_hint"`
+	SourceModule      string                `json:"source_module"`
+	Severity          string                `json:"severity"`
+	GuardrailReason   string                `json:"guardrail_reason"`
+	TargetKind        string                `json:"target_kind"`
+	TargetNamespace   string                `json:"target_namespace"`
+	TargetName        string                `json:"target_name"`
+	EvidenceSummary   string                `json:"evidence_summary"`
+	ManualRunbookHint string                `json:"manual_runbook_hint"`
+	Forensics         *httpx.ForensicBundle `json:"forensics,omitempty"`
+}
+
+const selfHealTelegramForensicMaxLines = 4
+
+func sanitizeSelfHealForensics(fb *httpx.ForensicBundle) *httpx.ForensicBundle {
+	if fb == nil {
+		return nil
+	}
+	cl := fb.Clone()
+	cl.Redact(RedactSensitiveText)
+	cl.Kind = RedactSensitiveText(cl.Kind)
+	cl.Target = RedactSensitiveText(cl.Target)
+	cl.Node = RedactSensitiveText(cl.Node)
+	cl.Clamp()
+	return cl
 }
 
 func validateSelfHealPayload(p SelfHealPayload) error {
@@ -393,6 +451,11 @@ func BuildSelfHealPrompt(p SelfHealPayload, cluster string) string {
 	if hint != "" {
 		lines = append(lines, "Manual Runbook Hint: "+hint)
 	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		if fp := RedactSensitiveText(fb.FormatPrompt()); fp != "" {
+			lines = append(lines, "", fp)
+		}
+	}
 	lines = append(lines,
 		"",
 		"Investigate why this self-healing guardrail tripped using strictly READ-ONLY tools:",
@@ -430,6 +493,18 @@ func BuildSelfHealFastPathBody(p SelfHealPayload) string {
 		sb.WriteString(hint)
 		sb.WriteString("\n```")
 	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		if summaryLines := fb.SummaryLines(selfHealTelegramForensicMaxLines); len(summaryLines) > 0 {
+			sb.WriteString("\n\n### Forensic Summary\n")
+			for i, ln := range summaryLines {
+				if i > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString("- ")
+				sb.WriteString(RedactSensitiveText(ln))
+			}
+		}
+	}
 	return sb.String()
 }
 
@@ -447,6 +522,11 @@ func BuildSelfHealFallbackSummary(p SelfHealPayload) string {
 	}
 	if hint := strings.TrimSpace(p.ManualRunbookHint); hint != "" {
 		lines = append(lines, "- Manual Runbook Hint: "+RedactSensitiveText(hint))
+	}
+	if fb := sanitizeSelfHealForensics(p.Forensics); fb != nil {
+		for _, ln := range fb.SummaryLines(selfHealTelegramForensicMaxLines) {
+			lines = append(lines, "- Forensic: "+RedactSensitiveText(ln))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

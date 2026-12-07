@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // systemdUnit renders the remote node-host-agent.service for target
@@ -67,7 +65,7 @@ func systemdUnitWithOptions(t Target, remoteBinary, remoteVarsDir, remoteCertsDi
 	if svc == "" {
 		svc = "node-host-agent.service"
 	}
-	name := fsx.ShellQuote(strings.ReplaceAll(t.Name, "%", "%%"))
+	name := systemdEsc(t.Name)
 	rollbackBlock := ""
 	if rollback {
 		runtimeDir := strings.TrimSuffix(svc, ".service")
@@ -101,7 +99,7 @@ Type=simple
 Environment="NODE_HOST_AGENT_HOST_ROOT=/"
 Environment="NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR=%s"
 Environment="NODE_HOST_AGENT_NEBULA_CERTS_DIR=%s"
-ExecStart="%s" --standalone --node-name=%s --health-probe-bind-address=127.0.0.1:9117
+ExecStart="%s" --standalone --node-name="%s" --health-probe-bind-address=127.0.0.1:9117
 %sRestart=always
 RestartSec=5s
 # sd-watchdog self-watchdog: the agent sd_notifies READY=1 + WATCHDOG=1

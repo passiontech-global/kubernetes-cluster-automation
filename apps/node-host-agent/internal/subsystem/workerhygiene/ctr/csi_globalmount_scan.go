@@ -305,7 +305,7 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 		// D-state process holding mm->mmap_lock cannot deadlock the cycle.
 		liveSt, liveOK := c.d.Proc.Stat(pid)
 		if !liveOK || len(liveSt.Fields) == 0 {
-			if procFileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
+			if procfs.FileReadNonENOENT(c.d.Proc.File(pid, "stat")) {
 				inconclusive = true
 			}
 			continue

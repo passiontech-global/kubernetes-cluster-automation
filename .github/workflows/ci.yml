@@ -23,7 +23,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Resolve which ko builds, docker images, and govulncheck module scans
+  # a PR diff affects once in a lightweight Go-only job (no full mise
+  # toolchain, no .moon/cache restore/save).
+  detect:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      docker_matrix: ${{ steps.detect.outputs.docker_matrix }}
+      ko_nac: ${{ steps.detect.outputs.ko_nac }}
+      ko_wd: ${{ steps.detect.outputs.ko_wd }}
+      govulncheck_modules: ${{ steps.detect.outputs.govulncheck_modules }}
+    env:
+      # committed go.work is for local dev; CI resolves deps per-module
+      GOWORK: off
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Go (mise)
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          install_args: go
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Detect affected targets
+        id: detect
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          result=$(git diff --name-only FETCH_HEAD...HEAD \
+            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode json))
+          docker_matrix=$(jq -c '.docker_matrix' <<< "$result")
+          ko_nac=$(jq -r '.ko | index("node-automation-controller") != null' <<< "$result")
+          ko_wd=$(jq -r '.ko | index("webhook-dispatcher") != null' <<< "$result")
+          govulncheck_modules=$(jq -c '.govulncheck' <<< "$result")
+          echo "docker_matrix=$docker_matrix" >> "$GITHUB_OUTPUT"
+          echo "ko_nac=$ko_nac" >> "$GITHUB_OUTPUT"
+          echo "ko_wd=$ko_wd" >> "$GITHUB_OUTPUT"
+          echo "govulncheck_modules=$govulncheck_modules" >> "$GITHUB_OUTPUT"
+          echo "detected: $result"
+
   checks:
+    needs: detect
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     env:
@@ -43,28 +91,16 @@ jobs:
           check-go-work: "true"
 
       - name: Run affected tasks
-        run: moon ci :format :vet :lint :lint-dockerfile :test :build
+        run: moon ci :format :vet :lint :lint-dockerfile :test :test-repo-guards :build
 
-      - name: Detect affected ko apps
-        id: ko-detect
-        env:
-          BASE_REF: ${{ github.base_ref }}
+      - name: Check shell scripts
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "$BASE_REF"
-          (cd libs/hostkit && go build -o "$RUNNER_TEMP/cidetect" ./releaseglob/cmd/cidetect)
-          git diff --name-only FETCH_HEAD...HEAD > "$RUNNER_TEMP/changed-files.txt"
-          ko_apps=$("$RUNNER_TEMP/cidetect" -root . -mode ko < "$RUNNER_TEMP/changed-files.txt")
-          nac=false
-          wd=false
-          if grep -qx 'node-automation-controller' <<< "$ko_apps"; then
-            nac=true
+          bash -n scripts/*.sh
+          sh -n scripts/gen-golangci.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh
           fi
-          if grep -qx 'webhook-dispatcher' <<< "$ko_apps"; then
-            wd=true
-          fi
-          echo "nac=$nac" >> "$GITHUB_OUTPUT"
-          echo "wd=$wd" >> "$GITHUB_OUTPUT"
 
       # Verify the ko image builds the release pipeline performs —
       # `moon run <app>:image` runs the same `ko build` flags below.
@@ -74,7 +110,7 @@ jobs:
       # registry-free; working-directory picks up each app's
       # .ko.yaml. node-host-agent ships via Dockerfile, not ko.
       - name: Verify ko build (node-automation-controller)
-        if: steps.ko-detect.outputs.nac == 'true'
+        if: needs.detect.outputs.ko_nac == 'true'
         working-directory: apps/node-automation-controller
         env:
           KO_DOCKER_REPO: ko.local
@@ -83,7 +119,7 @@ jobs:
         run: ko build --bare --sbom=none --push=false ./cmd/...
 
       - name: Verify ko build (webhook-dispatcher)
-        if: steps.ko-detect.outputs.wd == 'true'
+        if: needs.detect.outputs.ko_wd == 'true'
         working-directory: apps/webhook-dispatcher
         env:
           KO_DOCKER_REPO: ko.local
@@ -91,14 +127,12 @@ jobs:
         run: ko build --bare --sbom=none --push=false ./cmd/...
 
       - name: Run govulncheck
+        if: needs.detect.outputs.govulncheck_modules != '[]'
+        env:
+          MODULES_JSON: ${{ needs.detect.outputs.govulncheck_modules }}
         run: |
           set -euo pipefail
-          affected=$("$RUNNER_TEMP/cidetect" -root . -mode govulncheck < "$RUNNER_TEMP/changed-files.txt")
-          if [ -z "$affected" ]; then
-            echo "No affected Go modules changed; skipping govulncheck."
-            exit 0
-          fi
-          mapfile -t modules <<< "$affected"
+          mapfile -t modules < <(jq -r '.[]' <<< "$MODULES_JSON")
           for m in "${modules[@]}"; do
             echo "::group::govulncheck $m"
             (cd "$m" && govulncheck ./...)
@@ -134,12 +168,21 @@ jobs:
       - name: Lint and vet main
         run: moon run :format :vet :lint :lint-dockerfile :build
 
+      - name: Check shell scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          sh -n scripts/gen-golangci.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh
+          fi
+
       # Release workflows skip **/*.md, libs/hostkit/envdoc/**,
       # .golangci.yml, and ci.yml; running :test across all projects
       # here (with .moon/cache hits on unchanged modules) ensures leaf
       # libs and app envdoc/releaseglob tests still run on main pushes.
       - name: Test all modules
-        run: moon run :test
+        run: moon run :test :test-repo-guards
 
       - name: Run govulncheck
         run: |
@@ -152,44 +195,8 @@ jobs:
 
       - name: Prune moon cache
         uses: ./.github/actions/prune-moon-cache
-
-  # Resolve which app images a PR actually touches BEFORE the
-  # docker-build matrix is evaluated (strategy.matrix cannot read a
-  # same-job step output). apps/<app>/** maps to that app; libs/
-  # changes map dynamically to the apps whose GOWORK=off `go list -deps
-  # ./cmd/...` graph consumes them. An empty result makes docker-build's
-  # matrix empty and the job skips.
-  docker-detect:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.detect.outputs.matrix }}
-    env:
-      # committed go.work is for local dev; CI resolves deps per-module
-      GOWORK: off
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Set up workspace and caches
-        uses: ./.github/actions/setup-workspace
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Detect affected apps
-        id: detect
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin "$BASE_REF"
-          matrix=$(git diff --name-only FETCH_HEAD...HEAD \
-            | (cd libs/hostkit && go run ./releaseglob/cmd/cidetect -root ../.. -mode docker))
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "affected apps: $matrix"
+          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
   # Build every app image WITHOUT pushing. The release workflows only
   # fire on app-path changes, so nothing else exercises the Dockerfiles
@@ -200,14 +207,14 @@ jobs:
   # coverage comes from the release builds themselves. GHA registry
   # cache keeps a cold Dockerfile from rebuilding every Go layer on
   # each PR, scoped per app so matrix legs never poison each other.
-  # docker-detect narrows the matrix to apps the PR actually touches.
+  # detect narrows the matrix to apps the PR actually touches.
   docker-build:
-    needs: docker-detect
-    if: github.event_name == 'pull_request' && needs.docker-detect.outputs.matrix != '{"app":[]}'
+    needs: detect
+    if: github.event_name == 'pull_request' && needs.detect.outputs.docker_matrix != '{"app":[]}'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.docker-detect.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.detect.outputs.docker_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -28,7 +28,11 @@ type inotifyRUIDEntry struct {
 }
 
 func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLimit int64, forceDirect bool) (inotifyScan, bool, bool) {
-	pids, pidsOK := c.d.CyclePIDs(e)
+	return scanInotifyWithDeps(c.d, e, instLimit, watchLimit, forceDirect)
+}
+
+func scanInotifyWithDeps(d *wdeps.Deps, e *wdeps.CycleEnv, instLimit, watchLimit int64, forceDirect bool) (inotifyScan, bool, bool) {
+	pids, pidsOK := d.CyclePIDs(e)
 	if !pidsOK {
 		return inotifyScan{}, false, false
 	}
@@ -37,10 +41,10 @@ func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLi
 	usedCache := false
 	if !forceDirect {
 		var nowFn func() time.Time
-		if c.d.Cfg.Seams.Host.Clock != nil {
-			nowFn = c.d.Cfg.Seams.Host.Clock.Now
+		if d.Cfg.Seams.Host.Clock != nil {
+			nowFn = d.Cfg.Seams.Host.Clock.Now
 		}
-		snap = procfs.SharedFDCache(c.d.Cfg.ProcRoot, nowFn).Snapshot(inotifyFDTTL)
+		snap = procfs.SharedFDCache(d.Cfg.ProcRoot, nowFn).Snapshot(inotifyFDTTL)
 		if snap != nil && snap.ProcOK && !snap.Partial {
 			usedCache = true
 		}
@@ -52,7 +56,7 @@ func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLi
 		// partial (e.g. an unrelated PID outside e.PidsOnce caused Partial),
 		// or when /proc was unreadable.
 		usedCache = false
-		snap = c.d.Proc.ScanFDs(pids)
+		snap = d.Proc.ScanFDs(pids)
 		if snap == nil || !snap.ProcOK || snap.Partial {
 			return inotifyScan{}, false, false
 		}
@@ -92,13 +96,13 @@ func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLi
 		watches := entry.Watches
 		meta, seenMeta := metaByPID[entry.PID]
 		if !seenMeta {
-			ruid, _ := procRealUID(c.d, entry.PID) // -1 bucket on unreadable
-			podUID, hasPodUID := wdeps.PodUIDForPID(c.d, entry.PID)
+			ruid, _ := procRealUID(d, entry.PID) // -1 bucket on unreadable
+			podUID, hasPodUID := wdeps.PodUIDForPID(d, entry.PID)
 			meta = pidMeta{ruid: ruid, podUID: podUID, hasPodUID: hasPodUID}
 			metaByPID[entry.PID] = meta
 		}
-		if c.d.Cfg.Seams.Host.InotifyFDIno != nil {
-			if ino, ok := c.d.Cfg.Seams.Host.InotifyFDIno(entry.PID, strconv.Itoa(entry.FD)); ok {
+		if d.Cfg.Seams.Host.InotifyFDIno != nil {
+			if ino, ok := d.Cfg.Seams.Host.InotifyFDIno(entry.PID, strconv.Itoa(entry.FD)); ok {
 				key := "ino:" + strconv.FormatUint(ino, 10)
 				if seenExplicitOFD[key] {
 					continue
@@ -135,13 +139,13 @@ func (c *InotifyPressureCheck) scanInotify(e *wdeps.CycleEnv, instLimit, watchLi
 		}
 	}
 
-	sameOFD := c.d.Cfg.Seams.Host.InotifySameOFDFn
-	cmpOFD := c.d.Cfg.Seams.Host.InotifyCmpOFDFn
-	if (sameOFD == nil && cmpOFD == nil) || c.d.Cfg.Seams.Host.InotifyFDIno != nil {
+	sameOFD := d.Cfg.Seams.Host.InotifySameOFDFn
+	cmpOFD := d.Cfg.Seams.Host.InotifyCmpOFDFn
+	if (sameOFD == nil && cmpOFD == nil) || d.Cfg.Seams.Host.InotifyFDIno != nil {
 		return scan, usedCache, true
 	}
-	useLegacySameOFD := (!c.d.Cfg.Seams.Host.IsDefaultInotifySameOFD() &&
-		c.d.Cfg.Seams.Host.IsDefaultInotifyCmpOFD()) || cmpOFD == nil
+	useLegacySameOFD := (!d.Cfg.Seams.Host.IsDefaultInotifySameOFD() &&
+		d.Cfg.Seams.Host.IsDefaultInotifyCmpOFD()) || cmpOFD == nil
 	// Refine only RUIDs near or past the clear threshold using unix.Kcmp(KCMP_FILE).
 	for ruid, entries := range rawEntriesByRUID {
 		tot := scan.byRUID[ruid]
@@ -456,7 +460,7 @@ func (c *InotifyPressureCheck) maybeEvictRunaway(ctx context.Context,
 	}
 	// L1↔L3 hold BEFORE the cooldown spend so a drain doesn't burn
 	// last-inotify-evict.
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(
 			"cleanup: inotify-pressure-hygiene evict held - cluster maintenance in progress")
 		return

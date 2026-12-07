@@ -5,8 +5,86 @@ package fileconf
 
 import (
 	"bytes"
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
+
+var (
+	hostsEditLocksMu sync.Mutex
+	hostsEditLocks   = map[string]*sync.Mutex{}
+)
+
+func resolveHostsPath(path string) string {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(clean))
+	}
+	return clean
+}
+
+func hostsMutexFor(resolvedPath string) *sync.Mutex {
+	hostsEditLocksMu.Lock()
+	defer hostsEditLocksMu.Unlock()
+	mu, ok := hostsEditLocks[resolvedPath]
+	if !ok {
+		mu = &sync.Mutex{}
+		hostsEditLocks[resolvedPath] = mu
+	}
+	return mu
+}
+
+// EditHostsLocked serializes read-modify-write updates to a hosts file
+// across both concurrent goroutines in this process (per-path mutex) and
+// external processes such as one-shot host-converge runs (advisory flock on
+// a sibling lock file, or directly on the target file with fstat==stat
+// verification when the parent directory is read-only or bind-mounted). fn
+// receives the current file bytes and whether the file existed; when changed
+// is true and err is nil, next is written atomically.
+func EditHostsLocked(ctx context.Context, path string, fn func(cur []byte, exists bool) (next []byte, changed bool, err error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	resolved := resolveHostsPath(path)
+	mu := hostsMutexFor(resolved)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(filepath.Dir(resolved), "."+filepath.Base(resolved)+".lock")
+	unlock, err := acquireHostsFlock(ctx, resolved, lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	cur, rerr := os.ReadFile(resolved)
+	exists := true
+	if rerr != nil {
+		if !os.IsNotExist(rerr) {
+			return rerr
+		}
+		exists = false
+		cur = nil
+	}
+	next, changed, err := fn(cur, exists)
+	if err != nil || !changed {
+		return err
+	}
+	return fsx.WriteFileAtomicBytes(resolved, next)
+}
 
 // BlockSpec identifies a managed block in /etc/hosts by its exact
 // trimmed BEGIN and END marker lines.

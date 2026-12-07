@@ -154,6 +154,9 @@ func stageTargetsEgress(t *Topology, c *deriveCtx) {
 			}
 		}
 		for _, r := range t.RelayMap[nm] {
+			if r.IP == "" {
+				continue
+			}
 			siteOK := r.Sites == nil || slices.Contains(r.Sites, c.site)
 			if nsite != c.site && siteOK && r.Mode != "fallback" {
 				targets = append(targets, r.IP)

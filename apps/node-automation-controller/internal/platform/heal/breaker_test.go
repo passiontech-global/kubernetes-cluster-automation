@@ -223,3 +223,24 @@ func TestTargetBreakerHydrateDeletesExpiredExistingEntry(t *testing.T) {
 		t.Fatal("expected expired existing target entry deleted during Hydrate")
 	}
 }
+
+func TestTargetBreakerSnapshotFiresForgetHookOnExpiry(t *testing.T) {
+	t.Parallel()
+
+	b := NewTargetBreaker(1, time.Hour)
+	var forgotten []string
+	b.SetForgetHook(func(mod, tgt string) {
+		forgotten = append(forgotten, mod+"/"+tgt)
+	})
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	if ok, _ := b.TryAcquireTarget("m", "n1", t0); !ok {
+		t.Fatal("grant denied")
+	}
+	entries := b.Snapshot(t0.Add(2 * time.Hour))
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 active entries after expiry, got %+v", entries)
+	}
+	if len(forgotten) != 1 || forgotten[0] != "m/n1" {
+		t.Fatalf("forgotten = %v, want [m/n1]", forgotten)
+	}
+}

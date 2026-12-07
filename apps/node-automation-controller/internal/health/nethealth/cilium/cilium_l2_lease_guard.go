@@ -31,7 +31,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -45,26 +44,25 @@ import (
 type ciliumL2LeaseGuardCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops being
-	// reported gets DeleteLabelValues'd rather than leaking a stale
-	// 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
 	// agentNotReadyStreak counts consecutive sweep cycles each node's
 	// cilium-agent pod read not-Ready; the cilium_agent_not_ready
 	// reason fires at >= 2 — one not-Ready sweep is an agent restart
 	// blip, two in a row is the agent down. A Ready sweep resets the
 	// streak (not-consecutive cycles are restarts, not an outage), so
-	// a later flap re-arms it. The shared state.StreakLedger shape:
-	// Hit on a not-Ready sweep, Reset on a Ready sweep, Prune against
-	// the live node census.
+	// a later flap re-arms it.
 	agentNotReadyStreak state.StreakLedger
 }
 
-// NewCiliumL2LeaseGuardCheck builds the cilium-l2-lease-guard check — the gauge
-// ledger and the streak ledger are zero-value ready; heal cooldowns
-// ride the shared Deps.Heals set.
+// NewCiliumL2LeaseGuardCheck builds the cilium-l2-lease-guard check backed by
+// probefw.NewManagedCheck; heal cooldowns ride Deps.Heals.
 func NewCiliumL2LeaseGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ciliumL2LeaseGuardCheck{Deps: d}
+	c := &ciliumL2LeaseGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCiliumL2LeaseGuard,
+		Gauge:     ciliumL2StaleLeaseGauge,
+		WhyPrefix: "cilium L2 announce leases with stale holders: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -121,23 +119,20 @@ func init() {
 // Leases, scores each holder against the node census + the
 // cilium-agent readiness streak, flags every stale reason on the
 // gauge, then deletes each stale Lease under the shared heal gate.
-func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *ciliumL2LeaseGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
 	// The memoized cluster-wide lease census filtered to kube-system
 	// replaces the dedicated LIST — one paged read per sweep shared
 	// with every other lease consumer.
 	allLeases, err := p.AllLeases(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&p.emitted, "lease list forbidden (403)")
-		} else {
-			rep.CarryAsInfra(&p.emitted, "lease list error", fmt.Errorf("list leases: %w", err))
+			return sc.CarryFinish("lease list forbidden (403)")
 		}
-		return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
-			"cilium L2 announce leases with stale holders: ", ", ")
+		return sc.CarryInfraFinish("lease list error", fmt.Errorf("list leases: %w", err))
 	}
 	var leases []coordinationv1.Lease
 	for i := range allLeases {
@@ -148,12 +143,9 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&p.emitted, "node list forbidden (403)")
-		} else {
-			rep.CarryAsInfra(&p.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
+			return sc.CarryFinish("node list forbidden (403)")
 		}
-		return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
-			"cilium L2 announce leases with stale holders: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 	byName := map[string]*corev1.Node{}
 	for i := range nodes {
@@ -175,7 +167,7 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		for _, reason := range reasons {
 			key := lease.Name + "/" + holder + "/" + reason
-			rep.Emit(ciliumL2StaleLeaseGauge, key,
+			sc.Emit(key,
 				[]string{lease.Name, holder, reason},
 				fmt.Sprintf("%s holder=%s (%s)", lease.Name, holder, reason))
 		}
@@ -186,8 +178,7 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	if leasesDirty {
 		p.InvalidateLeases(ctx) // lease gone — drop the census + index
 	}
-	return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
-		"cilium L2 announce leases with stale holders: ", ", ")
+	return sc.Finish()
 }
 
 // ciliumL2StaleHolderReasons is the stale-holder predicate matrix:
@@ -272,20 +263,10 @@ func (p *ciliumL2LeaseGuardCheck) ciliumAgentStreak(
 	nodeHasAgent := map[string]bool{}
 	for i := range pods {
 		pod := &pods[i]
-		if pod.Namespace != "kube-system" ||
-			pod.Spec.NodeName == "" || !onNode[pod.Spec.NodeName] {
+		if pod.Spec.NodeName == "" || !onNode[pod.Spec.NodeName] {
 			continue
 		}
-		// The agent pod is the DaemonSet pod — `k8s-app=cilium`
-		// (upstream helm) or a `cilium-*` name on installs that drop
-		// the label. `cilium-operator-*` shares the name prefix but
-		// is a DIFFERENT workload: its not-Ready window during an
-		// operator restart/upgrade must not poison the per-node
-		// agent streak into deleting a healthy holder's lease.
-		agent := pod.Labels["k8s-app"] == "cilium" ||
-			(strings.HasPrefix(pod.Name, "cilium-") &&
-				!strings.HasPrefix(pod.Name, "cilium-operator-"))
-		if !agent || pod.DeletionTimestamp != nil {
+		if !isCiliumAgentPod(pod) || pod.DeletionTimestamp != nil {
 			continue
 		}
 		nodeHasAgent[pod.Spec.NodeName] = true

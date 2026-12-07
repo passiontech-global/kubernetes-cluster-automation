@@ -234,6 +234,7 @@ func (r *Runner) initGroups() {
 			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
 			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
 			{Name: "xfs-fragmentation", Run: r.updateXFSFragmentation},
+			{Name: "hung-tasks", Run: r.updateHungTasks},
 		},
 	}}
 }
@@ -246,9 +247,13 @@ func (r *Runner) Refresh(ctx context.Context) {
 	}
 	r.statTickValid = false
 	r.statTickCached = true
+	r.meminfoTickValid = false
+	r.meminfoTickCached = true
 	defer func() {
 		r.statTickCached = false
 		r.statTickValid = false
+		r.meminfoTickCached = false
+		r.meminfoTickValid = false
 	}()
 	wd, sigOn := subframe.SignalGate(r.deps.Watchdog, r.deps.WatchdogSrc)
 	r.deps.Watchdog = wd

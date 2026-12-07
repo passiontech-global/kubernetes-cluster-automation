@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -397,5 +398,23 @@ func TestPKISha256StatCacheReusesAndInvalidates(t *testing.T) {
 	if _, ok := metricValue(t, c, "node_k0s_front_proxy_ca_fingerprint_hash",
 		map[string]string{"node": "node-a", "sha256": saPubHashOf(caNext)}); !ok {
 		t.Fatal("expected updated front-proxy-ca.crt fingerprint after stat invalidation")
+	}
+}
+
+func TestPKIHashHelpConstantsMatchDomainsAndTextfile(t *testing.T) {
+	if SAPubHashHelp == "" || FrontProxyCAHashHelp == "" {
+		t.Fatal("exported PKI HELP constants must be non-empty")
+	}
+	if got := descMetaTable[descSAPubHash].help; got != SAPubHashHelp {
+		t.Fatalf("descMetaTable[descSAPubHash].help = %q, want %q", got, SAPubHashHelp)
+	}
+	if got := descMetaTable[descFrontProxyCAHash].help; got != FrontProxyCAHashHelp {
+		t.Fatalf("descMetaTable[descFrontProxyCAHash].help = %q, want %q", got, FrontProxyCAHashHelp)
+	}
+	if !strings.Contains(descSAPubHash.String(), SAPubHashHelp) {
+		t.Fatalf("descSAPubHash = %q missing SAPubHashHelp", descSAPubHash.String())
+	}
+	if !strings.Contains(descFrontProxyCAHash.String(), FrontProxyCAHashHelp) {
+		t.Fatalf("descFrontProxyCAHash = %q missing FrontProxyCAHashHelp", descFrontProxyCAHash.String())
 	}
 }

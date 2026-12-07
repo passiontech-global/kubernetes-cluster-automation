@@ -5,10 +5,8 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +35,9 @@ func (b *Bridge) ServeMux() *http.ServeMux {
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if b.workerAlive.Load() && b.cfg.HolmesURL != "" && b.cfg.TelegramBotToken != "" {
+		if b.workerAlive.Load() && isValidHTTPURL(b.cfg.HolmesURL) &&
+			(b.cfg.TelegramAPIBase == "" || isValidHTTPURL(b.cfg.TelegramAPIBase)) &&
+			b.cfg.TelegramBotToken != "" {
 			_, _ = w.Write([]byte("ready\n"))
 			return
 		}
@@ -98,27 +98,6 @@ func isBearerAuthorizedFor(r *http.Request, expected string) bool {
 	return subtle.ConstantTimeCompare(gotSum[:], expSum[:]) == 1
 }
 
-func parseWebhookSignatureHeader(hdr string) ([sha256.Size]byte, bool) {
-	var sig [sha256.Size]byte
-	rawHex, ok := strings.CutPrefix(strings.TrimSpace(hdr), "sha256=")
-	if !ok || len(rawHex) != sha256.Size*2 {
-		return sig, false
-	}
-	n, err := hex.Decode(sig[:], []byte(rawHex))
-	return sig, err == nil && n == sha256.Size
-}
-
-func verifyWebhookHMAC(secret string, body []byte, expectedSig [sha256.Size]byte) bool {
-	if secret == "" {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
-	var digest [sha256.Size]byte
-	mac.Sum(digest[:0])
-	return hmac.Equal(expectedSig[:], digest[:])
-}
-
 func (b *Bridge) rejectUnauthorized(w http.ResponseWriter, source string) {
 	b.incWebhook(source, "unauthorized")
 	w.Header().Set("WWW-Authenticate", "Bearer")
@@ -129,12 +108,13 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	authSecret := b.authTokenForSource(source)
 	authEnabled := authSecret != ""
 	bearerOK := false
-	var expectedSig [sha256.Size]byte
+	sigHeader := ""
 	hasSig := false
 	if authEnabled {
 		bearerOK = isBearerAuthorizedFor(r, authSecret)
 		if !bearerOK {
-			expectedSig, hasSig = parseWebhookSignatureHeader(r.Header.Get("X-Webhook-Signature-256"))
+			sigHeader = r.Header.Get("X-Webhook-Signature-256")
+			hasSig = httpx.HasHMACSHA256HeaderFormat(sigHeader)
 			if !hasSig {
 				b.rejectUnauthorized(w, source)
 				return
@@ -156,7 +136,7 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 		return
 	}
 	if authEnabled && !bearerOK {
-		if !hasSig || !verifyWebhookHMAC(authSecret, raw, expectedSig) {
+		if !hasSig || !httpx.VerifyHMACSHA256Header([]byte(authSecret), raw, sigHeader) {
 			b.rejectUnauthorized(w, source)
 			return
 		}
@@ -199,11 +179,14 @@ func (b *Bridge) handleWebhook(w http.ResponseWriter, r *http.Request, source st
 	select {
 	case b.queue <- job:
 		if immediateCrit != nil {
-			b.sendSelfHealCriticalAlertAsync(*immediateCrit)
+			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
 		}
 		b.incWebhook(source, "queued")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"queued"}`+"\n")
 	default:
+		if immediateCrit != nil {
+			b.maybeSendSelfHealCriticalAlertAsync(*immediateCrit)
+		}
 		b.rollbackDedup(reservedKeys, reservedAt)
 		b.incWebhook(source, "dropped_queue_full")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"dropped_queue_full"}`+"\n")
@@ -225,13 +208,13 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 	if !ok {
 		return Job{}, nil, time.Time{}, false
 	}
-	kept := FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity)
+	kept := sortAlertsBySeverityDesc(FilterAlertmanagerPayload(payload, b.cfg.IgnoredAlertnames, b.cfg.MinSeverity))
 	if len(kept) == 0 {
 		b.incWebhook("alertmanager", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
 		return Job{}, nil, time.Time{}, false
 	}
-	fresh, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept)
+	fresh, omitted, reservedKeys, reservedAt := b.reserveAlertmanagerAlerts(kept, maxAlertmanagerBatchAlerts)
 	if len(fresh) == 0 {
 		b.incWebhook("alertmanager", "deduplicated")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"deduplicated"}`+"\n")
@@ -250,9 +233,9 @@ func (b *Bridge) prepareAlertmanagerJob(w http.ResponseWriter, raw []byte) (Job,
 	return Job{
 		Source:          "alertmanager",
 		Title:           RedactSensitiveText("Alert: " + strings.Join(names, ", ")),
-		Prompt:          BuildAlertmanagerPrompt(fresh, b.cfg.ClusterName),
+		Prompt:          buildAlertmanagerPromptWithOmitted(fresh, b.cfg.ClusterName, omitted),
 		Severity:        highestAlertSeverity(fresh),
-		FallbackSummary: BuildAlertmanagerFallbackSummary(fresh),
+		FallbackSummary: buildAlertmanagerFallbackSummaryWithOmitted(fresh, omitted),
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, true
@@ -300,6 +283,11 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		writeJSONStatus(w, http.StatusBadRequest, fmt.Sprintf(`{"error":%q}`+"\n", err.Error()))
 		return Job{}, nil, time.Time{}, nil, false
 	}
+	// Clamp and redact optional forensic snippets immediately upon ingest so
+	// unredacted secrets are never retained in queued jobs or fast-path alerts.
+	if sh.Forensics != nil {
+		sh.Forensics = sanitizeSelfHealForensics(sh.Forensics)
+	}
 	if !FilterSelfHealPayload(sh, b.cfg.MinSeverity) {
 		b.incWebhook("selfheal", "filtered")
 		writeJSONStatus(w, http.StatusAccepted, `{"status":"filtered"}`+"\n")
@@ -327,6 +315,15 @@ func (b *Bridge) prepareSelfHealJob(w http.ResponseWriter, raw []byte) (Job, []s
 		DedupKeys:       reservedKeys,
 		ReservedAt:      reservedAt,
 	}, reservedKeys, reservedAt, immediateCrit, true
+}
+
+func (b *Bridge) maybeSendSelfHealCriticalAlertAsync(p SelfHealPayload) {
+	if b.cfg.DedupTTL > 0 {
+		if ok, _ := b.fastPathDedup.reserveOne(SelfHealDedupKey(p), b.now()); !ok {
+			return
+		}
+	}
+	b.sendSelfHealCriticalAlertAsync(p)
 }
 
 func (b *Bridge) sendSelfHealCriticalAlertAsync(p SelfHealPayload) {
@@ -508,8 +505,19 @@ func Run(ctx context.Context, cfg Config) error {
 	return runWithHandlerWrapper(ctx, cfg, nil)
 }
 
+func isValidHTTPURL(raw string) bool {
+	_, err := httpx.ValidateHTTPURL(raw)
+	return err == nil
+}
+
 func runWithHandlerWrapper(ctx context.Context, cfg Config, wrapWebhook func(http.Handler) http.Handler) error {
 	log := logx.For("holmesgpt-bridge")
+	if strings.TrimSpace(cfg.HolmesURL) != "" && !isValidHTTPURL(cfg.HolmesURL) {
+		return errors.New("holmesgpt-bridge invalid HOLMES_URL: http/https scheme and host required")
+	}
+	if strings.TrimSpace(cfg.TelegramAPIBase) != "" && !isValidHTTPURL(cfg.TelegramAPIBase) {
+		return errors.New("holmesgpt-bridge invalid TELEGRAM_API_BASE: http/https scheme and host required")
+	}
 	if strings.TrimSpace(cfg.WebhookAuthToken) == "" {
 		if strings.TrimSpace(cfg.SelfHealWebhookAuthToken) == "" {
 			log.Warn("WEBHOOK_AUTH_TOKEN is unset; /webhook/* endpoints are unauthenticated")

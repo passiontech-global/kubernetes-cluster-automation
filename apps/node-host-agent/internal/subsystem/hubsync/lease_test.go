@@ -102,8 +102,12 @@ func TestLeaseOtherHolderFresh(t *testing.T) {
 		t.Fatal("held flag must stay false")
 	}
 
-	// Expiry → takeover with transitions bump.
-	*clock = now.Add(61 * time.Second)
+	// Expiry → takeover with transitions bump (monotonic local dur from first sight).
+	*clock = now.Add(59 * time.Second)
+	if s.renewLease(ctx) {
+		t.Fatal("foreign lease observed at +30s must not expire before +60s of observation")
+	}
+	*clock = now.Add(2 * time.Second)
 	if !s.renewLease(ctx) {
 		t.Fatal("expired foreign lease must be taken over")
 	}
@@ -282,8 +286,15 @@ func TestLeaseRenewTransportErrors(t *testing.T) {
 			func(k8stesting.Action) (bool, runtime.Object, error) {
 				return true, nil, errors.New("resourceVersion conflict")
 			})
-		held, _, err := leaseWith(cs, func() time.Time { return now },
-			time.Minute).renew(context.Background())
+		clk := now
+		l := leaseWith(cs, func() time.Time { return clk }, time.Minute)
+		// First observation starts local monotonic dur window (H-15).
+		held, _, err := l.renew(context.Background())
+		if held || err != nil {
+			t.Fatalf("first sight: held=%v err=%v", held, err)
+		}
+		clk = now.Add(61 * time.Second)
+		held, _, err = l.renew(context.Background())
 		if held || err == nil || !strings.Contains(err.Error(), "acquire lease") {
 			t.Fatalf("held=%v err=%v", held, err)
 		}
@@ -323,7 +334,13 @@ func TestLeaseTakeoverBumpsTransitions(t *testing.T) {
 	seedLease(t, cs, "pod-b", now, 2*time.Minute, &dur, &trans)
 	l := leaseWith(cs, func() time.Time { return *clock }, time.Minute)
 
+	// First observation grants full local dur from now (H-15).
 	held, _, err := l.renew(context.Background())
+	if err != nil || held {
+		t.Fatalf("first sight err=%v held=%v", err, held)
+	}
+	*clock = now.Add(61 * time.Second)
+	held, _, err = l.renew(context.Background())
 	if err != nil || !held {
 		t.Fatalf("renew err=%v held=%v", err, held)
 	}
@@ -465,6 +482,28 @@ func TestLeasePeerClockSkew(t *testing.T) {
 		*clock = clock.Add(61 * time.Second)
 		if !s.renewLease(ctx) {
 			t.Fatal("backward clock jump delayed takeover of dead peer")
+		}
+	})
+
+	t.Run("contender clock far ahead does not steal on first observation (H-15)", func(t *testing.T) {
+		now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+		clock := &now
+		cs := testutil.FakeKube()
+		dur := int32(60)
+		// Holder's RenewTime appears 10m in the past relative to contender's skewed wall clock.
+		seedLease(t, cs, "pod-b", now, 10*time.Minute, &dur, nil)
+		s := newTestSyncer(cs, func() time.Time { return *clock })
+
+		if s.renewLease(ctx) {
+			t.Fatal("contender with +10m wall-clock skew stole lease on first observation")
+		}
+		*clock = now.Add(59 * time.Second)
+		if s.renewLease(ctx) {
+			t.Fatal("stole lease before local dur elapsed")
+		}
+		*clock = now.Add(61 * time.Second)
+		if !s.renewLease(ctx) {
+			t.Fatal("expected takeover after local dur elapsed without renewal")
 		}
 	})
 }

@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +35,9 @@ const (
 )
 
 type kernelModulesState struct {
-	missingStreak int
+	missingStreak    int
+	baselineCaptured bool
+	baseline         map[string]bool
 }
 
 func (r *Runner) kernelRelease() (string, error) {
@@ -58,6 +62,7 @@ func (r *Runner) updateKernelModules() {
 	hostRoot := r.hostRoot()
 	r.checkKernelModulesDep(hostRoot)
 	r.checkRebootRequired(hostRoot)
+	r.checkLoadedKernelModules()
 }
 
 func (r *Runner) checkKernelModulesDep(hostRoot string) {
@@ -138,4 +143,77 @@ func (r *Runner) checkRebootRequired(hostRoot string) {
 			r.deps.Store.Exit(latchdefs.LatchNodeRebootRequired, nil)
 		}
 	}
+}
+
+func (r *Runner) checkLoadedKernelModules() {
+	procRoot := r.deps.ProcRoot
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	data, err := os.ReadFile(filepath.Join(procRoot, "modules"))
+	if err != nil {
+		r.touchHeldLatch(latchdefs.LatchUnexpectedKernelModule)
+		return
+	}
+	outOfTree := parseOutOfTreeModules(string(data))
+
+	var allowed map[string]bool
+	for _, m := range r.deps.KernelModuleAllowlist {
+		if name := strings.ReplaceAll(strings.TrimSpace(m), "-", "_"); name != "" {
+			if allowed == nil {
+				allowed = make(map[string]bool, len(r.deps.KernelModuleAllowlist))
+			}
+			allowed[name] = true
+		}
+	}
+	if allowed == nil {
+		if !r.kmods.baselineCaptured {
+			r.kmods.baseline = make(map[string]bool, len(outOfTree))
+			for name := range outOfTree {
+				r.kmods.baseline[name] = true
+			}
+			r.kmods.baselineCaptured = true
+			if r.deps.Store != nil {
+				r.deps.Store.Exit(latchdefs.LatchUnexpectedKernelModule, nil)
+			}
+			return
+		}
+		allowed = r.kmods.baseline
+	}
+
+	var unexpected []string
+	for name, taint := range outOfTree {
+		if !allowed[name] {
+			unexpected = append(unexpected, fmt.Sprintf("%s(%s)", name, taint))
+		}
+	}
+	if len(unexpected) == 0 {
+		if r.deps.Store != nil {
+			r.deps.Store.Exit(latchdefs.LatchUnexpectedKernelModule, nil)
+		}
+		return
+	}
+	sort.Strings(unexpected)
+	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchUnexpectedKernelModule
+	r.ensureStateLatch(r.statePath(latchName), latchName,
+		"unexpected out-of-tree modules: "+strings.Join(unexpected, ","))
+}
+
+func parseOutOfTreeModules(content string) map[string]string {
+	res := make(map[string]string)
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		last := fields[len(fields)-1]
+		if !strings.HasPrefix(last, "(") || !strings.HasSuffix(last, ")") {
+			continue
+		}
+		taints := last[1 : len(last)-1]
+		if strings.ContainsAny(taints, "OE") {
+			res[fields[0]] = taints
+		}
+	}
+	return res
 }

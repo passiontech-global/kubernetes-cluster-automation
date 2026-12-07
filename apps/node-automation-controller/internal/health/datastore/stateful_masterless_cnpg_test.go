@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -199,8 +200,8 @@ func TestStampTarget(t *testing.T) {
 	sts := shSTS("db", "pg", 1, map[string]string{"app": "pg"})
 	svc := cnpgMLMasterSvc("db", "pg-ro", "pg")
 	cs := fake.NewSimpleClientset(sts, svc)
-	chk := NewStatefulMasterlessCheck(probetest.NewDeps(cs, probetest.OpDyn()))
-	c := chk.(*statefulMasterlessCheck)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	c := &statefulMasterlessCheck{}
 
 	patchData := func() []byte {
 		data, err := kube.MergePatchAnnos(map[string]any{
@@ -213,7 +214,7 @@ func TestStampTarget(t *testing.T) {
 
 	// STS candidate → the returned object IS the StatefulSet and the
 	// closure patches StatefulSets.
-	obj, patch := c.stampTarget(masterSvc{
+	obj, patch := c.stampTarget(d, d.Now(), masterSvc{
 		ns: "db", svc: "pg-ro", sts: sts, svcObj: svc})
 	if obj.GetName() != "pg" {
 		t.Fatalf("sts stampTarget object = %q, want pg", obj.GetName())
@@ -232,7 +233,7 @@ func TestStampTarget(t *testing.T) {
 
 	// CNPG candidate → the returned object IS the Service and the
 	// closure patches Services (never a nonexistent StatefulSet).
-	obj, patch = c.stampTarget(masterSvc{
+	obj, patch = c.stampTarget(d, d.Now(), masterSvc{
 		ns: "db", svc: "pg-ro", svcObj: svc, cnpg: "pg"})
 	if obj.GetName() != "pg-ro" {
 		t.Fatalf("cnpg stampTarget object = %q, want pg-ro", obj.GetName())
@@ -272,10 +273,10 @@ func TestCNPGMasterlessZeroEndpoints(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod, svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	chk.stsZeroSince.Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
+	chk.FirstSeen().Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("masterless CNPG service must FAIL")
 	}
@@ -322,10 +323,10 @@ func TestCNPGMasterlessResolutionClearsStamp(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod, svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	chk.stsZeroSince.Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
+	chk.FirstSeen().Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
 
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("first sweep must FAIL — 0 ready endpoints")
 	}
 	// The master comes back — one Ready endpoint on the Service.
@@ -333,7 +334,7 @@ func TestCNPGMasterlessResolutionClearsStamp(t *testing.T) {
 		cnpgMLEndpointSlice("db", "pg-ro"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("resolved masterless service must pass: %+v", res)
 	}
 	gotSvc, err := cs.CoreV1().Services("db").
@@ -379,10 +380,10 @@ func TestCNPGMasterlessManagedByCloudNativePGBouncesOperator(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod, opPod, svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
-	chk.stsZeroSince.Observe("db/pg-rw/pg", base.Add(-12*time.Minute))
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
+	chk.FirstSeen().Observe("db/pg-rw/pg", base.Add(-12*time.Minute))
 
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("masterless CNPG service must FAIL")
 	}

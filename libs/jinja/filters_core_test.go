@@ -1037,3 +1037,34 @@ func TestBoolFilterAnsibleParity(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatPythonIntegerPrecisionAndZeroPad(t *testing.T) {
+	cases := []struct {
+		tpl  string
+		want string
+	}{
+		{`{{ '%.0d' | format(0) }}`, "0"},
+		{`{{ '%.d' | format(0) }}`, "0"},
+		{`{{ '%.0x' | format(0) }}`, "0"},
+		{`{{ '%.0X' | format(0) }}`, "0"},
+		{`{{ '%06.4d' | format(7) }}`, "000007"},
+		{`{{ '%06.4d' | format(-7) }}`, "-00007"},
+		{`{{ '%-06.4d' | format(-7) }}`, "-0007 "},
+		{`{{ '%6.4d' | format(-7) }}`, " -0007"},
+		{`{{ '%+06.4d' | format(7) }}`, "+00007"},
+		{`{{ '% 06.4d' | format(7) }}`, " 00007"},
+		{`{{ '%4.0d' | format(0) }}`, "   0"},
+		{`{{ '%04.0d' | format(0) }}`, "0000"},
+		{`{{ '%#x' | format(0) }}`, "0x0"},
+		{`{{ '%#.0x' | format(0) }}`, "0x0"},
+		{`{{ '%#06.4x' | format(7) }}`, "0x0007"},
+		{`{{ '%#08.4X' | format(0) }}`, "0X000000"},
+		{`{{ '%06.4X' | format(255) }}`, "0000FF"},
+	}
+	for _, tc := range cases {
+		got, err := renderBounded(t, tc.tpl, nil)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.tpl, got, err, tc.want)
+		}
+	}
+}

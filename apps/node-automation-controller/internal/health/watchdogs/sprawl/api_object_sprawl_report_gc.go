@@ -15,7 +15,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -36,7 +35,6 @@ type apiObjectSprawlReportGCCheck struct {
 	// being reported gets DeleteLabelValues'd rather than leaking a
 	// stale value (zero value usable; the serial sweep needs no
 	// lock).
-	emittedObjects state.GaugeLedger[string]
 	emittedOrphans state.GaugeLedger[string]
 	emittedHelm    state.GaugeLedger[string]
 	// emittedLargeObjects tracks the kine large-object series
@@ -92,7 +90,7 @@ type apiObjectSprawlReportGCCheck struct {
 // state is the emitted-gauge ledgers; deletes carry no cooldown
 // because the GC is idempotent (the object is simply gone next sweep).
 func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
-	return &apiObjectSprawlReportGCCheck{
+	c := &apiObjectSprawlReportGCCheck{
 		Deps: d,
 		kineCadence: probefw.HeavyCadence{
 			Cycles:     probefw.HeavyScanCycles,
@@ -108,6 +106,13 @@ func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
 		crdTotalBytesThreshold:  int64(envx.GetenvIntMin(EnvKineCRDTotalBytesThreshold, kineCRDTotalBytesDefault, 1)),
 		openAPIV3BytesThreshold: int64(envx.GetenvIntMin(EnvKineOpenAPIV3BytesThreshold, kineOpenAPIV3BytesDefault, 1)),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameAPIObjectSprawlReportGC,
+		Gauge:     apiObjectCountGauge,
+		WhyPrefix: "api object sprawl: ",
+		JoinSep:   ", ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -214,16 +219,17 @@ func init() {
 // sprawlMaxSuperseded per release. The check FAILs while any sprawl
 // evidence is live — orphans awaiting GC or releases above the keep
 // cap.
-func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
+func (p *apiObjectSprawlReportGCCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	// The report census needs dyn — a missing client is a wiring
 	// bug, not "no signal" (same posture as the scylla check).
 	if r := p.RequireDyn("api object sprawl gc"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := p.Now()
+	log := sc.Log
+	now := sc.Now
 
-	var objects, orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, historyRep, orphanScrapeRep probefw.SweepReport
+	objects := &sc.Report
+	var orphans, helmRep, kineRep, crdGroupRep, crdBudgetRep, historyRep, orphanScrapeRep probefw.SweepReport
 	orphanBudget := sprawlMaxOrphanDeletes
 	p.ownerSeen = map[string]bool{}
 	for _, rk := range sprawlReportKinds {
@@ -376,11 +382,11 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			ciTotal, sprawlCIMax))
 	}
 
-	if err := p.pruneHelmSecrets(ctx, log, &objects, &helmRep); err != nil {
+	if err := p.pruneHelmSecrets(ctx, log, objects, &helmRep); err != nil {
 		return probefw.Result{Infra: err}
 	}
 
-	if err := p.auditOrphanScrapeCRDs(ctx, log, now, &objects, &orphanScrapeRep); err != nil {
+	if err := p.auditOrphanScrapeCRDs(ctx, log, now, objects, &orphanScrapeRep); err != nil {
 		return probefw.Result{Infra: err}
 	}
 
@@ -391,7 +397,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		p.historyCadence.StaggerKey = CheckNameAPIObjectSprawlReportGC + "-history"
 	}
 	if due, _ := p.historyCadence.DueIn(ctx, now); due {
-		if err := p.gcWorkloadHistorySprawl(ctx, log, now, &objects, &historyRep); err != nil {
+		if err := p.gcWorkloadHistorySprawl(ctx, log, now, objects, &historyRep); err != nil {
 			return probefw.Result{Infra: err}
 		}
 		p.historyCadence.Record(now, probefw.Result{Pass: true})
@@ -426,7 +432,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if due, _ := p.kineCadence.DueIn(ctx, now); due {
 		before := len(objects.Findings())
-		if err := p.auditKineLargeObjects(ctx, &objects, &kineRep, &crdGroupRep, &crdBudgetRep); err != nil {
+		if err := p.auditKineLargeObjects(ctx, objects, &kineRep, &crdGroupRep, &crdBudgetRep); err != nil {
 			return probefw.Result{Infra: err}
 		}
 		p.kineLastFindings = append([]string(nil),
@@ -447,7 +453,6 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	objects.Close(&p.emittedObjects, apiObjectCountGauge.DeleteLabelValues)
 	orphans.Close(&p.emittedOrphans, ephemeralReportsOrphanedGauge.DeleteLabelValues)
 	helmRep.Close(&p.emittedHelm, helmSecretsExcessGauge.DeleteLabelValues)
 	kineRep.Close(&p.emittedLargeObjects, kineLargeObjectBytesGauge.DeleteLabelValues)
@@ -455,7 +460,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	crdBudgetRep.Close(&p.emittedCRDBudget, kineCRDBudgetAlertGauge.DeleteLabelValues)
 	historyRep.Close(&p.emittedHistorySprawl, apiObjectSprawlCountGauge.DeleteLabelValues)
 	orphanScrapeRep.Close(&p.emittedOrphanScrapes, orphanScrapeCRDCountGauge.DeleteLabelValues)
-	return objects.Verdict("api object sprawl: ", ", ")
+	return sc.Finish()
 }
 
 // reportOwnerGone reports whether the report's controller owner is a

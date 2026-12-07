@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,5 +74,8 @@ func TestDeadNodeSweeperBranchBEscalatesCritical(t *testing.T) {
 	defer mu.Unlock()
 	if len(evts) != 1 || evts[0].Severity != "critical" || evts[0].GuardrailReason != "unfenced_stateful_blocked" || evts[0].TargetName != "w1" {
 		t.Fatalf("expected critical unfenced_stateful_blocked escalation for w1, got %+v", evts)
+	}
+	if evts[0].Forensics == nil || !strings.Contains(evts[0].Forensics.Snippets["stateful_holders"], "claimed_pvcs=db/data-pg-0") {
+		t.Fatalf("expected stateful_holders Forensics bundle on unfenced_stateful_blocked escalation, got %+v", evts[0].Forensics)
 	}
 }

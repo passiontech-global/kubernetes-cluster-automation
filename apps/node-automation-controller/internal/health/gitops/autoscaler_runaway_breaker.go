@@ -34,10 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -90,17 +88,38 @@ type autoscalerRunawayBreakerCheck struct {
 
 	replicaHistory map[string]replicaHistoryEntry
 	pendingSeen    state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
 }
 
 // NewAutoscalerRunawayBreaker constructs the autoscaler-runaway-breaker check,
 // resolving NODE_AUTOMATION_AUTOSCALER_RUNAWAY_BREAK_ENABLED once at construction.
 func NewAutoscalerRunawayBreaker(d *probefw.Deps) probefw.Check {
-	return &autoscalerRunawayBreakerCheck{
+	c := &autoscalerRunawayBreakerCheck{
 		Deps:         d,
 		breakEnabled: envx.Gate("NODE_AUTOMATION_AUTOSCALER_RUNAWAY_BREAK_ENABLED", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAutoscalerRunawayBreaker,
+		Gauge:         autoscalerRunawayGauge,
+		WhyPrefix:     "autoscaler runaway detected: ",
+		EventCooldown: autoscalerEventCooldown,
+		EventMaxSweep: autoscalerMaxEventsPerSweep,
+		Run:           c.run,
+	})
+}
+
+func newAutoscalerRunawayBreakerForTest(d *probefw.Deps) (*autoscalerRunawayBreakerCheck, probefw.Check) {
+	c := &autoscalerRunawayBreakerCheck{
+		Deps:         d,
+		breakEnabled: envx.Gate("NODE_AUTOMATION_AUTOSCALER_RUNAWAY_BREAK_ENABLED", false),
+	}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameAutoscalerRunawayBreaker,
+		Gauge:         autoscalerRunawayGauge,
+		WhyPrefix:     "autoscaler runaway detected: ",
+		EventCooldown: autoscalerEventCooldown,
+		EventMaxSweep: autoscalerMaxEventsPerSweep,
+		Run:           c.run,
+	})
 }
 
 type autoscalerTargetRef struct {
@@ -125,40 +144,33 @@ type autoscalerRunawayFinding struct {
 	failingPods int
 }
 
-func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerEventCooldown, autoscalerMaxEventsPerSweep, cmp.Or(c.Name, CheckNameAutoscalerRunawayBreaker), now)
-
-	var rep probefw.SweepReport
+func (c *autoscalerRunawayBreakerCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 
 	deps, err := c.AllDeployments(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "deployment list error")
-		rep.InfraErr(fmt.Errorf("list deployments: %w", err))
-		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-			"autoscaler runaway detected: ", ", ")
+		sc.CarryLedger("deployment list error")
+		sc.Report.InfraErr(fmt.Errorf("list deployments: %w", err))
+		return sc.Finish()
 	}
 	stss, err := c.AllStatefulSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "statefulset list error")
-		rep.InfraErr(fmt.Errorf("list statefulsets: %w", err))
-		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-			"autoscaler runaway detected: ", ", ")
+		sc.CarryLedger("statefulset list error")
+		sc.Report.InfraErr(fmt.Errorf("list statefulsets: %w", err))
+		return sc.Finish()
 	}
 	rss, err := c.AllReplicaSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "replicaset list error")
-		rep.InfraErr(fmt.Errorf("list replicasets: %w", err))
-		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-			"autoscaler runaway detected: ", ", ")
+		sc.CarryLedger("replicaset list error")
+		sc.Report.InfraErr(fmt.Errorf("list replicasets: %w", err))
+		return sc.Finish()
 	}
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-			"autoscaler runaway detected: ", ", ")
+		sc.CarryLedger("pod list error")
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+		return sc.Finish()
 	}
 
 	depByKey := make(map[string]*appsv1.Deployment, len(deps))
@@ -176,15 +188,14 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 	depPods, stsPods := groupWorkloadPods(ctx, pods, rss)
 	pendingLive := map[string]bool{}
 
-	targets, hpas, sos, hpaFailed, kedaFailed := c.collectScalerTargets(ctx, log, &rep)
+	targets, hpas, sos, hpaFailed, kedaFailed := c.collectScalerTargets(ctx, log, &sc.Report)
 	// Restore first: auto-unpause any scaler we paused once pods recover.
 	c.maybeAutoUnpauseScalers(ctx, log, now, hpas, sos, depByKey, stsByKey, depPods, stsPods, pendingLive)
 
 	if len(targets) == 0 && (hpaFailed || kedaFailed) {
 		c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
-		rep.CarryLedger(&c.emitted, "autoscaler census error")
-		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-			"autoscaler runaway detected: ", ", ")
+		sc.CarryLedger("autoscaler census error")
+		return sc.Finish()
 	}
 
 	liveHistoryKeys := make(map[string]bool, len(targets))
@@ -274,7 +285,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 
 	for _, f := range findings {
 		tupleKey := f.ref.ns + "/" + f.ref.kind + "/" + f.ref.name + "/" + f.ref.scaler
-		rep.Emit(autoscalerRunawayGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{f.ref.ns, f.ref.kind, f.ref.name, f.ref.scaler},
 			fmt.Sprintf("%s/%s/%s(scaler=%s,desired=%d->%d,ready=%d/%d,failing=%d/%d)",
 				f.ref.ns, f.ref.kind, f.ref.name, f.ref.scaler,
@@ -282,21 +293,20 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 	}
 
 	if kedaFailed {
-		rep.CarryLedgerWhere(&c.emitted, "keda scaledobject list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("keda scaledobject list error", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[3] == "keda"
 		})
 	}
 	if hpaFailed {
-		rep.CarryLedgerWhere(&c.emitted, "hpa list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("hpa list error", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[3] == "hpa"
 		})
 	}
 
-	c.emitRunawayEvents(ctx, em, findings)
+	c.emitRunawayEvents(ctx, sc.Events, findings)
 	c.maybePauseRunawayScalers(ctx, log, now, findings)
 
-	return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
-		"autoscaler runaway detected: ", ", ")
+	return sc.Finish()
 }
 
 func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(

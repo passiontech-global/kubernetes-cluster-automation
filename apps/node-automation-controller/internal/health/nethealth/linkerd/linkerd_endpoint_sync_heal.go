@@ -203,6 +203,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 			log.Info("DEFER: workload disruption already reserved this sweep",
 				"pod", target.Namespace+"/"+target.Name)
 		} else {
+			p.Census.MarkPodDeleted(target.UID)
 			healed = true
 			metrics.ControlPlanePodHealsTotal.WithLabelValues(kube.LinkerdDestinationName).Inc()
 			log.Info("DELETE: linkerd-destination bounce for endpoint desync — forcing endpoint-table resync",

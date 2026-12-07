@@ -20,6 +20,15 @@ type Runner struct {
 	interval time.Duration
 	budget   time.Duration
 	fn       func(context.Context)
+	stretch  func(time.Time) bool
+}
+
+// WithStretch configures an optional adaptive stretch predicate. While
+// stretch(time.Now()) returns true, the wait between ticks doubles (2x) so
+// non-emergency pollers shed API load during pressure.
+func (r *Runner) WithStretch(stretch func(time.Time) bool) *Runner {
+	r.stretch = stretch
+	return r
 }
 
 // Every returns a Runner that calls fn once up front, then on every
@@ -108,7 +117,11 @@ func (r *Runner) Name() string { return r.name }
 func (r *Runner) Run(ctx context.Context) {
 	var beat *Beat
 	if l := LivenessFrom(ctx); l != nil {
-		beat = l.RegisterLoop(r.name, r.interval, r.budget)
+		regInterval := r.interval
+		if r.stretch != nil {
+			regInterval *= 2
+		}
+		beat = l.RegisterLoop(r.name, regInterval, r.budget)
 		// The beat must not outlive the loop: Run exits on ctx
 		// cancel (shutdown) or — under the supervisor's restart —
 		// on a fn panic unwinding past the ticker, and a beat left
@@ -124,11 +137,29 @@ func (r *Runner) Run(ctx context.Context) {
 	stampLoop(beat)
 	r.fn(runCtx)
 	stampLoop(beat)
-	t := time.NewTicker(r.interval)
-	defer t.Stop()
+	if r.stretch == nil {
+		t := time.NewTicker(r.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				stampLoop(beat)
+				r.fn(runCtx)
+				stampLoop(beat)
+			}
+		}
+	}
 	for {
+		wait := r.interval
+		if r.stretch(time.Now()) {
+			wait *= 2
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 			stampLoop(beat)

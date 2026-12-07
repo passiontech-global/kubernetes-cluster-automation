@@ -98,6 +98,14 @@ func (c *ManagedCheck) CheckName() string {
 	return c.spec.Name
 }
 
+// SpecName returns spec.Name when non-empty, falling back to CheckName().
+// Checks running under the shared cluster-health-probes sweep use SpecName
+// for metric check labels, cooldown/TargetBreaker keys, and escalations so
+// they do not collide under Deps.Name ("cluster-health-probes").
+func (c *ManagedCheck) SpecName() string {
+	return cmp.Or(c.spec.Name, c.CheckName())
+}
+
 // Run satisfies Check, applying HeavyCadence (if configured) before delegating
 // to spec.Run.
 func (c *ManagedCheck) Run(ctx context.Context) Result {

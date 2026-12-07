@@ -133,5 +133,6 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		IPVSConnReuseModeFile:      c.cfg.IPVSConnReuseModeFile,
 		KernelOSReleaseFile:        c.cfg.KernelOSReleaseFile,
 		KernelReleaseFn:            c.cfg.KernelReleaseFn,
+		KernelModuleAllowlist:      c.cfg.KernelModuleAllowlist,
 	}
 }

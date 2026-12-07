@@ -74,15 +74,14 @@ func ParseQuad(out string) (a, b, c, d int64, err error) {
 	return a, b, c, d, nil
 }
 
-// EnvValue extracts KEY=value from .env content the way dotenv does:
-// an optional `export ` prefix, a value that may be wrapped in one
-// quote pair (only the wrapping pair is stripped — inner quotes,
-// spaces and '#' stay literal), and a trailing ` # comment` on bare
-// values. The bash `tr -d "\"' "` deleted every quote and space
-// INSIDE the value too, silently corrupting credentials that
-// legitimately contain them.
+// EnvValue extracts KEY=value from .env content with POSIX/Docker Compose
+// last-assignment-wins semantics (M-31): an optional `export ` prefix, a value
+// that may be wrapped in one quote pair (only the wrapping pair is stripped —
+// inner quotes, spaces and '#' stay literal), and a trailing ` # comment` on
+// bare values.
 func EnvValue(data, key string) string {
 	prefix := key + "="
+	val := ""
 	for l := range strings.SplitSeq(data, "\n") {
 		l = strings.TrimSpace(l)
 		l = strings.TrimPrefix(l, "export ")
@@ -91,26 +90,29 @@ func EnvValue(data, key string) string {
 		}
 		v := strings.TrimSpace(strings.TrimPrefix(l, prefix))
 		if v == "" {
-			return ""
+			val = ""
+			continue
 		}
 		if v[0] == '"' || v[0] == '\'' {
 			// Quoted value: content runs to the matching closer;
 			// anything after it (a trailing comment) is dropped.
 			if end := strings.LastIndexByte(v[1:], v[0]); end >= 0 {
-				return v[1 : 1+end]
+				val = v[1 : 1+end]
+				continue
 			}
 			// Unmatched opener: the bash `tr -d "\"' "` stripped
 			// the leading quote too — drop it for parity rather
 			// than smuggling it into the credential.
-			return v[1:]
+			val = v[1:]
+			continue
 		}
 		// Bare value: ` #` opens a comment.
 		if i := strings.Index(v, " #"); i >= 0 {
 			v = v[:i]
 		}
-		return strings.TrimSpace(v)
+		val = strings.TrimSpace(v)
 	}
-	return ""
+	return val
 }
 
 // SQLQuote wraps s as a single-quoted SQL literal — slot names come

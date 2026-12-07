@@ -23,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 var (
@@ -52,7 +53,7 @@ func init() {
 // of the in-RAM ledger and the
 // passiontech.dev/last-dragonfly-operator-heal stamp persisted on the STS
 // that triggered it (survives operator restarts).
-func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log logr.Logger,
+func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, d *probefw.Deps, log logr.Logger,
 	sig masterSvc, now time.Time) {
 	// drHealed keys on controller names that die with their
 	// Deployments — bound the map so stale stamps cannot accumulate.
@@ -76,9 +77,9 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	// the shared 30m cooldown while the actually running leader
 	// survives untouched, and a controller-less pod would be deleted
 	// PERMANENTLY (nothing recreates it).
-	pods, err := p.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Info("WARN: list dragonfly-operator pods failed — heal deferred",
 			"error", err)
 		return
@@ -114,18 +115,18 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	// healOperatorLeader (operator-workqueue-watchdog).
 	stsKey := sig.sts.Namespace + "/" + sig.sts.Name
 	key := kube.PodControllerKey(target)
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyHealAnno, Heals: &p.drHealed, Key: key, Cooldown: dragonflyHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyHealAnno, Heals: &p.drHealed, Key: key, Cooldown: dragonflyHealCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
 		return
 	}
-	didDelete, err := heal.DeletePod(ctx, p.CS, &p.drHealed, key, target,
+	didDelete, err := heal.DeletePod(ctx, d.CS, &p.drHealed, key, target,
 		now)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Error(err, "dragonfly operator delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -135,11 +136,12 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 		// this workload's one-disruption slot this sweep. Clean
 		// deferral: no mutation ran, so the grant HealAllowedPersisted
 		// consumed bought no heal — hand it back (budget.go contract).
-		p.RefundGrant(ctx, now)
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", target.Namespace+"/"+target.Name)
 		return
 	}
+	d.Census.MarkPodDeleted(target.UID)
 	p.drOpHealed.Stamp(stsKey, now)
 	log.Info("DELETE: dragonfly operator pod — masterless service, forcing re-election",
 		"pod", target.Namespace+"/"+target.Name, "service", sig.ns+"/"+sig.svc,
@@ -152,13 +154,13 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	if err := heal.StampPersisted(ctx,
 		sig.sts,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().StatefulSets(sig.sts.Namespace).
+			_, err := d.CS.AppsV1().StatefulSets(sig.sts.Namespace).
 				Patch(ctx, sig.sts.Name, types.MergePatchType, data,
 					metav1.PatchOptions{})
 			return err
 		},
 		dragonflyHealAnno, nil, "", now); err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Error(err, "persist dragonfly heal stamp failed",
 			"statefulset", sig.sts.Namespace+"/"+sig.sts.Name)
 	}
@@ -232,7 +234,7 @@ func smallestOrdinalPod(pods []*corev1.Pod, stsName string) *corev1.Pod {
 //  3. the 30m cooldown (wider of in-RAM ledger and persisted STS
 //     stamp) and the maintenance mutex — the same shape every
 //     pod-delete heal in this sweep carries.
-func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Context, log logr.Logger,
+func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Context, d *probefw.Deps, log logr.Logger,
 	sig masterSvc, now time.Time) {
 
 	stsKey := sig.sts.Namespace + "/" + sig.sts.Name
@@ -257,14 +259,14 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 
 	sel, err := metav1.LabelSelectorAsSelector(sig.sts.Spec.Selector)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Info("WARN: statefulset selector unparseable — deadlock heal deferred",
 			"statefulset", stsKey, "error", err)
 		return
 	}
-	allPods, err := p.AllPods(ctx)
+	allPods, err := d.AllPods(ctx)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Info("WARN: list statefulset pods failed — deadlock heal deferred",
 			"statefulset", stsKey, "error", err)
 		return
@@ -327,9 +329,9 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 	// persisted cooldown with the mutex, on the Deps-wide memoized
 	// verdict): never kill a stateful pod mid-drain/upgrade; "cannot
 	// verify" fails closed like every other caller.
-	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyPodHealAnno, Heals: &p.drPodHealed, Key: stsKey, Cooldown: dragonflyPodHealCooldown, Now: now})
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyPodHealAnno, Heals: &p.drPodHealed, Key: stsKey, Cooldown: dragonflyPodHealCooldown, Now: now})
 	if unverifiable {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -338,9 +340,9 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 
 	// UID precondition (inside heal.DeletePod) closes the list→delete
 	// TOCTOU: a same-named replacement pod is not ours to reap.
-	didDelete, err := heal.DeletePod(ctx, p.CS, &p.drPodHealed, stsKey, target, now)
+	didDelete, err := heal.DeletePod(ctx, d.CS, &p.drPodHealed, stsKey, target, now)
 	if err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Error(err, "dragonfly dual-replica pod delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -350,11 +352,12 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 		// this workload's one-disruption slot this sweep. Clean
 		// deferral: no mutation ran, so the grant HealAllowedPersisted
 		// consumed bought no heal — hand it back (budget.go contract).
-		p.RefundGrant(ctx, now)
+		d.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", target.Namespace+"/"+target.Name)
 		return
 	}
+	d.Census.MarkPodDeleted(target.UID)
 	dragonflyMasterlessPodHealsTotal.
 		WithLabelValues(sig.sts.Namespace, sig.sts.Name).Inc()
 	log.Info("DELETE: dragonfly dual-replica deadlock — lowest-ordinal pod deleted to force master re-election",
@@ -369,13 +372,13 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 	if err := heal.StampPersisted(ctx,
 		sig.sts,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().StatefulSets(sig.sts.Namespace).
+			_, err := d.CS.AppsV1().StatefulSets(sig.sts.Namespace).
 				Patch(ctx, sig.sts.Name, types.MergePatchType, data,
 					metav1.PatchOptions{})
 			return err
 		},
 		dragonflyPodHealAnno, nil, "", now); err != nil {
-		p.IncError(ctx)
+		d.IncError(ctx)
 		log.Error(err, "persist dragonfly pod heal stamp failed",
 			"statefulset", stsKey)
 	}

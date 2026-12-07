@@ -45,14 +45,13 @@ var pvcModifyVolumeStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 
 func (p *pvcResizeStallGuardCheck) checkModifyVolumeStatus(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pvcs []corev1.PersistentVolumeClaim,
 	now time.Time,
 	minAge time.Duration,
-	live map[string]bool,
-	rep *probefw.SweepReport,
 	modRep *probefw.SweepReport,
 ) {
+	log := sc.Log
 	var wedgedInFlight []*corev1.PersistentVolumeClaim
 	for i := range pvcs {
 		pvc := &pvcs[i]
@@ -70,8 +69,7 @@ func (p *pvcResizeStallGuardCheck) checkModifyVolumeStatus(
 		case corev1.PersistentVolumeClaimModifyVolumeInProgress,
 			corev1.PersistentVolumeClaimModifyVolumePending:
 			lk := ns + "/" + name + "/ModifyVolume/" + mvs.TargetVolumeAttributesClassName
-			live[lk] = true
-			stuck = probefw.Persisted(&p.seen, lk, now, minAge, log)
+			stuck = sc.Persisted(lk, minAge)
 		default:
 			continue
 		}
@@ -89,11 +87,11 @@ func (p *pvcResizeStallGuardCheck) checkModifyVolumeStatus(
 			detail += fmt.Sprintf(" >=%s", minAge)
 			wedgedInFlight = append(wedgedInFlight, pvc)
 		}
-		rep.Find(detail)
+		sc.Report.Find(detail)
 		log.Info("pvc VolumeAttributesClass modification stuck",
 			"pvc", ns+"/"+name, "status", statusStr, "targetVAC", mvs.TargetVolumeAttributesClassName)
 
-		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown,
+		probefw.EmitWarningDeduped(ctx, p.CS, log, sc.Check.EventCooldown(),
 			"vac-modify/"+gaugeKey, pvcModifyEventCooldown, now, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("vac-modify."+name, gaugeKey, now),
 				Namespace: ns,
@@ -154,31 +152,34 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 		return
 	}
 
-	allowed, reason, _ := heal.WithTargetBreaker(CheckNamePVCResizeStallGuard, targetKey, now, func() (bool, error) {
-		deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
-		if derr != nil {
-			p.IncError(ctx)
-			log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
-			if apierrors.IsForbidden(derr) {
-				p.RefundGrant(ctx, now)
-			}
-			return false, derr
-		}
-		if !deleted {
-			p.RefundGrant(ctx, now)
-			log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
-			return false, nil
-		}
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
-		log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
-			"pod", podKey, "target", targetKey)
-		return true, nil
-	})
-	if !allowed {
+	if allowed, reason := p.TryAcquireTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now); !allowed {
 		p.RefundGrant(ctx, now)
 		log.Info("DEFER: csi-resizer bounce target circuit open",
 			"pod", podKey, "target", targetKey, "reason", reason)
+		return
 	}
+	deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
+	if derr != nil {
+		p.IncError(ctx)
+		log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
+		if apierrors.IsForbidden(derr) || apierrors.IsNotFound(derr) || apierrors.IsConflict(derr) {
+			p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
+		}
+		if apierrors.IsForbidden(derr) {
+			p.RefundGrant(ctx, now)
+		}
+		return
+	}
+	if !deleted {
+		p.RefundTarget(ctx, CheckNamePVCResizeStallGuard, targetKey, now)
+		p.RefundGrant(ctx, now)
+		log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
+		return
+	}
+	p.Census.MarkPodDeleted(target.UID)
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
+	log.Info("DELETE: bounced wedged csi-resizer leader pod for stuck VolumeAttributesClass modification",
+		"pod", podKey, "target", targetKey)
 }
 
 func (p *pvcResizeStallGuardCheck) wedgedPVCProvisioners(

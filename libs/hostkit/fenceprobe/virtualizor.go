@@ -245,6 +245,42 @@ func virtVPSIPs(vps map[string]any) []string {
 }
 
 func virtPowerState(raw any) PowerState {
+	switch t := raw.(type) {
+	case nil:
+		return PowerUnknown
+	case bool:
+		if t {
+			return PowerOn
+		}
+		return PowerOff
+	case int:
+		switch t {
+		case 0:
+			return PowerOff
+		case 1:
+			return PowerOn
+		default:
+			return PowerUnknown
+		}
+	case int64:
+		switch t {
+		case 0:
+			return PowerOff
+		case 1:
+			return PowerOn
+		default:
+			return PowerUnknown
+		}
+	case float64:
+		switch t {
+		case 0:
+			return PowerOff
+		case 1:
+			return PowerOn
+		default:
+			return PowerUnknown
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(AnyToString(raw))) {
 	case "0", "off", "stopped", "false":
 		return PowerOff

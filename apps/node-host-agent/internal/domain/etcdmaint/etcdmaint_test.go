@@ -132,38 +132,23 @@ func (f *fakeEtcd) run(_ context.Context, name string,
 	return nil, fmt.Errorf("fake: unexpected call: %s %s", name, joined)
 }
 
-// fakeStarter records the standalone-etcd spawn and returns a fake
-// handle that logs its kill into the same call sequence.
-type fakeStarter struct {
-	calls   *[]recordedCall
-	bin     string
-	args    []string
-	log     string
-	err     error // injected Start failure
-	killErr error // injected Kill failure
-	killed  bool
+// fakeCompactor records the offline bbolt.Compact call into f.calls.
+type fakeCompactor struct {
+	calls  *[]recordedCall
+	dbPath string
+	err    error
+	called bool
 }
 
-func (s *fakeStarter) start(_ context.Context, bin string,
-	args []string, logPath string) (TempEtcd, error) {
-	s.bin, s.args, s.log = bin, args, logPath
-	*s.calls = append(*s.calls, recordedCall{
-		name: "temp-etcd:start",
-		args: strings.Join(append([]string{bin}, args...), " "),
+func (c *fakeCompactor) compact(_ context.Context, dbPath string) error {
+	c.dbPath = dbPath
+	c.called = true
+	*c.calls = append(*c.calls, recordedCall{
+		name: "bbolt:compact",
+		args: dbPath,
 	})
-	if s.err != nil {
-		return nil, s.err
-	}
-	return s, nil
+	return c.err
 }
-
-func (s *fakeStarter) Kill() error {
-	*s.calls = append(*s.calls, recordedCall{name: "temp-etcd:kill"})
-	s.killed = true
-	return s.killErr
-}
-
-func (s *fakeStarter) Wait() error { return nil }
 
 func statusJSON(rev, dbSize, inUse int64) string {
 	return fmt.Sprintf(`[{"Endpoint":"https://127.0.0.1:2379",`+
@@ -196,14 +181,14 @@ const etcdProcCmdline = "/fake/k0s/bin/etcd\x00" +
 
 // testRig wires a Config against the fakes; procRoot may be "" (no
 // etcd process → findEtcdProcess fails).
-func testRig(f *fakeEtcd, starter *fakeStarter, procRoot string) Config {
+func testRig(f *fakeEtcd, compactor *fakeCompactor, procRoot string) Config {
 	return Config{
-		K0sDir:        "/fake/k0s",
-		Endpoint:      "https://127.0.0.1:2379",
-		ProcRoot:      procRoot,
-		CmdRunner:     f.run,
-		StartTempEtcd: starter.start,
-		SleepFn:       func(time.Duration) {},
+		K0sDir:           "/fake/k0s",
+		Endpoint:         "https://127.0.0.1:2379",
+		ProcRoot:         procRoot,
+		CmdRunner:        f.run,
+		OfflineCompactFn: compactor.compact,
+		SleepFn:          func(time.Duration) {},
 	}
 }
 
@@ -261,18 +246,18 @@ func TestRunOnlineDefragSuccess(t *testing.T) {
 			statusJSON(100, 850, 800),  // [4/6] display
 		},
 	}
-	starter := &fakeStarter{calls: &f.calls}
+	compactor := &fakeCompactor{calls: &f.calls}
 	var out strings.Builder
-	err := Run(context.Background(), testRig(f, starter, ""), &out)
+	err := Run(context.Background(), testRig(f, compactor, ""), &out)
 	if err != nil {
 		t.Fatalf("Run err=%v want nil:\n%s", err, out.String())
 	}
-	// No offline machinery: no systemctl, no temp etcd.
+	// No offline machinery: no systemctl, no bbolt compact.
 	if i := callIndex(f.calls, "systemctl"); i >= 0 {
 		t.Fatalf("unexpected systemctl call %d:\n%v", i, f.calls)
 	}
-	if i := callIndex(f.calls, "temp-etcd"); i >= 0 {
-		t.Fatalf("unexpected temp-etcd call %d:\n%v", i, f.calls)
+	if i := callIndex(f.calls, "bbolt:compact"); i >= 0 {
+		t.Fatalf("unexpected bbolt:compact call %d:\n%v", i, f.calls)
 	}
 	for _, want := range []string{
 		"BEFORE RESCUE", "compact to revision 100",
@@ -302,9 +287,9 @@ func TestRunCompactErrorTolerated(t *testing.T) {
 		failCompact: true,
 		statusJSON:  []string{statusJSON(100, 100, 90)},
 	}
-	starter := &fakeStarter{calls: &f.calls}
+	compactor := &fakeCompactor{calls: &f.calls}
 	var out strings.Builder
-	if err := Run(context.Background(), testRig(f, starter, ""), &out); err != nil {
+	if err := Run(context.Background(), testRig(f, compactor, ""), &out); err != nil {
 		t.Fatalf("Run err=%v want nil (compact tolerated):\n%s", err, out.String())
 	}
 	if !strings.Contains(out.String(), "skipping") {
@@ -316,10 +301,10 @@ func TestRunCompactErrorTolerated(t *testing.T) {
 // bloated post-defrag status forces the fallback (or the caller
 // pre-flags it via forceOff/failOnlineDefrag).
 func runOffline(t *testing.T, f *fakeEtcd, forceOff bool) (
-	*fakeStarter, string, error) {
+	*fakeCompactor, string, error) {
 	t.Helper()
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
+	compactor := &fakeCompactor{calls: &f.calls}
 	// The old etcd pid must disappear once the service stops —
 	// waitPidExit polls /proc/4242.
 	pidDir := filepath.Join(procRoot, "4242")
@@ -328,22 +313,20 @@ func runOffline(t *testing.T, f *fakeEtcd, forceOff bool) (
 			_ = os.RemoveAll(pidDir)
 		}
 	}
-	cfg := testRig(f, starter, procRoot)
+	cfg := testRig(f, compactor, procRoot)
 	cfg.ForceOffline = forceOff
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
-	return starter, out.String(), err
+	return compactor, out.String(), err
 }
 
-// assertOfflineOrder checks the script's offline block ordering:
-// systemctl stop -> standalone etcd -> defrag -> kill -> start.
+// assertOfflineOrder checks the offline block ordering:
+// systemctl stop -> bbolt compact -> systemctl start.
 func assertOfflineOrder(t *testing.T, calls []recordedCall) {
 	t.Helper()
 	seq := []struct{ substr, desc string }{
 		{"systemctl stop", "service stop"},
-		{"temp-etcd:start", "standalone etcd start"},
-		{"--command-timeout=180s defrag", "offline defrag"},
-		{"temp-etcd:kill", "standalone etcd kill"},
+		{"bbolt:compact", "offline bbolt compact"},
 		{"systemctl start", "service start"},
 	}
 	prev := -1
@@ -369,68 +352,22 @@ func TestRunOfflineOnBloat(t *testing.T) {
 			statusJSON(100, 1500, 1000), // post-offline
 		},
 	}
-	starter, out, err := runOffline(t, f, false)
+	compactor, out, err := runOffline(t, f, false)
 	if err != nil {
 		t.Fatalf("Run err=%v want nil:\n%s", err, out)
 	}
 	assertOfflineOrder(t, f.calls)
-	// The captured live flags are reused VERBATIM for the standalone
-	// (script: mapfile FLAGS + etcd "${FLAGS[@]}") — argv[0] dropped.
-	if starter.bin != "/fake/k0s/bin/etcd" {
-		t.Fatalf("starter bin=%q want /fake/k0s/bin/etcd", starter.bin)
+	if !compactor.called || compactor.dbPath != "/fake/k0s/etcd/member/snap/db" {
+		t.Fatalf("compactor called=%v dbPath=%q, want /fake/k0s/etcd/member/snap/db",
+			compactor.called, compactor.dbPath)
 	}
-	joined := strings.Join(starter.args, " ")
-	for _, want := range []string{
-		"--data-dir=/fake/k0s/etcd",
-		"--quota-backend-bytes=8589934592",
-		"--listen-client-urls=http://127.0.0.1:22379",
-		"--advertise-client-urls=http://127.0.0.1:22379",
-		"--listen-peer-urls=http://127.0.0.1:22380",
-		"--initial-advertise-peer-urls=http://127.0.0.1:22380",
-		"--force-new-cluster=true",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("standalone args missing %q: %s", want, joined)
-		}
-	}
-	for _, a := range starter.args {
-		if a == "/fake/k0s/bin/etcd" {
-			t.Fatalf("argv[0] leaked into standalone flags: %v", starter.args)
-		}
-	}
-	// Isolation contract: NOTHING from the live member's network
-	// shape may leak into the standalone argv — no real :2379/:2380
-	// URL, no cert flags, no inherited --initial-cluster.
-	for _, banned := range []string{
-		"10.0.0.1:2379", ":2380", "--cert-file", "--key-file",
-		"--cacert", "--initial-cluster=default=https",
-	} {
-		if strings.Contains(joined, banned) {
-			t.Fatalf("standalone args leak live member flag %q: %s",
-				banned, joined)
-		}
-	}
-	// The temp-phase etcdctl calls (health + the 180s defrag) must
-	// hit the loopback temp endpoint WITHOUT the live certArgs —
-	// while the post-restart health wait keeps the real endpoint.
-	// Every endpoint-health/defrag call BEFORE systemctl start is a
-	// temp-phase call; assert its endpoint prefix.
-	startIdx := callIndex(f.calls, "systemctl start")
-	for i, c := range f.calls {
-		if i > startIdx {
-			break
-		}
-		if strings.Contains(c.args, "endpoint health") ||
-			strings.Contains(c.args, "--command-timeout=180s") {
-			if !strings.Contains(c.args, "--endpoints=http://127.0.0.1:22379") {
-				t.Fatalf("temp-phase call missing loopback endpoint: %s", c.args)
-			}
-			if strings.Contains(c.args, "--cacert") {
-				t.Fatalf("temp-phase call carries live certs: %s", c.args)
-			}
+	for _, c := range f.calls {
+		if strings.Contains(c.args, "force-new-cluster") || strings.Contains(c.args, "22380") {
+			t.Fatalf("forbidden --force-new-cluster / loopback peerURL call recorded: %+v", c)
 		}
 	}
 	// Post-restart health probes keep the live cert endpoint.
+	startIdx := callIndex(f.calls, "systemctl start")
 	postRestartHealth := false
 	for _, c := range f.calls[startIdx:] {
 		if strings.Contains(c.args, "endpoint health") {
@@ -442,9 +379,6 @@ func TestRunOfflineOnBloat(t *testing.T) {
 	}
 	if !postRestartHealth {
 		t.Fatal("no post-restart health probe recorded")
-	}
-	if !starter.killed {
-		t.Fatal("standalone etcd was not killed")
 	}
 	if !strings.Contains(out, "OFFLINE DEFRAG") {
 		t.Fatalf("missing offline notice:\n%s", out)
@@ -488,9 +422,9 @@ func TestRunOfflineNoEtcdProcess(t *testing.T) {
 		1111: "/fake/k0s/bin/etcdctl\x00endpoint\x00status\x00",
 		2222: "/usr/bin/k0s\x00controller\x00",
 	})
-	starter := &fakeStarter{calls: &f.calls}
+	compactor := &fakeCompactor{calls: &f.calls}
 	var out strings.Builder
-	err := Run(context.Background(), testRig(f, starter, procRoot), &out)
+	err := Run(context.Background(), testRig(f, compactor, procRoot), &out)
 	if err == nil {
 		t.Fatalf("Run err=nil want find-process error:\n%s", out.String())
 	}
@@ -504,16 +438,16 @@ func TestRunOfflineNoEtcdProcess(t *testing.T) {
 }
 
 func TestRunOfflineErrorRestartsService(t *testing.T) {
-	// Mid-block failure (temp-etcd start dies): the deferred
+	// Mid-block failure (bbolt compact fails): the deferred
 	// systemctl start MUST still run — the bash under set -e would
 	// have left the control plane down.
 	f := &fakeEtcd{
 		healthy:    true,
 		statusJSON: []string{statusJSON(100, 5000, 1000), statusJSON(100, 5000, 1000)},
 	}
-	starter, _, err := func() (*fakeStarter, string, error) {
+	compactor, _, err := func() (*fakeCompactor, string, error) {
 		procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-		s := &fakeStarter{calls: &f.calls, err: errors.New("fake: etcd exploded")}
+		c := &fakeCompactor{calls: &f.calls, err: errors.New("fake: bbolt corrupt")}
 		pidDir := filepath.Join(procRoot, "4242")
 		f.onCall = func(name string, args []string) {
 			if name == "systemctl" && len(args) > 0 && args[0] == "stop" {
@@ -521,47 +455,20 @@ func TestRunOfflineErrorRestartsService(t *testing.T) {
 			}
 		}
 		var out strings.Builder
-		return s, out.String(), Run(context.Background(),
-			testRig(f, s, procRoot), &out)
+		return c, out.String(), Run(context.Background(),
+			testRig(f, c, procRoot), &out)
 	}()
 	if err == nil {
-		t.Fatal("Run err=nil want temp-etcd start failure")
+		t.Fatal("Run err=nil want compact failure")
+	}
+	if !compactor.called {
+		t.Fatal("compactor was not invoked")
 	}
 	stop := callIndex(f.calls, "systemctl stop")
 	start := callIndex(f.calls, "systemctl start")
 	if start < 0 || start <= stop {
 		t.Fatalf("systemctl start=%d want after stop=%d:\n%v",
 			start, stop, f.calls)
-	}
-	if starter.killed {
-		t.Fatal("handle killed despite never starting")
-	}
-}
-
-func TestRunOfflineDefragErrorRestartsService(t *testing.T) {
-	f := &fakeEtcd{
-		healthy:           true,
-		failOfflineDefrag: true, // the 180s defrag errors
-		statusJSON: []string{
-			statusJSON(100, 5000, 1000),
-			statusJSON(100, 5000, 1000),
-		},
-	}
-	starter, _, err := runOffline(t, f, false)
-	if err == nil {
-		t.Fatal("Run err=nil want offline defrag error")
-	}
-	if !strings.Contains(err.Error(), "offline defrag") {
-		t.Fatalf("err=%v want offline defrag failure", err)
-	}
-	// The standalone is killed and the service restarted even so.
-	if !starter.killed {
-		t.Fatal("standalone etcd not killed after defrag failure")
-	}
-	kill := callIndex(f.calls, "temp-etcd:kill")
-	start := callIndex(f.calls, "systemctl start")
-	if start < 0 || start <= kill {
-		t.Fatalf("start=%d want after kill=%d:\n%v", start, kill, f.calls)
 	}
 }
 
@@ -585,9 +492,9 @@ func TestRunCanaryFailures(t *testing.T) {
 				failPut:    tc.failPut,
 				failDel:    tc.failDel,
 			}
-			starter := &fakeStarter{calls: &f.calls}
+			compactor := &fakeCompactor{calls: &f.calls}
 			var out strings.Builder
-			err := Run(context.Background(), testRig(f, starter, ""), &out)
+			err := Run(context.Background(), testRig(f, compactor, ""), &out)
 			if err == nil {
 				t.Fatalf("Run err=nil want canary failure:\n%s", out.String())
 			}
@@ -601,103 +508,8 @@ func TestRunCanaryFailures(t *testing.T) {
 	}
 }
 
-// The standalone log lives in a fresh unpredictable 0700 dir —
-// nothing pre-plantable at a fixed /tmp path is ever opened, and a
-// Start() failure cleans up the temp log dir cleanly.
-func TestStartTempEtcdUsesPrivateTempDir(t *testing.T) {
-	parent := t.TempDir()
-	// A hostile fixed-path plant must simply never be touched.
-	link := filepath.Join(parent, "etcd-standalone.log")
-	if err := os.Symlink("/nonexistent-victim", link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := startTempEtcdExec(context.Background(),
-		"/nonexistent/etcd", nil, parent); err == nil {
-		t.Fatal("expected exec failure for missing etcd binary")
-	}
-	// On Start() failure the temp log dir must be cleaned up (only our link remains).
-	ents, err := os.ReadDir(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), "etcd-standalone-") {
-			t.Fatalf("leaked temp dir on Start failure: %s", e.Name())
-		}
-	}
-	// The link was ignored (CreateTemp names its own file).
-	if _, err := os.Lstat(link); err != nil {
-		t.Fatalf("pre-existing entry disturbed: %v", err)
-	}
-
-	proc, err := startTempEtcdExec(context.Background(),
-		"/bin/sh", []string{"-c", "sleep 2"}, parent)
-	if err != nil {
-		t.Fatalf("startTempEtcdExec: %v", err)
-	}
-	defer func() { _ = proc.Kill(); _ = proc.Wait() }()
-	ents, err = os.ReadDir(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logDir string
-	for _, e := range ents {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "etcd-standalone-") {
-			logDir = filepath.Join(parent, e.Name())
-		}
-	}
-	if logDir == "" {
-		t.Fatal("no private log dir created")
-	}
-	fi, err := os.Stat(logDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o700 {
-		t.Fatalf("log dir mode %o want 0700", fi.Mode().Perm())
-	}
-}
-
-// The log file itself is created O_EXCL (unpredictable name) 0600.
-func TestStartTempEtcdCreatesLog0600(t *testing.T) {
-	parent := t.TempDir()
-	proc, err := startTempEtcdExec(context.Background(),
-		"/bin/sh", []string{"-c", "sleep 2"}, parent)
-	if err != nil {
-		t.Fatalf("startTempEtcdExec: %v", err)
-	}
-	defer func() { _ = proc.Kill(); _ = proc.Wait() }()
-	dents, err := os.ReadDir(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logPath string
-	for _, e := range dents {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "etcd-standalone-") {
-			sub, serr := os.ReadDir(filepath.Join(parent, e.Name()))
-			if serr != nil {
-				t.Fatal(serr)
-			}
-			if len(sub) != 1 {
-				t.Fatalf("want exactly one log file, got %d", len(sub))
-			}
-			logPath = filepath.Join(parent, e.Name(), sub[0].Name())
-		}
-	}
-	if logPath == "" {
-		t.Fatal("log file not created")
-	}
-	fi, err := os.Stat(logPath)
-	if err != nil {
-		t.Fatalf("log not created: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("log mode %o want 0600", fi.Mode().Perm())
-	}
-}
-
 // --- OnlineOnly (background auto-maintenance: the offline path is
-// forbidden — systemctl stop/start + standalone etcd never run) ---
+// forbidden — systemctl stop/start + bbolt compact never run) ---
 
 func TestRunOnlineOnlySkipsOfflineOnBloat(t *testing.T) {
 	f := &fakeEtcd{
@@ -709,8 +521,8 @@ func TestRunOnlineOnlySkipsOfflineOnBloat(t *testing.T) {
 		},
 	}
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
-	cfg := testRig(f, starter, procRoot)
+	compactor := &fakeCompactor{calls: &f.calls}
+	cfg := testRig(f, compactor, procRoot)
 	cfg.OnlineOnly = true
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
@@ -722,12 +534,12 @@ func TestRunOnlineOnlySkipsOfflineOnBloat(t *testing.T) {
 	if !strings.Contains(err.Error(), "offline defrag") {
 		t.Fatalf("err=%v want offline-defrag hint", err)
 	}
-	// The offline machinery NEVER ran: no systemctl, no temp etcd.
+	// The offline machinery NEVER ran: no systemctl, no bbolt compact.
 	if i := callIndex(f.calls, "systemctl"); i >= 0 {
 		t.Fatalf("systemctl ran under OnlineOnly:\n%v", f.calls)
 	}
-	if i := callIndex(f.calls, "temp-etcd"); i >= 0 {
-		t.Fatalf("standalone etcd spawned under OnlineOnly:\n%v", f.calls)
+	if compactor.called {
+		t.Fatalf("bbolt compact ran under OnlineOnly:\n%v", f.calls)
 	}
 	// The remaining online steps still completed: alarm disarm +
 	// write canary must have run (they often restore writes).
@@ -748,8 +560,8 @@ func TestRunOnlineOnlySkipsOfflineOnDefragError(t *testing.T) {
 		statusJSON:       []string{statusJSON(100, 100, 90)},
 	}
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
-	cfg := testRig(f, starter, procRoot)
+	compactor := &fakeCompactor{calls: &f.calls}
+	cfg := testRig(f, compactor, procRoot)
 	cfg.OnlineOnly = true
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
@@ -759,8 +571,8 @@ func TestRunOnlineOnlySkipsOfflineOnDefragError(t *testing.T) {
 	if i := callIndex(f.calls, "systemctl"); i >= 0 {
 		t.Fatalf("systemctl ran under OnlineOnly:\n%v", f.calls)
 	}
-	if starter.killed {
-		t.Fatal("standalone etcd touched under OnlineOnly")
+	if compactor.called {
+		t.Fatal("bbolt compact touched under OnlineOnly")
 	}
 }
 
@@ -776,8 +588,8 @@ func TestRunOnlineOnlyForceOfflineIgnored(t *testing.T) {
 		},
 	}
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
-	cfg := testRig(f, starter, procRoot)
+	compactor := &fakeCompactor{calls: &f.calls}
+	cfg := testRig(f, compactor, procRoot)
 	cfg.ForceOffline = true
 	cfg.OnlineOnly = true
 	var out strings.Builder
@@ -805,8 +617,8 @@ func TestRunOnlineOnlySuccessNoError(t *testing.T) {
 			statusJSON(100, 850, 800),
 		},
 	}
-	starter := &fakeStarter{calls: &f.calls}
-	cfg := testRig(f, starter, "")
+	compactor := &fakeCompactor{calls: &f.calls}
+	cfg := testRig(f, compactor, "")
 	cfg.OnlineOnly = true
 	var out strings.Builder
 	if err := Run(context.Background(), cfg, &out); err != nil {
@@ -841,7 +653,7 @@ func TestCallTimeoutBoundsCommandCtx(t *testing.T) {
 			}
 			base := f.run
 			var worst time.Duration
-			cfg := testRig(f, &fakeStarter{calls: &f.calls}, "")
+			cfg := testRig(f, &fakeCompactor{calls: &f.calls}, "")
 			cfg.CallTimeout = tc.call
 			cfg.CmdRunner = func(ctx context.Context, name string,
 				args ...string) ([]byte, error) {
@@ -868,8 +680,8 @@ func TestRunStatusFailureFatal(t *testing.T) {
 	// Under set -e the bash died on the very first endpoint status —
 	// the port does too.
 	f := &fakeEtcd{statusJSON: []string{statusJSON(1, 1, 1)}}
-	starter := &fakeStarter{calls: &f.calls}
-	cfg := testRig(f, starter, "")
+	compactor := &fakeCompactor{calls: &f.calls}
+	cfg := testRig(f, compactor, "")
 	cfg.CmdRunner = func(_ context.Context, name string,
 		args ...string) ([]byte, error) {
 		f.calls = append(f.calls, recordedCall{name: name,
@@ -892,7 +704,7 @@ func TestRunStatusFailureFatal(t *testing.T) {
 // offlineRig is runOffline with knobs: forceOff skips the online
 // attempt; dropPidOnStop controls whether waitPidExit sees the old
 // etcd vanish (false → the wait times out).
-func offlineRig(t *testing.T, f *fakeEtcd, starter *fakeStarter,
+func offlineRig(t *testing.T, f *fakeEtcd, compactor *fakeCompactor,
 	dropPidOnStop bool) (string, error) {
 	t.Helper()
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
@@ -903,7 +715,7 @@ func offlineRig(t *testing.T, f *fakeEtcd, starter *fakeStarter,
 			_ = os.RemoveAll(pidDir)
 		}
 	}
-	cfg := testRig(f, starter, procRoot)
+	cfg := testRig(f, compactor, procRoot)
 	cfg.ForceOffline = true
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
@@ -919,8 +731,8 @@ func TestRunOfflineStopFails(t *testing.T) {
 		failStop:   true,
 		statusJSON: []string{statusJSON(100, 100, 90)},
 	}
-	starter := &fakeStarter{calls: &f.calls}
-	_, err := offlineRig(t, f, starter, true)
+	compactor := &fakeCompactor{calls: &f.calls}
+	_, err := offlineRig(t, f, compactor, true)
 	if err == nil {
 		t.Fatal("Run err=nil want systemctl stop failure")
 	}
@@ -930,8 +742,8 @@ func TestRunOfflineStopFails(t *testing.T) {
 	if i := callIndex(f.calls, "systemctl start"); i >= 0 {
 		t.Fatalf("start ran although stop failed:\n%v", f.calls)
 	}
-	if i := callIndex(f.calls, "temp-etcd"); i >= 0 {
-		t.Fatalf("standalone spawned although stop failed:\n%v", f.calls)
+	if compactor.called {
+		t.Fatalf("bbolt compact ran although stop failed:\n%v", f.calls)
 	}
 }
 
@@ -943,8 +755,8 @@ func TestRunOfflineWaitPidExitFails(t *testing.T) {
 		healthy:    true,
 		statusJSON: []string{statusJSON(100, 100, 90)},
 	}
-	starter := &fakeStarter{calls: &f.calls}
-	_, err := offlineRig(t, f, starter, false) // pid dir stays
+	compactor := &fakeCompactor{calls: &f.calls}
+	_, err := offlineRig(t, f, compactor, false) // pid dir stays
 	if err == nil {
 		t.Fatal("Run err=nil want waitPidExit failure")
 	}
@@ -957,40 +769,8 @@ func TestRunOfflineWaitPidExitFails(t *testing.T) {
 	if start < 0 || start <= stop {
 		t.Fatalf("start=%d want after stop=%d:\n%v", start, stop, f.calls)
 	}
-	if starter.killed {
-		t.Fatal("standalone killed although it never started")
-	}
-}
-
-// TestRunOfflineStandaloneNeverHealthy: the standalone etcd never
-// passes `endpoint health` — Kill (with a failing Kill tolerated +
-// logged) and Wait still run, the service restarts, and the
-// "never came up" error surfaces.
-func TestRunOfflineStandaloneNeverHealthy(t *testing.T) {
-	f := &fakeEtcd{
-		healthy:    false, // endpoint health always fails
-		statusJSON: []string{statusJSON(100, 100, 90)},
-	}
-	starter := &fakeStarter{
-		calls:   &f.calls,
-		killErr: errors.New("fake: kill failed"),
-	}
-	out, err := offlineRig(t, f, starter, true)
-	if err == nil {
-		t.Fatal("Run err=nil want standalone-health failure")
-	}
-	if !strings.Contains(err.Error(), "never came up") {
-		t.Fatalf("err=%v want the standalone health failure", err)
-	}
-	if !starter.killed {
-		t.Fatal("standalone etcd not killed after health failure")
-	}
-	if !strings.Contains(out, "kill standalone etcd") {
-		t.Fatalf("kill error not logged:\n%s", out)
-	}
-	// Deferred restart still ran despite the mid-block failure.
-	if i := callIndex(f.calls, "systemctl start"); i < 0 {
-		t.Fatalf("service not restarted:\n%v", f.calls)
+	if compactor.called {
+		t.Fatal("bbolt compact ran although old etcd never exited")
 	}
 }
 
@@ -1003,16 +783,16 @@ func TestRunOfflineRestartFailsAfterSuccess(t *testing.T) {
 		failStart:  true,
 		statusJSON: []string{statusJSON(100, 100, 90)},
 	}
-	starter := &fakeStarter{calls: &f.calls}
-	_, err := offlineRig(t, f, starter, true)
+	compactor := &fakeCompactor{calls: &f.calls}
+	_, err := offlineRig(t, f, compactor, true)
 	if err == nil {
 		t.Fatal("Run err=nil want restart failure")
 	}
 	if !strings.Contains(err.Error(), "systemctl start") {
 		t.Fatalf("err=%v want the restart failure", err)
 	}
-	if !starter.killed {
-		t.Fatal("standalone etcd not killed after successful defrag")
+	if !compactor.called {
+		t.Fatal("bbolt compact was not called before restart failure")
 	}
 }
 
@@ -1024,10 +804,9 @@ func TestRunOfflineUnhealthyAfterRestart(t *testing.T) {
 		healthy:    true,
 		statusJSON: []string{statusJSON(100, 100, 90)},
 	}
-	starter := &fakeStarter{calls: &f.calls}
+	compactor := &fakeCompactor{calls: &f.calls}
 	// Flip healthy→false the moment `systemctl start` lands: the
-	// standalone phase saw a healthy fake, the post-restart wait
-	// does not.
+	// post-restart wait then sees an unhealthy etcd.
 	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
 	pidDir := filepath.Join(procRoot, "4242")
 	f.onCall = func(name string, args []string) {
@@ -1038,7 +817,7 @@ func TestRunOfflineUnhealthyAfterRestart(t *testing.T) {
 			f.healthy = false
 		}
 	}
-	cfg := testRig(f, starter, procRoot)
+	cfg := testRig(f, compactor, procRoot)
 	cfg.ForceOffline = true
 	var out strings.Builder
 	err := Run(context.Background(), cfg, &out)
@@ -1050,42 +829,22 @@ func TestRunOfflineUnhealthyAfterRestart(t *testing.T) {
 	}
 }
 
-func TestRunOfflineRejectsMultiMemberCluster(t *testing.T) {
+func TestRunOfflineSafeOnMultiMemberCluster(t *testing.T) {
 	f := &fakeEtcd{
 		healthy:     true,
 		memberCount: 3,
-		statusJSON:  []string{statusJSON(100, 5000, 1000), statusJSON(100, 5000, 1000)},
+		statusJSON: []string{
+			statusJSON(100, 5000, 1000),
+			statusJSON(100, 5000, 1000),
+			statusJSON(100, 1500, 1000),
+		},
 	}
-	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
-	var out strings.Builder
-	err := Run(context.Background(), testRig(f, starter, procRoot), &out)
-	if err == nil || !strings.Contains(err.Error(), "3 members") {
-		t.Fatalf("err=%v, want multi-member refusal", err)
+	compactor, _, err := runOffline(t, f, false)
+	if err != nil {
+		t.Fatalf("multi-member offline bbolt compact failed: %v", err)
 	}
-	if i := callIndex(f.calls, "systemctl"); i >= 0 {
-		t.Fatalf("systemctl ran on multi-member cluster:\n%v", f.calls)
-	}
-	if i := callIndex(f.calls, "temp-etcd"); i >= 0 {
-		t.Fatalf("temp-etcd ran on multi-member cluster:\n%v", f.calls)
-	}
-}
-
-func TestRunOfflineRejectsMemberListError(t *testing.T) {
-	f := &fakeEtcd{
-		healthy:        true,
-		failMemberList: true,
-		statusJSON:     []string{statusJSON(100, 5000, 1000), statusJSON(100, 5000, 1000)},
-	}
-	procRoot := fakeProc(t, map[int]string{4242: etcdProcCmdline})
-	starter := &fakeStarter{calls: &f.calls}
-	var out strings.Builder
-	err := Run(context.Background(), testRig(f, starter, procRoot), &out)
-	if err == nil || !strings.Contains(err.Error(), "member list") {
-		t.Fatalf("err=%v, want member list failure", err)
-	}
-	if i := callIndex(f.calls, "systemctl"); i >= 0 {
-		t.Fatalf("systemctl ran despite member list error:\n%v", f.calls)
+	if !compactor.called {
+		t.Fatal("expected native bbolt compact to succeed safely on 3-member cluster")
 	}
 }
 

@@ -89,15 +89,17 @@ type csiStalledItem struct {
 
 func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	now time.Time,
-	rep *probefw.SweepReport,
 ) {
-	p.csiEventCooldown.PruneExpired(now, csiEventCooldown)
+	log := sc.Log
+	rep := &sc.Report
+	emitted := sc.Check.Emitted()
+	sc.Check.EventCooldown().PruneExpired(now, csiEventCooldown)
 
 	leases, err := p.AllLeases(ctx)
 	if err != nil {
-		for k, lv := range p.opFrozen.Last() {
+		for k, lv := range emitted.Last() {
 			if isCSIOperatorName(k) {
 				rep.Carry(k, lv)
 			}
@@ -143,6 +145,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 
 	liveTrackKeys := map[string]bool{}
 	liveObjFSKeys := map[string]bool{}
+	var failedFSPrefixes []string
 
 	needAttacher := false
 	needPVC := false
@@ -240,13 +243,23 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 		}
 
 		if evalFailed {
-			p.carryFrozen(rep, entry.opName)
-			// Keep existing tracks for this lease on incomplete scan.
+			p.carryFrozen(rep, emitted, entry.opName)
+			// Keep existing tracks and first-seen timers for this lease/kind on incomplete scan.
 			prefix := entry.lease.Namespace + "/" + entry.lease.Name + "/"
 			for k := range p.csiZeroProg {
 				if strings.HasPrefix(k, prefix) {
 					liveTrackKeys[k] = true
 				}
+			}
+			switch entry.kind {
+			case csiKindAttacher:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/va/")
+			case csiKindProvisioner:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/pvc-pending/")
+			case csiKindResizer:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/pvc-resize/")
+			case csiKindSnapshotter:
+				failedFSPrefixes = append(failedFSPrefixes, "csi/vs/")
 			}
 			continue
 		}
@@ -285,7 +298,7 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 				[]string{entry.opName, r}, entry.opName+"/"+r)
 		}
 
-		p.emitCSISidecarEvent(ctx, log, now, entry, frozenReasons, sampleStalled)
+		p.emitCSISidecarEvent(ctx, sc, now, entry, frozenReasons, sampleStalled)
 		p.healCSISidecarLeader(ctx, log, now, entry, frozenReasons)
 	}
 
@@ -294,12 +307,22 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 			delete(p.csiZeroProg, k)
 		}
 	}
-	p.csiObjFirstSeen.Prune(func(k string) bool { return liveObjFSKeys[k] })
+	p.csiObjFirstSeen.Prune(func(k string) bool {
+		if liveObjFSKeys[k] {
+			return true
+		}
+		for _, pfx := range failedFSPrefixes {
+			if strings.HasPrefix(k, pfx) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (p *operatorWorkqueueCheck) emitCSISidecarEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	now time.Time,
 	entry csiLeaseEntry,
 	reasons []string,
@@ -311,7 +334,7 @@ func (p *operatorWorkqueueCheck) emitCSISidecarEvent(
 	if sample != nil && sample.desc != "" {
 		note += ": " + sample.desc
 	}
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.csiEventCooldown, cdKey, csiEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, p.CS, sc.Log, sc.Check.EventCooldown(), cdKey, csiEventCooldown, now, k8sevents.WarningEvent{
 		Namespace: entry.lease.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "coordination.k8s.io/v1",
@@ -322,7 +345,7 @@ func (p *operatorWorkqueueCheck) emitCSISidecarEvent(
 		},
 		Reason:            csiEventReason,
 		Note:              note,
-		ReportingInstance: cmp.Or(p.Name, CheckNameOperatorWorkqueue),
+		ReportingInstance: sc.Check.CheckName(),
 	})
 }
 

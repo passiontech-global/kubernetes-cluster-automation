@@ -136,6 +136,9 @@ type Etcd struct {
 	// EtcdMetricsFn fetches the local etcd /metrics body (WAL fsync
 	// histogram buckets & leader changes). nil → HTTPBodyStreamInsecure.
 	EtcdMetricsFn func(ctx context.Context, url string) (string, error)
+	// PeerDialFn optionally measures TCP dial RTT to a peer address
+	// (host:2380). nil → net.Dialer TCP dial.
+	PeerDialFn func(ctx context.Context, addr string) (time.Duration, error)
 }
 
 // Seams groups the injectable test-seam funcs. Every one has a

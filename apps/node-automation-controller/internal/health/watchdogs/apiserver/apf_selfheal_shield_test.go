@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -19,16 +20,31 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
+
+type apfShieldTestHarness struct {
+	*probefw.Deps
+	mc *probefw.ManagedCheck
+}
+
+func (h *apfShieldTestHarness) Run(ctx context.Context) probefw.Result {
+	return h.mc.Run(ctx)
+}
 
 // apfShieldCheck builds the check against a Deps wired to cs with an
 // explicit config — tests never rely on ambient env.
 func apfShieldCheck(t *testing.T, cs *fake.Clientset,
-	cfg apfShieldConfig) *apfSelfHealShieldCheck {
+	cfg apfShieldConfig) *apfShieldTestHarness {
 
 	t.Helper()
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	return &apfSelfHealShieldCheck{Deps: d, cfg: cfg}
+	c := &apfSelfHealShieldCheck{Deps: d, cfg: cfg}
+	mc := probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name: CheckNameAPFSelfHealShield,
+		Run:  c.run,
+	})
+	return &apfShieldTestHarness{Deps: d, mc: mc}
 }
 
 var apfTestCfg = apfShieldConfig{

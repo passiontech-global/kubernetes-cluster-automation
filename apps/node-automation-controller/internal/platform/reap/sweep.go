@@ -55,9 +55,8 @@ type Options[T any] struct {
 	// same-named object recreated since the list is not reaped.
 	Delete func(ctx context.Context, item T) error
 	// LogTarget, when set, emits the per-target ACTION line in the
-	// module's own wording — called after Confirm passes, before
-	// Delete, so the log sequence reads identically to the
-	// hand-rolled loops (ACTION line then the delete attempt).
+	// module's own wording — called after Delete succeeds (so dry-run /
+	// self-heal ErrSuppressed and failed deletes never emit false ACTION logs).
 	LogTarget func(log logr.Logger, item T)
 	// OnError handles a failed Confirm or Delete for one item —
 	// the module IncErrors its own queue and logs in its own
@@ -131,9 +130,6 @@ func Sweep[T any](ctx context.Context, log logr.Logger, items []T,
 		if ctx.Err() != nil {
 			return deleted, failed, false
 		}
-		if opts.LogTarget != nil {
-			opts.LogTarget(log, item)
-		}
 		if err := opts.Delete(ctx, item); err != nil {
 			if errors.Is(err, ErrSuppressed) {
 				continue
@@ -149,6 +145,9 @@ func Sweep[T any](ctx context.Context, log logr.Logger, items []T,
 				return deleted, failed, false
 			}
 			continue
+		}
+		if opts.LogTarget != nil {
+			opts.LogTarget(log, item)
 		}
 		deleted++
 	}

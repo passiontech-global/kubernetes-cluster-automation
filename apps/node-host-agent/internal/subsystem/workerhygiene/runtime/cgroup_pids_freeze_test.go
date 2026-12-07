@@ -210,6 +210,70 @@ func TestCgroupFrozenWedgeDetectAndOptInThaw(t *testing.T) {
 	}
 }
 
+func TestCgroupFreezeThawsAllScopesAndKeysCooldownPerScope(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Runtime.CgroupThawEnabled = true
+	cgRoot := filepath.Join(t.TempDir(), "cgroup")
+	setupCgroupV2Root(t, cgRoot)
+	e.H.Cfg.Runtime.CgroupRoot = cgRoot
+	uid := "11111111-2222-3333-4444-555555555566"
+	podSlice := makePodSliceDir(t, cgRoot, uid)
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.events"), "populated 1\nfrozen 0\n")
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.freeze"), "0\n")
+
+	scopeA := filepath.Join(podSlice, "cri-containerd-cidA.scope")
+	scopeB := filepath.Join(podSlice, "cri-containerd-cidB.scope")
+	wdepstest.WriteFile(t, filepath.Join(scopeA, "cgroup.events"), "populated 1\nfrozen 1\n")
+	wdepstest.WriteFile(t, filepath.Join(scopeA, "cgroup.freeze"), "1\n")
+	wdepstest.WriteFile(t, filepath.Join(scopeB, "cgroup.events"), "populated 1\nfrozen 0\n")
+	wdepstest.WriteFile(t, filepath.Join(scopeB, "cgroup.freeze"), "0\n")
+
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "multi", UID: types.UID(uid)},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "app-a", ContainerID: "containerd://cidA"},
+				{Name: "app-b", ContainerID: "containerd://cidB"},
+			},
+		},
+	}
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+	chk := e.H.Check(wdeps.CheckCgroupPidsFreeze)
+
+	// Freeze scopeA for 2 cycles -> thaws scopeA (cooldown starts for scopeA).
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if raw, _ := os.ReadFile(filepath.Join(scopeA, "cgroup.freeze")); string(raw) != "0" {
+		t.Fatalf("scopeA not thawed, got %q", string(raw))
+	}
+
+	// Re-freeze scopeA AND freeze scopeB inside cooldown: scopeB has its own
+	// per-scope cooldown and MUST thaw, while scopeA stays cooldown-held;
+	// also confirm both frozen scopes thaw together when not in cooldown.
+	wdepstest.WriteFile(t, filepath.Join(scopeA, "cgroup.freeze"), "1\n")
+	wdepstest.WriteFile(t, filepath.Join(scopeB, "cgroup.events"), "populated 1\nfrozen 1\n")
+	wdepstest.WriteFile(t, filepath.Join(scopeB, "cgroup.freeze"), "1\n")
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if raw, _ := os.ReadFile(filepath.Join(scopeB, "cgroup.freeze")); string(raw) != "0" {
+		t.Fatalf("scopeB must thaw independently of scopeA cooldown, got %q", string(raw))
+	}
+	if raw, _ := os.ReadFile(filepath.Join(scopeA, "cgroup.freeze")); strings.TrimSpace(string(raw)) != "1" {
+		t.Fatalf("scopeA must remain cooldown-blocked, got %q", string(raw))
+	}
+	// Advance past cooldown and verify BOTH frozen scopes thaw in one cycle.
+	e.Now = e.Now.Add(15 * time.Minute)
+	wdepstest.WriteFile(t, filepath.Join(scopeB, "cgroup.freeze"), "1\n")
+	chk.Run(context.Background(), ce)
+	if rawA, _ := os.ReadFile(filepath.Join(scopeA, "cgroup.freeze")); string(rawA) != "0" {
+		t.Fatalf("both-frozen cycle: scopeA not thawed, got %q", string(rawA))
+	}
+	if rawB, _ := os.ReadFile(filepath.Join(scopeB, "cgroup.freeze")); string(rawB) != "0" {
+		t.Fatalf("both-frozen cycle: scopeB not thawed, got %q", string(rawB))
+	}
+}
+
 func TestPodCgroupPidsPressureDetectGaugeAndSafeEvict(t *testing.T) {
 	uidApp := "22222222-2222-3333-4444-555555555551"
 	uidSys := "22222222-2222-3333-4444-555555555552"

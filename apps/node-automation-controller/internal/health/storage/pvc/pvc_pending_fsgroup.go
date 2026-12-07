@@ -239,7 +239,7 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 				podKey, pvcRuntimeFSGroupStallMinAge, strings.Join(h.pvcs, ","), volOpSummary)
 			runtimeFSGroupRep.Flag(pvcRuntimeFSGroupStallPostureGauge, podKey, []string{pod.Namespace, pod.Name})
 			summaryRep.Find(detail)
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "runtime-fsgroup-stall/"+podKey,
+			probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "runtime-fsgroup-stall/"+podKey,
 				pvcExtEventCooldown, now, k8sevents.WarningEvent{
 					Name:      k8sevents.TruncatedEventName("fsgroup-stall."+pod.Name, podKey, now),
 					Namespace: pod.Namespace,

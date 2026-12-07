@@ -29,12 +29,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -70,23 +68,25 @@ type livenessCascadeBaseline struct {
 }
 
 type livenessCascadeGuardCheck struct {
-	*probefw.Deps
-
-	breakEnabled bool
-
-	emitted          state.GaugeLedger[string]
-	eventCooldown    state.CooldownSet
+	breakEnabled     bool
 	restartBaselines map[string]*livenessCascadeBaseline
 }
 
 // NewLivenessProbeCascadeGuard constructs the liveness-probe-cascade-guard check,
 // resolving NODE_AUTOMATION_LIVENESS_CASCADE_BREAK_ENABLED once at construction.
 func NewLivenessProbeCascadeGuard(d *probefw.Deps) probefw.Check {
-	return &livenessCascadeGuardCheck{
-		Deps:             d,
+	c := &livenessCascadeGuardCheck{
 		breakEnabled:     envx.Gate("NODE_AUTOMATION_LIVENESS_CASCADE_BREAK_ENABLED", false),
 		restartBaselines: map[string]*livenessCascadeBaseline{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameLivenessProbeCascadeGuard,
+		Gauge:         livenessCascadeGauge,
+		WhyPrefix:     "liveness probe cascade detected: ",
+		JoinSep:       ", ",
+		EventCooldown: livenessCascadeEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type livenessCascadeWorkload struct {
@@ -110,25 +110,17 @@ type livenessCascadeFinding struct {
 	samplePodName string
 }
 
-func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, livenessCascadeEventCooldown)
+func (c *livenessCascadeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	deps := sc.Deps
+	now := sc.Now
 
-	var rep probefw.SweepReport
-
-	events, err := c.EventsWithReason(ctx, "Unhealthy")
+	events, err := deps.EventsWithReason(ctx, "Unhealthy")
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			log.V(1).Info("liveness-probe-cascade-guard skipped (403 events)", "error", err)
-			rep.CarryLedger(&c.emitted, "events list forbidden (403)")
-			return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-				"liveness probe cascade detected: ", ", ")
+			sc.Log.V(1).Info("liveness-probe-cascade-guard skipped (403 events)", "error", err)
+			return sc.CarryFinish("events list forbidden (403)")
 		}
-		rep.CarryLedger(&c.emitted, "events list error")
-		rep.InfraErr(fmt.Errorf("list unhealthy events: %w", err))
-		return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-			"liveness probe cascade detected: ", ", ")
+		return sc.CarryInfraFinish("events list error", fmt.Errorf("list unhealthy events: %w", err))
 	}
 
 	livenessFailPods := map[string][]string{} // podKey -> containers
@@ -148,45 +140,25 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 		livenessFailPods[podKey] = append(livenessFailPods[podKey], livenessCascadeContainerFromFieldPath(ev.InvolvedObject.FieldPath))
 	}
 
-	pods, err := c.AllPods(ctx)
+	pods, err := deps.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-			"liveness probe cascade detected: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
-	deps, err := c.AllDeployments(ctx)
+	wDeps, err := deps.AllDeployments(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "deployment list error")
-		rep.InfraErr(fmt.Errorf("list deployments: %w", err))
-		return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-			"liveness probe cascade detected: ", ", ")
+		return sc.CarryInfraFinish("deployment list error", fmt.Errorf("list deployments: %w", err))
 	}
-	stss, err := c.AllStatefulSets(ctx)
+	stss, err := deps.AllStatefulSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "statefulset list error")
-		rep.InfraErr(fmt.Errorf("list statefulsets: %w", err))
-		return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-			"liveness probe cascade detected: ", ", ")
+		return sc.CarryInfraFinish("statefulset list error", fmt.Errorf("list statefulsets: %w", err))
 	}
-	rss, err := c.AllReplicaSets(ctx)
+	rss, err := deps.AllReplicaSets(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "replicaset list error")
-		rep.InfraErr(fmt.Errorf("list replicasets: %w", err))
-		return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-			"liveness probe cascade detected: ", ", ")
+		return sc.CarryInfraFinish("replicaset list error", fmt.Errorf("list replicasets: %w", err))
 	}
 
-	workloads := livenessCascadeIndexWorkloads(deps, stss)
-	rsOwner := map[string]string{}
-	for i := range rss {
-		for _, ref := range rss[i].OwnerReferences {
-			if ref.Kind == "Deployment" {
-				rsOwner[rss[i].Namespace+"/"+rss[i].Name] = rss[i].Namespace + "/" + ref.Name
-				break
-			}
-		}
-	}
+	workloads := livenessCascadeIndexWorkloads(wDeps, stss)
+	rsOwners := probefw.IndexReplicaSetOwners(rss)
 
 	liveBaselines := map[string]bool{}
 	podsByWorkload := map[string][]*corev1.Pod{}
@@ -205,7 +177,7 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 				restartedPods[podKey] = true
 			}
 		}
-		if wKey := livenessCascadeWorkloadForPod(pod, rsOwner); wKey != "" {
+		if wKey := livenessCascadeWorkloadForPod(pod, rsOwners); wKey != "" {
 			podsByWorkload[wKey] = append(podsByWorkload[wKey], pod)
 		}
 	}
@@ -265,7 +237,7 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 		slices.Sort(containers)
 
 		tupleKey := w.ns + "/" + w.kind + "/" + w.name
-		rep.Emit(livenessCascadeGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{w.ns, w.kind, w.name},
 			fmt.Sprintf("%s/%s %s (%d/%d pods)", w.ns, w.kind, w.name, affected, total))
 
@@ -277,21 +249,20 @@ func (c *livenessCascadeGuardCheck) Run(ctx context.Context) probefw.Result {
 			samplePodName: samplePod,
 		}
 		findings = append(findings, f)
-		c.emitWarning(ctx, log, now, f)
+		c.emitWarning(ctx, sc, f)
 	}
 
 	// Auto-clear storm hold / pause on workloads that have recovered.
-	c.maybeClearRecoveredHolds(ctx, log, now, workloads, cascadingWorkloads, podsByWorkload, livenessFailPods)
+	c.maybeClearRecoveredHolds(ctx, sc, workloads, cascadingWorkloads, podsByWorkload, livenessFailPods)
 
 	// Apply opt-in storm hold / rollout pause on cascading workloads.
 	for _, f := range findings {
 		if c.shouldBreakWorkload(ctx, f.workload.ns, f.workload.obj) {
-			c.applyCascadeBreak(ctx, log, now, f)
+			c.applyCascadeBreak(ctx, sc, f)
 		}
 	}
 
-	return rep.Result(&c.emitted, livenessCascadeGauge.DeleteLabelValues,
-		"liveness probe cascade detected: ", ", ")
+	return sc.Finish()
 }
 
 func (c *livenessCascadeGuardCheck) observeRestart(
@@ -406,16 +377,10 @@ func livenessCascadeIndexWorkloads(deps []appsv1.Deployment, stss []appsv1.State
 	return out
 }
 
-func livenessCascadeWorkloadForPod(pod *corev1.Pod, rsOwner map[string]string) string {
-	for _, ref := range pod.OwnerReferences {
-		switch ref.Kind {
-		case "ReplicaSet":
-			if depKey := rsOwner[pod.Namespace+"/"+ref.Name]; depKey != "" {
-				return "Deployment/" + depKey
-			}
-		case "StatefulSet":
-			return "StatefulSet/" + pod.Namespace + "/" + ref.Name
-		}
+func livenessCascadeWorkloadForPod(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference) string {
+	kind, name := probefw.ResolvePodWorkloadOwner(pod, rsOwners)
+	if kind == "Deployment" || kind == "StatefulSet" {
+		return kind + "/" + pod.Namespace + "/" + name
 	}
 	return ""
 }

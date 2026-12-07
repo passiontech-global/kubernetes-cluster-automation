@@ -98,7 +98,7 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -164,7 +164,7 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPNodeClaimGuardCheck
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

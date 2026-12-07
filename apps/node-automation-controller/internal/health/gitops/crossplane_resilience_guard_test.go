@@ -248,8 +248,8 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 		t.Fatalf("expected live-bucket-1 paused annotation=true, got %q", got)
 	}
 
-	// Verify Warning Event emitted.
-	evts, err := cs.EventsV1().Events("crossplane-system").List(t.Context(), metav1.ListOptions{})
+	// Verify Warning Event emitted (cluster-scoped Regarding posts in "default").
+	evts, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evts.Items) == 0 || evts.Items[0].Reason != crossplaneEventMassDelete {
 		t.Fatalf("expected CrossplaneMassDeleteDetected event, got len=%d err=%v", len(evts.Items), err)
 	}
@@ -292,13 +292,14 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		dyn := crossplaneNewDyn(nil, objs...)
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
 			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
 		}
-		probetest.FreezeNow(chk.Deps, now)
+		probetest.FreezeNow(d, now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass when deleting CRs have Orphan policy, got %+v", res)
 		}
@@ -321,13 +322,14 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		dyn := crossplaneNewDyn(nil, objs...)
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
 			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
 		}
-		probetest.FreezeNow(chk.Deps, now)
+		probetest.FreezeNow(d, now)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL detection even with pause disabled")
 		}
@@ -356,20 +358,21 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		dyn := crossplaneNewDyn(nil, objs...)
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
 			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
 		}
-		probetest.FreezeNow(chk.Deps, now)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-dryrun", metav1.GetOptions{})
 		if got.GetAnnotations()[crossplanePausedAnno] == "true" {
 			t.Fatal("expected live-dryrun NOT paused during dry-run")
 		}
 		// Budget grant must have been refunded because dry-run suppressed the write.
 		heal.ConfigureDryRun(false, nil)
-		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
+		proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet heal budget grant refunded after dry-run suppression")
 		}
@@ -470,20 +473,21 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 			return false, nil, nil
 		})
 
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
 			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
 		}
-		probetest.FreezeNow(chk.Deps, now)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		got2, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-2", metav1.GetOptions{})
 		if got2.GetAnnotations()[crossplanePausedAnno] != "true" {
 			t.Fatal("expected live-2 to be paused")
 		}
 		// Budget of 1 must remain spent because CR #2 executed a write.
-		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: now})
+		proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: now})
 		if proceed {
 			t.Fatal("expected fleet budget to remain consumed after CR #2 succeeded")
 		}
@@ -510,16 +514,17 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: crossplaneTestBucketGVR.Group, Resource: "buckets"}, pa.GetName())
 		})
 
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
 			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
 		}
-		probetest.FreezeNow(chk.Deps, now)
+		probetest.FreezeNow(d, now)
 
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		// Budget must be refunded once when every CR returned 404.
-		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
+		proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet budget refunded once when all CRs returned 404")
 		}
@@ -584,9 +589,9 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			sawBucketList = true
 			return false, nil, nil
 		})
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if !sawBucketList {
 			t.Fatal("expected managed bucket CRD to be listed")
 		}
@@ -641,19 +646,19 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			return false, nil, nil
 		})
 
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn))
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now)
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 
 		// Transient revision list error must NOT wipe providerrev/ firstSeen timer.
 		failRev = true
-		probetest.FreezeNow(chk.Deps, now.Add(5*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 
 		// Recover after 11m -> timer persisted, immediately flags ProviderRevision.
 		failRev = false
-		probetest.FreezeNow(chk.Deps, now.Add(11*time.Minute))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(chk.(*probefw.ManagedCheck).Deps(), now.Add(11*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.(*probefw.ManagedCheck).Deps(), chk)
 		if res.Pass || !strings.Contains(res.Why, "ProviderRevision/provider-aws-rev1") {
 			t.Fatalf("expected preserved firstSeen timer to flag ProviderRevision at 11m, got %+v", res)
 		}
@@ -725,12 +730,13 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(w1, provPod, siblingPod)
 		dyn := crossplaneNewDyn(nil, provHealthy)
-		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
-		chk.lastMRAuthStorms = map[string]string{"provider-aws": "CachedAuthError"}
-		chk.managedCadence.Record(now.Add(-5*time.Minute), probefw.Result{Pass: false})
+		d := probetest.NewDeps(cs, dyn)
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(d)
+		inner.lastMRAuthStorms = map[string]string{"provider-aws": "CachedAuthError"}
+		inner.managedCadence.Record(now.Add(-5*time.Minute), probefw.Result{Pass: false})
 
-		probetest.FreezeNow(chk.Deps, now)
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(d, now)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("expected cached MR auth storm to keep reporting failure between cadence windows")
 		}
@@ -811,16 +817,16 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "sqs.aws.upbound.io", Resource: "queues"}, "", errors.New("forbidden"))
 		})
 		p := probetest.NewDeps(cs, dyn)
-		chk := NewCrossplaneResilienceGuardCheck(p).(*crossplaneResilienceGuardCheck)
-		chk.lastMRAuthStorms = map[string]string{"provider-aws": "PriorAuthError"}
+		inner, chk := newCrossplaneResilienceGuardCheckForTest(p)
+		inner.lastMRAuthStorms = map[string]string{"provider-aws": "PriorAuthError"}
 		probetest.FreezeNow(p, now)
 
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected preserved cached MR auth storm failure across GVR 403, got %+v", res)
 		}
-		if chk.lastMRAuthStorms["provider-aws"] != "PriorAuthError" {
-			t.Fatalf("expected lastMRAuthStorms preserved when GVR list failed, got %v", chk.lastMRAuthStorms)
+		if inner.lastMRAuthStorms["provider-aws"] != "PriorAuthError" {
+			t.Fatalf("expected lastMRAuthStorms preserved when GVR list failed, got %v", inner.lastMRAuthStorms)
 		}
 
 		// M4: panic inside managed-resource fan-out recovers cleanly as error rather than crashing.
@@ -829,11 +835,48 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			panic("simulated client panic")
 		})
 		pPanic := probetest.NewDeps(cs, dynPanic)
-		chkPanic := NewCrossplaneResilienceGuardCheck(pPanic).(*crossplaneResilienceGuardCheck)
+		chkPanic := NewCrossplaneResilienceGuardCheck(pPanic)
 		probetest.FreezeNow(pPanic, now)
 		resPanic := probetest.Drive(t, t.Context(), pPanic, chkPanic)
 		if resPanic.Infra == nil {
 			t.Fatalf("expected recovered panic surfaced as Infra error, got %+v", resPanic)
 		}
 	})
+}
+
+func TestCrossplaneIsAuthErrorTextAnchoring(t *testing.T) {
+	shouldMatch := []string{
+		"HTTP 401",
+		"HTTP/1.1 403 Forbidden",
+		"status code: 401",
+		"status=403",
+		"code=403",
+		"received 401 from upstream",
+		"401",
+		"403",
+		"Unauthorized",
+		"Unauthenticated",
+		"InvalidClientTokenId",
+	}
+	for _, s := range shouldMatch {
+		if !crossplaneIsAuthErrorText(s) {
+			t.Errorf("crossplaneIsAuthErrorText(%q) = false, want true", s)
+		}
+	}
+
+	shouldNotMatch := []string{
+		"request took 401ms",
+		"403ms latency",
+		"arn:aws:iam::123401567890:role/app",
+		"arn:aws:iam::987403111222:role/app",
+		"version v1.403.0",
+		"certificate authority sync",
+		"auth-proxy deployment ready",
+		"port 4030 unreachable",
+	}
+	for _, s := range shouldNotMatch {
+		if crossplaneIsAuthErrorText(s) {
+			t.Errorf("crossplaneIsAuthErrorText(%q) = true, want false", s)
+		}
+	}
 }

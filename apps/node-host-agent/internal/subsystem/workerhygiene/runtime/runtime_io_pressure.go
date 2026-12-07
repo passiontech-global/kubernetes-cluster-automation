@@ -275,38 +275,32 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	// PSI/diskstats-avg conditions above catch a slow disk; this
 	// catches a DEAD one that never reports await.
 	freezeCond := hadPrev && dtMs > 0 && freezeDisks > 0
+	latched := false
 	if slowCond {
-		c.diskSlowFails++
+		if !subframe.Pending(diskSlowIOConsecNeeded, &c.diskSlowFails,
+			fmt.Sprintf("suspect: disk-slow-io max_await=%.1fms psi_avg60=%.1f",
+				maxAwait, avg60),
+			c.d.State.AppendLog) {
+			c.d.State.Enter(latchdefs.LatchDiskSlowIO, fmt.Sprintf(
+				"max_await=%.1fms psi_avg60=%.1f fails=%d",
+				maxAwait, avg60, c.diskSlowFails))
+			latched = true
+		}
 	} else {
 		c.diskSlowFails = 0
 	}
 	if freezeCond {
-		c.inflightFreezeFails++
+		if !subframe.Pending(diskSlowIOConsecNeeded, &c.inflightFreezeFails,
+			fmt.Sprintf("suspect: disk-inflight-freeze frozen_disks=%d inflight=%d ios_delta=0",
+				freezeDisks, freezeInflight),
+			c.d.State.AppendLog) {
+			c.d.State.Enter(latchdefs.LatchDiskSlowIO, fmt.Sprintf(
+				"frozen_disks=%d inflight=%d fails=%d",
+				freezeDisks, freezeInflight, c.inflightFreezeFails))
+			latched = true
+		}
 	} else {
 		c.inflightFreezeFails = 0
-	}
-	latched := false
-	if c.diskSlowFails >= diskSlowIOConsecNeeded {
-		c.d.State.Enter(latchdefs.LatchDiskSlowIO, fmt.Sprintf(
-			"max_await=%.1fms psi_avg60=%.1f fails=%d",
-			maxAwait, avg60, c.diskSlowFails))
-		latched = true
-	} else if slowCond {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: disk-slow-io max_await=%.1fms psi_avg60=%.1f%s",
-			maxAwait, avg60,
-			subframe.Progress(c.diskSlowFails, diskSlowIOConsecNeeded)))
-	}
-	if c.inflightFreezeFails >= diskSlowIOConsecNeeded {
-		c.d.State.Enter(latchdefs.LatchDiskSlowIO, fmt.Sprintf(
-			"frozen_disks=%d inflight=%d fails=%d",
-			freezeDisks, freezeInflight, c.inflightFreezeFails))
-		latched = true
-	} else if freezeCond {
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: disk-inflight-freeze frozen_disks=%d inflight=%d ios_delta=0%s",
-			freezeDisks, freezeInflight,
-			subframe.Progress(c.inflightFreezeFails, diskSlowIOConsecNeeded)))
 	}
 	// The latch clears only when BOTH detectors' streaks have reset —
 	// a freeze must not be masked by the slow-IO path going quiet.

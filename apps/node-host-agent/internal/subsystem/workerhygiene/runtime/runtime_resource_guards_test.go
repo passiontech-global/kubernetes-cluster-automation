@@ -772,6 +772,38 @@ func TestClockJumpDeleteFailDoesNotEmitActionLog(t *testing.T) {
 	}
 }
 
+func TestClockJumpIgnoresPreStepCRILogLinesAndMatchesPostStep(t *testing.T) {
+	e := fixture(t)
+	ctx := context.Background()
+	konn := konnPodOnNode(wdepstest.UIDC)
+	if _, err := e.CS.CoreV1().Pods("kube-system").Create(ctx, konn, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	logs := t.TempDir()
+	e.H.Cfg.Disk.PodLogsDir = logs
+	logFile := filepath.Join(logs, "kube-system_konnectivity-agent-abc12_"+wdepstest.UIDC, "konnectivity-agent", "0.log")
+	steppedAt := e.Now.Add(-1 * time.Minute)
+	wdepstest.WriteFile(t, filepath.Join(e.StateDir, "clock-stepped-at"), fmt.Sprintf("%d\n", steppedAt.Unix()))
+
+	// Pre-step CRI line: must NOT delete konn.
+	preLine := steppedAt.Add(-2*time.Minute).UTC().Format(time.RFC3339Nano) + " stderr F E0101 401 Unauthorized\n"
+	wdepstest.WriteFile(t, logFile, preLine)
+	env := &wdeps.CycleEnv{Pods: []corev1.Pod{*konn}, APIOK: true, WorkerActive: true}
+	chk := wdepstest.Check[*runtime.ClockJumpCheck](e.H, wdeps.CheckClockJump)
+	chk.Run(ctx, env)
+	if n := len(wdepstest.DeleteActions(e.CS)); n != 0 {
+		t.Fatalf("pre-step CRI 401 line falsely triggered pod delete: deletes=%d", n)
+	}
+
+	// Post-step CRI line appended: MUST delete konn.
+	postLine := preLine + steppedAt.Add(10*time.Second).UTC().Format(time.RFC3339Nano) + " stderr F E0101 401 Unauthorized\n"
+	wdepstest.WriteFile(t, logFile, postLine)
+	chk.Run(ctx, env)
+	if n := len(wdepstest.DeleteActions(e.CS)); n != 1 {
+		t.Fatalf("post-step CRI 401 line did not trigger pod delete: deletes=%d", n)
+	}
+}
+
 // --- orphan-hostpath early return ---
 
 func TestOrphanHostPathEarlyReturnSkipsPVList(t *testing.T) {

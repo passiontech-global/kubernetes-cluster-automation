@@ -171,8 +171,12 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	cfg.ApplyDefaults()
 	d := &cdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
 	if cfg.StartupWatchdog != nil {
-		cp := *cfg.StartupWatchdog
-		d.WdApplied = &cp
+		d.WdApplied = cfg.StartupWatchdog
+		if d.Cfg.Watchdog == nil {
+			d.Cfg.Watchdog = cfg.StartupWatchdog
+		}
+	} else if cfg.Watchdog != nil {
+		d.WdApplied = cfg.Watchdog
 	}
 	// The store binds the shared timex.Cell — a post-New
 	// cfg.Clock.Set is observed by it
@@ -442,6 +446,8 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 	h.RefreshWatchdogConf()
 	h.BeginJournalCycle()
 	defer h.EndJournalCycle()
+	h.BeginProcCycle()
+	defer h.EndProcCycle()
 	subframe.Dispatch(ctx, nil, h.Cycles, h.groups)
 }
 

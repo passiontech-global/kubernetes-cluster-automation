@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // shRabbitPod builds a rabbitmq-labeled pod in the suspended-listener
@@ -88,7 +89,7 @@ func TestCheckRabbitMQSuspendedHeals(t *testing.T) {
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer1, peer2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 	before := func() float64 {
 		m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
@@ -183,9 +184,9 @@ func TestCheckRabbitMQSuspendedQuorumUnsafe(t *testing.T) {
 	peerDown := shRabbitPod("mq", "rabbitmq-1", "u1", true, false) // also unready
 	cs := fake.NewSimpleClientset(sts, stuck, peerDown)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -205,9 +206,9 @@ func TestCheckRabbitMQSuspendedNoSTSOwner(t *testing.T) {
 	stuck.OwnerReferences = nil // bare pod — no quorum chain
 	cs := fake.NewSimpleClientset(stuck)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -233,11 +234,11 @@ func TestCheckRabbitMQSuspendedCooldown(t *testing.T) {
 	peer := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk, st := newRabbitMQSuspendedCheckForTest(p)
 	p.Now = func() time.Time { return base }
-	chk.rbSuspendedSince.
+	chk.FirstSeen().
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
-	chk.rbHealed.
+	st.rbHealed.
 		Stamp("mq/rabbitmq-0", base.Add(-10*time.Minute))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -273,7 +274,7 @@ func TestCheckRabbitMQSuspendedPrunesAbsentPodCounterSeries(t *testing.T) {
 		rabbitMQSuspendedHealsTotal.DeleteLabelValues("mq", "rabbitmq-0")
 	})
 
-	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	chk := NewRabbitMQSuspendedCheck(p).(*probefw.ManagedCheck)
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
 		map[string]string{"namespace": "mq", "pod": "rabbitmq-0"}); m == nil {

@@ -46,28 +46,14 @@ const defaultSAPubHostPath = "var/lib/k0s/pki/sa.pub"
 // defaultFrontProxyCAHostPath is the front-proxy-ca.crt path relative to HostRoot.
 const defaultFrontProxyCAHostPath = "var/lib/k0s/pki/front-proxy-ca.crt"
 
-// saPubHashHelp is the HELP text shared with the controllerhygiene
-// textfile writer — the textfile collector rejects a family whose
-// HELP lines disagree across .prom files, so both emitters must
-// carry the identical sentence.
-const saPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount " +
-	"token signer public key (sa.pub) — a differing hash across " +
-	"control-plane nodes is signer key skew (TokenRequest 401s)."
-
-// frontProxyCAHashHelp matches controllerhygiene/pki so node_exporter
-// textfile collector never sees conflicting HELP strings.
-const frontProxyCAHashHelp = "SHA-256 fingerprint of the k0s front-proxy " +
-	"CA certificate (front-proxy-ca.crt) — a differing hash across " +
-	"control-plane nodes indicates aggregation CA skew."
-
 var descSAPubHash = prometheus.NewDesc(
 	"node_k0s_sa_pub_fingerprint_hash",
-	saPubHashHelp,
+	SAPubHashHelp,
 	[]string{"node", "sha256"}, nil)
 
 var descFrontProxyCAHash = prometheus.NewDesc(
 	"node_k0s_front_proxy_ca_fingerprint_hash",
-	frontProxyCAHashHelp,
+	FrontProxyCAHashHelp,
 	[]string{"node", "sha256"}, nil)
 
 // collectSAPubFingerprint emits node_k0s_sa_pub_fingerprint_hash on
@@ -91,7 +77,7 @@ func (c *Collector) collectSAPubFingerprint(ch chan<- prometheus.Metric) {
 	if err != nil {
 		return
 	}
-	ch <- prometheus.MustNewConstMetric(descSAPubHash,
+	emitConstMetric(ch, descSAPubHash,
 		prometheus.GaugeValue, 1, c.cfg.NodeName, sum)
 }
 
@@ -104,7 +90,7 @@ func (c *Collector) collectFrontProxyCAFingerprint(ch chan<- prometheus.Metric) 
 	if err != nil {
 		return
 	}
-	ch <- prometheus.MustNewConstMetric(descFrontProxyCAHash,
+	emitConstMetric(ch, descFrontProxyCAHash,
 		prometheus.GaugeValue, 1, c.cfg.NodeName, sum)
 }
 
@@ -171,6 +157,7 @@ func pemMinNotAfter(data []byte) (int64, bool) {
 // pods and standalone hosts emit identical series.
 func (c *Collector) collectPKICerts(ch chan<- prometheus.Metric) {
 	now := c.cfg.Clock.Now().Unix()
+	seenLabels := make(map[string]bool)
 	for _, src := range c.cfg.PKICertPaths {
 		for _, f := range pkiCertFiles(src) {
 			// Stat-key cache: the PEM+x509 walk only re-runs when the
@@ -191,7 +178,12 @@ func (c *Collector) collectPKICerts(ch chan<- prometheus.Metric) {
 			if !strings.HasPrefix(label, "/") {
 				label = "/" + label
 			}
-			ch <- prometheus.MustNewConstMetric(descPKIDays,
+			label = sanitizeMetricLabel(label)
+			if seenLabels[label] {
+				continue
+			}
+			seenLabels[label] = true
+			emitConstMetric(ch, descPKIDays,
 				prometheus.GaugeValue, days, c.cfg.NodeName, label)
 		}
 	}

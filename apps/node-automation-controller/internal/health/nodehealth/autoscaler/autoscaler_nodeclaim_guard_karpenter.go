@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -64,15 +63,18 @@ func (t *karpenterThrashTarget) displayName() string {
 
 func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	claims []unstructured.Unstructured,
-	rep *probefw.SweepReport,
 ) bool {
+	d := sc.Deps
+	rep := &sc.Report
 	var poolRep probefw.SweepReport
 	var thrashRep probefw.SweepReport
 
-	pools, err := c.safeAllUnstructured(ctx, nodeClaimGVRNodePool)
+	pools, poolGVR, err := kube.ListFirstGVR(ctx, []schema.GroupVersionResource{
+		nodeClaimGVRNodePool,
+		{Group: "karpenter.sh", Version: "v1beta1", Resource: "nodepools"},
+	}, d.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
@@ -94,34 +96,34 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 		return false
 	}
 
-	pods, podErr := c.AllPods(ctx)
+	pods, podErr := d.AllPods(ctx)
 	if podErr != nil {
 		poolRep.CarryLedgerTo(&c.emittedPoolSat, "pods list error", rep, nil)
 		if !apierrors.IsForbidden(podErr) {
 			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
 		}
 	} else {
-		c.scanNodePoolLimits(ctx, log, now, pools, pods, &poolRep, rep)
+		c.scanNodePoolLimits(ctx, sc, poolGVR, pools, pods, &poolRep)
 	}
 	poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 
-	c.scanConsolidationThrash(ctx, log, now, pools, claims, pods, podErr, &thrashRep, rep)
+	c.scanConsolidationThrash(ctx, sc, pools, claims, pods, podErr, &thrashRep)
 	thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
 	return len(pools) > 0
 }
 
 func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
+	poolGVR schema.GroupVersionResource,
 	pools []unstructured.Unstructured,
 	pods []corev1.Pod,
 	poolRep *probefw.SweepReport,
-	rep *probefw.SweepReport,
 ) {
 	if !hasUnschedulablePendingPod(pods) {
 		return
 	}
+	rep := &sc.Report
 
 	for i := range pools {
 		np := &pools[i]
@@ -148,18 +150,21 @@ func (c *nodeClaimGuardCheck) scanNodePoolLimits(
 			rep.Find(fmt.Sprintf("NodePool/%s %s limit %.0f%% saturated with Unschedulable Pending pods",
 				np.GetName(), resName, ratio*100))
 
+			if sc.Events == nil {
+				continue
+			}
 			cdKey := "nodepool.sat." + np.GetName() + "." + resName
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: "kube-system",
+			sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
-					APIVersion: nodeClaimGVRNodePool.GroupVersion().String(),
+					APIVersion: poolGVR.GroupVersion().String(),
 					Kind:       "NodePool",
 					Name:       np.GetName(),
 					UID:        np.GetUID(),
 				},
 				Reason:            nodeClaimPoolSaturatedEventReason,
 				Note:              fmt.Sprintf("Karpenter NodePool %s %s usage at %.1f%% of spec.limits while Pending pods are Unschedulable", np.GetName(), resName, ratio*100),
-				ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard),
+				ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 			})
 		}
 	}
@@ -215,16 +220,18 @@ func parseUnstructuredQuantity(raw any) (float64, bool) {
 
 func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pools []unstructured.Unstructured,
 	claims []unstructured.Unstructured,
 	pods []corev1.Pod,
 	podErr error,
 	thrashRep *probefw.SweepReport,
-	rep *probefw.SweepReport,
 ) {
-	events, evErr := c.AllEvents(ctx)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	rep := &sc.Report
+	events, evErr := d.AllEvents(ctx)
 	if evErr != nil {
 		if apierrors.IsForbidden(evErr) {
 			thrashRep.CarryLedgerTo(&c.emittedThrash, "events list forbidden (403)", rep, nil)
@@ -257,7 +264,7 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 	depByKey := make(map[string]*appsv1.Deployment)
 	if len(recent) > 0 || c.antiThrashEnabled {
 		var depErr error
-		deps, depErr = c.AllDeployments(ctx)
+		deps, depErr = d.AllDeployments(ctx)
 		if depErr != nil {
 			log.Info("WARN: deployments list failed during Karpenter consolidation check", "error", depErr)
 		} else {
@@ -269,14 +276,14 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 
 	var rsOwners map[string]metav1.OwnerReference
 	if len(recent) > 0 || (c.antiThrashEnabled && len(pods) > 0) {
-		if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
+		if rss, rsErr := d.AllReplicaSets(ctx); rsErr == nil {
 			rsOwners = probefw.IndexReplicaSetOwners(rss)
 		}
 	}
 
 	if len(recent) == 0 {
 		if c.antiThrashEnabled {
-			c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, pods, rsOwners, map[string]bool{})
+			reconcileAntiThrashRemovals(ctx, d, log, now, pools, deps, pods, rsOwners, map[string]bool{})
 		}
 		return
 	}
@@ -288,7 +295,7 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		}
 	}
 	nodePoolByNode := map[string]string{}
-	nodes, nErr := c.AllNodes(ctx)
+	nodes, nErr := d.AllNodes(ctx)
 	if nErr != nil {
 		log.Info("WARN: nodes list failed during Karpenter consolidation check", "error", nErr)
 	} else {
@@ -352,18 +359,21 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		rep.Find(fmt.Sprintf("%s consolidation thrash (%d events in %s)",
 			t.displayName(), t.count, nodeClaimConsolidationWindow))
 
+		if sc.Events == nil {
+			continue
+		}
 		eventNS := t.ns
 		if eventNS == "" {
-			eventNS = "kube-system"
+			eventNS = metav1.NamespaceDefault
 		}
 		regarding := thrashRegardingRef(t, poolByName, depByKey)
 		cdKey := "nodeclaim.thrash." + t.ns + "." + t.kind + "." + t.workload
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, k8sevents.WarningEvent{
+		sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 			Namespace:         eventNS,
 			Regarding:         regarding,
 			Reason:            nodeClaimThrashEventReason,
 			Note:              fmt.Sprintf("Karpenter consolidation thrashing on %s: %d Disrupted/Consolidated events in %s", t.displayName(), t.count, nodeClaimConsolidationWindow),
-			ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard),
+			ReportingInstance: cmp.Or(sc.Check.CheckName(), CheckNameAutoscalerNodeClaimGuard),
 		})
 	}
 
@@ -377,8 +387,8 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 	if !c.antiThrashEnabled {
 		return
 	}
-	c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, pods, rsOwners, thrashingKeys)
-	c.applyAntiThrashStamps(ctx, log, now, thrashing, poolByName, depByKey, pods, rsOwners)
+	reconcileAntiThrashRemovals(ctx, d, log, now, pools, deps, pods, rsOwners, thrashingKeys)
+	applyAntiThrashStamps(ctx, d, log, now, thrashing, poolByName, depByKey, pods, rsOwners)
 }
 
 func resolveKarpenterThrashTarget(

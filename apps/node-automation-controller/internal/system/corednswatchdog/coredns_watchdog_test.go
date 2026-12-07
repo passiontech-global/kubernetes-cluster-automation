@@ -1067,7 +1067,7 @@ func TestBoundedForEachBound(t *testing.T) {
 	seen := make([]bool, items)
 	done := make(chan struct{})
 	go func() {
-		boundedForEach(make([]string, items), func(i int) {
+		boundedForEach(t.Context(), make([]string, items), func(i int) {
 			mu.Lock()
 			inFlight++
 			if inFlight > maxInFlight {

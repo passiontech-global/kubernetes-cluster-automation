@@ -195,7 +195,7 @@ func (s *fileScan) inspect(n ast.Node) visitFrame {
 	case *ast.AssignStmt:
 		if e.Tok == token.DEFINE && len(s.scopes) > 0 {
 			frame.assignDecl = e
-		} else if e.Tok == token.ASSIGN {
+		} else if e.Tok != token.DEFINE {
 			s.taintReassignedRangeVars(e)
 		}
 	case *ast.ValueSpec:
@@ -277,13 +277,124 @@ func (s *fileScan) scanRange(e *ast.RangeStmt) bool {
 	if len(names) == 0 {
 		return false
 	}
+	preDynKey, preDynVal := scanRangeBodyReassigns(e.Body, names)
 	s.stack = append(s.stack, &rangeFrame{
 		body: e.Body, names: names,
 		coverKey: coverKey, coverValue: coverValue,
-		dynKey: dynKey, dynValue: dynValue,
+		dynKey: dynKey || preDynKey, dynValue: dynValue || preDynVal,
 		scopeDepth: len(s.scopes),
 	})
 	return true
+}
+
+// scanRangeBodyReassigns pre-scans a range loop body for non-defining
+// assignments (=, +=, etc.) targeting the loop's own bound variables (ignoring
+// inner shadowed declarations), so mutations inside inner loops or after an env
+// read still taint the frame.
+func scanRangeBodyReassigns(body *ast.BlockStmt, names map[string]bindPos) (dynKey, dynValue bool) {
+	if body == nil || len(names) == 0 {
+		return false, false
+	}
+	var shadows []map[string]bool
+	var pushed []bool
+	declare := func(name string) {
+		if name == "" || name == "_" || len(shadows) == 0 {
+			return
+		}
+		if shadows[len(shadows)-1] == nil {
+			shadows[len(shadows)-1] = map[string]bool{}
+		}
+		shadows[len(shadows)-1][name] = true
+	}
+	declareFieldList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			for _, id := range f.Names {
+				declare(id.Name)
+			}
+		}
+	}
+	isShadowed := func(name string) bool {
+		for _, m := range shadows {
+			if m != nil && m[name] {
+				return true
+			}
+		}
+		return false
+	}
+	taintIfBound := func(expr ast.Expr) {
+		id, ok := expr.(*ast.Ident)
+		if !ok || id.Name == "_" || isShadowed(id.Name) {
+			return
+		}
+		if pos, bound := names[id.Name]; bound {
+			if pos == bindKey {
+				dynKey = true
+			} else {
+				dynValue = true
+			}
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			if len(pushed) > 0 {
+				if pushed[len(pushed)-1] {
+					shadows = shadows[:len(shadows)-1]
+				}
+				pushed = pushed[:len(pushed)-1]
+			}
+			return false
+		}
+		pop := false
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			pop = true
+			shadows = append(shadows, nil)
+			if x.Type != nil {
+				declareFieldList(x.Type.TypeParams)
+				declareFieldList(x.Type.Params)
+				declareFieldList(x.Type.Results)
+			}
+		case *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.CaseClause, *ast.CommClause:
+			pop = true
+			shadows = append(shadows, nil)
+		case *ast.RangeStmt:
+			pop = true
+			shadows = append(shadows, nil)
+			if x.Tok == token.DEFINE {
+				if id, ok := x.Key.(*ast.Ident); ok {
+					declare(id.Name)
+				}
+				if id, ok := x.Value.(*ast.Ident); ok {
+					declare(id.Name)
+				}
+			} else if x.Tok == token.ASSIGN {
+				taintIfBound(x.Key)
+				taintIfBound(x.Value)
+			}
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						declare(id.Name)
+					}
+				}
+			} else {
+				for _, lhs := range x.Lhs {
+					taintIfBound(lhs)
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range x.Names {
+				declare(id.Name)
+			}
+		}
+		pushed = append(pushed, pop)
+		return !(dynKey && dynValue)
+	})
+	return dynKey, dynValue
 }
 
 // taintReassignedRangeVars marks an enclosing range variable unclean if

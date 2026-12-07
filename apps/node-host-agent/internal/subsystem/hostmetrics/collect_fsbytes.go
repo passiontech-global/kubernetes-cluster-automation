@@ -31,7 +31,7 @@ func (c *Collector) collectFSBytes(ch chan<- prometheus.Metric, sc scrapeCtx) {
 			continue // pseudo-fs nonsense — never emit junk
 		}
 		used := float64(st.Blocks-st.Bavail) / float64(st.Blocks)
-		ch <- prometheus.MustNewConstMetric(descFSBytesRatio,
+		emitConstMetric(ch, descFSBytesRatio,
 			prometheus.GaugeValue, used, c.cfg.NodeName, mount)
 	}
 }

@@ -21,13 +21,15 @@ func (c *Collector) collectReadonlyCSIVolumes(ch chan<- prometheus.Metric) {
 	}
 	seen := make(map[string]bool, len(vols))
 	for _, v := range vols {
-		key := v.PodUID + "\x00" + v.PV
+		podUID := sanitizeMetricLabel(v.PodUID)
+		pv := sanitizeMetricLabel(v.PV)
+		key := podUID + "\x00" + pv
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		ch <- prometheus.MustNewConstMetric(
+		emitConstMetric(ch,
 			descCSIVolumeReadonly, prometheus.GaugeValue, 1,
-			c.cfg.NodeName, v.PodUID, v.PV)
+			c.cfg.NodeName, podUID, pv)
 	}
 }

@@ -14,12 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // Regexes shared by the CtrTask machinery and the snapshot→pod
@@ -176,6 +178,75 @@ func (d *Deps) MountinfoEntries(e *CycleEnv) ([]MountEntry, int, error) {
 		e.mountParsed = true
 	}
 	return entries, lines, nil
+}
+
+// SnapshotMountIDs parses the host mountinfo once per cycle and maps each
+// active overlayfs snapshot ID ("<snapRoot>/<id>/fs" used as a mount's
+// upperdir=) to the containerd task/sandbox ID whose rootfs mount consumes it.
+// Returns nil when mountinfo is unreadable.
+func (d *Deps) SnapshotMountIDs(e *CycleEnv) map[string]string {
+	_, mountIDs, ok := d.OverlayUpperDirs(e)
+	if !ok {
+		return nil
+	}
+	return mountIDs
+}
+
+// OverlayUpperDirs returns the sorted active mounted overlayfs upperdir
+// snapshot IDs and their snapshotID -> taskID map, memoized onto CycleEnv
+// when MountinfoOnce is set. ok=false indicates mountinfo could not be read.
+func (d *Deps) OverlayUpperDirs(e *CycleEnv) ([]string, map[string]string, bool) {
+	if e != nil && e.MountinfoOnce != nil && e.snapshotMountDone {
+		return e.snapshotUpperDirs, e.snapshotMountIDs, true
+	}
+	entries, _, err := d.MountinfoEntries(e)
+	if err != nil {
+		return nil, nil, false
+	}
+	hostTaskRoot := fsx.HostSidePath(d.Cfg.CtrTaskRoot)
+	hostSandboxRoot := fsx.HostSidePath(d.Cfg.SandboxCtlRoot)
+	hostSnapRoot := fsx.HostSidePath(d.Cfg.Disk.WLayerSnapshotsDir) + "/"
+	mountIDs := map[string]string{}
+	for _, ent := range entries {
+		if !ent.HasMount || !ent.HasSep {
+			continue
+		}
+		mount := ent.Mountpoint
+		var taskID string
+		for _, root := range []string{hostTaskRoot, hostSandboxRoot} {
+			if strings.HasPrefix(mount, root+"/") &&
+				strings.HasSuffix(mount, "/rootfs") {
+				taskID = filepath.Base(strings.TrimSuffix(mount, "/rootfs"))
+				break
+			}
+		}
+		if taskID == "" {
+			continue
+		}
+		for opt := range strings.SplitSeq(ent.SuperOpts, ",") {
+			if !strings.HasPrefix(opt, "upperdir=") {
+				continue
+			}
+			up := procfs.UnescapeMountPath(strings.TrimPrefix(opt, "upperdir="))
+			if rel, ok := strings.CutPrefix(up, hostSnapRoot); ok {
+				if fsDir, ok := strings.CutSuffix(rel, "/fs"); ok &&
+					!strings.Contains(fsDir, "/") {
+					mountIDs[fsDir] = taskID
+				}
+			}
+		}
+	}
+	ids := make([]string, 0, len(mountIDs))
+	for id := range mountIDs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if e != nil && e.MountinfoOnce != nil {
+		e.snapshotUpperDirs = ids
+		e.snapshotMountIDs = mountIDs
+		e.snapshotMountDone = true
+	}
+	return ids, mountIDs, true
 }
 
 // ParseMountinfo parses raw /proc/<pid>/mountinfo bytes into structured

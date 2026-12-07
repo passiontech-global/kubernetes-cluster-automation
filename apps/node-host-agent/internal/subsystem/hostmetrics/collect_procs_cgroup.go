@@ -101,7 +101,7 @@ func (c *Collector) collectCgroupPids(ch chan<- prometheus.Metric) {
 		if !ok || mx == 0 {
 			continue
 		}
-		ch <- prometheus.MustNewConstMetric(descCgroupPids,
+		emitConstMetric(ch, descCgroupPids,
 			prometheus.GaugeValue, float64(cur)/float64(mx),
 			c.cfg.NodeName, slice)
 	}
@@ -272,15 +272,15 @@ func (c *Collector) collectCgroupMemEvents(ch chan<- prometheus.Metric) {
 		ev := vmstatCounters(filepath.Join(c.cfg.CgroupRoot, dir,
 			"memory.events"), "high", "oom_kill", "oom_group_kill")
 		if v, ok := ev["high"]; ok {
-			ch <- prometheus.MustNewConstMetric(descCgMemHigh,
+			emitConstMetric(ch, descCgMemHigh,
 				prometheus.CounterValue, float64(v), c.cfg.NodeName, unit)
 		}
 		if v, ok := ev["oom_kill"]; ok {
-			ch <- prometheus.MustNewConstMetric(descCgMemOOMKill,
+			emitConstMetric(ch, descCgMemOOMKill,
 				prometheus.CounterValue, float64(v), c.cfg.NodeName, unit)
 		}
 		if v, ok := ev["oom_group_kill"]; ok {
-			ch <- prometheus.MustNewConstMetric(descCgMemOOMGroupKill,
+			emitConstMetric(ch, descCgMemOOMGroupKill,
 				prometheus.CounterValue, float64(v), c.cfg.NodeName, unit)
 		}
 	}

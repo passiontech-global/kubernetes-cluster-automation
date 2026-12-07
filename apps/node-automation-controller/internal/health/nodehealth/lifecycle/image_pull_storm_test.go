@@ -30,7 +30,7 @@ func TestImagePullStormSingleNamespace(t *testing.T) {
 		"Back-off pulling image \"registry.example.com/app:v1\"", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -53,7 +53,7 @@ func TestImagePullStormMultiNamespaceIsOutage(t *testing.T) {
 	p2 := imagePullWaitingPod("team-b", "api-1", "ErrImagePull", "manifest unknown", 20*time.Minute)
 	cs := fake.NewSimpleClientset(p1, p2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -78,7 +78,7 @@ func TestImagePullStormRegistryMarkerIsOutage(t *testing.T) {
 		"failed to pull: 429 Too Many Requests", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -109,7 +109,7 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+			chk := NewImagePullStormCheck(p)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
 			probetest.Drive(t, t.Context(), p, chk)
@@ -140,7 +140,7 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
 			p := probetest.NewDeps(cs, probetest.OpDyn())
-			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+			chk := NewImagePullStormCheck(p)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
 			probetest.Drive(t, t.Context(), p, chk)
@@ -164,7 +164,7 @@ func TestImagePullStormOldPodNewStormInsideWindow(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -184,7 +184,7 @@ func TestImagePullStormRecoveredContainerReArms(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
@@ -429,7 +429,7 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	cs := fake.NewSimpleClientset(depOptIn, depNoOptIn, rsOptIn, rsNoOptIn, podAPI, podWorker)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
@@ -507,7 +507,7 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	csFlux := fake.NewSimpleClientset(depFlux, rsFlux, podFlux)
 	pFlux := probetest.NewDeps(csFlux, probetest.OpDyn())
 	pFlux.Now = func() time.Time { return base }
-	chkFlux := NewImagePullStormCheck(pFlux).(*imagePullStormCheck)
+	chkFlux := NewImagePullStormCheck(pFlux)
 	// Sweep 1 pauses depFlux (records FluxPatchGate sighting #1).
 	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
 	// M9: inside imagePullRecoveryCooldown, reverting spec.paused=false must NOT thrash a re-pause.
@@ -543,7 +543,7 @@ func TestImagePullStormM9RateLimitedPodNotDeletedAsTransient(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(p, now)
-	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+	chk := NewImagePullStormCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	probetest.FreezeNow(p, now.Add(15*time.Minute))
@@ -552,4 +552,119 @@ func TestImagePullStormM9RateLimitedPodNotDeletedAsTransient(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), pod429.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("M9: rate-limited 429 pod must NOT be deleted as transient: %v", err)
 	}
+}
+
+func TestImagePullStormMultiNSRegistryAuthFreezeAndRecovery(t *testing.T) {
+	t.Cleanup(func() {
+		registryAuthFreezeGauge.Reset()
+		imagePullBackoffPodsGauge.Reset()
+		registryPullOutageGauge.Set(0)
+	})
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	makeAuthPod := func(ns, name, ownerKind, ownerName, image, msg string) *corev1.Pod {
+		p := imagePullWaitingPod(ns, name, "ImagePullBackOff", msg, 3*time.Minute)
+		p.Spec.Containers = []corev1.Container{{Name: p.Status.ContainerStatuses[0].Name, Image: image}}
+		if ownerKind != "" {
+			p.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: ownerKind, Name: ownerName, Controller: ptr.To(true),
+			}}
+		}
+		return p
+	}
+
+	t.Run("single namespace 401/403 does not trigger cluster freeze", func(t *testing.T) {
+		p1 := makeAuthPod("team-a", "api-1", "Deployment", "api", "registry.example.com/team/api:v1",
+			"unexpected status from GET request: 401 Unauthorized")
+		p2 := makeAuthPod("team-a", "worker-1", "Deployment", "worker", "registry.example.com/team/worker:v1",
+			"unexpected status from GET request: 403 Forbidden")
+		cs := fake.NewSimpleClientset(p1, p2)
+		pol := heal.NewPolicy()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Policy = pol
+		probetest.FreezeNow(p, now)
+
+		_ = probetest.Drive(t, t.Context(), p, NewImagePullStormCheck(p))
+		if regs := pol.DegradedRegistries(now); len(regs) != 0 {
+			t.Fatalf("single-namespace 401/403 must not freeze cluster, got %v", regs)
+		}
+	})
+
+	t.Run("multi-namespace 401/403 on same registry activates freeze and clears on calm sweep", func(t *testing.T) {
+		p1 := makeAuthPod("team-a", "api-1", "StatefulSet", "api", "registry.example.com/team/api:v1",
+			"failed to authorize: 401 Unauthorized")
+		p2 := makeAuthPod("team-b", "worker-1", "DaemonSet", "worker", "registry.example.com/team/worker:v2",
+			"pull access denied: 403 Forbidden")
+		cs := fake.NewSimpleClientset(p1, p2)
+		pol := heal.NewPolicy()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Policy = pol
+		probetest.FreezeNow(p, now)
+		chk := NewImagePullStormCheck(p)
+
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if !pol.IsRegistryAuthDegraded("registry.example.com", now) {
+			t.Fatal("expected registry.example.com degraded after >=2 workloads across >=2 namespaces hit 401/403")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_registry_auth_freeze",
+			map[string]string{"registry": "registry.example.com"}); !ok || v != 1 {
+			t.Fatalf("expected registry_auth_freeze gauge=1, got (%v, %v)", v, ok)
+		}
+
+		cachedSameReg := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team-c", Name: "cached-svc"},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "svc", Image: "registry.example.com/team/svc:v1"}},
+			},
+		}
+		cachedOtherReg := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team-c", Name: "other-svc"},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "svc", Image: "ghcr.io/org/svc:v1"}},
+			},
+		}
+		if !pol.RegistryFreezeBlocksPod(cachedSameReg, now) {
+			t.Fatal("expected RegistryFreezeBlocksPod to block cached pod on degraded registry")
+		}
+		if pol.RegistryFreezeBlocksPod(cachedOtherReg, now) {
+			t.Fatal("expected RegistryFreezeBlocksPod not to block pod on healthy registry")
+		}
+
+		// Recover pods -> calm sweep clears degraded registry and deletes gauge.
+		for _, pair := range []struct{ ns, name string }{{"team-a", "api-1"}, {"team-b", "worker-1"}} {
+			pod, _ := cs.CoreV1().Pods(pair.ns).Get(t.Context(), pair.name, metav1.GetOptions{})
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+			_, _ = cs.CoreV1().Pods(pair.ns).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
+		}
+		now = now.Add(5 * time.Minute)
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if pol.IsRegistryAuthDegraded("registry.example.com", now) {
+			t.Fatal("expected calm sweep to clear degraded registry freeze")
+		}
+		if pol.RegistryFreezeBlocksPod(cachedSameReg, now) {
+			t.Fatal("expected cached pod unblocked after calm sweep")
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_registry_auth_freeze",
+			map[string]string{"registry": "registry.example.com"}); ok {
+			t.Fatal("expected registry_auth_freeze gauge series deleted after calm sweep")
+		}
+	})
+
+	t.Run("disabled via NODE_AUTOMATION_REGISTRY_AUTH_FREEZE_ENABLED=false", func(t *testing.T) {
+		t.Setenv(envRegistryAuthFreezeEnabled, "false")
+		p1 := makeAuthPod("team-a", "api-1", "StatefulSet", "api", "registry.example.com/team/api:v1", "401 Unauthorized")
+		p2 := makeAuthPod("team-b", "worker-1", "DaemonSet", "worker", "registry.example.com/team/worker:v2", "403 Forbidden")
+		cs := fake.NewSimpleClientset(p1, p2)
+		pol := heal.NewPolicy()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Policy = pol
+		probetest.FreezeNow(p, now)
+
+		_ = probetest.Drive(t, t.Context(), p, NewImagePullStormCheck(p))
+		if len(pol.DegradedRegistries(now)) != 0 {
+			t.Fatal("disabled freeze gate must not mark registries degraded")
+		}
+	})
 }

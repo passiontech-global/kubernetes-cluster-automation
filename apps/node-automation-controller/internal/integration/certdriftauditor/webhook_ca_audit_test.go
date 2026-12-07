@@ -167,8 +167,8 @@ func TestCertDriftAuditorCRDInformerReuse(t *testing.T) {
 			"CustomResourceDefinition", "widgets.example.io", "conversion")); got != 1 {
 			t.Fatalf("CRD mismatch gauge = %v, want 1", got)
 		}
-		if gotPort, ok := a.liveRunCRDRefs["apps/conv-svc"]; !ok || gotPort != 8443 {
-			t.Fatalf("liveRunCRDRefs = %v, want apps/conv-svc:8443", a.liveRunCRDRefs)
+		if gotPorts, ok := a.liveRunCRDRefs["apps/conv-svc"]; !ok || len(gotPorts) != 1 || gotPorts[0] != 8443 {
+			t.Fatalf("liveRunCRDRefs = %v, want apps/conv-svc:[8443]", a.liveRunCRDRefs)
 		}
 
 		// collectReferencedTLSServices with warm cache hits neither reader nor dyn.
@@ -176,7 +176,7 @@ func TestCertDriftAuditorCRDInformerReuse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if refs["apps/conv-svc"] != 8443 || reader.calls != 1 || dynCRDLists != 0 {
+		if len(refs["apps/conv-svc"]) != 1 || refs["apps/conv-svc"][0] != 8443 || reader.calls != 1 || dynCRDLists != 0 {
 			t.Fatalf("warm cache check: refs=%v calls=%d dynLists=%d", refs, reader.calls, dynCRDLists)
 		}
 
@@ -187,7 +187,7 @@ func TestCertDriftAuditorCRDInformerReuse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if refs2["apps/conv-svc"] != 8443 || reader.calls != 2 || dynCRDLists != 0 {
+		if len(refs2["apps/conv-svc"]) != 1 || refs2["apps/conv-svc"][0] != 8443 || reader.calls != 2 || dynCRDLists != 0 {
 			t.Fatalf("cold cache check: refs=%v calls=%d dynLists=%d", refs2, reader.calls, dynCRDLists)
 		}
 	})

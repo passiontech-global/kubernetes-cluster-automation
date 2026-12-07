@@ -197,7 +197,7 @@ type Deps struct {
 	// new sweep produced the numbers, not when a faster ticker re-reads
 	// the same 60s snapshot (Wave-5 P0).
 	EBPFSnapshot    func() (progs, maps int, scanned bool, scanAt time.Time)
-	EBPFJITSnapshot func() (allocBytes, limitBytes uint64, ok bool)
+	EBPFJITSnapshot func() (allocBytes, limitBytes uint64, ok bool, scanAt time.Time, err error)
 	EBPFProgsMax    int
 	EBPFMapsMax     int
 	// ProcCount reuses the Collector's cached /proc PID count when available.
@@ -247,8 +247,9 @@ type Deps struct {
 	ProcMDStatFile     string
 
 	// Wave-14A additions: kernel modules / reboot-required guard.
-	RebootRequiredMaxAge time.Duration
-	KernelReleaseFn      func() (string, error)
+	RebootRequiredMaxAge  time.Duration
+	KernelReleaseFn       func() (string, error)
+	KernelModuleAllowlist []string
 
 	// Wave-15 additions: P1-3 orphan RBD + dm-multipath, P1-4 conntrack hashsize + IPVS conn_reuse_mode.
 	MountinfoFile              string
@@ -374,7 +375,8 @@ type Runner struct {
 	nic                 nicState
 	ebpfStreak          int       // Wave-3 #10 consecutive NEW SCANS >= EBPFProgsMax / EBPFMapsMax
 	ebpfLastScanAt      time.Time // stamp of the snapshot the streak last consumed (zero = none)
-	ebpfJITStreak       int       // Wave-14A consecutive ticks bpf_jit_alloc_exec >= 80% of bpf_jit_limit
+	ebpfJITStreak       int       // Wave-14A consecutive NEW SCANS bpf_jit_alloc_exec >= 80% of bpf_jit_limit
+	ebpfJITLastScanAt   time.Time // stamp of the JIT snapshot the streak last consumed (zero = none)
 	kernelDriftStreak   int       // Wave-4 #9 consecutive ticks with THP or rp_filter drift
 	thpVars             thpVarsCache
 	gpuPCI              gpuPCICache
@@ -383,6 +385,9 @@ type Runner struct {
 	statTickCached      bool
 	statTickValid       bool
 	statTickSample      procStatSample
+	meminfoTickCached   bool
+	meminfoTickValid    bool
+	meminfoTickSample   meminfoSample
 	thermal             thermalState
 	netstack            netstackState
 	thinPool            thinPoolState
@@ -395,4 +400,5 @@ type Runner struct {
 	kmods               kernelModulesState
 	swapThrash          swapThrashState
 	xfsFrag             xfsFragState
+	hungTasks           hungTaskState
 }

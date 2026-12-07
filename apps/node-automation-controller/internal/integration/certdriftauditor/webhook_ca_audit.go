@@ -90,7 +90,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// the admission-config audits so their emissions land first, and
 	// its failure skips the prune below: "can't read the surface"
 	// must not delete live drift series.
-	a.liveRunCRDRefs = map[string]int32{}
+	a.liveRunCRDRefs = map[string][]int32{}
 	if crds, ok := a.listCachedCRDs(ctx); ok {
 		for i := range crds {
 			crd := &crds[i]
@@ -138,7 +138,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 
 	// Also audit apiregistration.k8s.io/v1 APIService spec.caBundle expiry
 	// and empty service-backed caBundles (same expiry/fail-closed posture).
-	a.liveRunAPISvcRefs = map[string]int32{}
+	a.liveRunAPISvcRefs = map[string][]int32{}
 	if a.dyn != nil {
 		err := kube.ListEach(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
@@ -482,14 +482,14 @@ func typedCRDConversionEntry(crd *apiextensionsv1.CustomResourceDefinition) (web
 	return e, true
 }
 
-func collectTypedCRDConversionService(crd *apiextensionsv1.CustomResourceDefinition, refs map[string]int32) {
+func collectTypedCRDConversionService(crd *apiextensionsv1.CustomResourceDefinition, refs map[string][]int32) {
 	if crd.Spec.Conversion == nil || crd.Spec.Conversion.Strategy != apiextensionsv1.WebhookConverter {
 		return
 	}
 	if wh := crd.Spec.Conversion.Webhook; wh != nil && wh.ClientConfig != nil && wh.ClientConfig.Service != nil {
 		svc := wh.ClientConfig.Service
-		var port int32
-		if svc.Port != nil {
+		var port int32 = 443
+		if svc.Port != nil && *svc.Port > 0 {
 			port = *svc.Port
 		}
 		putRef(refs, svc.Namespace, svc.Name, port)

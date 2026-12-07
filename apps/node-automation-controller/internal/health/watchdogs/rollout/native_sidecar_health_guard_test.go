@@ -646,3 +646,95 @@ func TestNativeSidecarHealthGuardSkipsProtectedAndHostedCPNamespaces(t *testing.
 		t.Fatalf("k0smotron/capi-system/kmc-* pods must never be restarted or resized, got %v", touched)
 	}
 }
+
+func TestNativeSidecarH5ActiveResizePendingAndCapReachedCooldown(t *testing.T) {
+	t.Run("ResizeActivePending skips bounce without evicting", func(t *testing.T) {
+		t.Setenv(nativeSidecarHealEnv, "true")
+		now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+
+		pod := nativeSidecarMakePod("apps", "web-6f7b9c8d4-p1", "web-6f7b9c8d4", "proxy", 15*time.Minute, now)
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:   corev1.PodResizePending,
+			Status: corev1.ConditionTrue,
+			Reason: "Infeasible",
+		}}
+		pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name: "proxy", RestartCount: 2, Started: ptr.To(true), Ready: true,
+			State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", FinishedAt: metav1.NewTime(now.Add(-1 * time.Minute))}},
+		}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		sibling := nativeSidecarMakePod("apps", "web-6f7b9c8d4-p2", "web-6f7b9c8d4", "proxy", 30*time.Minute, now)
+		sibling.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		sibling.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		sibling.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+
+		cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), pod, sibling)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evicted = append(evicted, a.(k8stesting.CreateAction).GetObject().(metav1.Object).GetName())
+				return true, a.(k8stesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, NewNativeSidecarHealthGuardCheck(p))
+		if len(evicted) != 0 {
+			t.Fatalf("H5 expected 0 evictions on ResizeActivePending, got %v", evicted)
+		}
+	})
+
+	t.Run("ResizeCapReached honors resize cooldown before eviction fallback", func(t *testing.T) {
+		t.Setenv(nativeSidecarHealEnv, "true")
+		now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+
+		pod := nativeSidecarMakePod("apps", "api-6f7b9c8d4-c1", "api-6f7b9c8d4", "proxy", 15*time.Minute, now)
+		pod.Annotations = map[string]string{nativeSidecarAnnoOrigLimit: "128Mi"}
+		pod.Spec.InitContainers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("256Mi")
+		pod.Spec.InitContainers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("256Mi")
+		pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name: "proxy", RestartCount: 2, Started: ptr.To(true), Ready: true,
+			State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", FinishedAt: metav1.NewTime(now.Add(-1 * time.Minute))}},
+		}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		sibling := nativeSidecarMakePod("apps", "api-6f7b9c8d4-c2", "api-6f7b9c8d4", "proxy", 30*time.Minute, now)
+		sibling.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		sibling.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		sibling.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+
+		cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), pod, sibling)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evicted = append(evicted, a.(k8stesting.CreateAction).GetObject().(metav1.Object).GetName())
+				return true, a.(k8stesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNativeSidecarHealthGuardCheck(p)
+
+		// Active resize cooldown -> cap reached must skip fallback bounce.
+		resizeKey := probefw.SelfHealKey(CheckNameNativeSidecarHealthGuard, "apps/api-6f7b9c8d4-c1/proxy")
+		p.Heals.Stamp(resizeKey, now.Add(-5*time.Minute))
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(evicted) != 0 {
+			t.Fatalf("H5 expected 0 evictions while resize cooldown active, got %v", evicted)
+		}
+
+		// After resize cooldown expires (still inside 30m OOM window) -> falls back to EvictPodHeal.
+		probetest.FreezeNow(p, now.Add(nativeSidecarCooldown-4*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if len(evicted) != 1 || evicted[0] != "api-6f7b9c8d4-c1" {
+			t.Fatalf("H5 expected fallback eviction after cooldown expired, got %v", evicted)
+		}
+	})
+}

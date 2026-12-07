@@ -58,6 +58,8 @@ var mutatingMethods = map[string]bool{
 	"DeleteAllOf":      true,
 	"CreateOrUpdate":   true,
 	"CreateOrPatch":    true,
+	"Evict":            true,
+	"EvictV1":          true,
 }
 
 var kubeNodeMutatingHelpers = map[string]bool{
@@ -1096,6 +1098,22 @@ func two(ctx context.Context, cs any) {
 		got := scanAllFiles(fset, files)
 		if len(got) != 2 {
 			t.Fatalf("expected 2 violations (unwrapped local wrap + reassigned var), got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("catches EvictV1 and Evict outside heal.EvictPod", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/node/example/evict_bad.go", `package example
+import "context"
+func bad(ctx context.Context, cs any) {
+	_ = cs.EvictV1(ctx, nil)
+	_ = cs.Evict(ctx, nil)
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (EvictV1 + Evict), got %d: %v", len(got), got)
 		}
 	})
 

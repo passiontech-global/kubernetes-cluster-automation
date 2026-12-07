@@ -33,6 +33,7 @@ import (
 // applyPersistence computes.
 type natsSweep struct {
 	p            *natsJetstreamHealthCheck
+	sc           *probefw.SweepContext
 	log          logr.Logger
 	now          time.Time
 	census       *natsCensus
@@ -44,15 +45,15 @@ type natsSweep struct {
 	inconclusive map[string]bool            // member pods whose log tail failed this sweep
 }
 
-func newNatsSweep(p *natsJetstreamHealthCheck, log logr.Logger,
-	now time.Time, census *natsCensus,
-	rep *probefw.SweepReport) *natsSweep {
+func newNatsSweep(p *natsJetstreamHealthCheck, sc *probefw.SweepContext,
+	census *natsCensus) *natsSweep {
 	return &natsSweep{
 		p:          p,
-		log:        log,
-		now:        now,
+		sc:         sc,
+		log:        sc.Log,
+		now:        sc.Now,
 		census:     census,
-		rep:        rep,
+		rep:        &sc.Report,
 		podReasons: map[string]map[string]bool{},
 		emitNow:    map[string]map[string]bool{},
 	}
@@ -80,7 +81,7 @@ func (s *natsSweep) addReason(key, reason string, emitNow bool) {
 // disables its own signal — a Prometheus outage must not blind the
 // pod paths.
 func (s *natsSweep) promSignals(ctx context.Context) {
-	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
+	sw := s.sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "js_disabled", Query: `nats_jetstream_server_jetstream_disabled > 0`, Optional: true},
 			{Name: "meta_count", Query: `count by (namespace) (nats_jetstream_meta_leader)`, Optional: true},
@@ -90,11 +91,11 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 			{Name: "ack_max", Query: `nats_consumer_max_ack_pending`, Optional: true},
 		},
 	})
-	if sw.Skipped() {
-		// No Prometheus endpoint — every prom-derived signal is
-		// unverifiable this sweep; carry last sweep's series and
-		// first-seen clocks rather than reading the gap as recovery.
-		s.promDegraded = true
+	if sw.Skipped() || sw.Err != nil {
+		// Unconfigured Prometheus is a clean skip (s.promDegraded stays
+		// false); only circuit-open or endpoint errors mark Prometheus
+		// degraded and freeze Prom-sourced series.
+		s.promDegraded = sw.Degraded()
 		return
 	}
 
@@ -298,7 +299,7 @@ func (s *natsSweep) logScan(ctx context.Context) {
 	scans := kube.ScanPodLogs(ctx, pods, natsLogScanWorkers,
 		func(ctx context.Context, pod *corev1.Pod) (natsLogScan, error) {
 			out := natsLogScan{}
-			matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, s.p.CS, pod, kube.PodLogOpts{
+			matched, newest, streamNewest, err := kube.ReadPodLogTailTimed(ctx, s.sc.Deps.CS, pod, kube.PodLogOpts{
 				TailLines:    probefw.DefaultTailLines,
 				SinceSeconds: 360,
 				MaxBytes:     probefw.LogMaxBytes,
@@ -362,13 +363,14 @@ type natsLogScan struct {
 // every rollout. It fills s.past (key -> reason -> window lapsed)
 // and prunes the ledger down to the live signals.
 func (s *natsSweep) applyPersistence() {
+	firstSeen := s.sc.Check.FirstSeen()
 	seenKeep := map[string]bool{}
 	s.past = map[string]map[string]bool{}
 	for key, rs := range s.podReasons {
 		for r := range rs {
 			seenKey := key + "/" + r
 			seenKeep[seenKey] = true
-			if probefw.Persisted(&s.p.seen, seenKey, s.now, natsWedgeMinAge, s.log) {
+			if probefw.Persisted(firstSeen, seenKey, s.now, natsWedgeMinAge, s.log) {
 				if s.past[key] == nil {
 					s.past[key] = map[string]bool{}
 				}
@@ -382,7 +384,7 @@ func (s *natsSweep) applyPersistence() {
 	// reasons cluster-wide while Prometheus is down (the reason
 	// strings overlap the log markers, so the suffix match is the
 	// only attribution available).
-	s.p.seen.Prune(func(k string) bool {
+	firstSeen.Prune(func(k string) bool {
 		if seenKeep[k] {
 			return true
 		}
@@ -438,7 +440,7 @@ func (s *natsSweep) carryUnverifiable() {
 	if !s.promDegraded && len(s.inconclusive) == 0 {
 		return
 	}
-	for k, lv := range s.p.emitted.Last() {
+	for k, lv := range s.sc.Check.Emitted().Last() {
 		parts := strings.SplitN(k, "/", 3)
 		podKey := ""
 		if len(parts) == 3 && parts[1] != "" {
@@ -447,8 +449,13 @@ func (s *natsSweep) carryUnverifiable() {
 				continue // member gone — genuinely resolved
 			}
 			// A pod with fresh evidence emits its own series; only
-			// freeze pods whose evaluation was inconclusive.
-			if !s.promDegraded && !s.inconclusive[podKey] {
+			// freeze pods whose log evaluation was inconclusive, or
+			// Prom-sourced pod series when Prometheus is degraded.
+			// Log-only reasons (no_meta_leader, raft_lost_leadership,
+			// stream_leaderless) must never latch when Prom is degraded.
+			isPromReason := parts[2] == natsReasonConsumerAckFloor ||
+				slices.Contains(strings.Split(parts[2], "+"), natsReasonJetStreamDisabled)
+			if (!s.promDegraded || !isPromReason) && !s.inconclusive[podKey] {
 				continue
 			}
 		} else {

@@ -15,13 +15,13 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -49,14 +49,12 @@ type postgresWALArchiveGuardCheck struct {
 	// emittedCNPG is the cnpg-health cnpg_cluster_unhealthy ledger —
 	// a cluster that recovers its phase/quorum/archiving loses the
 	// series via DeleteLabelValues.
-	emitted            state.GaugeLedger[string]
 	emittedSlot        state.GaugeLedger[string]
 	emittedCNPG        state.GaugeLedger[string]
 	emittedCNPGPosture state.GaugeLedger[string]
 	emittedXID         state.GaugeLedger[string]
 	emittedIdleTx      state.GaugeLedger[string]
-
-	eventCooldown state.CooldownSet
+	promEmitted        map[string]bool // emitted keys backed by Prometheus on last sweep
 
 	// cnpgSeen: "phase/ns/name" | "replicas/ns/name" | "primary/ns/name"
 	// → first sweep the cnpg-health stuck-phase, under-replicated or
@@ -75,11 +73,19 @@ type postgresWALArchiveGuardCheck struct {
 // NewPostgresWALArchiveGuardCheck builds the WAL guard and resolves
 // HEALTH_CNPG_UNHEALTHY_MIN_AGE.
 func NewPostgresWALArchiveGuardCheck(d *probefw.Deps) probefw.Check {
-	return &postgresWALArchiveGuardCheck{
+	p := &postgresWALArchiveGuardCheck{
 		Deps:                     d,
 		cnpgUnhealthyMinAge:      envx.GetenvDuration("HEALTH_CNPG_UNHEALTHY_MIN_AGE", cnpgUnhealthyDefaultMinAge),
 		cnpgStandbyReseedEnabled: envx.Gate("NODE_AUTOMATION_CNPG_STANDBY_RESEED_ENABLED", true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNamePostgresWALArchiveGuard,
+		Gauge:         postgresWALUnhealthyGauge,
+		WhyPrefix:     "postgres wal/archive unhealthy: ",
+		JoinSep:       ", ",
+		EventCooldown: pgEventCooldown,
+		Run:           p.run,
+	})
 }
 
 const (
@@ -357,16 +363,12 @@ func postgresClusterOf(pod *corev1.Pod) string {
 // operator decision; the check's job is making the stall visible
 // before the volume actually fills. Evidence collection lives in
 // postgres_wal_archive_guard_scan.go.
-func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
-	if r := p.RequireDyn("postgres wal archive guard"); r != nil {
+func (p *postgresWALArchiveGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	if r := sc.Deps.RequireDyn("postgres wal archive guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	p.eventCooldown.PruneExpired(now, pgEventCooldown)
 
-	var rep probefw.SweepReport
-	s := newWALGuardSweep(p, log, now, &rep)
+	s := newWALGuardSweep(p, sc)
 
 	// (a) CR conditions — the operator's own archive/backup verdicts.
 	cnpgClusters, err := s.scanCRConditions(ctx)
@@ -388,20 +390,19 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 	// phase, a ready<count shortfall or disabled continuous archiving
 	// ride their own gauge — the WAL signatures above say the
 	// archiver is sick, these say the cluster underneath is.
-	p.checkCNPGClusterHealth(ctx, log, &rep, cnpgClusters, s.cnpgForbidden, now)
+	p.checkCNPGClusterHealth(ctx, sc, cnpgClusters, s.cnpgForbidden)
 
 	for k, f := range s.findings {
-		rep.Emit(postgresWALUnhealthyGauge, k,
-			[]string{f.ns, f.cluster, f.reason}, k)
+		sc.Emit(k, []string{f.ns, f.cluster, f.reason}, k)
 	}
+	nextPromEmitted := maps.Clone(s.promKeys)
 	if s.promSlotDegraded || s.promVolumeDegraded {
 		// A degraded Prometheus family cannot prove its signals
-		// went quiet — freeze last sweep's series for THAT family
-		// rather than letting Close read the outage as recovery.
-		// K8s-sourced findings (CR conditions, pod logs) still
-		// emit fresh above, and a family whose queries ALL
-		// succeeded keeps reconciling normally: its absent series
-		// ARE proof of recovery.
+		// went quiet — freeze last sweep's Prom-sourced series for
+		// THAT family (if the cluster still exists) rather than
+		// letting Close read the outage as recovery. Log-detected
+		// archiver_failing / inactive_slot never enter promEmitted
+		// and are re-evaluated fresh from pod logs every sweep.
 		reasonDegraded := func(reason string) bool {
 			switch reason {
 			case "archiver_failing", "inactive_slot":
@@ -411,37 +412,47 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 			return false
 		}
-		for k, lv := range p.emitted.Last() {
+		for k, lv := range sc.Last() {
 			reason := k[strings.LastIndex(k, "/")+1:]
-			if !walPromReasons[reason] || !reasonDegraded(reason) {
+			if !walPromReasons[reason] || !reasonDegraded(reason) || !p.promEmitted[k] {
+				continue
+			}
+			if len(lv) >= 2 && !s.clusterLive(lv[0], lv[1]) {
 				continue
 			}
 			if _, fresh := s.findings[k]; fresh {
 				continue
 			}
-			rep.Carry(k, lv)
-			rep.Find(k + " (carried — prometheus unavailable)")
+			sc.Report.Carry(k, lv)
+			nextPromEmitted[k] = true
+			sc.Report.Find(k + " (carried — prometheus unavailable)")
 		}
 		if s.promSlotDegraded {
 			// The slot-bloat gauge is entirely slot-family
-			// Prometheus-derived — carry every held tuple while
-			// that channel is degraded.
+			// Prometheus-derived — carry held tuples for live clusters
+			// while that channel is degraded.
 			for k, lv := range p.emittedSlot.Last() {
+				if len(lv) >= 2 && !s.clusterLive(lv[0], lv[1]) {
+					continue
+				}
 				s.slotRep.Carry(k, lv)
 			}
 		}
 	}
+	livePred := func(_ string, lv []string) bool {
+		return len(lv) < 2 || s.clusterLive(lv[0], lv[1])
+	}
 	if s.promXIDDegraded {
-		s.xidRep.CarryLedgerTo(&p.emittedXID, "carried — prometheus unavailable", &rep, nil)
+		s.xidRep.CarryLedgerTo(&p.emittedXID, "carried — prometheus unavailable", &sc.Report, livePred)
 	}
 	if s.promIdleTxDegraded {
-		s.idleTxRep.CarryLedgerTo(&p.emittedIdleTx, "carried — prometheus unavailable", &rep, nil)
+		s.idleTxRep.CarryLedgerTo(&p.emittedIdleTx, "carried — prometheus unavailable", &sc.Report, livePred)
 	}
 	s.xidRep.Close(&p.emittedXID, postgresXIDPressureGauge.DeleteLabelValues)
 	s.idleTxRep.Close(&p.emittedIdleTx, postgresIdleInTxLongGauge.DeleteLabelValues)
 	s.slotRep.Close(&p.emittedSlot, postgresInactiveSlotWALGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, postgresWALUnhealthyGauge.DeleteLabelValues,
-		"postgres wal/archive unhealthy: ", ", ")
+	p.promEmitted = nextPromEmitted
+	return sc.Finish()
 }
 
 // emitSlotBloat flags one inactive-slot sample on the percona-degraded-quorum

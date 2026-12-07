@@ -14,6 +14,8 @@ package npd
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -132,6 +134,50 @@ type Monitor struct {
 	// that is supposed to clear it after a remount-rw. KernelDeadlock
 	// is permanent-class so a one-shot seed is also all it needs.
 	seeded bool
+
+	// requeueEmitted tracks reasons whose Event + BumpCounter already
+	// succeeded for a partially-failed journal entry across requeues, so
+	// multi-rule lines never double-emit or double-count on retry.
+	requeueEmitted map[string]map[string]bool
+}
+
+func entryEmitKey(sub string, e journalwatch.Entry) string {
+	if e.Cursor != "" {
+		return sub + "\x00c\x00" + e.Cursor
+	}
+	return fmt.Sprintf("%s\x00t\x00%d\x00%s", sub, e.TSUS, e.Msg)
+}
+
+func (m *Monitor) requeueDone(key string) map[string]bool {
+	if key == "" || m.requeueEmitted == nil {
+		return nil
+	}
+	return m.requeueEmitted[key]
+}
+
+func (m *Monitor) saveRequeueDone(key string, done map[string]bool) {
+	if key == "" || len(done) == 0 {
+		return
+	}
+	if m.requeueEmitted == nil {
+		m.requeueEmitted = make(map[string]map[string]bool)
+	}
+	m.requeueEmitted[key] = done
+}
+
+func (m *Monitor) clearRequeueDone(key string) {
+	if key != "" {
+		delete(m.requeueEmitted, key)
+	}
+}
+
+func (m *Monitor) clearSubscriberRequeueDone(sub string) {
+	prefix := sub + "\x00"
+	for k := range m.requeueEmitted {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.requeueEmitted, k)
+		}
+	}
 }
 
 // New returns the monitor set. The kmsg Tailer opens its device

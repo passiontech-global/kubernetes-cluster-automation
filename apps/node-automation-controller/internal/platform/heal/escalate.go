@@ -16,7 +16,7 @@ package heal
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -66,15 +66,16 @@ type EscalationNodeReader func(ctx context.Context, name string) (*corev1.Node, 
 // Node is an optional in-memory hint used to enrich EvidenceSummary with active
 // condition messages before transmission; it is never serialized on the wire.
 type EscalationEvent struct {
-	SourceModule      string       `json:"source_module"`
-	Severity          string       `json:"severity"`
-	GuardrailReason   string       `json:"guardrail_reason"`
-	TargetKind        string       `json:"target_kind"`
-	TargetNamespace   string       `json:"target_namespace"`
-	TargetName        string       `json:"target_name"`
-	EvidenceSummary   string       `json:"evidence_summary"`
-	ManualRunbookHint string       `json:"manual_runbook_hint"`
-	Node              *corev1.Node `json:"-"`
+	SourceModule      string                `json:"source_module"`
+	Severity          string                `json:"severity"`
+	GuardrailReason   string                `json:"guardrail_reason"`
+	TargetKind        string                `json:"target_kind"`
+	TargetNamespace   string                `json:"target_namespace"`
+	TargetName        string                `json:"target_name"`
+	EvidenceSummary   string                `json:"evidence_summary"`
+	ManualRunbookHint string                `json:"manual_runbook_hint"`
+	Forensics         *httpx.ForensicBundle `json:"forensics,omitempty"`
+	Node              *corev1.Node          `json:"-"`
 }
 
 // EscalationConfig configures a Policy's non-blocking webhook escalation client.
@@ -269,6 +270,12 @@ func (p *Policy) ShutdownEscalation(ctx context.Context) {
 	}
 }
 
+// EscalationEnabled reports whether p has a configured webhook escalation
+// client so callers can skip best-effort forensic capture when escalation is off.
+func (p *Policy) EscalationEnabled() bool {
+	return p != nil && p.escalation.Load() != nil
+}
+
 // Escalate submits ev without blocking the caller. Unconfigured Policies return
 // immediately with zero allocations on the hot path.
 func (p *Policy) Escalate(ctx context.Context, ev EscalationEvent) {
@@ -289,6 +296,9 @@ func sanitizeEscalationEvent(ctx context.Context, ev EscalationEvent) Escalation
 	}
 	ev.EvidenceSummary = enrichEvidenceWithNode(ev.EvidenceSummary, ev.Node)
 	ev.ManualRunbookHint = RedactSensitiveText(ev.ManualRunbookHint)
+	if ev.Forensics != nil {
+		ev.Forensics = sanitizeForensicBundle(ev.Forensics)
+	}
 	return ev
 }
 

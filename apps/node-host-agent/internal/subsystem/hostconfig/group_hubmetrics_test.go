@@ -433,4 +433,26 @@ func TestHubMetricsFWChainingAndErrorReporting(t *testing.T) {
 			t.Fatalf("c.errs = %d, want 1 when sh apply script fails", c.errs)
 		}
 	})
+
+	t.Run("converges_ipv6_nft_hubmetrics_guard", func(t *testing.T) {
+		vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380]\n")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-a")
+		c.convergeHubMetricsFW()
+		nft := hostRead(t, r, "/etc/hubmetrics-v6-guard.nft")
+		for _, want := range []string{
+			"table ip6 hubmetrics_guard",
+			`iifname "lo" accept`,
+			"tcp dport { 9100, 9115, 2380 } drop",
+		} {
+			if !strings.Contains(nft, want) {
+				t.Fatalf("hubmetrics-v6-guard.nft missing %q:\n%s", want, nft)
+			}
+		}
+	})
 }

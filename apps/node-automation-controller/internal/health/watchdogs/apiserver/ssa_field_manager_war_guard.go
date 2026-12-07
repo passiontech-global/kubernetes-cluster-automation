@@ -29,12 +29,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -98,52 +95,55 @@ type ssaWarFinding struct {
 }
 
 type ssaWarCheck struct {
-	*probefw.Deps
-
 	pauseEnabled  bool
 	tracks        map[string]*ssaWarTrack
 	flaggedSweeps map[string]int
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 }
 
 // NewSSAFieldManagerWarGuardCheck constructs the ssa-field-manager-war-guard check,
 // resolving NODE_AUTOMATION_SSA_WAR_PAUSE_ENABLED once at construction.
 func NewSSAFieldManagerWarGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ssaWarCheck{
-		Deps:          d,
+	c := &ssaWarCheck{
 		pauseEnabled:  envx.Gate(ssaWarPauseEnv, false),
 		tracks:        map[string]*ssaWarTrack{},
 		flaggedSweeps: map[string]int{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameSSAFieldManagerWarGuard,
+		Gauge:         ssaWarGauge,
+		EventCooldown: ssaWarEventCooldown,
+		EventMaxSweep: ssaWarMaxEventsSweep,
+		WhyPrefix:     "ssa field-manager war: ",
+		JoinSep:       ", ",
+		Run:           c.run,
+	})
 }
 
-func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, ssaWarEventCooldown, ssaWarMaxEventsSweep, cmp.Or(c.Name, CheckNameSSAFieldManagerWarGuard), now)
+func (c *ssaWarCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	var rep probefw.SweepReport
-	deps, depErr := c.AllDeployments(ctx)
+	deps, depErr := d.AllDeployments(ctx)
 	if depErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "deployments list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("deployments list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "Deployment"
 		})
-		rep.InfraErr(fmt.Errorf("list deployments: %w", depErr))
+		sc.Report.InfraErr(fmt.Errorf("list deployments: %w", depErr))
 	}
 
-	stss, stsErr := c.AllStatefulSets(ctx)
+	stss, stsErr := d.AllStatefulSets(ctx)
 	if stsErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "statefulsets list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("statefulsets list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "StatefulSet"
 		})
-		rep.InfraErr(fmt.Errorf("list statefulsets: %w", stsErr))
+		sc.Report.InfraErr(fmt.Errorf("list statefulsets: %w", stsErr))
 	}
 
-	rollouts, rolloutAvail, rolloutBlocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
+	rollouts, rolloutAvail, rolloutBlocked := d.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
 		Kind:   "Rollout",
-		Rep:    &rep,
-		Ledger: &c.emitted,
+		Rep:    &sc.Report,
+		Ledger: sc.Check.Emitted(),
 		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "Rollout"
 		},
@@ -188,8 +188,7 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 	c.pruneAbsent(liveKeys, depErr == nil, stsErr == nil, !rolloutBlocked)
 
 	if len(workloads) == 0 {
-		return rep.Result(&c.emitted, ssaWarGauge.DeleteLabelValues,
-			"ssa field-manager war: ", ", ")
+		return sc.Finish()
 	}
 
 	var findings []ssaWarFinding
@@ -212,17 +211,15 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 	for _, f := range findings {
 		w := f.workload
 		tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + f.managers
-		rep.Emit(ssaWarGauge, tupleKey,
-			[]string{w.ns, w.kind, w.name, f.managers}, f.detail)
-		if !em.Capped() {
-			c.emitWarning(ctx, em, f)
+		sc.Emit(tupleKey, []string{w.ns, w.kind, w.name, f.managers}, f.detail)
+		if !sc.Events.Capped() {
+			c.emitWarning(ctx, sc.Events, f)
 		}
 	}
 
-	c.reconcilePauseBreakers(ctx, log, now, workloads, findings)
+	c.reconcilePauseBreakers(ctx, d, log, now, workloads, findings)
 
-	return rep.Result(&c.emitted, ssaWarGauge.DeleteLabelValues,
-		"ssa field-manager war: ", ", ")
+	return sc.Finish()
 }
 
 func (c *ssaWarCheck) pruneAbsent(liveKeys map[string]bool, depsOK, stsOK, rolloutsOK bool) {
@@ -299,6 +296,12 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 		}
 		for _, m := range recentMgrs {
 			tr.recentManagers[m] = true
+		}
+		if c.tracks == nil {
+			c.tracks = map[string]*ssaWarTrack{}
+		}
+		if c.flaggedSweeps == nil {
+			c.flaggedSweeps = map[string]int{}
 		}
 		c.tracks[objKey] = tr
 		if len(overlapMgrs) >= 2 {

@@ -54,46 +54,9 @@ func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 		return nil
 	}
 
-	// Storm gate: a NotReady (or absent) node can still be running
-	// pods whose CiliumEndpoints are unsynced — deleting "orphans"
-	// underneath them strips live workloads of network policy. No
-	// nodes at all means the cluster is too broken to judge, so an
-	// empty list aborts too rather than vacuously passing "all
-	// Ready".
-	nodes, err := kube.ListNodesCached(ctx, a.nodeReader, a.cs)
-	if err != nil {
-		return fmt.Errorf("list nodes: %w", err) // propagates to run()'s return — wrapper IncErrors
-	}
-	if len(nodes) == 0 {
-		log.Info("GC SKIP: no nodes listed — cannot verify cluster health",
-			"eligible", len(eligible))
-		return nil
-	}
-	for i := range nodes {
-		n := &nodes[i]
-		if !kube.NodeReady(n) {
-			log.Info("GC SKIP: node not Ready — identities may still be live on it",
-				"node", n.Name, "eligible", len(eligible))
-			return nil
-		}
-		// A fenced/remediating node can still report Ready=True while
-		// its kubelet is wedged and CiliumEndpoints are unsynced —
-		// deleting "orphans" underneath it strips live workloads of
-		// network policy (wave3.2/gc-storm-gate). Same for an explicit
-		// NetworkPartitioned condition: the API view is stale, so
-		// the orphan census cannot be trusted.
-		if kube.HasRemediationOrOutOfServiceTaint(n) {
-			log.Info("GC SKIP: node carries remediation/out-of-service taint — identities may still be live",
-				"node", n.Name, "eligible", len(eligible))
-			return nil
-		}
-		for _, c := range n.Status.Conditions {
-			if c.Type == "NetworkPartitioned" && c.Status == corev1.ConditionTrue {
-				log.Info("GC SKIP: node reports NetworkPartitioned — identities may still be live",
-					"node", n.Name, "eligible", len(eligible))
-				return nil
-			}
-		}
+	clean, err := a.clusterNodesStormClean(ctx, log, len(eligible), "identities")
+	if err != nil || !clean {
+		return err
 	}
 
 	// The cap bounds delete ATTEMPTS (failed deletes churn the
@@ -157,4 +120,37 @@ func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 	}
 	log.Info("GC done", "eligible", len(eligible), "deleted", deleted)
 	return nil
+}
+
+func (a *ciliumIdentityAuditor) clusterNodesStormClean(ctx context.Context, log logr.Logger, eligible int, kind string) (bool, error) {
+	nodes, err := kube.ListNodesCached(ctx, a.nodeReader, a.cs)
+	if err != nil {
+		return false, fmt.Errorf("list nodes: %w", err)
+	}
+	if len(nodes) == 0 {
+		log.Info("GC SKIP: no nodes listed — cannot verify cluster health",
+			"kind", kind, "eligible", eligible)
+		return false, nil
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if !kube.NodeReady(n) {
+			log.Info("GC SKIP: node not Ready — "+kind+" may still be live on it",
+				"node", n.Name, "eligible", eligible)
+			return false, nil
+		}
+		if kube.HasRemediationOrOutOfServiceTaint(n) {
+			log.Info("GC SKIP: node carries remediation/out-of-service taint — "+kind+" may still be live",
+				"node", n.Name, "eligible", eligible)
+			return false, nil
+		}
+		for _, c := range n.Status.Conditions {
+			if c.Type == "NetworkPartitioned" && c.Status == corev1.ConditionTrue {
+				log.Info("GC SKIP: node reports NetworkPartitioned — "+kind+" may still be live",
+					"node", n.Name, "eligible", eligible)
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }

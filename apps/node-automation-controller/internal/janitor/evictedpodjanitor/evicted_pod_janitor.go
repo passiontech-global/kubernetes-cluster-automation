@@ -256,6 +256,16 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 	if len(unknownTargets) == 0 {
 		return nil
 	}
+	if j.verdict != nil || j.dyn != nil {
+		held, why, merr := j.verdict.Active(ctx, j.cs, j.dyn, now)
+		if merr != nil {
+			return fmt.Errorf("maintenance verdict: %w", merr)
+		}
+		if held {
+			log.Info("DEFER: cluster maintenance in progress — unknown-pod sweep skipped", "why", why)
+			return nil
+		}
+	}
 
 	// Confirm live Pod + Ready Node state before deleting non-terminal
 	// Unknown pods listed from watch cache / SharedCensus (M25), and enforce
@@ -432,6 +442,15 @@ func evictionTime(pod *corev1.Pod) time.Time {
 			if t := statuses[i].State.Terminated; t != nil &&
 				t.FinishedAt.After(latest) {
 				latest = t.FinishedAt.Time
+			}
+		}
+	}
+	if latest.Equal(pod.CreationTimestamp.Time) {
+		for _, c := range pod.Status.Conditions {
+			if (c.Type == corev1.PodReady || c.Type == corev1.ContainersReady) &&
+				c.Status == corev1.ConditionFalse &&
+				c.LastTransitionTime.After(latest) {
+				latest = c.LastTransitionTime.Time
 			}
 		}
 	}

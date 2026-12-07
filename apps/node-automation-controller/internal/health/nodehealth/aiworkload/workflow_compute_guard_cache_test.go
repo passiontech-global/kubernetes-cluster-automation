@@ -92,14 +92,13 @@ func TestWorkflowComputeGuardOrphanConfirmationCachesNamespacePodsAndOwners(t *t
 	})
 
 	p := probetest.NewDeps(cs, dyn)
-	chk := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
 	cands := []wfCompOrphanPodCand{
 		{pod: exec1, ownerGVR: k8smeta.GVRSparkApplication, ownerNS: "batch", ownerName: "etl", driverPodN: "etl-driver"},
 		{pod: exec2, ownerGVR: k8smeta.GVRSparkApplication, ownerNS: "batch", ownerName: "etl", driverPodN: "etl-driver"},
 		{pod: exec3, ownerGVR: k8smeta.GVRSparkApplication, ownerNS: "batch", ownerName: "etl", driverPodN: "etl-driver"},
 	}
 
-	chk.deleteOrphanExecutorPods(t.Context(), logr.Discard(), time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC), cands)
+	deleteOrphanExecutorPods(t.Context(), p, logr.Discard(), time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC), cands)
 
 	if podLists.Load() != 1 {
 		t.Fatalf("expected 1 cached Pod list for batch namespace, got %d", podLists.Load())

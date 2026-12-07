@@ -53,7 +53,11 @@ func (u *unblockHealer) stuckTerminatingNamespaces(ctx context.Context,
 			corpus.WriteByte('\n')
 		}
 		evs, err := kube.ListAll(ctx,
-			metav1.ListOptions{Limit: apiServiceListPageSize, ResourceVersion: "0"},
+			metav1.ListOptions{
+				FieldSelector:   "type=" + corev1.EventTypeWarning,
+				Limit:           apiServiceListPageSize,
+				ResourceVersion: "0",
+			},
 			kube.Events(g.cs, ns.Name))
 		if err != nil {
 			// Conditions-only corpus still carries
@@ -156,7 +160,7 @@ func (u *unblockHealer) deleteBackingPods(ctx context.Context,
 		// logs — without it a refused/unverifiable target logs
 		// "target=" with no APIService attribution.
 		proceed, unverifiable, evicted, refused, err :=
-			heal.EvictPodV(ctx, log, g.verdict, g.cs, g.dyn,
+			heal.EvictPodV(heal.WithSkipRegistryAuthFreeze(ctx), log, g.verdict, g.cs, g.dyn,
 				nil, apiService, 0, p, now)
 		switch {
 		case unverifiable:

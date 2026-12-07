@@ -8,8 +8,6 @@ package certdriftauditor
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -21,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/certx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -93,16 +92,18 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 				src := strings.TrimSpace(m.Annotations[replicatedFromAnno])
 				targets := parseLiteralReplicateTo(m.Namespace, m.Annotations[replicateToAnno])
 				if src == "" {
-					if cached, ok := a.lookupTLSSecretCache(key, m.UID, m.ResourceVersion); ok {
+					if entry, hit := a.lookupTLSSecretCacheEntry(key, m.UID, m.ResourceVersion); hit {
 						presentTLS[key] = true
-						if len(targets) > 0 {
-							replicateToSources = append(replicateToSources, replicateToSourceRef{
-								namespace: m.Namespace,
-								name:      m.Name,
-								targets:   targets,
-							})
+						if !entry.invalid {
+							if len(targets) > 0 {
+								replicateToSources = append(replicateToSources, replicateToSourceRef{
+									namespace: m.Namespace,
+									name:      m.Name,
+									targets:   targets,
+								})
+							}
+							a.recordTLSSecretMeta(secretMeta, key, entry.meta)
 						}
-						a.recordTLSSecretMeta(secretMeta, key, cached)
 						continue
 					}
 				}
@@ -111,6 +112,15 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
 						metrics.IncError(a.queue)
 						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
+						// H-15: preserve presentTLS, tlsMetaCache, seenSecrets, and liveRunSecretMeta
+						// on transient Secret.Get failure instead of dropping live gauges/caches.
+						presentTLS[key] = true
+						if lv, ok := a.seenSecrets.Last()[key]; ok {
+							a.seenSecrets.Emit(key, lv...)
+						}
+						if prev, ok := a.tlsMetaCache[key]; ok && !prev.invalid {
+							secretMeta[key] = prev.meta
+						}
 					}
 					continue
 				}
@@ -176,23 +186,13 @@ func (a *certDriftAuditor) recordTLSSecretMeta(out map[secretMetricKey]tlsSecret
 func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Secret) {
 	log := logf.FromContext(ctx)
 	var serial string
-	for _, key := range []string{"tls.crt", "crt.pem", "ca.crt"} {
-		var serials []string
-		rest := s.Data[key]
-		for len(rest) > 0 {
-			var block *pem.Block
-			block, rest = pem.Decode(rest)
-			if block == nil {
-				break
-			}
-			if block.Type != "CERTIFICATE" {
-				continue
-			}
-			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+	for _, key := range linkerdIssuerCertKeys {
+		certs := certx.ParsePEMChain(s.Data[key]).Certs
+		if len(certs) > 0 {
+			serials := make([]string, 0, len(certs))
+			for _, cert := range certs {
 				serials = append(serials, cert.SerialNumber.String())
 			}
-		}
-		if len(serials) > 0 {
 			serial = strings.Join(serials, ",")
 			break
 		}

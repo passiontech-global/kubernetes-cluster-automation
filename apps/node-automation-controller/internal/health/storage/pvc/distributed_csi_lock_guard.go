@@ -25,6 +25,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -36,7 +37,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -70,7 +70,9 @@ const (
 	distCSIOldNodeStateUnknown   = "unknown"
 )
 
-var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|watcher|exclusive\s+lock)`)
+var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|rbd:.*\bwatcher\b|\bblacklisted\b.*\bwatcher\b|\bwatcher\b.*\bblacklisted\b|\block(?:ed)?\b.*\bwatcher\b|\bwatcher\b.*\block(?:ed)?\b|\bwatcher=[0-9a-fA-F:.]+|exclusive\s+lock)`)
+
+var distCSIWatcherIPRe = regexp.MustCompile(`(?i)\bwatcher[=\s]+\[?([0-9a-fA-F:.]+)\]?`)
 
 var (
 	distCSILockWedgedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -94,20 +96,27 @@ type distCSILockGuardCheck struct {
 	*probefw.Deps
 
 	healEnabled bool
+	firstSeen   state.FirstSeenLedger
+	emittedCeph state.GaugeLedger[string]
+}
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	emittedCeph   state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+func loadDistCSIHealEnabled() bool {
+	return envx.Gate("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", true)
 }
 
 // NewDistributedCSILockGuard constructs the distributed-csi-lock-guard check,
 // resolving NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED once at construction.
 func NewDistributedCSILockGuard(d *probefw.Deps) probefw.Check {
-	return &distCSILockGuardCheck{
+	c := &distCSILockGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", true),
+		healEnabled: loadDistCSIHealEnabled(),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameDistributedCSILockGuard,
+		Gauge:     distCSILockWedgedGauge,
+		WhyPrefix: "distributed csi lock wedged: ",
+		Run:       c.run,
+	})
 }
 
 type distCSIBounceCandidate struct {
@@ -117,25 +126,19 @@ type distCSIBounceCandidate struct {
 	oldNodeState string
 }
 
-func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, distCSIEventCooldown)
+func (c *distCSILockGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
+	log := sc.Log
+	now := sc.Now
+	sc.Check.EventCooldown().PruneExpired(now, distCSIEventCooldown)
 
-	var rep probefw.SweepReport
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
-			"distributed csi lock wedged: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "node list error")
-		rep.InfraErr(fmt.Errorf("list nodes: %w", err))
-		return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
-			"distributed csi lock wedged: ", ", ")
+		return sc.CarryInfraFinish("node list error", fmt.Errorf("list nodes: %w", err))
 	}
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
 	for i := range nodes {
@@ -144,15 +147,15 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	events, evErr := c.AllEvents(ctx)
 	if evErr != nil && !apierrors.IsForbidden(evErr) {
-		rep.InfraErr(fmt.Errorf("list events: %w", evErr))
+		sc.Report.InfraErr(fmt.Errorf("list events: %w", evErr))
 	}
 	vas, vaErr := c.AllVolumeAttachments(ctx)
 	if vaErr != nil && !apierrors.IsForbidden(vaErr) && !kube.IsCRDAbsent(vaErr) {
-		rep.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
+		sc.Report.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
 	}
 	pvcs, pvcErr := c.AllPVCs(ctx)
 	if pvcErr != nil && !apierrors.IsForbidden(pvcErr) {
-		rep.InfraErr(fmt.Errorf("list pvcs: %w", pvcErr))
+		sc.Report.InfraErr(fmt.Errorf("list pvcs: %w", pvcErr))
 	}
 
 	liveFirstSeen := map[string]bool{}
@@ -163,14 +166,14 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 		if apierrors.IsForbidden(evErr) {
 			reason = "events list forbidden (403)"
 		}
-		rep.CarryLedgerWhere(&c.emitted, reason, func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere(reason, func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[3] == distCSIReasonCephRBDLocked
 		})
 	} else {
-		bounceCandidates = c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
+		bounceCandidates = c.scanCephRBDLocks(ctx, sc, pods, events, nodeByName, vas, pvcs, liveFirstSeen)
 	}
-	lhScanFailed := c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
-	cephScanFailed := c.scanCephClusterHealth(ctx, log, now, pods, &rep, liveFirstSeen)
+	lhScanFailed := c.scanLonghornVolumes(ctx, sc, nodeByName, liveFirstSeen)
+	cephScanFailed := c.scanCephClusterHealth(ctx, sc, pods, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if evErr != nil && strings.HasPrefix(k, "rbd/") {
@@ -189,22 +192,21 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.healCSIRBDPlugins(ctx, log, now, pods, bounceCandidates)
 	}
 
-	return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
-		"distributed csi lock wedged: ", ", ")
+	return sc.Finish()
 }
 
 func (c *distCSILockGuardCheck) scanCephRBDLocks(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	pods []corev1.Pod,
 	events []corev1.Event,
 	nodeByName map[string]*corev1.Node,
 	vas []storagev1.VolumeAttachment,
 	pvcs []corev1.PersistentVolumeClaim,
-	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) []distCSIBounceCandidate {
+	log := sc.Log
+	now := sc.Now
 	rbdEventMsgByPod := map[string]string{}
 	for i := range events {
 		ev := &events[i]
@@ -276,11 +278,11 @@ func (c *distCSILockGuardCheck) scanCephRBDLocks(
 		}
 
 		oldNode, oldState := distCSIResolveOldNode(pod, msg, pvcToPV, vaNodesByPV, nodeByIP, nodeByName)
-		rep.Emit(distCSILockWedgedGauge, "Pod/"+podKey+"/"+distCSIReasonCephRBDLocked,
+		sc.Emit("Pod/"+podKey+"/"+distCSIReasonCephRBDLocked,
 			[]string{pod.Namespace, "Pod", pod.Name, distCSIReasonCephRBDLocked},
 			fmt.Sprintf("Pod %s stuck ContainerCreating >=%s (Ceph RBD lock; oldNode=%s:%s)", podKey, distCSIPodStuckMinAge, oldNode, oldState))
 
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.pod."+podKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), "distcsi.pod."+podKey, distCSIEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -350,19 +352,99 @@ func distCSIResolveOldNode(
 			}
 		}
 	}
-	// 2. Cross-check watcher IP in RBD lock error against known node addresses.
-	for ip, nName := range nodeByIP {
-		if ip != "" && strings.Contains(msg, ip) && nName != pod.Spec.NodeName {
+	// 2. Cross-check watcher=<ip> / watcher <ip> via netip.ParseAddr, then
+	// deterministic longest-token boundary scan against known node addresses.
+	for _, m := range distCSIWatcherIPRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		if addr, err := netip.ParseAddr(m[1]); err == nil {
+			if nName := nodeByIP[addr.String()]; nName != "" && nName != pod.Spec.NodeName {
+				return nName, distCSIClassifyNode(nodeByName[nName])
+			}
+		}
+	}
+	ips := make([]string, 0, len(nodeByIP))
+	for ip := range nodeByIP {
+		if ip != "" {
+			ips = append(ips, ip)
+		}
+	}
+	slices.SortFunc(ips, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, ip := range ips {
+		nName := nodeByIP[ip]
+		if nName != pod.Spec.NodeName && distCSIContainsIPToken(msg, ip) {
 			return nName, distCSIClassifyNode(nodeByName[nName])
 		}
 	}
-	// 3. Check explicit node annotation/name hint if present in node map.
-	for name, n := range nodeByName {
-		if name != pod.Spec.NodeName && strings.Contains(msg, name) {
-			return name, distCSIClassifyNode(n)
+	// 3. Check explicit node name hint deterministically (longest token first)
+	// with hostname token boundaries.
+	names := make([]string, 0, len(nodeByName))
+	for name := range nodeByName {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, name := range names {
+		if name != pod.Spec.NodeName && distCSIContainsHostToken(msg, name) {
+			return name, distCSIClassifyNode(nodeByName[name])
 		}
 	}
 	return "", distCSIOldNodeStateUnknown
+}
+
+func distCSIContainsIPToken(msg, ip string) bool {
+	isV6 := strings.Contains(ip, ":")
+	isPart := func(b byte) bool {
+		if b >= '0' && b <= '9' {
+			return true
+		}
+		if !isV6 {
+			return b == '.'
+		}
+		return (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':'
+	}
+	return distCSIContainsBoundedToken(msg, ip, isPart)
+}
+
+func distCSIContainsHostToken(msg, host string) bool {
+	isPart := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+	}
+	return distCSIContainsBoundedToken(msg, host, isPart)
+}
+
+func distCSIContainsBoundedToken(s, tok string, isPart func(byte) bool) bool {
+	if tok == "" {
+		return false
+	}
+	for start := 0; start <= len(s)-len(tok); {
+		idx := strings.Index(s[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || !isPart(s[pos-1])
+		rightPos := pos + len(tok)
+		rightOK := rightPos == len(s) || !isPart(s[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 func distCSIClassifyNode(n *corev1.Node) string {
@@ -377,12 +459,12 @@ func distCSIClassifyNode(n *corev1.Node) string {
 
 func (c *distCSILockGuardCheck) scanLonghornVolumes(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	nodeByName map[string]*corev1.Node,
-	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) bool {
+	log := sc.Log
+	now := sc.Now
 	if c.Dyn == nil {
 		return false
 	}
@@ -392,15 +474,15 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			return false
 		}
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "longhorn volume list forbidden (403)", func(_ string, lv []string) bool {
+			sc.CarryLedgerWhere("longhorn volume list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == "Volume"
 			})
 			return true
 		}
-		rep.CarryLedgerWhere(&c.emitted, "longhorn volume list error", func(_ string, lv []string) bool {
+		sc.CarryLedgerWhere("longhorn volume list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "Volume"
 		})
-		rep.InfraErr(fmt.Errorf("list longhorn volumes: %w", err))
+		sc.Report.InfraErr(fmt.Errorf("list longhorn volumes: %w", err))
 		return true
 	}
 
@@ -423,10 +505,10 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 
 		switch {
 		case strings.EqualFold(robustness, "faulted"):
-			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornFaulted,
+			sc.Emit("Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornFaulted,
 				[]string{ns, "Volume", name, distCSIReasonLonghornFaulted},
 				fmt.Sprintf("Longhorn Volume %s/%s robustness=faulted (node=%s:%s)", ns, name, nodeID, nodeState))
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.faulted."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), "distcsi.lh.faulted."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
@@ -446,10 +528,10 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			if !probefw.Persisted(&c.firstSeen, fsKey, now, distCSILonghornAttachMinAge, log) {
 				continue
 			}
-			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornAttach,
+			sc.Emit("Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornAttach,
 				[]string{ns, "Volume", name, distCSIReasonLonghornAttach},
 				fmt.Sprintf("Longhorn Volume %s/%s state=attaching >=%s (node=%s:%s)", ns, name, distCSILonghornAttachMinAge, nodeID, nodeState))
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.attach."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
+			probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), "distcsi.lh.attach."+ns+"."+name, distCSIEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: k8smeta.GVRLonghornVolume.GroupVersion().String(),
@@ -522,6 +604,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 			c.RefundGrant(ctx, now)
 			continue
 		}
+		c.Census.MarkPodDeleted(pluginPod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDistributedCSILockGuard).Inc()
 		bounced++
 		log.Info("DELETE: bounced csi-rbdplugin pod after confirmed dead old node",

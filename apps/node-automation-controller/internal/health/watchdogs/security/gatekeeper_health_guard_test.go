@@ -366,16 +366,25 @@ func TestGatekeeperHealthGuardOOMRecencyAndReadyGate(t *testing.T) {
 			})
 		cs := fake.NewSimpleClientset(pod)
 		d := probetest.NewDeps(cs, gatekeeperTestDyn())
-		chk := NewGatekeeperHealthGuardCheck(d).(*gatekeeperHealthCheck)
+		chk := NewGatekeeperHealthGuardCheck(d)
 		probetest.FreezeNow(d, base)
 		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
 			t.Fatal("expected manager OOM loop failure")
 		}
-		if _, ok := chk.oomBaselines[string(pod.UID)+"/manager"]; !ok {
-			t.Fatalf("missing manager baseline in %+v", chk.oomBaselines)
+		// Sweep 2: manager recovers; istio-proxy restarts once with OOMKilled and zero
+		// FinishedAt on a >30m-old pod. This only triggers if Sweep 1's sibling baseline
+		// was preserved across manager's early match on container 0.
+		pod.Status.ContainerStatuses[0].Ready = true
+		pod.Status.ContainerStatuses[0].LastTerminationState = corev1.ContainerState{}
+		pod.Status.ContainerStatuses[1].Ready = false
+		pod.Status.ContainerStatuses[1].RestartCount = 2
+		pod.Status.ContainerStatuses[1].LastTerminationState.Terminated.FinishedAt = metav1.Time{}
+		if _, err := cs.CoreV1().Pods(pod.Namespace).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
 		}
-		if _, ok := chk.oomBaselines[string(pod.UID)+"/istio-proxy"]; !ok {
-			t.Fatalf("sibling container OOM baseline was prematurely pruned: %+v", chk.oomBaselines)
+		probetest.FreezeNow(d, base.Add(time.Minute))
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+			t.Fatal("expected sibling container OOM failure from preserved baseline")
 		}
 	})
 

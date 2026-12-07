@@ -47,16 +47,16 @@ func (j *concourseWorkdirJanitor) atcCredentials(ctx context.Context) (string, s
 // annotateBaseline merge-patches baseline-nodefs-gib=<nodefsGiB> onto
 // the pod (kubectl annotate --overwrite). The annotation is what the
 // next run subtracts from nodefs to get the work-dir usage.
-func (j *concourseWorkdirJanitor) annotateBaseline(ctx context.Context, pod *corev1.Pod, nodefsGiB int64) error {
+func (j *concourseWorkdirJanitor) annotateBaseline(ctx context.Context, pod *corev1.Pod, nodefsGiB int64) (bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
 	patch, err := kube.MergePatchAnnos(map[string]any{
 		cjBaselineAnno: strconv.FormatInt(nodefsGiB, 10),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = heal.PatchObject(cctx, heal.MutationOpts{
+	return heal.PatchObject(cctx, heal.MutationOpts{
 		CS:     j.cs,
 		Obj:    pod,
 		Action: "annotate-concourse-baseline",
@@ -65,7 +65,6 @@ func (j *concourseWorkdirJanitor) annotateBaseline(ctx context.Context, pod *cor
 			types.MergePatchType, patch, metav1.PatchOptions{})
 		return perr
 	})
-	return err
 }
 
 // ---------------------------------------------------------------------------

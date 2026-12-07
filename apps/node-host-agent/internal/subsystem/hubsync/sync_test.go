@@ -317,7 +317,7 @@ func TestCycleTargetErrorIsolation(t *testing.T) {
 // runs. Uses real tickers at 5ms.
 func TestRunLeaseGatesSync(t *testing.T) {
 	now := time.Now()
-	dur := int32(2) // 2s lease duration
+	dur := int32(1) // 1s lease duration so waitDials (2s) captures monotonic takeover cleanly
 	other := "pod-b"
 	rt := metav1.NewMicroTime(now)
 	cs := testutil.FakeKube(&coordv1.Lease{
@@ -914,7 +914,7 @@ func TestSystemdUnitContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`ExecStart="/usr/local/bin/node-host-agent" --standalone --node-name='db-vm' --health-probe-bind-address=127.0.0.1:9117`,
+		`ExecStart="/usr/local/bin/node-host-agent" --standalone --node-name="db-vm" --health-probe-bind-address=127.0.0.1:9117`,
 		`Environment="NODE_HOST_AGENT_HOST_ROOT=/"`,
 		`Environment="NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR=/etc/node-host-agent/vars"`,
 		`Environment="NODE_HOST_AGENT_NEBULA_CERTS_DIR=/etc/node-host-agent/nebula-certs"`,

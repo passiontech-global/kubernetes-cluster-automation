@@ -310,7 +310,8 @@ func (f *Feeder) remediate(ctx context.Context) {
 		" (reason=systemd-watchdog-kubelet-healthz-60s fails=%d)",
 		d.Cfg.Kubelet.WdMaxFail))
 	resetFailedK0sWorker(d, ctx)
-	if err := restartK0sWorker(d, ctx); err != nil {
+	if err := restartK0sWorkerWithForensics(d, ctx, wdeps.CheckKubeletWd,
+		fmt.Sprintf("systemd-watchdog-kubelet-healthz-60s fails=%d", d.Cfg.Kubelet.WdMaxFail)); err != nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"kubelet-remediate: G6 restart k0sworker FAIL: %v (budget spent)", err))
 		return

@@ -87,7 +87,7 @@ func TestIstioAmbientEnvoyGuardPresenceGate(t *testing.T) {
 	cs := fake.NewSimpleClientset(ns, pod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/health"
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -134,7 +134,7 @@ func TestIstioAmbientProbeDropAutoHealCapCooldownAndRecovery(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(nsAmb, nsPlain, cni1, cni2, cni3, p1a, p1b, p2a, p2b, p3a, p3optOut)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	// Sweep 1 (t=0): inside 5m sustainment -> Pass, zero pod deletes.
 	probetest.FreezeNow(p, base)
@@ -233,7 +233,7 @@ func TestIstioAmbientDryRunMaintenanceAndTargetBreaker(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(nsAmb, cni1, p1, p2)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -346,7 +346,7 @@ func TestIstioAmbientEnvoyXDSRejectsPromQL(t *testing.T) {
 	cs := fake.NewSimpleClientset(egw, istiod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/health"
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	// Sweep 1 (t=0): inside 5m sustainment -> Pass.
 	probetest.FreezeNow(p, base)
@@ -440,7 +440,7 @@ func TestIstioAmbientExcludesCrashLoopRecoveredAndOldCNIAndInf(t *testing.T) {
 	cs := fake.NewSimpleClientset(nsAmb, cniRecent, pCrash, pImg, pCfg, pRecovered, cniOld, pOldUnready1, pOldUnready2, egw)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/health"
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -504,7 +504,7 @@ func TestIstioAmbientCNIDaemonSetScopeAndTrustedNS(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(nsAmb, unrelatedCordoned, spoofUnowned, spoofWrongNS, pSpoof1, pSpoof2, cni1, p1a, p1b)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewIstioAmbientEnvoyGuardCheck(p).(*istioAmbientEnvoyGuardCheck)
+	chk := NewIstioAmbientEnvoyGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)

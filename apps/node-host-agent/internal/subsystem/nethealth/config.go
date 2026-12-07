@@ -120,6 +120,10 @@ type Config struct {
 	// Nodes, and EndpointSlices from Census without issuing periodic
 	// cluster-wide LIST calls.
 	Census *kubeutil.ClusterCensus
+	// KubeClientFn and CensusFn lazily recover Client and Census after a
+	// transient boot-time apiserver failure when Client started nil.
+	KubeClientFn func() (kubernetes.Interface, error)
+	CensusFn     func(kubernetes.Interface) *kubeutil.ClusterCensus
 	// ConntrackTableFile is /proc/1/net/nf_conntrack (falls back to
 	// `conntrack -L -p udp` when missing).
 	ConntrackTableFile string

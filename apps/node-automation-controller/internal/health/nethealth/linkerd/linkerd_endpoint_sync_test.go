@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -79,7 +80,7 @@ func TestCheckLinkerdEndpointSyncDesyncHeal(t *testing.T) {
 		older, newer,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 
 	// First sighting: tracked, still passing.
@@ -135,7 +136,7 @@ func TestCheckLinkerdEndpointSyncResyncClears(t *testing.T) {
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"), // stale
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
@@ -176,7 +177,7 @@ func TestLinkerdEndpointSyncBounceRefusedWithoutSibling(t *testing.T) {
 		dest,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(5 * time.Minute) }
@@ -453,7 +454,7 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-a-222", time.Hour), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	at := base.Add(linkerdEndpointDesyncMinAge + time.Minute)
@@ -493,7 +494,7 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-b-333", 30*time.Minute), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
-	chkP2LinkerdEndpointSyncCheck := NewLinkerdEndpointSyncCheck(p2).(*linkerdEndpointSyncCheck)
+	chkP2LinkerdEndpointSyncCheck := NewLinkerdEndpointSyncCheck(p2)
 	p2.Now = func() time.Time { return at.Add(30 * time.Minute) }
 	if res := probetest.Drive(t, t.Context(), p2, chkP2LinkerdEndpointSyncCheck); res.Pass {
 		t.Fatal("desync stopped failing across the restart")
@@ -637,7 +638,7 @@ func TestLinkerdEndpointSyncKeepsHealthySlice(t *testing.T) {
 		slice,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
@@ -888,7 +889,7 @@ func linkerdDestinationPod(name string, age time.Duration) *corev1.Pod {
 // TestCheckLinkerdEndpointSyncDesyncHeal — returning the final
 // probefw.Result.
 func driveEndpointDesync(t *testing.T, p *probefw.Deps, base time.Time) probefw.Result {
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	t.Helper()
 	p.Now = func() time.Time { return base }
 	probetest.Drive(t, t.Context(), p, chk)
@@ -978,7 +979,7 @@ func TestLinkerdSockLBNoCiliumNoMesh(t *testing.T) {
 		linkerdNamespace(),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk := NewLinkerdEndpointSyncCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no cilium-config must pass: %+v", res)
 	}
@@ -987,7 +988,7 @@ func TestLinkerdSockLBNoCiliumNoMesh(t *testing.T) {
 		ciliumConfig(map[string]string{"bpf-lb-sock": "true"}),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
 	p = probetest.NewDeps(cs, probetest.OpDyn())
-	chk = NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	chk = NewLinkerdEndpointSyncCheck(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no linkerd namespace must pass: %+v", res)
 	}
@@ -1129,9 +1130,11 @@ func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing
 		base := time.Now()
 		dual := probetest.ReadyPodWithIP("app", "pod-dual", "10.244.0.6", map[string]string{"app": "x"})
 		dual.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.6"}, {IP: "fd00::6"}}
+		svc := probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"})
+		svc.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
 		cs := fake.NewSimpleClientset(
 			linkerdInjectedNamespace("app"),
-			probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"}),
+			svc,
 			dual,
 			probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.6"),
 		)
@@ -1143,6 +1146,44 @@ func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing
 		probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("missing secondary dual-stack IP fd00::6 must fail desync: %+v", res)
+		}
+	})
+
+	t.Run("dual-stack pods behind SingleStack Service do not false-desync", func(t *testing.T) {
+		base := time.Now()
+		dual := probetest.ReadyPodWithIP("app", "pod-dual", "10.244.0.6", map[string]string{"app": "x"})
+		dual.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.6"}, {IP: "fd00::6"}}
+
+		singleV4 := probetest.HeadlessService("app", "single-v4", map[string]string{"app": "x"})
+		singleV4.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
+		singleV4.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+
+		clusterV4Unset := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "cluster-v4-unset"},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.1.10",
+				Selector:  map[string]string{"app": "x"},
+				Ports:     []corev1.ServicePort{{Port: 80}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(
+			linkerdInjectedNamespace("app"),
+			singleV4,
+			clusterV4Unset,
+			dual,
+			probetest.EndpointSliceForService("app", "single-v4", "10.244.0.6"),
+			probetest.EndpointSliceForService("app", "cluster-v4-unset", "10.244.0.6"),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewLinkerdEndpointSyncCheck(p)
+		testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "single-v4")
+		testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "cluster-v4-unset")
+		probetest.FreezeNow(p, base)
+		probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("dual-stack pod behind SingleStack IPv4 Service must pass: %+v", res)
 		}
 	})
 }

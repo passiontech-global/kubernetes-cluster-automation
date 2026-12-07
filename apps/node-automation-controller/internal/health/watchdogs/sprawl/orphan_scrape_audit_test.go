@@ -88,7 +88,7 @@ func TestOrphanScrapeAuditDetectOnlyAndFilters(t *testing.T) {
 		youngOrphan, owned, fluxKS, fluxHelm, managedHelm, managedKRO, managedFlux, helmLabel, helmAnno,
 	)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 	if chk.orphanScrapeGCEnabled {
 		t.Fatal("ORPHAN_SCRAPE_CRD_GC_ENABLED must default to false")
 	}
@@ -171,7 +171,7 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 	if !chk.orphanScrapeGCEnabled {
 		t.Fatal("ORPHAN_SCRAPE_CRD_GC_ENABLED=true must enable GC")
 	}
@@ -209,7 +209,7 @@ func TestOrphanScrapeAuditFailOpenOnAbsentAndForbidden(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Infra != nil || !res.Pass {
 		t.Fatalf("404/403 on scrape CRDs must fail open and pass, got %+v", res)
@@ -233,7 +233,7 @@ func TestOrphanScrapeAuditSuppressedTargetsDoNotBurnCap(t *testing.T) {
 
 	dyn := sprawlDyn(objs...).(*dynamicfake.FakeDynamicClient)
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	chk := newSprawlTestHarness(p)
 
 	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 

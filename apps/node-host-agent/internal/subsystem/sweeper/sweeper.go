@@ -114,7 +114,8 @@ type Config struct {
 	// destructive half: a cluster upgrade / kured drain stamps
 	// AnnoClusterMaintenanceUntil and L1 must not delete volumes
 	// mid-migration.
-	Coord *nodecoord.Coord
+	Coord    *nodecoord.Coord
+	Pressure *kubeutil.APIPressureTracker
 
 	// statfsFn measures used bytes on the BaseDir filesystem — seam for
 	// tests; nil → syscall.Statfs.
@@ -213,7 +214,11 @@ func (s *Sweeper) Name() string { return "sweeper" }
 // Run sweeps immediately, then every Interval until ctx is cancelled.
 // Matches the shell loop: first sweep at pod start, then sleep.
 func (s *Sweeper) Run(ctx context.Context) {
-	cycle.Every("sweeper", s.cfg.Interval, s.Sweep).Run(ctx)
+	r := cycle.Every("sweeper", s.cfg.Interval, s.Sweep)
+	if s.cfg.Pressure != nil {
+		r = r.WithStretch(s.cfg.Pressure.UnderPressure)
+	}
+	r.Run(ctx)
 }
 
 // usedBytes reports used bytes on the filesystem holding path via
@@ -233,7 +238,11 @@ func usedBytes(path string) (uint64, error) {
 // listPVDirs returns directory names under BaseDir starting with "pvc-"
 // — the same set the shell glob "$BASE"/pvc-* yields (dirs only).
 func (s *Sweeper) listPVDirs() ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(s.cfg.BaseDir)
+	return s.listPVDirsAt(s.cfg.BaseDir)
+}
+
+func (s *Sweeper) listPVDirsAt(baseDir string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(baseDir)
 	if err != nil {
 		return nil, err
 	}

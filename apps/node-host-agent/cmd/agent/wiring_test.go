@@ -730,3 +730,121 @@ func TestCensusWiredToOnStart(t *testing.T) {
 	defer cancel()
 	cfg.OnStart(ctx)
 }
+
+func TestNethealthLazyKubeAndCensusRecovery(t *testing.T) {
+	var ok atomic.Bool
+	fk := testutil.FakeKube(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+	calls := stubKubeClient(t, func() (kubernetes.Interface, error) {
+		if !ok.Load() {
+			return nil, errors.New("apiserver transiently down")
+		}
+		return fk, nil
+	})
+	disableAllSubsystems(t)
+	t.Setenv(envnames.EnvEnableNethealth, "true")
+
+	cfg, _ := testBuildAgentConfig("node-a", "p", false)
+	if *calls == 0 {
+		t.Fatal("expected initial kube client attempt during startup wiring")
+	}
+	var nh *nethealth.NetHealth
+	for _, s := range cfg.Subsystems {
+		if n, isNH := s.(*nethealth.NetHealth); isNH {
+			nh = n
+		}
+	}
+	if nh == nil {
+		t.Fatalf("nethealth subsystem missing: %v", subsystemNames(cfg))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.OnStart(ctx)
+	ok.Store(true)
+
+	before := *calls
+	nh.Cycle(ctx)
+	if *calls <= before {
+		t.Fatalf("expected nethealth.Cycle to lazily re-probe KubeClientFn (calls stayed %d)", *calls)
+	}
+}
+
+func TestRebootExecAndSelfFenceGating(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	t.Setenv("KUBECONFIG", "")
+
+	t.Run("both opt-in subsystems default off", func(t *testing.T) {
+		disableAllSubsystems(t)
+		t.Setenv(envnames.EnvRebootExecEnabled, "")
+		t.Setenv(envnames.EnvSelfFenceEnabled, "")
+		cfg, report := testBuildAgentConfig("worker-a", "pod-a", false)
+		if len(cfg.Subsystems) != 0 {
+			t.Fatalf("subsystems=%v want [] when opt-in gates unset", subsystemNames(cfg))
+		}
+		for _, wantOff := range []string{"rebootexec", "selffence"} {
+			found := false
+			for _, n := range report.Off {
+				if n == wantOff {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("report.Off=%v missing %q", report.Off, wantOff)
+			}
+		}
+	})
+
+	t.Run("rebootexec wires when opted in", func(t *testing.T) {
+		disableAllSubsystems(t)
+		stubKubeClient(t, func() (kubernetes.Interface, error) {
+			return testutil.FakeKube(), nil
+		})
+		t.Setenv(envnames.EnvRebootExecEnabled, "true")
+		cfg, _ := testBuildAgentConfig("worker-a", "pod-a", false)
+		got := subsystemNames(cfg)
+		if len(got) != 1 || got[0] != "rebootexec" {
+			t.Fatalf("subsystems=%v want [rebootexec]", got)
+		}
+	})
+
+	t.Run("selffence wires on worker when opted in and refuses control-plane host", func(t *testing.T) {
+		disableAllSubsystems(t)
+		stubKubeClient(t, func() (kubernetes.Interface, error) {
+			return testutil.FakeKube(), nil
+		})
+		hostRoot := t.TempDir()
+		t.Setenv(envnames.EnvHostRoot, hostRoot)
+		t.Setenv(envnames.EnvSelfFenceEnabled, "true")
+
+		cfg, _ := testBuildAgentConfig("worker-a", "pod-a", false)
+		got := subsystemNames(cfg)
+		if len(got) != 1 || got[0] != "selffence" {
+			t.Fatalf("subsystems=%v want [selffence]", got)
+		}
+
+		// Creating k0scontroller.service under HostRoot must refuse selffence wiring.
+		unitDir := filepath.Join(hostRoot, "etc", "systemd", "system")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, "k0scontroller.service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgCP, reportCP := testBuildAgentConfig("cp-a", "pod-cp", false)
+		if len(cfgCP.Subsystems) != 0 {
+			t.Fatalf("selffence wired on CP host: %v", subsystemNames(cfgCP))
+		}
+		foundSkipped := false
+		for _, n := range reportCP.Skipped {
+			if n == "selffence" {
+				foundSkipped = true
+				break
+			}
+		}
+		if !foundSkipped {
+			t.Fatalf("expected selffence in reportCP.Skipped, got %+v", reportCP)
+		}
+	})
+}

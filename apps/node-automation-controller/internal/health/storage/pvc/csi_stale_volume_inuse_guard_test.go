@@ -115,7 +115,7 @@ func TestCSIStaleVolumeInUseDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(readyNode, notReadyNode, pvStale, pvLive, pvcLive, pvcStale, livePod, donePod, vaStale)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
+	chk := NewCSIStaleVolumeInUseGuard(p)
 
 	// First sweep: tracks first-seen, must pass.
 	probetest.FreezeNow(p, base)
@@ -213,8 +213,8 @@ func TestCSIStaleVolumeInUseOptInHealBounceCapAndBreaker(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "false")
 	csDefault := fake.NewSimpleClientset(objs...)
 	pDef := probetest.NewDeps(csDefault, probetest.OpDyn())
-	chkDef := NewCSIStaleVolumeInUseGuard(pDef).(*csiStaleVolumeInUseGuardCheck)
-	if chkDef.bounceEnabled {
+	chkDef := NewCSIStaleVolumeInUseGuard(pDef)
+	if loadCSIStaleVolumeBounceEnabled() {
 		t.Fatal("expected bounceEnabled=false when opted out")
 	}
 	probetest.FreezeNow(pDef, base)
@@ -229,8 +229,8 @@ func TestCSIStaleVolumeInUseOptInHealBounceCapAndBreaker(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "")
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
-	if !chk.bounceEnabled {
+	chk := NewCSIStaleVolumeInUseGuard(p)
+	if !loadCSIStaleVolumeBounceEnabled() {
 		t.Fatal("expected NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED default true")
 	}
 
@@ -350,7 +350,7 @@ func TestCSIStaleVolumeInUseSkipsNonDSPodsAndControllerAttachStates(t *testing.T
 
 	cs := fake.NewSimpleClientset(nodeNonDS, nonDSControllerPod, nodeAttachedOnly, dsPod2, nodeVAAttached, pvVA, vaAttached, dsPod3)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
+	chk := NewCSIStaleVolumeInUseGuard(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)
@@ -400,7 +400,7 @@ func TestCSIStaleVolumeInUseVolumeAttachments403SetsUnknownAndSkipsBounce(t *tes
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "volumeattachments"}, "", errors.New("forbidden"))
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
+	chk := NewCSIStaleVolumeInUseGuard(p)
 
 	probetest.FreezeNow(p, base)
 	_ = probetest.Drive(t, t.Context(), p, chk)

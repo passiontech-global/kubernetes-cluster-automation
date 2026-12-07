@@ -108,6 +108,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -343,14 +344,46 @@ func (c *Collector) collect(ch chan<- prometheus.Metric, fresh bool) {
 func (c *Collector) collectFresh(fresh bool) []prometheus.Metric {
 	ch := make(chan prometheus.Metric, 64)
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger().Error("hostmetrics: collect panicked — recovered", "panic", r)
+			}
+			close(ch)
+		}()
 		c.collect(ch, fresh)
-		close(ch)
 	}()
 	var out []prometheus.Metric
 	for m := range ch {
 		out = append(out, m)
 	}
 	return out
+}
+
+// sanitizeMetricLabel ensures OS-derived label strings are valid UTF-8 so
+// Prometheus metric construction and exposition never panic or fail scrapes.
+func sanitizeMetricLabel(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+// emitConstMetric constructs and sends a constant metric after sanitizing label
+// strings, logging and skipping on construction error instead of panicking.
+func emitConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc,
+	valueType prometheus.ValueType, val float64, labelValues ...string) {
+	for i, l := range labelValues {
+		if !utf8.ValidString(l) {
+			labelValues[i] = strings.ToValidUTF8(l, "\uFFFD")
+		}
+	}
+	m, err := prometheus.NewConstMetric(desc, valueType, val, labelValues...)
+	if err != nil {
+		logger().Warn("hostmetrics: metric construction skipped",
+			"desc", desc.String(), "error", err)
+		return
+	}
+	ch <- m
 }
 
 // --- node-exporter textfile rendering (standalone prom_emit port) ---

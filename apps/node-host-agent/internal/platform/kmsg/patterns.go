@@ -24,6 +24,8 @@ var (
 	SoftLockupRe = regexp.MustCompile(`watchdog: BUG: soft lockup - CPU#\d+ stuck for \d+s!`)
 	// RCUStallRe matches kernel RCU CPU stall signatures.
 	RCUStallRe = regexp.MustCompile(`INFO: rcu_(?:sched|preempt|bh) (?:self-)?detected stall on CPU`)
+	// TaskHungRe matches kernel hung-task blocked-thread warnings.
+	TaskHungRe = regexp.MustCompile(`task [\S ]+:\w+ blocked for more than \w+ seconds`)
 
 	// Ext4ErrorRe matches ext4 error lines.
 	Ext4ErrorRe = regexp.MustCompile(Ext4ErrorPattern)

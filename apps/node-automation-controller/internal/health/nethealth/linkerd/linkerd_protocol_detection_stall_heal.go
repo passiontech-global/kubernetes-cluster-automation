@@ -202,6 +202,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 func (p *linkerdProtocolDetectionStallCheck) bookkeepRestart(ctx context.Context,
 	log logr.Logger, pod *corev1.Pod, missing []int, verb string) {
 
+	p.Census.MarkPodDeleted(pod.UID)
 	p.patchLinkerdPodAnno(ctx, log, pod, missing)
 	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameLinkerdOpaqueStall).Inc()
 	log.Info("DELETE: linkerd protocol-detection stall — template patched, re-rolling pod",

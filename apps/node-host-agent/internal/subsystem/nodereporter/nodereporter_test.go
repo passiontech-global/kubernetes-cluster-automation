@@ -1100,6 +1100,14 @@ func (f *fakeRAMStateStore) Exists(name string) bool {
 	return ok
 }
 
+func (f *fakeRAMStateStore) RAMLatches() []string {
+	out := make([]string, 0, len(f.epochs))
+	for k := range f.epochs {
+		out = append(out, k)
+	}
+	return out
+}
+
 func (f *fakeRAMStateStore) Epoch(path string) int64 {
 	name := strings.TrimPrefix(filepath.Base(path), latchdefs.LatchFilePrefix)
 	return f.epochs[name]
@@ -1121,6 +1129,8 @@ func (f *fakeRAMStateStore) ReconcileBoot(currentBootID string) hoststate.BootRe
 func (f *fakeRAMStateStore) IsRebootPending(string) bool { return false }
 
 func (f *fakeRAMStateStore) ClearRebootPending() {}
+
+func (f *fakeRAMStateStore) LatchMeta(string) string { return "" }
 
 func TestRAMEpochsLatchSetsAndClearsCondition(t *testing.T) {
 	e := fixture(t)
@@ -1349,5 +1359,65 @@ func TestCSIVolumeReadOnlyLogRuleEmitsWarningEvent(t *testing.T) {
 	}
 	if e.cond(t, "FilesystemReadOnly").Status != corev1.ConditionFalse {
 		t.Fatalf("FilesystemReadOnly unexpectedly latched True on isolated CSI PVC event")
+	}
+}
+
+type spyBootStateStore struct {
+	*fakeRAMStateStore
+	reconcileCalls int
+	initErr        error
+}
+
+func (s *spyBootStateStore) InitHeartbeatFiles() error { return s.initErr }
+
+func (s *spyBootStateStore) ReconcileBoot(currentBootID string) hoststate.BootReconcileResult {
+	s.reconcileCalls++
+	return hoststate.BootReconcileResult{CurrentBootID: currentBootID}
+}
+
+func TestLatchIndexReadsRAMLatchesAndBootReconcileDedupsPerBootID(t *testing.T) {
+	e := fixture(t)
+	bootDir := filepath.Join(e.dir, "proc", "sys", "kernel", "random")
+	if err := os.MkdirAll(bootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bootDir, "boot_id"), []byte("boot-uuid-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.r.cfg.ProcRoot = filepath.Join(e.dir, "proc")
+
+	const customRAMLatch = "custom-ram-only-latch"
+	spy := &spyBootStateStore{
+		fakeRAMStateStore: &fakeRAMStateStore{
+			dir: e.dir,
+			epochs: map[string]int64{
+				latchdefs.LatchFilesystemReadonly: 1700000100,
+				customRAMLatch:                    1700000200,
+			},
+		},
+		initErr: errors.New("read-only filesystem"),
+	}
+	e.r.state = spy
+
+	e.cycle()
+	e.cycle()
+	if spy.reconcileCalls != 1 {
+		t.Fatalf("reconcileCalls = %d with persistent InitHeartbeatFiles error, want 1 per bootID", spy.reconcileCalls)
+	}
+
+	// Once InitHeartbeatFiles succeeds, bootReconciled becomes true cleanly.
+	spy.initErr = nil
+	e.cycle()
+	if spy.reconcileCalls != 2 {
+		t.Fatalf("reconcileCalls after InitHeartbeatFiles recovery = %d, want 2", spy.reconcileCalls)
+	}
+	e.cycle()
+	if spy.reconcileCalls != 2 {
+		t.Fatalf("reconcileCalls after bootReconciled=true = %d, want 2", spy.reconcileCalls)
+	}
+
+	idx := e.r.latchIndex()
+	if !idx[customRAMLatch] {
+		t.Fatalf("latchIndex missing RAM latch %q from RAMLatches()", customRAMLatch)
 	}
 }

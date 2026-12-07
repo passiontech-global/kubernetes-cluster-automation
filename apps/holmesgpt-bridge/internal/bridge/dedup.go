@@ -82,8 +82,13 @@ func (d *dedupCache) gcShortMissingLocked() {
 }
 
 func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, reservedKeys []string, reservedAt time.Time) {
+	freshIdx, _, reservedKeys, reservedAt = d.reserveManyLimit(keys, now, 0)
+	return freshIdx, reservedKeys, reservedAt
+}
+
+func (d *dedupCache) reserveManyLimit(keys []string, now time.Time, limit int) (freshIdx []int, omitted int, reservedKeys []string, reservedAt time.Time) {
 	if len(keys) == 0 {
-		return nil, nil, time.Time{}
+		return nil, 0, nil, time.Time{}
 	}
 	now = now.Round(0)
 	seenBatch := make(map[string]bool, len(keys))
@@ -91,7 +96,7 @@ func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ttl <= 0 {
-		return nil, nil, time.Time{}
+		return nil, 0, nil, time.Time{}
 	}
 	d.pruneShortExpiredLocked(now)
 	for i, k := range keys {
@@ -99,6 +104,12 @@ func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, 
 			continue
 		}
 		seenBatch[k] = true
+		if limit > 0 && len(freshIdx) >= limit {
+			if !d.seen.HasFresh(k, now, d.ttl) {
+				omitted++
+			}
+			continue
+		}
 		if d.seen.AddWithPrune(k, now) {
 			freshIdx = append(freshIdx, i)
 			reservedKeys = append(reservedKeys, k)
@@ -106,9 +117,9 @@ func (d *dedupCache) reserveMany(keys []string, now time.Time) (freshIdx []int, 
 	}
 	d.gcShortMissingLocked()
 	if len(reservedKeys) == 0 {
-		return nil, nil, time.Time{}
+		return nil, 0, nil, time.Time{}
 	}
-	return freshIdx, reservedKeys, now
+	return freshIdx, omitted, reservedKeys, now
 }
 
 func (d *dedupCache) reserveOne(key string, now time.Time) (bool, time.Time) {
@@ -178,7 +189,7 @@ func (d *dedupCache) shorten(keys []string, cooldownUntil, now time.Time) {
 	}
 }
 
-func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any) (fresh []map[string]any, reservedKeys []string, reservedAt time.Time) {
+func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any, limit int) (fresh []map[string]any, omitted int, reservedKeys []string, reservedAt time.Time) {
 	if b.cfg.DedupTTL <= 0 {
 		seenBatch := make(map[string]bool, len(kept))
 		for _, a := range kept {
@@ -187,25 +198,29 @@ func (b *Bridge) reserveAlertmanagerAlerts(kept []map[string]any) (fresh []map[s
 				continue
 			}
 			seenBatch[k] = true
+			if limit > 0 && len(fresh) >= limit {
+				omitted++
+				continue
+			}
 			fresh = append(fresh, a)
 			reservedKeys = append(reservedKeys, k)
 		}
-		return fresh, reservedKeys, time.Time{}
+		return fresh, omitted, reservedKeys, time.Time{}
 	}
 
 	keys := make([]string, len(kept))
 	for i, a := range kept {
 		keys[i] = AlertmanagerDedupKey(a)
 	}
-	freshIdx, reservedKeys, reservedAt := b.dedup.reserveMany(keys, b.now())
+	freshIdx, omitted, reservedKeys, reservedAt := b.dedup.reserveManyLimit(keys, b.now(), limit)
 	if len(freshIdx) == 0 {
-		return nil, nil, time.Time{}
+		return nil, 0, nil, time.Time{}
 	}
 	fresh = make([]map[string]any, 0, len(freshIdx))
 	for _, idx := range freshIdx {
 		fresh = append(fresh, kept[idx])
 	}
-	return fresh, reservedKeys, reservedAt
+	return fresh, omitted, reservedKeys, reservedAt
 }
 
 func (b *Bridge) reserveDedupKey(key string) (reserved bool, reservedAt time.Time) {

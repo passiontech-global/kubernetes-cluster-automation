@@ -81,7 +81,7 @@ func TestVaultSecretsSyncGuardStrictPresenceGate(t *testing.T) {
 	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+	chk := NewVaultSecretsSyncGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -149,7 +149,7 @@ func TestVaultSecretsSyncGuardDetectionAndInitStuck(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, now)
-	chk := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+	chk := NewVaultSecretsSyncGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -209,12 +209,8 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		chk := NewVaultSecretsSyncGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPVaultSyncGuardCheck
-		if !chk.nudgeEnabled {
-			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
-		}
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 0 {
@@ -249,12 +245,8 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		chk := NewVaultSecretsSyncGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPVaultSyncGuardCheck
-		if !chk.nudgeEnabled {
-			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
-		}
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 2 {
@@ -306,12 +298,8 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		})
 
 		p := probetest.NewDeps(cs, dyn)
-		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		chk := NewVaultSecretsSyncGuardCheck(p)
 		probetest.FreezeNow(p, now)
-		chk := chkPVaultSyncGuardCheck
-		if chk.nudgeEnabled {
-			t.Fatalf("expected nudgeEnabled=false when %s=false", vaultSyncNudgeEnv)
-		}
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 0 {

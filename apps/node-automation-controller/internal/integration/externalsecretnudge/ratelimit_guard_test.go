@@ -8,6 +8,7 @@ import (
 	"time"
 
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -229,5 +230,57 @@ func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 	}
 	if cnt := ptestutil.CollectAndCount(metrics.ESOShortRefreshInterval); cnt != 0 {
 		t.Fatalf("expected 0 short_refresh_interval series after fix, got %d", cnt)
+	}
+}
+
+func TestH17ExternalSecretNudgeScopesOnePasswordAndSuppresses429Bounce(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	connectPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "onepassword", Name: "onepassword-connect-0",
+			Labels: map[string]string{"app.kubernetes.io/name": "onepassword-connect"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Non-1Password down ClusterSecretStore must NOT bounce 1Password Connect.
+	vaultCSS := testutil.Unstructured(k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"), "", "vault-store", map[string]any{
+		"spec": map[string]any{"provider": map[string]any{"vault": map[string]any{}}},
+		"status": map[string]any{"conditions": []any{map[string]any{
+			"type": "Ready", "status": "False", "reason": "StoreError",
+			"lastTransitionTime": now.Add(-15 * time.Minute).UTC().Format(time.RFC3339),
+		}}},
+	})
+	cs1 := kfake.NewSimpleClientset(connectPod)
+	n1 := &externalSecretNudge{queue: "externalsecret-nudge", cs: cs1, dyn: newDynFake(vaultCSS), now: func() time.Time { return now }, storeReady: map[string]bool{}}
+	if err := n1.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, act := range cs1.Actions() {
+		if (act.GetVerb() == "delete" && act.GetResource().Resource == "pods") ||
+			(act.GetVerb() == "create" && act.GetSubresource() == "eviction") {
+			t.Fatal("non-1Password ClusterSecretStore down must not bounce onepassword-connect")
+		}
+	}
+
+	// Rate-limited (HTTP 429) 1Password ClusterSecretStore must suppress Connect bounce.
+	opCSS := testutil.Unstructured(k8smeta.GVRClusterSecretStoreV1.GroupVersion().WithKind("ClusterSecretStore"), "", "op-store", map[string]any{
+		"spec": map[string]any{"provider": map[string]any{"onepassword": map[string]any{"connectHost": "http://connect"}}},
+		"status": map[string]any{"conditions": []any{map[string]any{
+			"type": "Ready", "status": "False", "reason": "RateLimited",
+			"message":            "429 Too Many Requests from 1Password Connect",
+			"lastTransitionTime": now.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		}}},
+	})
+	cs2 := kfake.NewSimpleClientset(connectPod)
+	n2 := &externalSecretNudge{queue: "externalsecret-nudge", cs: cs2, dyn: newDynFake(opCSS), now: func() time.Time { return now }, storeReady: map[string]bool{}}
+	if err := n2.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, act := range cs2.Actions() {
+		if (act.GetVerb() == "delete" && act.GetResource().Resource == "pods") ||
+			(act.GetVerb() == "create" && act.GetSubresource() == "eviction") {
+			t.Fatal("429 rate-limited 1Password store must suppress onepassword-connect bounce")
+		}
 	}
 }

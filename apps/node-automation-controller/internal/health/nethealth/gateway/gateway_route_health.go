@@ -32,19 +32,26 @@ type gatewayRouteHealthCheck struct {
 	*probefw.Deps
 
 	since           state.FirstSeenLedger
-	emitted         state.GaugeLedger[string]
 	zeroSince       state.FirstSeenLedger
 	zeroEmitted     state.GaugeLedger[string]
 	conflictEmitted state.GaugeLedger[string]
 	eventCooldown   state.CooldownSet
+	x509Cache       probefw.X509Cache
 	zeroLast        map[string][]string
 	liveLast        map[string][]string
 	immediateLast   map[string]bool
 }
 
-// NewGatewayRouteHealthCheck builds the gateway-route-health check.
+// NewGatewayRouteHealthCheck builds the gateway-route-health check backed by
+// probefw.NewManagedCheck.
 func NewGatewayRouteHealthCheck(d *probefw.Deps) probefw.Check {
-	return &gatewayRouteHealthCheck{Deps: d}
+	c := &gatewayRouteHealthCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameGatewayRouteHealth,
+		Gauge:     gatewayRouteUnhealthyGauge,
+		WhyPrefix: fmt.Sprintf("gateway routes unhealthy >=%s: ", gatewayRouteUnhealthyMinAge),
+		Run:       c.run,
+	})
 }
 
 const (
@@ -92,7 +99,8 @@ func init() {
 		gatewayRouteUnhealthyGauge, gatewayRouteZeroEndpointsGauge, gatewayRouteConflictGauge)
 }
 
-func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
+func (p *gatewayRouteHealthCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	if r := p.RequireDyn("gateway route health check"); r != nil {
 		return *r
 	}
@@ -106,7 +114,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	zeroNow := map[string][]string{}
 	unhealthyGatewayRefs := map[string]bool{}
 	routeCensusFailed := false
-	var rep, conflictRep probefw.SweepReport
+	var conflictRep probefw.SweepReport
 
 	carryKind := func(kind string) {
 		prefix := kind + "/"
@@ -139,7 +147,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		carryKind("GatewayClass")
 	case gcErr != nil:
 		gcInconclusive = true
-		rep.InfraErr(fmt.Errorf("list gatewayclasses: %w", gcErr))
+		sc.Report.InfraErr(fmt.Errorf("list gatewayclasses: %w", gcErr))
 		carryKind("GatewayClass")
 	default:
 		gcKnown = true
@@ -184,7 +192,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		case err != nil:
 			routeCensusFailed = true
-			rep.InfraErr(fmt.Errorf("list %s: %w", rk.gvr.Resource, err))
+			sc.Report.InfraErr(fmt.Errorf("list %s: %w", rk.gvr.Resource, err))
 			carryKind(rk.kind)
 			if rk.kind == "HTTPRoute" {
 				for ck, clv := range p.conflictEmitted.Last() {
@@ -197,7 +205,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 			p.scanRoute(ctx, log, census, &routes[i], rk.kind, live, zeroNow, unhealthyGatewayRefs)
 		}
 		if rk.kind == "HTTPRoute" {
-			p.scanHTTPRouteConflicts(ctx, log, now, routes, &conflictRep, &rep)
+			p.scanHTTPRouteConflicts(ctx, log, now, routes, &conflictRep, &sc.Report)
 		}
 	}
 
@@ -209,7 +217,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		carryKind("TLSRoute")
 	case tlsErr != nil:
 		routeCensusFailed = true
-		rep.InfraErr(fmt.Errorf("list tlsroutes: %w", tlsErr))
+		sc.Report.InfraErr(fmt.Errorf("list tlsroutes: %w", tlsErr))
 		carryKind("TLSRoute")
 	default:
 		for i := range tlsRoutes {
@@ -226,7 +234,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		carryKind("Gateway")
 	case gwErr != nil:
 		routeCensusFailed = true
-		rep.InfraErr(fmt.Errorf("list gateways: %w", gwErr))
+		sc.Report.InfraErr(fmt.Errorf("list gateways: %w", gwErr))
 		carryKind("Gateway")
 	default:
 		for i := range gws {
@@ -282,9 +290,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		if !persisted[k] {
 			continue
 		}
-		rep.Emit(gatewayRouteUnhealthyGauge, k, lv, k)
+		sc.Emit(k, lv, k)
 	}
-	return rep.Result(&p.emitted, gatewayRouteUnhealthyGauge.DeleteLabelValues,
-		fmt.Sprintf("gateway routes unhealthy >=%s: ",
-			gatewayRouteUnhealthyMinAge), ", ")
+	return sc.Finish()
 }

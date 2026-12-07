@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -252,6 +253,9 @@ func (c *UDPStaleCheck) listEndpointSliceViews(ctx context.Context) ([]udpSliceV
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	if c.cachedSlices != nil && now.Sub(c.slicesCachedAt) < udpEndpointSliceCacheTTL {
 		return c.cachedSlices, nil
+	}
+	if c.d.Cfg.Client == nil {
+		return nil, errors.New("udp-stale: k8s client nil")
 	}
 	listOpts := metav1.ListOptions{ResourceVersion: "0"}
 	sliceList, err := c.d.Cfg.Client.DiscoveryV1().EndpointSlices("").List(ctx, listOpts)

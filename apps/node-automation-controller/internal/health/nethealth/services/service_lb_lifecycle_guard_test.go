@@ -70,7 +70,7 @@ func TestServiceLBLifecycleGuardDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(liveNS, termNS, svcTerm, svcTermInDyingNS, svcPending, svcHealthy, ingTerm)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+	chk := NewServiceLBLifecycleGuardCheck(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -126,7 +126,7 @@ func TestServiceLBLifecycleGuardIngress403Skip(t *testing.T) {
 		}}
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+	chk := NewServiceLBLifecycleGuardCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 ingresses, got %+v", res)
@@ -166,7 +166,7 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 			mkLBSvc("shared-2", "10.0.0.6", "shared-gw"),
 		)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		res := probetest.Drive(t, t.Context(), p, chkPServiceLBLifecycleGuardCheck)
 		if res.Pass || !strings.Contains(res.Why, "vip_conflict/10.0.0.5") {
@@ -221,7 +221,7 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
 		dyn := testutil.NewFakeDyn(kinds, ciliumPool, metallbPool)
 		p := probetest.NewDeps(cs, dyn)
-		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPServiceLBLifecycleGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -281,7 +281,7 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
 		dyn := testutil.NewFakeDyn(kinds, ciliumPool)
 		p := probetest.NewDeps(cs, dyn)
-		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPServiceLBLifecycleGuardCheck
 		res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -325,7 +325,7 @@ func TestServiceLBLifecycleGuardIngress403CarriesActiveGauge(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+	chk := NewServiceLBLifecycleGuardCheck(p)
 
 	probetest.FreezeNow(p, base)
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {

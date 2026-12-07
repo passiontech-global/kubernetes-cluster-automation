@@ -19,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -36,14 +35,13 @@ type admissionIngressNP struct {
 
 func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 	ctx context.Context,
-	log logr.Logger,
-	em *k8sevents.EventEmitter,
-	webhookRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 ) {
-	targets, targetErr := c.collectWebhookServiceTargets(ctx, log, summaryRep)
+	deps := sc.Deps
+	log := sc.Log
+	targets, targetErr := c.collectWebhookServiceTargets(ctx, deps, log, &sc.Report)
 	if targetErr {
-		webhookRep.CarryLedgerTo(&c.webhookEmitted, "webhook target list skipped", summaryRep, nil)
+		sc.CarryLedger("webhook target list skipped")
 		return
 	}
 	if len(targets) == 0 {
@@ -53,10 +51,10 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 	resolved := make([]*corev1.Service, 0, len(targets))
 	needNetPol := false
 	for _, tgt := range targets {
-		svc, err := c.Service(ctx, tgt.namespace, tgt.name)
+		svc, err := deps.Service(ctx, tgt.namespace, tgt.name)
 		if err != nil {
-			summaryRep.InfraErr(err)
-			webhookRep.CarryLedgerTo(&c.webhookEmitted, "webhook service get error", summaryRep, nil)
+			sc.Report.InfraErr(err)
+			sc.CarryLedger("webhook service get error")
 			return
 		}
 		if svc == nil {
@@ -77,10 +75,10 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 	var policySourceBlocked bool
 
 	if needNetPol {
-		pods, err := c.AllPods(ctx)
+		pods, err := deps.AllPods(ctx)
 		if err != nil {
-			summaryRep.InfraErr(err)
-			webhookRep.CarryLedgerTo(&c.webhookEmitted, "pod list error", summaryRep, nil)
+			sc.Report.InfraErr(err)
+			sc.CarryLedger("pod list error")
 			return
 		}
 		podsByNS = map[string][]*corev1.Pod{}
@@ -93,7 +91,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		}
 
 		var nps []networkingv1.NetworkPolicy
-		nps, policySourceBlocked = c.listNetworkPolicies(ctx, log, summaryRep, policySourceBlocked)
+		nps, policySourceBlocked = listAdmissionNetworkPolicies(ctx, deps, log, &sc.Report, policySourceBlocked)
 		npsByNS = map[string][]admissionIngressNP{}
 		for i := range nps {
 			np := &nps[i]
@@ -108,7 +106,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		}
 
 		var cnps []unstructured.Unstructured
-		cnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, k8smeta.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy", policySourceBlocked)
+		cnps, policySourceBlocked = listAdmissionCiliumPolicies(ctx, deps, log, &sc.Report, k8smeta.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy", policySourceBlocked)
 		cnpsByNS = map[string][]admissionIngressNP{}
 		for i := range cnps {
 			u := &cnps[i]
@@ -119,7 +117,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		}
 
 		var ccnps []unstructured.Unstructured
-		ccnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, k8smeta.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy", policySourceBlocked)
+		ccnps, policySourceBlocked = listAdmissionCiliumPolicies(ctx, deps, log, &sc.Report, k8smeta.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy", policySourceBlocked)
 		genericCCNPs, nsScopedCCNPEPs = precompileClusterwideCiliumPolicies(ccnps)
 		if len(nsScopedCCNPEPs) > 0 {
 			nsCCNPCache = map[string][]admissionIngressNP{}
@@ -132,10 +130,10 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 			svc.Spec.Type == corev1.ServiceTypeNodePort ||
 			len(svc.Spec.ExternalIPs) > 0 {
 			reason := "service_externally_exposed"
-			webhookRep.Flag(admissionWebhookExposedGauge, svcKey+"/"+reason,
-				[]string{svc.Namespace, svc.Name, reason})
-			summaryRep.Find(svcKey + " (" + reason + ")")
-			c.emitExposureEvent(ctx, em, svc.Namespace,
+			sc.Emit(svcKey+"/"+reason,
+				[]string{svc.Namespace, svc.Name, reason},
+				svcKey+" ("+reason+")")
+			emitAdmissionExposureEvent(ctx, sc.Events, svc.Namespace,
 				corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Service",
@@ -166,15 +164,15 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		reason := "webhook_no_networkpolicy"
 		tupleKey := svcKey + "/" + reason
 		if policySourceBlocked {
-			webhookRep.CarryLedgerTo(&c.webhookEmitted, "policy list skipped", summaryRep, func(k string, _ []string) bool {
+			sc.CarryLedgerWhere("policy list skipped", func(k string, _ []string) bool {
 				return k == tupleKey
 			})
 			continue
 		}
-		webhookRep.Flag(admissionWebhookExposedGauge, tupleKey,
-			[]string{svc.Namespace, svc.Name, reason})
-		summaryRep.Find(svcKey + " (" + reason + ")")
-		c.emitExposureEvent(ctx, em, svc.Namespace,
+		sc.Emit(tupleKey,
+			[]string{svc.Namespace, svc.Name, reason},
+			svcKey+" ("+reason+")")
+		emitAdmissionExposureEvent(ctx, sc.Events, svc.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Service",
@@ -189,6 +187,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 
 func (c *admissionSecurityGuardCheck) collectWebhookServiceTargets(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	summaryRep *probefw.SweepReport,
 ) (targets []webhookSvcTarget, realErr bool) {
@@ -205,7 +204,7 @@ func (c *admissionSecurityGuardCheck) collectWebhookServiceTargets(
 		targets = append(targets, webhookSvcTarget{namespace: ns, name: name})
 	}
 
-	vwcs, err := c.AllValidatingWebhookConfigurations(ctx)
+	vwcs, err := deps.AllValidatingWebhookConfigurations(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("ValidatingWebhookConfiguration list skipped", "error", err)
@@ -223,7 +222,7 @@ func (c *admissionSecurityGuardCheck) collectWebhookServiceTargets(
 		}
 	}
 
-	mwcs, err := c.AllMutatingWebhookConfigurations(ctx)
+	mwcs, err := deps.AllMutatingWebhookConfigurations(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("MutatingWebhookConfiguration list skipped", "error", err)
@@ -241,7 +240,7 @@ func (c *admissionSecurityGuardCheck) collectWebhookServiceTargets(
 		}
 	}
 
-	if err := c.collectCRDWebhookTargets(ctx, log, add); err != nil {
+	if err := collectCRDWebhookTargets(ctx, deps, log, add); err != nil {
 		summaryRep.InfraErr(err)
 		realErr = true
 	}
@@ -249,15 +248,16 @@ func (c *admissionSecurityGuardCheck) collectWebhookServiceTargets(
 	return targets, realErr
 }
 
-func (c *admissionSecurityGuardCheck) collectCRDWebhookTargets(
+func collectCRDWebhookTargets(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	add func(ns, name string),
 ) error {
-	if c.Dyn == nil && (c.NodeReader == nil || !kube.CRDInformerEnabled()) {
+	if deps.Dyn == nil && (deps.NodeReader == nil || !kube.CRDInformerEnabled()) {
 		return nil
 	}
-	crds, err := c.AllCRDs(ctx)
+	crds, err := deps.AllCRDs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("CustomResourceDefinition list skipped", "error", err)
@@ -277,13 +277,14 @@ func (c *admissionSecurityGuardCheck) collectCRDWebhookTargets(
 	return nil
 }
 
-func (c *admissionSecurityGuardCheck) listNetworkPolicies(
+func listAdmissionNetworkPolicies(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	summaryRep *probefw.SweepReport,
 	blocked bool,
 ) ([]networkingv1.NetworkPolicy, bool) {
-	nps, err := c.AllNetworkPolicies(ctx)
+	nps, err := deps.AllNetworkPolicies(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("NetworkPolicy list skipped", "error", err)
@@ -295,15 +296,16 @@ func (c *admissionSecurityGuardCheck) listNetworkPolicies(
 	return nps, blocked
 }
 
-func (c *admissionSecurityGuardCheck) listCiliumPolicies(
+func listAdmissionCiliumPolicies(
 	ctx context.Context,
+	deps *probefw.Deps,
 	log logr.Logger,
 	summaryRep *probefw.SweepReport,
 	gvr schema.GroupVersionResource,
 	kind string,
 	blocked bool,
 ) ([]unstructured.Unstructured, bool) {
-	items, _, errBlocked := c.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
+	items, _, errBlocked := deps.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
 		Kind:       kind,
 		SummaryRep: summaryRep,
 	})

@@ -90,8 +90,9 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 		readOK = true
 		if matched {
 			errSeen = true
-			erroredPod = &pods[i]
-			break
+			if erroredPod == nil {
+				erroredPod = &pods[i]
+			}
 		}
 	}
 	if errSeen {

@@ -82,9 +82,11 @@ func (s *RouteSession) Routes() ([]netlink.Route, error) {
 	if err != nil {
 		return nil, err
 	}
-	return h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
-		netlink.RT_FILTER_TABLE)
+	return retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: unix.RT_TABLE_UNSPEC},
+			netlink.RT_FILTER_TABLE)
+	})
 }
 
 // MainHostRouteIfaces returns IPv4 /32 host routes in RT_TABLE_MAIN mapped
@@ -305,6 +307,11 @@ func validateRuleDel(rule netlink.Rule) error {
 	if IsProtectedKernelRule(rule) {
 		return fmt.Errorf("rule del: refusing to delete kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
 	}
+	// In Linux RTM_DELRULE, table=0 (RT_TABLE_UNSPEC) with priority<=0
+	// acts as a wildcard across all tables/priorities (including main/local).
+	if rule.Table <= 0 && rule.Priority <= 0 {
+		return fmt.Errorf("rule del: refusing wildcard table/priority rule deletion (pref=%d table=%d)", rule.Priority, rule.Table)
+	}
 	return nil
 }
 
@@ -457,8 +464,10 @@ func (s *RouteSession) RouteFlushTable(table int) error {
 	if err != nil {
 		return err
 	}
-	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	routes, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	})
 	if rerr != nil {
 		return rerr
 	}
@@ -502,12 +511,14 @@ func (s *RouteSession) RouteTablesForDev(dev string) ([]int, error) {
 		}
 		return nil, lerr
 	}
-	routes, rerr := h.RouteListFiltered(netlink.FAMILY_V4,
-		&netlink.Route{
-			Table:     unix.RT_TABLE_UNSPEC,
-			LinkIndex: link.Attrs().Index,
-		},
-		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	routes, rerr := retryDumpInterrupted(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4,
+			&netlink.Route{
+				Table:     unix.RT_TABLE_UNSPEC,
+				LinkIndex: link.Attrs().Index,
+			},
+			netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	})
 	if rerr != nil {
 		return nil, rerr
 	}

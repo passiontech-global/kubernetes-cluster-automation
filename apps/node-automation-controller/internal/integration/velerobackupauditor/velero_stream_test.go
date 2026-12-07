@@ -89,7 +89,7 @@ func TestAuditSchedulesStreamsEveryPage(t *testing.T) {
 	a := newVeleroAuditor(dyn, now)
 	a.seenPaused.Begin()
 
-	present, count, err := a.auditSchedules(ctx, nil, nil, logf.FromContext(ctx))
+	present, count, err := a.auditSchedules(ctx, nil, nil, nil, logf.FromContext(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}

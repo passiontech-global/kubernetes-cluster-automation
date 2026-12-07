@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,15 +29,13 @@ func DumpConnectedUDP(pid int) ([]ConnectedUDPSocket, error) {
 }
 
 func dumpConnectedUDPInNS() ([]ConnectedUDPSocket, error) {
-	fd, err := diagSock()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = unix.Close(fd) }()
-
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	return dumpConnectedUDPWithFD(fd, *bufp)
+	var out []ConnectedUDPSocket
+	err := withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		var derr error
+		out, derr = dumpConnectedUDPWithFD(fd, buf)
+		return derr
+	})
+	return out, err
 }
 
 func dumpConnectedUDPWithFD(fd int, buf []byte) ([]ConnectedUDPSocket, error) {
@@ -77,18 +76,47 @@ func DumpConnectedAndBoundUDP(pid int) ([]ConnectedUDPSocket, map[uint16]bool, e
 		if err != nil {
 			return err
 		}
-		defer func() { _ = unix.Close(fd) }()
+		defer func() {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+		}()
 
 		bufp := diagBufPool.Get().(*[]byte)
 		defer diagBufPool.Put(bufp)
 		buf := *bufp
 
-		socks, err = dumpConnectedUDPWithFD(fd, buf)
+		for attempt := range maxDumpInterruptedAttempts {
+			socks, err = dumpConnectedUDPWithFD(fd, buf)
+			if err == nil || !errors.Is(err, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+				break
+			}
+			_ = unix.Close(fd)
+			fd = -1
+			fd, err = diagSock()
+			if err != nil {
+				fd = -1
+				return err
+			}
+		}
 		if err != nil || len(socks) == 0 {
 			return err
 		}
 		bound = map[uint16]bool{}
-		return udpBoundPortsWithFD(fd, buf, bound)
+		for attempt := range maxDumpInterruptedAttempts {
+			err = udpBoundPortsWithFD(fd, buf, bound)
+			if err == nil || !errors.Is(err, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+				return err
+			}
+			_ = unix.Close(fd)
+			fd = -1
+			fd, err = diagSock()
+			if err != nil {
+				fd = -1
+				return err
+			}
+		}
+		return nil
 	})
 	return socks, bound, err
 }
@@ -141,7 +169,19 @@ func dumpTCPAndUDPWith(
 	defer diagBufPool.Put(bufp)
 	buf := *bufp
 
-	tcpErr = tcpDump(fd, buf, &tcp)
+	for attempt := range maxDumpInterruptedAttempts {
+		tcpErr = tcpDump(fd, buf, &tcp)
+		if tcpErr == nil || !errors.Is(tcpErr, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+			break
+		}
+		_ = unix.Close(fd)
+		fd = -1
+		fd, err = openSock()
+		if err != nil {
+			fd = -1
+			return tcp, err, nil, nil, err
+		}
+	}
 	if tcpErr != nil {
 		// Never reuse a netlink fd after an aborted TCP dump: unread TCP
 		// inet_diag_msg packets or NLMSG_DONE in the recv buffer would
@@ -154,10 +194,34 @@ func dumpTCPAndUDPWith(
 			return tcp, tcpErr, nil, nil, udpErr
 		}
 	}
-	socks, udpErr = udpDump(fd, buf)
+	for attempt := range maxDumpInterruptedAttempts {
+		socks, udpErr = udpDump(fd, buf)
+		if udpErr == nil || !errors.Is(udpErr, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+			break
+		}
+		_ = unix.Close(fd)
+		fd = -1
+		fd, udpErr = openSock()
+		if udpErr != nil {
+			fd = -1
+			return tcp, tcpErr, nil, nil, udpErr
+		}
+	}
 	if udpErr == nil && len(socks) > 0 {
 		bound = map[uint16]bool{}
-		udpErr = boundDump(fd, buf, bound)
+		for attempt := range maxDumpInterruptedAttempts {
+			udpErr = boundDump(fd, buf, bound)
+			if udpErr == nil || !errors.Is(udpErr, netlink.ErrDumpInterrupted) || attempt+1 >= maxDumpInterruptedAttempts {
+				break
+			}
+			_ = unix.Close(fd)
+			fd = -1
+			fd, udpErr = openSock()
+			if udpErr != nil {
+				fd = -1
+				return tcp, tcpErr, socks, nil, udpErr
+			}
+		}
 	}
 	return tcp, tcpErr, socks, bound, udpErr
 }
@@ -175,18 +239,13 @@ func UDPBoundPorts(pid int) (map[uint16]bool, error) {
 }
 
 func udpBoundPortsDump(out map[uint16]bool) error {
-	fd, err := diagSock()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = unix.Close(fd) }()
-
-	bufp := diagBufPool.Get().(*[]byte)
-	defer diagBufPool.Put(bufp)
-	return udpBoundPortsWithFD(fd, *bufp, out)
+	return withSockDiagRetry(diagSock, func(fd int, buf []byte) error {
+		return udpBoundPortsWithFD(fd, buf, out)
+	})
 }
 
 func udpBoundPortsWithFD(fd int, buf []byte, out map[uint16]bool) error {
+	clear(out)
 	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 	seq := uint32(300)
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {

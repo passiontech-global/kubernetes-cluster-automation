@@ -171,9 +171,16 @@ func TestRootCADriftGuard(t *testing.T) {
 			}
 		}
 
-		evs, _ := cs.EventsV1().Events("old-missing").List(context.Background(), metav1.ListOptions{})
-		if len(evs.Items) != 1 || evs.Items[0].Reason != rootCAEventReason {
-			t.Fatalf("expected 1 RootCADrift Warning Event in old-missing, got %+v", evs.Items)
+		evs, _ := cs.EventsV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+		foundMissingEv := false
+		for _, ev := range evs.Items {
+			if ev.Reason == rootCAEventReason && ev.Regarding.Name == "old-missing" {
+				foundMissingEv = true
+				break
+			}
+		}
+		if !foundMissingEv {
+			t.Fatalf("expected RootCADrift Warning Event for old-missing in default, got %+v", evs.Items)
 		}
 	})
 

@@ -185,3 +185,21 @@ func TestLoadSharedFileContract(t *testing.T) {
 		t.Fatalf("Load(dir) err=%v want wrapped read error", err)
 	}
 }
+
+func TestReloaderSingleOpenNoTOCTOU(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg")
+	if err := os.WriteFile(path, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(path, parse, kv{}, Options{})
+	if got := r.Get(); got.v != "v1" {
+		t.Fatalf("initial Get = %+v, want v1", got)
+	}
+	if err := os.WriteFile(path, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Get(); got.v != "v2" {
+		t.Fatalf("updated Get = %+v, want v2", got)
+	}
+}

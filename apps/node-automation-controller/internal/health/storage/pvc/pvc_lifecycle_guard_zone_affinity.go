@@ -155,7 +155,7 @@ func (c *pvcLifecycleGuardCheck) scanPVZoneAffinityStranding(
 			pod.Namespace, pod.Name, cand.pvName, zoneLabel, reason))
 
 		cdKey := "pvzone." + pod.Namespace + "." + pod.Name + "." + cand.pvName + "." + reason
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, pvcExtEventCooldown, now, k8sevents.WarningEvent{
+		probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, cdKey, pvcExtEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",

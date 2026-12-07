@@ -83,13 +83,11 @@ func init() {
 }
 
 type ingressSecretVerdict struct {
-	uid             types.UID
-	resourceVersion string
-	valid           bool
-	hasExpiry       bool
-	notAfter        time.Time
-	leafCert        *x509.Certificate
-	detail          string
+	valid     bool
+	hasExpiry bool
+	notAfter  time.Time
+	leafCert  *x509.Certificate
+	detail    string
 }
 
 type ingressWorkload struct {
@@ -104,59 +102,64 @@ type ingressHealthGuardCheck struct {
 	tlsDriftHealEnabled bool
 	tlsDialFn           ingressTLSDialFunc
 
-	emitted              state.GaugeLedger[string]
 	tlsDriftEmitted      state.GaugeLedger[string]
 	reloadSince          state.FirstSeenLedger
 	tlsDriftStreak       state.StreakLedger
 	eventCooldown        state.CooldownSet
 	tlsHealCooldown      state.CooldownSet
-	secretCache          map[types.NamespacedName]ingressSecretVerdict
+	x509Cache            probefw.X509Cache
 	tlsDriftCadence      probefw.HeavyCadence
 	lastTLSDriftFindings []ingressTLSDriftFinding
 	sawGateways          bool
 }
 
-// NewIngressHealthGuardCheck builds the presence-gated ingress-health-guard check,
-// resolving NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED (default false) once
-// at construction.
+func loadIngressTLSDriftHealEnabled() bool {
+	return envx.Gate(EnvIngressTLSDriftHealEnabled, false)
+}
+
+// NewIngressHealthGuardCheck builds the presence-gated ingress-health-guard check
+// backed by probefw.NewManagedCheck, resolving
+// NODE_AUTOMATION_INGRESS_TLS_DRIFT_HEAL_ENABLED (default false) once at construction.
 func NewIngressHealthGuardCheck(d *probefw.Deps) probefw.Check {
-	return &ingressHealthGuardCheck{
+	c := &ingressHealthGuardCheck{
 		Deps:                d,
-		tlsDriftHealEnabled: envx.Gate(EnvIngressTLSDriftHealEnabled, false),
+		tlsDriftHealEnabled: loadIngressTLSDriftHealEnabled(),
 		tlsDriftCadence: probefw.HeavyCadence{
 			Interval:   ingressTLSDriftInterval,
 			StaggerKey: CheckNameIngressHealthGuard + "-tls-drift",
 		},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameIngressHealthGuard,
+		Gauge:     ingressUnhealthyGauge,
+		WhyPrefix: "ingress unhealthy: ",
+		Run:       c.run,
+	})
 }
 
-func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
+func (p *ingressHealthGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.eventCooldown.PruneExpired(now, ingressEventCooldown)
 	p.tlsHealCooldown.PruneExpired(now, ingressTLSDriftHealCooldown)
 
-	var rep, tlsDriftRep probefw.SweepReport
+	var tlsDriftRep probefw.SweepReport
 	ings, err := p.AllIngresses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			rep.CarryLedger(&p.emitted, "ingress list skipped")
-			tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list skipped", &rep, nil)
+			tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list skipped", &sc.Report, nil)
 			tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
-			return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
-				"ingress unhealthy: ", ", ")
+			return sc.CarryFinish("ingress list skipped")
 		}
-		rep.CarryLedger(&p.emitted, "ingress list error")
-		tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list error", &rep, nil)
+		tlsDriftRep.CarryLedgerTo(&p.tlsDriftEmitted, "ingress list error", &sc.Report, nil)
 		tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
-		rep.InfraErr(fmt.Errorf("list ingresses: %w", err))
-		return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
-			"ingress unhealthy: ", ", ")
+		return sc.CarryInfraFinish("ingress list error", fmt.Errorf("list ingresses: %w", err))
 	}
 
-	hadErrBeforeGW := rep.Err() != nil
-	gws, gwAvail, gwBlocked := p.listOptionalGateways(ctx, log, &tlsDriftRep, &rep, len(ings))
-	gwHadErr := gwBlocked && !hadErrBeforeGW && rep.Err() != nil
+	hadErrBeforeGW := sc.Report.Err() != nil
+	gws, gwAvail, gwBlocked := p.listOptionalGateways(ctx, log, &tlsDriftRep, &sc.Report, len(ings))
+	gwHadErr := gwBlocked && !hadErrBeforeGW && sc.Report.Err() != nil
 	if !gwBlocked {
 		p.sawGateways = gwAvail && len(gws) > 0
 	}
@@ -165,13 +168,12 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !gwBlocked {
 			p.tlsDriftStreak.Prune(func(string) bool { return false })
 			p.lastTLSDriftFindings = nil
-			clear(p.secretCache)
+			p.x509Cache.Prune(func(string) bool { return false })
 		} else {
 			p.pruneIngressTLSDriftState()
 		}
 		tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
-		return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
-			"ingress unhealthy: ", ", ")
+		return sc.Finish()
 	}
 
 	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, ingressEventCooldown,
@@ -180,7 +182,7 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	svcs, svcErr := p.AllServices(ctx)
 	if svcErr != nil {
 		if !apierrors.IsForbidden(svcErr) {
-			rep.InfraErr(fmt.Errorf("list services: %w", svcErr))
+			sc.Report.InfraErr(fmt.Errorf("list services: %w", svcErr))
 		}
 	}
 	svcByKey := make(map[string]*corev1.Service, len(svcs))
@@ -192,7 +194,7 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	slicesList, esErr := p.AllEndpointSlices(ctx)
 	if esErr != nil && !apierrors.IsForbidden(esErr) {
-		rep.InfraErr(fmt.Errorf("list endpointslices: %w", esErr))
+		sc.Report.InfraErr(fmt.Errorf("list endpointslices: %w", esErr))
 	}
 	var readyBySvc map[string]bool
 	if esErr == nil {
@@ -216,33 +218,32 @@ func (p *ingressHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.Name, b.Name)
 	})
 
+	lastEmitted := sc.Last()
 	secretVerdicts := map[types.NamespacedName]ingressSecretVerdict{}
 	for i := range sortedIngs {
 		ing := &sortedIngs[i]
 		if ing.DeletionTimestamp != nil {
 			continue
 		}
-		p.auditIngressTLS(ctx, now, ing, seenSecrets, secretVerdicts, &rep, em)
-		p.auditIngressBackends(ctx, log, ing, svcByKey, svcErr, readyBySvc, esErr, workloadsByNS, workloadsLoaded, &rep, em)
+		p.auditIngressTLS(ctx, now, ing, seenSecrets, secretVerdicts, lastEmitted, &sc.Report, em)
+		p.auditIngressBackends(ctx, log, ing, svcByKey, svcErr, readyBySvc, esErr, workloadsByNS, workloadsLoaded, lastEmitted, &sc.Report, em)
 	}
 
-	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, gwBlocked, gwHadErr, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &rep, em)
+	p.auditLiveTLSServingDrift(ctx, log, now, sortedIngs, gws, gwAvail, gwBlocked, gwHadErr, svcs, svcErr, seenSecrets, secretVerdicts, &tlsDriftRep, &sc.Report, em)
 
 	if !gwBlocked {
-		for k := range p.secretCache {
-			if !seenSecrets[k] {
-				delete(p.secretCache, k)
-			}
-		}
+		p.x509Cache.Prune(func(k string) bool {
+			ns, name, ok := strings.Cut(k, "/")
+			return ok && seenSecrets[types.NamespacedName{Namespace: ns, Name: name}]
+		})
 	}
 
 	if len(ings) > 0 {
-		p.auditNginxConfigReload(ctx, log, now, &rep, em)
+		p.auditNginxConfigReload(ctx, log, now, lastEmitted, &sc.Report, em)
 	}
 
 	tlsDriftRep.Close(&p.tlsDriftEmitted, ingressTLSServingDriftGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, ingressUnhealthyGauge.DeleteLabelValues,
-		"ingress unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 func (p *ingressHealthGuardCheck) auditIngressTLS(
@@ -251,6 +252,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 	ing *networkingv1.Ingress,
 	seenSecrets map[types.NamespacedName]bool,
 	secretVerdicts map[types.NamespacedName]ingressSecretVerdict,
+	lastEmitted map[string][]string,
 	rep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) {
@@ -273,7 +275,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 		if err != nil {
 			switch {
 			case apierrors.IsNotFound(err):
-				delete(p.secretCache, secNN)
+				p.x509Cache.Prune(func(k string) bool { return k != secNN.String() })
 				tlsIssues = append(tlsIssues, fmt.Sprintf("TLS secret %s/%s not found", ns, secretName))
 			case apierrors.IsForbidden(err):
 				hadForbidden = true
@@ -331,7 +333,7 @@ func (p *ingressHealthGuardCheck) auditIngressTLS(
 		if hadTransientErr {
 			rep.InfraErr(fmt.Errorf("get TLS secret for ingress %s/%s: %w", ns, name, lastErr))
 		}
-		if lv, ok := p.emitted.Last()[tlsKey]; ok {
+		if lv, ok := lastEmitted[tlsKey]; ok {
 			rep.Carry(tlsKey, lv)
 			rep.Find(fmt.Sprintf("%s/%s (%s)", ns, name, ingressReasonTLSInvalid))
 		}
@@ -342,28 +344,7 @@ func (p *ingressHealthGuardCheck) evalIngressTLSSecret(
 	key types.NamespacedName,
 	sec *corev1.Secret,
 ) ingressSecretVerdict {
-	if p.secretCache == nil {
-		p.secretCache = make(map[types.NamespacedName]ingressSecretVerdict)
-	}
-	if sec.UID != "" && sec.ResourceVersion != "" {
-		if cached, ok := p.secretCache[key]; ok &&
-			cached.uid == sec.UID && cached.resourceVersion == sec.ResourceVersion {
-			return cached
-		}
-	}
-
-	verdict := validateTLSSecretPEM(sec)
-	if sec.UID != "" && sec.ResourceVersion != "" {
-		p.secretCache[key] = verdict
-	}
-	return verdict
-}
-
-func validateTLSSecretPEM(sec *corev1.Secret) ingressSecretVerdict {
-	out := ingressSecretVerdict{
-		uid:             sec.UID,
-		resourceVersion: sec.ResourceVersion,
-	}
+	var out ingressSecretVerdict
 	crtBytes := sec.Data["tls.crt"]
 	keyBytes := sec.Data["tls.key"]
 	if len(crtBytes) == 0 {
@@ -380,40 +361,19 @@ func validateTLSSecretPEM(sec *corev1.Secret) ingressSecretVerdict {
 		return out
 	}
 
-	var earliest time.Time
-	var leafCert *x509.Certificate
-	hasCert := false
-	rest := crtBytes
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			out.detail = fmt.Sprintf("invalid X.509 certificate in tls.crt: %v", err)
-			return out
-		}
-		if leafCert == nil {
-			leafCert = cert
-		}
-		if !hasCert || cert.NotAfter.Before(earliest) {
-			earliest = cert.NotAfter
-			hasCert = true
-		}
+	info := p.x509Cache.GetOrParse(key.String(), sec, crtBytes)
+	if len(info.ParseErrors) > 0 {
+		out.detail = fmt.Sprintf("invalid X.509 certificate in tls.crt: %v", info.ParseErrors[0])
+		return out
 	}
-	if !hasCert {
+	if !info.HasCert {
 		out.detail = "tls.crt contains no CERTIFICATE PEM block"
 		return out
 	}
 	out.valid = true
 	out.hasExpiry = true
-	out.notAfter = earliest
-	out.leafCert = leafCert
+	out.notAfter = info.EarliestNotAfter
+	out.leafCert = info.Leaf
 	return out
 }
 
@@ -427,13 +387,14 @@ func (p *ingressHealthGuardCheck) auditIngressBackends(
 	esErr error,
 	workloadsByNS map[string][]ingressWorkload,
 	workloadsLoaded map[string]bool,
+	lastEmitted map[string][]string,
 	rep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) {
 	ns, name := ing.Namespace, ing.Name
 	backendKey := ns + "/" + name + "/" + ingressReasonBackendUnhealthy
 	if svcErr != nil || esErr != nil {
-		if lv, ok := p.emitted.Last()[backendKey]; ok {
+		if lv, ok := lastEmitted[backendKey]; ok {
 			rep.Carry(backendKey, lv)
 			rep.Find(fmt.Sprintf("%s/%s (%s)", ns, name, ingressReasonBackendUnhealthy))
 		}
@@ -628,6 +589,7 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	lastEmitted map[string][]string,
 	rep *probefw.SweepReport,
 	em *k8sevents.EventEmitter,
 ) {
@@ -640,7 +602,7 @@ func (p *ingressHealthGuardCheck) auditNginxConfigReload(
 		Limit: 1,
 	})
 	carryReload := func() {
-		for k, lv := range p.emitted.Last() {
+		for k, lv := range lastEmitted {
 			if len(lv) == 3 && lv[2] == ingressReasonConfigReloadFailed {
 				rep.Carry(k, lv)
 				rep.Find(k)

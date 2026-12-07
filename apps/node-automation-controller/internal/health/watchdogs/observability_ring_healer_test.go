@@ -63,18 +63,17 @@ func TestObservabilityRingHealer(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(livePod)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
+		chk, mc := newObsPipelineTestPair(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
 		probetest.FreezeNow(p, now)
 
-		chk := chkPObservabilityPipelineCheck
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
 		// Default observe mode (ringHealEnabled=false): flags stale peer without POST /ring.
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, mc)
 		if res.Pass {
 			t.Fatal("stale ring peer must fail check")
 		}
@@ -91,7 +90,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 		// Opt-in heal enabled -> sends POST /ring forget=loki-stale-0.
 		chk.ringHealEnabled = true
 		before := testutil.ToFloat64(obsRingPeersForgottenTotal.WithLabelValues("loki"))
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, mc)
 		if len(forgotten) != 1 || forgotten[0] != "loki-stale-0" {
 			t.Fatalf("forgotten = %v, want [loki-stale-0]", forgotten)
 		}
@@ -151,18 +150,17 @@ func TestObservabilityRingHealer(t *testing.T) {
 		defer srv.Close()
 
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
+		chk, mc := newObsPipelineTestPair(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.Cfg.HTTPContent.URLExplicit = true
 		p.Cfg.ObsBackendMode = promq.ObsBackendVictoriaMetrics
 		p.HTTPClient = srv.Client()
 
-		chk := chkPObservabilityPipelineCheck
 		chk.vmQueueEvictEnabled = true
 
 		// Sweep 1 at t0: seeds first-seen, no eviction yet.
 		probetest.FreezeNow(p, now)
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, mc)
 		if evicted.Load() != 0 {
 			t.Fatalf("expected 0 evictions on first sight, got %d", evicted.Load())
 		}
@@ -170,7 +168,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 		// Sweep 2 at t0+16m: sustained >15m with healthy vmsingle -> evicts pod.
 		probetest.FreezeNow(p, now.Add(16*time.Minute))
 		before := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent"))
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, mc)
 		if res.Pass {
 			t.Fatal("sustained vm_persistentqueue_bytes_pending must fail check")
 		}
@@ -183,7 +181,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 
 		// Sweep 3 at t0+30m: inside 1h cooldown -> no second eviction.
 		probetest.FreezeNow(p, now.Add(30*time.Minute))
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, mc)
 		if evicted.Load() != 1 {
 			t.Fatalf("expected 1 total eviction inside 1h cooldown, got %d", evicted.Load())
 		}
@@ -217,18 +215,17 @@ func TestObservabilityRingHealer(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(lokiSvc)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
+		chk, mc := newObsPipelineTestPair(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
 		probetest.FreezeNow(p, now)
 
-		chk := chkPObservabilityPipelineCheck
 		chk.ringHealEnabled = true
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, mc)
 		if forgotten.Load() != 0 {
 			t.Fatalf("expected 0 POST /ring when Service has self-heal=disabled, got %d", forgotten.Load())
 		}
@@ -270,18 +267,17 @@ func TestObservabilityRingHealer(t *testing.T) {
 		// No Service object in the clientset so targetObj resolves to nil.
 		cs := fake.NewSimpleClientset()
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
+		chk, mc := newObsPipelineTestPair(p)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
 		probetest.FreezeNow(p, now)
 
-		chk := chkPObservabilityPipelineCheck
 		chk.ringHealEnabled = true
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
-		probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.Drive(t, t.Context(), p, mc)
 		if forgotten.Load() != 0 {
 			t.Fatalf("expected 0 POST /ring in module dry-run when targetObj == nil, got %d", forgotten.Load())
 		}
@@ -289,5 +285,80 @@ func TestObservabilityRingHealer(t *testing.T) {
 			t.Fatalf("expected 1 dry-run signal for forget-ring-peer, got %+v", signals)
 		}
 		_ = obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-nil-0", "UNHEALTHY")
+	})
+
+	t.Run("H18 carries failing component ring entries across scrape error while pruning recovered component", func(t *testing.T) {
+		obsRingStalePeersGauge.Reset()
+		t.Cleanup(obsRingStalePeersGauge.Reset)
+
+		var lokiDown atomic.Bool
+		var cortexHealthy atomic.Bool
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		freshTS := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+
+		lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if lokiDown.Load() {
+				http.Error(w, "loki ring down", http.StatusInternalServerError)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"shards":[{"id":"loki-h18-0","state":"UNHEALTHY","address":"10.0.0.10:9095","timestamp":%q}]}`, staleTS)
+		}))
+		defer lokiSrv.Close()
+
+		cortexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ts := staleTS
+			state := "LEAVING"
+			if cortexHealthy.Load() {
+				ts = freshTS
+				state = "ACTIVE"
+			}
+			_, _ = fmt.Fprintf(w, `{"shards":[{"id":"cortex-h18-0","state":%q,"address":"10.0.0.20:9095","timestamp":%q}]}`, state, ts)
+		}))
+		defer cortexSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = lokiSrv.Client()
+		probetest.FreezeNow(p, now)
+
+		chk, mc := newObsPipelineTestPair(p)
+		chk.ringEndpoints = []obsRingEndpoint{
+			{component: "loki", namespace: "loki", svcName: "loki", url: lokiSrv.URL},
+			{component: "cortex", namespace: "cortex", svcName: "cortex", url: cortexSrv.URL},
+		}
+
+		// Sweep 1: both components report stale peers.
+		res1 := probetest.Drive(t, t.Context(), p, mc)
+		if res1.Pass {
+			t.Fatal("sweep 1 expected FAIL on both stale ring peers")
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("loki", "loki-h18-0", "UNHEALTHY")); v != 1 {
+			t.Fatalf("sweep 1 loki gauge=%v, want 1", v)
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("cortex", "cortex-h18-0", "LEAVING")); v != 1 {
+			t.Fatalf("sweep 1 cortex gauge=%v, want 1", v)
+		}
+
+		// Sweep 2: loki ring fetch errors (must carry loki-h18-0); cortex recovers (must be pruned).
+		lokiDown.Store(true)
+		cortexHealthy.Store(true)
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, mc)
+		if res2.Pass {
+			t.Fatal("sweep 2 expected carried failure for failing loki component")
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("loki", "loki-h18-0", "UNHEALTHY")); v != 1 {
+			t.Fatalf("loki gauge must be carried at 1 on ring scrape failure, got %v", v)
+		}
+		if v := testutil.ToFloat64(obsRingStalePeersGauge.WithLabelValues("cortex", "cortex-h18-0", "LEAVING")); v != 0 {
+			t.Fatalf("recovered cortex gauge must be pruned to 0, got %v", v)
+		}
 	})
 }

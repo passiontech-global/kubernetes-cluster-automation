@@ -51,8 +51,13 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 		&corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "node-a",
+				Labels: map[string]string{
+					"node-role.kubernetes.io/control-plane": "",
+					"unrelated.label/blob":                  "discarded",
+				},
 				Annotations: map[string]string{
 					"io.cilium.network.ipv4-health-ip": "10.244.1.2",
+					"projectcalico.org/IPv4Address":    "192.168.1.10/24",
 					"unrelated.annotation/blob":        "discarded",
 				},
 			},
@@ -61,6 +66,9 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 				PodCIDRs: []string{"10.244.1.0/24"},
 			},
 			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				},
 				Addresses: []corev1.NodeAddress{
 					{Type: corev1.NodeInternalIP, Address: "192.168.1.10"},
 					{Type: corev1.NodeExternalIP, Address: "203.0.113.10"},
@@ -109,8 +117,20 @@ func TestClusterCensusProjectsAndWatches(t *testing.T) {
 	if nodes[0].Annotations["io.cilium.network.ipv4-health-ip"] != "10.244.1.2" {
 		t.Fatalf("cilium annotation missing: %+v", nodes[0].Annotations)
 	}
+	if nodes[0].Annotations["projectcalico.org/IPv4Address"] != "192.168.1.10/24" {
+		t.Fatalf("calico annotation missing: %+v", nodes[0].Annotations)
+	}
 	if _, kept := nodes[0].Annotations["unrelated.annotation/blob"]; kept {
 		t.Fatalf("unrelated annotation was not stripped: %+v", nodes[0].Annotations)
+	}
+	if !nodes[0].NodeReady {
+		t.Fatalf("NodeReady=false, want true: %+v", nodes[0])
+	}
+	if _, ok := nodes[0].Labels["node-role.kubernetes.io/control-plane"]; !ok {
+		t.Fatalf("retained empty-value role label missing: %+v", nodes[0].Labels)
+	}
+	if _, kept := nodes[0].Labels["unrelated.label/blob"]; kept {
+		t.Fatalf("unrelated label was not stripped: %+v", nodes[0].Labels)
 	}
 	if !slices.Equal(nodes[0].InternalIPs, []string{"192.168.1.10"}) {
 		t.Fatalf("InternalIPs=%v want [192.168.1.10]", nodes[0].InternalIPs)

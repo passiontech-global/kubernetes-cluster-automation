@@ -26,13 +26,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -46,6 +46,8 @@ const (
 	volumeSnapshotMissingVSCMinAge        = 15 * time.Minute
 	volumeSnapshotTerminatingWedgeMinAge  = 30 * time.Minute
 	volumeSnapshotFailedMinAge            = 2 * time.Hour
+	volumeSnapshotFailedGCMinAge          = 24 * time.Hour
+	volumeSnapshotFailedGCCap             = 20
 	volumeSnapshotOrphanRetainMinAge      = 24 * time.Hour
 	volumeSnapshotOrphanEscCooldown       = 24 * time.Hour
 	volumeSnapshotEventCooldown           = 30 * time.Minute
@@ -73,6 +75,11 @@ var (
 		Name: "node_automation_volumesnapshot_content_orphan_retain_risk",
 		Help: "1 while a Retain-policy VolumeSnapshotContent has no existing parent VolumeSnapshot >24h (observe-only).",
 	}, []string{"content", "snapshot_namespace", "snapshot_name"})
+
+	volumeSnapshotFailedCollectedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "node_automation_volumesnapshot_failed_collected_total",
+		Help: "Total terminal failed (readyToUse=false) VolumeSnapshots older than 24h garbage-collected when NODE_AUTOMATION_FAILED_SNAPSHOT_GC_ENABLED=true.",
+	})
 )
 
 func init() {
@@ -80,60 +87,75 @@ func init() {
 		volumeSnapshotStuckGauge,
 		volumeSnapshotFailedGauge,
 		volumeSnapshotOrphanRetainGauge,
+		volumeSnapshotFailedCollectedTotal,
 	)
 }
 
 type volumeSnapshotLifecycleGuardCheck struct {
 	*probefw.Deps
 
-	minAge      time.Duration
-	healEnabled bool
+	minAge                  time.Duration
+	healEnabled             bool
+	failedSnapshotGCEnabled bool
 
 	firstSeen         state.FirstSeenLedger
 	orphanRetainSeen  state.FirstSeenLedger
-	emitted           state.GaugeLedger[string]
 	vsFailedEmitted   state.GaugeLedger[string]
 	orphanRetainEmit  state.GaugeLedger[string]
-	eventCooldown     state.CooldownSet
 	orphanEscCooldown state.CooldownSet
+}
+
+func loadVolumeSnapshotConfig() (minAge time.Duration, healEnabled, failedGC bool) {
+	minAge = envx.GetenvDuration("NODE_AUTOMATION_VOLUMESNAPSHOT_MIN_AGE", volumeSnapshotStuckDefaultMinAge)
+	if minAge <= 0 {
+		minAge = volumeSnapshotStuckDefaultMinAge
+	}
+	return minAge,
+		envx.Gate("NODE_AUTOMATION_VOLUMESNAPSHOT_HEAL_ENABLED", true),
+		envx.Gate("NODE_AUTOMATION_FAILED_SNAPSHOT_GC_ENABLED", false)
 }
 
 // NewVolumeSnapshotLifecycleGuardCheck constructs the
 // volumesnapshot-lifecycle-guard check, resolving env knobs once at startup.
 func NewVolumeSnapshotLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
-	minAge := envx.GetenvDuration("NODE_AUTOMATION_VOLUMESNAPSHOT_MIN_AGE", volumeSnapshotStuckDefaultMinAge)
-	if minAge <= 0 {
-		minAge = volumeSnapshotStuckDefaultMinAge
+	minAge, healEnabled, failedGC := loadVolumeSnapshotConfig()
+	c := &volumeSnapshotLifecycleGuardCheck{
+		Deps:                    d,
+		minAge:                  minAge,
+		healEnabled:             healEnabled,
+		failedSnapshotGCEnabled: failedGC,
 	}
-	return &volumeSnapshotLifecycleGuardCheck{
-		Deps:        d,
-		minAge:      minAge,
-		healEnabled: envx.Gate("NODE_AUTOMATION_VOLUMESNAPSHOT_HEAL_ENABLED", true),
-	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameVolumeSnapshotLifecycleGuard,
+		Gauge:     volumeSnapshotStuckGauge,
+		WhyPrefix: "volumesnapshot lifecycle guard: ",
+		Run:       c.run,
+	})
 }
 
-func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *volumeSnapshotLifecycleGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	if r := c.RequireDyn("volumesnapshot lifecycle guard"); r != nil {
 		return *r
 	}
 
-	log := logf.FromContext(ctx)
-	now := c.Now()
+	log := sc.Log
+	now := sc.Now
 	minAge := c.minAge
 	if minAge <= 0 {
 		minAge = volumeSnapshotStuckDefaultMinAge
 	}
-	c.eventCooldown.PruneExpired(now, volumeSnapshotEventCooldown)
+	sc.Check.EventCooldown().PruneExpired(now, volumeSnapshotEventCooldown)
 	c.orphanEscCooldown.PruneExpired(now, volumeSnapshotOrphanEscCooldown)
 
-	var rep, vsFailedRep, orphanRetainRep probefw.SweepReport
+	var vsFailedRep, orphanRetainRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
 	carriedKinds := map[string]bool{}
 
-	vscStuck, vscWedge, vscInfo, vscObjs, vscListed := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds, nil, false)
-	vsStuck, vsWedge, _, vsObjs, vsListed := c.scanSnapshotKind(ctx, log, now, minAge, k8smeta.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
+	vscStuck, vscWedge, vscInfo, vscObjs, vscListed := c.scanSnapshotKind(ctx, sc, minAge, k8smeta.GVRVolumeSnapshotContent, "VolumeSnapshotContent", nil, liveFirstSeen, carriedKinds, nil, false)
+	vsStuck, vsWedge, _, vsObjs, vsListed := c.scanSnapshotKind(ctx, sc, minAge, k8smeta.GVRVolumeSnapshot, "VolumeSnapshot", &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
 
-	c.auditOrphanRetainSnapshotContents(ctx, log, now, vscObjs, vscListed, vsObjs, vsListed, carriedKinds, &orphanRetainRep, &rep)
+	c.auditOrphanRetainSnapshotContents(ctx, sc, vscObjs, vscListed, vsObjs, vsListed, carriedKinds, &orphanRetainRep)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -150,29 +172,31 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 	if c.healEnabled && vsStuck+vscStuck > 0 {
 		c.maybeBounceSnapshotController(ctx, log, now, vsWedge+vscWedge > 0)
 	}
+	if c.failedSnapshotGCEnabled && vsListed && !carriedKinds["VolumeSnapshot"] {
+		c.gcFailedVolumeSnapshots(ctx, log, now, vsObjs)
+	}
 
 	orphanRetainRep.Close(&c.orphanRetainEmit, volumeSnapshotOrphanRetainGauge.DeleteLabelValues)
 	vsFailedRep.Close(&c.vsFailedEmitted, volumeSnapshotFailedGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, volumeSnapshotStuckGauge.DeleteLabelValues,
-		"volumesnapshot lifecycle guard: ", ", ")
+	return sc.Finish()
 }
 
 func (c *volumeSnapshotLifecycleGuardCheck) auditOrphanRetainSnapshotContents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	vscObjs []unstructured.Unstructured,
 	vscListed bool,
 	vsObjs []unstructured.Unstructured,
 	vsListed bool,
 	carriedKinds map[string]bool,
 	orphanRetainRep *probefw.SweepReport,
-	rep *probefw.SweepReport,
 ) {
+	log := sc.Log
+	now := sc.Now
 	if carriedKinds["VolumeSnapshotContent"] || carriedKinds["VolumeSnapshot"] {
 		// Fail-closed: if either list skipped (403/infra), carry held series
 		// alongside a SweepReport finding rather than dropping Pass=false.
-		orphanRetainRep.CarryLedgerTo(&c.orphanRetainEmit, "volumesnapshot/content list unavailable", rep, nil)
+		orphanRetainRep.CarryLedgerTo(&c.orphanRetainEmit, "volumesnapshot/content list unavailable", &sc.Report, nil)
 		return
 	}
 	if !vscListed || !vsListed {
@@ -214,8 +238,8 @@ func (c *volumeSnapshotLifecycleGuardCheck) auditOrphanRetainSnapshotContents(
 		detail := fmt.Sprintf("VolumeSnapshotContent %s (deletionPolicy=Retain) orphaned >%s (parent VolumeSnapshot %s/%s absent)",
 			vscName, volumeSnapshotOrphanRetainMinAge, refNS, refName)
 		orphanRetainRep.Flag(volumeSnapshotOrphanRetainGauge, vscName, []string{vscName, refNS, refName})
-		rep.Find(detail)
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "vs-retain-orphan."+vscName,
+		sc.Report.Find(detail)
+		probefw.EmitWarningDeduped(ctx, c.CS, log, sc.Check.EventCooldown(), "vs-retain-orphan."+vscName,
 			volumeSnapshotEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: cmp.Or(refNS, "default"),
 				Reason:    volumeSnapshotOrphanRetainEventReason,
@@ -246,18 +270,18 @@ func (c *volumeSnapshotLifecycleGuardCheck) auditOrphanRetainSnapshotContents(
 
 func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	minAge time.Duration,
 	gvr schema.GroupVersionResource,
 	kind string,
-	rep *probefw.SweepReport,
 	vsFailedRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 	carriedKinds map[string]bool,
 	vscInfo map[string]bool,
 	vscListed bool,
 ) (int, int, map[string]bool, []unstructured.Unstructured, bool) {
+	log := sc.Log
+	now := sc.Now
 	items, err := c.AllUnstructured(ctx, gvr)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -265,17 +289,17 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("snapshot resource list skipped (403)", "kind", kind, "error", err)
 		carriedKinds[kind] = true
-		c.carryKindTuples(kind, rep)
+		c.carryKindTuples(sc, kind)
 		if vsFailedRep != nil {
-			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list forbidden (403)")
+			vsFailedRep.CarryLedgerTo(&c.vsFailedEmitted, kind+" list forbidden (403)", &sc.Report, nil)
 		}
 		return 0, 0, nil, nil, false
 	case err != nil:
-		rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+		sc.Report.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 		carriedKinds[kind] = true
-		c.carryKindTuples(kind, rep)
+		c.carryKindTuples(sc, kind)
 		if vsFailedRep != nil {
-			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list error")
+			vsFailedRep.CarryLedgerTo(&c.vsFailedEmitted, kind+" list error", &sc.Report, nil)
 		}
 		return 0, 0, nil, nil, false
 	}
@@ -374,24 +398,23 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 			}
 		}
 		tupleKey := kind + "/" + objID + "/" + reason
-		rep.Emit(volumeSnapshotStuckGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{kind, ns, name, reason},
 			fmt.Sprintf("%s/%s (%s)", kind, objID, reason))
-		c.emitStuckEvent(ctx, log, now, kind, obj, objID, reason)
+		c.emitStuckEvent(ctx, sc, kind, obj, objID, reason)
 	}
 	return stuckCount, wedgeCount, outVSCInfo, items, true
 }
 
-func (c *volumeSnapshotLifecycleGuardCheck) carryKindTuples(kind string, rep *probefw.SweepReport) {
-	rep.CarryLedgerWhere(&c.emitted, kind+" list skipped", func(_ string, lv []string) bool {
+func (c *volumeSnapshotLifecycleGuardCheck) carryKindTuples(sc *probefw.SweepContext, kind string) {
+	sc.CarryLedgerWhere(kind+" list skipped", func(_ string, lv []string) bool {
 		return len(lv) == 4 && lv[0] == kind
 	})
 }
 
 func (c *volumeSnapshotLifecycleGuardCheck) emitStuckEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	kind string,
 	obj *unstructured.Unstructured,
 	objID, reason string,
@@ -402,7 +425,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) emitStuckEvent(
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, volumeSnapshotEventCooldown, now, k8sevents.WarningEvent{
+	probefw.EmitWarningDeduped(ctx, c.CS, sc.Log, sc.Check.EventCooldown(), cooldownKey, volumeSnapshotEventCooldown, sc.Now, k8sevents.WarningEvent{
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "snapshot.storage.k8s.io/v1",
@@ -548,6 +571,102 @@ func isSnapshotControllerPod(pod *corev1.Pod) bool {
 		if strings.Contains(strings.ToLower(pod.Spec.Containers[i].Image), "snapshot-controller") {
 			return true
 		}
+	}
+	return false
+}
+
+func (c *volumeSnapshotLifecycleGuardCheck) gcFailedVolumeSnapshots(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	vsObjs []unstructured.Unstructured,
+) {
+	var targets []*unstructured.Unstructured
+	for i := range vsObjs {
+		vs := &vsObjs[i]
+		if vs.GetDeletionTimestamp() != nil {
+			continue
+		}
+		ns := vs.GetNamespace()
+		if ns == "" || probefw.IsCoreSystemNamespace(ns) || probefw.IsProtectedSystemNamespace(ns) {
+			continue
+		}
+		readyToUse, _ := k8smeta.NestedBool(vs.Object, "status", "readyToUse")
+		if readyToUse {
+			continue // NEVER touch readyToUse: true snapshots
+		}
+		if !volumeSnapshotHasError(vs) {
+			continue // Only strictly terminal failed snapshots
+		}
+		ct := vs.GetCreationTimestamp().Time
+		if ct.IsZero() || now.Sub(ct) <= volumeSnapshotFailedGCMinAge {
+			continue
+		}
+		targets = append(targets, vs)
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameVolumeSnapshotLifecycleGuard)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+		Key:        probefw.SelfHealKey(CheckNameVolumeSnapshotLifecycleGuard, "failed-snapshot-gc"),
+		Now:        now,
+		SkipBudget: true,
+	})
+	if unverifiable {
+		c.IncError(ctx)
+		return
+	}
+	if !proceed {
+		return
+	}
+
+	deleted, failed, capped := reap.Sweep(ctx, log, targets, reap.Options[*unstructured.Unstructured]{
+		Cap: volumeSnapshotFailedGCCap,
+		Less: func(a, b *unstructured.Unstructured) bool {
+			at, bt := a.GetCreationTimestamp().Time, b.GetCreationTimestamp().Time
+			if !at.Equal(bt) {
+				return at.Before(bt)
+			}
+			return a.GetNamespace()+"/"+a.GetName() < b.GetNamespace()+"/"+b.GetName()
+		},
+		Delete: func(dctx context.Context, vs *unstructured.Unstructured) error {
+			if err := reap.DeleteObjectAdapter(dctx, heal.MutationOpts{
+				CS:     c.CS,
+				Obj:    vs,
+				Action: "delete-failed-volumesnapshot",
+				Now:    now,
+				Policy: c.Policy,
+			}, func(actx context.Context) error {
+				return c.Dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).Delete(
+					actx, vs.GetName(), kube.UIDDeleteOptions(vs.GetUID(), ""))
+			}); err != nil {
+				return err
+			}
+			volumeSnapshotFailedCollectedTotal.Inc()
+			return nil
+		},
+		LogTarget: func(log logr.Logger, vs *unstructured.Unstructured) {
+			log.Info("DELETE: failed VolumeSnapshot (>24h, readyToUse=false) garbage-collected",
+				"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName())
+		},
+		OnError: reap.DeleteErrorHandler("volumesnapshot",
+			func(vs *unstructured.Unstructured) string { return vs.GetNamespace() + "/" + vs.GetName() },
+			func() { c.IncError(ctx) }),
+	})
+	if capped {
+		log.Info("failed-snapshot GC capped — remaining targets drain next sweep",
+			"cap", volumeSnapshotFailedGCCap, "remaining", len(targets)-deleted-failed)
+	}
+}
+
+func volumeSnapshotHasError(obj *unstructured.Unstructured) bool {
+	if errMap, ok := k8smeta.NestedMap(obj.Object, "status", "error"); ok && len(errMap) > 0 {
+		return true
+	}
+	if errStr, ok := k8smeta.NestedString(obj.Object, "status", "error"); ok && errStr != "" {
+		return true
 	}
 	return false
 }

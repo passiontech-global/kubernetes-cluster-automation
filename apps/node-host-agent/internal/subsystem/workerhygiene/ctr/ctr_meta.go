@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -225,7 +226,7 @@ func countMetaOrphanShims(d *wdeps.Deps, e *wdeps.CycleEnv, pids []int) (int, bo
 		}
 		state, ppid, ok := d.ProcStatStatePPID(pid)
 		if !ok {
-			if procFileReadNonENOENT(d.Proc.File(pid, "stat")) {
+			if procfs.FileReadNonENOENT(d.Proc.File(pid, "stat")) {
 				inconclusive = true
 			}
 			continue
@@ -260,12 +261,12 @@ func countMetaOrphanShims(d *wdeps.Deps, e *wdeps.CycleEnv, pids []int) (int, bo
 						}
 					} else if curState == "X" || curState == "x" {
 						continue
-					} else if procFileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
+					} else if procfs.FileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
 						inconclusive = true
 						continue
 					}
-				} else if procFileReadNonENOENT(d.Proc.File(pid, "stat")) ||
-					procFileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
+				} else if procfs.FileReadNonENOENT(d.Proc.File(pid, "stat")) ||
+					procfs.FileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
 					inconclusive = true
 					continue
 				}

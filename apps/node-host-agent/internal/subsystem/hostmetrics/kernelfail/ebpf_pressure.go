@@ -17,6 +17,7 @@ package kernelfail
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,7 +27,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -47,45 +47,83 @@ const (
 	bpfJITBumpCooldown    = time.Hour
 )
 
+// ReadBPFJITLimitStatus reads net.core.bpf_jit_limit under procRoot,
+// distinguishing an absent sysctl (ok=false, err=nil) from a real read or
+// parse error (ok=false, err!=nil).
+func ReadBPFJITLimitStatus(procRoot string) (uint64, bool, error) {
+	if procRoot == "" {
+		return 0, false, nil
+	}
+	p := filepath.Join(procRoot, "sys", "net", "core", "bpf_jit_limit")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	limit, perr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if perr != nil {
+		return 0, false, perr
+	}
+	if limit == 0 {
+		return 0, false, errors.New("bpf_jit_limit is zero")
+	}
+	return limit, true, nil
+}
+
 // ReadBPFJITLimit reads net.core.bpf_jit_limit under procRoot.
 func ReadBPFJITLimit(procRoot string) (uint64, bool) {
+	limit, ok, _ := ReadBPFJITLimitStatus(procRoot)
+	return limit, ok
+}
+
+// SumVMallocBPFExecStatus sums bpf_jit_alloc_exec allocations from
+// <procRoot>/vmallocinfo, returning err=nil on ENOENT and err!=nil on read
+// errors.
+func SumVMallocBPFExecStatus(procRoot string) (uint64, bool, error) {
 	if procRoot == "" {
-		return 0, false
+		return 0, false, nil
 	}
-	limit, ok := fsx.ReadUintFile(filepath.Join(procRoot, "sys", "net", "core", "bpf_jit_limit"))
-	if !ok || limit == 0 {
-		return 0, false
-	}
-	return limit, true
+	return sumVMallocBPFExec(filepath.Join(procRoot, "vmallocinfo"))
 }
 
 // SumVMallocBPFExec sums bpf_jit_alloc_exec allocations from <procRoot>/vmallocinfo.
 func SumVMallocBPFExec(procRoot string) (uint64, bool) {
-	if procRoot == "" {
-		return 0, false
+	alloc, ok, _ := SumVMallocBPFExecStatus(procRoot)
+	return alloc, ok
+}
+
+// ReadEBPFJITUsageStatus reads net.core.bpf_jit_limit and sums bpf_jit_alloc_exec
+// bytes from <procRoot>/vmallocinfo, preserving read errors separately from
+// absent files.
+func ReadEBPFJITUsageStatus(procRoot string) (allocBytes, limitBytes uint64, ok bool, err error) {
+	limit, lok, lerr := ReadBPFJITLimitStatus(procRoot)
+	if !lok {
+		return 0, 0, false, lerr
 	}
-	return sumVMallocBPFExec(filepath.Join(procRoot, "vmallocinfo"))
+	alloc, aok, aerr := SumVMallocBPFExecStatus(procRoot)
+	if !aok {
+		return 0, 0, false, aerr
+	}
+	return alloc, limit, true, nil
 }
 
 // ReadEBPFJITUsage reads net.core.bpf_jit_limit and sums bpf_jit_alloc_exec
 // bytes from <procRoot>/vmallocinfo. Returns ok=false if either file is
 // unreadable or bpf_jit_limit == 0.
 func ReadEBPFJITUsage(procRoot string) (allocBytes, limitBytes uint64, ok bool) {
-	limit, ok := ReadBPFJITLimit(procRoot)
-	if !ok {
-		return 0, 0, false
-	}
-	alloc, ok := SumVMallocBPFExec(procRoot)
-	if !ok {
-		return 0, 0, false
-	}
-	return alloc, limit, true
+	alloc, limit, ok, _ := ReadEBPFJITUsageStatus(procRoot)
+	return alloc, limit, ok
 }
 
-func sumVMallocBPFExec(path string) (uint64, bool) {
+func sumVMallocBPFExec(path string) (uint64, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, false
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
 	defer func() { _ = f.Close() }()
 
@@ -111,44 +149,28 @@ func sumVMallocBPFExec(path string) (uint64, bool) {
 			total += sz
 		}
 	}
-	if sc.Err() != nil {
-		return 0, false
+	if serr := sc.Err(); serr != nil {
+		return 0, false, serr
 	}
-	return total, true
+	return total, true, nil
 }
 
-func readMemTotalBytes(procRoot string) (uint64, bool) {
-	if procRoot == "" {
+func (r *Runner) readMemTotalBytes() (uint64, bool) {
+	s := r.readProcMeminfo()
+	if !s.hasMemTotal || s.memTotalKB == 0 {
 		return 0, false
 	}
-	f, err := os.Open(filepath.Join(procRoot, "meminfo"))
-	if err != nil {
-		return 0, false
+	if s.memTotalKB > (^uint64(0))/1024 {
+		return ^uint64(0), true
 	}
-	defer func() { _ = f.Close() }()
-
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) >= 2 && fields[0] == "MemTotal:" {
-			kb, perr := strconv.ParseUint(fields[1], 10, 64)
-			if perr != nil || kb == 0 {
-				return 0, false
-			}
-			if kb > (^uint64(0))/1024 {
-				return ^uint64(0), true
-			}
-			return kb * 1024, true
-		}
-	}
-	return 0, false
+	return s.memTotalKB * 1024, true
 }
 
 func (r *Runner) maybeBumpBPFJITLimit(ctx context.Context, alloc, limit uint64) {
 	if r.deps.ProcRoot == "" || r.deps.Store == nil {
 		return
 	}
-	ramBytes, ok := readMemTotalBytes(r.deps.ProcRoot)
+	ramBytes, ok := r.readMemTotalBytes()
 	if !ok || ramBytes == 0 {
 		return
 	}
@@ -192,14 +214,21 @@ func (r *Runner) updateEBPFPressure(ctx context.Context) {
 	}
 
 	var jitAlloc, jitLimit uint64
-	var jitOK bool
+	var jitOK, jitFresh bool
+	var jitErr error
 	if r.deps.EBPFJITSnapshot != nil {
-		jitAlloc, jitLimit, jitOK = r.deps.EBPFJITSnapshot()
+		var jitScanAt time.Time
+		jitAlloc, jitLimit, jitOK, jitScanAt, jitErr = r.deps.EBPFJITSnapshot()
+		if jitOK && (jitScanAt.IsZero() || jitScanAt.After(r.ebpfJITLastScanAt)) {
+			r.ebpfJITLastScanAt = jitScanAt
+			jitFresh = true
+		}
 	} else {
-		jitAlloc, jitLimit, jitOK = ReadEBPFJITUsage(r.deps.ProcRoot)
+		jitAlloc, jitLimit, jitOK, jitErr = ReadEBPFJITUsageStatus(r.deps.ProcRoot)
+		jitFresh = jitOK
 	}
 
-	if !progsFresh && !jitOK {
+	if !progsFresh && !jitFresh && jitErr == nil {
 		return
 	}
 
@@ -243,22 +272,32 @@ func (r *Runner) updateEBPFPressure(ctx context.Context) {
 
 	jitHot := false
 	jitHealthy := false
-	if !jitOK {
+	switch {
+	case !jitOK && jitErr != nil:
+		// Read error: inconclusive — preserve r.ebpfJITStreak and hold any active latch.
+	case !jitOK:
+		// Feature/sysctl absent (ENOENT): does not hold or arm the latch.
 		jitHealthy = true
-	} else {
+	default:
 		ratio := float64(jitAlloc) / float64(jitLimit)
 		switch {
 		case ratio >= bpfJITEnterRatio:
 			jitHot = true
-			r.ebpfJITStreak++
+			if jitFresh {
+				r.ebpfJITStreak++
+			}
 			if r.ebpfJITStreak >= ebpfConfirmTicks {
 				evidence = append(evidence, fmt.Sprintf("bpf_jit_alloc=%d/%d (%.1f%%)", jitAlloc, jitLimit, ratio*100))
 			}
 		case ratio < bpfJITClearRatio:
 			jitHealthy = true
-			r.ebpfJITStreak = 0
+			if jitFresh {
+				r.ebpfJITStreak = 0
+			}
 		default:
-			r.ebpfJITStreak = 0
+			if jitFresh {
+				r.ebpfJITStreak = 0
+			}
 		}
 	}
 

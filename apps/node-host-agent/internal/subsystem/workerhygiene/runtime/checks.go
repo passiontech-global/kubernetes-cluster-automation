@@ -100,3 +100,8 @@ func NewNetworkMountHung(d *wdeps.Deps) *NetworkMountHungCheck {
 		inflight: make(map[string]*mountProbeFlight),
 	}
 }
+
+// NewKernelResourceShed returns the opt-in runaway-stateless PID/inotify shedder.
+func NewKernelResourceShed(d *wdeps.Deps) *KernelResourceShedCheck {
+	return &KernelResourceShedCheck{d: d}
+}

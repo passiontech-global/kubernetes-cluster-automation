@@ -5,10 +5,12 @@
 package cilium
 
 import (
+	"context"
 	"fmt"
 	"syscall"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -126,4 +128,62 @@ func restartEnvoyAfterAgentKill(d *wdeps.Deps, e *wdeps.CycleEnv, check, why str
 			"ACTION: killed cilium-envoy container - %s (kubelet will restart -> xDS resync)", why))
 		d.Actions.WithLabelValues(check, "sigkill").Inc()
 	}
+}
+
+type ciliumAgentKillSpec struct {
+	checkName         string
+	actionMetric      string
+	requireAPIOK      bool
+	apiUnreachableLog string
+	checkOverloaded   bool
+	overloadedLog     string
+	heldLog           string
+	cooldownLog       string
+	actionLog         string
+	noTaskLog         string
+	envoyReason       string
+}
+
+// killCiliumAgentGated runs the shared cilium-agent SIGKILL gate ladder
+// (APIOK -> node overloaded -> ctx cancel -> maintenance hold ->
+// last-cilium-restart cooldown -> StampLocalRemediation + SIGKILL -> optional
+// inline envoy bounce). Budget is spent atomically before acting.
+func killCiliumAgentGated(ctx context.Context, d *wdeps.Deps, e *wdeps.CycleEnv, tasks []wdeps.CtrTask, fails *int, spec ciliumAgentKillSpec) (aborted bool) {
+	if spec.requireAPIOK && (e == nil || !e.APIOK) {
+		d.State.AppendLog(spec.apiUnreachableLog)
+		return false
+	}
+	if spec.checkOverloaded && d.State.Exists(latchdefs.LatchNodeOverloaded) {
+		d.State.AppendLog(spec.overloadedLog)
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	held := d.CycleHoldEmergencyHeal(ctx, e)
+	if ctx.Err() != nil {
+		return true
+	}
+	if held {
+		d.State.AppendLog(spec.heldLog)
+		return false
+	}
+	if !d.State.RateTrySpend("last-cilium-restart", d.Cfg.MinRestartInterval) {
+		d.State.AppendLog(spec.cooldownLog)
+		return false
+	}
+	d.StampLocalRemediation(ctx)
+	// Budget spent atomically BEFORE acting: a missed kill still consumed it.
+	if killCiliumAgent(d, tasks) {
+		d.State.AppendLog(spec.actionLog)
+		*fails = 0
+		d.Actions.WithLabelValues(spec.checkName, spec.actionMetric).Inc()
+		if spec.envoyReason != "" {
+			// Check runs after CiliumEnvoyCheck in dispatch order, so bounce envoy inline.
+			restartEnvoyAfterAgentKill(d, e, spec.checkName, spec.envoyReason)
+		}
+	} else {
+		d.State.AppendLog(spec.noTaskLog)
+	}
+	return false
 }

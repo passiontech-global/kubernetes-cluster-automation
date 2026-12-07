@@ -39,18 +39,22 @@ func TestPartitionGuardNotReadyTripAndHysteresisClear(t *testing.T) {
 		signals = append(signals, sig)
 	})
 
-	// 10 workers + 3 control-plane + 1 virtual node (all Ready).
+	// 10 workers + 3 control-plane (only 1/3 NotReady < majority) + 1 virtual node (NotReady).
 	nodes := make([]corev1.Node, 0, 14)
 	for i := range 10 {
 		nodes = append(nodes, makePartitionWorker(string(rune('a'+i)), true))
 	}
 	for i := range 3 {
+		cpStatus := corev1.ConditionTrue
+		if i == 0 {
+			cpStatus = corev1.ConditionFalse
+		}
 		nodes = append(nodes, corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "cp-" + string(rune('0'+i)),
 				Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
 			},
-			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: cpStatus}}},
 		})
 	}
 	nodes = append(nodes, corev1.Node{
@@ -388,5 +392,290 @@ func TestPartitionGuardSerializesConcurrentHookDelivery(t *testing.T) {
 	}
 	if !observedFrozen[0] || observedFrozen[1] {
 		t.Fatalf("IsFrozen observed inside hooks = %v, want [true false]", observedFrozen)
+	}
+}
+
+func TestPartitionGuardCascadingClearReTripsWithoutUnfreezing(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	g := NewPartitionGuard(DefaultPartitionGuardConfig())
+	var hooks []PartitionGuardSignal
+	g.SetHook(func(sig PartitionGuardSignal) { hooks = append(hooks, sig) })
+
+	workers := []corev1.Node{
+		makePartitionWorker("w0", true),
+		makePartitionWorker("w1", true),
+		makePartitionWorker("w2", true),
+		makePartitionWorker("w3", true),
+	}
+	g.ObserveNodes(workers, now)
+
+	// Trip on MemoryPressure.
+	for i := range 2 {
+		workers[i] = makePartitionWorker(workers[i].Name, true, corev1.NodeCondition{
+			Type: corev1.NodeMemoryPressure, Status: corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(time.Minute)),
+		})
+	}
+	g.ObserveNodes(workers, now.Add(time.Minute))
+	if frozen, reason := g.Status(); !frozen || reason != "condition:MemoryPressure" {
+		t.Fatalf("Status = (%v, %q), want (true, condition:MemoryPressure)", frozen, reason)
+	}
+
+	// MemoryPressure clears while 2/4 workers simultaneously transition NotReady:
+	// guard must stay frozen and transition directly to not_ready without unfreezing.
+	for i := range 2 {
+		workers[i] = makePartitionWorker(workers[i].Name, false)
+	}
+	g.ObserveNodes(workers, now.Add(2*time.Minute))
+	if frozen, reason := g.Status(); !frozen || reason != "not_ready" {
+		t.Fatalf("Status after cascade = (%v, %q), want (true, not_ready)", frozen, reason)
+	}
+	for _, h := range hooks {
+		if !h.Frozen {
+			t.Fatalf("unexpected unfreeze hook during cascading transition: %+v", hooks)
+		}
+	}
+	if len(hooks) != 2 || hooks[1].Reason != "not_ready" {
+		t.Fatalf("hooks = %+v, want [condition:MemoryPressure, not_ready]", hooks)
+	}
+}
+
+func makePartitionCP(name string, ready bool, conds ...corev1.NodeCondition) corev1.Node {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	allConds := append([]corev1.NodeCondition{{Type: corev1.NodeReady, Status: status}}, conds...)
+	return corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+		Status: corev1.NodeStatus{Conditions: allConds},
+	}
+}
+
+func TestControlPlaneFreezeEtcdQuorumDegradedAndHysteresis(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	p := NewPolicy()
+	p.ConfigurePartitionGuard(DefaultPartitionGuardConfig())
+
+	nodes := []corev1.Node{
+		makePartitionCP("cp-0", true),
+		makePartitionCP("cp-1", true),
+		makePartitionCP("cp-2", true),
+		makePartitionWorker("w-0", true),
+		makePartitionWorker("w-1", true),
+		makePartitionWorker("w-2", true),
+	}
+
+	// Stale EtcdQuorumDegraded (>10m) must NOT trip.
+	nodes[0] = makePartitionCP("cp-0", true, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.EtcdQuorumDegraded),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(now.Add(-11 * time.Minute)),
+	})
+	p.ObserveClusterNodes(nodes, now)
+	if frozen, reason := p.PartitionFrozen(); frozen {
+		t.Fatalf("stale EtcdQuorumDegraded must not trip, got (%v, %q)", frozen, reason)
+	}
+
+	// Fresh EtcdQuorumDegraded (<=10m) on ANY CP node trips immediately.
+	nodes[0] = makePartitionCP("cp-0", true, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.EtcdQuorumDegraded),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+	})
+	p.ObserveClusterNodes(nodes, now)
+	if frozen, reason := p.PartitionFrozen(); !frozen || reason != ReasonCPQuorumDegraded {
+		t.Fatalf("fresh EtcdQuorumDegraded = (%v, %q), want (true, %q)", frozen, reason, ReasonCPQuorumDegraded)
+	}
+
+	// Recovery requires 2 consecutive clean sweeps AND >=3m elapsed.
+	nodes[0] = makePartitionCP("cp-0", true)
+	p.ObserveClusterNodes(nodes, now.Add(time.Minute)) // clean #1
+	if frozen, _ := p.PartitionFrozen(); !frozen {
+		t.Fatal("1 clean sweep must remain frozen (hysteresis)")
+	}
+	p.ObserveClusterNodes(nodes, now.Add(2*time.Minute)) // clean #2, only 1m since clean #1 (<3m)
+	if frozen, _ := p.PartitionFrozen(); !frozen {
+		t.Fatal("clean sweeps <3m apart must remain frozen")
+	}
+	p.ObserveClusterNodes(nodes, now.Add(4*time.Minute)) // clean #3, 3m since clean #1 -> clear!
+	if frozen, reason := p.PartitionFrozen(); frozen {
+		t.Fatalf("expected clear after >=2 clean sweeps and >=3m, still frozen (%q)", reason)
+	}
+}
+
+func TestControlPlaneFreezeMajorityUnreadyKMSAndWatchCache(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	p := NewPolicy()
+	p.ConfigurePartitionGuard(DefaultPartitionGuardConfig())
+
+	nodes := []corev1.Node{
+		makePartitionCP("cp-0", true),
+		makePartitionCP("cp-1", true),
+		makePartitionCP("cp-2", true),
+		makePartitionWorker("w-0", true),
+		makePartitionWorker("w-1", true),
+	}
+	p.ObserveClusterNodes(nodes, now)
+
+	// 1/3 CP NotReady (< ceil(3/2)=2) must not trip.
+	nodes[0] = makePartitionCP("cp-0", false)
+	p.ObserveClusterNodes(nodes, now.Add(time.Minute))
+	if frozen, reason := p.PartitionFrozen(); frozen {
+		t.Fatalf("1/3 CP NotReady must not trip, got %q", reason)
+	}
+
+	// 2/3 CP degraded (1 NotReady + 1 fresh CondKMSv2Unhealthy) -> trips majority unready!
+	nodes[1] = makePartitionCP("cp-1", true, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.CondKMSv2Unhealthy),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(now.Add(2 * time.Minute)),
+	})
+	p.ObserveClusterNodes(nodes, now.Add(2*time.Minute))
+	if frozen, reason := p.PartitionFrozen(); !frozen || reason != ReasonCPMajorityUnready {
+		t.Fatalf("2/3 CP degraded = (%v, %q), want (true, %q)", frozen, reason, ReasonCPMajorityUnready)
+	}
+
+	// Recover cp-0 & cp-1, then verify ApiserverWatchCacheWedged on 2/3 CPs also trips.
+	nodes[0] = makePartitionCP("cp-0", true)
+	nodes[1] = makePartitionCP("cp-1", true)
+	p.ObserveClusterNodes(nodes, now.Add(3*time.Minute))
+	p.ObserveClusterNodes(nodes, now.Add(6*time.Minute))
+	if frozen, _ := p.PartitionFrozen(); frozen {
+		t.Fatal("expected clear after 2 clean sweeps spanning 3m")
+	}
+
+	wc := corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.ApiserverWatchCacheWedged),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(now.Add(7 * time.Minute)),
+	}
+	nodes[0] = makePartitionCP("cp-0", true, wc)
+	nodes[1] = makePartitionCP("cp-1", true, wc)
+	p.ObserveClusterNodes(nodes, now.Add(7*time.Minute))
+	if frozen, reason := p.PartitionFrozen(); !frozen || reason != ReasonCPMajorityUnready {
+		t.Fatalf("2/3 ApiserverWatchCacheWedged = (%v, %q), want (true, %q)", frozen, reason, ReasonCPMajorityUnready)
+	}
+}
+
+func TestControlPlaneTripAndClearHysteresisTTLAndWorkerIsolation(t *testing.T) {
+	t.Parallel()
+
+	cur := time.Unix(1_700_000_000, 0).UTC()
+	g := NewPartitionGuard(PartitionGuardConfig{
+		Enabled:    true,
+		TripRatio:  DefaultPartitionTripRatio,
+		ClearRatio: DefaultPartitionClearRatio,
+		Window:     DefaultPartitionWindow,
+		MinNodes:   DefaultPartitionMinNodes,
+		Now:        func() time.Time { return cur },
+	})
+
+	workers := []corev1.Node{
+		makePartitionWorker("w-0", true),
+		makePartitionWorker("w-1", true),
+		makePartitionWorker("w-2", true),
+	}
+	g.ObserveNodes(workers, cur)
+
+	// External CP trip freezes immediately.
+	g.TripControlPlane("etcd_no_leader", 15*time.Minute, cur)
+	if frozen, reason := g.Status(); !frozen || reason != "etcd_no_leader" {
+		t.Fatalf("Status = (%v, %q), want (true, etcd_no_leader)", frozen, reason)
+	}
+
+	// Healthy worker sweeps must NOT clear an active CP trip.
+	g.ObserveNodes(workers, cur.Add(time.Minute))
+	if frozen, reason := g.Status(); !frozen || reason != "etcd_no_leader" {
+		t.Fatalf("healthy workers cleared CP trip: (%v, %q)", frozen, reason)
+	}
+
+	// ClearControlPlane requires 2 clean sweeps AND >=3m.
+	g.ClearControlPlane("etcd_no_leader", cur.Add(2*time.Minute)) // clean #1
+	if frozen, _ := g.Status(); !frozen {
+		t.Fatal("1st ClearControlPlane must stay frozen")
+	}
+	// Flapping re-trip resets clean streak!
+	g.TripControlPlane("etcd_no_leader", 15*time.Minute, cur.Add(3*time.Minute))
+	g.ClearControlPlane("etcd_no_leader", cur.Add(4*time.Minute)) // clean #1 again
+	g.ClearControlPlane("etcd_no_leader", cur.Add(6*time.Minute)) // only 2m since 4m -> stay frozen
+	if frozen, _ := g.Status(); !frozen {
+		t.Fatal("expected hysteresis to stay frozen after re-trip reset streak")
+	}
+	g.ClearControlPlane("etcd_no_leader", cur.Add(7*time.Minute)) // 3m since 4m -> clear!
+	if frozen, reason := g.Status(); frozen {
+		t.Fatalf("expected ClearControlPlane to unfreeze after >=3m & >=2 sweeps, got %q", reason)
+	}
+
+	// TTL expiry clears stale trip if caller stops reporting.
+	g.TripControlPlane("etcd_quorum_lost", 10*time.Minute, cur.Add(10*time.Minute))
+	if frozen, _ := g.Status(); !frozen {
+		t.Fatal("expected trip active before TTL")
+	}
+	cur = cur.Add(20 * time.Minute)
+	if frozen, reason := g.Status(); frozen {
+		t.Fatalf("expected TTL expiry to clear stale trip, still frozen (%q)", reason)
+	}
+}
+
+func TestPartitionGuardIsFrozenAndStatusExpireWithNilNowAndDeliverClearHook(t *testing.T) {
+	t.Parallel()
+
+	// 1. Production config (Now == nil): expired cpTrip must expire on IsFrozen()/Status()
+	//    and deliver the clear signal to hook outside the lock.
+	gProd := NewPartitionGuard(PartitionGuardConfig{
+		Enabled:    true,
+		TripRatio:  DefaultPartitionTripRatio,
+		ClearRatio: DefaultPartitionClearRatio,
+		Window:     DefaultPartitionWindow,
+		MinNodes:   DefaultPartitionMinNodes,
+	})
+	var signals []PartitionGuardSignal
+	gProd.SetHook(func(sig PartitionGuardSignal) {
+		signals = append(signals, sig)
+		// Re-entrant read inside hook must NOT deadlock (no obsMu / mu held).
+		_, _ = gProd.Status()
+		_ = gProd.IsFrozen()
+	})
+	gProd.TripControlPlane("etcd_no_leader", 15*time.Millisecond, time.Now())
+	time.Sleep(30 * time.Millisecond)
+	if gProd.IsFrozen() {
+		t.Fatal("expected expired CP trip to unfreeze on IsFrozen() even when Now == nil")
+	}
+	if len(signals) != 2 || !signals[0].Frozen || signals[1].Frozen {
+		t.Fatalf("expected trip then clear signal on IsFrozen() expiry, got %+v", signals)
+	}
+
+	// 2. Status() expiry also delivers clear hook outside lock.
+	cur := time.Unix(1_700_000_000, 0).UTC()
+	gClock := NewPartitionGuard(PartitionGuardConfig{
+		Enabled:    true,
+		TripRatio:  DefaultPartitionTripRatio,
+		ClearRatio: DefaultPartitionClearRatio,
+		Window:     DefaultPartitionWindow,
+		MinNodes:   DefaultPartitionMinNodes,
+		Now:        func() time.Time { return cur },
+	})
+	var clockSignals []PartitionGuardSignal
+	gClock.SetHook(func(sig PartitionGuardSignal) {
+		_ = gClock.IsFrozen()
+		clockSignals = append(clockSignals, sig)
+	})
+	gClock.TripControlPlane("apiserver_quorum", 10*time.Minute, cur)
+	cur = cur.Add(15 * time.Minute)
+	if frozen, reason := gClock.Status(); frozen || reason != "" {
+		t.Fatalf("expected Status() to expire trip, got (%v, %q)", frozen, reason)
+	}
+	if len(clockSignals) != 2 || !clockSignals[0].Frozen || clockSignals[1].Frozen {
+		t.Fatalf("expected trip then clear signal on Status() expiry, got %+v", clockSignals)
 	}
 }

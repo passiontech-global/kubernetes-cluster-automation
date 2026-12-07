@@ -91,7 +91,7 @@ func TestPodTerminatingAndNonOOMSigkillDetection(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(readyNode, notReadyNode, stuckPod, notReadyPod, sigkillPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	chk := NewPodTerminatingSigkillGuard(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -197,7 +197,7 @@ func TestPodTerminatingOptInCleanupSafetyGuards(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(readyNode, maintNode, eligible, tooYoung, hasVA, pvc, va, hasFin)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	chk := NewPodTerminatingSigkillGuard(p)
 	probetest.FreezeNow(p, base)
 
 	// Under maintenance hold: eligible must survive.
@@ -209,7 +209,7 @@ func TestPodTerminatingOptInCleanupSafetyGuards(t *testing.T) {
 	// Without maintenance hold: eligible is UID-preconditioned force-deleted (GracePeriodSeconds=0).
 	cs2 := fake.NewSimpleClientset(readyNode, eligible, tooYoung, hasVA, pvc, va, hasFin)
 	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
-	chk2 := NewPodTerminatingSigkillGuard(p2).(*podTerminatingSigkillGuardCheck)
+	chk2 := NewPodTerminatingSigkillGuard(p2)
 	probetest.FreezeNow(p2, base)
 	_ = probetest.Drive(t, t.Context(), p2, chk2)
 
@@ -427,7 +427,7 @@ func TestPodTerminatingDeletionTimestampGraceAndExpandedSafetyGuards(t *testing.
 		podSys, podDB, podSTS,
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	chk := NewPodTerminatingSigkillGuard(p)
 	probetest.FreezeNow(p, base)
 
 	res := probetest.Drive(t, t.Context(), p, chk)

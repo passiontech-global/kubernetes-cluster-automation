@@ -49,12 +49,12 @@ func TestCoreDNSUpstreamDeletesIsolatedFailingPod(t *testing.T) {
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	check := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	check := NewCoreDNSUpstreamCheck(p)
 	base := time.Now()
 	// First sight tracks the signature inside the 10m persistence
 	// window — detection fails but no delete yet.
 	probetest.FreezeNow(p, base)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatalf("isolated upstream failure must fail: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-bad", metav1.GetOptions{}); err != nil {
@@ -63,7 +63,7 @@ func TestCoreDNSUpstreamDeletesIsolatedFailingPod(t *testing.T) {
 
 	// Past the window the persisted signature heals the isolated pod.
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	res := probetest.Drive(t, t.Context(), p, check)
 	if res.Pass {
 		t.Fatalf("isolated upstream failure must fail: %+v", res)
 	}
@@ -109,19 +109,25 @@ func TestCoreDNSUpstreamTracksAllFlaggedPodsPastHealCap(t *testing.T) {
 	base := time.Now()
 	probetest.FreezeNow(p, base)
 
-	check := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	st := &coreDNSUpstreamCheck{Deps: p}
+	check := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameCoreDNSUpstream,
+		Gauge:     coreDNSUpstreamFailingGauge,
+		WhyPrefix: "coredns/node-local-dns upstream failures: ",
+		Run:       st.run,
+	})
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatalf("upstream failures must fail: %+v", res)
 	}
 	// Past the window the first pod heals; the second is held back
 	// by the one-per-cycle cap but MUST still have advanced its
 	// first-seen stamp on BOTH sweeps.
 	probetest.FreezeNow(p, base.Add(11*time.Minute))
-	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, check); res.Pass {
 		t.Fatalf("upstream failures must fail past the window: %+v", res)
 	}
 	keys := map[string]bool{}
-	for _, k := range probetest.LedgerKeys(&check.seen) {
+	for _, k := range probetest.LedgerKeys(&st.seen) {
 		keys[k] = true
 	}
 	for _, want := range []string{"kube-system/coredns-bad", "kube-system/coredns-bad2"} {
@@ -228,7 +234,7 @@ func TestCoreDNSFallbackDaemonSetCooldownPerNode(t *testing.T) {
 		probetest.ReadyWorkerNode("w2", "", 0, false),
 		probetest.ReadyWorkerNode("w3", "", 0, false))
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom URL -> readiness fallback
-	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	chk := NewCoreDNSUpstreamCheck(p)
 	probetest.FreezeNow(p, base)
 	probetest.Drive(t, t.Context(), p, chk)
 
@@ -330,9 +336,12 @@ func TestIsDNSPod(t *testing.T) {
 }
 
 func TestCoreDNSUpstreamDualMetricQueryAndLegacySupport(t *testing.T) {
+	var mu sync.Mutex
 	var seenQueries []string
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		mu.Lock()
 		seenQueries = append(seenQueries, query)
+		mu.Unlock()
 		if strings.Contains(query, `coredns_proxy_healthcheck_failures_total{proxy_name="forward"}`) &&
 			strings.Contains(query, "coredns_forward_healthcheck_failures_total") {
 			return []probetest.PromTestSample{{
@@ -390,7 +399,7 @@ func TestCoreDNSFallbackUsesSinglePodList(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom URL -> readiness fallback
-	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	chk := NewCoreDNSUpstreamCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -450,7 +459,7 @@ func TestCoreDNSUpstreamCircuitOpenPreservesInfraErr(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	chk := NewCoreDNSUpstreamCheck(p)
 
 	// Sweep 1: PromQL flags coredns-1 and emits gauge=1.
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -583,7 +592,7 @@ func TestCoreDNSUpstreamG9HeadlessServiceFanoutObserveOnly(t *testing.T) {
 	// First drive chk cleanly so chk.headlessEmitted holds the 500-endpoint tuple.
 	probetest.FreezeNow(d, base.Add(time.Minute))
 	_ = probetest.Drive(t, t.Context(), d, chk)
-	chk.(*coreDNSUpstreamCheck).Deps.CS = cs403
+	d.CS = cs403
 	probetest.FreezeNow(d, base.Add(2*time.Minute))
 	res403 := probetest.Drive(t, t.Context(), d, chk)
 	if res403.Pass || res403.Infra != nil {

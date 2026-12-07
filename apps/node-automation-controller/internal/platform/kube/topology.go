@@ -291,15 +291,22 @@ func DetectClusterTopology(ctx context.Context, opts TopologyOpts) (ClusterTopol
 func detectK0smotronManagement(ctx context.Context, opts TopologyOpts) (bool, bool) {
 	transient := false
 	if cr, ok := opts.NodeReader.(client.Reader); ok && CRDInformerEnabled() {
+		informerConclusive := true
 		for _, name := range []string{crdNameK0smotronControlPlanes, crdNameK0smotronClusters} {
 			var crd apiextensionsv1.CustomResourceDefinition
 			err := cr.Get(ctx, client.ObjectKey{Name: name}, &crd)
 			if err == nil {
 				return true, false
 			}
-			if !isNonTransientTopologyErr(err) {
-				transient = true
+			if !apierrors.IsNotFound(err) {
+				informerConclusive = false
+				if !isNonTransientTopologyErr(err) {
+					transient = true
+				}
 			}
+		}
+		if informerConclusive {
+			return false, false
 		}
 	}
 

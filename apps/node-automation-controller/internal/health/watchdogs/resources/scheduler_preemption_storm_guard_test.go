@@ -87,7 +87,7 @@ func TestSchedulerPreemptionStormGuardNoEventsPass(t *testing.T) {
 		schedPreemptOwnedPod("apps", "web-1", "ReplicaSet", "web-rs", "rs-1", corev1.PodRunning, nil),
 	)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+	chk := NewSchedulerPreemptionStormGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -118,7 +118,7 @@ func TestSchedulerPreemptionStormGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev1, ev2, ev3, evOld)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPSchedPreemptGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -145,7 +145,7 @@ func TestSchedulerPreemptionStormGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev1)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPSchedPreemptGuardCheck
 		res := probetest.Drive(t, t.Context(), p, chk)
@@ -184,7 +184,7 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPSchedPreemptGuardCheck
 		// Dry-run must NOT suspend Job.
@@ -239,7 +239,7 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(dep, sysJob, vPod, depPod, sysPod, evDep, evSys)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		chk := chkPSchedPreemptGuardCheck
 		_ = probetest.Drive(t, t.Context(), p, chk)
@@ -276,7 +276,7 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		// Default env (false) -> no patch.
 		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		_ = probetest.Drive(t, t.Context(), p, chkPSchedPreemptGuardCheck)
 		got, _ := cs.BatchV1().Jobs("batch").Get(t.Context(), "optout-job", metav1.GetOptions{})
@@ -288,7 +288,7 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", "true")
 		p2 := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(p2, base)
-		_ = probetest.Drive(t, t.Context(), p2, NewSchedulerPreemptionStormGuardCheck(p2).(*schedPreemptGuardCheck))
+		_ = probetest.Drive(t, t.Context(), p2, NewSchedulerPreemptionStormGuardCheck(p2))
 		got, _ = cs.BatchV1().Jobs("batch").Get(t.Context(), "optout-job", metav1.GetOptions{})
 		if got.Spec.Suspend != nil && *got.Spec.Suspend {
 			t.Fatal("self-heal=disabled annotation must suppress Job pause")
@@ -310,7 +310,7 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chk := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
@@ -344,7 +344,7 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 
 		cs := fake.NewSimpleClientset(vPod, pPodOld, pPodNew, evOldSeries, evNewSeries)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chk := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
@@ -367,7 +367,7 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		chk := NewSchedulerPreemptionStormGuardCheck(p)
 		probetest.FreezeNow(p, base)
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
@@ -414,10 +414,7 @@ func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(
 
 	cs := fake.NewSimpleClientset(jobOwned, jobHeldByOther)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
-	if chk.healEnabled {
-		t.Fatal("expected healEnabled=false by default")
-	}
+	chk := NewSchedulerPreemptionStormGuardCheck(p)
 	probetest.FreezeNow(p, base)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -448,7 +445,7 @@ func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(
 	csDry := fake.NewSimpleClientset(jobDry)
 	pDry := probetest.NewDeps(csDry, probetest.OpDyn())
 	probetest.FreezeNow(pDry, base)
-	chkDry := NewSchedulerPreemptionStormGuardCheck(pDry).(*schedPreemptGuardCheck)
+	chkDry := NewSchedulerPreemptionStormGuardCheck(pDry)
 	sctxDry := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), pDry))
 	_ = chkDry.Run(sctxDry)
 	probetest.VerifySweep(sctxDry)

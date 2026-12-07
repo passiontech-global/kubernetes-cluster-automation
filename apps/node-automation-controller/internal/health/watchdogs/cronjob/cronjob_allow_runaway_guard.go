@@ -29,13 +29,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -69,37 +67,39 @@ type cjAllowRunawayGuardCheck struct {
 	*probefw.Deps
 
 	killRunaway bool
-
-	seen          state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 }
 
 // NewCronJobAllowRunawayGuard constructs the cronjob-allow-runaway-guard check,
 // resolving env knobs once at construction.
 func NewCronJobAllowRunawayGuard(d *probefw.Deps) probefw.Check {
-	return &cjAllowRunawayGuardCheck{
+	c := &cjAllowRunawayGuardCheck{
 		Deps:        d,
 		killRunaway: envx.Gate("NODE_AUTOMATION_CRONJOB_ALLOW_KILL_RUNAWAY", false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameCronJobAllowRunawayGuard,
+		Gauge:           cjAllowRunawayGauge,
+		WhyPrefix:       "cronjob allow runaway: ",
+		JoinSep:         ", ",
+		EventCooldown:   cjAllowEventCooldown,
+		EventMaxSweep:   cjAllowMaxEventsPerSweep,
+		FirstSeenMinAge: cjAllowMinAge,
+		Run:             c.run,
+	})
 }
 
-func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, cjAllowMaxEventsPerSweep, p.Name, now)
-	em.OnError = func() { p.IncError(ctx) }
-	var rep probefw.SweepReport
+func (p *cjAllowRunawayGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
+	if sc.Events != nil {
+		sc.Events.OnError = func() { p.IncError(ctx) }
+	}
 
 	cjList, err := p.AllCronJobs(ctx)
 	if err != nil {
-		rep.CarryLedger(&p.emitted, "cronjob list error")
-		rep.InfraErr(fmt.Errorf("list cronjobs: %w", err))
-		return rep.Result(&p.emitted, cjAllowRunawayGauge.DeleteLabelValues,
-			"cronjob allow runaway: ", ", ")
+		return sc.CarryInfraFinish("cronjob list error", fmt.Errorf("list cronjobs: %w", err))
 	}
 
-	seen := map[string]bool{}
 	var healTargets []*batchv1.CronJob
 
 	for i := range cjList {
@@ -108,15 +108,13 @@ func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		key := cj.Namespace + "/" + cj.Name
-		seen[key] = true
-		first, tracked := p.seen.Observe(key, now)
-		if !tracked || now.Sub(first) < cjAllowMinAge {
+		if !sc.PersistedSilent(key) {
 			continue
 		}
 
-		rep.Flag(cjAllowRunawayGauge, key, []string{cj.Namespace, cj.Name})
-		rep.Find(fmt.Sprintf("%s (active=%d)", key, len(cj.Status.Active)))
-		p.emitAllowRunawayEvent(ctx, em, cj, now)
+		sc.Flag(key, cj.Namespace, cj.Name)
+		sc.Report.Find(fmt.Sprintf("%s (active=%d)", key, len(cj.Status.Active)))
+		p.emitAllowRunawayEvent(ctx, sc.Events, cj, now)
 
 		annos := kube.EffectiveAnnos(ctx, cj)
 		if p.killRunaway || strings.EqualFold(strings.TrimSpace(annos[annoCronJobAllowKillRunaway]), "true") {
@@ -124,14 +122,11 @@ func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	p.seen.Prune(func(key string) bool { return seen[key] })
-
 	if len(healTargets) > 0 {
-		p.remediateRunaways(ctx, log, now, &rep, healTargets)
+		p.remediateRunaways(ctx, log, now, &sc.Report, healTargets)
 	}
 
-	return rep.Result(&p.emitted, cjAllowRunawayGauge.DeleteLabelValues,
-		"cronjob allow runaway: ", ", ")
+	return sc.Finish()
 }
 
 func isAllowRunawayCandidate(cj *batchv1.CronJob) bool {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -29,7 +30,8 @@ import (
 // behind, not the census taken before it), and the per-cluster /
 // per-pod dedupe sets.
 type rabbitHealPass struct {
-	p             *rabbitMQQuorumHealthCheck
+	deps          *probefw.Deps
+	seen          *state.FirstSeenLedger
 	log           logr.Logger
 	now           time.Time
 	census        *rabbitCensus
@@ -46,11 +48,12 @@ type rabbitHealPass struct {
 // matching UID (when non-empty) enter readyBySTS, so unowned pods,
 // non-StatefulSet pods carrying RabbitMQ labels, or a second
 // StatefulSet in the same namespace can never inflate Raft quorum.
-func newRabbitHealPass(p *rabbitMQQuorumHealthCheck, log logr.Logger,
+func newRabbitHealPass(deps *probefw.Deps, seen *state.FirstSeenLedger, log logr.Logger,
 	now time.Time, c *rabbitCensus,
 	findings map[string]map[string]bool) *rabbitHealPass {
 	h := &rabbitHealPass{
-		p:             p,
+		deps:          deps,
+		seen:          seen,
 		log:           log,
 		now:           now,
 		census:        c,
@@ -94,10 +97,7 @@ func (h *rabbitHealPass) tryHeal(ctx context.Context, pod *corev1.Pod) {
 	if h.healedCluster[ck] {
 		return // one pod per cluster per sweep
 	}
-	hk := probefw.SelfHealKey(CheckNameRabbitMQQuorum, ck)
-	before, _ := h.p.Heals.Last(hk)
-	h.p.DeletePodHeal(ctx, h.log, probefw.PodHealOpts{Check: CheckNameRabbitMQQuorum, TargetKey: ck, Pod: pod, Cooldown: rabbitQuorumHealCool, Now: h.now})
-	if stamp, ok := h.p.Heals.Last(hk); ok && stamp.After(before) {
+	if h.deps.DeletePodHeal(ctx, h.log, probefw.PodHealOpts{Check: CheckNameRabbitMQQuorum, TargetKey: ck, Pod: pod, Cooldown: rabbitQuorumHealCool, Now: h.now}) {
 		h.healedCluster[ck] = true
 		// Only discount a pod the census counted Ready
 		// (PodRunningReady): pass-1 deletes of already-unready
@@ -209,9 +209,9 @@ func (h *rabbitHealPass) healPromFindings(ctx context.Context) {
 		// the persisted (annotation-backed) variant — the stamp on
 		// the pod survives an operator restart that would otherwise
 		// re-arm the full 10m while the signature still held.
-		if !heal.FirstSeenPersisted(ctx, h.log, &h.p.seen, pod,
+		if !heal.FirstSeenPersisted(ctx, h.log, h.seen, pod,
 			kube.AnnoFirstSeenRabbitQuorum, sig, rabbitUnreadyMinAge,
-			h.now, heal.PodMergePatcher(h.p.CS, pod,
+			h.now, heal.PodMergePatcher(h.deps.CS, pod,
 				CheckNameRabbitMQQuorum, "stamp-rabbitmq-quorum-first-seen", h.now)) {
 			continue
 		}
@@ -250,13 +250,13 @@ func (h *rabbitHealPass) clearQuiet(ctx context.Context) {
 			!(len(reasons) == 1 && reasons["stuck_unready"]) {
 			continue // a live Prom finding — keep its first-seen stamp
 		}
-		if err := heal.ClearPersistedFirstSeen(ctx, h.log, &h.p.seen, pod,
+		if err := heal.ClearPersistedFirstSeen(ctx, h.log, h.seen, pod,
 			kube.AnnoFirstSeenRabbitQuorum, "prom/"+key,
-			heal.PodMergePatcher(h.p.CS, pod,
+			heal.PodMergePatcher(h.deps.CS, pod,
 				CheckNameRabbitMQQuorum, "clear-rabbitmq-quorum-first-seen", h.now)); err != nil {
 			h.log.Info("WARN: rabbitmq quorum first-seen clear failed",
 				"pod", key, "error", err)
 		}
 	}
-	h.p.seen.Prune(func(k string) bool { return h.seenKeep[k] })
+	h.seen.Prune(func(k string) bool { return h.seenKeep[k] })
 }

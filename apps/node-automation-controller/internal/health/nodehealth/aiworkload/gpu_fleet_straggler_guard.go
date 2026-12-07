@@ -38,11 +38,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -86,8 +84,8 @@ const (
 	gpuStragglerEventNode   = "GPUStragglerDetected"
 	gpuStragglerEventZombie = "GPUZombieWorkloadDetected"
 
-	gpuDCGMClockThrottleQuery = `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`
-	gpuDCGMRowRemapQuery      = `DCGM_FI_DEV_ROW_REMAP_FAILURE`
+	gpuDCGMClockThrottleQuery = `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS > 0`
+	gpuDCGMRowRemapQuery      = `DCGM_FI_DEV_ROW_REMAP_FAILURE > 0`
 	gpuDCGMGPUUtilQuery       = `DCGM_FI_DEV_GPU_UTIL`
 	gpuDCGMFBUsedQuery        = `DCGM_FI_DEV_FB_USED`
 )
@@ -112,18 +110,13 @@ func init() {
 }
 
 type gpuFleetStragglerGuardCheck struct {
-	*probefw.Deps
-
 	taintEnabled        bool
 	zombieEvictEnabled  bool
 	xidRemediateEnabled bool
 
-	throttleFirstSeen state.FirstSeenLedger
 	zombieFirstSeen   state.FirstSeenLedger
 	prevFBUsed        map[string]string
-	stragglerEmitted  state.GaugeLedger[string]
 	zombieEmitted     state.GaugeLedger[string]
-	eventCooldown     state.CooldownSet
 	xidEvictCooldown  state.CooldownSet
 	xidPodCooldown    state.CooldownSet
 	xidCordonCooldown state.CooldownSet
@@ -135,39 +128,46 @@ type gpuFleetStragglerGuardCheck struct {
 // NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED (default false), and
 // NODE_AUTOMATION_GPU_XID_REMEDIATE_ENABLED (default false) once at construction.
 func NewGPUFleetStragglerGuardCheck(d *probefw.Deps) probefw.Check {
-	return &gpuFleetStragglerGuardCheck{
-		Deps:                d,
+	c := &gpuFleetStragglerGuardCheck{
 		taintEnabled:        envx.Gate(gpuStragglerTaintEnv, true),
 		zombieEvictEnabled:  envx.Gate(gpuStragglerZombieEvictEnv, false),
 		xidRemediateEnabled: envx.Gate(gpuXidRemediateEnv, false),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameGPUFleetStragglerGuard,
+		Gauge:         gpuStragglerNodeGauge,
+		WhyPrefix:     "gpu fleet straggler issues: ",
+		EventCooldown: gpuStragglerEventCooldown,
+		EventMaxSweep: gpuStragglerMaxEvents,
+		Run:           c.run,
+	})
 }
 
-func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *gpuFleetStragglerGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameGPUFleetStragglerGuard)
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, gpuStragglerEventCooldown, gpuStragglerMaxEvents, cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard), now)
+	d := sc.Deps
+	log := sc.Log
+	now := sc.Now
 
-	var stragglerRep, zombieRep, summaryRep probefw.SweepReport
+	var zombieRep probefw.SweepReport
 
-	nodes, err := c.AllNodes(ctx)
+	nodes, err := d.AllNodes(ctx)
 	if err != nil {
-		stragglerRep.CarryLedgerTo(&c.stragglerEmitted, "node list error", &summaryRep, nil)
-		zombieRep.CarryLedgerTo(&c.zombieEmitted, "node list error", &summaryRep, nil)
-		stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
+		sc.CarryLedger("node list error")
+		zombieRep.CarryLedgerTo(&c.zombieEmitted, "node list error", &sc.Report, nil)
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
-		summaryRep.InfraErr(fmt.Errorf("list nodes: %w", err))
-		return summaryRep.Verdict("gpu fleet straggler issues: ", ", ")
+		sc.Report.InfraErr(fmt.Errorf("list nodes: %w", err))
+		return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
+			"gpu fleet straggler issues: ", ", ")
 	}
-	pods, err := c.AllPods(ctx)
+	pods, err := d.AllPods(ctx)
 	if err != nil {
-		stragglerRep.CarryLedgerTo(&c.stragglerEmitted, "pod list error", &summaryRep, nil)
-		zombieRep.CarryLedgerTo(&c.zombieEmitted, "pod list error", &summaryRep, nil)
-		stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
+		sc.CarryLedger("pod list error")
+		zombieRep.CarryLedgerTo(&c.zombieEmitted, "pod list error", &sc.Report, nil)
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
-		summaryRep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return summaryRep.Verdict("gpu fleet straggler issues: ", ", ")
+		sc.Report.InfraErr(fmt.Errorf("list pods: %w", err))
+		return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
+			"gpu fleet straggler issues: ", ", ")
 	}
 
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
@@ -205,16 +205,14 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	hasGPUFleet := hasGPUNodes || len(gpuPods) > 0
 	if !hasGPUFleet {
 		// Clean no-op on clusters without GPU nodes or GPU pods (0 PromQL queries).
-		c.throttleFirstSeen.Prune(func(string) bool { return false })
 		c.zombieFirstSeen.Prune(func(string) bool { return false })
 		c.prevFBUsed = nil
-		stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
 		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
-		return probefw.Result{Pass: true}
+		return sc.Finish()
 	}
 
 	// Query DCGM PromQL signals concurrently when Prometheus is configured.
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
 			{Name: "throttle", Query: gpuDCGMClockThrottleQuery, Optional: true},
 			{Name: "remap", Query: gpuDCGMRowRemapQuery, Optional: true},
@@ -277,8 +275,8 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	if throttleErr != nil {
 		if hasGPUFleet && promConfigured {
 			dcgmStragglerQueryFailed = true
-			summaryRep.InfraErr(fmt.Errorf("promql %s: %w", gpuStragglerReasonClockThrottle, throttleErr))
-			stragglerRep.CarryLedgerTo(&c.stragglerEmitted, "promql error", &summaryRep, func(_ string, lv []string) bool {
+			sc.Report.InfraErr(fmt.Errorf("promql %s: %w", gpuStragglerReasonClockThrottle, throttleErr))
+			sc.CarryLedgerWhere("promql error", func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[1] == gpuStragglerReasonClockThrottle
 			})
 		}
@@ -299,21 +297,21 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		for nodeName, mask := range throttledNodes {
 			liveThrottle[nodeName] = true
-			if probefw.Persisted(&c.throttleFirstSeen, nodeName, now, gpuStragglerThrottleMinAge, log) {
+			if probefw.Persisted(sc.Check.FirstSeen(), nodeName, now, gpuStragglerThrottleMinAge, log) {
 				addStraggler(nodeName, gpuStragglerReasonClockThrottle,
 					fmt.Sprintf("node %s DCGM clock throttle mask=0x%x sustained >=%s", nodeName, mask, gpuStragglerThrottleMinAge))
 			}
 		}
 	}
 	if throttleErr == nil {
-		c.throttleFirstSeen.Prune(func(k string) bool { return liveThrottle[k] })
+		sc.Check.FirstSeen().Prune(func(k string) bool { return liveThrottle[k] })
 	}
 
 	if remapErr != nil {
 		if hasGPUFleet && promConfigured {
 			dcgmStragglerQueryFailed = true
-			summaryRep.InfraErr(fmt.Errorf("promql %s: %w", gpuStragglerReasonRowRemapFailure, remapErr))
-			stragglerRep.CarryLedgerTo(&c.stragglerEmitted, "promql error", &summaryRep, func(_ string, lv []string) bool {
+			sc.Report.InfraErr(fmt.Errorf("promql %s: %w", gpuStragglerReasonRowRemapFailure, remapErr))
+			sc.CarryLedgerWhere("promql error", func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[1] == gpuStragglerReasonRowRemapFailure
 			})
 		}
@@ -345,32 +343,31 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 		for _, r := range reasons {
 			detail := stragglerReasons[nodeName][r]
 			tupleKey := nodeName + "/" + r
-			stragglerRep.Flag(gpuStragglerNodeGauge, tupleKey, []string{nodeName, r})
-			summaryRep.Find(detail)
-			if !em.Capped() {
-				c.emitNodeStragglerWarning(ctx, em, nodeByName[nodeName], nodeName, r, detail)
+			sc.Emit(tupleKey, []string{nodeName, r}, detail)
+			if sc.Events != nil && !sc.Events.Capped() {
+				emitNodeStragglerWarning(ctx, sc.Events, nodeByName[nodeName], nodeName, r, detail)
 			}
 		}
 	}
 
 	// Reconcile default-ON soft taint PreferNoSchedule and auto-untaint on clean recovery.
 	if c.taintEnabled {
-		c.reconcileStragglerTaints(ctx, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, dcgmStragglerQueryFailed)
+		reconcileStragglerTaints(ctx, d, log, now, nodes, nodeByName, stragglerReasons, liveThrottle, dcgmStragglerQueryFailed)
 	}
 
 	// 3) Zombie Allocated GPU workload detection & strictly opt-in eviction.
 	c.evaluateZombieGPUWorkloads(
-		ctx, log, now, gpuPods, gpuPodsByNode, promConfigured,
+		ctx, d, log, now, gpuPods, gpuPodsByNode, promConfigured,
 		utilSamples, utilErr, fbSamples, fbErr,
-		&zombieRep, &summaryRep, em,
+		&zombieRep, &sc.Report, sc.Events,
 	)
 
 	// 4) Fatal Xid (GPUHardwareError) fast-evict + Xid 63 (GPURowRemapPending) cordon/reboot/RMA escalation.
-	c.reconcileGPUXidRemediations(ctx, log, now, nodes, gpuPodsByNode, &stragglerRep, &summaryRep, em)
+	c.reconcileGPUXidRemediations(ctx, d, log, now, nodes, gpuPodsByNode, &sc.Report, sc.Events)
 
-	stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
 	zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
-	return summaryRep.Verdict("gpu fleet straggler issues: ", ", ")
+	return sc.Report.Result(sc.Check.Emitted(), gpuStragglerNodeGauge.DeleteLabelValues,
+		"gpu fleet straggler issues: ", ", ")
 }
 
 func gpuStragglerIsGPUNode(n *corev1.Node) bool {

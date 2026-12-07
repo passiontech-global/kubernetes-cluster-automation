@@ -127,6 +127,10 @@ type Config struct {
 	CanaryJournalGrace time.Duration // extra retry grace for !restarted hostconfig cycle (default 30s; <0 disables)
 	CanaryJournalPoll  time.Duration // poll interval during CanaryJournalGrace (default 5s)
 	RollbackMode       envx.Mode     // defaults to envx.ModeOn (.prev backup + unit self-rollback)
+	// BuildEpoch overrides the monotonic release/build epoch (Unix nanos)
+	// recorded on the Lease rollout breaker; zero falls back to LocalBinary
+	// mtime so older DaemonSet pods never clear a newer pod's breaker.
+	BuildEpoch int64
 	// SleepFn overrides ctx-aware soak sleep — test seam.
 	SleepFn func(ctx context.Context, d time.Duration) error
 }

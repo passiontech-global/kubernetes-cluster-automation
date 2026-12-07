@@ -51,6 +51,16 @@ func main() {
 		k = dynName()
 		_ = envx.Getenv(k, "")
 	}
+	for _, k := range []string{"COMPOUND_ASSIGN_ENV"} {
+		k += "_SUFFIX"
+		_ = envx.Getenv(k, "")
+	}
+	for _, k := range []string{"INNER_POST_ASSIGN_ENV"} {
+		for range 2 {
+			_ = envx.Getenv(k, "")
+			k += "_STEP"
+		}
+	}
 	for _, k := range []string{prefix + "RANGE_CONCAT"} {
 		_ = envx.Getenv(k, "")
 	}
@@ -79,8 +89,8 @@ func dynName() string { return "X" }
 			t.Errorf("Referenced missing %q (got %v)", want, res.Referenced)
 		}
 	}
-	if len(res.Unresolved) != 2 {
-		t.Fatalf("Unresolved = %v (count=%d), want 2 (reassigned range var + computed binary expr)", res.Unresolved, len(res.Unresolved))
+	if len(res.Unresolved) != 4 {
+		t.Fatalf("Unresolved = %v (count=%d), want 4 (3 reassigned range vars + computed binary expr)", res.Unresolved, len(res.Unresolved))
 	}
 }
 

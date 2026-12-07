@@ -144,6 +144,7 @@ func (c *SyncloopCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			"kubelet-syncloop-down suppressed-overloaded - pleg-frozen last_err=%v", lastErr))
 	}
 	if restartK0sWorkerGated(c.d, ctx, k0sWorkerRestartGate{
+		env:          e,
 		check:        wdeps.CheckSyncloop,
 		suspectTag:   "kubelet-syncloop-down",
 		overloadTag:  "kubelet-syncloop-down",
@@ -231,7 +232,7 @@ func parsePLEGMetrics(body string) plegSample {
 			// counts are monotonic in le so the max over the
 			// qualifying buckets IS that bucket's count.
 			if le, ok := plegBucketLE(f[0]); ok &&
-				le <= plegRelistHighSec && v > s.relistFastCum {
+				le <= plegRelistHighSec && (!s.hasFastCum || v > s.relistFastCum) {
 				s.relistFastCum, s.hasFastCum = v, true
 			}
 			s.hasRelist = true
@@ -337,13 +338,22 @@ func (c *SyncloopCheck) probePLEG(ctx context.Context) {
 					c.prevCount-c.prevFast) {
 				relistOver = true
 			}
+		case c.relistSeen && s.relistCount < c.prevCount:
+			c.prevFast = 0
+			if relistAvg > plegRelistHighSec {
+				relistOver = true
+			}
 		case !c.relistSeen && relistAvg > plegRelistHighSec:
 			relistOver = true
 		}
 		c.prevSum, c.prevCount, c.relistSeen = s.relistSum, s.relistCount, true
 		if s.hasFastCum {
 			c.prevFast = s.relistFastCum
+		} else {
+			c.prevFast = 0
 		}
+	} else if s.hasRelist {
+		c.prevSum, c.prevCount, c.prevFast, c.relistSeen = 0, 0, 0, false
 	}
 	over := relistOver ||
 		(lastSeenOK && lastSeenAge > plegLastSeenHighSec)
@@ -423,6 +433,7 @@ func (c *CtrsockCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			"containerd-sock-down suppressed-overloaded - probe_err=%v", err))
 	}
 	if restartK0sWorkerGated(c.d, ctx, k0sWorkerRestartGate{
+		env:          e,
 		check:        wdeps.CheckCtrSock,
 		suspectTag:   "containerd-sock-down",
 		overloadTag:  "containerd-sock-down",

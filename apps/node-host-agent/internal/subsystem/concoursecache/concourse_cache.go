@@ -255,6 +255,31 @@ type Config struct {
 	loadedPolicy *policyFile
 }
 
+type capPair struct {
+	high, low          *int64
+	defHigh, defLow    int64
+	collapseOnPressure bool
+}
+
+// capPairs returns the data-driven table of all per-bucket (HighMark, LowMark)
+// pairs shared across applyDefaults, prPartitionLimits, scaleMarksForTarget,
+// and applyPressureLimits.
+func (c *Config) capPairs() []capPair {
+	return []capPair{
+		{&c.GoBuildHighMark, &c.GoBuildLowMark, ccGoBuildHigh, ccGoBuildLow, true},
+		{&c.CasPkgsHighMark, &c.CasPkgsLowMark, ccCasPkgsHigh, ccCasPkgsLow, true},
+		{&c.BuildHighMark, &c.BuildLowMark, ccBuildHigh, ccBuildLow, true},
+		{&c.TurboHighMark, &c.TurboLowMark, ccTurboHigh, ccTurboLow, true},
+		{&c.GoPathHighMark, &c.GoPathLowMark, ccGoPathHigh, ccGoPathLow, true},
+		{&c.BunHighMark, &c.BunLowMark, ccBunHigh, ccBunLow, true},
+		{&c.NodeDepsHighMark, &c.NodeDepsLowMark, ccNodeDepsHi, ccNodeDepsLow, true},
+		{&c.NodeDepsManifestsHighMark, &c.NodeDepsManifestsLowMark, ccNodeDepsManifestsHigh, ccNodeDepsManifestsLow, true},
+		{&c.NodeDepsOverlaysHighMark, &c.NodeDepsOverlaysLowMark, ccNodeDepsOverlaysHigh, ccNodeDepsOverlaysLow, true},
+		{&c.MiseHighMark, &c.MiseLowMark, ccMiseHigh, ccMiseLow, false},
+		{&c.GoModHighMark, &c.GoModLowMark, ccGoModHigh, ccGoModLow, false},
+	}
+}
+
 func (c *Config) applyDefaults() {
 	// -1,-1 opts out of chown; a zero UID or GID independently defaults
 	// to 4294967294 — chown to root was never a supported mode.
@@ -275,29 +300,19 @@ func (c *Config) applyDefaults() {
 	if c.GoBuildGraceAge <= 0 {
 		c.GoBuildGraceAge = ccGoBuildGraceAge
 	}
-	if c.GoBuildHighMark <= 0 {
-		c.GoBuildHighMark = ccGoBuildHigh
-	}
-	if c.GoBuildLowMark <= 0 {
-		c.GoBuildLowMark = ccGoBuildLow
+	for _, p := range c.capPairs() {
+		if *p.high <= 0 {
+			*p.high = p.defHigh
+		}
+		if *p.low <= 0 {
+			*p.low = p.defLow
+		}
 	}
 	if c.ArtifactMaxAge <= 0 {
 		c.ArtifactMaxAge = 48 * time.Hour // -mtime +1
 	}
 	if c.CtrfLedgerMaxBytes <= 0 {
 		c.CtrfLedgerMaxBytes = ccCtrfLedgerMaxBytes
-	}
-	if c.BuildHighMark <= 0 {
-		c.BuildHighMark = ccBuildHigh
-	}
-	if c.BuildLowMark <= 0 {
-		c.BuildLowMark = ccBuildLow
-	}
-	if c.TurboHighMark <= 0 {
-		c.TurboHighMark = ccTurboHigh
-	}
-	if c.TurboLowMark <= 0 {
-		c.TurboLowMark = ccTurboLow
 	}
 	if c.StaleMaxAge <= 0 {
 		c.StaleMaxAge = 72 * time.Hour // -mtime +2
@@ -311,35 +326,17 @@ func (c *Config) applyDefaults() {
 	if c.GoPathMaxAge <= 0 {
 		c.GoPathMaxAge = ccGoPathMaxAge
 	}
-	if c.GoPathHighMark <= 0 {
-		c.GoPathHighMark = ccGoPathHigh
-	}
-	if c.GoPathLowMark <= 0 {
-		c.GoPathLowMark = ccGoPathLow
-	}
 	if c.BunMaxAge <= 0 {
 		c.BunMaxAge = ccBunMaxAge
 	}
 	if c.BunGraceAge <= 0 {
 		c.BunGraceAge = ccBunGraceAge
 	}
-	if c.BunHighMark <= 0 {
-		c.BunHighMark = ccBunHigh
-	}
-	if c.BunLowMark <= 0 {
-		c.BunLowMark = ccBunLow
-	}
 	if c.CiToolKeepCount <= 0 {
 		c.CiToolKeepCount = ccCiToolKeepCount
 	}
 	if c.CiToolMinAge <= 0 {
 		c.CiToolMinAge = ccCiToolMinAge
-	}
-	if c.MiseHighMark <= 0 {
-		c.MiseHighMark = ccMiseHigh
-	}
-	if c.MiseLowMark <= 0 {
-		c.MiseLowMark = ccMiseLow
 	}
 	if c.MisePressureHighMark <= 0 {
 		c.MisePressureHighMark = ccMiseHighPressure
@@ -353,12 +350,6 @@ func (c *Config) applyDefaults() {
 	if c.MiseCritMaxAge <= 0 {
 		c.MiseCritMaxAge = ccMiseCritMaxAge
 	}
-	if c.GoModHighMark <= 0 {
-		c.GoModHighMark = ccGoModHigh
-	}
-	if c.GoModLowMark <= 0 {
-		c.GoModLowMark = ccGoModLow
-	}
 	if c.GoModPressureHighMark <= 0 {
 		c.GoModPressureHighMark = ccGoModHighPressure
 	}
@@ -371,35 +362,11 @@ func (c *Config) applyDefaults() {
 	if c.NodeDepsLockAge <= 0 {
 		c.NodeDepsLockAge = 61 * time.Minute // -mmin +60
 	}
-	if c.NodeDepsHighMark <= 0 {
-		c.NodeDepsHighMark = ccNodeDepsHi
-	}
-	if c.NodeDepsLowMark <= 0 {
-		c.NodeDepsLowMark = ccNodeDepsLow
-	}
-	if c.NodeDepsManifestsHighMark <= 0 {
-		c.NodeDepsManifestsHighMark = ccNodeDepsManifestsHigh
-	}
-	if c.NodeDepsManifestsLowMark <= 0 {
-		c.NodeDepsManifestsLowMark = ccNodeDepsManifestsLow
-	}
-	if c.NodeDepsOverlaysHighMark <= 0 {
-		c.NodeDepsOverlaysHighMark = ccNodeDepsOverlaysHigh
-	}
-	if c.NodeDepsOverlaysLowMark <= 0 {
-		c.NodeDepsOverlaysLowMark = ccNodeDepsOverlaysLow
-	}
 	if c.CasPkgsMaxAge <= 0 {
 		c.CasPkgsMaxAge = ccCasPkgsMaxAge
 	}
 	if c.CasPkgsCritMaxAge <= 0 {
 		c.CasPkgsCritMaxAge = ccCasPkgsCritMaxAge
-	}
-	if c.CasPkgsHighMark <= 0 {
-		c.CasPkgsHighMark = ccCasPkgsHigh
-	}
-	if c.CasPkgsLowMark <= 0 {
-		c.CasPkgsLowMark = ccCasPkgsLow
 	}
 	if c.GlobalHighMark <= 0 {
 		c.GlobalHighMark = ccGlobalHigh

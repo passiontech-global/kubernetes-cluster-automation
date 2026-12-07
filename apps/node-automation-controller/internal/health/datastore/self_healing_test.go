@@ -21,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -100,7 +101,7 @@ func TestCheckStatefulMasterlessZeroEndpoints(t *testing.T) {
 	opPod := shOperatorPod()
 	cs := fake.NewSimpleClientset(sts, svc, opPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 
 	// First sighting — tracked, quiet.
@@ -108,7 +109,7 @@ func TestCheckStatefulMasterlessZeroEndpoints(t *testing.T) {
 		t.Fatalf("first-seen zero endpoints must pass: %+v", res)
 	}
 	key := "db/dragonfly-master/dragonfly"
-	if _, ok := chk.stsZeroSince.Seen(key, base); !ok {
+	if _, ok := chk.FirstSeen().Seen(key, base); !ok {
 		t.Fatal("zero-endpoint tuple not tracked")
 	}
 
@@ -155,7 +156,7 @@ func TestDragonflyOperatorHealMaintenanceDefers(t *testing.T) {
 	opPod := shOperatorPod()
 	cs := fake.NewSimpleClientset(cordoned, sts, svc, opPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 
 	// Seed the streak, then sweep past the 5m heal window.
@@ -222,11 +223,11 @@ func TestDragonflyOperatorHealSkipsUnreadyPods(t *testing.T) {
 	good := shOperatorPod()
 	cs := fake.NewSimpleClientset(sts, svc, pending, good)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 
 	// Seed the zero-endpoint streak past the 5m heal window.
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-6*time.Minute))
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("masterless streak must still FAIL")
@@ -276,11 +277,11 @@ func TestDragonflyOperatorHealDeletesOnePodPerSweep(t *testing.T) {
 	new1 := opPod("ccccc-new1", "newrs", base.Add(-30*time.Minute))
 	cs := fake.NewSimpleClientset(sts, svc, old1, old2, new1)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 
 	// Seed the zero-endpoint streak past the 5m heal window.
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-6*time.Minute))
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("masterless streak must still FAIL")
@@ -323,9 +324,9 @@ func TestCheckStatefulMasterlessNonDragonflyNoHeal(t *testing.T) {
 	opPod := shOperatorPod()
 	cs := fake.NewSimpleClientset(sts, svc, opPod)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("cache/redis-master/redis", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -351,9 +352,9 @@ func TestCheckStatefulMasterlessRecovers(t *testing.T) {
 		map[string]string{"app": "dragonfly", "role": "master"})
 	cs := fake.NewSimpleClientset(sts, svc)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
-	chk.stsZeroSince.
+	chk.FirstSeen().
 		Observe("db/dragonfly-master/dragonfly", base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -380,7 +381,7 @@ func TestCheckStatefulMasterlessRecovers(t *testing.T) {
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered master must pass: %+v", res)
 	}
-	if _, ok := chk.stsZeroSince.
+	if _, ok := chk.FirstSeen().
 		Seen("db/dragonfly-master/dragonfly", at); ok {
 		t.Fatal("recovered tuple must leave the first-seen ledger")
 	}
@@ -404,13 +405,13 @@ func TestCheckStatefulMasterlessNonCandidates(t *testing.T) {
 	roleOnly := shMasterSvc("db", "roleonly", map[string]string{"role": "master"})
 	p := probetest.NewDeps(fake.NewSimpleClientset(
 		sts, notReadySTS, headless, noRole, wrongSel, roleOnly), probetest.OpDyn())
-	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
+	chk := NewStatefulMasterlessCheck(p).(*probefw.ManagedCheck)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("non-candidates must pass, got %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&chk.stsZeroSince); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("non-candidates must not be tracked: %v", keys)
 	}
 }

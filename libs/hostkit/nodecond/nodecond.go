@@ -167,6 +167,12 @@ const (
 
 	// Phase 3 self-healing additions.
 	GPURowRemapPending = "GPURowRemapPending" // NVIDIA Xid 63 / ECC row-remap pending reboot/cordon (gpu-row-remap-pending latch)
+
+	// Wave 4-6 self-healing additions (promoted to HeartbeatSweptNames).
+	NetworkMountStale         = "NetworkMountStale"         // stale (ESTALE/ENOTCONN) network/FUSE mount (network-mount-stale latch)
+	KubeletCheckpointMismatch = "KubeletCheckpointMismatch" // kubelet cpu_manager_state/memory_manager_state mismatch (kubelet-checkpoint-mismatch latch)
+	CNIDataplaneConflict      = "CNIDataplaneConflict"      // orphan kube-proxy iptables/nftables/IPVS alongside Cilium KPR (cni-dataplane-conflict latch)
+	XFSFragmentationPressure  = "XFSFragmentationPressure"  // XFS mounts with insufficient contiguous free-space extents (xfs-fragmentation-pressure latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -235,8 +241,8 @@ const (
 // element ordering.
 var (
 	// HeartbeatSweptNames is every NodeCondition the nodereporter owns
-	// and re-stamps LastHeartbeatTime on each cycle while alive: all 90
-	// latch-backed conditions plus ReadonlyFilesystem (91 total; the NPD
+	// and re-stamps LastHeartbeatTime on each cycle while alive: all 95
+	// agent-managed/latch-backed conditions plus ReadonlyFilesystem (96 total; the NPD
 	// mount monitor rides the same heartbeat patch). InodePressure is in since
 	// inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 	// kubelet itself never emits a condition of this type, so a frozen
@@ -446,6 +452,10 @@ var condCatalog = []condSpec{
 	{name: CondLocalRemediation},
 	{name: SpotTerminationPending},
 	{name: GPURowRemapPending, heartbeatSwept: true, stormOrder: 84},
+	{name: NetworkMountStale, heartbeatSwept: true},
+	{name: KubeletCheckpointMismatch, heartbeatSwept: true},
+	{name: CNIDataplaneConflict, heartbeatSwept: true},
+	{name: XFSFragmentationPressure, heartbeatSwept: true},
 }
 
 func collectOrdered(specs []condSpec, orderFn func(condSpec) int) []string {

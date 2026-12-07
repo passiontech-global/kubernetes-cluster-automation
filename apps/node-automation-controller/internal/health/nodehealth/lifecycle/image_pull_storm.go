@@ -14,9 +14,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -24,36 +24,39 @@ import (
 
 // imagePullStormCheck is the image-pull-storm watchdog.
 type imagePullStormCheck struct {
-	*probefw.Deps
+	deps *probefw.Deps
 
-	recoveryEnabled bool
-
-	// seen tracks each container's first sweep inside a pull-failure
-	// waiting state — the >=10m persistence window; pruned when the
-	// container leaves the state so a resolved pull re-arms.
-	seen state.FirstSeenLedger
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
+	recoveryEnabled           bool
+	registryAuthFreezeEnabled bool
 
 	recoverySeen  state.FirstSeenLedger
 	recoveryHeals state.CooldownSet
 
-	rateLimitEmitted state.GaugeLedger[string]
-	rateLimitEvents  state.CooldownSet
+	rateLimitEmitted  state.GaugeLedger[string]
+	rateLimitEvents   state.CooldownSet
+	authFreezeEmitted state.GaugeLedger[string]
 }
 
 // NewImagePullStormCheck builds the image-pull-storm check.
 func NewImagePullStormCheck(d *probefw.Deps) probefw.Check {
-	return &imagePullStormCheck{
-		Deps:            d,
-		recoveryEnabled: envx.Gate("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", false),
+	c := &imagePullStormCheck{
+		deps:                      d,
+		recoveryEnabled:           envx.Gate("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", false),
+		registryAuthFreezeEnabled: envx.Gate(envRegistryAuthFreezeEnabled, true),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameImagePullStorm,
+		Gauge:           imagePullBackoffPodsGauge,
+		Delete:          imagePullBackoffPodsGauge.DeleteLabelValues,
+		FirstSeenMinAge: imagePullMinAge,
+		Run:             c.run,
+	})
 }
 
 const (
 	CheckNameImagePullStorm = "image-pull-storm"
+
+	envRegistryAuthFreezeEnabled = "NODE_AUTOMATION_REGISTRY_AUTH_FREEZE_ENABLED"
 
 	// image-pull-storm — image-pull-storm knobs.
 	imagePullMinAge = 10 * time.Minute
@@ -108,6 +111,11 @@ var (
 		Name: "node_automation_image_pull_ratelimit",
 		Help: "1 while a workload has pods waiting in ImagePullBackOff/ErrImagePull due to registry 429 rate-limiting.",
 	}, []string{"namespace", "workload"})
+
+	registryAuthFreezeGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_registry_auth_freeze",
+		Help: "1 while cluster-wide 401/403 registry-auth drain/bounce freeze is active for the registry (>=2 workloads across >=2 namespaces) — image-pull-storm.",
+	}, []string{"registry"})
 )
 
 func init() {
@@ -115,7 +123,8 @@ func init() {
 		imagePullBackoffPodsGauge,
 		registryPullOutageGauge,
 		imagePullRecoveryDeletesTotal,
-		imagePullRateLimitGauge)
+		imagePullRateLimitGauge,
+		registryAuthFreezeGauge)
 }
 
 // checkImagePullStorm scans all non-Succeeded pods for containers
@@ -125,12 +134,12 @@ func init() {
 // (workload_image_pull_backoff); >=2 namespaces or a
 // registry-outage message marker is a cluster pull outage
 // (cluster_registry_pull_outage → ClusterImagePullStorm alert).
-func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := p.Now()
+func (p *imagePullStormCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	log := sc.Log
+	now := sc.Now
 	p.recoveryHeals.PruneExpired(now, imagePullRecoveryCooldown)
 	p.rateLimitEvents.PruneExpired(now, 2*rateLimitEventCooldown)
-	pods, err := p.AllPods(ctx)
+	pods, err := p.deps.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
@@ -139,6 +148,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	}
 	var offenders []offender
 	var rateLimitPods []*corev1.Pod
+	var authPullHits []registryAuthPullHit
 	namespaces := map[string]bool{}
 	outage := false
 	live := map[string]bool{} // container keys still storming this sweep
@@ -149,7 +159,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		podRateLimited := false
-		checkState := func(cs corev1.ContainerStatus) {
+		checkState := func(cs corev1.ContainerStatus, image string) {
 			w := cs.State.Waiting
 			if w == nil || !pullWaitingReasons[w.Reason] {
 				return
@@ -157,6 +167,14 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 			if (w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull") &&
 				isRateLimitPullMessage(w.Message) {
 				podRateLimited = true
+			}
+			if p.registryAuthFreezeEnabled && isRegistryAuthFailureMessage(w.Message) {
+				if reg := kube.NormalizedRegistryHost(image); reg != "" {
+					authPullHits = append(authPullHits, registryAuthPullHit{
+						pod:      pod,
+						registry: reg,
+					})
+				}
 			}
 			// ContainerStateWaiting carries no timestamp in the
 			// Kubernetes API (the plan's waiting.startedAt does not
@@ -169,7 +187,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 			live[key] = true
 			// Quiet site: the first-seen window needs no "tracking"
 			// log line — Discard keeps the shared helper silent.
-			if !probefw.Persisted(&p.seen, key, now, imagePullMinAge,
+			if !probefw.Persisted(sc.Check.FirstSeen(), key, now, imagePullMinAge,
 				logr.Discard()) {
 				return
 			}
@@ -187,13 +205,13 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 		for _, s := range pod.Status.InitContainerStatuses {
-			checkState(s)
+			checkState(s, containerImageFromPodSpec(pod.Spec.InitContainers, s))
 		}
 		for _, s := range pod.Status.ContainerStatuses {
-			checkState(s)
+			checkState(s, containerImageFromPodSpec(pod.Spec.Containers, s))
 		}
 		for _, s := range pod.Status.EphemeralContainerStatuses {
-			checkState(s)
+			checkState(s, ephemeralContainerImageFromPodSpec(pod.Spec.EphemeralContainers, s))
 		}
 		if podRateLimited {
 			rateLimitPods = append(rateLimitPods, pod)
@@ -201,14 +219,14 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	}
 	// Resolved/removed containers re-arm — a later storm restarts
 	// the window instead of inheriting the stale stamp.
-	p.seen.Prune(func(k string) bool { return live[k] })
+	sc.Check.FirstSeen().Prune(func(k string) bool { return live[k] })
 
 	var rep probefw.SweepReport
 	for _, o := range offenders {
 		rep.Flag(imagePullBackoffPodsGauge, o.ns+"/"+o.name,
 			[]string{o.ns, o.name})
 	}
-	rep.Close(&p.emitted, imagePullBackoffPodsGauge.DeleteLabelValues)
+	rep.Close(sc.Check.Emitted(), imagePullBackoffPodsGauge.DeleteLabelValues)
 	if len(namespaces) >= 2 {
 		outage = true
 	}
@@ -217,6 +235,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		registryPullOutageGauge.Set(0)
 	}
+	p.reconcileRegistryAuthFreeze(ctx, log, authPullHits, now)
 	p.handleRegistryRateLimits(ctx, log, rateLimitPods, now)
 	if p.recoveryEnabled {
 		p.recoverTransientImagePullBackOff(ctx, log, pods, now)

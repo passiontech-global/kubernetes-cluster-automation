@@ -38,20 +38,52 @@ func (p *Probe) hygieneDeadTuple(ctx context.Context, pg, user, pass string,
 }
 
 // deadTupleVacuum runs VACUUM (ANALYZE) inside a single psql session
-// gated by the compact guard's advisory lock — a busy lock means a
-// compact session (which ends in VACUUM anyway) is running, so skip
-// instead of queueing. The RateTrySpend lands on the ATTEMPT like
-// the pgb-restart budget: a failing vacuum does not retry every
-// probe round.
+// gated by MaintMu and the compact guard's advisory lock — a busy lock
+// means a compact/maint session is running, so skip without burning the
+// 30m cooldown (H-13). On long-budget timeout, reaps orphaned nha_probe
+// backends so a timed-out VACUUM cannot hold lock 20260921 for 45m.
 func (p *Probe) deadTupleVacuum(ctx context.Context, pg, user, pass string,
 	note func(string)) bool {
-	if !p.d.GuardRateTrySpend(deadTupleVacuumFile, deadTupleVacuumBudget) {
+	if !p.d.State.RateOK(deadTupleVacuumFile, deadTupleVacuumBudget) {
 		note("dead-tuple-vacuum-cooldown (<30m)")
 		return false
 	}
 	script := kdeps.WrapAdvisoryLockScript(p.d.Cfg.AdvisoryLockID, "kh_locked",
 		fmt.Sprintf("VACUUM (ANALYZE) %s;\n", kdeps.SQLIdent(p.d.Cfg.Table)))
-	sout, err := p.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameProbe, script)
+
+	var (
+		t0      = p.d.Cfg.Clock.Now()
+		sout    string
+		err     error
+		skipped bool
+	)
+	p.d.WithMaintLock(func() {
+		if !p.d.State.RateOK(deadTupleVacuumFile, deadTupleVacuumBudget) {
+			skipped = true
+			note("dead-tuple-vacuum-cooldown (<30m)")
+			return
+		}
+		t0 = p.d.Cfg.Clock.Now()
+		sout, err = p.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameProbe, script)
+	})
+	if skipped {
+		return false
+	}
+	if err != nil && p.d.LongBudgetExceeded(t0, err) {
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), p.d.Cfg.CmdTimeout)
+		n, rerr := p.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameProbe)
+		rcancel()
+		if rerr != nil {
+			note(fmt.Sprintf("orphan-reap-fail: %v", rerr))
+		} else if n > 0 {
+			note(fmt.Sprintf("terminated %d orphaned probe vacuum backend(s) after exec timeout", n))
+			logger().Warn("kinedb: terminated orphaned probe vacuum backends after exec timeout",
+				"count", n)
+		}
+	}
+	if !strings.Contains(sout, kdeps.LockBusyMarker) {
+		p.d.GuardRateSpend(deadTupleVacuumFile)
+	}
 	switch {
 	case err != nil:
 		note(fmt.Sprintf("dead-tuple-vacuum-fail: %v", err))

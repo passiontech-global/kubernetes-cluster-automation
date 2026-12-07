@@ -16,6 +16,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // endpointAddrs rolls the Ready endpoints of every EndpointSlice
@@ -80,7 +81,7 @@ func memberDesyncFindings(svcs []corev1.Service,
 // "stall/ns/pod/uid/reason" (the uid makes a recreated pod a fresh
 // signature). A fetch error is inconclusive, not clean — a broken
 // pod-log path must not silently read as "no stall".
-func (p *scyllaHealthCheck) memberStallFindings(ctx context.Context,
+func (p *scyllaHealthCheck) memberStallFindings(ctx context.Context, d *probefw.Deps,
 	log logr.Logger, pods []corev1.Pod, pending map[string]scyllaFinding,
 	inconclusive map[string]bool) {
 	var troubled []*corev1.Pod
@@ -92,7 +93,7 @@ func (p *scyllaHealthCheck) memberStallFindings(ctx context.Context,
 	}
 	scans := kube.ScanPodLogs(ctx, troubled, scyllaStallLogWorkers,
 		func(ctx context.Context, pod *corev1.Pod) (string, error) {
-			return p.scyllaStallLogHit(ctx, pod)
+			return p.scyllaStallLogHit(ctx, d, pod)
 		})
 	for j, pod := range troubled {
 		s := scans[j]

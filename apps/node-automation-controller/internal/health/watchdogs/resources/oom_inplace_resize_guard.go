@@ -18,15 +18,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -73,38 +70,33 @@ type oomResizeCandidate struct {
 }
 
 type oomResizeGuardCheck struct {
-	*probefw.Deps
-
 	healEnabled bool
-
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
-	baselines     map[string]*probefw.ContainerTerminationBaseline
-	origLimits    map[string]resource.Quantity
+	baselines   map[string]*probefw.ContainerTerminationBaseline
+	origLimits  map[string]resource.Quantity
 }
 
 // NewOOMInplaceResizeGuardCheck constructs the oom-inplace-resize-guard check,
 // resolving NODE_AUTOMATION_OOM_INPLACE_RESIZE_HEAL_ENABLED once at startup.
 func NewOOMInplaceResizeGuardCheck(d *probefw.Deps) probefw.Check {
-	return &oomResizeGuardCheck{
-		Deps:        d,
+	c := &oomResizeGuardCheck{
 		healEnabled: envx.Gate("NODE_AUTOMATION_OOM_INPLACE_RESIZE_HEAL_ENABLED", false),
 		baselines:   map[string]*probefw.ContainerTerminationBaseline{},
 		origLimits:  map[string]resource.Quantity{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameOOMInplaceResizeGuard,
+		Gauge:         oomResizeBurstGauge,
+		WhyPrefix:     "oom restart burst: ",
+		JoinSep:       ", ",
+		EventCooldown: oomResizeEventCooldown,
+		Run:           c.run,
+	})
 }
 
-func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, oomResizeEventCooldown)
-
-	var rep probefw.SweepReport
-	pods, err := c.AllPods(ctx)
+func (c *oomResizeGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, oomResizeBurstGauge.DeleteLabelValues,
-			"oom restart burst: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 	liveBaselines := map[string]bool{}
 	var candidates []oomResizeCandidate
@@ -118,7 +110,7 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 			bKey := oomResizeBaselineKey(pod, cs.Name)
 			liveBaselines[bKey] = true
 
-			count := probefw.RecentContainerTerminations(c.baselines, pod, cs, bKey, now, probefw.TerminationWindowOpts{
+			count := probefw.RecentContainerTerminations(c.baselines, pod, cs, bKey, sc.Now, probefw.TerminationWindowOpts{
 				Window:        oomResizeWindow,
 				SkewTolerance: oomResizeMaxSkewTolerance,
 				Reason:        "OOMKilled",
@@ -128,11 +120,11 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 
 			tupleKey := pod.Namespace + "/" + pod.Name + "/" + cs.Name
-			rep.Emit(oomResizeBurstGauge, tupleKey,
+			sc.Emit(tupleKey,
 				[]string{pod.Namespace, pod.Name, cs.Name},
 				fmt.Sprintf("%s/%s[%s] (oom=%d/15m)", pod.Namespace, pod.Name, cs.Name, count))
 
-			c.emitOOMWarningEvent(ctx, log, pod, cs.Name, count, now)
+			c.emitOOMWarningEvent(ctx, sc, pod, cs.Name, count)
 			candidates = append(candidates, oomResizeCandidate{
 				pod:       pod,
 				container: cs.Name,
@@ -149,11 +141,10 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if len(candidates) > 0 {
-		c.applyResizeRelief(ctx, log, pods, candidates, now)
+		c.applyResizeRelief(ctx, sc, pods, candidates)
 	}
 
-	return rep.Result(&c.emitted, oomResizeBurstGauge.DeleteLabelValues,
-		"oom restart burst: ", ", ")
+	return sc.Finish()
 }
 
 func oomResizeBaselineKey(pod *corev1.Pod, container string) string {
@@ -162,16 +153,18 @@ func oomResizeBaselineKey(pod *corev1.Pod, container string) string {
 
 func (c *oomResizeGuardCheck) emitOOMWarningEvent(
 	ctx context.Context,
-	log logr.Logger,
+	sc *probefw.SweepContext,
 	pod *corev1.Pod,
 	container string,
 	oomCount int32,
-	now time.Time,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	cdKey := "oomresize." + pod.Namespace + "." + pod.Name + "." + container
 	note := fmt.Sprintf("Container %s in Pod %s/%s hit %d OOMKilled restarts inside %s",
 		container, pod.Namespace, pod.Name, oomCount, oomResizeWindow)
-	if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, oomResizeEventCooldown, now, k8sevents.WarningEvent{
+	if sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: pod.Namespace,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -180,11 +173,10 @@ func (c *oomResizeGuardCheck) emitOOMWarningEvent(
 			Name:       pod.Name,
 			UID:        pod.UID,
 		},
-		Reason:            oomResizeEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+		Reason: oomResizeEventReason,
+		Note:   note,
 	}) {
-		log.Info("EVENT: OOMResizeBurst",
+		sc.Log.Info("EVENT: OOMResizeBurst",
 			"pod", pod.Namespace+"/"+pod.Name, "container", container, "ooms", oomCount)
 	}
 }

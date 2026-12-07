@@ -77,6 +77,38 @@ func (d *Deps) AllServices(ctx context.Context) ([]corev1.Service, error) {
 	})
 }
 
+// AllEndpoints is the core/v1 Endpoints census memoized once per sweep.
+//
+//nolint:staticcheck // SA1019: shared sweep census for endpoints-hygiene check.
+func (d *Deps) AllEndpoints(ctx context.Context) ([]corev1.Endpoints, error) {
+	s := sweepSnap(ctx)
+	return s.endpoints.get(ctx, func(bool) ([]corev1.Endpoints, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			kube.Endpoints(d.CS, metav1.NamespaceAll))
+	})
+}
+
+// AllServiceCIDRs is the networking.k8s.io/v1 ServiceCIDR census memoized once per sweep.
+func (d *Deps) AllServiceCIDRs(ctx context.Context) ([]networkingv1.ServiceCIDR, error) {
+	s := sweepSnap(ctx)
+	return s.serviceCIDRs.get(ctx, func(bool) ([]networkingv1.ServiceCIDR, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]networkingv1.ServiceCIDR, string, error) {
+				page, err := d.CS.NetworkingV1().ServiceCIDRs().List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}
+
 // AllServiceAccounts is the ServiceAccount twin — shared across
 // imagepull-secret-auditor and sprawl's SA-token history GC so both
 // pay one cluster-wide list per sweep.
@@ -403,6 +435,21 @@ func (d *Deps) AllSecretMeta(ctx context.Context) ([]metav1.PartialObjectMetadat
 		defer cancel()
 		return k8smeta.ListPartialOrFallback(lctx, d.Meta, d.CS, nil,
 			corev1.SchemeGroupVersion.WithResource("secrets"),
+			metav1.NamespaceAll,
+			snapshotListOpts())
+	})
+}
+
+// AllConfigMapMeta returns metadata-only ConfigMap headers across all namespaces,
+// memoized once per sweep so checks that inspect ConfigMap existence share one
+// PartialObjectMetadata LIST without retaining ConfigMap Data payloads in RAM.
+func (d *Deps) AllConfigMapMeta(ctx context.Context) ([]metav1.PartialObjectMetadata, error) {
+	s := sweepSnap(ctx)
+	return s.configMapMeta.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return k8smeta.ListPartialOrFallback(lctx, d.Meta, d.CS, nil,
+			corev1.SchemeGroupVersion.WithResource("configmaps"),
 			metav1.NamespaceAll,
 			snapshotListOpts())
 	})

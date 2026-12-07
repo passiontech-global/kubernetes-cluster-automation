@@ -29,6 +29,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -149,6 +150,9 @@ func (c *rootCADriftGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 		}
 		if apierrors.IsForbidden(err) {
 			sc.Log.V(1).Info("kube-system/kube-root-ca.crt unreadable (403) — carrying held state", "error", err)
+			if fpInfraErr != nil {
+				return sc.CarryInfraFinish(fpCarryReason, fpInfraErr)
+			}
 			return sc.CarryFinish("kube-root-ca.crt unreadable (403)")
 		}
 		return sc.CarryInfraFinish("root-ca check error", fmt.Errorf("get %s/%s: %w", rootCAReferenceNS, rootCAConfigMapName, err))
@@ -178,6 +182,9 @@ func (c *rootCADriftGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			sc.Log.V(1).Info("cluster-wide kube-root-ca.crt list skipped (403)", "error", err)
+			if fpInfraErr != nil {
+				return sc.CarryInfraFinish(fpCarryReason, fpInfraErr)
+			}
 			return sc.CarryFinish("configmaps list forbidden (403)")
 		}
 		return sc.CarryInfraFinish("root-ca check error", fmt.Errorf("list %s configmaps: %w", rootCAConfigMapName, err))
@@ -265,7 +272,7 @@ func (c *rootCADriftGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 			note := fmt.Sprintf("Namespace %s has drifted %s ConfigMap compared to %s/%s: %s",
 				ns.Name, rootCAConfigMapName, rootCAReferenceNS, rootCAConfigMapName, detail)
 			sc.Events.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
-				Namespace: ns.Name,
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
@@ -285,7 +292,12 @@ func (c *rootCADriftGuardCheck) run(ctx context.Context, sc *probefw.SweepContex
 	if fpInfraErr != nil {
 		sc.Report.InfraErr(fpInfraErr)
 	}
-	return sc.Finish()
+	res := sc.Finish()
+	if fpBlocked && res.Pass && len(c.frontProxyEmitted.Last()) > 0 {
+		// Safety net if Finish() saw no root-ca findings while front-proxy held alerts exist.
+		res.Pass = false
+	}
+	return res
 }
 
 func (c *rootCADriftGuardCheck) checkFrontProxyCA(ctx context.Context, sc *probefw.SweepContext) (blocked bool, carryReason string, infraErr error) {
@@ -297,9 +309,12 @@ func (c *rootCADriftGuardCheck) checkFrontProxyCA(ctx context.Context, sc *probe
 			return false, "", nil
 		}
 		// Preserve previously emitted front-proxy metrics when ConfigMap GET fails.
-		for k, lv := range c.frontProxyEmitted.Last() {
+		last := c.frontProxyEmitted.Last()
+		for _, k := range slices.Sorted(maps.Keys(last)) {
+			lv := last[k]
 			frontProxyCADriftGauge.WithLabelValues(lv...).Set(1)
 			c.frontProxyEmitted.Emit(k, lv...)
+			sc.Report.Find("front-proxy CA: " + k)
 		}
 		c.frontProxyEmitted.Prune(frontProxyCADriftGauge.DeleteLabelValues)
 		if apierrors.IsForbidden(err) {
@@ -454,7 +469,9 @@ func (c *rootCADriftGuardCheck) healDriftedNamespaces(
 			})
 		}
 		if err != nil {
-			sc.Deps.IncError(ctx)
+			if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				sc.Deps.IncError(ctx)
+			}
 			sc.Log.Error(err, "kube-root-ca.crt self-heal failed", "namespace", cand.ns.Name, "reason", cand.reason)
 			continue
 		}

@@ -357,3 +357,13 @@ func TestEphemeralPortsAndUDPStaleShareSingleNetnsEntry(t *testing.T) {
 		t.Fatalf("unexpected UDPStale fallback dump calls udp=%d, want 0", udpFallbackCalls)
 	}
 }
+
+func TestUDPStaleListEndpointSliceViewsNilClient(t *testing.T) {
+	d, _ := rtDeps(t)
+	d.Cfg.Client = nil
+	d.Cfg.Census = nil
+	c := NewUDPStale(d)
+	if _, err := c.listEndpointSliceViews(context.Background()); err == nil {
+		t.Fatal("expected error from listEndpointSliceViews when Census unavailable and Client nil")
+	}
+}

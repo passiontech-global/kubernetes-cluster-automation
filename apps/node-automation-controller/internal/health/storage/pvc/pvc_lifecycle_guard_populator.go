@@ -154,7 +154,7 @@ func (c *pvcLifecycleGuardCheck) scanVolumePopulators(
 			[]string{pvc.Namespace, pvc.Name, pvcPopulatorMissingReason})
 		summaryRep.Find(fmt.Sprintf("pvc/%s (%s)", pvcKey, pvcPopulatorMissingReason))
 
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "populator/"+pvcKey,
+		probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "populator/"+pvcKey,
 			pvcExtEventCooldown, now, k8sevents.WarningEvent{
 				Namespace: pvc.Namespace,
 				Regarding: corev1.ObjectReference{
@@ -327,7 +327,7 @@ func (c *pvcLifecycleGuardCheck) flagCSIStorageCapacity(
 	capRep.Flag(csiStorageCapacityGauge, k, []string{csc.Namespace, csc.Name, reason})
 	summaryRep.Find(fmt.Sprintf("csistoragecapacity/%s/%s (%s)", csc.Namespace, csc.Name, reason))
 
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "csc/"+k,
+	probefw.EmitWarningDeduped(ctx, c.CS, log, c.eventCooldown, "csc/"+k,
 		pvcExtEventCooldown, now, k8sevents.WarningEvent{
 			Namespace: csc.Namespace,
 			Regarding: corev1.ObjectReference{

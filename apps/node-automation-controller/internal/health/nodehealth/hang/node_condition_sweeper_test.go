@@ -275,13 +275,13 @@ func TestNodeCondSweeperPatchInvalidatesNodesOnly(t *testing.T) {
 			return false, nil, nil
 		})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+	chk := NewNodeConditionSweeperCheck(p)
 	sweepCtx := probefw.WithSweepSnapshot(t.Context())
 	// Warm the snapshot: one pod census, one node census.
-	if _, err := chk.AllPods(sweepCtx); err != nil {
+	if _, err := p.AllPods(sweepCtx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := chk.AllNodes(sweepCtx); err != nil {
+	if _, err := p.AllNodes(sweepCtx); err != nil {
 		t.Fatal(err)
 	}
 	if podLists != 1 || nodeLists != 1 {
@@ -292,7 +292,7 @@ func TestNodeCondSweeperPatchInvalidatesNodesOnly(t *testing.T) {
 	}
 	// The patch landed; re-reading the pod census must hit the
 	// memoized snapshot — a sweep-wide wipe would re-LIST here.
-	if _, err := chk.AllPods(sweepCtx); err != nil {
+	if _, err := p.AllPods(sweepCtx); err != nil {
 		t.Fatal(err)
 	}
 	if podLists != 1 {
@@ -300,7 +300,7 @@ func TestNodeCondSweeperPatchInvalidatesNodesOnly(t *testing.T) {
 	}
 	// The next node census is the armed direct-CS re-read — it must
 	// carry the PATCHED node, not a lagging informer copy.
-	fresh, err := chk.AllNodes(sweepCtx)
+	fresh, err := p.AllNodes(sweepCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,7 +740,7 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset(n, ds)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
@@ -759,7 +759,7 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset(n, ds)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
@@ -778,7 +778,7 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 			return true, nil, apierrors.NewInternalError(errors.New("apiserver timeout"))
 		})
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
@@ -830,7 +830,7 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	now := base
 	p.Now = func() time.Time { return now }
-	sweeper := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+	sweeper := NewNodeConditionSweeperCheck(p)
 
 	// Sweep 1: records boot-1; fresh heartbeat KernelHungTasks and KernelDeadlock stay True.
 	if res := probetest.Drive(t, t.Context(), p, sweeper); !res.Pass {
@@ -927,7 +927,7 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-1 * time.Hour))
 		cs := fake.NewSimpleClientset(n)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		now := base
 		p.Now = func() time.Time { return now }
 		sweeper := chk
@@ -969,7 +969,7 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		})
 		cs := fake.NewSimpleClientset(n)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		now := base
 		p.Now = func() time.Time { return now }
 		sweeper := chk
@@ -996,7 +996,7 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-24 * time.Hour))
 		cs := fake.NewSimpleClientset(n)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		chk := NewNodeConditionSweeperCheck(p)
 		now := base
 		p.Now = func() time.Time { return now }
 		sweeper := chk
@@ -1044,7 +1044,7 @@ func TestNodeCondSweeperRetiresDeletedNodeCounters(t *testing.T) {
 	cs := fake.NewSimpleClientset(wGone, wKeep)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+	chk := NewNodeConditionSweeperCheck(p)
 
 	_ = probetest.Drive(t, t.Context(), p, chk)
 	if v := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-sweep-gone", nodecond.DiskSlowIO)); v != 1 {

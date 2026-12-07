@@ -30,7 +30,7 @@ func TestMaybeStripFinalizersFromPartialMetadata(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[fooGVR] = "FooList"
 	dyn := testutil.NewFakeDyn(kinds, foo)
-	p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
+	p := &namespaceTerminatingWedgedCheck{deps: probetest.NewDeps(fake.NewSimpleClientset(), dyn)}
 
 	pom := &metav1.PartialObjectMetadata{
 		TypeMeta: metav1.TypeMeta{
@@ -84,14 +84,15 @@ func TestMaybeStripFinalizersRaceResponsesKeepGrant(t *testing.T) {
 				func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, tc.err
 				})
-			p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
-			before := testutil.QueueErrorCount(t, p.Name)
+			d := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+			p := &namespaceTerminatingWedgedCheck{deps: d}
+			before := testutil.QueueErrorCount(t, d.Name)
 
 			stripped, attempted := p.maybeStripFinalizers(t.Context(), logr.Discard(), fooGVR, foo)
 			if stripped || !attempted {
 				t.Fatalf("race patch = (%v,%v), want (false,true)", stripped, attempted)
 			}
-			if got := testutil.QueueErrorCount(t, p.Name) - before; got != 0 {
+			if got := testutil.QueueErrorCount(t, d.Name) - before; got != 0 {
 				t.Fatalf("race response metered %v run errors, want 0", got)
 			}
 		})
@@ -106,7 +107,7 @@ func TestMaybeStripFinalizersNoCandidateNotAttempted(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[fooGVR] = "FooList"
 	dyn := testutil.NewFakeDyn(kinds, foo)
-	p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
+	p := &namespaceTerminatingWedgedCheck{deps: probetest.NewDeps(fake.NewSimpleClientset(), dyn)}
 
 	stripped, attempted := p.maybeStripFinalizers(t.Context(), logr.Discard(), fooGVR, foo)
 	if stripped || attempted {

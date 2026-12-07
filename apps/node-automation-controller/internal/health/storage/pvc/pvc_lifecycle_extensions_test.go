@@ -20,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -33,9 +34,9 @@ func TestPVCLifecycleDefaultStorageClassAnomalies(t *testing.T) {
 		scB := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "sc-b"}, Provisioner: "ceph.csi"}
 		cs := fake.NewSimpleClientset(scA, scB)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if !res.Pass {
 			t.Fatalf("passive default SC anomaly should not fail Pass, got %+v", res)
 		}
@@ -47,7 +48,7 @@ func TestPVCLifecycleDefaultStorageClassAnomalies(t *testing.T) {
 		scB.Annotations = map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}
 		_, _ = cs.StorageV1().StorageClasses().Update(t.Context(), scA, metav1.UpdateOptions{})
 		_, _ = cs.StorageV1().StorageClasses().Update(t.Context(), scB, metav1.UpdateOptions{})
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_storageclass_default_anomaly", map[string]string{"reason": "zero_defaults"}); ok {
 			t.Fatal("stale zero_defaults gauge not pruned")
 		}
@@ -57,7 +58,7 @@ func TestPVCLifecycleDefaultStorageClassAnomalies(t *testing.T) {
 
 		scB.Annotations = nil
 		_, _ = cs.StorageV1().StorageClasses().Update(t.Context(), scB, metav1.UpdateOptions{})
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_storageclass_default_anomaly", map[string]string{"reason": "multiple_defaults"}); ok {
 			t.Fatal("stale multiple_defaults gauge not pruned")
 		}
@@ -145,8 +146,8 @@ func TestPVCLifecycleRWORollingUpdateDeadlockAndOptInHeal(t *testing.T) {
 	cs := fake.NewSimpleClientset(scDefault, node, dep, rsOld, rsNew, pvc, oldPod, newPod, ev)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatalf("expected RWO deadlock failure, got %+v", res)
 	}
@@ -163,8 +164,8 @@ func TestPVCLifecycleRWORollingUpdateDeadlockAndOptInHeal(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", "true")
 	p2 := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p2, now)
-	chk2 := NewPVCLifecycleGuardCheck(p2).(*pvcLifecycleGuardCheck)
-	_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+	chk2 := NewPVCLifecycleGuardCheck(p2).(*probefw.ManagedCheck)
+	_ = probetest.Drive(t, t.Context(), chk2.Deps(), chk2)
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "stateful-api-old-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected old pod deleted under opt-in heal, got err=%v", err)
 	}
@@ -208,8 +209,8 @@ func TestPVCLifecycleCSINodeVolumePressureAndOptInTaint(t *testing.T) {
 	// Default (unset): taint enabled, adds PreferNoSchedule taint.
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	if res.Pass {
 		t.Fatalf("expected csinode volume pressure failure at 9/10 (90%%), got %+v", res)
 	}
@@ -229,8 +230,8 @@ func TestPVCLifecycleCSINodeVolumePressureAndOptInTaint(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", "false")
 	p2 := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p2, now)
-	chk2 := NewPVCLifecycleGuardCheck(p2).(*pvcLifecycleGuardCheck)
-	_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+	chk2 := NewPVCLifecycleGuardCheck(p2).(*probefw.ManagedCheck)
+	_ = probetest.Drive(t, t.Context(), chk2.Deps(), chk2)
 	gotNode, _ = cs.CoreV1().Nodes().Get(t.Context(), "worker-csi", metav1.GetOptions{})
 	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
 		t.Fatal("explicit NODE_AUTOMATION_CSINODE_TAINT_ENABLED=false must not taint node")
@@ -356,10 +357,10 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 	beforeErrs := probetest.CounterSnapshot(t, p.Name)
 
-	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "api-old-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected api-old-2 deleted after api-old-1 403 refunded grant and disruption slot, got err=%v", err)
@@ -373,7 +374,7 @@ func TestPVCRWOAndOrphanSTSListErrorRecordsInfraErr(t *testing.T) {
 		return true, nil, errors.New("pvc list timeout")
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+	chk := NewPVCLifecycleGuardCheck(p).(*probefw.ManagedCheck)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Infra == nil {
 		t.Fatal("expected non-403 PVC list error to record InfraErr on Result")
@@ -385,7 +386,7 @@ func TestPVCRWOAndOrphanSTSListErrorRecordsInfraErr(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, "", errors.New("forbidden"))
 	})
 	p403 := probetest.NewDeps(cs403, probetest.OpDyn())
-	chk403 := NewPVCLifecycleGuardCheck(p403).(*pvcLifecycleGuardCheck)
+	chk403 := NewPVCLifecycleGuardCheck(p403).(*probefw.ManagedCheck)
 	res403 := probetest.Drive(t, t.Context(), p403, chk403)
 	if res403.Infra != nil {
 		t.Fatalf("403 PVC list must not set InfraErr, got %v", res403.Infra)

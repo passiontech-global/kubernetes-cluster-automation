@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -94,16 +93,32 @@ type gitopsMassPruneGuardCheck struct {
 
 	prevInventory map[string]int
 	warmedUp      map[string]bool
-	emitted       state.GaugeLedger[string]
 	appSetEmitted state.GaugeLedger[string]
 	rsetEmitted   state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	suspendHealed state.CooldownSet
 }
 
 // NewGitOpsMassPruneGuardCheck builds the gitops-mass-prune-guard check.
 func NewGitOpsMassPruneGuardCheck(d *probefw.Deps) probefw.Check {
-	return &gitopsMassPruneGuardCheck{Deps: d}
+	c := &gitopsMassPruneGuardCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameGitOpsMassPruneGuard,
+		Gauge:         gitopsMassPruneAlertGauge,
+		WhyPrefix:     "gitops mass-prune detected: ",
+		EventCooldown: gitopsMassPruneEventCooldown,
+		Run:           c.run,
+	})
+}
+
+func newGitOpsMassPruneGuardCheckForTest(d *probefw.Deps) (*gitopsMassPruneGuardCheck, probefw.Check) {
+	c := &gitopsMassPruneGuardCheck{Deps: d}
+	return c, probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:          CheckNameGitOpsMassPruneGuard,
+		Gauge:         gitopsMassPruneAlertGauge,
+		WhyPrefix:     "gitops mass-prune detected: ",
+		EventCooldown: gitopsMassPruneEventCooldown,
+		Run:           c.run,
+	})
 }
 
 type gitopsPruneSource struct {
@@ -143,14 +158,12 @@ var gitopsPruneSources = []gitopsPruneSource{
 	},
 }
 
-func (c *gitopsMassPruneGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *gitopsMassPruneGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
 	if r := c.RequireDyn("gitops mass prune guard"); r != nil {
 		return *r
 	}
-	log := logf.FromContext(ctx)
-	now := c.Now()
+	now := sc.Now
 
-	c.eventCooldown.PruneExpired(now, gitopsMassPruneEventCooldown)
 	c.suspendHealed.PruneExpired(now, gitopsMassPruneSuspendCooldown)
 	if c.prevInventory == nil {
 		c.prevInventory = map[string]int{}
@@ -159,26 +172,25 @@ func (c *gitopsMassPruneGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.warmedUp = map[string]bool{}
 	}
 
-	var rep, appSetRep, rsetRep probefw.SweepReport
+	var appSetRep, rsetRep probefw.SweepReport
 	for _, src := range gitopsPruneSources {
-		c.scanSource(ctx, log, now, src, &rep)
+		c.scanSource(ctx, sc, src)
 	}
-	c.scanApplicationSets(ctx, log, now, &rep, &appSetRep)
-	c.scanResourceSets(ctx, log, now, &rep, &rsetRep)
+	c.scanApplicationSets(ctx, sc, &appSetRep)
+	c.scanResourceSets(ctx, sc, &rsetRep)
 
 	appSetRep.Close(&c.appSetEmitted, argoAppSetUnhealthyGauge.DeleteLabelValues)
 	rsetRep.Close(&c.rsetEmitted, resourceSetDropGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, gitopsMassPruneAlertGauge.DeleteLabelValues,
-		"gitops mass-prune detected: ", ", ")
+	return sc.Finish()
 }
 
 func (c *gitopsMassPruneGuardCheck) scanSource(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	src gitopsPruneSource,
-	rep *probefw.SweepReport,
 ) {
+	log := sc.Log
+	now := sc.Now
 	items, err := c.AllUnstructured(ctx, src.gvr)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -186,11 +198,11 @@ func (c *gitopsMassPruneGuardCheck) scanSource(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: gitops mass-prune list skipped (403)", "kind", src.kind, "error", err)
-		rep.CarryLedgerWhere(&c.emitted, src.kind+" list forbidden (403)", massPruneKindPred(src.kind))
+		sc.CarryLedgerWhere(src.kind+" list forbidden (403)", massPruneKindPred(src.kind))
 		return
 	case err != nil:
-		rep.CarryLedgerWhere(&c.emitted, src.kind+" list error", massPruneKindPred(src.kind))
-		rep.InfraErr(fmt.Errorf("list %s: %w", src.gvr.Resource, err))
+		sc.CarryLedgerWhere(src.kind+" list error", massPruneKindPred(src.kind))
+		sc.Report.InfraErr(fmt.Errorf("list %s: %w", src.gvr.Resource, err))
 		return
 	}
 
@@ -242,8 +254,8 @@ func (c *gitopsMassPruneGuardCheck) scanSource(
 		// Retain pre-drop prevInventory[key] while anomalous so
 		// GaugeLedger does not flicker clear on the next sweep.
 		detail := fmt.Sprintf("%s/%s/%s(prev=%d,curr=%d)", src.kind, ns, name, prev, curr)
-		rep.Emit(gitopsMassPruneAlertGauge, key, []string{src.kind, ns, name}, detail)
-		c.emitAnomalyEvent(ctx, log, now, src.kind, u, prev, curr)
+		sc.Emit(key, []string{src.kind, ns, name}, detail)
+		c.emitAnomalyEvent(ctx, sc, src.kind, u, prev, curr)
 	}
 
 	c.warmedUp[src.kind] = true
@@ -274,19 +286,19 @@ func massPruneKindPred(kind string) func(string, []string) bool {
 
 func (c *gitopsMassPruneGuardCheck) emitAnomalyEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	kind string,
 	u *unstructured.Unstructured,
 	prev, curr int,
 ) {
+	now := sc.Now
 	ns, name := u.GetNamespace(), u.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "event/"+kind+"/"+ns+"/"+name)
 	evNS := ns
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("mass-prune."+kind+"."+ns+"."+name, kind+"/"+ns+"/"+name, now),
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
@@ -383,11 +395,10 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 
 func (c *gitopsMassPruneGuardCheck) scanResourceSets(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	rsetRep *probefw.SweepReport,
 ) {
+	log := sc.Log
 	items, err := c.AllUnstructured(ctx, k8smeta.GVRFluxResourceSet)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -395,11 +406,11 @@ func (c *gitopsMassPruneGuardCheck) scanResourceSets(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: resourceset list skipped (403)", "error", err)
-		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list forbidden (403)", rep, nil)
+		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list forbidden (403)", &sc.Report, nil)
 		return
 	case err != nil:
-		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list error", rep, nil)
-		rep.InfraErr(fmt.Errorf("list resourcesets: %w", err))
+		rsetRep.CarryLedgerTo(&c.rsetEmitted, "resourceset list error", &sc.Report, nil)
+		sc.Report.InfraErr(fmt.Errorf("list resourcesets: %w", err))
 		return
 	}
 
@@ -445,8 +456,8 @@ func (c *gitopsMassPruneGuardCheck) scanResourceSets(
 		// Retain pre-drop baseline while anomalous so GaugeLedger stays asserted.
 		detail := fmt.Sprintf("ResourceSet/%s/%s(prev=%d,curr=%d)", ns, name, prev, curr)
 		rsetRep.Emit(resourceSetDropGauge, key, []string{ns, name}, detail)
-		rep.Find(detail)
-		c.emitResourceSetAnomalyEvent(ctx, log, now, u, prev, curr)
+		sc.Report.Find(detail)
+		c.emitResourceSetAnomalyEvent(ctx, sc, u, prev, curr)
 	}
 
 	c.warmedUp["ResourceSet"] = true
@@ -460,15 +471,15 @@ func (c *gitopsMassPruneGuardCheck) scanResourceSets(
 
 func (c *gitopsMassPruneGuardCheck) emitResourceSetAnomalyEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	u *unstructured.Unstructured,
 	prev, curr int,
 ) {
+	now := sc.Now
 	ns, name := u.GetNamespace(), u.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "event/ResourceSet/"+ns+"/"+name)
 	evNS := cmp.Or(ns, "default")
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("mass-prune.resourceset."+ns+"."+name, "ResourceSet/"+ns+"/"+name, now),
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{
@@ -514,11 +525,10 @@ func isRenderOrSourceErrToken(s string) bool {
 
 func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	rep *probefw.SweepReport,
+	sc *probefw.SweepContext,
 	appSetRep *probefw.SweepReport,
 ) {
+	log := sc.Log
 	appSets, err := c.AllUnstructured(ctx, argoApplicationSetGVR)
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -526,13 +536,13 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: applicationset list skipped (403)", "error", err)
-		rep.CarryLedgerWhere(&c.emitted, "ApplicationSet list forbidden (403)", massPruneKindPred("ApplicationSet"))
-		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list forbidden (403)", rep, nil)
+		sc.CarryLedgerWhere("ApplicationSet list forbidden (403)", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list forbidden (403)", &sc.Report, nil)
 		return
 	case err != nil:
-		rep.CarryLedgerWhere(&c.emitted, "ApplicationSet list error", massPruneKindPred("ApplicationSet"))
-		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list error", rep, nil)
-		rep.InfraErr(fmt.Errorf("list applicationsets: %w", err))
+		sc.CarryLedgerWhere("ApplicationSet list error", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list error", &sc.Report, nil)
+		sc.Report.InfraErr(fmt.Errorf("list applicationsets: %w", err))
 		return
 	}
 
@@ -563,11 +573,11 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		appsKnown = true
 	case apierrors.IsForbidden(appsErr):
 		log.V(1).Info("WARN: applicationset child application count skipped (403)", "error", appsErr)
-		rep.CarryLedgerWhere(&c.emitted, "Application list forbidden (403)", massPruneKindPred("ApplicationSet"))
+		sc.CarryLedgerWhere("Application list forbidden (403)", massPruneKindPred("ApplicationSet"))
 	default:
 		log.V(1).Info("WARN: applicationset child application count skipped", "error", appsErr)
-		rep.InfraErr(fmt.Errorf("list applications for applicationsets: %w", appsErr))
-		rep.CarryLedgerWhere(&c.emitted, "Application list error", massPruneKindPred("ApplicationSet"))
+		sc.Report.InfraErr(fmt.Errorf("list applications for applicationsets: %w", appsErr))
+		sc.CarryLedgerWhere("Application list error", massPruneKindPred("ApplicationSet"))
 	}
 
 	seenKeys := make(map[string]bool, len(appSets))
@@ -584,8 +594,8 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		if cond, ok := k8smeta.ConditionOf(as.Object, "ErrorOccurred"); ok && strings.EqualFold(cond.Status, "True") {
 			uk := nsName + "/error_occurred"
 			appSetRep.Flag(argoAppSetUnhealthyGauge, uk, []string{ns, name, "error_occurred"})
-			rep.Find("ApplicationSet/" + nsName + "(error_occurred)")
-			c.emitAppSetEvent(ctx, log, now, as, "error_occurred",
+			sc.Report.Find("ApplicationSet/" + nsName + "(error_occurred)")
+			c.emitAppSetEvent(ctx, sc, as, "error_occurred",
 				fmt.Sprintf("ArgoCD ApplicationSet %s reports ErrorOccurred=True: %s", nsName, cond.Message))
 		}
 
@@ -594,8 +604,8 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 			if !hasPreserve || !preserve {
 				uk := nsName + "/missing_preserve_resources_on_deletion"
 				appSetRep.Flag(argoAppSetUnhealthyGauge, uk, []string{ns, name, "missing_preserve_resources_on_deletion"})
-				rep.Find("ApplicationSet/" + nsName + "(missing_preserve_resources_on_deletion)")
-				c.emitAppSetEvent(ctx, log, now, as, "missing_preserve_resources_on_deletion",
+				sc.Report.Find("ApplicationSet/" + nsName + "(missing_preserve_resources_on_deletion)")
+				c.emitAppSetEvent(ctx, sc, as, "missing_preserve_resources_on_deletion",
 					fmt.Sprintf("ArgoCD ApplicationSet %s has automated prune enabled without spec.syncPolicy.preserveResourcesOnDeletion=true", nsName))
 			}
 		}
@@ -620,8 +630,8 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		errOccurred := hasAppSetErrorOccurred(as)
 		if dropped && (!expected || errOccurred) {
 			detail := fmt.Sprintf("ApplicationSet/%s(prev=%d,curr=%d)", nsName, prev, curr)
-			rep.Emit(gitopsMassPruneAlertGauge, key, []string{"ApplicationSet", ns, name}, detail)
-			c.emitAnomalyEvent(ctx, log, now, "ApplicationSet", as, prev, curr)
+			sc.Emit(key, []string{"ApplicationSet", ns, name}, detail)
+			c.emitAnomalyEvent(ctx, sc, "ApplicationSet", as, prev, curr)
 		} else {
 			c.prevInventory[key] = curr
 		}
@@ -652,18 +662,18 @@ func hasAppSetErrorOccurred(as *unstructured.Unstructured) bool {
 
 func (c *gitopsMassPruneGuardCheck) emitAppSetEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	as *unstructured.Unstructured,
 	reason, note string,
 ) {
+	now := sc.Now
 	ns, name := as.GetNamespace(), as.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "appset/"+reason+"/"+ns+"/"+name)
 	evNS := ns
 	if evNS == "" {
 		evNS = "default"
 	}
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, ck, gitopsMassPruneEventCooldown, now, k8sevents.WarningEvent{
+	sc.Events.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("appset."+reason+"."+ns+"."+name, ns+"/"+name, now),
 		Namespace: evNS,
 		Regarding: corev1.ObjectReference{

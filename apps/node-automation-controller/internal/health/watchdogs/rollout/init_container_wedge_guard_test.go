@@ -62,9 +62,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -81,7 +80,7 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 
 		// Repeat within cooldown: no duplicate event.
 		probetest.FreezeNow(p, base.Add(10*time.Minute))
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		evs2, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs2.Items) != 1 {
 			t.Fatalf("expected cooldown dedup, got %d events", len(evs2.Items))
@@ -107,9 +106,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(stuck, optedOut)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected slow-init to fail check")
 		}
@@ -154,9 +152,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(fresh, zeroTS, zeroRunning)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("fresh/zero-timestamp pods falsely flagged: %+v", res)
 		}
@@ -200,9 +197,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(nativeHealthy, nativeStarting)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("K8s 1.29+ native sidecar falsely flagged: %+v", res)
 		}
@@ -228,9 +224,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected check to fail with custom 10m minAge")
 		}
@@ -280,9 +275,8 @@ func TestInitContainerWedgeGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(justScheduled, multiInit)
 		p := initWedgeProber(cs)
 		probetest.FreezeNow(p, base)
-		chk := NewInitContainerWedgeGuardCheck(p).(*initWedgeGuardCheck)
-
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		chk := NewInitContainerWedgeGuardCheck(p)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("freshly scheduled / sequential second initContainer falsely flagged: %+v", res)
 		}

@@ -43,6 +43,22 @@ type esoStoreInfo struct {
 	uid               types.UID
 	statusRateLimited bool
 	statusReason      string
+	isOnePassword     bool
+	expiredToken      bool
+}
+
+func storeIsOnePassword(u *unstructured.Unstructured) bool {
+	prov, ok := k8smeta.NestedMap(u.Object, "spec", "provider")
+	if !ok {
+		return false
+	}
+	if _, ok := prov["onepassword"]; ok {
+		return true
+	}
+	if _, ok := prov["onepasswordSDK"]; ok {
+		return true
+	}
+	return false
 }
 
 func (s esoStoreInfo) labelStore() string {

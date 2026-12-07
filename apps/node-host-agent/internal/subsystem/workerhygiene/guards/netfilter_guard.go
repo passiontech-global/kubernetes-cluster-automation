@@ -389,7 +389,7 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	holdEmergency := func() bool {
 		if !healHoldChecked {
 			healHoldChecked = true
-			healHeld = c.d.HoldEmergencyHeal(ctx)
+			healHeld = c.d.CycleHoldEmergencyHeal(ctx, e)
 		}
 		return healHeld
 	}

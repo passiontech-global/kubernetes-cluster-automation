@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"syscall"
@@ -25,6 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -314,6 +317,36 @@ func TestCiliumEnvoyXDSKillSkipsReadyProbe(t *testing.T) {
 	}
 }
 
+func TestCiliumEnvoyXDSCooldownDoesNotSkipReadyProbe(t *testing.T) {
+	d, f := cDeps(t)
+	f.MkLiveTask(t, wdepstest.UIDF, "cilium-envoy", 555)
+	// Spend the envoy restart cooldown so the xDS kill is skipped (killed=false).
+	d.State.RateSpend("last-cilium-envoy-restart")
+
+	var pushes int
+	d.Cfg.Seams.Probe.HTTPGetBody = func(_ context.Context, _ string, _ time.Duration) ([]byte, error) {
+		pushes++
+		return []byte(fmt.Sprintf("cluster_manager.cds.update_rejected: %d\n", pushes*5)), nil
+	}
+	readyCalls := 0
+	d.Cfg.Seams.Probe.ProbeHTTPStatus = func(_ context.Context, _ string, _ string, _ time.Duration) (int, error) {
+		readyCalls++
+		return http.StatusServiceUnavailable, nil
+	}
+
+	c := &CiliumEnvoyCheck{d: d}
+	env := &wdeps.CycleEnv{WorkerActive: true}
+	c.Run(context.Background(), env) // baseline + ready fail 1
+	c.Run(context.Background(), env) // delta 1 (xdsFails=1) + ready fail 2 -> enters down latch
+	c.Run(context.Background(), env) // delta 2 (xdsFails=2 -> cooldown skips kill) -> MUST still probe /ready!
+	if readyCalls != 3 {
+		t.Fatalf("ready probe skipped when xDS kill hit cooldown: readyCalls=%d want 3", readyCalls)
+	}
+	if !d.State.Exists(latchdefs.LatchCiliumEnvoyDown) {
+		t.Fatal("expected LatchCiliumEnvoyDown when /ready=503 and xDS kill was skipped")
+	}
+}
+
 // TestCiliumUnhealthySubsystems — the healthz walk behind the
 // envoy-xds-lrp check: nested subsystem maps resolve to dotted
 // paths, Ok/Disabled are healthy, invalid JSON is inconclusive.
@@ -466,5 +499,32 @@ func TestEvalEnvoyXDSPagesInconclusive(t *testing.T) {
 	}
 	if _, incon := c.evalEnvoyXDS(context.Background()); !incon {
 		t.Fatal("unreadable stats page must read inconclusive")
+	}
+}
+
+func TestCiliumLRPServiceReadyEndpointsUsesClusterCensus(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sl := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "kube-dns-abc",
+			Labels:    map[string]string{endpointSliceServiceLabel: "kube-dns"},
+		},
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.244.1.2"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+			{Addresses: []string{"10.244.1.3"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}},
+			{Addresses: []string{"10.244.1.4"}},
+		},
+	}
+	d, f := cDeps(t, sl)
+	census := kubeutil.NewClusterCensus(f.CS, nil)
+	census.Start(ctx)
+	d.Cfg.Census = census
+	d.Cfg.Client = nil // prove serviceReadyEndpoints uses Census without hitting Client
+	c := &CiliumLRPCheck{d: d}
+	ready, ok := c.serviceReadyEndpoints(ctx, "kube-system", "kube-dns")
+	if !ok || ready != 2 {
+		t.Fatalf("serviceReadyEndpoints=(%d, %v) want (2, true) via ClusterCensus", ready, ok)
 	}
 }

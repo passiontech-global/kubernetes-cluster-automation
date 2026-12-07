@@ -241,13 +241,13 @@ func TestCheckOperatorWorkqueuesStaleLeaseQuiet(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("stale lease must pass quietly, got %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 0 {
 		t.Fatalf("stale-lease operator must not be tracked: %v", keys)
 	}
 }
@@ -275,7 +275,7 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 	before := shOpHealsCount(t, "scylla-operator", kcmReasonStaleGen)
 
@@ -283,7 +283,7 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 1 {
+	if keys := probetest.LedgerKeys(chk.FirstSeen()); len(keys) != 1 {
 		t.Fatalf("signature not tracked: %v", keys)
 	}
 	if v, ok := shOpFrozenGauge(t, "scylla-operator", kcmReasonStaleGen); ok && v != 0 {
@@ -343,10 +343,10 @@ func TestCheckOperatorWorkqueuesHealCooldown(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
 	// Seed first-seen long ago so the signature is already frozen.
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -410,9 +410,9 @@ func TestCheckOperatorWorkqueuesPersistedCooldown(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -448,9 +448,9 @@ func TestCheckOperatorWorkqueuesMaintenanceDefers(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -478,15 +478,15 @@ func TestCheckOperatorWorkqueuesSuspendedFluxIgnored(t *testing.T) {
 		"apps", "hr", 5, 3)
 	_ = unstructured.SetNestedField(suspended.Object, true, "spec", "suspend")
 	p := probetest.NewDeps(cs, probetest.OpDyn(suspended))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("helm-controller/helmreleases/apps/hr/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("suspended HelmRelease must not freeze the check: %+v", res)
 	}
-	if _, ok := chk.opFirstSeen.
+	if _, ok := chk.FirstSeen().
 		Seen("helm-controller/helmreleases/apps/hr", base); ok {
 		t.Fatal("suspended-object tracking must be pruned")
 	}
@@ -514,9 +514,9 @@ func TestCheckOperatorWorkqueuesSelectorFallback(t *testing.T) {
 	stuck := probetest.UnstructuredObj("dragonflydb.io/v1alpha1", "Dragonfly",
 		"db", "cache", 9, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("dragonfly-operator/dragonflies/db/cache/"+opReasonNoPhase, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -557,9 +557,9 @@ func TestCheckOperatorWorkqueuesCertManagerPodNS(t *testing.T) {
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate",
 		"apps", "tls", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, base.Add(-time.Hour))
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -613,9 +613,9 @@ func TestCheckOperatorWorkqueuesDragonflyLeaseOptional(t *testing.T) {
 	stuck := probetest.UnstructuredObj("dragonflydb.io/v1alpha1", "Dragonfly",
 		"db", "cache", 9, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("dragonfly-operator/dragonflies/db/cache/"+opReasonNoPhase, base.Add(-time.Hour))
 
 	res := probetest.Drive(t, t.Context(), p, chk)
@@ -640,7 +640,7 @@ func TestOperatorLeaseCandidateFallback(t *testing.T) {
 		leaseNames: []string{"missing-first", "second-choice"},
 	}
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	lease, err := chk.operatorLease(t.Context(), op)
 	if err != nil {
 		t.Fatalf("operatorLease: %v", err)
@@ -667,9 +667,9 @@ func TestCheckOperatorWorkqueuesMedik8sTarget(t *testing.T) {
 	nhc := probetest.UnstructuredObj("remediation.medik8s.io/v1alpha1",
 		"NodeHealthCheck", "operators", "nhc", 3, 0)
 	p := probetest.NewDeps(cs, probetest.OpDyn(nhc))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("node-healthcheck-operator/nodehealthchecks/operators/nhc/"+opReasonNoStatus,
 			base.Add(-time.Hour))
 
@@ -704,9 +704,9 @@ func TestCheckOperatorWorkqueuesUnownedPodSpendsNoBudget(t *testing.T) {
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	p.Now = func() time.Time { return base }
-	chk.opFirstSeen.
+	chk.FirstSeen().
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
@@ -745,9 +745,9 @@ func TestCheckOperatorWorkqueues403ForbiddenRefundsBudgetAndSkipsIncError(t *tes
 		"scylla", "db", 5, 3)
 	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
 	p.Now = func() time.Time { return base }
-	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	chk := newOpWorkqueueTestHarness(p)
 	chk.Deps.Name = "test-op-wq-403-refund"
-	chk.opFirstSeen.Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
+	chk.FirstSeen().Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
 	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck signature must FAIL")

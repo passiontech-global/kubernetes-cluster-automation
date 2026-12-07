@@ -38,15 +38,26 @@ func (c *Collector) collectThinPool(ch chan<- prometheus.Metric) {
 	if age < 0 || age >= window {
 		return
 	}
+	seenLVM := make(map[string]bool, len(snap.LVMPools))
 	for _, p := range snap.LVMPools {
-		pool := p.VG + "/" + p.LV
-		ch <- prometheus.MustNewConstMetric(descThinPoolDataPercent,
+		pool := sanitizeMetricLabel(p.VG + "/" + p.LV)
+		if seenLVM[pool] {
+			continue
+		}
+		seenLVM[pool] = true
+		emitConstMetric(ch, descThinPoolDataPercent,
 			prometheus.GaugeValue, p.DataPercent, c.cfg.NodeName, pool)
-		ch <- prometheus.MustNewConstMetric(descThinPoolMetadataPercent,
+		emitConstMetric(ch, descThinPoolMetadataPercent,
 			prometheus.GaugeValue, p.MetadataPercent, c.cfg.NodeName, pool)
 	}
+	seenZFS := make(map[string]bool, len(snap.ZFSPools))
 	for _, p := range snap.ZFSPools {
-		ch <- prometheus.MustNewConstMetric(descZFSPoolCapacityPercent,
-			prometheus.GaugeValue, p.CapacityPercent, c.cfg.NodeName, p.Name)
+		name := sanitizeMetricLabel(p.Name)
+		if seenZFS[name] {
+			continue
+		}
+		seenZFS[name] = true
+		emitConstMetric(ch, descZFSPoolCapacityPercent,
+			prometheus.GaugeValue, p.CapacityPercent, c.cfg.NodeName, name)
 	}
 }

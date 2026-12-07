@@ -926,3 +926,100 @@ func TestBuildPGXConfigSpecialCredentialChars(t *testing.T) {
 		t.Fatalf("parsed Database = %q, want %q", pcfg.Database, cfg.Database)
 	}
 }
+
+func TestKineCNPGMaintM10M11Fixes(t *testing.T) {
+	const ns = "kmc-cicd"
+	const cluster = "cnpg-kine-cicd"
+	key := ns + "/" + cluster
+	testutil.CleanupMetric(t, kineCNPGCompactionRunsTotal, key, "ok")
+	testutil.CleanupMetric(t, kineCNPGReindexRunsTotal, key, "ok")
+
+	t.Run("M10 allows sub-second NODE_AUTOMATION_KINE_CNPG_CHUNK_PAUSE", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", "")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_CHUNK_PAUSE", "250ms")
+		d := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		if chk.chunkPause != 250*time.Millisecond {
+			t.Fatalf("chunkPause = %v, want 250ms", chk.chunkPause)
+		}
+	})
+
+	t.Run("M11 records 0-row history cleanup cooldown and re-arms on compactRev advance", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=off")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_RETAINED_MAX", "100000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_ROWS_MAX", "10000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_WATCH_TAIL", "10000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_CHUNK_REVS", "50000")
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_MAX_CHUNKS", "10")
+
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		chk.pauseSleepFn = func(context.Context, time.Duration) error { return nil }
+		now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(d, now)
+
+		sess := &fakeDBSession{
+			lockAcquire:  true,
+			chunkDeleted: 0,
+			statsQueue: []kineStats{
+				{head: 50000, compactRev: 45000, rows: 50000, minID: 10000},
+				{head: 50000, compactRev: 45000, rows: 50000, minID: 10000},
+			},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		// Sweep 1: walks [10000..45000], deletes 0 rows -> sets cooldown, skips VACUUM.
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 1 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 || len(sess.vacuumed) != 0 {
+			t.Fatalf("sweep 1 expected 1 chunk + 0 vacuum on 0-row pass, got chunks=%d vac=%d", len(sess.chunks), len(sess.vacuumed))
+		}
+
+		// Sweep 2 (+5m, same compactRev): cooled down -> 0 chunks!
+		probetest.FreezeNow(d, now.Add(5*time.Minute))
+		sess.statsIdx = 0
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 2 failed: %+v", res)
+		}
+		if len(sess.chunks) != 1 {
+			t.Fatalf("expected 0-row pass cooldown to skip sweep 2 rescan, got total chunks=%d", len(sess.chunks))
+		}
+
+		// Sweep 3 (compactRev advances): re-arms and scans new range.
+		probetest.FreezeNow(d, now.Add(10*time.Minute))
+		sess.statsQueue = []kineStats{
+			{head: 55000, compactRev: 50000, rows: 50000, minID: 10000},
+			{head: 55000, compactRev: 50000, rows: 50000, minID: 10000},
+		}
+		sess.statsIdx = 0
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("sweep 3 failed: %+v", res)
+		}
+		if len(sess.chunks) != 2 {
+			t.Fatalf("expected advanced compactRev to scan again, got total chunks=%d", len(sess.chunks))
+		}
+	})
+
+	t.Run("M11 skips reindex when remaining ctx deadline is below maintQueryTimeout", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KINE_CNPG_TARGETS", key+"?window=01:00-02:00")
+		d := probetest.NewDeps(fake.NewSimpleClientset(cnpgSecret(ns, cluster+"-app", "")), testutil.NewDynamicClient())
+		chk := NewKineCNPGMaintCheck(d).(*KineCNPGMaintCheck)
+		probetest.FreezeNow(d, time.Date(2026, 12, 4, 1, 15, 0, 0, time.UTC))
+
+		sess := &fakeDBSession{
+			lockAcquire: true,
+			statsQueue:  []kineStats{{head: 5000, compactRev: 4000, rows: 500, heapBytes: 50 << 20, indexBytes: 10 << 20}},
+		}
+		chk.opener = func(context.Context, dbConnConfig) (dbSession, error) { return sess, nil }
+
+		shortCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		if res := probetest.Drive(t, shortCtx, d, chk); !res.Pass || res.Infra != nil {
+			t.Fatalf("short-deadline sweep failed: %+v", res)
+		}
+		if len(sess.reindexed) != 0 {
+			t.Fatalf("reindex must skip when remaining deadline < maintQueryTimeout, got %v", sess.reindexed)
+		}
+	})
+}

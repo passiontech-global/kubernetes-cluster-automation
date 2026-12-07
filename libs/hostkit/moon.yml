@@ -20,16 +20,49 @@ fileGroups:
     - 'go.sum'
 
 tasks:
-  # releaseglob's TestGovulncheckMapping reads .github/workflows/ci.yml
-  # and runs `go list -deps ./cmd/...` in every app, and
-  # TestGolangciYMLMatchesArchLayers compares /arch-layers.yml against
-  # /.golangci.yml — declare those as test inputs so `moon ci` re-runs
-  # hostkit:test on workflow, arch-layers, linter, or app dep edits.
+  # Unit tests local to libs/hostkit (no cross-app inputs, so app edits
+  # never bust hostkit:test and cascade via `^:test` to every other app).
+  # Cross-app live-repo checks live in `test-repo-guards` below.
   test:
+    command: 'go'
+    args:
+      - 'test'
+      - '-race'
+      - '-skip'
+      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages)$'
+      - './...'
+    options:
+      mergeArgs: 'replace'
+      shell: false
     inputs:
+      - '/go.work'
+
+  # Cross-app repository contract guards (releaseglob's Dockerfile COPY
+  # check, cidetect live workspace graph check, and arch-layers ->
+  # .golangci.yml parity). Kept outside `^:test` so editing one app does
+  # not re-run every other app's test suite.
+  test-repo-guards:
+    command: 'go'
+    args:
+      - 'test'
+      - '-race'
+      - '-run'
+      - '^Test(AllAppDockerfilesHostkitCopies|LoadWorkspaceGraphAndResolveLiveRepo|RunModes|GolangciYMLMatchesArchLayers|ArchLayersMatricesCoverOnDiskPackages)$'
+      - './releaseglob/...'
+    toolchains: 'system'
+    options:
+      shell: false
+    env:
+      GOWORK: 'off'
+    inputs:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '/mise.toml'
       - '/arch-layers.yml'
       - '/.golangci.yml'
       - '/.github/workflows/ci.yml'
+      - '/apps/*/.ko.yaml'
       - '/apps/*/Dockerfile'
       - '/apps/*/go.mod'
       - '/apps/*/go.sum'

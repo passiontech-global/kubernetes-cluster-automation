@@ -15,10 +15,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -39,18 +41,21 @@ import (
 // transient first observation, because all three clocks only start
 // after the first sweep that sees the bad state.
 func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
-	storm bool, now time.Time) {
+	storm bool, esList *unstructured.UnstructuredList, rateLimitedStores map[string]bool, now time.Time) {
 	log := logf.FromContext(ctx)
 
-	// Trigger 1 — a ClusterSecretStore (cluster-scoped only; a
-	// namespaced SecretStore outage does not bounce the shared
-	// connect pod) down past the persistence window. The ledger
-	// cannot enumerate, so the check walks storeReady's CSS keys —
-	// down-since entries prune alongside storeReady, so every
-	// tracked-down store is still a known one.
+	// Trigger 1 — a 1Password ClusterSecretStore down past the persistence
+	// window (excluding stores currently under 429 rate-limit pressure so
+	// Connect bounces do not amplify upstream rate limits).
 	storeDown := false
 	for key := range n.storeReady {
 		if !strings.HasPrefix(key, "ClusterSecretStore/") {
+			continue
+		}
+		if info, ok := n.passStores[key]; !ok || !info.isOnePassword {
+			continue
+		}
+		if rateLimitedStores[key] {
 			continue
 		}
 		if downFor, ok := n.storeDownSince.Seen(key, now); ok &&
@@ -59,8 +64,36 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 			break
 		}
 	}
-	// Trigger 2 — the ES storm itself persisting past the window.
-	stormLong := storm && now.Sub(n.stormSince) >= esConnectHealMinAge
+	// Trigger 2 — the ES storm persisting past the window, scoped to storms
+	// involving at least one 1Password store and suppressed when any 1Password
+	// store (or the storm's failing 1Password stores) is under a 429 rate-limit.
+	onePassword429 := false
+	for sk := range rateLimitedStores {
+		if info, ok := n.passStores[sk]; ok && info.isOnePassword {
+			onePassword429 = true
+			break
+		}
+	}
+	stormOnePasswordFailing := false
+	if storm && !onePassword429 && esList != nil {
+		for i := range esList.Items {
+			es := &esList.Items[i]
+			c, _ := k8smeta.ConditionOf(es.Object, "Ready")
+			if c.Status != "False" {
+				continue
+			}
+			for _, sk := range esDistinctStoreKeys(es) {
+				if info, ok := n.passStores[sk]; ok && info.isOnePassword && !rateLimitedStores[sk] {
+					stormOnePasswordFailing = true
+					break
+				}
+			}
+			if stormOnePasswordFailing {
+				break
+			}
+		}
+	}
+	stormLong := storm && !onePassword429 && stormOnePasswordFailing && now.Sub(n.stormSince) >= esConnectHealMinAge
 
 	// Trigger 3 — a connect-sync container degraded past the same
 	// window. The census runs every sweep (it feeds the unhealthy

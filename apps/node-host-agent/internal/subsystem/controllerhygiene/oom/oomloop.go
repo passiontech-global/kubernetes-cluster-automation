@@ -266,7 +266,7 @@ func (c *LoopCheck) pruneKills(killsPath string, now int64) int {
 // same-named process outside k0scontroller.service (foreign
 // daemon, recycled pid) must never get its adj rewritten.
 func (c *LoopCheck) setAdj(comm string, adj int) {
-	pid := c.d.Proc.FindByCommInCgroup(comm, cdeps.K0sControllerCgroupSubstr)
+	pid := c.d.FindProcByCommInCgroup(comm, cdeps.K0sControllerCgroupSubstr)
 	if pid == 0 {
 		return
 	}

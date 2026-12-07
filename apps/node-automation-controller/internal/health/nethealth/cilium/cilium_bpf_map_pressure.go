@@ -334,7 +334,7 @@ func (c *ciliumBPFMapPressureCheck) maybeAuthorizeCTFlush(ctx context.Context, s
 		if sc.Deps.CS != nil {
 			if evErr := k8sevents.EmitNormalEvent(ctx, sc.Deps.CS, k8sevents.WarningEvent{
 				Name:      k8sevents.TruncatedEventName("cilium-ct-flush", n.Name, sc.Now),
-				Namespace: "kube-system",
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Node",
@@ -441,7 +441,7 @@ func checkCiliumServiceIDPressure(ctx context.Context, sc *probefw.SweepContext)
 
 	if sc.Events != nil && !sc.Events.Capped() {
 		sc.Events.Emit(ctx, "cilium.service-id."+severity, k8sevents.WarningEvent{
-			Namespace: "kube-system",
+			Namespace: metav1.NamespaceDefault,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",

@@ -33,10 +33,6 @@ import (
 type coreDNSUpstreamCheck struct {
 	*probefw.Deps
 
-	// emitted is the emitted-gauge ledger — a tuple that stops
-	// being reported gets DeleteLabelValues'd rather than leaking a
-	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted         state.GaugeLedger[string]
 	headlessEmitted state.GaugeLedger[string]
 	// seen is the PromQL-path first-seen ledger — an upstream
 	// failure signature must persist coreDNSUpstreamMinAge before
@@ -47,11 +43,16 @@ type coreDNSUpstreamCheck struct {
 	headlessEscCooldown   state.CooldownSet
 }
 
-// newCoreDNSUpstreamCheck builds the coredns-upstream check — its only state
-// is the emitted-gauge ledger; heal cooldowns ride the shared
-// Deps.Heals set via deletePodHeal.
+// NewCoreDNSUpstreamCheck builds the coredns-upstream check backed by
+// probefw.NewManagedCheck; heal cooldowns ride the shared Deps.Heals set.
 func NewCoreDNSUpstreamCheck(d *probefw.Deps) probefw.Check {
-	return &coreDNSUpstreamCheck{Deps: d}
+	c := &coreDNSUpstreamCheck{Deps: d}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameCoreDNSUpstream,
+		Gauge:     coreDNSUpstreamFailingGauge,
+		WhyPrefix: "coredns/node-local-dns upstream failures: ",
+		Run:       c.run,
+	})
 }
 
 const (
@@ -102,7 +103,8 @@ func init() {
 // state a restart clears. Both queries failing is inconclusive and
 // falls back to the pod-readiness signature (unready >10m with a
 // healthy sibling) rather than false-FAILing on a Prometheus outage.
-func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
+func (p *coreDNSUpstreamCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := p.Now()
 
@@ -126,11 +128,10 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if len(dnsByName) == 0 {
 		p.seen.Prune(func(string) bool { return false })
-		var rep, headlessRep probefw.SweepReport
-		p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+		var headlessRep probefw.SweepReport
+		p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &sc.Report)
 		headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
-		return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
-			"coredns/node-local-dns upstream failures: ", ", ")
+		return sc.Finish()
 	}
 
 	// sum by (namespace, pod) — NOT sum by (pod): bare pod names
@@ -156,11 +157,10 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 				Optional: true,
 			},
 		},
-		Limit: 1,
 	})
 	if sw.Skipped() {
 		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", sw.Err)
-		res := p.corednsReadinessFallback(ctx, log, now)
+		res := p.corednsReadinessFallback(ctx, log, now, sc)
 		if sw.CircuitOpen && sw.Err != nil && res.Infra == nil {
 			res.Infra = sw.Err
 		}
@@ -176,7 +176,7 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	}
 	if errH != nil && errS != nil {
 		log.Info("WARN: prometheus unreachable for both coredns queries — readiness fallback")
-		return p.corednsReadinessFallback(ctx, log, now)
+		return p.corednsReadinessFallback(ctx, log, now, sc)
 	}
 
 	flagged := map[string]string{} // "ns/name" -> reason detail
@@ -206,7 +206,6 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	var rep probefw.SweepReport
 	healed := false // one pod delete per cycle — see below
 	flaggedKeys := make([]string, 0, len(flagged))
 	for key := range flagged {
@@ -220,8 +219,8 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 		if pod == nil {
 			continue // census has no such pod — nothing to flag or heal
 		}
-		rep.Flag(coreDNSUpstreamFailingGauge, key, []string{ns, name})
-		rep.Find(key + "(" + flagged[key] + ")")
+		sc.Flag(key, ns, name)
+		sc.Report.Find(key + "(" + flagged[key] + ")")
 		// Observe the persistence window for EVERY flagged pod,
 		// before any heal gating. Go's && short-circuits: putting
 		// Persisted last meant a second flagged pod (healed==true)
@@ -273,18 +272,17 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 		// alone was backing. Find accompanies every Carry: a held
 		// series is still a live finding, and without it the check
 		// would report Pass while the gauge stays 1.
-		for k, lv := range p.emitted.Last() {
+		for k, lv := range sc.Last() {
 			if _, ok := flagged[k]; !ok {
-				rep.Carry(k, lv)
-				rep.Find(k)
+				sc.Report.Carry(k, lv)
+				sc.Report.Find(k)
 			}
 		}
 	}
 	var headlessRep probefw.SweepReport
-	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &sc.Report)
 	headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
-		"coredns/node-local-dns upstream failures: ", ", ")
+	return sc.Finish()
 }
 
 // hasHealthySibling reports whether another dns pod in the same
@@ -320,7 +318,7 @@ func hasHealthySibling(pod *corev1.Pod, siblings []*corev1.Pod,
 // isolated-failure shape detected from pod readiness — a dns pod
 // unready >=10m while a sibling stays Ready.
 func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
-	log logr.Logger, now time.Time) probefw.Result {
+	log logr.Logger, now time.Time, sc *probefw.SweepContext) probefw.Result {
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
@@ -353,7 +351,6 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 		}
 	}
 
-	var rep probefw.SweepReport
 	healed := false // same one-delete-per-cycle bound as the PromQL path
 	flaggedKeys := make([]string, 0, len(flagged))
 	for key := range flagged {
@@ -366,21 +363,19 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 		ns, name := parts[0], parts[1]
 		pod, err := p.Pod(ctx, ns, name)
 		if err != nil {
-			for k, lv := range p.emitted.Last() {
+			for k, lv := range sc.Last() {
 				if _, ok := flagged[k]; !ok {
-					rep.Carry(k, lv)
-					rep.Find(k)
+					sc.Report.Carry(k, lv)
+					sc.Report.Find(k)
 				}
 			}
-			rep.InfraErr(fmt.Errorf("lookup pod %s/%s: %w", ns, name, err))
-			return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
-				"coredns/node-local-dns unready pods (prometheus fallback): ", ", ")
+			sc.Report.InfraErr(fmt.Errorf("lookup pod %s/%s: %w", ns, name, err))
+			return sc.Finish()
 		}
 		if pod == nil {
 			continue
 		}
-		lv := []string{ns, name}
-		rep.Flag(coreDNSUpstreamFailingGauge, key, lv)
+		sc.Flag(key, ns, name)
 		if !healed && hasHealthySibling(pod, dnsByNS[ns], flagged) {
 			target := kube.PodControllerKey(pod)
 			// node-local-dns is a DaemonSet: every node's agent
@@ -399,24 +394,23 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 				healed = true
 			}
 		}
-		rep.Find(key + "(" + detail + ")")
+		sc.Report.Find(key + "(" + detail + ")")
 	}
 	// Prometheus was unreachable — the readiness scan can only
 	// re-flag the unready subset. Carry every held series it did
 	// not re-flag, or reconcile would read the outage as recovery
 	// and prune live alerts (same contract as the degraded-family
 	// carry above).
-	for k, lv := range p.emitted.Last() {
+	for k, lv := range sc.Last() {
 		if _, ok := flagged[k]; !ok {
-			rep.Carry(k, lv)
-			rep.Find(k)
+			sc.Report.Carry(k, lv)
+			sc.Report.Find(k)
 		}
 	}
 	var headlessRep probefw.SweepReport
-	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &rep)
+	p.auditHeadlessServiceFanout(ctx, log, now, &headlessRep, &sc.Report)
 	headlessRep.Close(&p.headlessEmitted, coreDNSHeadlessFanoutGauge.DeleteLabelValues)
-	return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
-		"coredns/node-local-dns unready pods (prometheus fallback): ", ", ")
+	return sc.Finish()
 }
 
 func (p *coreDNSUpstreamCheck) auditHeadlessServiceFanout(

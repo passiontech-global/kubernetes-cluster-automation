@@ -119,11 +119,19 @@ func TestPVCAutoExpandPromUnavailableNoOp(t *testing.T) {
 	pvcLowFreeSpaceGauge.Reset()
 	cs := fake.NewSimpleClientset(makeBoundPVC("apps", "data-0", "fast-csi", "10Gi", "10Gi", nil))
 	p := pvcAutoExpandProber(cs)
-	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+	p.Cfg.HTTPContent.URL = ""
+	chk := NewPVCAutoExpandCheck(p)
 
 	res := runAutoExpandSweep(chk, p)
 	if !res.Pass || res.Infra != nil {
-		t.Fatalf("prom unavailable must gracefully pass, got %+v", res)
+		t.Fatalf("unconfigured prom must gracefully pass, got %+v", res)
+	}
+
+	// Configured unreachable Prom endpoint must record InfraErr (M6).
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	resErr := runAutoExpandSweep(chk, p)
+	if resErr.Infra == nil {
+		t.Fatalf("unreachable prom must record InfraErr, got %+v", resErr)
 	}
 }
 
@@ -138,7 +146,7 @@ func TestPVCAutoExpandDetectionOnlyDefault(t *testing.T) {
 	p := pvcAutoExpandProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+	chk := NewPVCAutoExpandCheck(p)
 
 	// Sweep 1: arms first-seen ledger (under 10m window -> passes).
 	probetest.FreezeNow(p, base)
@@ -199,7 +207,17 @@ func TestPVCAutoExpandEnvAndAnnotationOptInOut(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -239,7 +257,17 @@ func TestPVCAutoExpandEnvAndAnnotationOptInOut(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -280,7 +308,17 @@ func TestPVCAutoExpandSafetyGuardsAndCaps(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -326,7 +364,17 @@ func TestPVCAutoExpandSafetyGuardsAndCaps(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -363,7 +411,7 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		chk := NewPVCAutoExpandCheck(p)
 
 		// Arm & first expansion at +11m (10Gi -> 12800Mi)
 		probetest.FreezeNow(p, base)
@@ -447,7 +495,17 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -482,7 +540,7 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		pHold := pvcAutoExpandProber(csHold)
 		pHold.Cfg.HTTPContent.URL = srvHold.URL
 		pHold.HTTPClient = srvHold.Client()
-		chkHold := NewPVCAutoExpandCheck(pHold).(*pvcAutoExpandCheck)
+		chkHold := NewPVCAutoExpandCheck(pHold)
 
 		probetest.FreezeNow(pHold, base)
 		_ = runAutoExpandSweep(chkHold, pHold)
@@ -523,7 +581,17 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -559,13 +627,13 @@ func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
 	p := pvcAutoExpandProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+	chk := NewPVCAutoExpandCheck(p)
 
-	// Empty carry on Prom failure -> Pass=true.
+	// Empty carry on Prom failure -> records InfraErr (not silent Pass=true).
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(p, base)
-	if res := runAutoExpandSweep(chk, p); !res.Pass || res.Infra != nil {
-		t.Fatalf("empty carry on Prom failure = %+v, want Pass=true Infra=nil", res)
+	if res := runAutoExpandSweep(chk, p); res.Infra == nil {
+		t.Fatalf("empty carry on Prom failure = %+v, want non-nil Infra", res)
 	}
 
 	// Seed active failure.
@@ -577,12 +645,12 @@ func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
 		t.Fatal("expected FAIL once low free space persisted")
 	}
 
-	// Prom unavailable while carrying held tuple -> stays FAIL and preserves gauge.
+	// Prom unavailable while carrying held tuple -> stays FAIL with InfraErr and preserves gauge.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(p, base.Add(16*time.Minute))
 	resCarry := runAutoExpandSweep(chk, p)
-	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
-		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra=nil", resCarry)
+	if resCarry.Pass || resCarry.Infra == nil || resCarry.Why == "" {
+		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra!=nil", resCarry)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_low_free_space",
 		map[string]string{"namespace": "apps", "pvc": "db-data"}); !ok || v != 1 {
@@ -612,7 +680,17 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		if res := runAutoExpandSweep(chk, p); !res.Pass {
@@ -665,7 +743,17 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -713,7 +801,17 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -760,7 +858,17 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -800,7 +908,17 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+		st := &pvcAutoExpandCheck{
+			Deps:          p,
+			healEnabled:   true,
+			expandHistory: map[string]*pvcExpandRecord{},
+		}
+		chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+			Name:      CheckNamePVCAutoExpand,
+			Gauge:     pvcLowFreeSpaceGauge,
+			WhyPrefix: "pvc low free space: ",
+			Run:       st.run,
+		})
 
 		probetest.FreezeNow(p, base)
 		_ = runAutoExpandSweep(chk, p)
@@ -818,11 +936,11 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		}
 
 		// M15: paused expandHistory must NOT be wiped when only one Prom query fails.
-		chk.expandHistory["apps/dry-flux-pvc"] = &pvcExpandRecord{windowStart: base.Add(-25 * time.Hour), count: 2, paused: true}
+		st.expandHistory["apps/dry-flux-pvc"] = &pvcExpandRecord{windowStart: base.Add(-25 * time.Hour), count: 2, paused: true}
 		p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 		probetest.FreezeNow(p, base.Add(20*time.Minute))
 		_ = runAutoExpandSweep(chk, p)
-		if chk.expandHistory["apps/dry-flux-pvc"] == nil {
+		if st.expandHistory["apps/dry-flux-pvc"] == nil {
 			t.Fatal("transient Prom error wiped expandHistory runaway pause state (M15)")
 		}
 	})
@@ -885,4 +1003,158 @@ func TestPVCAutoExpandPostgresWAL80PercentIncludingKMC(t *testing.T) {
 	if gotWallet.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
 		t.Fatalf("CNPG data PVC named wallet-1 must NOT be mistaken for pg_wal at 82%%, got %s", gotWallet.Spec.Resources.Requests.Storage().String())
 	}
+}
+
+func TestPVCAutoExpandPoolHeadroomCephOpenEBSAndUnrelatedSC(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+	base := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	makeSC := func(name, prov, poolParam string) *storagev1.StorageClass {
+		params := map[string]string{}
+		if poolParam != "" {
+			params["pool"] = poolParam
+		}
+		return &storagev1.StorageClass{
+			ObjectMeta:           metav1.ObjectMeta{Name: name},
+			Provisioner:          prov,
+			Parameters:           params,
+			AllowVolumeExpansion: ptr.To(true),
+		}
+	}
+
+	t.Run("Ceph named pool vetoed, healthy Ceph pool & EBS/Longhorn allowed, OpenEBS low pool vetoed", func(t *testing.T) {
+		pvcLowFreeSpaceGauge.Reset()
+		t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+
+		scCephLow := makeSC("ceph-rbd-low", "rook-ceph.rbd.csi.ceph.com", "replicapool")
+		scCephOK := makeSC("ceph-rbd-ok", "rook-ceph.rbd.csi.ceph.com", "ssdpool")
+		scOpenEBSLow := makeSC("openebs-low", "openebs.io/local", "openebs-fast")
+		scEBS := makeSC("ebs-gp3", "ebs.csi.aws.com", "")
+		scLonghorn := makeSC("longhorn", "driver.longhorn.io", "")
+
+		pvcCephLow := makeBoundPVC("apps", "ceph-low-pvc", "ceph-rbd-low", "10Gi", "10Gi", nil)
+		pvcCephOK := makeBoundPVC("apps", "ceph-ok-pvc", "ceph-rbd-ok", "10Gi", "10Gi", nil)
+		pvcOpenEBSLow := makeBoundPVC("apps", "openebs-low-pvc", "openebs-low", "10Gi", "10Gi", nil)
+		pvcEBS := makeBoundPVC("apps", "ebs-pvc", "ebs-gp3", "10Gi", "10Gi", nil)
+		pvcLH := makeBoundPVC("apps", "lh-pvc", "longhorn", "10Gi", "10Gi", nil)
+
+		cs := fake.NewSimpleClientset(scCephLow, scCephOK, scOpenEBSLow, scEBS, scLonghorn,
+			pvcCephLow, pvcCephOK, pvcOpenEBSLow, pvcEBS, pvcLH)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			q := r.FormValue("query")
+			switch {
+			case strings.Contains(q, "ceph_pool_metadata"):
+				// Joined Ceph query with name label matching StorageClass parameters.pool.
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"pool_id":"1","name":"replicapool"},"value":[1,"0.05"]},`+
+					`{"metric":{"pool_id":"2","name":"ssdpool"},"value":[1,"0.55"]}`+
+					`]}}`)
+			case strings.Contains(q, "ceph_pool_avail_bytes"):
+				// Raw Ceph query has numeric pool_id only (no name).
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"pool_id":"1"},"value":[1,"0.05"]},`+
+					`{"metric":{"pool_id":"2"},"value":[1,"0.55"]}`+
+					`]}}`)
+			case strings.Contains(q, "openebs_pool_free_size"):
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"pool":"openebs-fast"},"value":[1,"0.08"]}`+
+					`]}}`)
+			case strings.Contains(q, "kubelet_volume_stats_available_bytes") && !strings.Contains(q, "predict_linear"):
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"ceph-low-pvc"},"value":[1,"0.05"]},`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"ceph-ok-pvc"},"value":[1,"0.05"]},`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"openebs-low-pvc"},"value":[1,"0.05"]},`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"ebs-pvc"},"value":[1,"0.05"]},`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"lh-pvc"},"value":[1,"0.05"]}`+
+					`]}}`)
+			default:
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}
+		}))
+		defer srv.Close()
+
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		p.Policy = pol
+		chk := NewPVCAutoExpandCheck(p)
+
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+
+		assertSize := func(name string, wantExpanded bool) {
+			t.Helper()
+			got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), name, metav1.GetOptions{})
+			expanded := got.Spec.Resources.Requests.Storage().Value() > 10*pvcAutoExpandOneGiB
+			if expanded != wantExpanded {
+				t.Fatalf("PVC %s expanded=%v (size=%s), want %v", name, expanded, got.Spec.Resources.Requests.Storage().String(), wantExpanded)
+			}
+		}
+		assertSize("ceph-low-pvc", false)
+		assertSize("ceph-ok-pvc", true)
+		assertSize("openebs-low-pvc", false)
+		assertSize("ebs-pvc", true)
+		assertSize("lh-pvc", true)
+	})
+
+	t.Run("Ceph fails closed when pool_id->name metadata mapping is unavailable", func(t *testing.T) {
+		pvcLowFreeSpaceGauge.Reset()
+		t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+
+		scCeph := makeSC("ceph-rbd", "rook-ceph.rbd.csi.ceph.com", "replicapool")
+		scEBS := makeSC("ebs-gp3", "ebs.csi.aws.com", "")
+		pvcCeph := makeBoundPVC("apps", "ceph-pvc", "ceph-rbd", "10Gi", "10Gi", nil)
+		pvcEBS := makeBoundPVC("apps", "ebs-pvc", "ebs-gp3", "10Gi", "10Gi", nil)
+		cs := fake.NewSimpleClientset(scCeph, scEBS, pvcCeph, pvcEBS)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			q := r.FormValue("query")
+			switch {
+			case strings.Contains(q, "ceph_pool_metadata"):
+				// Metadata join returned nothing (ceph_pool_metadata absent).
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			case strings.Contains(q, "ceph_pool_avail_bytes"):
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"pool_id":"1"},"value":[1,"0.05"]}`+
+					`]}}`)
+			case strings.Contains(q, "kubelet_volume_stats_available_bytes") && !strings.Contains(q, "predict_linear"):
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"ceph-pvc"},"value":[1,"0.05"]},`+
+					`{"metric":{"namespace":"apps","persistentvolumeclaim":"ebs-pvc"},"value":[1,"0.05"]}`+
+					`]}}`)
+			default:
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}
+		}))
+		defer srv.Close()
+
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(10, time.Hour)
+		p.Policy = pol
+		chk := NewPVCAutoExpandCheck(p)
+
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+
+		gotCeph, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "ceph-pvc", metav1.GetOptions{})
+		if gotCeph.Spec.Resources.Requests.Storage().Value() != 10*pvcAutoExpandOneGiB {
+			t.Fatalf("Ceph PVC must fail closed when pool_id->name mapping unavailable, got %s", gotCeph.Spec.Resources.Requests.Storage().String())
+		}
+		gotEBS, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "ebs-pvc", metav1.GetOptions{})
+		if gotEBS.Spec.Resources.Requests.Storage().Value() <= 10*pvcAutoExpandOneGiB {
+			t.Fatalf("EBS PVC must NOT be vetoed by unmapped Ceph pool, got %s", gotEBS.Spec.Resources.Requests.Storage().String())
+		}
+	})
 }

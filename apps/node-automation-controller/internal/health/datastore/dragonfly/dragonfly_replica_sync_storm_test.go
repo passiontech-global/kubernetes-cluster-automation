@@ -20,6 +20,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // Restart resume: a replica still carrying the persisted first-seen
@@ -89,7 +90,7 @@ func TestDragonflySyncStormRestartsReplicaNotMaster(t *testing.T) {
 	master := dragonflyMemberPod("dragonfly", "dragonfly-master-0", "master")
 	cs := fake.NewSimpleClientset(replica, master)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
+	chk := NewDragonflyReplicaSyncStormCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
@@ -136,7 +137,7 @@ func TestDragonflySyncStormSkipsDownscaledCluster(t *testing.T) {
 	replica := dragonflyMemberPod("dragonfly", "dragonfly-0", "replica")
 	cs := fake.NewSimpleClientset(replica)
 	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
-	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
+	chk := NewDragonflyReplicaSyncStormCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
@@ -168,7 +169,7 @@ func TestDragonflyLinkDownAloneDoesNotRestart(t *testing.T) {
 	replica := dragonflyMemberPod("dragonfly", "dragonfly-replica-9", "replica")
 	cs := fake.NewSimpleClientset(replica)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
+	chk := NewDragonflyReplicaSyncStormCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
@@ -273,8 +274,8 @@ func TestDragonflySyncStormPromOutageCleansLedgers(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
-	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+	chk := NewDragonflyReplicaSyncStormCheck(p)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("first sweep must flag the storm replica")
 	}
 	if m := probetest.FindMetric(t, "node_automation_dragonfly_replica_sync_storm",
@@ -287,7 +288,7 @@ func TestDragonflySyncStormPromOutageCleansLedgers(t *testing.T) {
 	// the first-seen window must survive so the alert doesn't flap
 	// off and re-arm on the next successful sweep.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1"
-	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Infra == nil {
 		t.Fatalf("a dead Prometheus must report Infra: %+v", res)
 	}
@@ -298,7 +299,7 @@ func TestDragonflySyncStormPromOutageCleansLedgers(t *testing.T) {
 		map[string]string{"namespace": "dragonfly", "pod": "dragonfly-replica-1"}); m == nil {
 		t.Fatal("firing storm series must carry through the outage, not delete")
 	}
-	if keys := probetest.LedgerKeys(&chk.seen); len(keys) == 0 {
+	if keys := probetest.LedgerKeys(chk.(*probefw.ManagedCheck).FirstSeen()); len(keys) == 0 {
 		t.Fatal("seen ledger must keep its windows across the outage")
 	}
 }

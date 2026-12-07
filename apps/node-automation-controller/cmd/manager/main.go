@@ -201,6 +201,20 @@ func run(sigCtx context.Context, args []string) error {
 		return err
 	}
 
+	apiPressure := kube.NewAPIPressureTracker(kube.APIPressureConfig{
+		Enabled: envx.Gate("NODE_AUTOMATION_API_SELF_THROTTLE_ENABLED", true),
+	})
+	kube.SetDefaultAPIPressureTracker(apiPressure)
+	if apiPressure.Enabled() {
+		prevWrap := cfg.WrapTransport
+		cfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+			if prevWrap != nil {
+				rt = prevWrap(rt)
+			}
+			return apiPressure.WrapTransport(rt)
+		}
+	}
+
 	// The endpoint-guard warning filter is installed BEFORE anything
 	// is built from this config — ctrl.NewManager first, then the
 	// clients: the manager derives its own cached client and REST

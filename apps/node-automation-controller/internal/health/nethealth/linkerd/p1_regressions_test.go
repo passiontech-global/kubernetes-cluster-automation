@@ -31,7 +31,7 @@ func TestPatchTemplatePortsHonorsFluxPatchGate(t *testing.T) {
 		return false, nil, nil
 	})
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+	chk := &linkerdProtocolDetectionStallCheck{Deps: p}
 
 	key := "linkerd-opaque/deployment/apps/web"
 	// Trip FluxPatchGate for this Flux-owned Deployment (threshold hits on repeated reverts).

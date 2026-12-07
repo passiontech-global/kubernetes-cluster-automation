@@ -145,7 +145,7 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		images = append(images, img)
 	}
 	slices.Sort(images)
-	if c.d.HoldLocalAction(ctx) {
+	if c.d.CycleHoldLocalAction(ctx, e) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: overlayfs-stale-mount image(s) %s - cluster maintenance hold, skip",
 			strings.Join(images, " ")))

@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -71,18 +70,20 @@ func init() {
 
 func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	flapConflictRep *probefw.SweepReport,
-	summaryRep *probefw.SweepReport,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
+	summaryRep := &sc.Report
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerQuotaPostureGuard)
 	c.vpaDisableCooldown.PruneExpired(now, autoscalerVPAOffCooldown)
-	if c.Dyn == nil {
+	if deps.Dyn == nil {
 		return
 	}
 
-	events, err := c.AllEvents(ctx)
+	events, err := deps.AllEvents(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("WARN: events list forbidden (VPA flapping conflict correlation)", "error", err)
@@ -94,7 +95,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		return
 	}
 
-	hpas, err := c.AllHPAs(ctx)
+	hpas, err := deps.AllHPAs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("WARN: HPAs list forbidden (VPA flapping conflict correlation)", "error", err)
@@ -124,7 +125,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		return
 	}
 
-	vpas, avail, blocked := c.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
+	vpas, avail, blocked := deps.ListOptionalCRD(ctx, log, autoscalerPostureVPAGVR, probefw.OptionalCRDOpts{
 		Kind:       "VerticalPodAutoscaler",
 		Rep:        flapConflictRep,
 		SummaryRep: summaryRep,
@@ -134,8 +135,8 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		return
 	}
 
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerPostureEventCooldown,
-		autoscalerFlapEventCap, cmp.Or(c.Name, CheckNameAutoscalerQuotaPostureGuard), now)
+	em := k8sevents.NewEventEmitter(deps.CS, log, sc.Check.EventCooldown(), autoscalerPostureEventCooldown,
+		autoscalerFlapEventCap, sc.Check.CheckName(), now)
 
 	// Clone before sorting so we never mutate the SweepSnapshot memoized slice in place.
 	sortedVPAs := slices.Clone(vpas)
@@ -213,25 +214,27 @@ func (c *autoscalerPostureCheck) autoscalerPostureHealFlappingConflicts(
 		if !c.vpaConflictDisableEnabled {
 			continue
 		}
-		c.disableConflictingVPA(ctx, log, now, vpa, mode, targetLabel, resStr, flips, em)
+		c.disableConflictingVPA(ctx, sc, vpa, mode, targetLabel, resStr, flips, em)
 	}
 }
 
 func (c *autoscalerPostureCheck) disableConflictingVPA(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	vpa *unstructured.Unstructured,
 	prevMode, targetLabel, resStr string,
 	flips int,
 	em *k8sevents.EventEmitter,
 ) {
+	deps := sc.Deps
+	log := sc.Log
+	now := sc.Now
 	ns, name := vpa.GetNamespace(), vpa.GetName()
 	fluxKey := ns + "/" + name
 	breakerKey := "vpa-conflict-off/" + fluxKey
 	cooldownKey := probefw.SelfHealKey(CheckNameAutoscalerQuotaPostureGuard, breakerKey)
 
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+	proceed, unverifiable := deps.HealAllowed(ctx, log, heal.GateOpts{
 		Scope:    heal.ScopeAny,
 		Obj:      vpa,
 		AnnoKey:  autoscalerVPAOffDisabledAtAnno,
@@ -241,13 +244,13 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		Now:      now,
 	})
 	if unverifiable {
-		c.IncError(ctx)
+		deps.IncError(ctx)
 	}
 	if unverifiable || !proceed {
 		return
 	}
-	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameAutoscalerQuotaPostureGuard, breakerKey, now); !allowed {
-		c.RefundGrant(ctx, now)
+	if allowed, reason := deps.TryAcquireTarget(ctx, CheckNameAutoscalerQuotaPostureGuard, breakerKey, now); !allowed {
+		deps.RefundGrant(ctx, now)
 		log.Info("DEFER: VPA conflict disable target breaker open", "vpa", fluxKey, "reason", reason)
 		return
 	}
@@ -255,7 +258,7 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 	ts := now.UTC().Format(time.RFC3339)
 	restoreMode := cmp.Or(prevMode, "Auto")
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            c.CS,
+		CS:            deps.CS,
 		Obj:           vpa,
 		Action:        "vpa-conflict-update-mode-off",
 		Now:           now,
@@ -264,7 +267,7 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		FluxKey:       fluxKey,
 		TargetModule:  CheckNameAutoscalerQuotaPostureGuard,
 		TargetKey:     breakerKey,
-		Policy:        c.Policy,
+		Policy:        deps.Policy,
 	}, func(pctx context.Context) error {
 		patch, mErr := json.Marshal(map[string]any{
 			"metadata": map[string]any{
@@ -282,14 +285,14 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		if mErr != nil {
 			return mErr
 		}
-		_, pErr := c.Dyn.Resource(autoscalerPostureVPAGVR).Namespace(ns).Patch(pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+		_, pErr := deps.Dyn.Resource(autoscalerPostureVPAGVR).Namespace(ns).Patch(pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return pErr
 	})
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
 			log.V(1).Info("WARN: VPA updateMode=Off patch skipped (403/404)", "vpa", fluxKey, "error", err)
 		} else {
-			c.IncError(ctx)
+			deps.IncError(ctx)
 			log.Error(err, "VPA updateMode=Off patch failed", "vpa", fluxKey)
 		}
 		return
@@ -314,7 +317,7 @@ func (c *autoscalerPostureCheck) disableConflictingVPA(
 		Note: fmt.Sprintf("Patched conflicting VPA %s updateMode from %s to Off due to active HPA/VPA flapping on %s (%s, %d flips)",
 			fluxKey, restoreMode, targetLabel, resStr, flips),
 	})
-	heal.ResolvePolicy(ctx, c.Policy).Escalate(ctx, heal.EscalationEvent{
+	heal.ResolvePolicy(ctx, deps.Policy).Escalate(ctx, heal.EscalationEvent{
 		SourceModule:      CheckNameAutoscalerQuotaPostureGuard,
 		Severity:          "warning",
 		GuardrailReason:   "vpa_hpa_flapping_conflict_disabled",
@@ -391,7 +394,7 @@ func detectActiveScalingFlips(
 			up:    dir > 0,
 			rs:    rs,
 			name:  ev.Name,
-			count: autoscalerScaleEventInWindowCount(ev, ts, now),
+			count: k8sevents.ProportionalEventCountInWindow(ev, ts, now, autoscalerFlapWindow),
 		})
 	}
 
@@ -433,33 +436,6 @@ func detectActiveScalingFlips(
 		}
 	}
 	return out
-}
-
-func autoscalerScaleEventInWindowCount(e *corev1.Event, last, now time.Time) int {
-	count := max(int(e.Count), 1)
-	if e.Series != nil && int(e.Series.Count) > count {
-		count = int(e.Series.Count)
-	}
-	if count <= 1 {
-		return 1
-	}
-	first := e.FirstTimestamp.Time
-	if first.IsZero() && !e.EventTime.IsZero() {
-		first = e.EventTime.Time
-	}
-	if first.IsZero() {
-		first = e.CreationTimestamp.Time
-	}
-	if !first.IsZero() && now.Sub(first) > autoscalerFlapWindow && last.After(first) {
-		cutoff := now.Add(-autoscalerFlapWindow)
-		inWin := last.Sub(cutoff)
-		if inWin <= 0 {
-			return 1
-		}
-		scaled := int(float64(count) * float64(inWin) / float64(last.Sub(first)))
-		return max(scaled, 1)
-	}
-	return count
 }
 
 func autoscalerScaleEventFirstTime(e *corev1.Event, last time.Time) time.Time {

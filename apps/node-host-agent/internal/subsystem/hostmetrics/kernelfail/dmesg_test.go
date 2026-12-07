@@ -258,3 +258,30 @@ func TestDrainDmesgCoalescesMarkerWrites(t *testing.T) {
 		t.Fatalf("expected persisted hw evidence file: %v", err)
 	}
 }
+
+func TestBatchConntrackDropsFlushesOncePerDrain(t *testing.T) {
+	f := kfixture(t)
+	lines := []string{"boot ok"}
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) > 1 && argv[1] == "-T" {
+			return "", errors.New("no -T support")
+		}
+		return strings.Join(lines, "\n"), nil
+	}
+	f.r.drainDmesg(context.Background(), &f.r.kscan)
+
+	lines = append(lines,
+		"nf_conntrack: table full, dropping packet",
+		"nf_conntrack: table full, dropping packet",
+		"nf_conntrack: table full, dropping packet",
+		"nf_conntrack: table full, dropping packet",
+	)
+	f.r.drainDmesg(context.Background(), &f.r.kscan)
+
+	if f.r.kscan.batch != nil {
+		t.Fatal("expected batch cleared after drainDmesg")
+	}
+	if got := f.r.deps.Store.Counter(kmsgConntrackDropsFile); got != 4 {
+		t.Fatalf("conntrack drops counter = %d, want 4", got)
+	}
+}

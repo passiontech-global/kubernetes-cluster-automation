@@ -16,6 +16,7 @@ on:
       - ".moon/tasks/*.yml"
       - "mise.toml"
       - ".dockerignore"
+      - "scripts/docker-buildx-push.sh"
       - ".github/actions/gha-cache-env/**"
       - ".github/workflows/release-app.yml"
       - ".github/workflows/release-holmesgpt-bridge.yml"

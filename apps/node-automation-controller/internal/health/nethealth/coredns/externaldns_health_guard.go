@@ -86,19 +86,26 @@ type extDNSGuardCheck struct {
 	logWatermarks    map[string]time.Time
 	transportStreaks state.StreakLedger
 	syncStalledSeen  state.FirstSeenLedger
-	emitted          state.GaugeLedger[string]
 	eventCooldown    state.CooldownSet
 }
 
-// NewExternalDNSHealthGuard constructs the externaldns-health-guard check,
-// resolving NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED once at construction.
+// NewExternalDNSHealthGuard constructs the externaldns-health-guard check
+// backed by probefw.NewManagedCheck, resolving
+// NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED once at construction.
 func NewExternalDNSHealthGuard(d *probefw.Deps) probefw.Check {
-	return &extDNSGuardCheck{
+	c := &extDNSGuardCheck{
 		Deps:             d,
 		healEnabled:      envx.Gate("NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED", true),
 		prevRegistryErrs: map[string]float64{},
 		prevSourceErrs:   map[string]float64{},
+		logWatermarks:    map[string]time.Time{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:      CheckNameExternalDNSHealthGuard,
+		Gauge:     extDNSUnhealthyGauge,
+		WhyPrefix: "external-dns unhealthy: ",
+		Run:       c.run,
+	})
 }
 
 type extDNSFinding struct {
@@ -110,23 +117,18 @@ type extDNSFinding struct {
 	bounceSafe bool
 }
 
-func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
+func (c *extDNSGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	c.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, extDNSEventCooldown)
 
-	var rep probefw.SweepReport
 	pods, err := c.AllPods(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "pod list forbidden (403)")
-			return rep.Result(&c.emitted, extDNSUnhealthyGauge.DeleteLabelValues,
-				"external-dns unhealthy: ", ", ")
+			return sc.CarryFinish("pod list forbidden (403)")
 		}
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, extDNSUnhealthyGauge.DeleteLabelValues,
-			"external-dns unhealthy: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 
 	var extPods []*corev1.Pod
@@ -146,8 +148,7 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		clear(c.prevSourceErrs)
 		c.transportStreaks.Clear()
 		c.syncStalledSeen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted, extDNSUnhealthyGauge.DeleteLabelValues,
-			"external-dns unhealthy: ", ", ")
+		return sc.Finish()
 	}
 
 	readyByOwner := probefw.ReadyByOwner(pods)
@@ -234,7 +235,7 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 
 		tupleKey := pod.Namespace + "/" + workload + "/" + reason
 		emittedSubjects[pod.Namespace+"/"+workload] = true
-		rep.Emit(extDNSUnhealthyGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{pod.Namespace, workload, reason},
 			fmt.Sprintf("%s/%s (%s: %s)", pod.Namespace, workload, reason, detail))
 
@@ -253,10 +254,10 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if len(promFailed) > 0 {
-		for k, lv := range c.emitted.Last() {
+		for k, lv := range sc.Last() {
 			if len(lv) >= 3 && promFailed[lv[2]] && !emittedSubjects[lv[0]+"/"+lv[1]] {
-				rep.Carry(k, lv)
-				rep.Find(fmt.Sprintf("%s/%s (%s - carried)", lv[0], lv[1], lv[2]))
+				sc.Report.Carry(k, lv)
+				sc.Report.Find(fmt.Sprintf("%s/%s (%s - carried)", lv[0], lv[1], lv[2]))
 			}
 		}
 	}
@@ -270,8 +271,7 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	return rep.Result(&c.emitted, extDNSUnhealthyGauge.DeleteLabelValues,
-		"external-dns unhealthy: ", ", ")
+	return sc.Finish()
 }
 
 func extDNSIsExternalDNSPod(p *corev1.Pod) bool {

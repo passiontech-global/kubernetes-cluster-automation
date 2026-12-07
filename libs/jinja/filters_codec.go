@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -159,7 +160,10 @@ func filterHash(v any) string {
 
 func filterIndent(v any, args []any, kw map[string]any) (string, error) {
 	ap := argParser{args: args, kw: kw}
-	n, _ := ap.intArg("", 0, 4)
+	n, ok := ap.intArg("width", 0, 4)
+	if !ok {
+		return "", errors.New("indent: width must be an integer")
+	}
 	// A negative width is no indentation at all (python's
 	// ' ' * -n is '') — and strings.Repeat PANICS on a negative
 	// count, so clamp instead of passing it through.

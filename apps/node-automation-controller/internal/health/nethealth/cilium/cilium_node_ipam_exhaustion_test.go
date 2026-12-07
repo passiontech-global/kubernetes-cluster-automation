@@ -367,7 +367,7 @@ func TestCiliumIPAMReapSameControllerDoesNotSpendHealBudget(t *testing.T) {
 	}
 	before := healCounter()
 
-	res := NewCiliumNodeIPAMExhaustionCheck(p).(*ciliumNodeIPAMExhaustionCheck).
+	res := NewCiliumNodeIPAMExhaustionCheck(p).
 		Run(probetest.SweepCtx(t.Context(), p))
 	if res.Pass {
 		t.Fatal("exhausted node must fail")
@@ -407,5 +407,31 @@ func TestCiliumIPAMInfraErrors(t *testing.T) {
 				t.Fatalf("%s list failure must surface as Infra, got %+v", tc.name, res)
 			}
 		})
+	}
+}
+
+func TestCiliumIPAMPromQueriesUseMaxByTargetNode(t *testing.T) {
+	node := ipamNode("w-ha", "10.240.13.0/24")
+	cs := fake.NewSimpleClientset(node)
+	var seenUsed, seenAvail string
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_operator_ipam_used_ips") {
+			seenUsed = query
+		}
+		if strings.Contains(query, "cilium_operator_ipam_available_ips") {
+			seenAvail = query
+		}
+		return []probetest.PromTestSample{{Labels: map[string]string{"target_node": "w-ha"}, Value: 10}}
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	_ = probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
+	if !strings.HasPrefix(seenUsed, "max by (target_node)") {
+		t.Fatalf("used query must wrap in max by (target_node), got %q", seenUsed)
+	}
+	if !strings.HasPrefix(seenAvail, "max by (target_node)") {
+		t.Fatalf("avail query must wrap in max by (target_node), got %q", seenAvail)
 	}
 }

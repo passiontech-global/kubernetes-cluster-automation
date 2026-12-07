@@ -87,16 +87,21 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 	a.seenReplication.Begin() // drop any aborted sweep's leftover emissions
 	log := logf.FromContext(ctx)
 
+	type srcFetch struct {
+		secret *corev1.Secret
+		err    error
+	}
+	srcCache := map[string]srcFetch{}
+
 	for _, d := range replicated {
 		k := replicationMetricKey{
 			namespace: d.namespace, name: d.name, source: d.source}
-		// The source is fetched directly — replicated secrets are a
-		// handful per cluster, so one GET each beats retaining every
-		// TLS secret's tls.crt bytes for the whole audit. A
-		// malformed ref or genuinely-missing source is skipped —
-		// "can't compare" is not drift. A transient Get failure
-		// carries the last verdict forward (same shape as the
-		// cainjector path's carry-forward).
+		// The source is fetched directly (memoized per sweep across sibling
+		// replicas sharing d.source) — replicated secrets are a handful per
+		// cluster, so one GET per distinct source beats retaining every
+		// TLS secret's tls.crt bytes for the whole audit. A malformed ref
+		// or genuinely-missing source is skipped — "can't compare" is not
+		// drift. A transient Get failure carries the last verdict forward.
 		var srcSecret *corev1.Secret
 		var src []byte
 		{
@@ -106,20 +111,27 @@ func (a *certDriftAuditor) auditReplicatedSecrets(ctx context.Context,
 					"secret", d.namespace+"/"+d.name, "value", d.source)
 				continue
 			}
-			s, err := a.cs.CoreV1().Secrets(srcNS).Get(ctx, srcName, metav1.GetOptions{})
+			cacheKey := srcNS + "/" + srcName
+			res, cached := srcCache[cacheKey]
+			if !cached {
+				res.secret, res.err = a.cs.CoreV1().Secrets(srcNS).Get(ctx, srcName, metav1.GetOptions{})
+				srcCache[cacheKey] = res
+			}
 			switch {
-			case err == nil:
-				srcSecret = s
-				src = s.Data["tls.crt"]
+			case res.err == nil:
+				srcSecret = res.secret
+				src = res.secret.Data["tls.crt"]
 				if len(src) == 0 {
 					continue // source has no tls.crt — nothing to compare
 				}
-			case apierrors.IsNotFound(err):
+			case apierrors.IsNotFound(res.err):
 				continue // source gone — the replica's problem, not drift
 			default:
-				metrics.IncError(cmp.Or(a.queue, "cert-drift-auditor"))
-				log.Error(err, "replicated source get failed — verdict carried forward",
-					"secret", d.namespace+"/"+d.name, "source", d.source)
+				if !cached {
+					metrics.IncError(cmp.Or(a.queue, "cert-drift-auditor"))
+				}
+				log.Error(res.err, "replicated source get failed — verdict carried forward",
+					"secret", d.namespace+"/"+d.name, "source", d.source, "cached", cached)
 				if lv, ok := a.seenReplication.Last()[k]; ok {
 					a.seenReplication.Emit(k, lv...)
 				}

@@ -90,43 +90,25 @@ func (c *CiliumCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 	c.d.State.Enter(latchdefs.LatchCiliumAgentDown, "")
-	c.fails++
-	switch {
-	case !e.APIOK:
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-agent-down healthz fail %dx but API unreachable — skip kill (agent still cannot sync even after restart)",
-			c.fails))
-	case c.fails >= c.d.Cfg.ConsecNeeded &&
-		!c.d.State.Exists(latchdefs.LatchNodeOverloaded) &&
-		c.d.CycleHoldEmergencyHeal(ctx, e):
-		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: cilium-agent-down healthz fail %dx — emergency restart held by maintenance window, skip",
-			c.fails))
-	case c.fails >= c.d.Cfg.ConsecNeeded && ctx.Err() != nil:
+	if c.d.StreakPending(&c.fails,
+		"suspect: cilium-agent-down healthz 127.0.0.1:9879 fail") {
+		c.d.CycleResult(wdeps.CheckCilium, "ok")
+		return
+	}
+	if killCiliumAgentGated(ctx, c.d, e, tasks, &c.fails, ciliumAgentKillSpec{
+		checkName:         wdeps.CheckCilium,
+		actionMetric:      "sigkill",
+		requireAPIOK:      true,
+		apiUnreachableLog: fmt.Sprintf("suspect: cilium-agent-down healthz fail %dx but API unreachable — skip kill (agent still cannot sync even after restart)", c.fails),
+		checkOverloaded:   true,
+		overloadedLog:     "suspect: cilium-agent-down healthz 127.0.0.1:9879 fail" + subframe.Progress(c.fails, c.d.Cfg.ConsecNeeded),
+		heldLog:           fmt.Sprintf("suspect: cilium-agent-down healthz fail %dx — emergency restart held by maintenance window, skip", c.fails),
+		cooldownLog:       "suspect: cilium-agent-down healthz 127.0.0.1:9879 fail" + subframe.Progress(c.fails, c.d.Cfg.ConsecNeeded),
+		actionLog:         fmt.Sprintf(latchdefs.ActionCiliumAgentKill+" container - healthz down %dx (kubelet will restart)", c.fails),
+		noTaskLog:         fmt.Sprintf("suspect: cilium-agent-down healthz fail %dx, no running task to kill (kubelet retries itself)", c.fails),
+	}) {
 		c.d.CycleResult(wdeps.CheckCilium, "abort")
 		return
-	case c.fails >= c.d.Cfg.ConsecNeeded &&
-		!c.d.State.Exists(latchdefs.LatchNodeOverloaded) &&
-		c.d.State.RateTrySpend("last-cilium-restart", c.d.Cfg.MinRestartInterval):
-		c.d.StampLocalRemediation(ctx)
-		// Budget spent atomically BEFORE acting (rate_spend
-		// parity): a missed kill still consumed it — the feeder
-		// goroutine competes for the same file.
-		if killCiliumAgent(c.d, tasks) {
-			c.d.State.AppendLog(fmt.Sprintf(latchdefs.ActionCiliumAgentKill+
-				" container - healthz down %dx (kubelet will restart)",
-				c.fails))
-			c.fails = 0
-			c.d.Actions.WithLabelValues(wdeps.CheckCilium, "sigkill").Inc()
-		} else {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-agent-down healthz fail %dx, no running task to kill (kubelet retries itself)",
-				c.fails))
-		}
-	default:
-		c.d.State.AppendLog(
-			"suspect: cilium-agent-down healthz 127.0.0.1:9879 fail" +
-				subframe.Progress(c.fails, c.d.Cfg.ConsecNeeded))
 	}
 	c.d.CycleResult(wdeps.CheckCilium, "ok")
 }

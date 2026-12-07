@@ -175,6 +175,7 @@ func (f *Feeder) Run(ctx context.Context) {
 
 		if doFeed {
 			if err := f.d.Cfg.NotifyFn("WATCHDOG=1"); err != nil {
+				f.d.Feeding.Set(0)
 				f.d.State.AppendLogWarn(fmt.Sprintf(
 					"feeder: sd_notify FAIL (%v) — running remediation gates (loud death instead of masking the watchdog)",
 					err))

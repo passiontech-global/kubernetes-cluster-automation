@@ -93,7 +93,6 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 	}
 
 	c.qt.mu.Lock()
-	defer c.qt.mu.Unlock()
 
 	if fsyncMeasured {
 		c.qt.fsyncMeasured = true
@@ -182,17 +181,14 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 			fsyncP99, c.d.Cfg.EtcdGuard.FsyncP99MaxSeconds, c.qt.fsyncHighStreak)
 	}
 
+	var escalateReason string
 	anyDegradedSignal := corruptNow || stuckLearner || lostLeader || leaderStorm || fsyncHigh
 	if enterReason != "" {
 		c.qt.cleanStreak = 0
 		wasActive := c.d.State.Exists(cdeps.StateEtcdQuorumDegraded)
 		c.d.State.Enter(cdeps.StateEtcdQuorumDegraded, enterReason)
 		if !wasActive {
-			c.d.EscalateLatch(
-				"EtcdQuorumDegraded",
-				enterReason,
-				"Check embedded etcd member health, alarms, and disk fsync latency; restore quorum before restarting controllers.",
-			)
+			escalateReason = enterReason
 		}
 	} else if !alarmReadOK {
 		// An inconclusive alarm read can never be the evidence that CLEARS
@@ -210,6 +206,12 @@ func (c *GuardCheck) evalQuorumAndMetrics(ctx context.Context, st etcdStatusInfo
 
 	c.emitQuorumTextfile(st.isLearner, corruptNow, alarmReadOK,
 		c.qt.fsyncMeasured, c.qt.lastFsyncP99)
+	c.qt.mu.Unlock()
+
+	if escalateReason != "" {
+		localReadable := alarmReadOK || st.memberID != 0 || st.leader != 0
+		c.captureAndEscalateQuorumForensics(ctx, escalateReason, st, localReadable)
+	}
 }
 
 func (c *GuardCheck) emitQuorumTextfile(isLearner, corrupt, alarmReadOK, fsyncMeasured bool, fsyncP99 float64) {

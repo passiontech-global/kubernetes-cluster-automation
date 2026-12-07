@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
@@ -191,5 +192,30 @@ func TestFileStatKeyMatchesFSXAndFastPathSkipsRewrite(t *testing.T) {
 	gotKey2, err := fileStatKey(path, fi2)
 	if err != nil || gotKey2 != wantKey {
 		t.Fatalf("unchanged Write mutated inode/stat key: %q -> %q", wantKey, gotKey2)
+	}
+}
+
+func TestWriteSerializedAndScanLongLines(t *testing.T) {
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			if err := Write(dir, "conc.prom", []byte("m 1\n")); err != nil {
+				t.Errorf("concurrent Write %d: %v", n, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	longLine := "key=" + strings.Repeat("x", 80*1024) + "\n"
+	p := filepath.Join(dir, "long.txt")
+	if err := os.WriteFile(p, []byte(longLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var lines int
+	if _, _, err := ScanLines(strings.NewReader(longLine), func(b []byte) bool { lines++; return len(b) > 80*1024 }, 0); err != nil || lines != 1 {
+		t.Fatalf("ScanLines long = (%d, %v), want (1, nil)", lines, err)
 	}
 }

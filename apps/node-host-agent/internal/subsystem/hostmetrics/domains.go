@@ -43,6 +43,15 @@ type scrapeCtx struct {
 	localpv map[string]int64
 }
 
+// SAPubHashHelp is the canonical # HELP text for node_k0s_sa_pub_fingerprint_hash,
+// shared with controllerhygiene/pki so node_exporter textfiles never disagree
+// (pki/help_parity_test.go pins the parity).
+const SAPubHashHelp = "SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."
+
+// FrontProxyCAHashHelp is the canonical # HELP text for
+// node_k0s_front_proxy_ca_fingerprint_hash, shared with controllerhygiene/pki.
+const FrontProxyCAHashHelp = "SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."
+
 // descMeta carries one exported series family — the desc Describe()
 // serves plus the textfile writer's fqName/HELP short form (a
 // Metric's Desc does not expose the name programmatically; the full
@@ -249,10 +258,8 @@ var domainTable = []domainEntry{
 		families: []descMeta{
 			{descPKIDays, "node_host_agent_pki_cert_days_left",
 				"Days until the earliest notAfter of the on-disk PKI cert at this path."},
-			{descSAPubHash, "node_k0s_sa_pub_fingerprint_hash",
-				"SHA-256 fingerprint of the k0s ServiceAccount signer public key (sa.pub)."},
-			{descFrontProxyCAHash, "node_k0s_front_proxy_ca_fingerprint_hash",
-				"SHA-256 fingerprint of the k0s front-proxy CA certificate (front-proxy-ca.crt)."},
+			{descSAPubHash, "node_k0s_sa_pub_fingerprint_hash", SAPubHashHelp},
+			{descFrontProxyCAHash, "node_k0s_front_proxy_ca_fingerprint_hash", FrontProxyCAHashHelp},
 		}},
 	{name: "inotify",
 		emit: (*Collector).collectInotify,

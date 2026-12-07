@@ -98,9 +98,9 @@ func TestRolloutWedgeProgressDeadlineWindow(t *testing.T) {
 		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	ch := NewDeploymentRolloutWedgeCheck(d)
 
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("aged ProgressDeadlineExceeded must flag")
 	}
@@ -110,8 +110,8 @@ func TestRolloutWedgeProgressDeadlineWindow(t *testing.T) {
 		corev1.ConditionFalse, time.Minute)
 	cs2 := fake.NewSimpleClientset(fresh)
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
-	ch2 := &deploymentRolloutWedgeCheck{Deps: d2}
-	if res := probetest.Drive(t, t.Context(), ch2.Deps, ch2); res.Pass != true {
+	ch2 := NewDeploymentRolloutWedgeCheck(d2)
+	if res := probetest.Drive(t, t.Context(), d2, ch2); res.Pass != true {
 		t.Fatalf("fresh PDE inside window must pass: %+v", res)
 	}
 }
@@ -125,8 +125,8 @@ func TestRolloutWedgeReplicaFailureNeedsSameWindow(t *testing.T) {
 	freshRS := wedgeRS("apps", "dep-rs", "dep-uid", "dep", time.Minute)
 	csFresh := fake.NewSimpleClientset(dep, freshRS)
 	d1 := probetest.NewDeps(csFresh, probetest.OpDyn())
-	ch1 := &deploymentRolloutWedgeCheck{Deps: d1}
-	if res := probetest.Drive(t, t.Context(), ch1.Deps, ch1); res.Pass != true {
+	ch1 := NewDeploymentRolloutWedgeCheck(d1)
+	if res := probetest.Drive(t, t.Context(), d1, ch1); res.Pass != true {
 		t.Fatalf("fresh ReplicaFailure must not flag: %+v", res)
 	}
 
@@ -137,8 +137,8 @@ func TestRolloutWedgeReplicaFailureNeedsSameWindow(t *testing.T) {
 		rolloutWedgeMinAge+time.Minute)
 	csAged := fake.NewSimpleClientset(dep2, agedRS2)
 	d2 := probetest.NewDeps(csAged, probetest.OpDyn())
-	ch2 := &deploymentRolloutWedgeCheck{Deps: d2}
-	if res := probetest.Drive(t, t.Context(), ch2.Deps, ch2); res.Pass {
+	ch2 := NewDeploymentRolloutWedgeCheck(d2)
+	if res := probetest.Drive(t, t.Context(), d2, ch2); res.Pass {
 		t.Fatal("aged ReplicaFailure must flag")
 	}
 }
@@ -153,8 +153,8 @@ func TestRolloutWedgeSkipsIntentionallyDownscaled(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	ch := NewDeploymentRolloutWedgeCheck(d)
+	probetest.Drive(t, t.Context(), d, ch)
 	if templateNudged(t, cs, "apps", "asleep") {
 		t.Fatal("template nudge landed on an intentionally-downscaled Deployment")
 	}
@@ -167,8 +167,8 @@ func TestRolloutWedgeSkipsZeroReplicaDeployment(t *testing.T) {
 		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
-	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
+	ch := NewDeploymentRolloutWedgeCheck(d)
+	if res := probetest.Drive(t, t.Context(), d, ch); !res.Pass {
 		t.Fatalf("zero-replica Deployment must not flag: %+v", res)
 	}
 	if templateNudged(t, cs, "apps", "zeroed") {
@@ -213,10 +213,10 @@ func TestRolloutWedgeRunsOneStagePerSweep(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(dep, rsOld, rsNew, terminal)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	ch := NewDeploymentRolloutWedgeCheck(d)
 
 	// Sweep 1 — Stage 1 GC only.
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "staged-old-abc", metav1.GetOptions{}); err == nil {
 		t.Fatal("terminal pod survived stage 1")
 	}
@@ -228,7 +228,7 @@ func TestRolloutWedgeRunsOneStagePerSweep(t *testing.T) {
 	}
 
 	// Sweep 2 — Stage 2 zero only; stage 3 must wait for sweep 3.
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	probetest.Drive(t, t.Context(), d, ch)
 	if got := rsReplicas(t, cs, "apps", "staged-old"); got != 0 {
 		t.Fatalf("stage 2 did not zero the stale RS: replicas=%d", got)
 	}
@@ -253,8 +253,8 @@ func TestRolloutWedgeFluxGateBlocksNudge(t *testing.T) {
 	}}
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
-	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	ch := NewDeploymentRolloutWedgeCheck(d)
+	probetest.Drive(t, t.Context(), d, ch)
 	if templateNudged(t, cs, "apps", "gitops") {
 		t.Fatal("template nudge landed past the Flux patch gate")
 	}
@@ -268,8 +268,8 @@ func TestRolloutWedgeNudgeLandsOnPlainDeployment(t *testing.T) {
 		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	ch := NewDeploymentRolloutWedgeCheck(d)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatal("aged wedge must flag")
 	}
@@ -301,12 +301,12 @@ func TestRolloutWedgeTerminalDeleteUsesTombstoneWithoutReList(t *testing.T) {
 		return false, nil, nil
 	})
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	ch := NewDeploymentRolloutWedgeCheck(d)
 
-	sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+	sctx := probetest.SweepCtx(t.Context(), d)
 	ch.Run(sctx)
 
-	podsInSweep, err := ch.Deps.AllPods(sctx)
+	podsInSweep, err := d.AllPods(sctx)
 	if err != nil {
 		t.Fatalf("AllPods in same sweep: %v", err)
 	}
@@ -334,14 +334,14 @@ func TestRolloutWedgeAllTypedReplicaSetsAndLazyPodsIn(t *testing.T) {
 			return false, nil, nil
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
-		sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+		ch := NewDeploymentRolloutWedgeCheck(d)
+		sctx := probetest.SweepCtx(t.Context(), d)
 
 		res := ch.Run(sctx)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("healthy deployment should pass cleanly: %+v", res)
 		}
-		if _, err := ch.Deps.AllTypedReplicaSets(sctx); err != nil {
+		if _, err := d.AllTypedReplicaSets(sctx); err != nil {
 			t.Fatalf("AllTypedReplicaSets in sweep: %v", err)
 		}
 		if rsLists != 1 {
@@ -369,11 +369,11 @@ func TestRolloutWedgeAllTypedReplicaSetsAndLazyPodsIn(t *testing.T) {
 			return false, nil, nil
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
-		sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+		ch := NewDeploymentRolloutWedgeCheck(d)
+		sctx := probetest.SweepCtx(t.Context(), d)
 
 		ch.Run(sctx)
-		if _, err := ch.Deps.AllTypedReplicaSets(sctx); err != nil {
+		if _, err := d.AllTypedReplicaSets(sctx); err != nil {
 			t.Fatalf("AllTypedReplicaSets after Stage 2: %v", err)
 		}
 		if rsLists != 2 {
@@ -389,8 +389,8 @@ func TestRolloutWedgeAllTypedReplicaSetsAndLazyPodsIn(t *testing.T) {
 			return true, nil, errors.New("pod list failed")
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
-		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+		ch := NewDeploymentRolloutWedgeCheck(d)
+		res := probetest.Drive(t, t.Context(), d, ch)
 		if res.Infra == nil || !strings.Contains(res.Infra.Error(), "list pods") {
 			t.Fatalf("expected Infra error wrapping list pods, got %+v", res)
 		}
@@ -416,8 +416,8 @@ func TestRolloutWedgeAllTypedReplicaSetsAndLazyPodsIn(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
-		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+		ch := NewDeploymentRolloutWedgeCheck(d)
+		res := probetest.Drive(t, t.Context(), d, ch)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("unexpected result: %+v", res)
 		}
@@ -443,22 +443,22 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 			heal.SetFluxConflictHook(nil)
 		})
 
+		base := time.Now()
 		dep := wedgeDep("apps", "gitops-cool", 3, "ProgressDeadlineExceeded",
 			corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 		dep.ManagedFields = fluxManaged
+		// Stamp persisted cooldown before sweeps.
+		dep.Annotations = map[string]string{
+			kube.AnnoLastDeploymentUnstick: base.UTC().Format(time.RFC3339),
+		}
 		cs := fake.NewSimpleClientset(dep)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
-		base := time.Now()
-
-		// Stamp cooldown before sweeps.
-		ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "apps/gitops-cool")
-		ch.nudgeHeals.Stamp(ck, base)
+		ch := NewDeploymentRolloutWedgeCheck(d)
 
 		probetest.FreezeNow(d, base.Add(time.Minute))
-		probetest.Drive(t, t.Context(), ch.Deps, ch)
+		probetest.Drive(t, t.Context(), d, ch)
 		probetest.FreezeNow(d, base.Add(2*time.Minute))
-		probetest.Drive(t, t.Context(), ch.Deps, ch)
+		probetest.Drive(t, t.Context(), d, ch)
 
 		if hookCalls != 0 {
 			t.Fatalf("FluxConflictHook fired %d times during cooldown, want 0", hookCalls)
@@ -469,7 +469,7 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 
 		// Past cooldown: 1st unblocked nudge must succeed at LOOP_MAX=2.
 		probetest.FreezeNow(d, base.Add(rolloutWedgeNudgeCooldown+time.Minute))
-		probetest.Drive(t, t.Context(), ch.Deps, ch)
+		probetest.Drive(t, t.Context(), d, ch)
 		if !templateNudged(t, cs, "apps", "gitops-cool") {
 			t.Fatal("post-cooldown nudge blocked — cooldown leaked phantom FluxPatchGate sightings")
 		}
@@ -490,11 +490,11 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 			corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 		cs := fake.NewSimpleClientset(depReserved, depFree)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
+		ch := NewDeploymentRolloutWedgeCheck(d)
 		base := time.Now()
 		probetest.FreezeNow(d, base)
 
-		sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+		sctx := probetest.SweepCtx(t.Context(), d)
 		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/a-reserved") {
 			t.Fatal("failed to pre-reserve workload key")
 		}
@@ -509,7 +509,7 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 
 		// Verify FluxPatchGate was NOT stamped for a-reserved while reserved.
 		heal.ConfigureBudget(1, time.Hour)
-		sctx2 := probetest.SweepCtx(t.Context(), ch.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), d)
 		probetest.FreezeNow(d, base.Add(time.Minute))
 		ch.Run(sctx2)
 		if !templateNudged(t, cs, "apps", "a-reserved") {
@@ -544,9 +544,9 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 		// First sweep: a-flux denied by FluxPatchGate -> releases key + refunds grant -> b-free nudged.
 		cs1 := fake.NewSimpleClientset(depFlux, depFree)
 		d1 := probetest.NewDeps(cs1, probetest.OpDyn())
-		ch1 := &deploymentRolloutWedgeCheck{Deps: d1}
+		ch1 := NewDeploymentRolloutWedgeCheck(d1)
 		probetest.FreezeNow(d1, base)
-		sctx1 := probetest.SweepCtx(t.Context(), ch1.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), d1)
 		ch1.Run(sctx1)
 
 		if templateNudged(t, cs1, "apps", "a-flux") {
@@ -563,9 +563,9 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 		heal.ConfigureBudget(1, time.Hour)
 		cs2 := fake.NewSimpleClientset(depIsolated)
 		d2 := probetest.NewDeps(cs2, probetest.OpDyn())
-		ch2 := &deploymentRolloutWedgeCheck{Deps: d2}
+		ch2 := NewDeploymentRolloutWedgeCheck(d2)
 		probetest.FreezeNow(d2, base)
-		probetest.Drive(t, t.Context(), ch2.Deps, ch2)
+		probetest.Drive(t, t.Context(), d2, ch2)
 		if !templateNudged(t, cs2, "apps", "c-iso") {
 			t.Fatal("c-iso was wrongly blocked by sibling/unprefixed FluxPatchGate key")
 		}
@@ -588,9 +588,9 @@ func TestRolloutWedgeStage3GateOrderingRefundAndReservation(t *testing.T) {
 			return false, nil, nil
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		ch := &deploymentRolloutWedgeCheck{Deps: d}
+		ch := NewDeploymentRolloutWedgeCheck(d)
 		probetest.FreezeNow(d, time.Now())
-		sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+		sctx := probetest.SweepCtx(t.Context(), d)
 		ch.Run(sctx)
 
 		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/a-fail") {
@@ -611,9 +611,9 @@ func TestRolloutWedgeDoesNotLeakGaugeOnPodsInInfraError(t *testing.T) {
 		return true, nil, errors.New("pod list failed")
 	})
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	ch := NewDeploymentRolloutWedgeCheck(d)
 
-	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Infra == nil {
 		t.Fatalf("expected Infra error, got %+v", res)
 	}
@@ -622,7 +622,7 @@ func TestRolloutWedgeDoesNotLeakGaugeOnPodsInInfraError(t *testing.T) {
 	cs.ReactionChain = cs.ReactionChain[1:]
 	healthy := wedgeDep("apps", "wedged-leak", 3, "Available", corev1.ConditionTrue, time.Hour)
 	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), healthy, metav1.UpdateOptions{})
-	if res2 := probetest.Drive(t, t.Context(), ch.Deps, ch); !res2.Pass {
+	if res2 := probetest.Drive(t, t.Context(), d, ch); !res2.Pass {
 		t.Fatalf("expected PASS after recovery, got %+v", res2)
 	}
 	if m := probetest.FindMetric(t, "node_automation_deployment_rollout_wedged", map[string]string{
@@ -651,9 +651,9 @@ func TestRolloutWedgeStage2ErrorDoesNotRefundGrant(t *testing.T) {
 	})
 
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	ch := NewDeploymentRolloutWedgeCheck(d)
 	probetest.FreezeNow(d, now)
-	sctx := probetest.SweepCtx(t.Context(), ch.Deps)
+	sctx := probetest.SweepCtx(t.Context(), d)
 	ch.Run(sctx)
 
 	if templateNudged(t, cs, "apps", "stage2-err") {
@@ -676,7 +676,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 			},
 		}
 	}
-	makeDeadlockFixture := func(ns, name string, tplLabels, depLabels map[string]string, extraObjs ...runtime.Object) (*fake.Clientset, *deploymentRolloutWedgeCheck) {
+	makeDeadlockFixture := func(ns, name string, tplLabels, depLabels map[string]string, extraObjs ...runtime.Object) (*fake.Clientset, *probefw.ManagedCheck) {
 		dep := wedgeDep(ns, name, 2, "ProgressDeadlineExceeded", corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
 		dep.UID = types.UID("dep-" + name)
 		dep.Labels = depLabels
@@ -723,12 +723,12 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		cs := fake.NewSimpleClientset(objs...)
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, now)
-		return cs, NewDeploymentRolloutWedgeCheck(d).(*deploymentRolloutWedgeCheck)
+		return cs, NewDeploymentRolloutWedgeCheck(d).(*probefw.ManagedCheck)
 	}
 
 	t.Run("observes and emits event without scaling when gate is off", func(t *testing.T) {
 		cs, chk := makeDeadlockFixture("apps", "aa-obs", map[string]string{"app": "aa-obs"}, nil)
-		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps(), chk)
 		if res.Pass || !strings.Contains(res.Why, "antiaffinity_maxsurge_deadlock") {
 			t.Fatalf("expected antiaffinity_maxsurge_deadlock failure, got %+v", res)
 		}
@@ -757,7 +757,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
 		}
 		cs1, chk1 := makeDeadlockFixture("apps", "aa-heal", map[string]string{"app": "aa-heal"}, nil, pdbOK)
-		_ = probetest.Drive(t, t.Context(), chk1.Deps, chk1)
+		_ = probetest.Drive(t, t.Context(), chk1.Deps(), chk1)
 		rsOld1, _ := cs1.AppsV1().ReplicaSets("apps").Get(t.Context(), "aa-heal-1", metav1.GetOptions{})
 		if *rsOld1.Spec.Replicas != 1 {
 			t.Fatalf("expected old RS scaled from 2 to 1, got %d", *rsOld1.Spec.Replicas)
@@ -770,7 +770,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
 		}
 		cs2, chk2 := makeDeadlockFixture("apps", "aa-pdb", map[string]string{"app": "aa-pdb"}, nil, pdbBlock)
-		_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		_ = probetest.Drive(t, t.Context(), chk2.Deps(), chk2)
 		rsOld2, _ := cs2.AppsV1().ReplicaSets("apps").Get(t.Context(), "aa-pdb-1", metav1.GetOptions{})
 		if *rsOld2.Spec.Replicas != 2 {
 			t.Fatalf("blocking PDB must prevent old RS scale-down, got %d", *rsOld2.Spec.Replicas)
@@ -778,7 +778,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 
 		// 3. DB quorum workload -> skipped.
 		cs3, chk3 := makeDeadlockFixture("apps", "aa-db", map[string]string{"cnpg.io/cluster": "pg"}, nil)
-		_ = probetest.Drive(t, t.Context(), chk3.Deps, chk3)
+		_ = probetest.Drive(t, t.Context(), chk3.Deps(), chk3)
 		rsOld3, _ := cs3.AppsV1().ReplicaSets("apps").Get(t.Context(), "aa-db-1", metav1.GetOptions{})
 		if *rsOld3.Spec.Replicas != 2 {
 			t.Fatalf("DB workload must prevent anti-affinity RS scale-down, got %d", *rsOld3.Spec.Replicas)
@@ -786,7 +786,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 
 		// 4. Protected system namespace -> skipped.
 		csSys, chkSys := makeDeadlockFixture("kube-system", "aa-sys", map[string]string{"app": "aa-sys"}, nil)
-		_ = probetest.Drive(t, t.Context(), chkSys.Deps, chkSys)
+		_ = probetest.Drive(t, t.Context(), chkSys.Deps(), chkSys)
 		rsOldSys, _ := csSys.AppsV1().ReplicaSets("kube-system").Get(t.Context(), "aa-sys-1", metav1.GetOptions{})
 		if *rsOldSys.Spec.Replicas != 2 {
 			t.Fatalf("protected system namespace must prevent anti-affinity RS scale-down, got %d", *rsOldSys.Spec.Replicas)
@@ -834,8 +834,8 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		csOne := fake.NewSimpleClientset(makeWorkerNode("w1"), dep1, oldRS1, newRS1, pending1)
 		dOne := probetest.NewDeps(csOne, probetest.OpDyn())
 		probetest.FreezeNow(dOne, now)
-		chkOne := NewDeploymentRolloutWedgeCheck(dOne).(*deploymentRolloutWedgeCheck)
-		_ = probetest.Drive(t, t.Context(), chkOne.Deps, chkOne)
+		chkOne := NewDeploymentRolloutWedgeCheck(dOne)
+		_ = probetest.Drive(t, t.Context(), dOne, chkOne)
 		gotOldRS1, _ := csOne.AppsV1().ReplicaSets("apps").Get(t.Context(), "aa-one-1", metav1.GetOptions{})
 		if *gotOldRS1.Spec.Replicas != 1 {
 			t.Fatalf("1-replica old RS must never scale 1 -> 0, got %d", *gotOldRS1.Spec.Replicas)
@@ -848,16 +848,16 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_DEPLOYMENT_ANTIAFFINITY_UNWEDGE_ENABLED", "true")
 
 		cs, chk := makeDeadlockFixture("apps", "aa-rbac", map[string]string{"app": "aa-rbac"}, nil)
-		chk.Deps.Name = "test-rollout-wedge-aa-403-refund"
+		chk.Deps().Name = "test-rollout-wedge-aa-403-refund"
 		cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "aa-rbac-1", errors.New("rbac"))
 		})
-		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps(), chk)
 
-		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": chk.Deps.Name}); m != nil && m.GetCounter().GetValue() != 0 {
+		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": chk.Deps().Name}); m != nil && m.GetCounter().GetValue() != 0 {
 			t.Fatalf("403 RS Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
-		if proceed, unverifiable := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
+		if proceed, unverifiable := chk.Deps().HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
 			t.Fatalf("403 RS Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
@@ -884,7 +884,7 @@ func TestRolloutWedgeStage3H1DryRunBeforeFluxAndH36dInRamStampOnStampErr(t *test
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(d, base)
-	chk := &deploymentRolloutWedgeCheck{Deps: d}
+	chk := NewDeploymentRolloutWedgeCheck(d)
 
 	// H1: dry-run must skip before FluxPatchGate so fluxHits stays 0.
 	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d))
@@ -909,10 +909,14 @@ func TestRolloutWedgeStage3H1DryRunBeforeFluxAndH36dInRamStampOnStampErr(t *test
 	})
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	probetest.FreezeNow(d2, base)
-	chk2 := &deploymentRolloutWedgeCheck{Deps: d2}
+	chk2 := NewDeploymentRolloutWedgeCheck(d2)
 	_ = probetest.Drive(t, t.Context(), d2, chk2)
-	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "apps/stamp-fail")
-	if !chk2.nudgeHeals.CooledDown(ck, rolloutWedgeNudgeCooldown, base.Add(time.Minute)) {
-		t.Fatal("H36d: nudgeHeals must be stamped in RAM even when StampPersisted returns error")
+	if patchCount != 2 {
+		t.Fatalf("expected 2 patches on sweep 1 (nudge + stamp), got %d", patchCount)
+	}
+	probetest.FreezeNow(d2, base.Add(time.Minute))
+	_ = probetest.Drive(t, t.Context(), d2, chk2)
+	if patchCount != 2 {
+		t.Fatalf("H36d: nudgeHeals must suppress repeat nudge in RAM even when StampPersisted returns error, got patchCount=%d", patchCount)
 	}
 }

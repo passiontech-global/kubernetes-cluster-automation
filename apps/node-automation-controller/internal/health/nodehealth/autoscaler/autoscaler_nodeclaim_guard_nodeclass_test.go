@@ -115,7 +115,7 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 
 	p := probetest.NewDeps(cs, dyn)
 	probetest.FreezeNow(p, now)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
@@ -143,7 +143,7 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected KarpenterNodeClassDegraded Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}
@@ -180,7 +180,7 @@ func TestAutoscalerNodeClaimGuardNodeClassCRDAbsentClean(t *testing.T) {
 		})
 	}
 	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
-	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	chk := NewAutoscalerNodeClaimGuard(p)
 	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when NodeClass CRDs absent, got %+v", res)
 	}

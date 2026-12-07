@@ -30,7 +30,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -62,21 +61,26 @@ type workloadConnectionSkewGuardCheck struct {
 
 	rebalanceEnabled bool
 	allowlist        map[string]bool
-
-	firstSeen state.FirstSeenLedger
-	emitted   state.GaugeLedger[string]
 }
 
 // NewWorkloadConnectionSkewGuardCheck builds the workload-connection-skew-guard
 // check, resolving WORKLOAD_CONNECTION_SKEW_REBALANCE_ENABLED and
-// WORKLOAD_CONNECTION_SKEW_REBALANCE_ALLOWLIST at construction.
+// WORKLOAD_CONNECTION_SKEW_REBALANCE_ALLOWLIST at construction, backed by
+// probefw.NewManagedCheck.
 func NewWorkloadConnectionSkewGuardCheck(d *probefw.Deps) probefw.Check {
-	return &workloadConnectionSkewGuardCheck{
+	c := &workloadConnectionSkewGuardCheck{
 		Deps:             d,
 		rebalanceEnabled: envx.Gate("WORKLOAD_CONNECTION_SKEW_REBALANCE_ENABLED", true),
 		allowlist: parseAllowlist(envx.Getenv(
 			"WORKLOAD_CONNECTION_SKEW_REBALANCE_ALLOWLIST", connSkewDefaultAllowlist)),
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameWorkloadConnectionSkewGuard,
+		Gauge:           workloadConnectionSkewGauge,
+		WhyPrefix:       "workload L4 connection skew persisted >=15m (>4x median, >1000 B/s): ",
+		FirstSeenMinAge: connSkewMinAge,
+		Run:             c.run,
+	})
 }
 
 func parseAllowlist(raw string) map[string]bool {
@@ -100,41 +104,25 @@ type podRate struct {
 // Deployment-owned pods by namespace/deployment, flags sustained (>=15m)
 // >4x max/median skew above 1000 B/s median, and rebalances allowlisted
 // Deployments by deleting the single hottest Ready pod via SafePodDelete.
-func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Result {
+func (p *workloadConnectionSkewGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	p.Deps = sc.Deps
 	log := logf.FromContext(ctx)
 	now := p.Now()
-	var rep probefw.SweepReport
-	const why = "workload L4 connection skew persisted >=15m (>4x median, >1000 B/s): "
 
-	done := func() probefw.Result {
-		return rep.Result(&p.emitted, workloadConnectionSkewGauge.DeleteLabelValues, why, ", ")
-	}
-	doneFresh := func() probefw.Result {
-		p.firstSeen.Prune(func(string) bool { return false })
-		return done()
-	}
-	doneInconclusive := func() probefw.Result {
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-			rep.Find(k + " (carried — prometheus inconclusive)")
-		}
-		return done()
-	}
-
-	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "conn_skew", Query: connSkewQuery}},
 	})
 	if sw.Skipped() {
-		return doneInconclusive()
+		return sc.CarryFinish("carried — prometheus inconclusive")
 	}
 	if !sw.OK() {
 		log.Info("WARN: connection-skew query failed — check inconclusive", "error", sw.Err)
-		return doneInconclusive()
+		return sc.CarryFinish("carried — prometheus inconclusive")
 	}
 	samples := sw.At(0).Samples
 	if len(samples) == 0 {
 		// Recording rule absent or cluster idle — gracefully pass and clear ledger.
-		return doneFresh()
+		return sc.Finish()
 	}
 
 	pods, err := p.AllPods(ctx)
@@ -192,7 +180,6 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	slices.Sort(depKeys)
 
-	liveSkew := map[string]bool{}
 	for _, depKey := range depKeys {
 		g := groups[depKey]
 		if len(g.byPod) < connSkewMinReadyPods {
@@ -218,12 +205,11 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 			continue
 		}
 
-		liveSkew[depKey] = true
-		if !probefw.Persisted(&p.firstSeen, depKey, now, connSkewMinAge, log) {
+		if !sc.Persisted(depKey) {
 			continue
 		}
 
-		rep.Emit(workloadConnectionSkewGauge, depKey+"/"+hottest.pod.Name,
+		sc.Emit(depKey+"/"+hottest.pod.Name,
 			[]string{g.ns, g.deploy, hottest.pod.Name},
 			fmt.Sprintf("%s hottest=%s ratio=%.1fx median=%.0fB/s",
 				depKey, hottest.pod.Name, ratio, med))
@@ -234,6 +220,5 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
-	p.firstSeen.Prune(func(k string) bool { return liveSkew[k] })
-	return done()
+	return sc.Finish()
 }

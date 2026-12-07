@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -183,6 +184,10 @@ func readKmsgChunk(r io.Reader, dst []byte) (int, error) {
 	return n, rerr
 }
 
+var kmsgDrainBufPool = sync.Pool{
+	New: func() any { b := make([]byte, 32*1024); return &b },
+}
+
 func Drain(r io.Reader, maxBytes int) (data []byte, caughtUp bool, err error) {
 	if maxBytes <= 0 {
 		return nil, false, nil
@@ -190,7 +195,9 @@ func Drain(r io.Reader, maxBytes int) (data []byte, caughtUp bool, err error) {
 	const maxOverruns = 32
 	overruns := 0
 	var out []byte
-	tmp := make([]byte, 32*1024)
+	tmpp := kmsgDrainBufPool.Get().(*[]byte)
+	defer kmsgDrainBufPool.Put(tmpp)
+	tmp := *tmpp
 	for len(out) < maxBytes {
 		n, rerr := readKmsgChunk(r, tmp)
 		if n > 0 {

@@ -74,8 +74,8 @@ package deschedulerstormgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -253,8 +253,8 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	// on a cluster without descheduler there is nothing to gate, so
 	// the kured GET + autopilot plans LIST (and their failure modes,
 	// including an unwired dyn client) must not run at all.
-	deploy, err := r.cs.AppsV1().Deployments("kube-system").
-		Get(ctx, "descheduler", metav1.GetOptions{})
+	objReader, _ := r.nodeReader.(kube.CachedObjectReader)
+	deploy, err := kube.GetDeploymentCached(ctx, objReader, r.cs, "kube-system", "descheduler")
 	if apierrors.IsNotFound(err) {
 		log.Info("SKIP: no descheduler deployment on this cluster")
 		// The stamp dies with the object — the in-RAM half of the
@@ -269,18 +269,6 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 		return ctrl.Result{}, fmt.Errorf("get deployment kube-system/descheduler: %w", err)
 	}
 
-	// maintenance-hold-stale (NHC half): a NodeHealthCheck whose spec.pauseRequests has
-	// been non-empty past maintenanceHoldStaleAfter is a forgotten
-	// maintenance pause — warn once. It sits behind the
-	// deployment-exists skip like the mutex reads: a cluster without
-	// descheduler never pays for (or fails on) the NHC list, and a
-	// nil dynamic client errors the reconcile instead of reading as
-	// "nothing paused" (fail closed). An absent CRD is an empty
-	// scan.
-	if err := r.checkNHCPauseStale(ctx, now, log); err != nil {
-		return ctrl.Result{}, err
-	}
-
 	// 2.7 maintenance mutex (signals b + c — signal a is the
 	// `cordoned` list inside nodeStormSignals): deliberate
 	// maintenance gates the descheduler exactly like a storm does.
@@ -293,22 +281,21 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 	// the same evidence every other deferring module records. A nil
 	// dyn client or a real API failure still errors the reconcile
 	// (fail closed) and is sticky for the TTL window.
-	held, why, err := r.maintVerdict.Active(ctx, r.cs, r.dyn, now)
+	sc, err := r.maintVerdict.Scope(ctx, r.cs, r.dyn, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	// If nodeStormSignals just observed zero actively-cordoned nodes on the
 	// watch-fresh node list, do not let a stale 1m-cached cordon verdict from
 	// the shared maintenance memo mask an immediate uncordon recovery (L14).
-	if len(ev.cordoned) == 0 && held &&
-		strings.HasPrefix(why, "node ") && strings.HasSuffix(why, " actively cordoned") {
-		held, why, err = (&maintenance.Verdict{NodeReader: r.nodeReader}).Active(ctx, r.cs, r.dyn, now)
+	if len(ev.cordoned) == 0 && sc.Held && sc.Signal == maintenance.SignalNodeCordon {
+		sc, err = (&maintenance.Verdict{NodeReader: r.nodeReader}).Scope(ctx, r.cs, r.dyn, now)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if held {
-		ev.maintenance = []string{why}
+	if sc.Held {
+		ev.maintenance = []string{sc.Why}
 	}
 
 	// Skip cluster-wide Event + Pod scans when node/maintenance signals already
@@ -329,8 +316,12 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 		}
 	}
 
-	if err := r.applyVerdict(ctx, deploy, ev, now, log); err != nil {
-		return ctrl.Result{}, err
+	verdictErr := r.applyVerdict(ctx, deploy, ev, now, log)
+	// maintenance-hold-stale (NHC half): run AFTER applyVerdict so an NHC list
+	// error cannot leave descheduler scaled up during an active storm.
+	nhcErr := r.checkNHCPauseStale(ctx, now, log)
+	if joined := errors.Join(verdictErr, nhcErr); joined != nil {
+		return ctrl.Result{}, joined
 	}
 	return res, nil
 }

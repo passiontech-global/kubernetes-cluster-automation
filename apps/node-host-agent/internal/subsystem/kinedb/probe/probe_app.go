@@ -15,6 +15,18 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 )
 
+func (p *Probe) execPoolerPsql(ctx context.Context, container, poolerSSL string, baseEnv, envVars []string, psqlArgs ...string) (string, error) {
+	env := baseEnv
+	fwd := make([]string, 0, 1+len(envVars))
+	if poolerSSL != "" {
+		fwd = append(fwd, "PGSSLMODE")
+		env = kdeps.WithPGSSLMode(baseEnv, poolerSSL)
+	}
+	fwd = append(fwd, envVars...)
+	cmd := append([]string{"psql"}, psqlArgs...)
+	return p.d.ExecEnv(ctx, env, p.d.ExecEnvArgs(container, false, fwd, cmd...), "")
+}
+
 // probeAppChecks covers every check that needs containers + creds and
 // executes the single batched read-only PsqlQuery shared with pgHygiene.
 func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
@@ -27,25 +39,12 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	// userlist.txt (edoburu/pgbouncer compose stack), fall back to
 	// querying 127.0.0.1:5432 inside the pgbouncer container.
 	poolerSSL := p.d.ExplicitPoolerSSLMode()
-	execSSLFlags := func(args ...string) []string {
-		if poolerSSL == "" {
-			return args
-		}
-		// Insert -e PGSSLMODE before -e PGPASSWORD when explicit TLS mode is set.
-		return append([]string{p.d.Cfg.Runtime, "exec", "-e", "PGSSLMODE"}, args[2:]...)
-	}
-	envWithPoolerSSL := func(base []string) []string {
-		if poolerSSL == "" {
-			return base
-		}
-		return kdeps.WithPGSSLMode(base, poolerSSL)
-	}
 	out, used, err := p.d.WirePoolQuery(ctx, "postgres", user, pass, kdeps.AppNameProbe, "select 1", false)
 	if !used {
-		out, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-			"-e", "PGPASSWORD", pg,
-			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-			"-U", user, "-d", "postgres", "-tAc", "select 1"), "")
+		out, err = p.execPoolerPsql(ctx, pg, poolerSSL,
+			kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{"PGPASSWORD", "PGAPPNAME"},
+			"-h", pgb, "-p", p.d.Cfg.PoolerPort,
+			"-U", user, "-d", "postgres", "-tAc", "select 1")
 	}
 	if err != nil || strings.TrimSpace(out) != "1" {
 		// The pgbouncer-container fallback — pgbouncer.go's
@@ -53,10 +52,10 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 		// (admin_users → stats_users → userlist.txt password).
 		if u, pw, ok := p.pgbouncerCreds(ctx, pgb,
 			"admin_users", "stats_users"); ok {
-			out, err = p.d.ExecEnv(ctx, envWithPoolerSSL([]string{"PGPASSWORD=" + pw}),
-				execSSLFlags(p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
-					"psql", "-h", "127.0.0.1", "-p", "5432",
-					"-U", u, "postgres", "-tAc", "select 1"), "")
+			out, err = p.execPoolerPsql(ctx, pgb, poolerSSL,
+				[]string{"PGPASSWORD=" + pw}, []string{"PGPASSWORD"},
+				"-h", "127.0.0.1", "-p", "5432",
+				"-U", u, "postgres", "-tAc", "select 1")
 		} else if !used {
 			err = errPGBCredsUnavailable
 		}
@@ -75,20 +74,20 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	// the direct .env credential/port path is unavailable.
 	pools, poolsUsed, err := p.d.WirePoolQuery(ctx, pgbAdminDB, user, pass, kdeps.AppNameProbe, "SHOW POOLS", true)
 	if !poolsUsed {
-		pools, err = p.d.ExecEnv(ctx, envWithPoolerSSL(kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe)), execSSLFlags(p.d.Cfg.Runtime, "exec",
-			"-e", "PGPASSWORD", pg,
-			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-			"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS"), "")
+		pools, err = p.execPoolerPsql(ctx, pg, poolerSSL,
+			kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{"PGPASSWORD", "PGAPPNAME"},
+			"-h", pgb, "-p", p.d.Cfg.PoolerPort,
+			"-U", user, "-d", pgbAdminDB, "-Aqc", "SHOW POOLS")
 	}
 	st, ok := parseShowPools(pools, poolDatabase)
 	if err != nil || !ok {
 		// stats_users ONLY here — the shell's second fallback never
 		// tried admin_users (pgbouncer.go documents the asymmetry).
 		if u, pw, ok2 := p.pgbouncerCreds(ctx, pgb, "stats_users"); ok2 {
-			if pools2, err2 := p.d.ExecEnv(ctx, envWithPoolerSSL([]string{"PGPASSWORD=" + pw}),
-				execSSLFlags(p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
-					"psql", "-h", "127.0.0.1", "-p", "5432",
-					"-U", u, "pgbouncer", "-Aqc", "SHOW POOLS"), ""); err2 == nil {
+			if pools2, err2 := p.execPoolerPsql(ctx, pgb, poolerSSL,
+				[]string{"PGPASSWORD=" + pw}, []string{"PGPASSWORD"},
+				"-h", "127.0.0.1", "-p", "5432",
+				"-U", u, "pgbouncer", "-Aqc", "SHOW POOLS"); err2 == nil {
 				err = nil
 				st, ok = parseShowPools(pools2, poolDatabase)
 			}

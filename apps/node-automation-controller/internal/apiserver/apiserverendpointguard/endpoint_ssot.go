@@ -386,6 +386,9 @@ func (g *apiServerEndpointGuard) endpointMode() (bool, error) {
 	}
 	minor, err := fn()
 	if err != nil {
+		if g.sliceMode != nil {
+			return *g.sliceMode, err
+		}
 		return false, err
 	}
 	use := minor >= endpointSliceSinceMinor

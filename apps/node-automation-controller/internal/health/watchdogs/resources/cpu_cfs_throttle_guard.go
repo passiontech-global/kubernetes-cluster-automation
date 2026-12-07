@@ -24,17 +24,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
@@ -74,24 +71,26 @@ func init() {
 }
 
 type cpuCFSGuardCheck struct {
-	*probefw.Deps
-
 	resizeEnabled bool
-
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
 	origLimits    map[string]resource.Quantity
 }
 
 // NewCPUCFSThrottleGuard constructs the cpu-cfs-throttle-guard check,
 // resolving NODE_AUTOMATION_CPU_CFS_RESIZE_ENABLED once at construction.
 func NewCPUCFSThrottleGuard(d *probefw.Deps) probefw.Check {
-	return &cpuCFSGuardCheck{
-		Deps:          d,
+	c := &cpuCFSGuardCheck{
 		resizeEnabled: envx.Gate("NODE_AUTOMATION_CPU_CFS_RESIZE_ENABLED", false),
 		origLimits:    map[string]resource.Quantity{},
 	}
+	return probefw.NewManagedCheck(d, probefw.CheckSpec{
+		Name:            CheckNameCPUCFSThrottleGuard,
+		Gauge:           cpuCFSThrottledGauge,
+		WhyPrefix:       "cpu cfs throttling sustained: ",
+		JoinSep:         ", ",
+		EventCooldown:   cpuCFSEventCooldown,
+		FirstSeenMinAge: cpuCFSSustainMinAge,
+		Run:             c.run,
+	})
 }
 
 type cpuCFSSample struct {
@@ -108,26 +107,17 @@ type cpuCFSCandidate struct {
 	ratio     float64
 }
 
-func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
-	log := logf.FromContext(ctx)
-	now := c.Now()
-	c.eventCooldown.PruneExpired(now, cpuCFSEventCooldown)
-
-	var rep probefw.SweepReport
-	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+func (c *cpuCFSGuardCheck) run(ctx context.Context, sc *probefw.SweepContext) probefw.Result {
+	sw := sc.PromSweep(ctx, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{{Name: "cfs_throttle", Query: cpuCFSThrottlePromQL}},
 	})
 	if sw.Skipped() {
-		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus endpoint unavailable", "error", sw.Err)
-		rep.CarryLedger(&c.emitted, "prometheus unavailable")
-		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-			"cpu cfs throttling sustained: ", ", ")
+		sc.Log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus endpoint unavailable", "error", sw.Err)
+		return sc.CarryFinish("prometheus unavailable")
 	}
 	if !sw.OK() {
-		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus query failed", "error", sw.Err)
-		rep.CarryAsInfra(&c.emitted, "prometheus query failed", sw.Err)
-		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-			"cpu cfs throttling sustained: ", ", ")
+		sc.Log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus query failed", "error", sw.Err)
+		return sc.CarryInfraFinish("prometheus query failed", sw.Err)
 	}
 
 	var hits []cpuCFSSample
@@ -150,13 +140,10 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if len(hits) == 0 {
-		c.firstSeen.Prune(func(string) bool { return false })
 		if len(c.origLimits) > 0 {
-			pods, perr := c.AllPods(ctx)
+			pods, perr := sc.Deps.AllPods(ctx)
 			if perr != nil {
-				rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", perr))
-				return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-					"cpu cfs throttling sustained: ", ", ")
+				return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", perr))
 			}
 			liveOrigKeys := make(map[string]bool, len(pods))
 			for i := range pods {
@@ -171,16 +158,12 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 		}
-		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-			"cpu cfs throttling sustained: ", ", ")
+		return sc.Finish()
 	}
 
-	pods, err := c.AllPods(ctx)
+	pods, err := sc.Deps.AllPods(ctx)
 	if err != nil {
-		rep.CarryLedger(&c.emitted, "pod list error")
-		rep.InfraErr(fmt.Errorf("list pods: %w", err))
-		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-			"cpu cfs throttling sustained: ", ", ")
+		return sc.CarryInfraFinish("pod list error", fmt.Errorf("list pods: %w", err))
 	}
 	podByKey := make(map[string]*corev1.Pod, len(pods))
 	liveOrigKeys := map[string]bool{}
@@ -197,10 +180,12 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	rsOwner := c.cpuCFSReplicaSetOwners(ctx)
-	workloadAnnos := c.cpuCFSWorkloadAnnotations(ctx)
+	var rsOwners map[string]metav1.OwnerReference
+	if rss, rerr := sc.Deps.AllReplicaSets(ctx); rerr == nil {
+		rsOwners = probefw.IndexReplicaSetOwners(rss)
+	}
+	workloadAnnos := cpuCFSWorkloadAnnotations(ctx, sc.Deps)
 
-	liveFirstSeen := map[string]bool{}
 	var resizeCandidates []cpuCFSCandidate
 
 	for _, h := range hits {
@@ -208,7 +193,7 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 		workload := h.podName
 		var wObj metav1.Object
 		if pod != nil {
-			workload, wObj = cpuCFSResolveWorkload(pod, rsOwner, workloadAnnos)
+			workload, wObj = cpuCFSResolveWorkload(pod, rsOwners, workloadAnnos)
 		}
 		inScope := cpuCFSCriticalNamespaces[h.ns] ||
 			(pod != nil && cpuCFSHasOptInAnno(ctx, pod, wObj))
@@ -217,17 +202,16 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		fsKey := h.ns + "/" + h.podName + "/" + h.container
-		liveFirstSeen[fsKey] = true
-		if !probefw.Persisted(&c.firstSeen, fsKey, now, cpuCFSSustainMinAge, log) {
+		if !sc.Persisted(fsKey) {
 			continue
 		}
 
 		tupleKey := h.ns + "/" + workload + "/" + h.container
-		rep.Emit(cpuCFSThrottledGauge, tupleKey,
+		sc.Emit(tupleKey,
 			[]string{h.ns, workload, h.container},
 			fmt.Sprintf("%s/%s[%s] (%.0f%% throttled >=15m)", h.ns, workload, h.container, h.ratio*100))
 
-		c.emitWarning(ctx, log, now, h, workload, pod)
+		c.emitWarning(ctx, sc, h, workload, pod)
 
 		if pod != nil && pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
 			if c.cpuCFSPodEligible(ctx, pod, wObj) {
@@ -241,46 +225,26 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-
 	if len(resizeCandidates) > 0 {
-		c.applyResizeRelief(ctx, log, pods, resizeCandidates, now)
+		c.applyResizeRelief(ctx, sc, pods, resizeCandidates)
 	}
 
-	return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
-		"cpu cfs throttling sustained: ", ", ")
+	return sc.Finish()
 }
 
-func (c *cpuCFSGuardCheck) cpuCFSReplicaSetOwners(ctx context.Context) map[string]string {
-	out := map[string]string{}
-	rss, err := c.AllReplicaSets(ctx)
-	if err != nil {
-		return out
-	}
-	for i := range rss {
-		for _, ref := range rss[i].OwnerReferences {
-			if ref.Kind == "Deployment" {
-				out[rss[i].Namespace+"/"+rss[i].Name] = ref.Name
-				break
-			}
-		}
-	}
-	return out
-}
-
-func (c *cpuCFSGuardCheck) cpuCFSWorkloadAnnotations(ctx context.Context) map[string]metav1.Object {
+func cpuCFSWorkloadAnnotations(ctx context.Context, d *probefw.Deps) map[string]metav1.Object {
 	out := map[string]metav1.Object{}
-	if deps, err := c.AllDeployments(ctx); err == nil {
+	if deps, err := d.AllDeployments(ctx); err == nil {
 		for i := range deps {
 			out["Deployment/"+deps[i].Namespace+"/"+deps[i].Name] = &deps[i]
 		}
 	}
-	if stss, err := c.AllStatefulSets(ctx); err == nil {
+	if stss, err := d.AllStatefulSets(ctx); err == nil {
 		for i := range stss {
 			out["StatefulSet/"+stss[i].Namespace+"/"+stss[i].Name] = &stss[i]
 		}
 	}
-	if dss, err := c.AllDaemonSets(ctx); err == nil {
+	if dss, err := d.AllDaemonSets(ctx); err == nil {
 		for i := range dss {
 			out["DaemonSet/"+dss[i].Namespace+"/"+dss[i].Name] = &dss[i]
 		}
@@ -288,21 +252,9 @@ func (c *cpuCFSGuardCheck) cpuCFSWorkloadAnnotations(ctx context.Context) map[st
 	return out
 }
 
-func cpuCFSResolveWorkload(pod *corev1.Pod, rsOwner map[string]string, wObjs map[string]metav1.Object) (string, metav1.Object) {
-	for _, ref := range pod.OwnerReferences {
-		switch ref.Kind {
-		case "ReplicaSet":
-			if depName := rsOwner[pod.Namespace+"/"+ref.Name]; depName != "" {
-				return depName, wObjs["Deployment/"+pod.Namespace+"/"+depName]
-			}
-			return ref.Name, nil
-		case "StatefulSet":
-			return ref.Name, wObjs["StatefulSet/"+pod.Namespace+"/"+ref.Name]
-		case "DaemonSet":
-			return ref.Name, wObjs["DaemonSet/"+pod.Namespace+"/"+ref.Name]
-		default:
-			return ref.Name, nil
-		}
+func cpuCFSResolveWorkload(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference, wObjs map[string]metav1.Object) (string, metav1.Object) {
+	if kind, name := probefw.ResolvePodWorkloadOwner(pod, rsOwners); name != "" {
+		return name, wObjs[kind+"/"+pod.Namespace+"/"+name]
 	}
 	return pod.Name, nil
 }
@@ -337,12 +289,14 @@ func (c *cpuCFSGuardCheck) cpuCFSPodEligible(ctx context.Context, pod *corev1.Po
 
 func (c *cpuCFSGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	sc *probefw.SweepContext,
 	h cpuCFSSample,
 	workload string,
 	pod *corev1.Pod,
 ) {
+	if sc.Events == nil {
+		return
+	}
 	cdKey := "cpucfs." + h.ns + "." + workload + "." + h.container
 	reg := corev1.ObjectReference{
 		APIVersion: "v1",
@@ -355,11 +309,10 @@ func (c *cpuCFSGuardCheck) emitWarning(
 	}
 	note := fmt.Sprintf("Container %s in %s/%s (%s) sustained %.0f%% CPU CFS throttling >=15m",
 		h.container, h.ns, h.podName, workload, h.ratio*100)
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, cpuCFSEventCooldown, now, k8sevents.WarningEvent{
-		Namespace:         h.ns,
-		Regarding:         reg,
-		Reason:            cpuCFSEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+	sc.Events.Emit(ctx, cdKey, k8sevents.WarningEvent{
+		Namespace: h.ns,
+		Regarding: reg,
+		Reason:    cpuCFSEventReason,
+		Note:      note,
 	})
 }

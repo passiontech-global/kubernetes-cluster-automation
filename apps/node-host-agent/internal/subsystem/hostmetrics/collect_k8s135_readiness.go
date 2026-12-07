@@ -324,9 +324,17 @@ func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {
 // ONLY when readiness drift findings exist (omitted completely on clean hosts).
 func (c *Collector) collectK8s135Readiness(ch chan<- prometheus.Metric) {
 	findings := c.auditK8s135Readiness(false)
+	type findingKey struct{ reason, key string }
+	seen := make(map[findingKey]bool, len(findings))
 	for _, f := range findings {
-		ch <- prometheus.MustNewConstMetric(descK8s135ReadinessDrift,
-			prometheus.GaugeValue, 1, c.cfg.NodeName, f.Reason, f.Key)
+		r := sanitizeMetricLabel(f.Reason)
+		k := sanitizeMetricLabel(f.Key)
+		if seen[findingKey{r, k}] {
+			continue
+		}
+		seen[findingKey{r, k}] = true
+		emitConstMetric(ch, descK8s135ReadinessDrift,
+			prometheus.GaugeValue, 1, c.cfg.NodeName, r, k)
 	}
 }
 

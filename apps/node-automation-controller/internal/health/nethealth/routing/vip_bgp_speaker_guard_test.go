@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func vipBGPNode(name string, ready bool) *corev1.Node {
@@ -97,7 +98,7 @@ func TestVIPBGPSpeakerGuardAbsentNoOp(t *testing.T) {
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
 	p.HTTPClient = srv.Client()
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
@@ -133,7 +134,7 @@ func TestVIPBGPSpeakerGuardKubeVIPLeaseDeadNode(t *testing.T) {
 	cs := fake.NewSimpleClientset(n1, n2, kv1, kv2, lease, missingLease)
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
@@ -191,7 +192,7 @@ func TestVIPBGPSpeakerGuardMetalLBPromAndStreakHeal(t *testing.T) {
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	// Sweep 1: streak=1 -> detects BGP down & k8s errors, must NOT bounce yet.
 	res1 := probetest.Drive(t, t.Context(), p, chk)
@@ -241,7 +242,7 @@ func TestVIPBGPSpeakerGuardSingletonNeverBounced(t *testing.T) {
 	})
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	for i := range 3 {
 		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
@@ -290,7 +291,7 @@ func TestVIPBGPSpeakerGuardLeaseCarryAndIPv6InstanceMatch(t *testing.T) {
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL, URLExplicit: true}
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p, base)
-	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+	chk := NewVIPBGPSpeakerGuardCheck(p)
 
 	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
@@ -311,4 +312,163 @@ func TestVIPBGPSpeakerGuardLeaseCarryAndIPv6InstanceMatch(t *testing.T) {
 		t.Fatalf("expected carried lease_holder_unhealthy gauge=1, got (%v, %v)", v, ok)
 	}
 	_ = schema.GroupResource{}
+}
+
+func TestVIPBGPSpeakerGuardPreservesStreakOnPromErrAndVetoesMultiNodeBGPDown(t *testing.T) {
+	base := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { vipBGPSpeakerDegradedGauge.Reset() })
+
+	var failProm, twoNodes atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failProm.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = r.ParseForm()
+		if r.FormValue("query") == vipBGPQueryBGPDown {
+			if twoNodes.Load() {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"node":"w-1","pod":"metallb-speaker-1"},"value":[1,"0"]},`+
+					`{"metric":{"node":"w-2","pod":"metallb-speaker-2"},"value":[1,"0"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"node":"w-1","pod":"metallb-speaker-1"},"value":[1,"0"]}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer srv.Close()
+
+	n1 := vipBGPNode("w-1", true)
+	n2 := vipBGPNode("w-2", true)
+	n3 := vipBGPNode("w-3", true)
+	sp1 := vipBGPDSPod("metallb-system", "metallb-speaker-1", "w-1",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp2 := vipBGPDSPod("metallb-system", "metallb-speaker-2", "w-2",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp3 := vipBGPDSPod("metallb-system", "metallb-speaker-3", "w-3",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+
+	cs := fake.NewSimpleClientset(n1, n2, n3, sp1, sp2, sp3)
+	var evictedPods []string
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evictedPods = append(evictedPods, ev.Name)
+			return true, ev, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
+	p.HTTPClient = srv.Client()
+	st := &vipBGPSpeakerGuardCheck{
+		Deps:        p,
+		healEnabled: true,
+	}
+	chk := probefw.NewManagedCheck(p, probefw.CheckSpec{
+		Name:      CheckNameVIPBGPSpeakerGuard,
+		Gauge:     vipBGPSpeakerDegradedGauge,
+		WhyPrefix: "vip/bgp speaker degraded: ",
+		Run:       st.run,
+	})
+
+	// Sub-case A: >=2 nodes reporting bgp_session_down vetoes eviction across 3 sweeps.
+	twoNodes.Store(true)
+	for i := range 3 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatal("multi-node BGP down must still fail the check")
+		}
+	}
+	if len(evictedPods) != 0 {
+		t.Fatalf(">=2 nodes bgp_session_down must veto speaker eviction, got %v", evictedPods)
+	}
+
+	// Sub-case B: single-node BGP down -> Prom error on sweep 2 must preserve streak=1 -> sweep 3 reaches 2 and evicts.
+	twoNodes.Store(false)
+	st.wedgeStreaks.Clear()
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got := st.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+		t.Fatalf("streak after sweep 1 = %d, want 1", got)
+	}
+	failProm.Store(true)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if got := st.wedgeStreaks.Count("metallb-system/metallb-speaker-1"); got != 1 {
+		t.Fatalf("streak must be preserved when !promRes.OK(), got %d", got)
+	}
+	failProm.Store(false)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
+		t.Fatalf("expected eviction on sweep 3 after preserved streak, got %v", evictedPods)
+	}
+}
+
+func TestVIPBGPSpeakerGuardFleetFaultCorrelatorVetoes(t *testing.T) {
+	base := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { vipBGPSpeakerDegradedGauge.Reset() })
+
+	n1 := vipBGPNode("w-1", true)
+	n1.Labels = map[string]string{corev1.LabelTopologyZone: "az-a"}
+	n1.Status.Conditions = append(n1.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(nodecond.HostNetworkProblems),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(base),
+	})
+	n2 := vipBGPNode("w-2", true)
+	n2.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+	n2.Status.Conditions = append(n2.Status.Conditions, corev1.NodeCondition{
+		Type:              corev1.NodeConditionType(probefw.CondBGPPeerDown),
+		Status:            corev1.ConditionTrue,
+		LastHeartbeatTime: metav1.NewTime(base),
+	})
+	n3 := vipBGPNode("w-3", true)
+	n3.Labels = map[string]string{corev1.LabelTopologyZone: "az-b"}
+
+	sp1 := vipBGPDSPod("metallb-system", "metallb-speaker-1", "w-1",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", false)
+	sp2 := vipBGPDSPod("metallb-system", "metallb-speaker-2", "w-2",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp3 := vipBGPDSPod("metallb-system", "metallb-speaker-3", "w-3",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+
+	cs := fake.NewSimpleClientset(n1, n2, n3, sp1, sp2, sp3)
+	var evictedPods []string
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evictedPods = append(evictedPods, ev.Name)
+			return true, ev, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewVIPBGPSpeakerGuardCheck(p)
+
+	// SharedNetworkFault active -> 2 sweeps hit streak=2, but eviction is vetoed.
+	for i := range 2 {
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+	}
+	if len(evictedPods) != 0 {
+		t.Fatalf("SharedNetworkFault must veto VIP/BGP speaker eviction, got %v", evictedPods)
+	}
+
+	// Clear SharedNetworkFault (single-node unready speaker on w-1) -> orthogonal eviction proceeds!
+	for _, name := range []string{"w-1", "w-2"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
+		t.Fatalf("expected orthogonal single-node speaker eviction once SharedNetworkFault cleared, got %v", evictedPods)
+	}
 }

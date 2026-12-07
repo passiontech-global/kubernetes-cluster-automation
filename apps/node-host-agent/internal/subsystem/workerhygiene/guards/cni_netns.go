@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -72,7 +73,7 @@ func netnsInode(path string) (uint64, bool) {
 func netnsInodeChecked(path string) (ino uint64, ok, nonENOENT bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return 0, false, !os.IsNotExist(err)
+		return 0, false, !procfs.IsGone(err)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {

@@ -155,7 +155,7 @@ func TestNodeOverloadedSustainedCordonsEvictsOneAndRespectsExclusionsAndCooldown
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	probetest.FreezeNow(p, now)
 
-	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	chk := NewNodeHangCheck(p)
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("sustained NodeOverloaded (>=15m) must FAIL the check")
@@ -226,7 +226,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted despite zero healthy receiver workers: %v", *evicted)
@@ -254,7 +254,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/bbb-1" {
 			t.Fatalf("evicted = %v, want [apps/bbb-1] (skipping PDB-blocked aaa-1)", *evicted)
@@ -273,7 +273,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 		if !n.Spec.Unschedulable {
@@ -297,7 +297,7 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 		if n.Spec.Unschedulable {
@@ -495,7 +495,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "victoria-metrics/vmselect-1" {
@@ -516,7 +516,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
@@ -543,7 +543,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
@@ -571,7 +571,7 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 		)
 		evicted := captureEvictions(cs)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		chk := NewNodeHangCheck(p)
 		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
